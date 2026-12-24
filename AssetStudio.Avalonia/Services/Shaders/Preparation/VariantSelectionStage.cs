@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Shaders.Keywords;
 using AssetStudio.Avalonia.Services.Shaders.Rules;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -14,7 +16,31 @@ namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
 /// </summary>
 internal static class VariantSelectionStage
 {
+    internal static bool MaterialAllowsInstancing(
+        Material? material,
+        IReadOnlySet<string> enabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values) =>
+        material == null
+        || material.m_EnableInstancingVariants
+        || enabledKeywords.Contains("INSTANCING_ON")
+        || (values.TryGetValue("_EnableInstancing", out var enableInstancing) && enableInstancing.X > 0.5f);
+
     internal static void Execute(ShaderPreparationContext ctx)
+    {
+        long startTicks = Stopwatch.GetTimestamp();
+        try
+        {
+            ExecuteCore(ctx);
+        }
+        finally
+        {
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.VariantSelection,
+                Stopwatch.GetTimestamp() - startTicks);
+        }
+    }
+
+    private static void ExecuteCore(ShaderPreparationContext ctx)
     {
         var operations = new List<ShaderPreviewOperation>();
         List<string>? srpPassErrors = null;
@@ -126,6 +152,7 @@ internal static class VariantSelectionStage
                         && ctx.RenderQueue <= 2500
                         && ctx.Geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane or ShaderPreviewGeometry.Terrain or ShaderPreviewGeometry.Particles
                         && sceneOptions.TerrainLayers == null
+                        && MaterialAllowsInstancing(material, enabled, values)
                         && !InstancedVariantSelector.IsPassTransparentForInstancing(pass, values, ctx.RenderQueue)
                         && (ctx.HdrpColorPass == null || !HdrpPipelineRules.IsNonInstancedOrNonShadowPassMode(ctx.HdrpColorPass.LightMode));
                     if (eligibleForInstancing)

@@ -182,7 +182,7 @@ internal static class UrpPreparationWorkflow
                 textures,
                 ShaderPreviewService.RenderSize);
 
-        bool animated = DxbcBytecodeInspector.HasAnimatedOperations(finalOperations);
+        bool animated = CompatibilityAndFallbackStage.HasAnimatedOperationsCached(finalOperations);
         var structuredBuffers = UrpRenderPipelineProvider.Instance.CreateStructuredBuffers(
             ShaderIdentificationStage.DefaultPreviewLights,
             ShaderPreviewService.RenderSize);

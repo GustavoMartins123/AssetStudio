@@ -494,7 +494,24 @@ internal static partial class ShaderPreviewService
     internal static bool CanPrepareForScene3DWithCachedReader(
         ShaderPreviewReader reader,
         int[]? unityVersion,
-        Scene3DShaderPrepareOptions? sceneOptions)
+        Scene3DShaderPrepareOptions? sceneOptions) =>
+        CanPrepareForScene3DWithCachedReader(
+            reader,
+            unityVersion,
+            sceneOptions,
+            fallbackPipelineHint: null,
+            forceLinearSkybox: false,
+            hdrpDecalProjector: false,
+            urpDecalProjector: false);
+
+    internal static bool CanPrepareForScene3DWithCachedReader(
+        ShaderPreviewReader reader,
+        int[]? unityVersion,
+        Scene3DShaderPrepareOptions? sceneOptions,
+        RenderPipelineKind? fallbackPipelineHint,
+        bool forceLinearSkybox,
+        bool hdrpDecalProjector,
+        bool urpDecalProjector)
     {
         if (reader == null
             || sceneOptions?.TerrainMesh != null
@@ -504,26 +521,92 @@ internal static partial class ShaderPreviewService
             return false;
         }
 
-        if (SerializedCameraShaderPreview.Find(reader.Name) != null
-            || SplashShadowPreview.IsShadowEffect(reader.Name)
-            || LegacyLightEffectsPreview.IsLightEffect(reader.Name))
+        if (!forceLinearSkybox
+            && !hdrpDecalProjector
+            && !urpDecalProjector
+            && (SerializedCameraShaderPreview.Find(reader.Name) != null
+                || SplashShadowPreview.IsShadowEffect(reader.Name)
+                || LegacyLightEffectsPreview.IsLightEffect(reader.Name)))
         {
             return false;
         }
 
-        for (int s = 0; s < reader.SubShaders.Count; s++)
+        var selectedSubShader = TrySelectSubShaderForCachedReader(
+            reader,
+            sceneOptions,
+            fallbackPipelineHint,
+            hdrpDecalProjector,
+            urpDecalProjector);
+        if (selectedSubShader == null)
         {
-            var passes = reader.SubShaders[s].Passes;
-            for (int p = 0; p < passes.Count; p++)
+            return false;
+        }
+
+        var passes = selectedSubShader.Passes;
+        for (int p = 0; p < passes.Count; p++)
+        {
+            if (passes[p].Type == PassType.Use)
             {
-                if (passes[p].Type == PassType.Use)
-                {
-                    return false;
-                }
+                return false;
             }
         }
 
         return true;
+    }
+
+    private static ShaderPreviewSubShader? TrySelectSubShaderForCachedReader(
+        ShaderPreviewReader reader,
+        Scene3DShaderPrepareOptions? sceneOptions,
+        RenderPipelineKind? fallbackPipelineHint,
+        bool hdrpDecalProjector,
+        bool urpDecalProjector)
+    {
+        try
+        {
+            if (hdrpDecalProjector || sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp)
+            {
+                return HdrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader);
+            }
+
+            if (urpDecalProjector || sceneOptions?.UseUniversalPipeline == true)
+            {
+                return UrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader);
+            }
+
+            var readerPipeline = RenderPipelineDetector.Detect(reader, fallbackPipelineHint);
+            if (readerPipeline == RenderPipelineKind.Urp)
+            {
+                var urpSub = UrpRenderPipelineProvider.Instance.SelectSubShader(reader, shadowFilter: null)
+                    ?? UrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader);
+                if (urpSub != null)
+                {
+                    return urpSub;
+                }
+                if (fallbackPipelineHint == RenderPipelineKind.Urp && RenderPipelineDetector.Detect(reader) != RenderPipelineKind.Urp)
+                {
+                    _ = RenderPipelineRegistry.Default.Resolve(reader, shadowFilter: null, out var resolved);
+                    return resolved;
+                }
+                return null;
+            }
+
+            if (readerPipeline == RenderPipelineKind.Hdrp)
+            {
+                var hdrpSub = HdrpRenderPipelineProvider.Instance.SelectSubShader(reader, shadowFilter: null)
+                    ?? HdrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader);
+                if (hdrpSub != null)
+                {
+                    return hdrpSub;
+                }
+            }
+
+            _ = RenderPipelineRegistry.Default.Resolve(reader, shadowFilter: null, out var subShader);
+            return subShader;
+        }
+        catch (NotSupportedException)
+        {
+            return null;
+        }
     }
 
     internal static ShaderPreviewScene PrepareForScene3DWithReader(
@@ -615,6 +698,74 @@ internal static partial class ShaderPreviewService
             effectiveOptions, forceLinearSkybox: false,
             isPassCompatible: isPassCompatible ?? IsSceneCompatiblePass,
             hdrpDecalProjector: true);
+    }
+
+    internal static ShaderPreviewScene PrepareUrpDecalProjectorForScene3DWithReader(
+        ShaderPreviewReader reader,
+        Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken,
+        IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null,
+        ShaderPreviewSceneCache? cache = null,
+        Scene3DShaderPrepareOptions? sceneOptions = null,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var effectiveOptions = (sceneOptions ?? Scene3DShaderPrepareOptions.Default) with { ScenePipeline = RenderPipelineKind.Urp };
+        return PrepareCore(shader: null, reader, material, loadExternalSources, resolveAsset, cancellationToken,
+            lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: true, effectiveCache,
+            effectiveOptions, forceLinearSkybox: false,
+            isPassCompatible: isPassCompatible ?? IsSceneCompatiblePass,
+            urpDecalProjector: true);
+    }
+
+    internal static ShaderPreviewScene PrepareHdrpDecalProjectorForScene3DWithReader(
+        ShaderPreviewReader reader,
+        Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken,
+        IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null,
+        ShaderPreviewSceneCache? cache = null,
+        Scene3DShaderPrepareOptions? sceneOptions = null,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var effectiveOptions = (sceneOptions ?? Scene3DShaderPrepareOptions.Default) with { ScenePipeline = RenderPipelineKind.Hdrp };
+        return PrepareCore(shader: null, reader, material, loadExternalSources, resolveAsset, cancellationToken,
+            lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: true, effectiveCache,
+            effectiveOptions, forceLinearSkybox: false,
+            isPassCompatible: isPassCompatible ?? IsSceneCompatiblePass,
+            hdrpDecalProjector: true);
+    }
+
+    internal static ShaderPreviewScene PrepareSkyboxForScene3DWithReader(
+        ShaderPreviewReader reader,
+        Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken,
+        IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null,
+        ShaderPreviewSceneCache? cache = null,
+        Scene3DShaderPrepareOptions? sceneOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        return PrepareCore(shader: null, reader, material, loadExternalSources, resolveAsset, cancellationToken,
+            lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: false, effectiveCache,
+            sceneOptions, forceLinearSkybox: true);
     }
 
     /// <summary>

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Shaders.Keywords;
 
 namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
@@ -13,6 +15,21 @@ namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
 internal static class KeywordResolutionStage
 {
     internal static void Execute(ShaderPreparationContext ctx)
+    {
+        long startTicks = Stopwatch.GetTimestamp();
+        try
+        {
+            ExecuteCore(ctx);
+        }
+        finally
+        {
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.KeywordResolution,
+                Stopwatch.GetTimestamp() - startTicks);
+        }
+    }
+
+    private static void ExecuteCore(ShaderPreparationContext ctx)
     {
         var material = ctx.Material;
         var reader = ctx.Reader;
@@ -80,14 +97,66 @@ internal static class KeywordResolutionStage
         }
 
         var known = new HashSet<string>(StringComparer.Ordinal);
-        var passes = ctx.Passes;
-        for (int i = 0; i < passes.Length; i++)
+        if (materialKeywords.Count > 0)
         {
-            var item = passes[i];
-            if (item.Pass.Type == PassType.Normal && item.Pass.HasGraphicsProgram)
+            var unresolved = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
+            var passes = ctx.Passes;
+            var cameraPreview = ctx.CameraPreview;
+            var enabledPassDefinitions = ctx.EnabledPassDefinitions;
+            var lightingPass = ctx.LightingPass;
+            var lightsCount = ctx.Lights.Count;
+            var urpSettings = ctx.SceneOptions?.UrpSettings;
+            List<int>? deferredNonColorPassIndices = null;
+
+            for (int i = 0; i < passes.Length && unresolved.Count > 0; i++)
             {
+                if (cameraPreview != null && !cameraPreview.PassIndices.Contains(i))
+                {
+                    continue;
+                }
+
+                var item = passes[i];
+                if (item.Pass.Type != PassType.Normal || !item.Pass.HasGraphicsProgram)
+                {
+                    continue;
+                }
+
+                if (ShaderPassFilter.IsShaderPassDisabled(material, item.Pass.Name)
+                    || ShaderPassFilter.IsShaderPassDisabled(material, item.Pass.LightMode))
+                {
+                    continue;
+                }
+
+                bool isColorPass = ctx.HdrpColorPass != null ? ReferenceEquals(item.Pass, ctx.HdrpColorPass)
+                    : ctx.UrpDecalPass != null ? ReferenceEquals(item.Pass, ctx.UrpDecalPass)
+                    : ctx.Rendering2D ? ReferenceEquals(item.Pass, ctx.Renderer2DPass)
+                    : ShaderPassFilter.WithReaderLock(item.Reader, () =>
+                        pipelineProvider is UrpRenderPipelineProvider urp
+                            ? urp.IsColorPass(item.Reader, item.Pass, enabledPassDefinitions, lightingPass, lightsCount,
+                                urpSettings, ctx.UrpTransparent)
+                            : pipelineProvider.IsColorPass(item.Reader, item.Pass, enabledPassDefinitions, lightingPass, lightsCount));
+
+                if (!isColorPass)
+                {
+                    (deferredNonColorPassIndices ??= new List<int>()).Add(i);
+                    continue;
+                }
+
                 var declared = ShaderPassFilter.WithReaderLock(item.Reader, () => item.Reader.GetDeclaredKeywords(item.Pass));
                 known.UnionWith(declared);
+                unresolved.ExceptWith(declared);
+            }
+
+            // Only inspect enabled non-color passes if an active material keyword was not declared by any color pass.
+            if (unresolved.Count > 0 && deferredNonColorPassIndices != null)
+            {
+                for (int d = 0; d < deferredNonColorPassIndices.Count && unresolved.Count > 0; d++)
+                {
+                    var item = passes[deferredNonColorPassIndices[d]];
+                    var declared = ShaderPassFilter.WithReaderLock(item.Reader, () => item.Reader.GetDeclaredKeywords(item.Pass));
+                    known.UnionWith(declared);
+                    unresolved.ExceptWith(declared);
+                }
             }
         }
 

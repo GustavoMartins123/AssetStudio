@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Shaders.Keywords;
 using AssetStudio.Avalonia.Services.Shaders.Reflection;
 
@@ -57,6 +58,115 @@ internal static class CompatibilityAndFallbackStage
         }
     }
 
+    internal static bool HasAnimatedOperationsCached(IReadOnlyList<ShaderPreviewOperation> operations)
+    {
+        for (int i = 0; i < operations.Count; i++)
+        {
+            if (operations[i] is not ShaderPreviewDraw draw)
+            {
+                continue;
+            }
+            if (draw.Billboard.HasValue)
+            {
+                return true;
+            }
+            foreach (var stage in draw.Pass.Stages)
+            {
+                if (HasActiveTimeUniformCached(stage))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool HasActiveTimeUniformCached(ShaderPreviewStage stage)
+    {
+        Span<DxbcConstantRegisterTarget> inlineTargets = stackalloc DxbcConstantRegisterTarget[16];
+        int count = 0;
+        List<DxbcConstantRegisterTarget>? overflow = null;
+
+        foreach (var buffer in stage.Buffers)
+        {
+            bool perFrameBoilerplate = buffer.Name is "UnityPerFrame" or "UnityPerCamera";
+            foreach (var parameter in buffer.Parameters)
+            {
+                if (parameter.Name is "_Time" or "_SinTime" or "_CosTime" or "_TimeParameters" or "unity_DeltaTime" or "_WaveOffset")
+                {
+                    if (parameter.Offset < 0)
+                    {
+                        continue;
+                    }
+                    bool isBoilerplate = perFrameBoilerplate && parameter.Name is "_TimeParameters" or "unity_DeltaTime";
+                    var target = new DxbcConstantRegisterTarget((uint)buffer.Slot, (uint)(parameter.Offset / 16), isBoilerplate);
+                    if (overflow != null)
+                    {
+                        overflow.Add(target);
+                    }
+                    else if (count < inlineTargets.Length)
+                    {
+                        inlineTargets[count++] = target;
+                    }
+                    else
+                    {
+                        overflow = new List<DxbcConstantRegisterTarget>(inlineTargets.Length * 2);
+                        for (int i = 0; i < count; i++)
+                        {
+                            overflow.Add(inlineTargets[i]);
+                        }
+                        overflow.Add(target);
+                    }
+                }
+            }
+        }
+
+        if (count == 0 && overflow == null)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<DxbcConstantRegisterTarget> targets = overflow != null
+            ? System.Runtime.InteropServices.CollectionsMarshal.AsSpan(overflow)
+            : inlineTargets[..count];
+
+        if (stage.Bytecode != null && DxbcBytecodeInspector.TryGetProgramChunk(stage.Bytecode, out _))
+        {
+            byte[] bytecode = stage.Bytecode;
+            ShaderContentDigest digest = ShaderContentDigest.Compute(bytecode);
+            var hub = ShaderArtifactShareHub.Default;
+            for (int i = 0; i < targets.Length; i++)
+            {
+                int slot = (int)targets[i].Slot;
+                int register = (int)targets[i].Register;
+                if (slot < 0 || register < 0)
+                {
+                    continue;
+                }
+                if (hub.GetOrCheckDxbcActiveTime(digest, slot, register, () =>
+                {
+                    Span<DxbcConstantRegisterTarget> single = stackalloc DxbcConstantRegisterTarget[1];
+                    single[0] = new DxbcConstantRegisterTarget((uint)slot, (uint)register, IsPerFrameBoilerplate: false);
+                    bool valid = DxbcBytecodeInspector.TryCheckReadsAnyConstantRegister(bytecode, single, out bool readsTarget);
+                    return (ShouldCache: valid, Value: valid && readsTarget);
+                }))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        for (int i = 0; i < targets.Length; i++)
+        {
+            if (!targets[i].IsPerFrameBoilerplate)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     internal static void ComputeAnimationFlag(ShaderPreparationContext ctx)
     {
         // Order invariant: intentionally evaluated BEFORE shadowCasterDraw and forwardAddDraw
@@ -67,9 +177,9 @@ internal static class CompatibilityAndFallbackStage
                 or ImageEffectPass.SkinDeformation or ImageEffectPass.PostProcessingGrain
             || MotionPreview.UsesHistory(imageEffect)
             || ctx.Geometry == ShaderPreviewGeometry.Particles
-            || DxbcBytecodeInspector.HasAnimatedOperations(ctx.Operations)
-            || (ctx.HdrpDecalEmissiveDraw != null && DxbcBytecodeInspector.HasAnimatedOperations([ctx.HdrpDecalEmissiveDraw]))
-            || (ctx.UrpDecalEmissiveDraw != null && DxbcBytecodeInspector.HasAnimatedOperations([ctx.UrpDecalEmissiveDraw]))
-            || (ctx.HdrpDistortionDraw != null && !ctx.IsHdrpDistortionOnly && DxbcBytecodeInspector.HasAnimatedOperations([ctx.HdrpDistortionDraw]));
+            || HasAnimatedOperationsCached(ctx.Operations)
+            || (ctx.HdrpDecalEmissiveDraw != null && HasAnimatedOperationsCached([ctx.HdrpDecalEmissiveDraw]))
+            || (ctx.UrpDecalEmissiveDraw != null && HasAnimatedOperationsCached([ctx.UrpDecalEmissiveDraw]))
+            || (ctx.HdrpDistortionDraw != null && !ctx.IsHdrpDistortionOnly && HasAnimatedOperationsCached([ctx.HdrpDistortionDraw]));
     }
 }

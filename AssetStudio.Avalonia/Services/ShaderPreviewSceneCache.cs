@@ -3,9 +3,11 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Shaders.Textures;
 using K4os.Compression.LZ4;
 
@@ -32,8 +34,15 @@ internal sealed class ShaderPreviewSceneCache
         maxTextureBytes: SharedMaxTextureBytes,
         maxReaderBytes: SharedMaxReaderBytes);
 
-    internal readonly record struct ReaderCacheKey(string SerializedFileName, long PathID);
-    internal readonly record struct TextureCacheKey(string SerializedFileName, long PathID, bool LinearColorSpace);
+    internal readonly record struct ReaderCacheKey(
+        string SerializedFileName,
+        long PathID,
+        ShaderPreviewBackendKind Backend = ShaderPreviewBackendKind.Direct3D11);
+    internal readonly record struct TextureCacheKey(
+        string SerializedFileName,
+        long PathID,
+        bool LinearColorSpace,
+        ShaderPreviewTextureDimension Dimension = ShaderPreviewTextureDimension.Texture2D);
 
     private readonly struct ReaderEntry(ReaderCacheKey key, ShaderPreviewReader reader, long byteSize)
     {
@@ -229,10 +238,15 @@ internal sealed class ShaderPreviewSceneCache
         public readonly Dictionary<ReaderCacheKey, LinkedListNode<ReaderEntry>> Readers = new();
         public readonly LinkedList<ReaderEntry> ReaderLru = new();
         public readonly ConcurrentDictionary<ReaderCacheKey, Lazy<ShaderPreviewReader>> InFlightReaders = new();
+        public readonly ConcurrentDictionary<(string FileKey, long PathId), byte> VulkanOnlyShaders = new();
         public readonly int MaxReaderEntries;
         public readonly long MaxReaderBytes;
         public long ReaderBytes;
         public long ReaderClearGeneration;
+        public long ReaderHits;
+        public long ReaderMisses;
+        public long ReaderInFlightCoalesced;
+        public long ReaderEvictions;
 
         public readonly object TextureLock = new();
         public readonly Dictionary<TextureCacheKey, LinkedListNode<TextureEntry>> Textures = new();
@@ -247,6 +261,10 @@ internal sealed class ShaderPreviewSceneCache
         public int RawTextureCount;
         public long TextureClearGeneration;
         public int NextLiveTexturePruneCount;
+        public long TextureHits;
+        public long TextureMisses;
+        public long TextureInFlightCoalesced;
+        public long TextureEvictions;
 
         public CacheState(int maxReaderEntries, int maxTextureEntries, long maxTextureBytes, long maxReaderBytes)
         {
@@ -323,6 +341,14 @@ internal sealed class ShaderPreviewSceneCache
     }
 
     internal long MaxReaderBytes => _state.MaxReaderBytes;
+    internal long ReaderHits => Interlocked.Read(ref _state.ReaderHits);
+    internal long ReaderMisses => Interlocked.Read(ref _state.ReaderMisses);
+    internal long ReaderInFlightCoalesced => Interlocked.Read(ref _state.ReaderInFlightCoalesced);
+    internal long ReaderEvictions => Interlocked.Read(ref _state.ReaderEvictions);
+    internal long TextureHits => Interlocked.Read(ref _state.TextureHits);
+    internal long TextureMisses => Interlocked.Read(ref _state.TextureMisses);
+    internal long TextureInFlightCoalesced => Interlocked.Read(ref _state.TextureInFlightCoalesced);
+    internal long TextureEvictions => Interlocked.Read(ref _state.TextureEvictions);
 
     internal int TextureCount
     {
@@ -416,7 +442,60 @@ internal sealed class ShaderPreviewSceneCache
         return $"{fileName}#{AssetHandle.BuildSourceHash(fileName, sourcePath)}";
     }
 
-    internal static bool TryCreateReaderKey(Shader shader, out ReaderCacheKey key)
+    internal ShaderPreviewBackendKind ResolveEffectiveBackendForKey(
+        string fileKey,
+        long pathId,
+        ShaderPreviewBackendKind requestedBackend) =>
+        _state.VulkanOnlyShaders.ContainsKey((fileKey, pathId))
+            ? ShaderPreviewBackendKind.Vulkan
+            : requestedBackend;
+
+    internal void MarkVulkanOnly(string fileKey, long pathId)
+    {
+        if (!string.IsNullOrEmpty(fileKey))
+        {
+            _state.VulkanOnlyShaders[(fileKey, pathId)] = 1;
+        }
+    }
+
+    internal void TryAddReaderAlias(ReaderCacheKey key, ShaderPreviewReader reader)
+    {
+        long generation = Volatile.Read(ref _state.ReaderClearGeneration);
+        lock (_state.ReaderLock)
+        {
+            if (Volatile.Read(ref _state.ReaderClearGeneration) != generation || _state.Readers.ContainsKey(key))
+            {
+                return;
+            }
+        }
+        StoreReader(key, reader, generation);
+    }
+
+    internal static ShaderPreviewBackendKind ResolveRequestedBackend(ShaderPreviewBackendKind? preferredBackend = null) =>
+        (preferredBackend ?? ShaderPreviewRendererFactory.Default.PreferredBackend) == ShaderPreviewBackendKind.Vulkan
+            ? ShaderPreviewBackendKind.Vulkan
+            : ShaderPreviewBackendKind.Direct3D11;
+
+    internal static ShaderPreviewBackendKind ResolveEffectiveReaderBackend(
+        Shader shader,
+        ShaderPreviewBackendKind? preferredBackend = null)
+    {
+        ArgumentNullException.ThrowIfNull(shader);
+        if (shader.platforms != null
+            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.Vulkan) >= 0
+            && (Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D11) < 0
+                || ResolveRequestedBackend(preferredBackend) == ShaderPreviewBackendKind.Vulkan))
+        {
+            return ShaderPreviewBackendKind.Vulkan;
+        }
+
+        return ShaderPreviewBackendKind.Direct3D11;
+    }
+
+    internal static bool TryCreateReaderKey(Shader shader, out ReaderCacheKey key) =>
+        TryCreateReaderKey(shader, preferredBackend: null, out key);
+
+    internal static bool TryCreateReaderKey(Shader shader, ShaderPreviewBackendKind? preferredBackend, out ReaderCacheKey key)
     {
         ArgumentNullException.ThrowIfNull(shader);
         if (shader.assetsFile == null || shader.m_PathID == 0)
@@ -432,11 +511,18 @@ internal sealed class ShaderPreviewSceneCache
             return false;
         }
 
-        key = new ReaderCacheKey(fileKey, shader.m_PathID);
+        key = new ReaderCacheKey(fileKey, shader.m_PathID, ResolveEffectiveReaderBackend(shader, preferredBackend));
         return true;
     }
 
-    internal static bool TryCreateTextureKey(Texture texture, bool linearColorSpace, out TextureCacheKey key)
+    internal static bool TryCreateTextureKey(Texture texture, bool linearColorSpace, out TextureCacheKey key) =>
+        TryCreateTextureKey(texture, linearColorSpace, InferTextureDimension(texture), out key);
+
+    internal static bool TryCreateTextureKey(
+        Texture texture,
+        bool linearColorSpace,
+        ShaderPreviewTextureDimension dimension,
+        out TextureCacheKey key)
     {
         ArgumentNullException.ThrowIfNull(texture);
         if (texture.assetsFile == null || texture.m_PathID == 0)
@@ -452,9 +538,17 @@ internal sealed class ShaderPreviewSceneCache
             return false;
         }
 
-        key = new TextureCacheKey(fileKey, texture.m_PathID, linearColorSpace);
+        key = new TextureCacheKey(fileKey, texture.m_PathID, linearColorSpace, dimension);
         return true;
     }
+
+    private static ShaderPreviewTextureDimension InferTextureDimension(Texture texture) => texture switch
+    {
+        Cubemap => ShaderPreviewTextureDimension.Cube,
+        Texture2DArray => ShaderPreviewTextureDimension.Texture2DArray,
+        Texture3D => ShaderPreviewTextureDimension.Texture3D,
+        _ => ShaderPreviewTextureDimension.Texture2D
+    };
 
     internal static string BuildTextureAssetCacheKey(TextureCacheKey key, ShaderPreviewTextureDimension dimension) =>
         $"{key.SerializedFileName}:{key.PathID}:{(int)dimension}";
@@ -470,6 +564,22 @@ internal sealed class ShaderPreviewSceneCache
 
     internal bool TryGetReader(ReaderCacheKey key, out ShaderPreviewReader? reader)
     {
+        long start = Stopwatch.GetTimestamp();
+        if (TryGetReaderCore(key, out reader))
+        {
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.Parsing,
+                Stopwatch.GetTimestamp() - start,
+                cacheHit: true);
+            return true;
+        }
+
+        Interlocked.Increment(ref _state.ReaderMisses);
+        return false;
+    }
+
+    private bool TryGetReaderCore(ReaderCacheKey key, out ShaderPreviewReader? reader)
+    {
         lock (_state.ReaderLock)
         {
             if (_state.Readers.TryGetValue(key, out var node))
@@ -483,6 +593,7 @@ internal sealed class ShaderPreviewSceneCache
                     node.Value = new ReaderEntry(key, reader, currentBytes);
                     EvictReadersToBudgetLocked(keepNode: node);
                 }
+                Interlocked.Increment(ref _state.ReaderHits);
                 return true;
             }
         }
@@ -491,59 +602,99 @@ internal sealed class ShaderPreviewSceneCache
         return false;
     }
 
-    internal static ShaderPreviewReader ReadForPreview(Shader shader)
+    internal static ShaderPreviewReader ReadForPreview(Shader shader) =>
+        ReadForPreview(shader, ResolveEffectiveReaderBackend(shader));
+
+    internal static ShaderPreviewReader ReadForPreview(Shader shader, ShaderPreviewBackendKind backend)
     {
-        if (shader.platforms != null && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.Vulkan) >= 0 &&
-            (Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D11) < 0 ||
-             ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.Vulkan))
+        ArgumentNullException.ThrowIfNull(shader);
+        if (shader.platforms != null
+            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.Vulkan) >= 0
+            && (Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D11) < 0
+                || backend == ShaderPreviewBackendKind.Vulkan))
+        {
             return ShaderPreviewReader.ReadVulkan(shader);
+        }
+
         return ShaderPreviewReader.Read(shader);
     }
 
-    internal ShaderPreviewReader GetOrAddReader(Shader shader)
+    internal ShaderPreviewReader GetOrAddReader(Shader shader) =>
+        GetOrAddReader(shader, preferredBackend: null);
+
+    internal ShaderPreviewReader GetOrAddReader(Shader shader, ShaderPreviewBackendKind? preferredBackend)
     {
         ArgumentNullException.ThrowIfNull(shader);
-        if (!TryCreateReaderKey(shader, out var key))
+        var effectiveBackend = ResolveEffectiveReaderBackend(shader, preferredBackend);
+        if (!TryCreateReaderKey(shader, effectiveBackend, out var key))
         {
-            return ReadForPreview(shader);
+            return ReadForPreview(shader, effectiveBackend);
         }
 
-        return GetOrAddReader(key, () => ReadForPreview(shader));
+        return GetOrAddReader(key, () => ReadForPreview(shader, effectiveBackend));
     }
 
     internal ShaderPreviewReader GetOrAddReader(ReaderCacheKey key, Func<ShaderPreviewReader> factory)
     {
         ArgumentNullException.ThrowIfNull(factory);
+        long start = Stopwatch.GetTimestamp();
 
-        if (TryGetReader(key, out var cached) && cached != null)
+        if (TryGetReaderCore(key, out var cached) && cached != null)
         {
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.Parsing,
+                Stopwatch.GetTimestamp() - start,
+                cacheHit: true);
             return cached;
         }
 
         long generation = Volatile.Read(ref _state.ReaderClearGeneration);
         var createdLazy = new Lazy<ShaderPreviewReader>(factory, LazyThreadSafetyMode.ExecutionAndPublication);
         var activeLazy = _state.InFlightReaders.GetOrAdd(key, createdLazy);
+        bool isOwner = ReferenceEquals(activeLazy, createdLazy);
+        if (isOwner)
+        {
+            Interlocked.Increment(ref _state.ReaderMisses);
+        }
+        else
+        {
+            Interlocked.Increment(ref _state.ReaderInFlightCoalesced);
+        }
 
         try
         {
             var reader = activeLazy.Value;
-            if (ReferenceEquals(activeLazy, createdLazy))
+            if (isOwner)
             {
                 StoreReader(key, reader, generation);
             }
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.Parsing,
+                Stopwatch.GetTimestamp() - start,
+                cacheHit: false,
+                coalesced: !isOwner);
             return reader;
         }
         finally
         {
-            if (ReferenceEquals(activeLazy, createdLazy))
+            if (isOwner)
             {
                 _state.InFlightReaders.TryRemove(new KeyValuePair<ReaderCacheKey, Lazy<ShaderPreviewReader>>(key, createdLazy));
             }
         }
     }
 
-    internal bool TryGetTexture(TextureCacheKey key, out ShaderPreviewTexture? texture) =>
-        TryGetTextureCore(key, requiredDimension: null, expectedSrgb: null, out texture);
+    internal bool TryGetTexture(TextureCacheKey key, out ShaderPreviewTexture? texture)
+    {
+        if (TryGetTextureCore(key, requiredDimension: null, expectedSrgb: null, out texture))
+        {
+            Interlocked.Increment(ref _state.TextureHits);
+            return true;
+        }
+
+        Interlocked.Increment(ref _state.TextureMisses);
+        return false;
+    }
 
     private bool TryGetGpuResidentStub(
         TextureCacheKey key,
@@ -559,35 +710,37 @@ internal sealed class ShaderPreviewSceneCache
         }
 
         bool srgb = expectedSrgb ?? key.LinearColorSpace;
-        if (requiredDimension.HasValue)
+        ShaderPreviewTextureDimension targetDim = requiredDimension ?? key.Dimension;
+        string assetCacheKey = BuildTextureAssetCacheKey(key, targetDim);
+        var candidate = lookup(assetCacheKey, srgb, targetDim);
+        if (candidate != null
+            && candidate.IsGpuResidentStub
+            && candidate.Dimension == targetDim
+            && candidate.Srgb == srgb)
         {
-            string assetCacheKey = BuildTextureAssetCacheKey(key, requiredDimension.Value);
-            var candidate = lookup(assetCacheKey, srgb, requiredDimension.Value);
-            if (candidate != null
-                && candidate.IsGpuResidentStub
-                && candidate.Dimension == requiredDimension.Value
-                && candidate.Srgb == srgb)
-            {
-                stub = candidate;
-                return true;
-            }
-
-            stub = null;
-            return false;
+            stub = candidate;
+            return true;
         }
 
-        for (int i = 0; i < StubProbeDimensions.Length; i++)
+        if (!requiredDimension.HasValue)
         {
-            var dim = StubProbeDimensions[i];
-            string assetCacheKey = BuildTextureAssetCacheKey(key, dim);
-            var candidate = lookup(assetCacheKey, srgb, dim);
-            if (candidate != null
-                && candidate.IsGpuResidentStub
-                && candidate.Dimension == dim
-                && candidate.Srgb == srgb)
+            for (int i = 0; i < StubProbeDimensions.Length; i++)
             {
-                stub = candidate;
-                return true;
+                var dim = StubProbeDimensions[i];
+                if (dim == targetDim)
+                {
+                    continue;
+                }
+                string probeAssetKey = BuildTextureAssetCacheKey(key, dim);
+                var probeCandidate = lookup(probeAssetKey, srgb, dim);
+                if (probeCandidate != null
+                    && probeCandidate.IsGpuResidentStub
+                    && probeCandidate.Dimension == dim
+                    && probeCandidate.Srgb == srgb)
+                {
+                    stub = probeCandidate;
+                    return true;
+                }
             }
         }
 
@@ -616,7 +769,8 @@ internal sealed class ShaderPreviewSceneCache
             {
                 if (weakRef.TryGetTarget(out var live) && live.Pixels.Length > 0)
                 {
-                    if (!requiredDimension.HasValue || live.Dimension == requiredDimension.Value)
+                    if ((!requiredDimension.HasValue || live.Dimension == requiredDimension.Value)
+                        && (!expectedSrgb.HasValue || live.Srgb == expectedSrgb.Value))
                     {
                         if (_state.Textures.TryGetValue(key, out var liveNode))
                         {
@@ -635,7 +789,8 @@ internal sealed class ShaderPreviewSceneCache
 
             if (_state.Textures.TryGetValue(key, out var node))
             {
-                if (requiredDimension.HasValue && node.Value.Dimension != requiredDimension.Value)
+                if ((requiredDimension.HasValue && node.Value.Dimension != requiredDimension.Value)
+                    || (expectedSrgb.HasValue && node.Value.Srgb != expectedSrgb.Value))
                 {
                     texture = null;
                     return false;
@@ -682,17 +837,12 @@ internal sealed class ShaderPreviewSceneCache
         ShaderPreviewService.ValidateTextureDimension(asset, dimension);
 
         bool effectiveLinear = linearColorSpace && IsSrgbAuthoredTexture(asset);
-        if (!TryCreateTextureKey(asset, effectiveLinear, out var key))
+        if (!TryCreateTextureKey(asset, effectiveLinear, dimension, out var key))
         {
             return ShaderTextureDecoder.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey: null, allowDirectMobileCompressed: true);
         }
 
         bool expectedSrgb = ShaderPreviewService.ComputeExpectedTextureSrgb(asset, effectiveLinear);
-        if (TryGetTextureCore(key, dimension, expectedSrgb, out var cached) && cached != null)
-        {
-            return cached;
-        }
-
         string assetCacheKey = BuildTextureAssetCacheKey(key, dimension);
         var decoded = GetOrAddTextureCore(
             key,
@@ -718,17 +868,27 @@ internal sealed class ShaderPreviewSceneCache
     {
         if (TryGetTextureCore(key, requiredDimension, expectedSrgb, out var cached) && cached != null)
         {
+            Interlocked.Increment(ref _state.TextureHits);
             return cached;
         }
 
         long generation = Volatile.Read(ref _state.TextureClearGeneration);
         var createdLazy = new Lazy<ShaderPreviewTexture>(factory, LazyThreadSafetyMode.ExecutionAndPublication);
         var activeLazy = _state.InFlightTextures.GetOrAdd(key, createdLazy);
+        bool isOwner = ReferenceEquals(activeLazy, createdLazy);
+        if (isOwner)
+        {
+            Interlocked.Increment(ref _state.TextureMisses);
+        }
+        else
+        {
+            Interlocked.Increment(ref _state.TextureInFlightCoalesced);
+        }
 
         try
         {
             var texture = activeLazy.Value;
-            if (ReferenceEquals(activeLazy, createdLazy))
+            if (isOwner)
             {
                 StoreTexture(key, texture, generation);
             }
@@ -736,7 +896,7 @@ internal sealed class ShaderPreviewSceneCache
         }
         finally
         {
-            if (ReferenceEquals(activeLazy, createdLazy))
+            if (isOwner)
             {
                 _state.InFlightTextures.TryRemove(new KeyValuePair<TextureCacheKey, Lazy<ShaderPreviewTexture>>(key, createdLazy));
             }
@@ -755,6 +915,7 @@ internal sealed class ShaderPreviewSceneCache
             _state.ReaderBytes = 0;
         }
         _state.InFlightReaders.Clear();
+        _state.VulkanOnlyShaders.Clear();
 
         lock (_state.TextureLock)
         {
@@ -811,6 +972,7 @@ internal sealed class ShaderPreviewSceneCache
                 _state.ReaderBytes = Math.Max(0L, _state.ReaderBytes - entryBytes);
                 reclaimedBytes = SaturatingAdd(reclaimedBytes, entryBytes);
                 evictedCount++;
+                Interlocked.Increment(ref _state.ReaderEvictions);
             }
 
             if (clamped <= 0.0)
@@ -833,6 +995,7 @@ internal sealed class ShaderPreviewSceneCache
                 RemoveTextureEntryStatsLocked(oldest.Value);
                 reclaimedBytes = SaturatingAdd(reclaimedBytes, entryBytes);
                 evictedCount++;
+                Interlocked.Increment(ref _state.TextureEvictions);
             }
 
             if (clamped <= 0.0)
@@ -897,6 +1060,7 @@ internal sealed class ShaderPreviewSceneCache
                     _state.ReaderLru.Remove(prior);
                     _state.Readers.Remove(prior.Value.Key);
                     _state.ReaderBytes -= prior.Value.ByteSize;
+                    Interlocked.Increment(ref _state.ReaderEvictions);
                     continue;
                 }
                 break;
@@ -905,6 +1069,7 @@ internal sealed class ShaderPreviewSceneCache
             _state.ReaderLru.RemoveLast();
             _state.Readers.Remove(oldest.Value.Key);
             _state.ReaderBytes -= oldest.Value.ByteSize;
+            Interlocked.Increment(ref _state.ReaderEvictions);
         }
     }
 
@@ -1107,6 +1272,7 @@ internal sealed class ShaderPreviewSceneCache
                 _state.TextureLru.RemoveLast();
                 _state.Textures.Remove(oldest.Value.Key);
                 RemoveTextureEntryStatsLocked(oldest.Value);
+                Interlocked.Increment(ref _state.TextureEvictions);
             }
         }
     }

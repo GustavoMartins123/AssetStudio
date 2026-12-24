@@ -18,9 +18,18 @@ internal static class VariantPairMatcher
 {
     private const int MaxVertexMatchesPerBucket = 4;
 
+    private sealed class StandardRelaxedPassCache
+    {
+        public readonly ConcurrentDictionary<(IntPtr MethodPtr, string DesiredKey, string? AllowedKey), HashSet<string>> StaticPredicateChoices = new();
+        public readonly ConditionalWeakTable<object, ConcurrentDictionary<(IntPtr MethodPtr, string DesiredKey, string? AllowedKey), HashSet<string>>> TargetPredicateChoices = new();
+    }
+
     // Only keyword selection is shared. Render state and compatibility depend on each material.
     private static readonly ConditionalWeakTable<ShaderPreviewReader,
         ConditionalWeakTable<ShaderPreviewPassDefinition, ConcurrentDictionary<(string, string?), HashSet<string>>>> UniversalFirstChoices = new();
+
+    private static readonly ConditionalWeakTable<ShaderPreviewReader,
+        ConditionalWeakTable<ShaderPreviewPassDefinition, StandardRelaxedPassCache>> StandardRelaxedFirstChoices = new();
 
     internal readonly struct RankedVariantPair(int cost, int count, int pixelIndex, int vertexIndex)
     {
@@ -67,10 +76,7 @@ internal static class VariantPairMatcher
         if (first == null && TryFindBestPair(index, baseVertexCost, vertexPresentCost, basePixelCost, pixelPresentCost, tieBreakByLength: true, out var bestPair))
         {
             var bestSet = index.MaterializeUnion(bestPair.PixelIndex, bestPair.VertexIndex);
-            if (choices.Count < 256)
-            {
-                choices.TryAdd(key, bestSet);
-            }
+            choices.TryAdd(key, bestSet);
             if (TryPrepare(bestSet) is { } preparedBest)
             {
                 return preparedBest;
@@ -81,7 +87,7 @@ internal static class VariantPairMatcher
         var rankedPairs = RankCandidatePairs(
             index, baseVertexCost, vertexPresentCost, basePixelCost, pixelPresentCost,
             tieBreakByLength: true);
-        if (first == null && rankedPairs.Count > 0 && choices.Count < 256)
+        if (first == null && rankedPairs.Count > 0)
         {
             choices.TryAdd(key, index.MaterializeUnion(rankedPairs[0].PixelIndex, rankedPairs[0].VertexIndex));
         }
@@ -170,6 +176,41 @@ internal static class VariantPairMatcher
             return initialFallback ?? reader.PreparePass(subShader, pass, desiredKeywords, values);
         }
 
+        var standardCache = StandardRelaxedFirstChoices.GetOrCreateValue(reader).GetOrCreateValue(pass);
+        var (desiredKey, allowedKey) = BuildFilteredKeywordCacheKey(index, desiredKeywords, allowedRuntimeKeywords);
+        var predicateDict = GetStandardPredicateDictionary(standardCache, isPassCompatible);
+        var predicateMethodPtr = isPassCompatible == null ? IntPtr.Zero : isPassCompatible.Method.MethodHandle.Value;
+        var memoKey = (predicateMethodPtr, desiredKey, allowedKey);
+
+        Exception? lastError = null;
+        LegacyShaderPreviewPass? compiledFallback = initialFallback;
+        if (predicateDict.TryGetValue(memoKey, out var cachedChoice))
+        {
+            try
+            {
+                var cachedPrepared = reader.PreparePass(subShader, pass, cachedChoice, values);
+                if (isPassCompatible == null || isPassCompatible(cachedPrepared))
+                {
+                    return cachedPrepared;
+                }
+                compiledFallback ??= cachedPrepared;
+            }
+            catch (InvalidDataException ex) when (ShaderPreviewReader.IsFatalProgramBlobException(ex))
+            {
+                throw new NotSupportedException(
+                    $"Pass '{pass.DisplayName}' cannot decode its D3D11 program blob. {ex.Message}",
+                    ex);
+            }
+            catch (NotSupportedException ex)
+            {
+                lastError = ex;
+            }
+            catch (InvalidDataException ex)
+            {
+                lastError = ex;
+            }
+        }
+
         int k = index.Keywords.Length;
         Span<int> vertexPresentCost = k <= 256 ? stackalloc int[k] : new int[k];
         Span<int> pixelPresentCost = k <= 256 ? stackalloc int[k] : new int[k];
@@ -178,8 +219,6 @@ internal static class VariantPairMatcher
             vertexPresentCost, pixelPresentCost,
             out int baseVertexCost, out int basePixelCost);
 
-        Exception? lastError = null;
-        LegacyShaderPreviewPass? compiledFallback = initialFallback;
         int excludeP = -1;
         int excludeV = -1;
 
@@ -193,6 +232,7 @@ internal static class VariantPairMatcher
                 var prepared = reader.PreparePass(subShader, pass, bestSet, values);
                 if (isPassCompatible == null || isPassCompatible(prepared))
                 {
+                    predicateDict[memoKey] = bestSet;
                     return prepared;
                 }
                 compiledFallback ??= prepared;
@@ -226,6 +266,7 @@ internal static class VariantPairMatcher
                 var prepared = reader.PreparePass(subShader, pass, candidateSet, values);
                 if (isPassCompatible == null || isPassCompatible(prepared))
                 {
+                    predicateDict[memoKey] = candidateSet;
                     return prepared;
                 }
                 compiledFallback ??= prepared;
@@ -780,6 +821,18 @@ internal static class VariantPairMatcher
         }
 
         return pairs;
+    }
+
+    private static ConcurrentDictionary<(IntPtr MethodPtr, string DesiredKey, string? AllowedKey), HashSet<string>> GetStandardPredicateDictionary(
+        StandardRelaxedPassCache cache,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible)
+    {
+        if (isPassCompatible == null || isPassCompatible.Target == null)
+        {
+            return cache.StaticPredicateChoices;
+        }
+
+        return cache.TargetPredicateChoices.GetOrCreateValue(isPassCompatible.Target);
     }
 
     private static (string, string?) BuildFilteredKeywordCacheKey(

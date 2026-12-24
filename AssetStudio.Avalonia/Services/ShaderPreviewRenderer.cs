@@ -46,7 +46,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
     private const int ParticleCount = 8;
     private static readonly uint[] ParticleIndices = BuildParticleIndices();
 
-    private readonly ShaderPreviewScene _scene;
+    private ShaderPreviewScene _scene;
     private readonly IShaderPreviewDevice _device;
     private readonly int _frameSize;
     private readonly BuiltInLightingPreview? _lighting;
@@ -203,6 +203,297 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 
     public string BackendName => _device.BackendName;
     public ShaderPreviewBackendKind BackendKind => _device.BackendKind;
+
+    internal bool TryUpdateSceneInPlace(ShaderPreviewScene nextScene)
+    {
+        ArgumentNullException.ThrowIfNull(nextScene);
+        if (_disposed)
+        {
+            return false;
+        }
+
+        if (!CanUpdateSceneInPlace(_scene, nextScene))
+        {
+            return false;
+        }
+
+        List<string>? texturesToRemove = null;
+        foreach (var (name, _) in _textures)
+        {
+            if (_scene.CameraTextures.Contains(name) || ImageEffectPreview.ProvidesTexture(_scene.ImageEffect, name))
+            {
+                continue;
+            }
+            if (!nextScene.Textures.TryGetValue(name, out var newTex))
+            {
+                (texturesToRemove ??= new List<string>()).Add(name);
+            }
+            else if (!_scene.Textures.TryGetValue(name, out var oldTex) || !AreTexturesEquivalent(oldTex, newTex))
+            {
+                (texturesToRemove ??= new List<string>()).Add(name);
+            }
+        }
+
+        if (texturesToRemove != null)
+        {
+            using (_device.EnterContextScope())
+            {
+                _device.ClearBindings();
+                for (int i = 0; i < texturesToRemove.Count; i++)
+                {
+                    string name = texturesToRemove[i];
+                    if (_textures.Remove(name, out var gpu))
+                    {
+                        if (gpu.Image.IsValid) _device.DestroyTexture(gpu.Image);
+                        if (gpu.Sampler.IsValid) _device.DestroySampler(gpu.Sampler);
+                    }
+                }
+            }
+        }
+
+        _scene = nextScene;
+        return true;
+    }
+
+    private static bool CanUpdateSceneInPlace(ShaderPreviewScene current, ShaderPreviewScene next)
+    {
+        if (current.Geometry != next.Geometry
+            || current.OutputSizeOverride != next.OutputSizeOverride
+            || current.DepthBlitSamples != next.DepthBlitSamples
+            || current.UniversalPipeline != next.UniversalPipeline
+            || current.PipelineKind != next.PipelineKind
+            || current.LinearColorSpace != next.LinearColorSpace
+            || current.FlatUvBake != next.FlatUvBake
+            || current.ImageEffect != next.ImageEffect
+            || current.StereoLayout != next.StereoLayout
+            || current.LightingPass != next.LightingPass
+            || current.SerializedShader != next.SerializedShader
+            || current.AmbientLinear != next.AmbientLinear
+            || !Equals(current.HdrpLitPreview, next.HdrpLitPreview)
+            || !AreListsEqual(current.Lights, next.Lights)
+            || !ReferenceEquals(current.TerrainMesh, next.TerrainMesh)
+            || !AreSetsEqual(current.CameraTextures, next.CameraTextures))
+        {
+            return false;
+        }
+
+        if (current.Operations.Count != next.Operations.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < current.Operations.Count; i++)
+        {
+            var left = current.Operations[i];
+            var right = next.Operations[i];
+            if (left.GetType() != right.GetType())
+            {
+                return false;
+            }
+
+            switch (left)
+            {
+                case ShaderPreviewDraw ld when right is ShaderPreviewDraw rd:
+                    if (!ArePassesEquivalent(ld.Pass, rd.Pass)
+                        || ld.Geometry != rd.Geometry
+                        || ld.PointPass != rd.PointPass
+                        || ld.ProceduralVertexCount != rd.ProceduralVertexCount
+                        || ld.SkyboxSide != rd.SkyboxSide
+                        || ld.VertexColor != rd.VertexColor
+                        || !Equals(ld.Output, rd.Output)
+                        || !AreListsEqual(ld.AdditionalOutputs, rd.AdditionalOutputs)
+                        || ld.UseSceneDepthForOutput != rd.UseSceneDepthForOutput
+                        || !Equals(ld.Viewport, rd.Viewport)
+                        || !AreListsEqual(ld.ColorTargetBlends, rd.ColorTargetBlends)
+                        || !AreStringMapsEqual(ld.TextureSources, rd.TextureSources)
+                        || !AreMapsEqual(ld.ComputeBuffers, rd.ComputeBuffers)
+                        || !AreMapsEqual(ld.Inputs, rd.Inputs))
+                    {
+                        return false;
+                    }
+                    break;
+                case ShaderPreviewGrab lg when right is ShaderPreviewGrab rg:
+                    if (!string.Equals(lg.TextureName, rg.TextureName, StringComparison.Ordinal) || lg.Once != rg.Once)
+                    {
+                        return false;
+                    }
+                    break;
+                case ShaderPreviewCopyMip lc when right is ShaderPreviewCopyMip rc:
+                    if (!Equals(lc.Source, rc.Source) || !Equals(lc.Destination, rc.Destination) || lc.Mip != rc.Mip)
+                    {
+                        return false;
+                    }
+                    break;
+                case ShaderPreviewPresentSlice lp when right is ShaderPreviewPresentSlice rp:
+                    if (!Equals(lp.Source, rp.Source) || lp.Slice != rp.Slice)
+                    {
+                        return false;
+                    }
+                    break;
+                case ShaderPreviewDispatch ldsp when right is ShaderPreviewDispatch rdsp:
+                    if (!Equals(ldsp.Kernel, rdsp.Kernel)
+                        || ldsp.Width != rdsp.Width
+                        || ldsp.Height != rdsp.Height
+                        || ldsp.Depth != rdsp.Depth
+                        || ldsp.ClearOutputs != rdsp.ClearOutputs
+                        || !AreStringMapsEqual(ldsp.TextureSources, rdsp.TextureSources)
+                        || !AreMapsEqual(ldsp.ComputeBuffers, rdsp.ComputeBuffers)
+                        || !AreMapsEqual(ldsp.TextureOutputs, rdsp.TextureOutputs))
+                    {
+                        return false;
+                    }
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ArePassesEquivalent(LegacyShaderPreviewPass left, LegacyShaderPreviewPass right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+        return left.State == right.State
+            && AreStagesEquivalent(left.Vertex, right.Vertex)
+            && AreStagesEquivalent(left.Fragment, right.Fragment)
+            && AreStagesEquivalent(left.Geometry, right.Geometry)
+            && AreStagesEquivalent(left.Hull, right.Hull)
+            && AreStagesEquivalent(left.Domain, right.Domain);
+    }
+
+    private static bool AreStagesEquivalent(ShaderPreviewStage? left, ShaderPreviewStage? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+        if (left == null || right == null)
+        {
+            return false;
+        }
+        return ReferenceEquals(left.Bytecode, right.Bytecode)
+            && string.Equals(left.EntryPoint, right.EntryPoint, StringComparison.Ordinal)
+            && Equals(left.SharedTextures, right.SharedTextures)
+            && left.Buffers.AsSpan().SequenceEqual(right.Buffers)
+            && left.Textures.AsSpan().SequenceEqual(right.Textures)
+            && left.StructuredBuffers.AsSpan().SequenceEqual(right.StructuredBuffers)
+            && left.InlineSamplers.AsSpan().SequenceEqual(right.InlineSamplers)
+            && left.SpecializationConstants.AsSpan().SequenceEqual(right.SpecializationConstants);
+    }
+
+    private static bool AreTexturesEquivalent(ShaderPreviewTexture left, ShaderPreviewTexture right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+        return ReferenceEquals(left.Pixels, right.Pixels)
+            && left.Width == right.Width
+            && left.Height == right.Height
+            && left.MipCount == right.MipCount
+            && left.Format == right.Format
+            && left.BytesPerBlock == right.BytesPerBlock
+            && left.BlockCompressed == right.BlockCompressed
+            && left.Srgb == right.Srgb
+            && left.Filter == right.Filter
+            && left.Wrap == right.Wrap
+            && left.EffectiveWrapV == right.EffectiveWrapV
+            && left.EffectiveWrapW == right.EffectiveWrapW
+            && left.Anisotropy == right.Anisotropy
+            && left.MipBias.Equals(right.MipBias)
+            && left.Comparison == right.Comparison
+            && left.ArraySize == right.ArraySize
+            && left.VolumeDepth == right.VolumeDepth
+            && left.Dimension == right.Dimension
+            && left.LogicalPixelByteLength == right.LogicalPixelByteLength
+            && string.Equals(left.AssetCacheKey, right.AssetCacheKey, StringComparison.Ordinal);
+    }
+
+    private static bool AreSetsEqual(IReadOnlySet<string> left, IReadOnlySet<string> right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+        foreach (string item in left)
+        {
+            if (!right.Contains(item))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool AreListsEqual<T>(IReadOnlyList<T>? left, IReadOnlyList<T>? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+        if (left == null || right == null || left.Count != right.Count)
+        {
+            return false;
+        }
+        var comparer = EqualityComparer<T>.Default;
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (!comparer.Equals(left[i], right[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool AreStringMapsEqual(IReadOnlyDictionary<string, string>? left, IReadOnlyDictionary<string, string>? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+        if (left == null || right == null || left.Count != right.Count)
+        {
+            return false;
+        }
+        foreach (var (k, v) in left)
+        {
+            if (!right.TryGetValue(k, out var rv) || !string.Equals(v, rv, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool AreMapsEqual<TValue>(IReadOnlyDictionary<string, TValue>? left, IReadOnlyDictionary<string, TValue>? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+        if (left == null || right == null || left.Count != right.Count)
+        {
+            return false;
+        }
+        var comparer = EqualityComparer<TValue>.Default;
+        foreach (var (k, v) in left)
+        {
+            if (!right.TryGetValue(k, out var rv) || !comparer.Equals(v, rv))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     public ShaderPreviewFrame Render(ShaderPreviewCamera camera, CancellationToken token, float time = 0,
         float deltaTime = 0, bool resetMotionHistory = false)

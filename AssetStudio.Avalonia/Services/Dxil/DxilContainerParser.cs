@@ -215,14 +215,14 @@ internal static class DxilContainerParser
         }
         var data = containerBytes[..(int)totalSize];
         uint chunkCount = ReadUInt(data, 28);
-        if (chunkCount == 0 || chunkCount > 64 || 32 + chunkCount * 4 > (uint)data.Length)
+        if (chunkCount == 0 || 32UL + (ulong)chunkCount * 4UL > (ulong)data.Length)
         {
             return false;
         }
         for (int i = 0; i < chunkCount; i++)
         {
             uint offset = ReadUInt(data, 32 + i * 4);
-            if (offset < 32 + chunkCount * 4 || offset > (uint)data.Length - 8)
+            if (offset < 32UL + (ulong)chunkCount * 4UL || offset > (uint)data.Length - 8)
             {
                 return false;
             }

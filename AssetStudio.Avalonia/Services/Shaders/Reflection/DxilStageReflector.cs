@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.Dxil;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services.Shaders.Reflection;
@@ -20,12 +21,19 @@ internal static class DxilStageReflector
         && DxilContainerParser.TryPeekProgramHeader(bytecode, out _);
 
     internal static DxilReflectionInfo ReflectDxilStage(ReadOnlySpan<byte> dxilBytecode) =>
-        DxilProgramParser.Reflect(dxilBytecode);
+        VulkanShaderArtifactCache.GetOrParseDxil(
+            ShaderArtifactShareHub.Default,
+            dxilBytecode,
+            allowNonRasterStages: false).Reflection;
 
     internal static ShaderPreviewStage BuildDxilPreviewStage(byte[] dxilBytecode)
     {
         ArgumentNullException.ThrowIfNull(dxilBytecode);
-        var reflection = DxilProgramParser.Reflect(dxilBytecode);
+        var reflection = VulkanShaderArtifactCache.GetOrParseDxil(
+            ShaderArtifactShareHub.Default,
+            dxilBytecode,
+            allowNonRasterStages: false,
+            ShaderContentDigest.Compute(dxilBytecode)).Reflection;
         return reflection.ToShaderPreviewStage(dxilBytecode, "main");
     }
 
@@ -39,12 +47,20 @@ internal static class DxilStageReflector
     {
         ArgumentNullException.ThrowIfNull(vertexDxil);
         ArgumentNullException.ThrowIfNull(fragmentDxil);
-        var vsProgram = DxilProgramParser.Parse(vertexDxil);
+        var vsProgram = VulkanShaderArtifactCache.GetOrParseDxil(
+            ShaderArtifactShareHub.Default,
+            vertexDxil,
+            allowNonRasterStages: false,
+            ShaderContentDigest.Compute(vertexDxil)).Program;
         if (vsProgram.Reflection.Stage != DxbcShaderStage.Vertex)
         {
             throw new InvalidDataException($"Expected DXIL Vertex stage for pass '{passName}', got {vsProgram.Reflection.Stage}.");
         }
-        var psProgram = DxilProgramParser.Parse(fragmentDxil);
+        var psProgram = VulkanShaderArtifactCache.GetOrParseDxil(
+            ShaderArtifactShareHub.Default,
+            fragmentDxil,
+            allowNonRasterStages: false,
+            ShaderContentDigest.Compute(fragmentDxil)).Program;
         if (psProgram.Reflection.Stage != DxbcShaderStage.Pixel)
         {
             throw new InvalidDataException($"Expected DXIL Pixel stage for pass '{passName}', got {psProgram.Reflection.Stage}.");
@@ -62,7 +78,11 @@ internal static class DxilStageReflector
     internal static ShaderPreviewComputeKernel PrepareDxilComputeKernel(string shaderName, string kernelName, byte[] computeDxil)
     {
         ArgumentNullException.ThrowIfNull(computeDxil);
-        var csProgram = DxilProgramParser.Parse(computeDxil);
+        var csProgram = VulkanShaderArtifactCache.GetOrParseDxil(
+            ShaderArtifactShareHub.Default,
+            computeDxil,
+            allowNonRasterStages: false,
+            ShaderContentDigest.Compute(computeDxil)).Program;
         if (csProgram.Reflection.Stage != DxbcShaderStage.Compute)
         {
             throw new InvalidDataException($"Expected DXIL Compute stage for kernel '{shaderName}/{kernelName}', got {csProgram.Reflection.Stage}.");
@@ -94,7 +114,11 @@ internal static class DxilStageReflector
     {
         if (extracted.Format == ShaderIrFormat.Dxil)
         {
-            var program = DxilProgramParser.Parse(extracted.Payload);
+            var program = VulkanShaderArtifactCache.GetOrParseDxil(
+                ShaderArtifactShareHub.Default,
+                extracted.Payload,
+                allowNonRasterStages: false,
+                ShaderContentDigest.Compute(extracted.Payload)).Program;
             if (program.Reflection.Stage != (DxbcShaderStage)expectedStage)
             {
                 throw new InvalidDataException($"D3D12 DXIL stage ({program.Reflection.Stage}) does not match expected {expectedStage}.");

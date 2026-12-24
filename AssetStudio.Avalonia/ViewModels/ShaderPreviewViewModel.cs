@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Preview.Pipeline;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 
 namespace AssetStudio.Avalonia.ViewModels;
 
@@ -72,6 +73,9 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
     private string? _status, _error, _passDetails, _backendName;
     private ShaderPreviewBackendKind? _backendKind;
     private MaterialLivePreviewOverride? _pendingLiveMaterialOverride;
+    private long _liveOverrideVersion;
+    private long _patchedSceneVersion;
+    private long _appliedLiveOverrideVersion;
     private int _disposed;
 
     internal ShaderPreviewViewModel(
@@ -204,6 +208,9 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         _prepare = prepare;
         _baseScene = null;
         _pendingLiveMaterialOverride = null;
+        _liveOverrideVersion = 0;
+        _patchedSceneVersion = 0;
+        _appliedLiveOverrideVersion = 0;
         _camera = ShaderPreviewCamera.Default;
         IsActive = true;
         QueueFrame();
@@ -270,6 +277,9 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         var initialScene = _scene;
         var initialBaseScene = _baseScene;
         var pendingOverride = _pendingLiveMaterialOverride;
+        long capturedOverrideVersion = _liveOverrideVersion;
+        bool sceneAlreadyPatched = _patchedSceneVersion == capturedOverrideVersion && initialScene != null;
+        bool needsOverrideApply = capturedOverrideVersion != _appliedLiveOverrideVersion;
         var rendererFactory = _rendererFactory;
         var capturedPoolRef = _ownedPoolRef is { } owned && owned.TryAddRef() ? owned : null;
         var renderer = _renderer;
@@ -303,20 +313,42 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                     token.ThrowIfCancellationRequested();
 
                     localBaseScene ??= scene;
-                    renderer ??= rendererFactory.Create(scene);
-                    if (pendingOverride != null)
+                    if (!sceneAlreadyPatched && (needsOverrideApply || (renderer == null && pendingOverride != null)))
                     {
-                        if (renderer.BackendKind != ShaderPreviewBackendKind.Direct3D11 && scene.HdrpLitPreview == null)
+                        if (pendingOverride != null)
+                        {
+                            if (renderer != null && renderer.BackendKind != ShaderPreviewBackendKind.Direct3D11 && localBaseScene.HdrpLitPreview == null)
+                            {
+                                throw new InvalidOperationException(
+                                    "DXBC live material preview requires the Direct3D11 backend.");
+                            }
+                            scene = ShaderPreviewLiveMaterialPatch.Apply(localBaseScene, pendingOverride);
+                        }
+                        else
+                        {
+                            scene = localBaseScene;
+                        }
+                    }
+
+                    if (renderer == null)
+                    {
+                        renderer = rendererFactory.Create(scene);
+                        if (pendingOverride != null && renderer.BackendKind != ShaderPreviewBackendKind.Direct3D11 && localBaseScene.HdrpLitPreview == null)
                         {
                             throw new InvalidOperationException(
                                 "DXBC live material preview requires the Direct3D11 backend.");
                         }
-
-                        scene = ShaderPreviewLiveMaterialPatch.Apply(localBaseScene, pendingOverride);
-                        renderer.Dispose();
-                        renderer = null;
-                        token.ThrowIfCancellationRequested();
-                        renderer = rendererFactory.Create(scene);
+                    }
+                    else if (needsOverrideApply)
+                    {
+                        if (renderer is not ShaderPreviewRenderer previewRenderer || !previewRenderer.TryUpdateSceneInPlace(scene))
+                        {
+                            renderer.Dispose();
+                            renderer = null;
+                            token.ThrowIfCancellationRequested();
+                            ShaderArtifactShareHub.Default.Telemetry.RecordRecompile();
+                            renderer = rendererFactory.Create(scene);
+                        }
                     }
 
                     return renderer.Render(camera, token, time, deltaTime, resetMotionHistory);
@@ -417,6 +449,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                         bool first = _scene == null;
                         _baseScene ??= localBaseScene;
                         _scene = scene;
+                        _appliedLiveOverrideVersion = capturedOverrideVersion;
                         if (first)
                         {
                             _isAnimated = scene!.IsAnimated;
@@ -493,21 +526,21 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
             return false;
         }
 
+        if (_scene != null && _backendKind != ShaderPreviewBackendKind.Direct3D11 && _scene.HdrpLitPreview == null)
+        {
+            return false;
+        }
+
         _pendingLiveMaterialOverride = liveOverride;
+        _liveOverrideVersion++;
         if (_scene == null)
         {
             QueueFrame();
             return true;
         }
 
-        if (_backendKind != ShaderPreviewBackendKind.Direct3D11 && _scene.HdrpLitPreview == null)
-        {
-            return false;
-        }
-
         _scene = ShaderPreviewLiveMaterialPatch.Apply(_baseScene ?? _scene, liveOverride);
-        _renderer?.Dispose();
-        _renderer = null;
+        _patchedSceneVersion = _liveOverrideVersion;
         QueueFrame();
         return true;
     }
@@ -520,9 +553,9 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
             return false;
         }
 
+        _liveOverrideVersion++;
         _scene = _baseScene;
-        _renderer?.Dispose();
-        _renderer = null;
+        _patchedSceneVersion = _liveOverrideVersion;
         QueueFrame();
         return true;
     }
@@ -578,6 +611,9 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         _scene = null;
         _baseScene = null;
         _pendingLiveMaterialOverride = null;
+        _liveOverrideVersion = 0;
+        _patchedSceneVersion = 0;
+        _appliedLiveOverrideVersion = 0;
         _renderer?.Dispose();
         _renderer = null;
         _time = _deltaTime = 0;

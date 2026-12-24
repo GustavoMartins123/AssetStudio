@@ -1,21 +1,37 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 
 namespace AssetStudio.Avalonia.Services.Dxbc;
 
 internal static class DxbcToGlslTranslator
 {
-    private static readonly ConditionalWeakTable<byte[], Dictionary<int, int>> ArraySamplers = new();
+    internal const string DxbcToGlslTranslatorVersion = "dxbc-glsl-v1";
+    private const string GraphicsTranslationSlotName = "glsl.graphics.translations";
+    private const string ComputeTranslationSlotName = "glsl.compute.translations";
+
+    private static readonly ConditionalWeakTable<IShaderArtifactShareHub, SingleFlightCache<ShaderContentDigest, ImmutableDictionary<int, int>>> ArraySamplersByHub = new();
 
     internal static IReadOnlyDictionary<int, int> GetArraySamplers(byte[] bytecode) =>
-        ArraySamplers.GetValue(bytecode, static bytes =>
+        GetArraySamplers(bytecode, ShaderArtifactShareHub.Default);
+
+    internal static IReadOnlyDictionary<int, int> GetArraySamplers(byte[] bytecode, IShaderArtifactShareHub? hub)
+    {
+        ArgumentNullException.ThrowIfNull(bytecode);
+        var resolvedHub = hub ?? ShaderArtifactShareHub.Default;
+        var cache = ArraySamplersByHub.GetValue(
+            resolvedHub,
+            static _ => new SingleFlightCache<ShaderContentDigest, ImmutableDictionary<int, int>>());
+        var digest = ShaderContentDigest.Compute(bytecode);
+        return cache.GetOrAdd(digest, d =>
         {
-            var program = DxbcParser.Parse(bytes);
+            var program = DxbcProgramCache.GetOrParse(resolvedHub, bytecode, d);
             var slots = new Dictionary<int, int>();
             foreach (var resource in program.Resources)
                 if (resource.Dimension == DxbcResourceDimension.Texture2D && resource.ReturnType == DxbcReturnType.Float)
@@ -26,7 +42,7 @@ internal static class DxbcToGlslTranslator
                 foreach (var op in ops)
                 {
                     if (op.Type != DxbcOperandType.Resource) continue;
-                    if (op.Indices is not [{ IsRelative: false }]) return [];
+                    if (op.Indices is not [{ IsRelative: false }]) return ImmutableDictionary<int, int>.Empty;
                     int slot = (int)op.Indices[0].Immediate;
                     if (!slots.TryGetValue(slot, out int previous)) continue;
                     if (instruction.Opcode is not (DxbcOpcode.Sample or DxbcOpcode.SampleL or DxbcOpcode.SampleB or DxbcOpcode.SampleD)
@@ -46,26 +62,108 @@ internal static class DxbcToGlslTranslator
             foreach (var pair in slots)
                 if (!program.Samplers.Any(s => s.Slot == pair.Value && !s.IsComparison))
                     slots.Remove(pair.Key);
-            return slots;
+            return slots.Count == 0 ? ImmutableDictionary<int, int>.Empty : slots.ToImmutableDictionary();
         });
+    }
 
-    internal static TranslatedGraphicsProgram TranslateGraphics(DxbcGraphicsTranslationRequest request)
+    internal static TranslatedGraphicsProgram TranslateGraphics(DxbcGraphicsTranslationRequest request) =>
+        TranslateGraphics(request, ShaderArtifactShareHub.Default);
+
+    internal static TranslatedGraphicsProgram TranslateGraphics(
+        DxbcGraphicsTranslationRequest request,
+        IShaderArtifactShareHub? hub) =>
+        TranslateGraphics(request, hub, out _, out _, out _);
+
+    internal static TranslatedGraphicsProgram TranslateGraphics(
+        DxbcGraphicsTranslationRequest request,
+        IShaderArtifactShareHub? hub,
+        out bool wasMemoryHit,
+        out bool wasDiskHit,
+        out bool wasCoalesced)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.VertexBytecode);
         ArgumentNullException.ThrowIfNull(request.Profile);
 
+        var resolvedHub = hub ?? ShaderArtifactShareHub.Default;
+        var vsDigest = ShaderContentDigest.Compute(request.VertexBytecode);
+        var psDigest = request.FragmentBytecode != null ? ShaderContentDigest.Compute(request.FragmentBytecode) : ShaderContentDigest.Zero;
+        var gsDigest = request.GeometryBytecode != null ? ShaderContentDigest.Compute(request.GeometryBytecode) : ShaderContentDigest.Zero;
+        var hsDigest = request.HullBytecode != null ? ShaderContentDigest.Compute(request.HullBytecode) : ShaderContentDigest.Zero;
+        var dsDigest = request.DomainBytecode != null ? ShaderContentDigest.Compute(request.DomainBytecode) : ShaderContentDigest.Zero;
+
+        ShaderContentDigest sharedTexturesDigest = ShaderContentDigest.Zero;
+        if (request.FragmentBytecode != null && request.SharedFragmentTextures != null)
+        {
+            var psProgram = DxbcProgramCache.GetOrParse(resolvedHub, request.FragmentBytecode, psDigest);
+            sharedTexturesDigest = request.SharedFragmentTextures.ComputeDigest(psProgram.Resources, psProgram.Instructions);
+        }
+
+        var profileDigest = DxbcProgramCache.ComputeProfileDigest(request.Profile);
+        var key = new GlslGraphicsTranslationCacheKey(
+            VertexDigest: vsDigest,
+            HullDigest: hsDigest,
+            DomainDigest: dsDigest,
+            GeometryDigest: gsDigest,
+            FragmentDigest: psDigest,
+            ProfileDigest: profileDigest,
+            ForceLayerArrayOutput: request.ForceLayerArrayOutput,
+            HasAppendBuffer: request.HasAppendBuffer,
+            SharedFragmentTexturesDigest: sharedTexturesDigest,
+            TranslatorVersion: DxbcToGlslTranslatorVersion,
+            CodeFingerprint: resolvedHub.CodeFingerprint);
+
+        var stampDigest = ShaderCacheInvalidationStamp.Create(
+            translatorVersion: DxbcToGlslTranslatorVersion,
+            backendKind: ShaderCacheBackendKind.OpenGl,
+            configurationFingerprint: ShaderContentDigest.Zero,
+            capabilityFingerprint: profileDigest,
+            hardwareFingerprint: ShaderContentDigest.Zero,
+            externalToolFingerprint: null,
+            codeFingerprintOverride: resolvedHub.CodeFingerprint).ComputeDigest();
+
+        return resolvedHub.GetOrLoadOrComputeArtifact(
+            slotName: GraphicsTranslationSlotName,
+            key: key,
+            diskKind: ShaderDiskArtifactKind.GlslGraphicsTranslation,
+            diskKeyDigest: key.ComputeDigest(),
+            invalidationStampDigest: stampDigest,
+            deserialize: static data =>
+            {
+                bool ok = GlslTranslationSerializer.TryDeserializeGraphics(data, out var value);
+                return (ok, ok ? value! : default!);
+            },
+            serialize: static value => GlslTranslationSerializer.SerializeGraphics(value),
+            compute: () => ImmutableGlslGraphicsTranslation.FromTranslated(
+                TranslateGraphicsCore(request, resolvedHub, vsDigest, psDigest, gsDigest, hsDigest, dsDigest)),
+            sizeEstimator: static value => value.EstimateByteSize(),
+            stage: ShaderPipelineStage.DxbcToGlsl,
+            wasMemoryHit: out wasMemoryHit,
+            wasDiskHit: out wasDiskHit,
+            wasCoalesced: out wasCoalesced)
+            .ToTranslatedGraphicsProgram();
+    }
+
+    private static TranslatedGraphicsProgram TranslateGraphicsCore(
+        DxbcGraphicsTranslationRequest request,
+        IShaderArtifactShareHub hub,
+        ShaderContentDigest vsDigest,
+        ShaderContentDigest psDigest,
+        ShaderContentDigest gsDigest,
+        ShaderContentDigest hsDigest,
+        ShaderContentDigest dsDigest)
+    {
         var profile = request.Profile;
-        var vsProgram = DxbcParser.Parse(request.VertexBytecode);
+        var vsProgram = DxbcProgramCache.GetOrParse(hub, request.VertexBytecode, vsDigest);
         if (vsProgram.Stage != DxbcShaderStage.Vertex)
         {
             throw new InvalidDataException($"Expected vertex DXBC stage, got {vsProgram.Stage}.");
         }
 
-        DxbcProgram? hsProgram = request.HullBytecode != null ? DxbcParser.Parse(request.HullBytecode) : null;
-        DxbcProgram? dsProgram = request.DomainBytecode != null ? DxbcParser.Parse(request.DomainBytecode) : null;
-        DxbcProgram? gsProgram = request.GeometryBytecode != null ? DxbcParser.Parse(request.GeometryBytecode) : null;
-        DxbcProgram? psProgram = request.FragmentBytecode != null ? DxbcParser.Parse(request.FragmentBytecode) : null;
+        DxbcProgram? hsProgram = request.HullBytecode != null ? DxbcProgramCache.GetOrParse(hub, request.HullBytecode, hsDigest) : null;
+        DxbcProgram? dsProgram = request.DomainBytecode != null ? DxbcProgramCache.GetOrParse(hub, request.DomainBytecode, dsDigest) : null;
+        DxbcProgram? gsProgram = request.GeometryBytecode != null ? DxbcProgramCache.GetOrParse(hub, request.GeometryBytecode, gsDigest) : null;
+        DxbcProgram? psProgram = request.FragmentBytecode != null ? DxbcProgramCache.GetOrParse(hub, request.FragmentBytecode, psDigest) : null;
 
         if ((hsProgram == null) != (dsProgram == null))
         {
@@ -234,7 +332,20 @@ internal static class DxbcToGlslTranslator
             hsProgram != null ? (int)Math.Max(1u, hsProgram.InputControlPoints) : 0);
     }
 
-    internal static TranslatedComputeProgram TranslateCompute(DxbcComputeTranslationRequest request)
+    internal static TranslatedComputeProgram TranslateCompute(DxbcComputeTranslationRequest request) =>
+        TranslateCompute(request, ShaderArtifactShareHub.Default);
+
+    internal static TranslatedComputeProgram TranslateCompute(
+        DxbcComputeTranslationRequest request,
+        IShaderArtifactShareHub? hub) =>
+        TranslateCompute(request, hub, out _, out _, out _);
+
+    internal static TranslatedComputeProgram TranslateCompute(
+        DxbcComputeTranslationRequest request,
+        IShaderArtifactShareHub? hub,
+        out bool wasMemoryHit,
+        out bool wasDiskHit,
+        out bool wasCoalesced)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.ComputeBytecode);
@@ -246,7 +357,53 @@ internal static class DxbcToGlslTranslator
                 $"Target GLSL profile {request.Profile.GlslVersion} does not support compute shaders; use DxbcComputeInterpreter instead.");
         }
 
-        var csProgram = DxbcParser.Parse(request.ComputeBytecode);
+        var resolvedHub = hub ?? ShaderArtifactShareHub.Default;
+        var csDigest = ShaderContentDigest.Compute(request.ComputeBytecode);
+        var profileDigest = DxbcProgramCache.ComputeProfileDigest(request.Profile);
+        var key = new GlslComputeTranslationCacheKey(
+            ComputeSourceDigest: csDigest,
+            ProfileDigest: profileDigest,
+            UavTextureFormatsDigest: DxbcProgramCache.ComputeUavTextureFormatsDigest(request.UavTextureFormats),
+            TranslatorVersion: DxbcToGlslTranslatorVersion,
+            CodeFingerprint: resolvedHub.CodeFingerprint);
+
+        var stampDigest = ShaderCacheInvalidationStamp.Create(
+            translatorVersion: DxbcToGlslTranslatorVersion,
+            backendKind: ShaderCacheBackendKind.OpenGl,
+            configurationFingerprint: ShaderContentDigest.Zero,
+            capabilityFingerprint: profileDigest,
+            hardwareFingerprint: ShaderContentDigest.Zero,
+            externalToolFingerprint: null,
+            codeFingerprintOverride: resolvedHub.CodeFingerprint).ComputeDigest();
+
+        return resolvedHub.GetOrLoadOrComputeArtifact(
+            slotName: ComputeTranslationSlotName,
+            key: key,
+            diskKind: ShaderDiskArtifactKind.GlslComputeTranslation,
+            diskKeyDigest: key.ComputeDigest(),
+            invalidationStampDigest: stampDigest,
+            deserialize: static data =>
+            {
+                bool ok = GlslTranslationSerializer.TryDeserializeCompute(data, out var value);
+                return (ok, ok ? value! : default!);
+            },
+            serialize: static value => GlslTranslationSerializer.SerializeCompute(value),
+            compute: () => ImmutableGlslComputeTranslation.FromTranslated(
+                TranslateComputeCore(request, resolvedHub, csDigest)),
+            sizeEstimator: static value => value.EstimateByteSize(),
+            stage: ShaderPipelineStage.DxbcToGlsl,
+            wasMemoryHit: out wasMemoryHit,
+            wasDiskHit: out wasDiskHit,
+            wasCoalesced: out wasCoalesced)
+            .ToTranslatedComputeProgram();
+    }
+
+    private static TranslatedComputeProgram TranslateComputeCore(
+        DxbcComputeTranslationRequest request,
+        IShaderArtifactShareHub hub,
+        ShaderContentDigest csDigest)
+    {
+        var csProgram = DxbcProgramCache.GetOrParse(hub, request.ComputeBytecode, csDigest);
         if (csProgram.Stage != DxbcShaderStage.Compute)
         {
             throw new InvalidDataException($"Expected compute DXBC stage, got {csProgram.Stage}.");

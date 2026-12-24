@@ -167,9 +167,11 @@ internal static class AuxiliaryPassesStage
             }
             var dnPass = ShaderPassFilter.WithReaderLock(depthNormalsDef.Reader, () =>
                 VariantPairMatcher.PrepareUniversalPassBestMatch(depthNormalsDef.Reader, depthNormalsDef.Sub, depthNormalsDef.Pass, dnKeywords, ctx.Values, dnAllowed, ctx.EffectivePassPredicate));
-            var instancedDnPass = InstancedVariantSelector.TryPrepareInstancedPassVariant(
-                depthNormalsDef.Reader, depthNormalsDef.Sub, depthNormalsDef.Pass, dnPass, ctx.Values, ctx.EffectivePassPredicate,
-                CompatibilityAndFallbackStage.IsSceneCompatiblePass);
+            var instancedDnPass = VariantSelectionStage.MaterialAllowsInstancing(ctx.Material, ctx.EnabledKeywords, ctx.Values)
+                ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
+                    depthNormalsDef.Reader, depthNormalsDef.Sub, depthNormalsDef.Pass, dnPass, ctx.Values, ctx.EffectivePassPredicate,
+                    CompatibilityAndFallbackStage.IsSceneCompatiblePass)
+                : null;
             var candidateDn = new ShaderPreviewDraw(dnPass, ctx.Lights[0]) { InstancedPass = instancedDnPass };
             ResourceAndBindingValidationStage.PrepareInputs(ctx, candidateDn, output: null);
             ctx.UrpDepthNormalsDraw = ResourceAndBindingValidationStage.EnsureInstancedDrawInputs(ctx, candidateDn, "AuxiliaryPasses");
@@ -216,9 +218,12 @@ internal static class AuxiliaryPassesStage
             var pass = ShaderPassFilter.WithReaderLock(depth.Reader, () => HdrpRenderPipelineProvider.PreparePass(
                 depth.Reader, depth.Sub, depth.Pass, ctx.EnabledKeywords, ctx.Values, ctx.EffectivePassPredicate,
                 ctx.SceneOptions.HdrpSettings, ctx.SceneOptions, ctx.RenderQueue));
-            var instancedDepthPass = InstancedVariantSelector.TryPrepareInstancedPassVariant(
-                depth.Reader, depth.Sub, depth.Pass, pass, ctx.Values, ctx.EffectivePassPredicate,
-                CompatibilityAndFallbackStage.IsSceneCompatiblePass);
+            bool allowInstancing = VariantSelectionStage.MaterialAllowsInstancing(ctx.Material, ctx.EnabledKeywords, ctx.Values);
+            var instancedDepthPass = allowInstancing
+                ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
+                    depth.Reader, depth.Sub, depth.Pass, pass, ctx.Values, ctx.EffectivePassPredicate,
+                    CompatibilityAndFallbackStage.IsSceneCompatiblePass)
+                : null;
             var hdrpDepthDraw = new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedDepthPass };
             ResourceAndBindingValidationStage.PrepareInputs(ctx, hdrpDepthDraw, output: null);
             hdrpDepthDraw = ResourceAndBindingValidationStage.EnsureInstancedDrawInputs(ctx, hdrpDepthDraw, "AuxiliaryPasses");
@@ -238,9 +243,11 @@ internal static class AuxiliaryPassesStage
                             ctx.SceneOptions.HdrpSettings, ctx.SceneOptions, ctx.RenderQueue));
                     if (decalDepthPass != null)
                     {
-                        var instancedDecalDepthPass = InstancedVariantSelector.TryPrepareInstancedPassVariant(
-                            depth.Reader, depth.Sub, depth.Pass, decalDepthPass, ctx.Values, ctx.EffectivePassPredicate,
-                            CompatibilityAndFallbackStage.IsSceneCompatiblePass);
+                        var instancedDecalDepthPass = allowInstancing
+                            ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
+                                depth.Reader, depth.Sub, depth.Pass, decalDepthPass, ctx.Values, ctx.EffectivePassPredicate,
+                                CompatibilityAndFallbackStage.IsSceneCompatiblePass)
+                            : null;
                         var candidateDecalDepth = new ShaderPreviewDraw(decalDepthPass, ctx.Lights[0]) { InstancedPass = instancedDecalDepthPass };
                         try
                         {
@@ -277,10 +284,16 @@ internal static class AuxiliaryPassesStage
 
     private static void PrepareHdrpDistortion(ShaderPreparationContext ctx)
     {
+        bool hasDistortionEnable = ctx.Values.TryGetValue("_DistortionEnable", out var distortionEnable);
+        bool hasDistortionEnabled = ctx.Values.TryGetValue("_DistortionEnabled", out var distortionEnabled);
         if (ctx.HdrpDecalProjector || ctx.IsHdrpDistortionOnly
             || ctx.PipelineProvider.Kind != RenderPipelineKind.Hdrp
             || ctx.SceneOptions?.ScenePipeline != RenderPipelineKind.Hdrp
-            || (ctx.Values.TryGetValue("_DistortionEnable", out var distortionEnable) && distortionEnable.X == 0f))
+            || (hasDistortionEnable && distortionEnable.X == 0f)
+            || (hasDistortionEnabled && distortionEnabled.X == 0f)
+            || (!hasDistortionEnable && !hasDistortionEnabled
+                && ctx.RenderQueue <= 2500
+                && !ctx.EnabledKeywords.Contains("_SURFACE_TYPE_TRANSPARENT")))
         {
             return;
         }
@@ -363,8 +376,10 @@ internal static class AuxiliaryPassesStage
                 {
                     continue;
                 }
-                var instancedPass = InstancedVariantSelector.TryPrepareInstancedPassVariant(
-                    owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass);
+                var instancedPass = VariantSelectionStage.MaterialAllowsInstancing(ctx.Material, ctx.EnabledKeywords, ctx.Values)
+                    ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
+                        owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass)
+                    : null;
                 return new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedPass };
             }
             catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
@@ -430,8 +445,10 @@ internal static class AuxiliaryPassesStage
                     continue;
                 }
 
-                var instancedPass = InstancedVariantSelector.TryPrepareInstancedPassVariant(
-                    owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass);
+                var instancedPass = VariantSelectionStage.MaterialAllowsInstancing(ctx.Material, ctx.EnabledKeywords, ctx.Values)
+                    ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
+                        owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass)
+                    : null;
                 return new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedPass };
             }
             catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
@@ -510,8 +527,10 @@ internal static class AuxiliaryPassesStage
                     continue;
                 }
 
-                var instancedPass = InstancedVariantSelector.TryPrepareInstancedPassVariant(
-                    owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass);
+                var instancedPass = VariantSelectionStage.MaterialAllowsInstancing(ctx.Material, ctx.EnabledKeywords, ctx.Values)
+                    ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
+                        owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass)
+                    : null;
                 return new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedPass };
             }
             catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)

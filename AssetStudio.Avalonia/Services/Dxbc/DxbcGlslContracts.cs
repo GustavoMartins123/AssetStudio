@@ -1,7 +1,174 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 
 namespace AssetStudio.Avalonia.Services.Dxbc;
+
+internal static class DxbcProgramCache
+{
+    private const string SlotName = "dxbc.programs";
+
+    internal static DxbcProgram GetOrParse(
+        IShaderArtifactShareHub hub,
+        ReadOnlySpan<byte> bytecode,
+        ShaderContentDigest digest = default)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        long start = Stopwatch.GetTimestamp();
+        ShaderContentDigest key = digest.IsZero ? ShaderContentDigest.Compute(bytecode) : digest;
+        var cache = hub.GetOrCreateCache<ShaderContentDigest, DxbcProgram>(SlotName);
+        if (cache.TryGet(key, out DxbcProgram? cached))
+        {
+            hub.Telemetry.RecordStage(ShaderPipelineStage.Parsing, Stopwatch.GetTimestamp() - start, cacheHit: true);
+            return cached;
+        }
+
+        byte[] copy = bytecode.ToArray();
+        DxbcProgram result = cache.GetOrAdd(
+            key,
+            _ => DxbcParser.Parse(copy),
+            out bool hit,
+            out bool coalesced);
+        hub.Telemetry.RecordStage(ShaderPipelineStage.Parsing, Stopwatch.GetTimestamp() - start, cacheHit: hit, coalesced: coalesced);
+        return result;
+    }
+
+    internal static DxbcProgram GetOrParse(
+        IShaderArtifactShareHub hub,
+        byte[] bytecode,
+        ShaderContentDigest digest = default)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        ArgumentNullException.ThrowIfNull(bytecode);
+        long start = Stopwatch.GetTimestamp();
+        ShaderContentDigest key = digest.IsZero ? ShaderContentDigest.Compute(bytecode) : digest;
+        var cache = hub.GetOrCreateCache<ShaderContentDigest, DxbcProgram>(SlotName);
+        DxbcProgram result = cache.GetOrAdd(
+            key,
+            _ => DxbcParser.Parse(bytecode),
+            out bool hit,
+            out bool coalesced);
+        hub.Telemetry.RecordStage(ShaderPipelineStage.Parsing, Stopwatch.GetTimestamp() - start, cacheHit: hit, coalesced: coalesced);
+        return result;
+    }
+
+    internal static ShaderContentDigest ComputeProfileDigest(GlslTargetProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        var limits = profile.TextureLimits;
+        var limitsDigest = limits == null
+            ? ShaderContentDigest.Zero
+            : ShaderCacheCapabilityFingerprint.ComputeTextureLimitsDigest(
+                limits.Pixel,
+                limits.Vertex,
+                limits.Geometry,
+                limits.Hull,
+                limits.Domain,
+                limits.Combined,
+                limits.Bindless);
+        return new ShaderCacheCapabilityFingerprint(
+            TargetApiVersion: 0u,
+            MaxSpirVVersion: 0u,
+            GlslVersion: profile.GlslVersion,
+            SupportsBindlessTextures: limits?.Bindless ?? false,
+            SupportsClipControlZeroToOne: profile.UseClipControlZeroToOne,
+            FlipClipY: profile.FlipClipY,
+            SupportsGeometryShader: false,
+            SupportsTessellationShader: false,
+            SupportsFragmentStoresAndAtomics: false,
+            SupportsImageCubeArray: false,
+            SupportsShaderOutputLayer: false,
+            SupportsShaderStorageBuffers: profile.SupportsShaderStorageBuffers,
+            SupportsComputeShaders: profile.SupportsComputeShaders,
+            SupportsVertexLayerOutput: profile.SupportsVertexLayerOutput,
+            SupportsTextureQueryLevels: profile.SupportsTextureQueryLevels,
+            TextureLimitsDigest: limitsDigest,
+            EnableDynamicDescriptorIndexing: false,
+            EnableTypedBuffers: false,
+            AllowNonRasterStages: false).ComputeDigest();
+    }
+
+    internal static ShaderContentDigest ComputeUavTextureFormatsDigest(IReadOnlyDictionary<int, DxbcImageFormat>? uavFormats)
+    {
+        if (uavFormats == null || uavFormats.Count == 0)
+        {
+            return ShaderContentDigest.Zero;
+        }
+
+        var pairs = new (int Slot, int Format)[uavFormats.Count];
+        int index = 0;
+        foreach (var (slot, format) in uavFormats)
+        {
+            pairs[index++] = (slot, (int)format);
+        }
+        return GlslComputeTranslationCacheKey.ComputeUavTextureFormatsDigest(pairs);
+    }
+}
+
+internal static class SharedTextureSlotsExtensions
+{
+    internal static ShaderContentDigest ComputeDigest(
+        this SharedTextureSlots? slots,
+        IReadOnlyList<DxbcResourceDecl> fragmentResources,
+        IReadOnlyList<DxbcInstruction>? fragmentInstructions = null)
+    {
+        if (slots == null)
+        {
+            return ShaderContentDigest.Zero;
+        }
+
+        var seen = new HashSet<int>();
+        List<(int Slot, int Source, int Layer)>? overrides = null;
+        for (int i = 0; i < fragmentResources.Count; i++)
+        {
+            int slot = fragmentResources[i].Slot;
+            if (!seen.Add(slot))
+            {
+                continue;
+            }
+            var (source, layer) = slots.Resolve(slot);
+            if (source != slot || layer != -1)
+            {
+                (overrides ??= new List<(int, int, int)>()).Add((slot, source, layer));
+            }
+        }
+
+        if (fragmentInstructions != null)
+        {
+            for (int i = 0; i < fragmentInstructions.Count; i++)
+            {
+                var ops = fragmentInstructions[i].Operands;
+                for (int j = 0; j < ops.Length; j++)
+                {
+                    var op = ops[j];
+                    if (op.Type == DxbcOperandType.Resource && op.Indices.Length > 0 && !op.Indices[0].IsRelative)
+                    {
+                        int slot = unchecked((int)op.Indices[0].Immediate);
+                        if (!seen.Add(slot))
+                        {
+                            continue;
+                        }
+                        var (source, layer) = slots.Resolve(slot);
+                        if (source != slot || layer != -1)
+                        {
+                            (overrides ??= new List<(int, int, int)>()).Add((slot, source, layer));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (overrides == null)
+        {
+            return ShaderContentDigest.Zero;
+        }
+
+        return GlslGraphicsTranslationCacheKey.ComputeSharedTextureSlotsDigest(
+            CollectionsMarshal.AsSpan(overrides));
+    }
+}
 
 internal sealed record GlslTextureLimits(int Pixel, int Vertex, int Geometry, int Hull, int Domain, int Combined, bool Bindless)
 {

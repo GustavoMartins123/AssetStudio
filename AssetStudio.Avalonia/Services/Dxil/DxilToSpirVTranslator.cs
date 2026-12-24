@@ -14,6 +14,8 @@ namespace AssetStudio.Avalonia.Services.Dxil;
 /// </summary>
 internal sealed class DxilToSpirVTranslator
 {
+    internal const string TranslatorVersion = "dxil-spirv-v1";
+
     internal readonly record struct SpirVModuleSummary(
         uint Version,
         uint Bound,
@@ -85,7 +87,7 @@ internal sealed class DxilToSpirVTranslator
         return Translate(program, targetProfile, options);
     }
 
-    private static DxilSpirVTranslationOptions DefaultOptionsForProfile(VulkanShaderTargetProfile profile) =>
+    internal static DxilSpirVTranslationOptions DefaultOptionsForProfile(VulkanShaderTargetProfile profile) =>
         new(
             EnableDynamicDescriptorIndexing: profile.SupportsBindlessTextures,
             EnableTypedBuffers: profile.SupportsBindlessTextures || profile.MaxSpirVVersion >= SpirVConstants.Version15);
