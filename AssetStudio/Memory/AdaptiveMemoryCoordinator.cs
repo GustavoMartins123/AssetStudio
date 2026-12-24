@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.ExceptionServices;
 using System.Threading;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio
 {
@@ -78,6 +79,8 @@ namespace AssetStudio
         private readonly MemoryPressurePolicy _pressurePolicy;
         private readonly TimeProvider _timeProvider;
         private readonly string? _tempSpillDirectory;
+        private readonly GlobalWorkloadCoordinator? _workloadCoordinator;
+        private readonly bool _attachedCoordinatorToTracker;
         private readonly ConsolidatedMemoryLedger _ledger = new();
 
         private readonly object _gate = new();
@@ -93,6 +96,9 @@ namespace AssetStudio
         private MemoryAdaptiveDirectives _currentDirectives;
         private SystemMemoryTelemetry _lastTelemetry;
         private MemoryRecoveryPassSummary? _lastRecoverySummary;
+        private long _lastPushedPressureVersion;
+        private double _lastPushedUtilization = double.NaN;
+        private double _lastPushedParallelismScale = double.NaN;
         private bool _disposed;
 
         public event EventHandler<MemoryPressureChangedEventArgs>? PressureLevelChanged;
@@ -103,7 +109,8 @@ namespace AssetStudio
             MemoryPressurePolicy? pressurePolicy = null,
             TimeProvider? timeProvider = null,
             string? tempSpillDirectory = null,
-            bool ownsTracker = false)
+            bool ownsTracker = false,
+            GlobalWorkloadCoordinator? workloadCoordinator = null)
         {
             _tracker = tracker ?? throw new ArgumentNullException(nameof(tracker));
             _ownsTracker = ownsTracker;
@@ -111,6 +118,11 @@ namespace AssetStudio
             _pressurePolicy.Validate();
             _timeProvider = timeProvider ?? TimeProvider.System;
             _tempSpillDirectory = tempSpillDirectory;
+            _workloadCoordinator = workloadCoordinator ?? GlobalWorkloadCoordinator.Default;
+            if (_tracker.TryAttachWorkloadCoordinator(_workloadCoordinator))
+            {
+                _attachedCoordinatorToTracker = true;
+            }
             _sensor = sensor ?? new SystemMemorySensor(defaultTempDirectory: tempSpillDirectory, timeProvider: _timeProvider);
 
             var now = _timeProvider.GetUtcNow();
@@ -359,6 +371,18 @@ namespace AssetStudio
                     trackerBudgetOverride,
                     directives.ParallelismScale,
                     directives.ShouldSpillTemporaryBuffersToDisk);
+
+                if (_workloadCoordinator != null
+                    && (levelChanged
+                        || !directives.EffectiveUtilizationRatio.Equals(_lastPushedUtilization)
+                        || !directives.ParallelismScale.Equals(_lastPushedParallelismScale)))
+                {
+                    _lastPushedUtilization = directives.EffectiveUtilizationRatio;
+                    _lastPushedParallelismScale = directives.ParallelismScale;
+                    _lastPushedPressureVersion = _workloadCoordinator.PushMemoryPressure(
+                        directives.EffectiveUtilizationRatio,
+                        directives.ParallelismScale);
+                }
 
                 ExceptionDispatchInfo? recoveryCancellation = null;
                 if (nextLevel is MemoryPressureLevel.Moderate or MemoryPressureLevel.Elevated or MemoryPressureLevel.Critical)
@@ -907,16 +931,33 @@ namespace AssetStudio
 
         public void Dispose()
         {
-            lock (_gate)
+            long versionToReset = 0;
+            lock (_evaluationGate)
             {
-                if (_disposed)
+                lock (_gate)
                 {
-                    return;
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    _disposed = true;
+                    _participants.Clear();
+                    _operations.Clear();
                 }
 
-                _disposed = true;
-                _participants.Clear();
-                _operations.Clear();
+                versionToReset = _lastPushedPressureVersion;
+                _lastPushedPressureVersion = 0;
+
+                if (_attachedCoordinatorToTracker)
+                {
+                    _tracker.DetachWorkloadCoordinatorIfMatches(_workloadCoordinator);
+                }
+
+                if (versionToReset > 0)
+                {
+                    _workloadCoordinator?.ResetMemoryPressureIfCurrent(versionToReset);
+                }
             }
 
             if (_ownsTracker)

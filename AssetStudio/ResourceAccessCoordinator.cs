@@ -20,18 +20,36 @@ public sealed class ResourceAccessCoordinator
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
 
-    private readonly object _tableLock = new();
-    private readonly Dictionary<string, KeyEntry> _entries = new(KeyComparer);
+    private const int ShardCount = 64;
+    private const int ShardMask = ShardCount - 1;
+
+    private readonly Shard[] _shards;
     private readonly AsyncLocal<HeldKeyNode?> _ownedKeys = new();
+
+    public ResourceAccessCoordinator()
+    {
+        _shards = new Shard[ShardCount];
+        for (var i = 0; i < ShardCount; i++)
+        {
+            _shards[i] = new Shard();
+        }
+    }
 
     public int TrackedKeyCount
     {
         get
         {
-            lock (_tableLock)
+            var total = 0;
+            for (var i = 0; i < _shards.Length; i++)
             {
-                return _entries.Count;
+                var shard = _shards[i];
+                lock (shard.Gate)
+                {
+                    total += shard.Entries.Count;
+                }
             }
+
+            return total;
         }
     }
 
@@ -215,9 +233,10 @@ public sealed class ResourceAccessCoordinator
 
         Waiter waiter;
         KeyEntry entry;
-        lock (_tableLock)
+        var shard = GetShard(key);
+        lock (shard.Gate)
         {
-            entry = GetOrCreateEntryLocked(key);
+            entry = GetOrCreateEntryLocked(shard, key);
             if (CanGrantImmediatelyLocked(entry, exclusive))
             {
                 GrantHolderLocked(entry, exclusive);
@@ -237,9 +256,10 @@ public sealed class ResourceAccessCoordinator
     {
         ValidateKey(key);
 
-        lock (_tableLock)
+        var shard = GetShard(key);
+        lock (shard.Gate)
         {
-            if (_entries.TryGetValue(key, out var entry))
+            if (shard.Entries.TryGetValue(key, out var entry))
             {
                 if (!CanGrantImmediatelyLocked(entry, exclusive))
                 {
@@ -249,8 +269,8 @@ public sealed class ResourceAccessCoordinator
             }
             else
             {
-                entry = new KeyEntry(key);
-                _entries[key] = entry;
+                entry = new KeyEntry(shard, key);
+                shard.Entries[key] = entry;
             }
 
             GrantHolderLocked(entry, exclusive);
@@ -266,9 +286,10 @@ public sealed class ResourceAccessCoordinator
 
         Waiter waiter;
         KeyEntry entry;
-        lock (_tableLock)
+        var shard = GetShard(key);
+        lock (shard.Gate)
         {
-            entry = GetOrCreateEntryLocked(key);
+            entry = GetOrCreateEntryLocked(shard, key);
             if (CanGrantImmediatelyLocked(entry, exclusive))
             {
                 GrantHolderLocked(entry, exclusive);
@@ -314,7 +335,7 @@ public sealed class ResourceAccessCoordinator
         }, (this, waiter, cancellationToken));
 
         var disposeImmediately = false;
-        lock (_tableLock)
+        lock (waiter.Entry.Shard.Gate)
         {
             if (waiter.Completed)
             {
@@ -337,8 +358,9 @@ public sealed class ResourceAccessCoordinator
     {
         List<Waiter>? toWake = null;
         var cancelled = false;
+        var shard = waiter.Entry.Shard;
 
-        lock (_tableLock)
+        lock (shard.Gate)
         {
             if (!waiter.Completed)
             {
@@ -358,7 +380,7 @@ public sealed class ResourceAccessCoordinator
                 toWake = DrainEligibleWaitersLocked(entry);
                 if (entry.RefCount == 0)
                 {
-                    _entries.Remove(entry.Key);
+                    shard.Entries.Remove(entry.Key);
                 }
             }
         }
@@ -377,7 +399,8 @@ public sealed class ResourceAccessCoordinator
     private void Release(KeyEntry entry, bool exclusive)
     {
         List<Waiter>? toWake;
-        lock (_tableLock)
+        var shard = entry.Shard;
+        lock (shard.Gate)
         {
             if (exclusive)
             {
@@ -392,7 +415,7 @@ public sealed class ResourceAccessCoordinator
             toWake = DrainEligibleWaitersLocked(entry);
             if (entry.RefCount == 0)
             {
-                _entries.Remove(entry.Key);
+                shard.Entries.Remove(entry.Key);
             }
         }
 
@@ -402,12 +425,14 @@ public sealed class ResourceAccessCoordinator
         }
     }
 
-    private KeyEntry GetOrCreateEntryLocked(string key)
+    private Shard GetShard(string key) => _shards[KeyComparer.GetHashCode(key) & ShardMask];
+
+    private static KeyEntry GetOrCreateEntryLocked(Shard shard, string key)
     {
-        if (!_entries.TryGetValue(key, out var entry))
+        if (!shard.Entries.TryGetValue(key, out var entry))
         {
-            entry = new KeyEntry(key);
-            _entries[key] = entry;
+            entry = new KeyEntry(shard, key);
+            shard.Entries[key] = entry;
         }
 
         return entry;
@@ -520,7 +545,7 @@ public sealed class ResourceAccessCoordinator
     {
         CancellationTokenRegistration registration = default;
         var hasRegistration = false;
-        lock (_tableLock)
+        lock (waiter.Entry.Shard.Gate)
         {
             if (waiter.HasRegistration)
             {
@@ -570,13 +595,21 @@ public sealed class ResourceAccessCoordinator
         return value.Trim();
     }
 
+    private sealed class Shard
+    {
+        public readonly object Gate = new();
+        public readonly Dictionary<string, KeyEntry> Entries = new(KeyComparer);
+    }
+
     private sealed class KeyEntry
     {
-        public KeyEntry(string key)
+        public KeyEntry(Shard shard, string key)
         {
+            Shard = shard;
             Key = key;
         }
 
+        public Shard Shard { get; }
         public string Key { get; }
         public int ActiveReaders { get; set; }
         public bool HasWriter { get; set; }

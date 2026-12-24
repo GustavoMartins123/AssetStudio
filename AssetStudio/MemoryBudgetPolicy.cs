@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio
 {
@@ -832,6 +833,7 @@ namespace AssetStudio
 
         private sealed class LaneState
         {
+            public readonly object Gate = new();
             public int Limit;
             public int Active;
             public int ConsecutiveInteractiveGrants;
@@ -844,7 +846,9 @@ namespace AssetStudio
             }
         }
 
-        private readonly object _gate = new();
+        private readonly object _memoryGate = new();
+        private readonly object _adaptiveUpdateGate = new();
+        private readonly object _coordinatorHintGate = new();
         private readonly long[] _categoryCurrent = new long[CategoryCount];
         private readonly long[] _categoryPeak = new long[CategoryCount];
         private readonly int[] _categoryActiveLeases = new int[CategoryCount];
@@ -878,6 +882,11 @@ namespace AssetStudio
         private long? _adaptiveMaxTotalBytes;
         private double _parallelismScale = 1.0;
         private bool _preferDiskSpill;
+        private int _memoryInteractiveWaiterCount;
+        private int _cpuInteractiveWaiterCount;
+        private int _ioInteractiveWaiterCount;
+        private int _reportedExternalInteractiveWaiters;
+        private GlobalWorkloadCoordinator? _workloadCoordinator;
         private volatile bool _disposed;
 
         public MemoryBudgetTracker(MemoryBudgetPolicy? policy = null)
@@ -893,11 +902,118 @@ namespace AssetStudio
 
         public MemoryBudgetPolicy Policy { get; }
 
+        public GlobalWorkloadCoordinator? WorkloadCoordinator => Volatile.Read(ref _workloadCoordinator);
+
+        public void AttachWorkloadCoordinator(GlobalWorkloadCoordinator? coordinator)
+        {
+            GlobalWorkloadCoordinator? previous = null;
+            bool wakePrevious = false;
+            bool wakeCurrent = false;
+
+            lock (_coordinatorHintGate)
+            {
+                previous = _workloadCoordinator;
+                if (ReferenceEquals(previous, coordinator))
+                {
+                    return;
+                }
+
+                if (previous != null && _reportedExternalInteractiveWaiters > 0)
+                {
+                    wakePrevious = previous.ApplyExternalInteractiveWaitersDelta(-_reportedExternalInteractiveWaiters);
+                }
+
+                _reportedExternalInteractiveWaiters = 0;
+                Volatile.Write(ref _workloadCoordinator, coordinator);
+
+                if (coordinator != null)
+                {
+                    int desired = GetTotalInteractiveWaiterCount();
+                    if (desired > 0)
+                    {
+                        wakeCurrent = coordinator.ApplyExternalInteractiveWaitersDelta(desired);
+                        _reportedExternalInteractiveWaiters = desired;
+                    }
+                }
+            }
+
+            if (wakePrevious)
+            {
+                previous?.WakeGlobalWaitersIfPending();
+            }
+
+            if (wakeCurrent)
+            {
+                coordinator?.WakeGlobalWaitersIfPending();
+            }
+        }
+
+        internal bool TryAttachWorkloadCoordinator(GlobalWorkloadCoordinator coordinator)
+        {
+            ArgumentNullException.ThrowIfNull(coordinator);
+            bool wakeCurrent = false;
+
+            lock (_coordinatorHintGate)
+            {
+                if (_workloadCoordinator != null)
+                {
+                    return false;
+                }
+
+                _reportedExternalInteractiveWaiters = 0;
+                Volatile.Write(ref _workloadCoordinator, coordinator);
+
+                int desired = GetTotalInteractiveWaiterCount();
+                if (desired > 0)
+                {
+                    wakeCurrent = coordinator.ApplyExternalInteractiveWaitersDelta(desired);
+                    _reportedExternalInteractiveWaiters = desired;
+                }
+            }
+
+            if (wakeCurrent)
+            {
+                coordinator.WakeGlobalWaitersIfPending();
+            }
+
+            return true;
+        }
+
+        internal void DetachWorkloadCoordinatorIfMatches(GlobalWorkloadCoordinator? coordinator)
+        {
+            if (coordinator == null)
+            {
+                return;
+            }
+
+            bool wakePrevious = false;
+            lock (_coordinatorHintGate)
+            {
+                if (!ReferenceEquals(_workloadCoordinator, coordinator))
+                {
+                    return;
+                }
+
+                if (_reportedExternalInteractiveWaiters > 0)
+                {
+                    wakePrevious = coordinator.ApplyExternalInteractiveWaitersDelta(-_reportedExternalInteractiveWaiters);
+                }
+
+                _reportedExternalInteractiveWaiters = 0;
+                Volatile.Write(ref _workloadCoordinator, null);
+            }
+
+            if (wakePrevious)
+            {
+                coordinator.WakeGlobalWaitersIfPending();
+            }
+        }
+
         public long EffectiveMaxTotalMemoryBytes
         {
             get
             {
-                lock (_gate)
+                lock (_memoryGate)
                 {
                     return GetEffectiveTotalLimitLocked();
                 }
@@ -908,7 +1024,7 @@ namespace AssetStudio
         {
             get
             {
-                lock (_gate)
+                lock (_cpuLane.Gate)
                 {
                     return _cpuLane.Limit;
                 }
@@ -919,7 +1035,7 @@ namespace AssetStudio
         {
             get
             {
-                lock (_gate)
+                lock (_ioLane.Gate)
                 {
                     return _ioLane.Limit;
                 }
@@ -930,7 +1046,7 @@ namespace AssetStudio
         {
             get
             {
-                lock (_gate)
+                lock (_memoryGate)
                 {
                     return _parallelismScale;
                 }
@@ -941,7 +1057,7 @@ namespace AssetStudio
         {
             get
             {
-                lock (_gate)
+                lock (_memoryGate)
                 {
                     return _preferDiskSpill;
                 }
@@ -955,7 +1071,7 @@ namespace AssetStudio
                 throw new ArgumentOutOfRangeException(nameof(category), category, "Unknown memory budget category.");
             }
 
-            lock (_gate)
+            lock (_memoryGate)
             {
                 return GetEffectiveCategoryCapBytesLocked(category);
             }
@@ -981,23 +1097,38 @@ namespace AssetStudio
             List<(ConcurrencyWaiter Waiter, ConcurrencyLease Lease, CancellationTokenRegistration Registration)>? cpuGrants = null;
             List<(ConcurrencyWaiter Waiter, ConcurrencyLease Lease, CancellationTokenRegistration Registration)>? ioGrants = null;
 
-            lock (_gate)
+            lock (_adaptiveUpdateGate)
             {
-                if (_disposed)
+                lock (_memoryGate)
                 {
-                    return;
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    _adaptiveMaxTotalBytes = adaptiveMaxTotalBytes;
+                    _parallelismScale = clampedScale;
+                    _preferDiskSpill = preferDiskSpill;
+                    memoryGrants = DrainEligibleMemoryWaitersLocked();
                 }
 
-                _adaptiveMaxTotalBytes = adaptiveMaxTotalBytes;
-                _parallelismScale = clampedScale;
-                _preferDiskSpill = preferDiskSpill;
+                lock (_cpuLane.Gate)
+                {
+                    if (!_disposed)
+                    {
+                        _cpuLane.Limit = ComputeScaledConcurrency(Policy.MaxCpuConcurrency, clampedScale);
+                        cpuGrants = DrainEligibleConcurrencyWaitersLocked(ConcurrencyLane.Cpu, _cpuLane);
+                    }
+                }
 
-                _cpuLane.Limit = ComputeScaledConcurrency(Policy.MaxCpuConcurrency, clampedScale);
-                _ioLane.Limit = ComputeScaledConcurrency(Policy.MaxIoConcurrency, clampedScale);
-
-                memoryGrants = DrainEligibleMemoryWaitersLocked();
-                cpuGrants = DrainEligibleConcurrencyWaitersLocked(ConcurrencyLane.Cpu, _cpuLane);
-                ioGrants = DrainEligibleConcurrencyWaitersLocked(ConcurrencyLane.Io, _ioLane);
+                lock (_ioLane.Gate)
+                {
+                    if (!_disposed)
+                    {
+                        _ioLane.Limit = ComputeScaledConcurrency(Policy.MaxIoConcurrency, clampedScale);
+                        ioGrants = DrainEligibleConcurrencyWaitersLocked(ConcurrencyLane.Io, _ioLane);
+                    }
+                }
             }
 
             if (memoryGrants != null)
@@ -1014,6 +1145,8 @@ namespace AssetStudio
             {
                 CompleteConcurrencyGrants(ioGrants);
             }
+
+            NotifyInteractiveWaitersHint();
         }
 
         public long TrimReadBufferPool(long targetRetainedBytes = 0)
@@ -1063,7 +1196,7 @@ namespace AssetStudio
             List<(MemoryWaiter Waiter, MemoryLease Lease, CancellationTokenRegistration Registration)>? grants = null;
             bool resized = false;
 
-            lock (_gate)
+            lock (_memoryGate)
             {
                 if (_disposed || lease.IsDisposed)
                 {
@@ -1114,6 +1247,7 @@ namespace AssetStudio
             if (grants != null)
             {
                 CompleteMemoryGrants(grants);
+                NotifyInteractiveWaitersHint();
             }
 
             return resized;
@@ -1137,7 +1271,7 @@ namespace AssetStudio
             ValidateBytesAndCategory(bytes, category);
             lease = null;
 
-            lock (_gate)
+            lock (_memoryGate)
             {
                 if (_disposed)
                 {
@@ -1194,7 +1328,8 @@ namespace AssetStudio
 
             MemoryWaiter waiter;
             long effectiveCapExceeded = 0;
-            lock (_gate)
+            bool notifyInteractive = false;
+            lock (_memoryGate)
             {
                 if (_disposed)
                 {
@@ -1226,6 +1361,8 @@ namespace AssetStudio
                     if (priority == WorkPriority.Interactive)
                     {
                         _interactiveWaits++;
+                        Volatile.Write(ref _memoryInteractiveWaiterCount, _interactiveMemoryWaiters.Count);
+                        notifyInteractive = true;
                     }
                     else
                     {
@@ -1240,6 +1377,11 @@ namespace AssetStudio
                 $"Requested memory lease of {bytes} bytes exceeds configured {category} budget of {effectiveCapExceeded} bytes.");
 
         RegisterCancellation:
+            if (notifyInteractive)
+            {
+                NotifyInteractiveWaitersHint();
+            }
+
             if (cancellationToken.CanBeCanceled)
             {
                 var reg = cancellationToken.Register(static state =>
@@ -1249,7 +1391,7 @@ namespace AssetStudio
                 }, (this, waiter, cancellationToken));
 
                 bool shouldDisposeNow;
-                lock (_gate)
+                lock (_memoryGate)
                 {
                     if (waiter.Completed)
                     {
@@ -1333,7 +1475,7 @@ namespace AssetStudio
             bool eligibleForPool = false;
             MemoryLease? lease = null;
 
-            lock (_gate)
+            lock (_memoryGate)
             {
                 if (_disposed)
                 {
@@ -1414,8 +1556,9 @@ namespace AssetStudio
             MemoryLease? immediateLease = null;
             MemoryWaiter? waiter = null;
             long effectiveCapExceeded = 0;
+            bool notifyInteractive = false;
 
-            lock (_gate)
+            lock (_memoryGate)
             {
                 if (_disposed)
                 {
@@ -1453,6 +1596,8 @@ namespace AssetStudio
                     if (priority == WorkPriority.Interactive)
                     {
                         _interactiveWaits++;
+                        Volatile.Write(ref _memoryInteractiveWaiterCount, _interactiveMemoryWaiters.Count);
+                        notifyInteractive = true;
                     }
                     else
                     {
@@ -1465,6 +1610,11 @@ namespace AssetStudio
             {
                 throw new InvalidOperationException(
                     $"Requested memory lease of {minimumLength} bytes exceeds configured {category} budget of {effectiveCapExceeded} bytes.");
+            }
+
+            if (notifyInteractive)
+            {
+                NotifyInteractiveWaitersHint();
             }
 
             MemoryLease lease;
@@ -1483,7 +1633,7 @@ namespace AssetStudio
                     }, (this, waiter!, cancellationToken));
 
                     bool shouldDisposeNow;
-                    lock (_gate)
+                    lock (_memoryGate)
                     {
                         if (waiter!.Completed)
                         {
@@ -1634,7 +1784,23 @@ namespace AssetStudio
                 pooledRetained = _pooledBufferRetainedBytes;
             }
 
-            lock (_gate)
+            int maxCpu;
+            int activeCpu;
+            lock (_cpuLane.Gate)
+            {
+                maxCpu = _cpuLane.Limit;
+                activeCpu = _cpuLane.Active;
+            }
+
+            int maxIo;
+            int activeIo;
+            lock (_ioLane.Gate)
+            {
+                maxIo = _ioLane.Limit;
+                activeIo = _ioLane.Active;
+            }
+
+            lock (_memoryGate)
             {
                 long effectiveTotalLimit = GetEffectiveTotalLimitLocked();
                 var categories = new Dictionary<MemoryBudgetCategory, MemoryCategoryUsageSnapshot>(CategoryCount);
@@ -1667,11 +1833,11 @@ namespace AssetStudio
                     PooledBufferActiveBytes: pooledActive,
                     PooledBufferPeakBytes: pooledPeak,
                     PooledBufferRetainedBytes: pooledRetained,
-                    MaxCpuConcurrency: _cpuLane.Limit,
-                    MaxIoConcurrency: _ioLane.Limit,
+                    MaxCpuConcurrency: maxCpu,
+                    MaxIoConcurrency: maxIo,
                     MaxMemoryConcurrentLeases: Policy.MaxMemoryConcurrentLeases,
-                    ActiveCpuWork: _cpuLane.Active,
-                    ActiveIoWork: _ioLane.Active,
+                    ActiveCpuWork: activeCpu,
+                    ActiveIoWork: activeIo,
                     CategoryUsage: categories);
             }
         }
@@ -1680,7 +1846,7 @@ namespace AssetStudio
         {
             List<(MemoryWaiter Waiter, MemoryLease Lease, CancellationTokenRegistration Registration)>? grants = null;
 
-            lock (_gate)
+            lock (_memoryGate)
             {
                 long bytes = lease.TakeReservedBytesLocked();
                 int catIdx = (int)lease.Category;
@@ -1698,16 +1864,17 @@ namespace AssetStudio
             if (grants != null)
             {
                 CompleteMemoryGrants(grants);
+                NotifyInteractiveWaitersHint();
             }
         }
 
         internal void ReleaseConcurrencySlot(ConcurrencyLane lane)
         {
             List<(ConcurrencyWaiter Waiter, ConcurrencyLease Lease, CancellationTokenRegistration Registration)>? grants = null;
+            var laneState = GetLaneState(lane);
 
-            lock (_gate)
+            lock (laneState.Gate)
             {
-                var laneState = GetLaneState(lane);
                 laneState.Active = Math.Max(0, laneState.Active - 1);
 
                 if (!_disposed)
@@ -1719,20 +1886,21 @@ namespace AssetStudio
             if (grants != null)
             {
                 CompleteConcurrencyGrants(grants);
+                NotifyInteractiveWaitersHint();
             }
         }
 
         private bool TryAcquireLaneSlot(ConcurrencyLane lane, WorkPriority priority, out ConcurrencyLease? lease)
         {
             lease = null;
-            lock (_gate)
+            var laneState = GetLaneState(lane);
+            lock (laneState.Gate)
             {
                 if (_disposed)
                 {
                     throw new ObjectDisposedException(nameof(MemoryBudgetTracker));
                 }
 
-                var laneState = GetLaneState(lane);
                 bool blockedByInteractive = priority == WorkPriority.Batch && laneState.InteractiveWaiters.Count > 0;
                 if (!blockedByInteractive && laneState.Active < laneState.Limit)
                 {
@@ -1753,14 +1921,15 @@ namespace AssetStudio
             cancellationToken.ThrowIfCancellationRequested();
 
             ConcurrencyWaiter waiter;
-            lock (_gate)
+            var laneState = GetLaneState(lane);
+            bool notifyInteractive = false;
+            lock (laneState.Gate)
             {
                 if (_disposed)
                 {
                     throw new ObjectDisposedException(nameof(MemoryBudgetTracker));
                 }
 
-                var laneState = GetLaneState(lane);
                 bool blockedByInteractive = priority == WorkPriority.Batch && laneState.InteractiveWaiters.Count > 0;
                 if (!blockedByInteractive && laneState.Active < laneState.Limit)
                 {
@@ -1773,6 +1942,16 @@ namespace AssetStudio
                     ? laneState.InteractiveWaiters
                     : laneState.BatchWaiters;
                 waiter.Node = queue.AddLast(waiter);
+                if (priority == WorkPriority.Interactive)
+                {
+                    SetLaneInteractiveWaiterCount(lane, laneState.InteractiveWaiters.Count);
+                    notifyInteractive = true;
+                }
+            }
+
+            if (notifyInteractive)
+            {
+                NotifyInteractiveWaitersHint();
             }
 
             if (cancellationToken.CanBeCanceled)
@@ -1784,7 +1963,7 @@ namespace AssetStudio
                 }, (this, waiter, cancellationToken));
 
                 bool shouldDisposeNow;
-                lock (_gate)
+                lock (laneState.Gate)
                 {
                     if (waiter.Completed)
                     {
@@ -1990,6 +2169,7 @@ namespace AssetStudio
                 grants.Add((selected, lease, reg));
             }
 
+            Volatile.Write(ref _memoryInteractiveWaiterCount, _interactiveMemoryWaiters.Count);
             return grants;
         }
 
@@ -2088,6 +2268,7 @@ namespace AssetStudio
                 grants.Add((selected, lease, reg));
             }
 
+            SetLaneInteractiveWaiterCount(lane, laneState.InteractiveWaiters.Count);
             return grants;
         }
 
@@ -2139,7 +2320,7 @@ namespace AssetStudio
         {
             bool removed = false;
             CancellationTokenRegistration reg = default;
-            lock (_gate)
+            lock (_memoryGate)
             {
                 if (!waiter.Completed && waiter.Node != null)
                 {
@@ -2151,6 +2332,11 @@ namespace AssetStudio
                     waiter.Completed = true;
                     reg = waiter.CancellationRegistration;
                     waiter.CancellationRegistration = default;
+                    if (waiter.Priority == WorkPriority.Interactive)
+                    {
+                        Volatile.Write(ref _memoryInteractiveWaiterCount, _interactiveMemoryWaiters.Count);
+                    }
+
                     removed = true;
                 }
             }
@@ -2159,6 +2345,10 @@ namespace AssetStudio
             {
                 reg.Dispose();
                 waiter.Tcs.TrySetCanceled(token);
+                if (waiter.Priority == WorkPriority.Interactive)
+                {
+                    NotifyInteractiveWaitersHint();
+                }
             }
         }
 
@@ -2166,11 +2356,11 @@ namespace AssetStudio
         {
             bool removed = false;
             CancellationTokenRegistration reg = default;
-            lock (_gate)
+            var laneState = GetLaneState(waiter.Lane);
+            lock (laneState.Gate)
             {
                 if (!waiter.Completed && waiter.Node != null)
                 {
-                    var laneState = GetLaneState(waiter.Lane);
                     var queue = waiter.Priority == WorkPriority.Interactive
                         ? laneState.InteractiveWaiters
                         : laneState.BatchWaiters;
@@ -2179,6 +2369,11 @@ namespace AssetStudio
                     waiter.Completed = true;
                     reg = waiter.CancellationRegistration;
                     waiter.CancellationRegistration = default;
+                    if (waiter.Priority == WorkPriority.Interactive)
+                    {
+                        SetLaneInteractiveWaiterCount(waiter.Lane, laneState.InteractiveWaiters.Count);
+                    }
+
                     removed = true;
                 }
             }
@@ -2187,6 +2382,59 @@ namespace AssetStudio
             {
                 reg.Dispose();
                 waiter.Tcs.TrySetCanceled(token);
+                if (waiter.Priority == WorkPriority.Interactive)
+                {
+                    NotifyInteractiveWaitersHint();
+                }
+            }
+        }
+
+        private void SetLaneInteractiveWaiterCount(ConcurrencyLane lane, int count)
+        {
+            if (lane == ConcurrencyLane.Cpu)
+            {
+                Volatile.Write(ref _cpuInteractiveWaiterCount, count);
+            }
+            else if (lane == ConcurrencyLane.Io)
+            {
+                Volatile.Write(ref _ioInteractiveWaiterCount, count);
+            }
+        }
+
+        private int GetTotalInteractiveWaiterCount()
+        {
+            return Volatile.Read(ref _memoryInteractiveWaiterCount)
+                + Volatile.Read(ref _cpuInteractiveWaiterCount)
+                + Volatile.Read(ref _ioInteractiveWaiterCount);
+        }
+
+        private void NotifyInteractiveWaitersHint()
+        {
+            GlobalWorkloadCoordinator? coordinator;
+            bool shouldWake = false;
+
+            lock (_coordinatorHintGate)
+            {
+                coordinator = _workloadCoordinator;
+                if (coordinator == null)
+                {
+                    return;
+                }
+
+                int desired = GetTotalInteractiveWaiterCount();
+                int delta = desired - _reportedExternalInteractiveWaiters;
+                if (delta == 0)
+                {
+                    return;
+                }
+
+                _reportedExternalInteractiveWaiters = desired;
+                shouldWake = coordinator.ApplyExternalInteractiveWaitersDelta(delta);
+            }
+
+            if (shouldWake)
+            {
+                coordinator.WakeGlobalWaitersIfPending();
             }
         }
 
@@ -2251,7 +2499,7 @@ namespace AssetStudio
             List<(MemoryWaiter Waiter, CancellationTokenRegistration Registration)>? memoryWaiters = null;
             List<(ConcurrencyWaiter Waiter, CancellationTokenRegistration Registration)>? concurrencyWaiters = null;
 
-            lock (_gate)
+            lock (_memoryGate)
             {
                 if (_disposed)
                 {
@@ -2262,14 +2510,22 @@ namespace AssetStudio
                 memoryWaiters = new List<(MemoryWaiter, CancellationTokenRegistration)>(_interactiveMemoryWaiters.Count + _batchMemoryWaiters.Count);
                 CollectAndClearMemoryWaitersLocked(_interactiveMemoryWaiters, memoryWaiters);
                 CollectAndClearMemoryWaitersLocked(_batchMemoryWaiters, memoryWaiters);
+                Volatile.Write(ref _memoryInteractiveWaiterCount, 0);
+            }
 
-                concurrencyWaiters = new List<(ConcurrencyWaiter, CancellationTokenRegistration)>(
-                    _cpuLane.InteractiveWaiters.Count + _cpuLane.BatchWaiters.Count
-                    + _ioLane.InteractiveWaiters.Count + _ioLane.BatchWaiters.Count);
+            concurrencyWaiters = new List<(ConcurrencyWaiter, CancellationTokenRegistration)>();
+            lock (_cpuLane.Gate)
+            {
                 CollectAndClearConcurrencyWaitersLocked(_cpuLane.InteractiveWaiters, concurrencyWaiters);
                 CollectAndClearConcurrencyWaitersLocked(_cpuLane.BatchWaiters, concurrencyWaiters);
+                Volatile.Write(ref _cpuInteractiveWaiterCount, 0);
+            }
+
+            lock (_ioLane.Gate)
+            {
                 CollectAndClearConcurrencyWaitersLocked(_ioLane.InteractiveWaiters, concurrencyWaiters);
                 CollectAndClearConcurrencyWaitersLocked(_ioLane.BatchWaiters, concurrencyWaiters);
+                Volatile.Write(ref _ioInteractiveWaiterCount, 0);
             }
 
             lock (_poolGate)
@@ -2282,6 +2538,8 @@ namespace AssetStudio
                 _pooledBufferRetainedBytes = 0;
             }
 
+            NotifyInteractiveWaitersHint();
+
             var disposedEx = new ObjectDisposedException(nameof(MemoryBudgetTracker));
             if (memoryWaiters != null)
             {
@@ -2292,13 +2550,10 @@ namespace AssetStudio
                 }
             }
 
-            if (concurrencyWaiters != null)
+            foreach (var (w, reg) in concurrencyWaiters)
             {
-                foreach (var (w, reg) in concurrencyWaiters)
-                {
-                    reg.Dispose();
-                    w.Tcs.TrySetException(disposedEx);
-                }
+                reg.Dispose();
+                w.Tcs.TrySetException(disposedEx);
             }
         }
 

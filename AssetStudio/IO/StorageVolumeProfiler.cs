@@ -109,11 +109,20 @@ namespace AssetStudio
                 return GetProfileForMedia(StorageMediaKind.Unknown, isCompressed);
             }
 
-            StorageIoProfile baseProfile = s_volumeCache.GetOrAdd(cacheKey, static key =>
+            if (!s_volumeCache.TryGetValue(cacheKey, out StorageIoProfile baseProfile))
             {
-                StorageMediaKind mediaKind = ProbeVolumeMediaKind(key);
-                return GetProfileForMedia(mediaKind, isCompressed: false);
-            });
+                StorageMediaKind mediaKind = ProbeVolumeMediaKind(cacheKey);
+                StorageIoProfile probed = GetProfileForMedia(mediaKind, isCompressed: false);
+                if (s_volumeCache.TryAdd(cacheKey, probed))
+                {
+                    baseProfile = probed;
+                    AssetStudio.Scheduling.GlobalWorkloadCoordinator.Default.RegisterVolumeProfile(cacheKey, probed.MaxConcurrentReads);
+                }
+                else
+                {
+                    baseProfile = s_volumeCache.GetOrAdd(cacheKey, static (_, value) => value, probed);
+                }
+            }
 
             return isCompressed
                 ? GetProfileForMedia(baseProfile.MediaKind, isCompressed: true)
