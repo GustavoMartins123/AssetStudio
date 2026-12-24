@@ -807,20 +807,22 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         state.NeedsFrameRefresh = false;
         state.HasUnconvergedTemporalState = false;
 
-        // ActivePresentToken prevents idle spin until cleared by completion, error, suspend, or stop.
+        // ActivePresentToken polls on a bounded watchdog interval (avoiding tight 0 ms spin) until cleared by completion, error, suspend, stop, or watchdog recovery.
         var observeMethod = typeof(SceneRenderingCoordinator).GetMethod("ObserveInFlightPresentTask", BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(observeMethod);
 
         state.Generation = 1;
         Volatile.Write(ref state.ActivePresentToken, 42L);
-        Assert.Equal(-1, coordinator.GetNextFrameLoopDelayMs());
-        Assert.False(coordinator.ShouldKeepFrameLoopAlive());
+        Assert.Equal(16, coordinator.GetNextFrameLoopDelayMs());
+        Assert.True(coordinator.ShouldKeepFrameLoopAlive());
 
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         observeMethod.Invoke(coordinator, [tcs.Task, 42L, 1, "TestPresent"]);
         Assert.Equal(42L, Volatile.Read(ref state.ActivePresentToken));
         tcs.SetResult(true);
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref state.ActivePresentToken) == 0L, TimeSpan.FromSeconds(2)));
+        Assert.Equal(-1, coordinator.GetNextFrameLoopDelayMs());
+        Assert.False(coordinator.ShouldKeepFrameLoopAlive());
 
         // Stale token completion must not clear a newer active present token.
         Volatile.Write(ref state.ActivePresentToken, 99L);
