@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Modding
 {
@@ -115,12 +116,21 @@ namespace AssetStudio.Modding
         }
 
         public static ParallelOptions CreateSemanticGraphParallelOptions(int maxDegreeOfParallelism = 0)
+            => CreateSemanticGraphParallelOptions(maxDegreeOfParallelism, CancellationToken.None);
+
+        public static ParallelOptions CreateSemanticGraphParallelOptions(int maxDegreeOfParallelism, CancellationToken cancellationToken)
         {
+            var requested = maxDegreeOfParallelism > 0
+                ? maxDegreeOfParallelism
+                : GetSemanticGraphMaxDegreeOfParallelism();
+            var coordinated = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.Background,
+                WorkloadPriority.Background,
+                requested);
             return new ParallelOptions
             {
-                MaxDegreeOfParallelism = maxDegreeOfParallelism > 0
-                    ? maxDegreeOfParallelism
-                    : GetSemanticGraphMaxDegreeOfParallelism()
+                MaxDegreeOfParallelism = coordinated,
+                CancellationToken = cancellationToken
             };
         }
 
@@ -134,11 +144,13 @@ namespace AssetStudio.Modding
             out Dictionary<Material, Texture2D?> materialMainTextureCacheOut,
             out Dictionary<Material, Material?> materialPreviewMaterialCacheOut,
             out Dictionary<Material, Dictionary<string, Texture2D?>> materialTextureSlotsCacheOut,
-            out SemanticAssetRelations semanticRelationsOut)
+            out SemanticAssetRelations semanticRelationsOut,
+            CancellationToken cancellationToken = default)
         {
             var localObjectToAssetItemCache = new Dictionary<AssetStudio.Object, AssetItem>(localExportableAssets.Count);
             foreach (var item in localExportableAssets)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var asset = item.Asset;
                 if (asset != null)
                 {
@@ -154,10 +166,12 @@ namespace AssetStudio.Modding
             var localMaterialTextureSlotsCache = new Dictionary<Material, Dictionary<string, Texture2D?>>();
             var localSemanticRelations = new SemanticAssetRelations();
 
+            var sharedExternalLookup = BuildSharedExternalFileLookup(assetsFileList);
             var fileResults = new AssetReferenceIndexBuildResult?[assetsFileList.Count];
-            Parallel.For(0, assetsFileList.Count, CreateSemanticGraphParallelOptions(), index =>
+            Parallel.For(0, assetsFileList.Count, CreateSemanticGraphParallelOptions(0, cancellationToken), index =>
             {
-                fileResults[index] = BuildAssetReferenceIndexForFile(assetsFileList[index]);
+                cancellationToken.ThrowIfCancellationRequested();
+                fileResults[index] = BuildAssetReferenceIndexForFile(assetsFileList[index], sharedExternalLookup, cancellationToken);
             });
 
             foreach (var fileResult in fileResults)
@@ -234,21 +248,24 @@ namespace AssetStudio.Modding
         internal static void BuildSemanticRelationsForFilesBackground(
             IReadOnlyList<SerializedFile> assetsFileList,
             SemanticAssetRelations targetRelations,
-            int maxDegreeOfParallelism)
+            int maxDegreeOfParallelism,
+            CancellationToken cancellationToken = default)
         {
             if (assetsFileList == null || assetsFileList.Count == 0 || targetRelations == null)
             {
                 return;
             }
 
+            var sharedExternalLookup = BuildSharedExternalFileLookup(assetsFileList);
             if (assetsFileList.Count == 1 || maxDegreeOfParallelism == 1)
             {
                 for (int i = 0; i < assetsFileList.Count; i++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var singleFile = assetsFileList[i];
                     if (singleFile != null)
                     {
-                        var singleResult = BuildAssetReferenceIndexForFile(singleFile);
+                        var singleResult = BuildAssetReferenceIndexForFile(singleFile, sharedExternalLookup, cancellationToken);
                         targetRelations.Merge(singleResult.SemanticRelations);
                     }
                 }
@@ -256,13 +273,14 @@ namespace AssetStudio.Modding
             }
 
             var fileResults = new SemanticAssetRelations?[assetsFileList.Count];
-            var parallelOptions = CreateSemanticGraphParallelOptions(maxDegreeOfParallelism);
+            var parallelOptions = CreateSemanticGraphParallelOptions(maxDegreeOfParallelism, cancellationToken);
             Parallel.For(0, assetsFileList.Count, parallelOptions, index =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var file = assetsFileList[index];
                 if (file != null)
                 {
-                    fileResults[index] = BuildAssetReferenceIndexForFile(file).SemanticRelations;
+                    fileResults[index] = BuildAssetReferenceIndexForFile(file, sharedExternalLookup, cancellationToken).SemanticRelations;
                 }
             });
 
@@ -275,11 +293,24 @@ namespace AssetStudio.Modding
             }
         }
 
+        private static Dictionary<string, SerializedFile>? BuildSharedExternalFileLookup(IReadOnlyList<SerializedFile> assetsFileList)
+            => FileSemanticLookupContext.BuildSharedLookup(assetsFileList);
+
+        private static Dictionary<string, SerializedFile>? BuildSharedExternalFileLookup(AssetsManager? assetsManager)
+            => FileSemanticLookupContext.BuildSharedLookup(assetsManager);
+
         internal static AssetReferenceIndexBuildResult BuildAssetReferenceIndexForFile(SerializedFile file)
+            => BuildAssetReferenceIndexForFile(file, sharedExternalFileLookup: null, CancellationToken.None);
+
+        internal static AssetReferenceIndexBuildResult BuildAssetReferenceIndexForFile(
+            SerializedFile file,
+            Dictionary<string, SerializedFile>? sharedExternalFileLookup,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var result = new AssetReferenceIndexBuildResult();
             var previousLookupContext = t_activeFileLookupContext;
-            var lookupContext = new FileSemanticLookupContext(file);
+            var lookupContext = new FileSemanticLookupContext(file, sharedExternalFileLookup);
             t_activeFileLookupContext = lookupContext;
             try
             {
@@ -300,6 +331,7 @@ namespace AssetStudio.Modding
 
                 foreach (var obj in objectsSnapshot)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (obj is AssetBundle assetBundle)
                     {
                         AddAssetBundleContainerReferences(containerReferences, assetBundle);
@@ -2421,12 +2453,15 @@ namespace AssetStudio.Modding
             var failedSources = new List<string>();
             var effectiveFlushThreshold = Math.Max(1, stagingFlushRowThreshold);
             const int batchSize = 24;
-            var parallelOptions = CreateSemanticGraphParallelOptions();
-            parallelOptions.CancellationToken = cancellationToken;
+            var parallelOptions = CreateSemanticGraphParallelOptions(0, cancellationToken);
 
             for (var i = 0; i < sourcePaths.Count; i += batchSize)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                parallelOptions.MaxDegreeOfParallelism = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                    WorkloadKind.Background,
+                    WorkloadPriority.Background,
+                    GetSemanticGraphMaxDegreeOfParallelism());
                 var batchCount = Math.Min(batchSize, sourcePaths.Count - i);
                 var batch = new string[batchCount];
                 for (var b = 0; b < batchCount; b++)
@@ -2452,6 +2487,7 @@ namespace AssetStudio.Modding
 
                     Parallel.For(0, batch.Length, parallelOptions, j =>
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var filesForSource = filesBySource[j];
                         if (filesForSource.Count == 0)
                         {
@@ -2491,13 +2527,15 @@ namespace AssetStudio.Modding
                         }
                     }
 
+                    var sharedBatchExternalLookup = BuildSharedExternalFileLookup(assetsManager);
                     var perFileRelations = new SemanticAssetRelations?[flattenedFiles.Count];
                     Parallel.For(0, flattenedFiles.Count, parallelOptions, flatIndex =>
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var entry = flattenedFiles[flatIndex];
                         try
                         {
-                            perFileRelations[flatIndex] = BuildAssetReferenceIndexForFile(entry.File).SemanticRelations;
+                            perFileRelations[flatIndex] = BuildAssetReferenceIndexForFile(entry.File, sharedBatchExternalLookup, cancellationToken).SemanticRelations;
                         }
                         catch (OperationCanceledException)
                         {
@@ -3191,7 +3229,92 @@ namespace AssetStudio.Modding
                 return value;
             }
 
-            public FileSemanticLookupContext(SerializedFile sourceFile)
+            private static Dictionary<string, SerializedFile>? BuildFileLookupFromSnapshot(SerializedFile[] snapshot)
+            {
+                if (snapshot.Length == 0)
+                {
+                    return null;
+                }
+
+                var byFileName = new Dictionary<string, SerializedFile>(snapshot.Length * 2, StringComparer.OrdinalIgnoreCase);
+                for (var f = 0; f < snapshot.Length; f++)
+                {
+                    var candidate = snapshot[f];
+                    if (candidate == null)
+                    {
+                        continue;
+                    }
+
+                    var fn = GetSemanticFileName(candidate.fileName);
+                    if (!string.IsNullOrEmpty(fn))
+                    {
+                        byFileName.TryAdd(fn, candidate);
+                    }
+
+                    var origFn = GetSemanticFileName(candidate.originalPath);
+                    if (!string.IsNullOrEmpty(origFn))
+                    {
+                        byFileName.TryAdd(origFn, candidate);
+                    }
+
+                    var fullFn = GetSemanticFileName(candidate.fullName);
+                    if (!string.IsNullOrEmpty(fullFn))
+                    {
+                        byFileName.TryAdd(fullFn, candidate);
+                    }
+                }
+
+                return byFileName;
+            }
+
+            public static Dictionary<string, SerializedFile>? BuildSharedLookup(AssetsManager? assetsManager)
+            {
+                if (assetsManager == null)
+                {
+                    return null;
+                }
+
+                SerializedFile[] snapshot;
+                lock (assetsManager.loadLock)
+                {
+                    var list = assetsManager.assetsFileList;
+                    if (list.Count == 0)
+                    {
+                        return null;
+                    }
+
+                    snapshot = list.ToArray();
+                }
+
+                return BuildFileLookupFromSnapshot(snapshot);
+            }
+
+            public static Dictionary<string, SerializedFile>? BuildSharedLookup(IReadOnlyList<SerializedFile> assetsFileList)
+            {
+                if (assetsFileList.Count == 0)
+                {
+                    return null;
+                }
+
+                for (var i = 0; i < assetsFileList.Count; i++)
+                {
+                    var manager = assetsFileList[i]?.assetsManager;
+                    if (manager != null)
+                    {
+                        return BuildSharedLookup(manager);
+                    }
+                }
+
+                var snapshot = new SerializedFile[assetsFileList.Count];
+                for (var i = 0; i < assetsFileList.Count; i++)
+                {
+                    snapshot[i] = assetsFileList[i];
+                }
+
+                return BuildFileLookupFromSnapshot(snapshot);
+            }
+
+            public FileSemanticLookupContext(SerializedFile sourceFile, Dictionary<string, SerializedFile>? sharedByFileName = null)
             {
                 SourceFile = sourceFile;
 
@@ -3209,64 +3332,29 @@ namespace AssetStudio.Modding
                         }
                     }
 
-                    var assetsManager = sourceFile.assetsManager;
-                    if (assetsManager != null)
+                    var byFileName = sharedByFileName ?? BuildSharedLookup(sourceFile.assetsManager);
+                    if (byFileName != null && byFileName.Count > 0)
                     {
                         _loadedExternals = new SerializedFile?[externals.Count];
-                        lock (assetsManager.loadLock)
+                        for (var i = 0; i < externals.Count; i++)
                         {
-                            var assetsFileList = assetsManager.assetsFileList;
-                            if (assetsFileList.Count > 0)
+                            var ext = externals[i];
+                            if (ext == null)
                             {
-                                var byFileName = new Dictionary<string, SerializedFile>(assetsFileList.Count * 2, StringComparer.OrdinalIgnoreCase);
-                                for (var f = 0; f < assetsFileList.Count; f++)
-                                {
-                                    var candidate = assetsFileList[f];
-                                    if (candidate == null)
-                                    {
-                                        continue;
-                                    }
+                                continue;
+                            }
 
-                                    var fn = GetSemanticFileName(candidate.fileName);
-                                    if (!string.IsNullOrEmpty(fn))
-                                    {
-                                        byFileName.TryAdd(fn, candidate);
-                                    }
+                            var extFile = GetSemanticFileName(ext.fileName);
+                            if (!string.IsNullOrEmpty(extFile) && byFileName.TryGetValue(extFile, out var matched))
+                            {
+                                _loadedExternals[i] = matched;
+                                continue;
+                            }
 
-                                    var origFn = GetSemanticFileName(candidate.originalPath);
-                                    if (!string.IsNullOrEmpty(origFn))
-                                    {
-                                        byFileName.TryAdd(origFn, candidate);
-                                    }
-
-                                    var fullFn = GetSemanticFileName(candidate.fullName);
-                                    if (!string.IsNullOrEmpty(fullFn))
-                                    {
-                                        byFileName.TryAdd(fullFn, candidate);
-                                    }
-                                }
-
-                                for (var i = 0; i < externals.Count; i++)
-                                {
-                                    var ext = externals[i];
-                                    if (ext == null)
-                                    {
-                                        continue;
-                                    }
-
-                                    var extFile = GetSemanticFileName(ext.fileName);
-                                    if (!string.IsNullOrEmpty(extFile) && byFileName.TryGetValue(extFile, out var matched))
-                                    {
-                                        _loadedExternals[i] = matched;
-                                        continue;
-                                    }
-
-                                    var extPathFile = GetSemanticFileName(ext.pathName);
-                                    if (!string.IsNullOrEmpty(extPathFile) && byFileName.TryGetValue(extPathFile, out matched))
-                                    {
-                                        _loadedExternals[i] = matched;
-                                    }
-                                }
+                            var extPathFile = GetSemanticFileName(ext.pathName);
+                            if (!string.IsNullOrEmpty(extPathFile) && byFileName.TryGetValue(extPathFile, out matched))
+                            {
+                                _loadedExternals[i] = matched;
                             }
                         }
                     }

@@ -13,6 +13,62 @@ namespace AssetStudio.Modding
         public const int DefaultLazyExportBatchSourceFileLimit = AssetExportService.DefaultLazyExportBatchSourceFileLimit;
         public const long DefaultLazyExportBatchByteLimit = AssetExportService.DefaultLazyExportBatchByteLimit;
 
+        private sealed class HandleLoadFlight
+        {
+            public readonly object Gate = new();
+            public bool Completed;
+            public bool Succeeded;
+        }
+
+        private static readonly object s_handleLoadsGate = new();
+        private static readonly Dictionary<AssetHandle, HandleLoadFlight> s_handleLoads = new(ReferenceEqualityComparer.Instance);
+
+        private static (HandleLoadFlight Flight, bool IsOwner) EnterHandleLoadFlight(AssetHandle handle)
+        {
+            lock (s_handleLoadsGate)
+            {
+                if (s_handleLoads.TryGetValue(handle, out var existing))
+                {
+                    return (existing, false);
+                }
+
+                var created = new HandleLoadFlight();
+                s_handleLoads[handle] = created;
+                return (created, true);
+            }
+        }
+
+        private static bool WaitHandleLoadFlight(HandleLoadFlight flight)
+        {
+            lock (flight.Gate)
+            {
+                while (!flight.Completed)
+                {
+                    Monitor.Wait(flight.Gate);
+                }
+
+                return flight.Succeeded;
+            }
+        }
+
+        private static void ExitHandleLoadFlight(AssetHandle handle, HandleLoadFlight flight, bool succeeded)
+        {
+            lock (s_handleLoadsGate)
+            {
+                if (s_handleLoads.TryGetValue(handle, out var current) && ReferenceEquals(current, flight))
+                {
+                    s_handleLoads.Remove(handle);
+                }
+            }
+
+            lock (flight.Gate)
+            {
+                flight.Succeeded = succeeded;
+                flight.Completed = true;
+                Monitor.PulseAll(flight.Gate);
+            }
+        }
+
         public ConcurrentDictionary<string, string> LazySourcePathBySerializedFile { get; } = new(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, string> LazySourceFileSearchCache { get; } = new(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, string> ResolvedSourcePathCache { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -468,68 +524,120 @@ namespace AssetStudio.Modding
                 return;
             }
 
-            lock (handle)
+            while (true)
             {
-                if (handle.RealObject != null)
+                lock (handle)
                 {
-                    return;
+                    if (handle.RealObject != null)
+                    {
+                        return;
+                    }
+
+                    if (handle.SourceFile?.reader != null)
+                    {
+                        UpdateLazyAssetItemHandle(assetItem, handle);
+                        return;
+                    }
                 }
 
-                if (handle.SourceFile?.reader != null)
+                var (flight, isOwner) = EnterHandleLoadFlight(handle);
+                if (!isOwner)
                 {
-                    UpdateLazyAssetItemHandle(assetItem, handle);
-                    return;
+                    if (!WaitHandleLoadFlight(flight))
+                    {
+                        return;
+                    }
+
+                    continue;
                 }
 
-                TryAttachLoadedSourceFile(assetsManager, handle, lazySourcePathBySerializedFile);
-                if (handle.SourceFile?.reader != null)
+                bool succeeded = false;
+                try
                 {
-                    UpdateLazyAssetItemHandle(assetItem, handle);
-                    return;
-                }
+                    lock (handle)
+                    {
+                        if (handle.RealObject != null)
+                        {
+                            succeeded = true;
+                            return;
+                        }
 
-                var sourcePath = ResolveLazyHandleSourcePath(
-                    handle,
-                    assetsManager.ProjectRoot,
-                    lazySourcePathBySerializedFile,
-                    lazySourceFileSearchCache,
-                    resolvedSourcePathCache,
-                    pendingFilesToIndex);
-                if (string.IsNullOrEmpty(sourcePath) || !SourcePathExists(sourcePath))
-                {
-                    logWarning?.Invoke(
-                        LoggerEvent.Warning,
-                        $"Lazy preview source file not found for {handle.TypeString} PathID={handle.PathID}: {handle.OriginalPath}");
-                    return;
-                }
+                        if (handle.SourceFile?.reader != null)
+                        {
+                            UpdateLazyAssetItemHandle(assetItem, handle);
+                            succeeded = true;
+                            return;
+                        }
+                    }
 
-                removePendingFile?.Invoke(sourcePath);
-                notifyLoadingSource?.Invoke(sourcePath);
-
-                TryAttachLoadedSourceFile(assetsManager, handle, lazySourcePathBySerializedFile);
-                if (handle.SourceFile?.reader == null)
-                {
-                    assetsManager.LoadFilesForPreview(sourcePath);
-                    assetsManager.WaitForAssetsFileLoaded(handle.SerializedFileName, 5000);
                     TryAttachLoadedSourceFile(assetsManager, handle, lazySourcePathBySerializedFile);
-                }
+                    if (handle.SourceFile?.reader != null)
+                    {
+                        lock (handle)
+                        {
+                            UpdateLazyAssetItemHandle(assetItem, handle);
+                        }
+                        succeeded = true;
+                        return;
+                    }
 
-                if (handle.SourceFile != null)
+                    var sourcePath = ResolveLazyHandleSourcePath(
+                        handle,
+                        assetsManager.ProjectRoot,
+                        lazySourcePathBySerializedFile,
+                        lazySourceFileSearchCache,
+                        resolvedSourcePathCache,
+                        pendingFilesToIndex);
+                    if (string.IsNullOrEmpty(sourcePath) || !SourcePathExists(sourcePath))
+                    {
+                        logWarning?.Invoke(
+                            LoggerEvent.Warning,
+                            $"Lazy preview source file not found for {handle.TypeString} PathID={handle.PathID}: {handle.OriginalPath}");
+                        return;
+                    }
+
+                    removePendingFile?.Invoke(sourcePath);
+                    notifyLoadingSource?.Invoke(sourcePath);
+
+                    TryAttachLoadedSourceFile(assetsManager, handle, lazySourcePathBySerializedFile);
+                    if (handle.SourceFile?.reader == null)
+                    {
+                        assetsManager.LoadFilesForPreview(sourcePath);
+                        assetsManager.WaitForAssetsFileLoaded(handle.SerializedFileName, 5000);
+                        TryAttachLoadedSourceFile(assetsManager, handle, lazySourcePathBySerializedFile);
+                    }
+
+                    var attachedSource = handle.SourceFile;
+                    if (attachedSource != null)
+                    {
+                        assetsManager.EnsureLearnedTypeTreesForStrippedFiles(
+                            new[] { attachedSource },
+                            new[] { handle.Type },
+                            h => ResolveLazyHandleSourcePath(
+                                h,
+                                assetsManager.ProjectRoot,
+                                lazySourcePathBySerializedFile,
+                                lazySourceFileSearchCache,
+                                resolvedSourcePathCache,
+                                pendingFilesToIndex));
+                    }
+
+                    lock (handle)
+                    {
+                        UpdateLazyAssetItemHandle(assetItem, handle);
+                        succeeded = handle.RealObject != null || handle.SourceFile?.reader != null;
+                    }
+
+                    if (succeeded)
+                    {
+                        onSourceLoaded?.Invoke(sourcePath);
+                    }
+                    return;
+                }
+                finally
                 {
-                    assetsManager.EnsureLearnedTypeTreesForStrippedFiles(
-                        new[] { handle.SourceFile },
-                        new[] { handle.Type },
-                        h => ResolveLazyHandleSourcePath(
-                            h,
-                            assetsManager.ProjectRoot,
-                            lazySourcePathBySerializedFile,
-                            lazySourceFileSearchCache,
-                            resolvedSourcePathCache,
-                            pendingFilesToIndex));
+                    ExitHandleLoadFlight(handle, flight, succeeded);
                 }
-
-                UpdateLazyAssetItemHandle(assetItem, handle);
-                onSourceLoaded?.Invoke(sourcePath);
             }
         }
 
@@ -557,42 +665,79 @@ namespace AssetStudio.Modding
                 return assetsManager.ResolveHandle(handle);
             }
 
-            lock (handle)
+            while (true)
             {
-                if (handle.RealObject != null)
+                lock (handle)
                 {
-                    return handle.RealObject;
-                }
-
-                tryAttachLoadedSourceFile(handle);
-                if (handle.SourceFile?.reader == null)
-                {
-                    var sourcePath = resolveHandleSourcePath(handle);
-                    if (!string.IsNullOrEmpty(sourcePath) && SourcePathExists(sourcePath))
+                    if (handle.RealObject != null)
                     {
-                        try
-                        {
-                            removePendingFile?.Invoke(sourcePath);
-                            assetsManager.LoadFilesForPreview(sourcePath);
-                            assetsManager.WaitForAssetsFileLoaded(handle.SerializedFileName, 5000);
-                            tryAttachLoadedSourceFile(handle);
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.Warning($"Failed to load semantic relation source {GetSafeFileName(sourcePath)}: {ex.Message}");
-                        }
+                        return handle.RealObject;
                     }
                 }
 
-                if (handle.SourceFile != null)
+                var (flight, isOwner) = EnterHandleLoadFlight(handle);
+                if (!isOwner)
                 {
-                    assetsManager.EnsureLearnedTypeTreesForStrippedFiles(
-                        new[] { handle.SourceFile },
-                        new[] { handle.Type },
-                        resolveHandleSourcePath);
+                    if (!WaitHandleLoadFlight(flight))
+                    {
+                        lock (handle)
+                        {
+                            return handle.RealObject;
+                        }
+                    }
+
+                    continue;
                 }
 
-                return assetsManager.ResolveHandle(handle);
+                bool succeeded = false;
+                try
+                {
+                    lock (handle)
+                    {
+                        if (handle.RealObject != null)
+                        {
+                            succeeded = true;
+                            return handle.RealObject;
+                        }
+                    }
+
+                    tryAttachLoadedSourceFile(handle);
+                    if (handle.SourceFile?.reader == null)
+                    {
+                        var sourcePath = resolveHandleSourcePath(handle);
+                        if (!string.IsNullOrEmpty(sourcePath) && SourcePathExists(sourcePath))
+                        {
+                            try
+                            {
+                                removePendingFile?.Invoke(sourcePath);
+                                assetsManager.LoadFilesForPreview(sourcePath);
+                                assetsManager.WaitForAssetsFileLoaded(handle.SerializedFileName, 5000);
+                                tryAttachLoadedSourceFile(handle);
+                            }
+                            catch (Exception ex)
+                            {
+                                Logger.Warning($"Failed to load semantic relation source {GetSafeFileName(sourcePath)}: {ex.Message}");
+                            }
+                        }
+                    }
+
+                    var attachedSource = handle.SourceFile;
+                    if (attachedSource != null)
+                    {
+                        assetsManager.EnsureLearnedTypeTreesForStrippedFiles(
+                            new[] { attachedSource },
+                            new[] { handle.Type },
+                            resolveHandleSourcePath);
+                    }
+
+                    var resolved = assetsManager.ResolveHandle(handle);
+                    succeeded = resolved != null || handle.SourceFile?.reader != null;
+                    return resolved;
+                }
+                finally
+                {
+                    ExitHandleLoadFlight(handle, flight, succeeded);
+                }
             }
         }
 

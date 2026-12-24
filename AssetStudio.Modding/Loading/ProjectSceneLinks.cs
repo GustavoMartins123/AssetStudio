@@ -59,7 +59,8 @@ namespace AssetStudio.Modding
 
         internal static void LinkFbxSubAssetsToSceneNodesBackground(
             IReadOnlyList<AssetItem> localExportableAssets,
-            IReadOnlyList<GameObjectNode> localSceneTreeNodes)
+            IReadOnlyList<GameObjectNode> localSceneTreeNodes,
+            CancellationToken cancellationToken = default)
         {
             var count = localExportableAssets.Count;
             if (count == 0)
@@ -72,8 +73,9 @@ namespace AssetStudio.Modding
             var anyFbx = 0;
             if (count >= ProjectLoadingService.ParallelFbxContainerThreshold)
             {
-                Parallel.For(0, count, CreateStructureBuildParallelOptions(), index =>
+                Parallel.For(0, count, CreateStructureBuildParallelOptions(cancellationToken), index =>
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var item = localExportableAssets[index];
                     treeNodes[index] = item.TreeNode;
                     var container = ResolveFbxContainerFast(item.Container);
@@ -88,6 +90,7 @@ namespace AssetStudio.Modding
             {
                 for (int index = 0; index < count; index++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var item = localExportableAssets[index];
                     treeNodes[index] = item.TreeNode;
                     var container = ResolveFbxContainerFast(item.Container);

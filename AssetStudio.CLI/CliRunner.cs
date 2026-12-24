@@ -1,6 +1,7 @@
 using AssetStudio.BatchExport;
 using AssetStudio.Editing;
 using AssetStudio.Models;
+using AssetStudio.Scheduling;
 using SkiaSharp;
 using System;
 using System.Collections.Generic;
@@ -1160,6 +1161,7 @@ namespace AssetStudio.CLI
                     }
                 };
                 using var exporter = new CliAssetExporter(assembliesDir, stderr, diagnostics, missingDependencies);
+                var assemblyLoaderLock = new object();
 
                 int processedItems = 0;
                 ExportCliItemsWithBoundedPipeline(
@@ -1207,7 +1209,7 @@ namespace AssetStudio.CLI
                             else if (asset != null)
                             {
                                 AssemblyLoader? loader;
-                                lock (sync)
+                                lock (assemblyLoaderLock)
                                 {
                                     loader = exporter.GetAssemblyLoader(item, dryRun);
                                 }
@@ -1383,11 +1385,15 @@ namespace AssetStudio.CLI
             }
 
             var phases = AssetExportService.BuildBatchExecutionPhases(items, ExportMode.Convert);
+            var coordinatedMaxDop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.CpuBound,
+                WorkloadPriority.Normal,
+                AssetExportService.GetExportThreadCount(0));
             var basePlan = AdaptivePipelineConcurrency.Calculate(
                 targetPath,
                 fullOutputRoot,
                 estimatedBytesPerItem: 4L * 1024 * 1024,
-                maxDegreeOfParallelism: AssetExportService.GetExportThreadCount(0),
+                maxDegreeOfParallelism: coordinatedMaxDop,
                 memoryBudget: assetsManager.MemoryBudget);
 
             for (int phaseIndex = 0; phaseIndex < phases.Count; phaseIndex++)

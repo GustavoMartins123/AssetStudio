@@ -6,6 +6,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 using static AssetStudio.Modding.ProjectCacheStorage;
 using PreviewImageLimiter = AssetStudio.Modding.ProjectLoadingService.PreviewImageLimiter;
 
@@ -39,7 +40,8 @@ namespace AssetStudio.Modding
                 string cacheKind,
                 int algorithmVersion,
                 string parameters,
-                SkiaSharp.SKBitmap snapshot)
+                SkiaSharp.SKBitmap snapshot,
+                long estimatedBytes)
             {
                 ProjectState = projectState;
                 SqliteCache = sqliteCache;
@@ -50,6 +52,7 @@ namespace AssetStudio.Modding
                 AlgorithmVersion = algorithmVersion;
                 Parameters = parameters;
                 Snapshot = snapshot;
+                EstimatedBytes = estimatedBytes;
             }
 
             public ProjectEncodeState ProjectState { get; }
@@ -61,6 +64,7 @@ namespace AssetStudio.Modding
             public int AlgorithmVersion { get; }
             public string Parameters { get; }
             public SkiaSharp.SKBitmap Snapshot { get; }
+            public long EstimatedBytes { get; }
         }
 
         private static readonly StringComparer ProjectKeyComparer =
@@ -70,8 +74,32 @@ namespace AssetStudio.Modding
         private static readonly Dictionary<string, PendingTextureEncode> EncodeByKey = new(StringComparer.Ordinal);
         private static readonly Dictionary<string, ProjectEncodeState> ProjectStates = new(ProjectKeyComparer);
         private static readonly List<ProjectEncodeState> DrainingStates = new();
-        private static readonly int MaxEncodeWorkers = Math.Max(1, Environment.ProcessorCount / 2);
+        private static readonly int BaseMaxEncodeWorkers = Math.Max(1, Environment.ProcessorCount / 2);
+        private static long PendingEncodedBytes;
         private static int ActiveEncodeWorkers;
+
+        private static int GetMaxEncodeWorkers()
+        {
+            return GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.Background,
+                WorkloadPriority.Background,
+                BaseMaxEncodeWorkers);
+        }
+
+        private static long GetPendingByteBudget()
+        {
+            var pressure = GlobalWorkloadCoordinator.Default.GetTelemetrySnapshot().Pressure;
+            var totalAvailable = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+            var baseBudget = totalAvailable > 0
+                ? Math.Max(16L * 1024 * 1024, totalAvailable / 32)
+                : 64L * 1024 * 1024;
+            return Math.Max(1L, (long)(baseBudget * Math.Clamp(pressure.MemoryParallelismScale, 0.1, 1.0)));
+        }
+
+        private static long EstimateBitmapBytes(SkiaSharp.SKBitmap snapshot)
+        {
+            return Math.Max(0L, (long)snapshot.Width * Math.Max(1, snapshot.Height) * Math.Max(1, snapshot.BytesPerPixel));
+        }
 
         private static string NormalizeProjectKey(string? folderPath)
         {
@@ -141,6 +169,7 @@ namespace AssetStudio.Modding
                         {
                             keysToRemove.Add(kvp.Key);
                             drainedSnapshots.Add(kvp.Value.Snapshot);
+                            PendingEncodedBytes = Math.Max(0L, PendingEncodedBytes - kvp.Value.EstimatedBytes);
                             kvp.Value.ProjectState.PendingCount = Math.Max(0, kvp.Value.ProjectState.PendingCount - 1);
                         }
                     }
@@ -226,6 +255,7 @@ namespace AssetStudio.Modding
 
                 EncodeByKey.Clear();
                 EncodeOrder.Clear();
+                PendingEncodedBytes = 0L;
 
                 while (ActiveEncodeWorkers > 0)
                 {
@@ -269,7 +299,11 @@ namespace AssetStudio.Modding
             }
 
             var dedupeKey = string.Concat(projectKey, "\u001f", signature, "\u001f", assetId, "\u001f", cacheKind, "\u001f", algorithmVersion.ToString(CultureInfo.InvariantCulture), "\u001f", parameters);
+            var estimatedBytes = EstimateBitmapBytes(snapshot);
+            var pendingByteBudget = GetPendingByteBudget();
+            var maxWorkers = GetMaxEncodeWorkers();
             PendingTextureEncode? replaced = null;
+            List<SkiaSharp.SKBitmap>? evictedSnapshots = null;
             bool startWorker = false;
 
             lock (EncodeQueueLock)
@@ -289,11 +323,13 @@ namespace AssetStudio.Modding
                     cacheKind,
                     algorithmVersion,
                     parameters,
-                    snapshot);
+                    snapshot,
+                    estimatedBytes);
 
                 if (EncodeByKey.TryGetValue(dedupeKey, out replaced))
                 {
                     replaced.ProjectState.PendingCount = Math.Max(0, replaced.ProjectState.PendingCount - 1);
+                    PendingEncodedBytes = Math.Max(0L, PendingEncodedBytes - replaced.EstimatedBytes);
                     EncodeByKey[dedupeKey] = work;
                 }
                 else
@@ -303,8 +339,34 @@ namespace AssetStudio.Modding
                 }
 
                 state.PendingCount++;
+                PendingEncodedBytes += estimatedBytes;
 
-                if (ActiveEncodeWorkers < MaxEncodeWorkers)
+                int maxEvictionProbes = EncodeOrder.Count;
+                while (PendingEncodedBytes > pendingByteBudget && EncodeOrder.Count > 1 && maxEvictionProbes-- > 0)
+                {
+                    var oldestKey = EncodeOrder.Dequeue();
+                    if (string.Equals(oldestKey, dedupeKey, StringComparison.Ordinal))
+                    {
+                        EncodeOrder.Enqueue(oldestKey);
+                        continue;
+                    }
+
+                    if (EncodeByKey.Remove(oldestKey, out var evicted))
+                    {
+                        PendingEncodedBytes = Math.Max(0L, PendingEncodedBytes - evicted.EstimatedBytes);
+                        evicted.ProjectState.PendingCount = Math.Max(0, evicted.ProjectState.PendingCount - 1);
+                        evictedSnapshots ??= new List<SkiaSharp.SKBitmap>();
+                        evictedSnapshots.Add(evicted.Snapshot);
+                        if (evicted.ProjectState.PendingCount == 0 && evicted.ProjectState.InFlightCount == 0)
+                        {
+                            DrainingStates.Remove(evicted.ProjectState);
+                            DisposeProjectStateCtsIfUnused(evicted.ProjectState);
+                            Monitor.PulseAll(EncodeQueueLock);
+                        }
+                    }
+                }
+
+                if (ActiveEncodeWorkers < maxWorkers)
                 {
                     ActiveEncodeWorkers++;
                     startWorker = true;
@@ -312,15 +374,33 @@ namespace AssetStudio.Modding
             }
 
             replaced?.Snapshot.Dispose();
+            if (evictedSnapshots != null)
+            {
+                for (var i = 0; i < evictedSnapshots.Count; i++)
+                {
+                    try
+                    {
+                        evictedSnapshots[i].Dispose();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
 
             if (startWorker)
             {
-                var workerTask = Task.Run(RunTextureEncodeWorker);
+                Task workerTask;
+                using (ExecutionContext.SuppressFlow())
+                {
+                    workerTask = Task.Run(RunTextureEncodeWorkerAsync);
+                }
+
                 AsyncTaskObserver.Observe(workerTask, "ProjectPreviewCache.TextureEncodeWorker");
             }
         }
 
-        private static void RunTextureEncodeWorker()
+        private static async Task RunTextureEncodeWorkerAsync()
         {
             while (true)
             {
@@ -335,6 +415,7 @@ namespace AssetStudio.Modding
                         var key = EncodeOrder.Dequeue();
                         if (EncodeByKey.Remove(key, out next))
                         {
+                            PendingEncodedBytes = Math.Max(0L, PendingEncodedBytes - next.EstimatedBytes);
                             next.ProjectState.PendingCount = Math.Max(0, next.ProjectState.PendingCount - 1);
                             if (next.ProjectState.Cancelled || next.ProjectState.Cts.IsCancellationRequested)
                             {
@@ -391,6 +472,18 @@ namespace AssetStudio.Modding
                 {
                     using (next.Snapshot)
                     {
+                        if (ct.IsCancellationRequested || Volatile.Read(ref next.ProjectState.Cancelled))
+                        {
+                            continue;
+                        }
+
+                        using var lease = await GlobalWorkloadCoordinator.Default.AcquireLeaseAsync(
+                            new WorkloadDescriptor(
+                                WorkloadKind.Background,
+                                WorkloadPriority.Background,
+                                Source: "ProjectPreviewCache.TextureEncode"),
+                            ct).ConfigureAwait(false);
+
                         if (ct.IsCancellationRequested || Volatile.Read(ref next.ProjectState.Cancelled))
                         {
                             continue;

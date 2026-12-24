@@ -21,6 +21,7 @@ namespace AssetStudio.CLI
         private readonly TextWriter _stderr;
         private readonly List<ExportDiagnostic> _diagnostics;
         private readonly HashSet<string> _missingDependencies;
+        private readonly object _assemblyLoaderLock = new();
         private AssemblyLoader? _assemblyLoader;
 
         public CliAssetExporter(
@@ -116,19 +117,37 @@ namespace AssetStudio.CLI
                 return null;
             }
 
-            if (_assemblyLoader == null)
+            var existing = Volatile.Read(ref _assemblyLoader);
+            if (existing != null)
             {
-                _assemblyLoader = new AssemblyLoader();
-                _assemblyLoader.Load(_assembliesDirectory);
+                return existing;
             }
 
-            return _assemblyLoader;
+            lock (_assemblyLoaderLock)
+            {
+                existing = _assemblyLoader;
+                if (existing == null)
+                {
+                    var created = new AssemblyLoader();
+                    created.Load(_assembliesDirectory);
+                    Volatile.Write(ref _assemblyLoader, created);
+                    return created;
+                }
+
+                return existing;
+            }
         }
 
         public void Dispose()
         {
-            _assemblyLoader?.Clear();
-            _assemblyLoader = null;
+            AssemblyLoader? loader;
+            lock (_assemblyLoaderLock)
+            {
+                loader = _assemblyLoader;
+                _assemblyLoader = null;
+            }
+
+            loader?.Clear();
         }
 
         public void RecordSkipped(AssetItem item, Object? asset, Exception? resourceError = null)
@@ -176,7 +195,7 @@ namespace AssetStudio.CLI
                     break;
                 case MonoBehaviour behaviour:
                 {
-                    bool hasAssemblies = _assemblyLoader is { Loaded: true };
+                    bool hasAssemblies = Volatile.Read(ref _assemblyLoader) is { Loaded: true };
                     string reason = hasAssemblies
                         ? "no TypeTree in the file and its script was not found in the assemblies"
                         : "no TypeTree in the file (pass --assemblies <Managed folder>)";

@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Analysis;
 
@@ -231,6 +232,17 @@ public sealed class ProjectAnalysisService
         }
     }
 
+    private static Task<T> RunBackgroundWorkAsync<T>(
+        Func<CancellationToken, T> work,
+        string source,
+        CancellationToken cancellationToken)
+    {
+        return GlobalWorkloadCoordinator.Default.RunAsync(
+            new WorkloadDescriptor(WorkloadKind.Background, WorkloadPriority.Background, Source: source),
+            ct => Task.Run(() => work(ct), ct),
+            cancellationToken);
+    }
+
     private async Task<ProjectAnalysisResult> AnalyzeProjectCoreAsync(
         string fullRoot,
         string projectHash,
@@ -257,8 +269,9 @@ public sealed class ProjectAnalysisService
             }
 
             // Lightweight signature & runtime detection
-            var detection = await Task.Run(
-                () => _runtimeDetector.Detect(fullRoot, extraArtifactDirs, cancellationToken),
+            var detection = await RunBackgroundWorkAsync(
+                ct => _runtimeDetector.Detect(fullRoot, extraArtifactDirs, ct),
+                "ProjectAnalysisService.DetectRuntime",
                 cancellationToken).ConfigureAwait(false);
 
             // Check cached analysis before doing deeper parsing or tool execution
@@ -306,8 +319,9 @@ public sealed class ProjectAnalysisService
                     if (dumpSucceeded)
                     {
                         externalDumperExecuted = true;
-                        detection = await Task.Run(
-                            () => _runtimeDetector.Detect(fullRoot, extraArtifactDirs, cancellationToken),
+                        detection = await RunBackgroundWorkAsync(
+                            ct => _runtimeDetector.Detect(fullRoot, extraArtifactDirs, ct),
+                            "ProjectAnalysisService.RedetectRuntime",
                             cancellationToken).ConfigureAwait(false);
                     }
                 }
@@ -319,8 +333,9 @@ public sealed class ProjectAnalysisService
             Il2CppScriptIndex scriptIndex;
             try
             {
-                scriptIndex = await Task.Run(
-                    () => _dumperImporter.ImportArtifacts(fullRoot, detection.Il2CppDumperArtifactPaths, warnings, cancellationToken),
+                scriptIndex = await RunBackgroundWorkAsync(
+                    ct => _dumperImporter.ImportArtifacts(fullRoot, detection.Il2CppDumperArtifactPaths, warnings, ct),
+                    "ProjectAnalysisService.ImportIl2CppArtifacts",
                     cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -343,8 +358,9 @@ public sealed class ProjectAnalysisService
             DecryptionHintsReport decryptionHints;
             try
             {
-                (addressablesIndex, decryptionHints) = await Task.Run(
-                    () => _addressablesAnalyzer.AnalyzeCatalogs(fullRoot, detection.AddressablesCatalogPaths, warnings, cancellationToken),
+                (addressablesIndex, decryptionHints) = await RunBackgroundWorkAsync(
+                    ct => _addressablesAnalyzer.AnalyzeCatalogs(fullRoot, detection.AddressablesCatalogPaths, warnings, ct),
+                    "ProjectAnalysisService.AnalyzeAddressables",
                     cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)

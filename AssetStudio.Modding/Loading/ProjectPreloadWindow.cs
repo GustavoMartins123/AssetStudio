@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Modding
 {
@@ -344,7 +345,7 @@ namespace AssetStudio.Modding
 
             var capturedLease = newLease;
             var workerEntry = new WorkerEntry();
-            var workerTask = Task.Run(async () =>
+            async Task RunPreloadWorkerAsync()
             {
                 try
                 {
@@ -352,7 +353,7 @@ namespace AssetStudio.Modding
                     {
                         if (token.IsCancellationRequested) break;
 
-                        while (!token.IsCancellationRequested && shouldPausePreload?.Invoke() == true)
+                        while (!token.IsCancellationRequested && (shouldPausePreload?.Invoke() == true || HasPendingInteractivePressure()))
                         {
                             await Task.Delay(Math.Max(50, delayMilliseconds), token).ConfigureAwait(false);
                         }
@@ -383,23 +384,33 @@ namespace AssetStudio.Modding
 
                         try
                         {
-                            if (item.Handle!.RealObject == null)
-                            {
-                                ensureLazyAssetReadyForPreview(item);
-                                assetsManager.ResolveHandle(item.Handle);
-                            }
-
-                            if (!token.IsCancellationRequested && item.Handle?.RealObject != null)
-                            {
-                                PreprocessPreloadedAssetForPreview(item, token);
-                                lock (preloaderLock)
+                            await GlobalWorkloadCoordinator.Default.RunAsync(
+                                new WorkloadDescriptor(
+                                    WorkloadKind.Background,
+                                    WorkloadPriority.Speculative,
+                                    Source: "ProjectPreloadWindow"),
+                                ct => Task.Run(() =>
                                 {
-                                    if (!token.IsCancellationRequested)
+                                    ct.ThrowIfCancellationRequested();
+                                    if (item.Handle!.RealObject == null)
                                     {
-                                        preloadedUniqueIds.Add(uid);
+                                        ensureLazyAssetReadyForPreview(item);
+                                        assetsManager.ResolveHandle(item.Handle);
                                     }
-                                }
-                            }
+
+                                    if (!ct.IsCancellationRequested && item.Handle?.RealObject != null)
+                                    {
+                                        PreprocessPreloadedAssetForPreview(item, ct);
+                                        lock (preloaderLock)
+                                        {
+                                            if (!ct.IsCancellationRequested)
+                                            {
+                                                preloadedUniqueIds.Add(uid);
+                                            }
+                                        }
+                                    }
+                                }, ct),
+                                token).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) when (token.IsCancellationRequested)
                         {
@@ -445,7 +456,9 @@ namespace AssetStudio.Modding
 
                     capturedLease.Release();
                 }
-            }, CancellationToken.None);
+            }
+
+            var workerTask = RunPreloadWorkerAsync();
 
             lock (preloaderLock)
             {
@@ -457,6 +470,31 @@ namespace AssetStudio.Modding
             }
 
             AsyncTaskObserver.Observe(workerTask, "ProjectPreloadWindow.UpdatePreloadWindow");
+        }
+
+        private static bool HasPendingInteractivePressure()
+        {
+            var snapshot = GlobalWorkloadCoordinator.Default.GetTelemetrySnapshot();
+            if (snapshot.InteractiveWaitEwmaMs > 15.0)
+            {
+                return true;
+            }
+
+            if (snapshot.Lanes.TryGetValue(WorkloadKind.LatencySensitive, out var latencyLane)
+                && (latencyLane.ActiveCount > 0 || latencyLane.QueuedInteractiveCount > 0))
+            {
+                return true;
+            }
+
+            foreach (var lane in snapshot.Lanes.Values)
+            {
+                if (lane.QueuedInteractiveCount > 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static void CapturePriorCtsLocked(

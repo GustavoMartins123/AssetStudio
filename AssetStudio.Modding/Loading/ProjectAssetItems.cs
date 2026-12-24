@@ -6,16 +6,26 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Modding
 {
     internal static class ProjectAssetItems
     {
         internal static ParallelOptions CreateStructureBuildParallelOptions()
+            => CreateStructureBuildParallelOptions(CancellationToken.None);
+
+        internal static ParallelOptions CreateStructureBuildParallelOptions(CancellationToken cancellationToken)
         {
+            var requested = AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_STRUCTURE_THREADS", 0.4);
+            var coordinated = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.CpuBound,
+                WorkloadPriority.Background,
+                requested);
             return new ParallelOptions
             {
-                MaxDegreeOfParallelism = AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_STRUCTURE_THREADS", 0.4)
+                MaxDegreeOfParallelism = coordinated,
+                CancellationToken = cancellationToken
             };
         }
 
@@ -434,14 +444,16 @@ namespace AssetStudio.Modding
             Dictionary<AssetStudio.Object, AssetItem> objectAssetItemDic,
             List<AssetItem> exportableAssets,
             List<AssetItem> newExportableAssets,
-            bool populatePathIdDictionary = true)
+            bool populatePathIdDictionary = true,
+            CancellationToken cancellationToken = default)
         {
             var assetItems = new AssetItem?[handles.Count];
             var includeItems = new bool[handles.Count];
             var newItems = new bool[handles.Count];
 
-            Parallel.For(0, handles.Count, CreateStructureBuildParallelOptions(), index =>
+            Parallel.For(0, handles.Count, CreateStructureBuildParallelOptions(cancellationToken), index =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var handle = handles[index];
                 AssetItem assetItem;
                 bool isNewHandle = false;
@@ -592,7 +604,8 @@ namespace AssetStudio.Modding
             List<AssetContainerReference> containers,
             List<AssetItem> exportableAssets,
             List<GameObjectNode> sceneTreeNodes,
-            out string? productName)
+            out string? productName,
+            CancellationToken cancellationToken = default)
         {
             var workItems = new List<EagerAssetWorkItem>();
             foreach (var assetsFile in OrderSerializedFiles(assetsFileList))
@@ -604,8 +617,9 @@ namespace AssetStudio.Modding
             }
 
             var records = new EagerAssetRecord[workItems.Count];
-            Parallel.For(0, workItems.Count, CreateStructureBuildParallelOptions(), index =>
+            Parallel.For(0, workItems.Count, CreateStructureBuildParallelOptions(cancellationToken), index =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 records[index] = BuildEagerAssetRecord(workItems[index], displayAllChecked);
             });
 

@@ -10,6 +10,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using AssetStudio;
 using AssetStudio.Indexing.Graph;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Analysis
 {
@@ -135,9 +136,8 @@ namespace AssetStudio.Analysis
         private const int TypeMaskTableSize = 2048;
 
         private readonly record struct RegexCacheKey(string Pattern, long TimeoutTicks);
-        private static readonly object RegexCacheLock = new();
-        private static readonly Dictionary<RegexCacheKey, LinkedListNode<(RegexCacheKey Key, Regex Value)>> RegexCacheMap = new();
-        private static readonly LinkedList<(RegexCacheKey Key, Regex Value)> RegexCacheLru = new();
+        private static readonly PartitionedConcurrentCache<RegexCacheKey, Regex> RegexCache =
+            new(maxTotalCapacity: RegexCacheCapacity, shardCount: 16);
         private static readonly ConditionalWeakTable<AssetsManager, CachedDependencyGraphEntry> s_dependencyGraphCache = new();
         private static readonly (ClassIDType Type, string Name)[] KnownClassTypes = BuildKnownClassTypes();
 
@@ -264,54 +264,24 @@ namespace AssetStudio.Analysis
         private static Regex CreateSafeRegex(string pattern)
         {
             var key = new RegexCacheKey(pattern, RegexMatchTimeout.Ticks);
-            lock (RegexCacheLock)
+            return RegexCache.GetOrAdd(key, static k =>
             {
-                if (RegexCacheMap.TryGetValue(key, out var node))
+                var timeout = TimeSpan.FromTicks(k.TimeoutTicks);
+                try
                 {
-                    RegexCacheLru.Remove(node);
-                    RegexCacheLru.AddFirst(node);
-                    return node.Value.Value;
+                    return new Regex(
+                        k.Pattern,
+                        RegexOptions.NonBacktracking | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+                        timeout);
                 }
-            }
-
-            Regex regex;
-            try
-            {
-                regex = new Regex(
-                    pattern,
-                    RegexOptions.NonBacktracking | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
-                    RegexMatchTimeout);
-            }
-            catch (NotSupportedException)
-            {
-                regex = new Regex(
-                    pattern,
-                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
-                    RegexMatchTimeout);
-            }
-
-            lock (RegexCacheLock)
-            {
-                if (RegexCacheMap.TryGetValue(key, out var existing))
+                catch (NotSupportedException)
                 {
-                    RegexCacheLru.Remove(existing);
-                    RegexCacheLru.AddFirst(existing);
-                    return existing.Value.Value;
+                    return new Regex(
+                        k.Pattern,
+                        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+                        timeout);
                 }
-
-                var newNode = new LinkedListNode<(RegexCacheKey Key, Regex Value)>((key, regex));
-                RegexCacheLru.AddFirst(newNode);
-                RegexCacheMap[key] = newNode;
-
-                while (RegexCacheMap.Count > RegexCacheCapacity && RegexCacheLru.Last != null)
-                {
-                    var last = RegexCacheLru.Last;
-                    RegexCacheLru.RemoveLast();
-                    RegexCacheMap.Remove(last.Value.Key);
-                }
-            }
-
-            return regex;
+            });
         }
 
         public static GlobalSearchResult SearchAssets(
@@ -443,6 +413,56 @@ namespace AssetStudio.Analysis
         }
 
         private static GlobalSearchResult SearchAssetsCore(
+            GlobalSearchQuery? query,
+            ProjectIndex? projectIndex,
+            AssetsManager? assetsManager,
+            SQLiteProjectIndexCache? sqliteCache,
+            string? folderPath,
+            string? signature,
+            Func<AssetHandle, byte[]?>? textContentOverride,
+            int startAfterArenaIndex,
+            bool streamingPagination,
+            Action<IReadOnlyList<GlobalSearchHit>>? onBatch,
+            int batchSize,
+            CancellationToken ct)
+        {
+            var coordinator = GlobalWorkloadCoordinator.Default;
+            WorkloadLease? interactiveLease = null;
+            coordinator.AdjustExternalInteractiveWaiters(1);
+            try
+            {
+                if (coordinator.CurrentNestingDepth == 0)
+                {
+                    coordinator.TryAcquireLease(
+                        new WorkloadDescriptor(
+                            WorkloadKind.LatencySensitive,
+                            WorkloadPriority.Interactive,
+                            Source: "GlobalProjectQueryService.Search"),
+                        out interactiveLease);
+                }
+
+                return SearchAssetsCoreImpl(
+                    query,
+                    projectIndex,
+                    assetsManager,
+                    sqliteCache,
+                    folderPath,
+                    signature,
+                    textContentOverride,
+                    startAfterArenaIndex,
+                    streamingPagination,
+                    onBatch,
+                    batchSize,
+                    ct);
+            }
+            finally
+            {
+                interactiveLease?.Dispose();
+                coordinator.AdjustExternalInteractiveWaiters(-1);
+            }
+        }
+
+        private static GlobalSearchResult SearchAssetsCoreImpl(
             GlobalSearchQuery? query,
             ProjectIndex? projectIndex,
             AssetsManager? assetsManager,

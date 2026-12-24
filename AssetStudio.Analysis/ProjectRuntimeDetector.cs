@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Analysis;
 
@@ -781,11 +782,8 @@ public sealed class ProjectRuntimeDetector
         var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
         var catalogs = new ConcurrentDictionary<string, byte>(pathComparer);
         var visitedDirectories = new ConcurrentDictionary<string, byte>(pathComparer);
-        var parallelOptions = new ParallelOptions
-        {
-            CancellationToken = cancellationToken,
-            MaxDegreeOfParallelism = Environment.ProcessorCount
-        };
+        var profile = StorageVolumeProfiler.GetProfileForPath(fullRoot);
+        var volumeKey = Path.GetPathRoot(fullRoot);
         var enumerationOptions = new EnumerationOptions
         {
             AttributesToSkip = 0,
@@ -800,51 +798,62 @@ public sealed class ProjectRuntimeDetector
             while (level.Count > 0)
             {
                 var nextLevel = new ConcurrentBag<(string Path, string RealPath)>();
-                Parallel.ForEach(level, parallelOptions, directory =>
-                {
-                    if (!visitedDirectories.TryAdd(directory.RealPath, 0))
+                GlobalWorkloadCoordinator.Default.RunParallelFor(
+                    0,
+                    level.Count,
+                    new WorkloadDescriptor(
+                        WorkloadKind.IoBound,
+                        WorkloadPriority.Background,
+                        VolumeKey: volumeKey,
+                        Source: "ProjectRuntimeDetector.CatalogScan"),
+                    index =>
                     {
-                        return;
-                    }
-
-                    try
-                    {
-                        var entries = new FileSystemEnumerable<(string FullPath, string Name, bool IsDirectory, bool IsLink)>(
-                            directory.Path,
-                            static (ref FileSystemEntry entry) => (
-                                entry.ToFullPath(),
-                                entry.FileName.ToString(),
-                                entry.IsDirectory,
-                                (entry.Attributes & FileAttributes.ReparsePoint) != 0),
-                            enumerationOptions)
+                        var directory = level[index];
+                        if (!visitedDirectories.TryAdd(directory.RealPath, 0))
                         {
-                            ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
-                                entry.IsDirectory || entry.FileName.StartsWith("catalog", StringComparison.OrdinalIgnoreCase)
-                        };
+                            return;
+                        }
 
-                        foreach (var entry in entries)
+                        try
                         {
-                            if (!entry.IsDirectory)
+                            var entries = new FileSystemEnumerable<(string FullPath, string Name, bool IsDirectory, bool IsLink)>(
+                                directory.Path,
+                                static (ref FileSystemEntry entry) => (
+                                    entry.ToFullPath(),
+                                    entry.FileName.ToString(),
+                                    entry.IsDirectory,
+                                    (entry.Attributes & FileAttributes.ReparsePoint) != 0),
+                                enumerationOptions)
                             {
-                                if (IsAddressablesCatalogFileName(entry.Name))
+                                ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
+                                    entry.IsDirectory || entry.FileName.StartsWith("catalog", StringComparison.OrdinalIgnoreCase)
+                            };
+
+                            foreach (var entry in entries)
+                            {
+                                if (!entry.IsDirectory)
                                 {
-                                    catalogs.TryAdd(entry.FullPath, 0);
+                                    if (IsAddressablesCatalogFileName(entry.Name))
+                                    {
+                                        catalogs.TryAdd(entry.FullPath, 0);
+                                    }
+                                }
+                                else if (entry.IsLink)
+                                {
+                                    links.Add(entry.FullPath);
+                                }
+                                else
+                                {
+                                    nextLevel.Add((entry.FullPath, Path.Combine(directory.RealPath, entry.Name)));
                                 }
                             }
-                            else if (entry.IsLink)
-                            {
-                                links.Add(entry.FullPath);
-                            }
-                            else
-                            {
-                                nextLevel.Add((entry.FullPath, Path.Combine(directory.RealPath, entry.Name)));
-                            }
                         }
-                    }
-                    catch
-                    {
-                    }
-                });
+                        catch
+                        {
+                        }
+                    },
+                    maxDegreeOfParallelism: profile.MaxConcurrentReads,
+                    cancellationToken: cancellationToken);
 
                 level = nextLevel.ToList();
             }
@@ -1040,16 +1049,28 @@ public sealed class ProjectRuntimeDetector
                 }
 
                 var vfsBarriers = new ConcurrentBag<StreamEncryptionBarrier>();
-                Parallel.ForEach(
-                    vfsFiles,
-                    new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = Environment.ProcessorCount },
-                    file =>
-                    {
-                        if (DecryptionHelper.InspectFileBarrier(file, out var vfsBarrier))
+                if (vfsFiles.Count > 0)
+                {
+                    var vfsProfile = StorageVolumeProfiler.GetProfileForPath(vfsRoot);
+                    var vfsVolumeKey = Path.GetPathRoot(vfsRoot);
+                    GlobalWorkloadCoordinator.Default.RunParallelFor(
+                        0,
+                        vfsFiles.Count,
+                        new WorkloadDescriptor(
+                            WorkloadKind.IoBound,
+                            WorkloadPriority.Background,
+                            VolumeKey: vfsVolumeKey,
+                            Source: "ProjectRuntimeDetector.VfsBarrierScan"),
+                        index =>
                         {
-                            vfsBarriers.Add(vfsBarrier);
-                        }
-                    });
+                            if (DecryptionHelper.InspectFileBarrier(vfsFiles[index], out var vfsBarrier))
+                            {
+                                vfsBarriers.Add(vfsBarrier);
+                            }
+                        },
+                        maxDegreeOfParallelism: vfsProfile.MaxConcurrentReads,
+                        cancellationToken: cancellationToken);
+                }
                 barriers.AddRange(EncryptionBarrierSamples.Select(vfsBarriers, MaxVfsBarrierExamples, EncryptionBarrierSamples.PlatformPathComparer));
             }
         }

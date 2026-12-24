@@ -20,6 +20,7 @@ using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.TypeSystem;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Scripting;
 
@@ -991,19 +992,23 @@ public sealed class CSharpProjectExporterService
         var provenanceBag = new ConcurrentBag<ExportedScriptProvenanceEntry>();
         var scriptGuidMap = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        var parallelOptions = new ParallelOptions
-        {
-            MaxDegreeOfParallelism = Math.Clamp(options.MaxDegreeOfParallelism, 1, 4),
-            CancellationToken = cancellationToken
-        };
+        var maxDecompileDop = Math.Clamp(options.MaxDegreeOfParallelism, 1, 4);
 
         var srcRoot = options.LayoutMode == CSharpProjectLayoutMode.StandaloneDotNetSolution
             ? Path.Combine(outputRoot, "src")
             : outputRoot;
         Directory.CreateDirectory(srcRoot);
 
-        Parallel.ForEach(assembliesToExport, parallelOptions, asmMeta =>
-        {
+        GlobalWorkloadCoordinator.Default.RunParallelFor(
+            0,
+            assembliesToExport.Count,
+            new WorkloadDescriptor(
+                WorkloadKind.MemoryBound,
+                WorkloadPriority.Background,
+                Source: "CSharpProjectExporterService.Decompile"),
+            index =>
+            {
+            var asmMeta = assembliesToExport[index];
             cancellationToken.ThrowIfCancellationRequested();
             var safeAsmFolderName = ScriptExportPathSanitizer.SanitizeSegment(asmMeta.AssemblyShortName, "Assembly");
             var asmOutDir = ScriptExportPathSanitizer.EnsureConfinedPath(srcRoot, safeAsmFolderName);
@@ -1306,7 +1311,9 @@ public sealed class CSharpProjectExporterService
                 estimatedTotalTypes,
                 asmMeta.AssemblyShortName,
                 $"Exported {asmMeta.AssemblyShortName} ({doneAsm}/{assembliesToExport.Count})"));
-        });
+            },
+            maxDegreeOfParallelism: maxDecompileDop,
+            cancellationToken: cancellationToken);
 
         var sortedReports = assemblyReportsBag
             .OrderBy(static r => r.AssemblyName, StringComparer.OrdinalIgnoreCase)

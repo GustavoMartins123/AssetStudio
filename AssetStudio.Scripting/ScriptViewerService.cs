@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Scripting;
 
@@ -32,7 +33,13 @@ public sealed class ScriptViewerService : IDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return Task.Run(() => ResolveScript(request, cancellationToken), cancellationToken);
+        return GlobalWorkloadCoordinator.Default.RunAsync(
+            new WorkloadDescriptor(
+                WorkloadKind.LatencySensitive,
+                WorkloadPriority.Interactive,
+                Source: "ScriptViewerService.ResolveScript"),
+            ct => Task.Run(() => ResolveScript(request, ct), ct),
+            cancellationToken);
     }
 
     public ScriptDecompilationResult ResolveScript(

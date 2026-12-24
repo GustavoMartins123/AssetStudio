@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Analysis;
 
@@ -957,20 +958,63 @@ public sealed class AddressablesCatalogAnalyzer
         }
 
         var encrypted = new HashSet<string>(StringComparer.Ordinal);
-        var gate = new object();
-        Parallel.ForEach(
-            localPaths,
-            new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8) },
-            path =>
+        if (localPaths.Count == 0)
+        {
+            return encrypted;
+        }
+
+        var volumeComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var pathsByVolume = new Dictionary<string, List<string>>(volumeComparer);
+        foreach (var path in localPaths)
+        {
+            var volumeKey = string.Empty;
+            try
             {
-                if (StartsWithEncryptionMagic(path))
+                volumeKey = Path.GetPathRoot(Path.GetFullPath(path)) ?? string.Empty;
+            }
+            catch
+            {
+            }
+
+            if (!pathsByVolume.TryGetValue(volumeKey, out var group))
+            {
+                group = new List<string>();
+                pathsByVolume[volumeKey] = group;
+            }
+
+            group.Add(path);
+        }
+
+        var gate = new object();
+        foreach (var kv in pathsByVolume)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var groupPaths = kv.Value;
+            var profile = StorageVolumeProfiler.GetProfileForPath(groupPaths[0]);
+            var maxDop = Math.Clamp(profile.MaxConcurrentReads, 1, 8);
+            var volumeKey = string.IsNullOrEmpty(kv.Key) ? null : kv.Key;
+            GlobalWorkloadCoordinator.Default.RunParallelFor(
+                0,
+                groupPaths.Count,
+                new WorkloadDescriptor(
+                    WorkloadKind.IoBound,
+                    WorkloadPriority.Background,
+                    VolumeKey: volumeKey,
+                    Source: "AddressablesCatalogAnalyzer.EncryptedBundles"),
+                index =>
                 {
-                    lock (gate)
+                    var path = groupPaths[index];
+                    if (StartsWithEncryptionMagic(path))
                     {
-                        encrypted.Add(path);
+                        lock (gate)
+                        {
+                            encrypted.Add(path);
+                        }
                     }
-                }
-            });
+                },
+                maxDegreeOfParallelism: maxDop,
+                cancellationToken: cancellationToken);
+        }
         return encrypted;
     }
 

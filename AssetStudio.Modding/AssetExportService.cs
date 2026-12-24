@@ -1,5 +1,6 @@
 using AssetStudio;
 using AssetStudio.BatchExport;
+using AssetStudio.Scheduling;
 using AssetStudio.Security;
 using System;
 using System.Buffers;
@@ -337,6 +338,8 @@ namespace AssetStudio.Modding
         private readonly SemaphoreSlim _imageDecodeGate;
         private int _heavyAssetsExportedCount;
         private int _disposed;
+        private int _cacheGeneration;
+        private bool _animationMapsBuilding;
         private Dictionary<uint, string>? _bonePathHash;
         private Dictionary<uint, string>? _morphChannelNames;
         private Dictionary<Mesh, EagerModelGroupEntry>? _eagerModelGroupsByMesh;
@@ -384,20 +387,49 @@ namespace AssetStudio.Modding
                 return null;
             }
 
-            SemaphoreSlim? gate = type switch
+            WorkloadKind? workloadKind;
+            SemaphoreSlim? gate;
+            switch (type)
             {
-                ClassIDType.Mesh or ClassIDType.Animator or ClassIDType.Avatar => _heavyDecodeGate,
-                ClassIDType.AudioClip when exportOptions.ConvertAudio => _imageDecodeGate,
-                ClassIDType.Texture2D or ClassIDType.Sprite or ClassIDType.Texture2DArray or ClassIDType.Cubemap when exportOptions.ConvertTexture => _imageDecodeGate,
-                _ => null
-            };
-            if (gate == null)
-            {
-                return null;
+                case ClassIDType.Mesh:
+                case ClassIDType.Animator:
+                case ClassIDType.Avatar:
+                    gate = _heavyDecodeGate;
+                    workloadKind = WorkloadKind.MemoryBound;
+                    break;
+                case ClassIDType.AudioClip when exportOptions.ConvertAudio:
+                case ClassIDType.Texture2D when exportOptions.ConvertTexture:
+                case ClassIDType.Sprite when exportOptions.ConvertTexture:
+                case ClassIDType.Texture2DArray when exportOptions.ConvertTexture:
+                case ClassIDType.Cubemap when exportOptions.ConvertTexture:
+                    gate = _imageDecodeGate;
+                    workloadKind = WorkloadKind.CpuBound;
+                    break;
+                default:
+                    return null;
             }
 
-            gate.Wait(CancellationToken);
-            return new SemaphoreLease(gate);
+            WorkloadLease? coordinatorLease = null;
+            if (!GlobalWorkloadCoordinator.Default.IsInsideCoordinatedWork)
+            {
+                coordinatorLease = GlobalWorkloadCoordinator.Default.AcquireLease(
+                    new WorkloadDescriptor(
+                        workloadKind.Value,
+                        WorkloadPriority.Background,
+                        Source: "AssetExportService.Decode"),
+                    CancellationToken);
+            }
+
+            try
+            {
+                gate.Wait(CancellationToken);
+                return new DecodeGateLease(gate, coordinatorLease);
+            }
+            catch
+            {
+                coordinatorLease?.Dispose();
+                throw;
+            }
         }
 
         internal void NotifyHeavyAssetExported()
@@ -408,11 +440,20 @@ namespace AssetStudio.Modding
             }
         }
 
-        private sealed class SemaphoreLease : IDisposable
+        private sealed class DecodeGateLease : IDisposable
         {
             private SemaphoreSlim? _gate;
-            public SemaphoreLease(SemaphoreSlim gate) => _gate = gate;
-            public void Dispose() => Interlocked.Exchange(ref _gate, null)?.Release();
+            private WorkloadLease? _coordinatorLease;
+            public DecodeGateLease(SemaphoreSlim gate, WorkloadLease? coordinatorLease)
+            {
+                _gate = gate;
+                _coordinatorLease = coordinatorLease;
+            }
+            public void Dispose()
+            {
+                Interlocked.Exchange(ref _gate, null)?.Release();
+                Interlocked.Exchange(ref _coordinatorLease, null)?.Dispose();
+            }
         }
 
         public CancellationToken CancellationToken { get; init; }
@@ -427,6 +468,7 @@ namespace AssetStudio.Modding
         {
             lock (_cacheLock)
             {
+                _cacheGeneration++;
                 _bonePathHash = null;
                 _morphChannelNames = null;
                 _eagerModelGroupsByMesh = null;
@@ -492,11 +534,8 @@ namespace AssetStudio.Modding
                 {
                     return cached;
                 }
-                lock (_cacheLock)
-                {
-                    BuildLazyAnimationMaps();
-                    return _bonePathHash ??= AssetExportHelper.BuildBonePathHash(SnapshotAssetsFiles());
-                }
+
+                return GetOrBuildAnimationMaps(returnBonePathHash: true);
             }
         }
 
@@ -509,27 +548,95 @@ namespace AssetStudio.Modding
                 {
                     return cached;
                 }
+
+                return GetOrBuildAnimationMaps(returnBonePathHash: false);
+            }
+        }
+
+        private Dictionary<uint, string> GetOrBuildAnimationMaps(bool returnBonePathHash)
+        {
+            while (true)
+            {
+                int generation;
+                bool isLazy;
                 lock (_cacheLock)
                 {
-                    BuildLazyAnimationMaps();
-                    return _morphChannelNames ??= AssetExportHelper.BuildMorphChannelNames(SnapshotAssetsFiles());
+                    var existing = returnBonePathHash ? _bonePathHash : _morphChannelNames;
+                    if (existing != null)
+                    {
+                        return existing;
+                    }
+
+                    if (_animationMapsBuilding)
+                    {
+                        Monitor.Wait(_cacheLock);
+                        continue;
+                    }
+
+                    _animationMapsBuilding = true;
+                    generation = _cacheGeneration;
+                    isLazy = _assetsManager?.LazyLoading == true;
+                }
+
+                Dictionary<uint, string>? builtBonePathHash = null;
+                Dictionary<uint, string>? builtMorphChannelNames = null;
+                try
+                {
+                    if (isLazy)
+                    {
+                        (builtBonePathHash, builtMorphChannelNames) = BuildLazyAnimationMaps();
+                    }
+                    else
+                    {
+                        var filesSnapshot = SnapshotAssetsFiles();
+                        if (returnBonePathHash)
+                        {
+                            builtBonePathHash = AssetExportHelper.BuildBonePathHash(filesSnapshot);
+                        }
+                        else
+                        {
+                            builtMorphChannelNames = AssetExportHelper.BuildMorphChannelNames(filesSnapshot);
+                        }
+                    }
+                }
+                finally
+                {
+                    lock (_cacheLock)
+                    {
+                        if (_cacheGeneration == generation)
+                        {
+                            if (builtBonePathHash != null)
+                            {
+                                _bonePathHash ??= builtBonePathHash;
+                            }
+
+                            if (builtMorphChannelNames != null)
+                            {
+                                _morphChannelNames ??= builtMorphChannelNames;
+                            }
+                        }
+
+                        _animationMapsBuilding = false;
+                        Monitor.PulseAll(_cacheLock);
+                    }
+                }
+
+                var result = returnBonePathHash ? builtBonePathHash : builtMorphChannelNames;
+                if (result != null)
+                {
+                    return result;
                 }
             }
         }
 
-        private void BuildLazyAnimationMaps()
+        private (Dictionary<uint, string> BonePathHash, Dictionary<uint, string> MorphChannelNames) BuildLazyAnimationMaps()
         {
-            if (_assetsManager?.LazyLoading != true || _bonePathHash != null)
-            {
-                return;
-            }
-
             var bonePathHash = new Dictionary<uint, string>();
             var morphChannelNames = new Dictionary<uint, string>();
             var temporaryHandles = new List<AssetHandle>();
             try
             {
-                foreach (var (obj, handle, wasMaterialized) in ResolveLoadedAssetsWithTracking(_assetsManager,
+                foreach (var (obj, handle, wasMaterialized) in ResolveLoadedAssetsWithTracking(_assetsManager!,
                     static type => type is ClassIDType.Transform or ClassIDType.RectTransform or ClassIDType.Avatar or ClassIDType.Mesh))
                 {
                     AssetExportHelper.CollectBonePathHash(obj, bonePathHash);
@@ -556,8 +663,7 @@ namespace AssetStudio.Modding
                 }
             }
 
-            _bonePathHash = bonePathHash;
-            _morphChannelNames = morphChannelNames;
+            return (bonePathHash, morphChannelNames);
         }
 
         public Dictionary<Mesh, EagerModelGroupEntry> EagerModelGroupsByMesh
@@ -1886,7 +1992,10 @@ namespace AssetStudio.Modding
                 };
             }
 
-            int workerCount = GetExportThreadCount(options.MaxDegreeOfParallelism);
+            int workerCount = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.Background,
+                WorkloadPriority.Background,
+                GetExportThreadCount(options.MaxDegreeOfParallelism));
             string? inputAnchor = toExport.Select(GetAssetSourcePath).FirstOrDefault(static p => !string.IsNullOrWhiteSpace(p));
             PipelineStageConcurrency baseStagePlan = AdaptivePipelineConcurrency.Calculate(
                 inputAnchor,
@@ -2875,9 +2984,13 @@ namespace AssetStudio.Modding
                 DefaultCurrentExportWriteIntervalMs,
                 DefaultExportUiProgressIntervalMs);
 
-            int splitConcurrency = maxDegreeOfParallelism > 0
+            int requestedSplitConcurrency = maxDegreeOfParallelism > 0
                 ? Math.Min(GetExportThreadCount(maxDegreeOfParallelism), totalNodes)
                 : Math.Min(Math.Min(GetExportThreadCount(0), 4), totalNodes);
+            int splitConcurrency = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.MemoryBound,
+                WorkloadPriority.Background,
+                requestedSplitConcurrency);
 
             var firstGo = exportNodes[0].GameObject;
             string? inputAnchor = firstGo?.assetsFile?.originalPath ?? firstGo?.assetsFile?.fullName;
@@ -3305,7 +3418,10 @@ TextureImporter:
                 sourceRoot,
                 saveRoot,
                 estimatedBytesPerItem: 8L * 1024 * 1024,
-                maxDegreeOfParallelism: Math.Max(1, Math.Min(GetExtractionThreadCount(maxDegreeOfParallelism), total)));
+                maxDegreeOfParallelism: GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                    WorkloadKind.CpuBound,
+                    WorkloadPriority.Background,
+                    Math.Max(1, Math.Min(GetExtractionThreadCount(maxDegreeOfParallelism), total))));
             int extractDecode = Math.Max(1, Math.Min(Math.Min(stagePlan.ReadAndLoad, stagePlan.DecodeAndConvert), total));
             int extractWrite = Math.Max(1, Math.Min(stagePlan.Write, extractDecode));
             var extractPlan = stagePlan with
@@ -3429,7 +3545,10 @@ TextureImporter:
                 inputAnchor,
                 savePath,
                 estimatedBytesPerItem: 8L * 1024 * 1024,
-                maxDegreeOfParallelism: Math.Max(1, Math.Min(GetExtractionThreadCount(maxDegreeOfParallelism), total)));
+                maxDegreeOfParallelism: GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                    WorkloadKind.CpuBound,
+                    WorkloadPriority.Background,
+                    Math.Max(1, Math.Min(GetExtractionThreadCount(maxDegreeOfParallelism), total))));
             int extractDecode = Math.Max(1, Math.Min(Math.Min(stagePlan.ReadAndLoad, stagePlan.DecodeAndConvert), total));
             int extractWrite = Math.Max(1, Math.Min(stagePlan.Write, extractDecode));
             var extractPlan = stagePlan with

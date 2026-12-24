@@ -14,6 +14,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Scripting;
 
@@ -284,21 +285,56 @@ public sealed class AssemblyExplorerService
             : ScriptSourceKind.MonoAssemblyDecompiled;
 
         var assembliesBag = new ConcurrentBag<AssemblyInfoEntry>();
-        var parallelOptions = new ParallelOptions
+        var volumeComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var dllsByVolume = new Dictionary<string, List<string>>(volumeComparer);
+        foreach (var dllPath in dllFiles)
         {
-            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
-            CancellationToken = cancellationToken
-        };
+            var volumeKey = string.Empty;
+            try
+            {
+                volumeKey = Path.GetPathRoot(dllPath) ?? string.Empty;
+            }
+            catch
+            {
+            }
 
-        Parallel.ForEach(dllFiles, parallelOptions, dllPath =>
+            if (!dllsByVolume.TryGetValue(volumeKey, out var group))
+            {
+                group = new List<string>();
+                dllsByVolume[volumeKey] = group;
+            }
+
+            group.Add(dllPath);
+        }
+
+        var maxCap = Math.Clamp(Environment.ProcessorCount, 2, 8);
+        foreach (var kv in dllsByVolume)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var info = InspectManagedAssemblyMetadataOnly(dllPath, sourceKind, cancellationToken);
-            if (info != null)
-            {
-                assembliesBag.Add(info);
-            }
-        });
+            var groupFiles = kv.Value;
+            var profile = StorageVolumeProfiler.GetProfileForPath(groupFiles[0]);
+            var maxDop = Math.Clamp(Math.Min(profile.MaxConcurrentReads, maxCap), 1, maxCap);
+            var volumeKey = string.IsNullOrEmpty(kv.Key) ? null : kv.Key;
+            GlobalWorkloadCoordinator.Default.RunParallelFor(
+                0,
+                groupFiles.Count,
+                new WorkloadDescriptor(
+                    WorkloadKind.IoBound,
+                    WorkloadPriority.Background,
+                    VolumeKey: volumeKey,
+                    Source: "AssemblyExplorerService.ScanManaged"),
+                index =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var info = InspectManagedAssemblyMetadataOnly(groupFiles[index], sourceKind, cancellationToken);
+                    if (info != null)
+                    {
+                        assembliesBag.Add(info);
+                    }
+                },
+                maxDegreeOfParallelism: maxDop,
+                cancellationToken: cancellationToken);
+        }
 
         var assemblies = assembliesBag.ToList();
         var totalTypes = assemblies.Sum(static a => a.Types.Count);
