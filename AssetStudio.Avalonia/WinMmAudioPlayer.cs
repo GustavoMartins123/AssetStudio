@@ -1,23 +1,30 @@
+#nullable enable
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
-using System.IO;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Audio;
+using AssetStudio.Multimedia;
 using FFmpegVideoPlayer.Core;
 
 namespace AssetStudio.Avalonia
 {
-    public class WinMmAudioPlayer : IAudioPlayer, IPcmAudioPlayer, IDisposable
+    public class WinMmAudioPlayer : IAudioPlayer, IStreamingPcmAudioPlayer, IDisposable
     {
         private const int MMSYSERR_NOERROR = 0;
-        private const int CALLBACK_NULL = 0;
-        private const int WAVE_MAPPER = -1;
+        private const uint CALLBACK_NULL = 0u;
+        private const uint CALLBACK_EVENT = 0x00050000u;
+        private const uint WAVE_MAPPER = unchecked((uint)-1);
         private const int WHDR_DONE = 0x00000001;
         private const int TIME_BYTES = 0x0004;
+        private const int MaxQueuedStreamingBuffers = 256;
+        private const int WaveRingBufferCount = 6;
+        private const int WaveRingChunkMs = 35;
+        private const int StartupHandshakeTimeoutMs = 2000;
 
-        #region Structs & Enums
-        [StructLayout(LayoutKind.Sequential)]
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
         private struct WaveFormatEx
         {
             public ushort wFormatTag;
@@ -48,33 +55,76 @@ namespace AssetStudio.Avalonia
             public uint wType;
             public uint cb;
             public uint reserved1;
-            public uint reserved2;
-            public uint reserved3;
-            public uint reserved4;
         }
 
-        private sealed class WavPlaybackCancellation
+        private sealed class PlaybackStartup
         {
-            private volatile bool _stopRequested;
-            public bool IsStopRequested => _stopRequested;
-            public void RequestStop() => _stopRequested = true;
+            private readonly object _gate = new();
+            private bool _completed;
+            private bool _succeeded;
+            private string? _error;
+
+            public void Complete(bool succeeded, string? error = null)
+            {
+                lock (_gate)
+                {
+                    if (_completed)
+                    {
+                        return;
+                    }
+
+                    _succeeded = succeeded;
+                    _error = error;
+                    _completed = true;
+                    Monitor.PulseAll(_gate);
+                }
+            }
+
+            public bool Wait(int timeoutMs, out bool succeeded, out string? error)
+            {
+                lock (_gate)
+                {
+                    if (!_completed)
+                    {
+                        Monitor.Wait(_gate, timeoutMs);
+                    }
+
+                    succeeded = _succeeded;
+                    error = _error;
+                    return _completed;
+                }
+            }
         }
 
-        private readonly record struct PlaybackState(
-            int Serial,
-            WavPlaybackCancellation Cancellation,
-            byte[] PcmData,
-            int SampleRate,
-            short Channels,
-            short BitsPerSample,
-            short BlockAlign,
-            int ByteRate,
-            long StartByte);
-        #endregion
+        private sealed class StreamingWaveBuffer
+        {
+            public IntPtr NativeBuffer;
+            public int NativeCapacity;
+            public IntPtr HeaderPtr;
+            public bool IsPrepared;
+        }
 
-        #region P/Invokes
+        private sealed class RingWaveSlot
+        {
+            public IntPtr NativeBuffer;
+            public IntPtr HeaderPtr;
+            public int Capacity;
+            public bool IsPrepared;
+            public bool IsInFlight;
+        }
+
+        private readonly record struct PlaybackRequest(
+            int Serial,
+            PcmWaveFormat Format,
+            byte[] PcmData,
+            IAudioPcmStream? PcmStream,
+            int StreamSourceChannels,
+            long TotalBytes,
+            long StartByte,
+            PlaybackStartup Startup);
+
         [DllImport("winmm.dll")]
-        private static extern int waveOutOpen(out IntPtr phwo, int uDeviceID, ref WaveFormatEx pwfx, IntPtr dwCallback, IntPtr dwInstance, int fdwOpen);
+        private static extern int waveOutOpen(out IntPtr phwo, uint uDeviceID, ref WaveFormatEx pwfx, IntPtr dwCallback, IntPtr dwInstance, uint fdwOpen);
 
         [DllImport("winmm.dll")]
         private static extern int waveOutPrepareHeader(IntPtr hwo, IntPtr pwh, int cbwh);
@@ -102,21 +152,15 @@ namespace AssetStudio.Avalonia
 
         [DllImport("winmm.dll")]
         private static extern int waveOutGetPosition(IntPtr hwo, ref MmTime pmmt, int cbmmt);
-        #endregion
 
-        #region State Fields
-        private sealed class StreamingWaveBuffer
-        {
-            public IntPtr NativeBuffer;
-            public IntPtr HeaderPtr;
-            public bool IsPrepared;
-        }
-
-        private const int MaxQueuedStreamingBuffers = 256;
         private static readonly TimeSpan PlaybackThreadJoinTimeout = TimeSpan.FromMilliseconds(500);
+        private static readonly int WaveHeaderSize = Marshal.SizeOf<WaveHeader>();
+
         private readonly object _lock = new();
+        private readonly object _streamIoLock = new();
         private readonly object _waveOutLock = new();
-        private readonly System.Collections.Generic.Queue<StreamingWaveBuffer> _streamingBuffers = new();
+        private readonly Queue<StreamingWaveBuffer> _streamingBuffers = new();
+        private readonly Stack<StreamingWaveBuffer> _freeStreamingBuffers = new();
         private volatile bool _isDisposed;
 
         // Streaming (FFmpeg) mode fields
@@ -125,28 +169,34 @@ namespace AssetStudio.Avalonia
         private int _channels;
         private volatile float _volume = 1f;
         private double _playbackTimeBaseSec;
-        private System.Diagnostics.Stopwatch _playbackClock = new();
+        private readonly System.Diagnostics.Stopwatch _playbackClock = new();
 
-        // Static WAV mode fields
+        // PCM preview / WAV streaming mode fields
         private byte[] _pcmData = Array.Empty<byte>();
-        private int _wavSampleRate;
-        private short _wavChannels;
-        private short _bitsPerSample;
-        private short _blockAlign;
-        private int _byteRate;
+        private IAudioPcmStream? _pcmStream;
+        private int _streamSourceChannels;
+        private PcmWaveFormat _wavFormat;
+        private long _totalMediaBytes;
+        private long _durationMs;
         private long _startByte;
-        private IntPtr _waveOut; // waveOut handle for static WAV playback
+        private long _waveOutBaseByte;
+        private long _pendingSeekByte;
+        private bool _hasPendingSeek;
+        private bool _seekPending;
+        private int _seekGeneration;
+        private int _appliedSeekGeneration;
+        private IntPtr _waveOut;
+        private AutoResetEvent? _wavWakeEvent;
         private Thread? _playThread;
-        private WavPlaybackCancellation _activeWavCancellation = new();
         private volatile bool _isPlaying;
         private volatile bool _isPaused;
         private volatile bool _isCompleted;
+        private bool _loopExiting;
         private int _playbackSerial;
         private int _wavVolume = 80;
-        #endregion
 
-        #region Properties for Static WAV Mode
         public string BackendName => "WinMM PCM";
+
         internal bool IsStreamingDeviceOpen
         {
             get
@@ -157,23 +207,22 @@ namespace AssetStudio.Avalonia
                 }
             }
         }
+
         public long DurationMs
         {
             get
             {
                 lock (_lock)
                 {
-                    return _byteRate > 0 ? (long)(_pcmData.Length * 1000.0 / _byteRate) : 0;
+                    return _durationMs;
                 }
             }
         }
+
         public bool IsPlaying => _isPlaying && !_isPaused && !_isCompleted;
         public bool IsPaused => _isPaused;
         public bool IsCompleted => _isCompleted;
-        #endregion
 
-        #region Constructors
-        // Constructor for Streaming (FFmpeg) Mode
         public WinMmAudioPlayer(int sampleRate, int channels)
         {
             if (!OperatingSystem.IsWindows())
@@ -184,7 +233,7 @@ namespace AssetStudio.Avalonia
             _sampleRate = sampleRate;
             _channels = channels;
 
-            WaveFormatEx waveFormat = new WaveFormatEx
+            var waveFormat = new WaveFormatEx
             {
                 wFormatTag = 1,
                 nChannels = (short)channels,
@@ -210,16 +259,13 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        // Constructor for Static WAV Mode
         public WinMmAudioPlayer()
         {
         }
-        #endregion
 
-        #region Streaming (FFmpeg) Mode Implementation
         public void SetVolume(float volume)
         {
-            _volume = Math.Clamp(volume, 0f, 1f);
+            _volume = float.IsFinite(volume) ? Math.Clamp(volume, 0f, 1f) : 0f;
             SetVolumeInternal(_volume);
         }
 
@@ -227,9 +273,13 @@ namespace AssetStudio.Avalonia
         {
             lock (_waveOutLock)
             {
-                if (_hWaveOut == IntPtr.Zero || _isDisposed) return;
-                ushort val = (ushort)(volume * 0xFFFF);
-                uint combined = val | ((uint)val << 16);
+                if (_hWaveOut == IntPtr.Zero || _isDisposed || !OperatingSystem.IsWindows())
+                {
+                    return;
+                }
+
+                var val = (ushort)(volume * 0xFFFF);
+                var combined = val | ((uint)val << 16);
                 waveOutSetVolume(_hWaveOut, combined);
             }
         }
@@ -238,9 +288,14 @@ namespace AssetStudio.Avalonia
         {
             lock (_waveOutLock)
             {
-                if (_hWaveOut == IntPtr.Zero || _isDisposed) return;
+                if (_hWaveOut == IntPtr.Zero || _isDisposed || !OperatingSystem.IsWindows())
+                {
+                    return;
+                }
+
                 waveOutRestart(_hWaveOut);
             }
+
             _playbackClock.Start();
         }
 
@@ -248,9 +303,14 @@ namespace AssetStudio.Avalonia
         {
             lock (_waveOutLock)
             {
-                if (_hWaveOut == IntPtr.Zero || _isDisposed) return;
+                if (_hWaveOut == IntPtr.Zero || _isDisposed || !OperatingSystem.IsWindows())
+                {
+                    return;
+                }
+
                 waveOutPause(_hWaveOut);
             }
+
             _playbackClock.Stop();
         }
 
@@ -258,16 +318,21 @@ namespace AssetStudio.Avalonia
         {
             lock (_waveOutLock)
             {
-                if (_hWaveOut != IntPtr.Zero && !_isDisposed)
+                if (_hWaveOut != IntPtr.Zero && !_isDisposed && OperatingSystem.IsWindows())
                 {
                     try
                     {
                         waveOutReset(_hWaveOut);
                     }
-                    catch { }
+                    catch (Exception)
+                    {
+                        // Best-effort device reset on stop.
+                    }
                 }
+
                 ReapCompletedStreamingBuffersLocked(forceAll: true);
             }
+
             _playbackClock.Reset();
             _playbackTimeBaseSec = 0;
         }
@@ -276,16 +341,16 @@ namespace AssetStudio.Avalonia
         {
             lock (_waveOutLock)
             {
-                if (_hWaveOut != IntPtr.Zero && !_isDisposed)
+                if (_hWaveOut != IntPtr.Zero && !_isDisposed && OperatingSystem.IsWindows())
                 {
-                    MmTime time = new MmTime { wType = TIME_BYTES };
+                    var time = new MmTime { wType = TIME_BYTES };
                     if (waveOutGetPosition(_hWaveOut, ref time, Marshal.SizeOf<MmTime>()) == MMSYSERR_NOERROR)
                     {
                         var bytes = time.cb;
                         var bytesPerSec = _sampleRate * _channels * 2;
                         if (bytesPerSec > 0)
                         {
-                            return (double)bytes / bytesPerSec;
+                            return _playbackTimeBaseSec + (double)bytes / bytesPerSec;
                         }
                     }
                 }
@@ -294,67 +359,72 @@ namespace AssetStudio.Avalonia
             return _playbackTimeBaseSec + _playbackClock.Elapsed.TotalSeconds;
         }
 
-        private unsafe void QueueNativeBufferPlayback(IntPtr nativeBuffer, int byteCount)
+        private unsafe StreamingWaveBuffer RentStreamingBufferLocked(int byteCount)
         {
-            if (nativeBuffer == IntPtr.Zero || byteCount <= 0)
+            StreamingWaveBuffer? item = null;
+            while (_freeStreamingBuffers.Count > 0)
             {
-                if (nativeBuffer != IntPtr.Zero)
+                var candidate = _freeStreamingBuffers.Pop();
+                if (candidate.NativeCapacity >= byteCount)
                 {
-                    NativeMemory.Free((void*)nativeBuffer);
+                    item = candidate;
+                    break;
                 }
+
+                FreeStreamingBufferMemory(candidate);
+            }
+
+            if (item == null)
+            {
+                item = new StreamingWaveBuffer
+                {
+                    HeaderPtr = Marshal.AllocHGlobal(WaveHeaderSize),
+                    NativeBuffer = (IntPtr)NativeMemory.Alloc((nuint)byteCount),
+                    NativeCapacity = byteCount
+                };
+            }
+
+            return item;
+        }
+
+        private unsafe void QueuePreparedStreamingBufferLocked(StreamingWaveBuffer item, int byteCount)
+        {
+            if (_isDisposed || _hWaveOut == IntPtr.Zero || !OperatingSystem.IsWindows())
+            {
+                _freeStreamingBuffers.Push(item);
                 return;
             }
 
-            lock (_waveOutLock)
+            try
             {
-                if (_isDisposed || _hWaveOut == IntPtr.Zero)
+                var header = new WaveHeader
                 {
-                    NativeMemory.Free((void*)nativeBuffer);
-                    return;
-                }
-
-                ReapCompletedStreamingBuffersLocked(forceAll: false);
-                if (_streamingBuffers.Count >= MaxQueuedStreamingBuffers)
-                {
-                    NativeMemory.Free((void*)nativeBuffer);
-                    return;
-                }
-
-                var item = new StreamingWaveBuffer
-                {
-                    NativeBuffer = nativeBuffer
+                    lpData = item.NativeBuffer,
+                    dwBufferLength = (uint)byteCount
                 };
-                var headerSize = Marshal.SizeOf<WaveHeader>();
-                try
+                Marshal.StructureToPtr(header, item.HeaderPtr, false);
+
+                if (waveOutPrepareHeader(_hWaveOut, item.HeaderPtr, WaveHeaderSize) != MMSYSERR_NOERROR)
                 {
-                    var header = new WaveHeader
-                    {
-                        lpData = nativeBuffer,
-                        dwBufferLength = (uint)byteCount
-                    };
-                    item.HeaderPtr = Marshal.AllocHGlobal(headerSize);
-                    Marshal.StructureToPtr(header, item.HeaderPtr, false);
-
-                    if (waveOutPrepareHeader(_hWaveOut, item.HeaderPtr, headerSize) != MMSYSERR_NOERROR)
-                    {
-                        ReleaseStreamingBufferLocked(item, headerSize);
-                        return;
-                    }
-                    item.IsPrepared = true;
-
-                    if (waveOutWrite(_hWaveOut, item.HeaderPtr, headerSize) != MMSYSERR_NOERROR)
-                    {
-                        ReleaseStreamingBufferLocked(item, headerSize);
-                        return;
-                    }
-
-                    _streamingBuffers.Enqueue(item);
+                    item.IsPrepared = false;
+                    _freeStreamingBuffers.Push(item);
+                    return;
                 }
-                catch (Exception ex)
+
+                item.IsPrepared = true;
+
+                if (waveOutWrite(_hWaveOut, item.HeaderPtr, WaveHeaderSize) != MMSYSERR_NOERROR)
                 {
-                    Logger.Warning($"WinMM failed to queue streaming audio buffer: {ex.Message}");
-                    ReleaseStreamingBufferLocked(item, headerSize);
+                    UnprepareAndRecycleStreamingBufferLocked(item);
+                    return;
                 }
+
+                _streamingBuffers.Enqueue(item);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"WinMM failed to queue streaming audio buffer: {ex.Message}");
+                UnprepareAndRecycleStreamingBufferLocked(item);
             }
         }
 
@@ -365,16 +435,24 @@ namespace AssetStudio.Avalonia
                 return;
             }
 
+            var byteCount = checked(count * sizeof(short));
             lock (_waveOutLock)
             {
-                if (_hWaveOut == IntPtr.Zero || _isDisposed) return;
+                if (_hWaveOut == IntPtr.Zero || _isDisposed || !OperatingSystem.IsWindows())
+                {
+                    return;
+                }
+
+                ReapCompletedStreamingBuffersLocked(forceAll: false);
+                if (_streamingBuffers.Count >= MaxQueuedStreamingBuffers)
+                {
+                    return;
+                }
+
+                var item = RentStreamingBufferLocked(byteCount);
+                Buffer.MemoryCopy(samples, (void*)item.NativeBuffer, item.NativeCapacity, byteCount);
+                QueuePreparedStreamingBufferLocked(item, byteCount);
             }
-
-            int byteCount = checked(count * 2);
-            void* nativeBuffer = NativeMemory.Alloc((nuint)byteCount);
-            Buffer.MemoryCopy(samples, nativeBuffer, byteCount, byteCount);
-
-            QueueNativeBufferPlayback((IntPtr)nativeBuffer, byteCount);
         }
 
         public unsafe void QueueSamples(float[] samples)
@@ -384,25 +462,33 @@ namespace AssetStudio.Avalonia
                 return;
             }
 
+            var byteCount = checked(samples.Length * sizeof(short));
             lock (_waveOutLock)
             {
-                if (_hWaveOut == IntPtr.Zero || _isDisposed) return;
-            }
+                if (_hWaveOut == IntPtr.Zero || _isDisposed || !OperatingSystem.IsWindows())
+                {
+                    return;
+                }
 
-            int byteCount = checked(samples.Length * 2);
-            byte* nativeBuffer = (byte*)NativeMemory.Alloc((nuint)byteCount);
-            var dst = new Span<byte>(nativeBuffer, byteCount);
-            for (var i = 0; i < samples.Length; i++)
-            {
-                BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(i * 2, 2), PcmSampleConverter.FloatToS16(samples[i]));
-            }
+                ReapCompletedStreamingBuffersLocked(forceAll: false);
+                if (_streamingBuffers.Count >= MaxQueuedStreamingBuffers)
+                {
+                    return;
+                }
 
-            QueueNativeBufferPlayback((IntPtr)nativeBuffer, byteCount);
+                var item = RentStreamingBufferLocked(byteCount);
+                var dst = new Span<byte>((void*)item.NativeBuffer, byteCount);
+                for (var i = 0; i < samples.Length; i++)
+                {
+                    BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(i * 2, 2), PcmSampleConverter.FloatToS16(samples[i]));
+                }
+
+                QueuePreparedStreamingBufferLocked(item, byteCount);
+            }
         }
 
         private void ReapCompletedStreamingBuffersLocked(bool forceAll)
         {
-            var headerSize = Marshal.SizeOf<WaveHeader>();
             while (_streamingBuffers.Count > 0)
             {
                 var head = _streamingBuffers.Peek();
@@ -416,28 +502,40 @@ namespace AssetStudio.Avalonia
                 }
 
                 _streamingBuffers.Dequeue();
-                ReleaseStreamingBufferLocked(head, headerSize);
+                UnprepareAndRecycleStreamingBufferLocked(head);
             }
         }
 
-        private unsafe void ReleaseStreamingBufferLocked(StreamingWaveBuffer item, int headerSize)
+        private void UnprepareAndRecycleStreamingBufferLocked(StreamingWaveBuffer item)
         {
-            if (item.IsPrepared && _hWaveOut != IntPtr.Zero && item.HeaderPtr != IntPtr.Zero)
+            if (item.IsPrepared && _hWaveOut != IntPtr.Zero && item.HeaderPtr != IntPtr.Zero && OperatingSystem.IsWindows())
             {
                 try
                 {
-                    waveOutUnprepareHeader(_hWaveOut, item.HeaderPtr, headerSize);
+                    waveOutUnprepareHeader(_hWaveOut, item.HeaderPtr, WaveHeaderSize);
                 }
-                catch { }
+                catch (Exception)
+                {
+                    // Best-effort header unprepare during recycle/teardown.
+                }
             }
 
+            item.IsPrepared = false;
+            if (_isDisposed)
+            {
+                FreeStreamingBufferMemory(item);
+            }
+            else
+            {
+                _freeStreamingBuffers.Push(item);
+            }
+        }
+
+        private static unsafe void FreeStreamingBufferMemory(StreamingWaveBuffer item)
+        {
             if (item.HeaderPtr != IntPtr.Zero)
             {
-                try
-                {
-                    Marshal.FreeHGlobal(item.HeaderPtr);
-                }
-                catch { }
+                try { Marshal.FreeHGlobal(item.HeaderPtr); } catch (Exception) { /* best-effort native header free */ }
                 item.HeaderPtr = IntPtr.Zero;
             }
 
@@ -446,10 +544,19 @@ namespace AssetStudio.Avalonia
                 NativeMemory.Free((void*)item.NativeBuffer);
                 item.NativeBuffer = IntPtr.Zero;
             }
-        }
-        #endregion
 
-        #region Static WAV Mode Implementation
+            item.NativeCapacity = 0;
+            item.IsPrepared = false;
+        }
+
+        private void FreeAllPooledStreamingBuffersLocked()
+        {
+            while (_freeStreamingBuffers.Count > 0)
+            {
+                FreeStreamingBufferMemory(_freeStreamingBuffers.Pop());
+            }
+        }
+
         public static bool IsSupportedWave(string path)
         {
             return PcmWaveReader.IsSupportedWave(path);
@@ -457,37 +564,215 @@ namespace AssetStudio.Avalonia
 
         public bool Load(string path)
         {
-            if (!PcmWaveReader.TryRead(path, out var waveData) || waveData == null)
+            if (!PcmWaveReader.TryOpenFile(path, out var pcmStream, out _) || pcmStream == null)
             {
                 return false;
             }
 
-            return Load(waveData);
+            return LoadStream(pcmStream);
         }
 
         public bool Load(PcmWaveData waveData)
         {
-            StopWav();
+            if (waveData == null || !waveData.Format.IsValid || waveData.PcmBytes.Length == 0)
+            {
+                return false;
+            }
 
+            Thread? priorThread;
+            IntPtr handleToReset;
+            IAudioPcmStream? priorStream;
             lock (_lock)
             {
-                if (_isDisposed || waveData == null || !waveData.Format.IsValid || waveData.PcmBytes.Length == 0)
+                if (_isDisposed)
                 {
                     return false;
                 }
 
-                _wavSampleRate = waveData.Format.SampleRate;
-                _wavChannels = (short)waveData.Format.Channels;
-                _bitsPerSample = (short)waveData.Format.BitsPerSample;
-                _blockAlign = (short)waveData.Format.BlockAlign;
-                _byteRate = waveData.Format.ByteRate;
-                _pcmData = waveData.PcmBytes;
-
+                StopWavLocked(out priorThread, out handleToReset);
+                priorStream = DetachStreamLocked();
+                _pcmData = Array.Empty<byte>();
+                _wavFormat = default;
+                _totalMediaBytes = 0;
+                _durationMs = 0;
                 _startByte = 0;
+                _waveOutBaseByte = 0;
+                _isCompleted = false;
+            }
+
+            if (handleToReset != IntPtr.Zero)
+            {
+                TryResetWaveOut(handleToReset);
+            }
+
+            JoinPlaybackThread(priorThread);
+            DisposeStreamSafely(priorStream);
+
+            lock (_lock)
+            {
+                if (_isDisposed)
+                {
+                    return false;
+                }
+
+                _wavFormat = waveData.Format;
+                _pcmData = waveData.PcmBytes;
+                _totalMediaBytes = waveData.Format.AlignByteCount(waveData.PcmBytes.Length);
+                _durationMs = waveData.DurationMs;
+                _startByte = 0;
+                _waveOutBaseByte = 0;
+                _hasPendingSeek = false;
+                _seekPending = false;
                 _isCompleted = false;
                 _isPaused = false;
                 _isPlaying = false;
-                return _pcmData.Length > 0;
+                return _totalMediaBytes > 0;
+            }
+        }
+
+        public bool LoadStream(IAudioPcmStream pcmStream)
+        {
+            if (pcmStream == null)
+            {
+                return false;
+            }
+
+            if (pcmStream.SampleRate <= 0 || pcmStream.Channels <= 0 || pcmStream.TotalFrames <= 0)
+            {
+                DisposeStreamQuietly(pcmStream);
+                return false;
+            }
+
+            var outputChannels = pcmStream.Channels == 1 ? 1 : 2;
+            var format = new PcmWaveFormat(pcmStream.SampleRate, outputChannels, 16);
+            var totalBytes = pcmStream.TotalFrames * format.BlockAlign;
+            if (!format.IsValid || totalBytes <= 0)
+            {
+                DisposeStreamQuietly(pcmStream);
+                return false;
+            }
+
+            Thread? priorThread;
+            IntPtr handleToReset;
+            IAudioPcmStream? priorStream = null;
+            bool sameInstance;
+            lock (_lock)
+            {
+                if (_isDisposed)
+                {
+                    DisposeStreamQuietly(pcmStream);
+                    return false;
+                }
+
+                sameInstance = ReferenceEquals(_pcmStream, pcmStream);
+                StopWavLocked(out priorThread, out handleToReset);
+                if (!sameInstance)
+                {
+                    priorStream = DetachStreamLocked();
+                }
+
+                _pcmData = Array.Empty<byte>();
+                _wavFormat = default;
+                _totalMediaBytes = 0;
+                _durationMs = 0;
+                _startByte = 0;
+                _waveOutBaseByte = 0;
+                _isCompleted = false;
+            }
+
+            if (handleToReset != IntPtr.Zero)
+            {
+                TryResetWaveOut(handleToReset);
+            }
+
+            JoinPlaybackThread(priorThread);
+            if (!sameInstance)
+            {
+                DisposeStreamSafely(priorStream);
+            }
+
+            lock (_lock)
+            {
+                if (_isDisposed)
+                {
+                    DisposeStreamSafely(pcmStream);
+                    return false;
+                }
+
+                _wavFormat = format;
+                _pcmData = Array.Empty<byte>();
+                _pcmStream = pcmStream;
+                _streamSourceChannels = pcmStream.Channels;
+                _totalMediaBytes = totalBytes;
+                _durationMs = PcmWaveFormat.FramesToMilliseconds(pcmStream.TotalFrames, pcmStream.SampleRate);
+                _startByte = 0;
+                _waveOutBaseByte = 0;
+                _hasPendingSeek = false;
+                _seekPending = false;
+                _isCompleted = false;
+                _isPaused = false;
+                _isPlaying = false;
+                return true;
+            }
+        }
+
+        public void ReleaseMedia()
+        {
+            Thread? priorThread;
+            IntPtr handleToReset;
+            IAudioPcmStream? priorStream;
+            lock (_lock)
+            {
+                StopWavLocked(out priorThread, out handleToReset);
+                priorStream = DetachStreamLocked();
+                _pcmData = Array.Empty<byte>();
+                _wavFormat = default;
+                _totalMediaBytes = 0;
+                _durationMs = 0;
+                _startByte = 0;
+                _waveOutBaseByte = 0;
+                _hasPendingSeek = false;
+                _seekPending = false;
+                _isCompleted = false;
+            }
+
+            if (handleToReset != IntPtr.Zero)
+            {
+                TryResetWaveOut(handleToReset);
+            }
+
+            JoinPlaybackThread(priorThread);
+            DisposeStreamSafely(priorStream);
+        }
+
+        AudioPlaybackStateSnapshot IStreamingPcmAudioPlayer.GetStateSnapshot() => GetStateSnapshot();
+
+        bool IStreamingPcmAudioPlayer.TryPlay(long positionMs, out string? error) => TryPlay(positionMs, out error);
+
+        internal AudioPlaybackStateSnapshot GetStateSnapshot()
+        {
+            lock (_lock)
+            {
+                if (_isDisposed || _wavFormat.ByteRate <= 0 || _totalMediaBytes <= 0)
+                {
+                    return new AudioPlaybackStateSnapshot(false, false, false, 0, _isDisposed ? 0 : _durationMs);
+                }
+
+                var isCompleted = _isCompleted;
+                var isPaused = _isPaused;
+                var isPlaying = _isPlaying && !isPaused && !isCompleted;
+                long positionMs;
+                if (isCompleted)
+                {
+                    positionMs = _durationMs;
+                }
+                else
+                {
+                    var bytes = ComputePositionBytesLocked();
+                    positionMs = _wavFormat.BytesToMilliseconds(Math.Clamp(bytes, 0, _totalMediaBytes));
+                }
+
+                return new AudioPlaybackStateSnapshot(isPlaying, isPaused, isCompleted, positionMs, _durationMs);
             }
         }
 
@@ -499,55 +784,139 @@ namespace AssetStudio.Avalonia
 
         public void Play(long positionMs = 0)
         {
+            TryPlay(positionMs, out _);
+        }
+
+        internal bool TryPlay(long positionMs, out string? error)
+        {
+            error = null;
             if (!OperatingSystem.IsWindows())
             {
                 throw new PlatformNotSupportedException("WinMmAudioPlayer playback is only supported on Windows.");
             }
 
             Thread? priorThread;
+            IntPtr handleToReset = IntPtr.Zero;
             int reservedSerial;
             lock (_lock)
             {
-                if (_isDisposed)
+                if (_isDisposed || _totalMediaBytes <= 0 || !_wavFormat.IsValid)
                 {
-                    return;
+                    error = "Audio playback media is not loaded.";
+                    return false;
                 }
 
-                StopWavLocked(out priorThread);
-                reservedSerial = _playbackSerial;
+                // Fast path: reuse live waveOut device and worker thread if already open and not exiting.
+                if (_playThread != null
+                    && _waveOut != IntPtr.Zero
+                    && !_loopExiting
+                    && !_isCompleted
+                    && (_pcmStream == null || _pcmStream.CanSeek))
+                {
+                    var alignedReuse = _wavFormat.MillisecondsToAlignedByteOffset(positionMs, _totalMediaBytes);
+                    _startByte = alignedReuse;
+                    _waveOutBaseByte = alignedReuse;
+                    _pendingSeekByte = alignedReuse;
+                    _hasPendingSeek = true;
+                    _seekPending = true;
+                    var reuseSeekGen = ++_seekGeneration;
+                    _isCompleted = false;
+                    _isPaused = false;
+                    _isPlaying = true;
+                    var reuseHandle = _waveOut;
+                    SignalWakeLocked();
+                    if (Volatile.Read(ref _appliedSeekGeneration) < reuseSeekGen)
+                    {
+                        handleToReset = reuseHandle;
+                    }
+                }
+                else
+                {
+                    StopWavLocked(out priorThread, out handleToReset);
+                    reservedSerial = _playbackSerial;
+                    goto ColdStart;
+                }
+            }
+
+            if (handleToReset != IntPtr.Zero)
+            {
+                TryResetWaveOut(handleToReset);
+            }
+
+            return true;
+
+        ColdStart:
+            if (handleToReset != IntPtr.Zero)
+            {
+                TryResetWaveOut(handleToReset);
             }
 
             JoinPlaybackThread(priorThread);
 
+            PlaybackStartup startup;
             lock (_lock)
             {
-                if (_isDisposed || reservedSerial != _playbackSerial)
+                if (_isDisposed || reservedSerial != _playbackSerial || _totalMediaBytes <= 0 || !_wavFormat.IsValid)
                 {
-                    return;
+                    error = "Audio playback was superseded before starting.";
+                    return false;
                 }
 
-                _startByte = AlignBytePosition((long)(positionMs * _byteRate / 1000.0));
-                var cancellation = new WavPlaybackCancellation();
-                _activeWavCancellation = cancellation;
+                var alignedStart = _wavFormat.MillisecondsToAlignedByteOffset(positionMs, _totalMediaBytes);
+                _startByte = alignedStart;
+                _waveOutBaseByte = alignedStart;
+                _hasPendingSeek = false;
+                _seekPending = false;
+                _seekGeneration++;
+                Volatile.Write(ref _appliedSeekGeneration, _seekGeneration);
                 _isCompleted = false;
                 _isPaused = false;
-                var state = new PlaybackState(
+
+                if (alignedStart >= _totalMediaBytes)
+                {
+                    _isPlaying = false;
+                    _isCompleted = true;
+                    return true;
+                }
+
+                startup = new PlaybackStartup();
+                var request = new PlaybackRequest(
                     ++_playbackSerial,
-                    cancellation,
+                    _wavFormat,
                     _pcmData,
-                    _wavSampleRate,
-                    _wavChannels,
-                    _bitsPerSample,
-                    _blockAlign,
-                    _byteRate,
-                    _startByte);
-                _playThread = new Thread(() => PlaybackLoop(state))
+                    _pcmStream,
+                    _streamSourceChannels,
+                    _totalMediaBytes,
+                    alignedStart,
+                    startup);
+
+                _loopExiting = false;
+                _isPlaying = false;
+                var thread = new Thread(() => PlaybackLoop(request))
                 {
                     IsBackground = true,
                     Name = "PCM WAV Preview"
                 };
-                _playThread.Start();
+                _playThread = thread;
+                try
+                {
+                    thread.Start();
+                }
+                catch
+                {
+                    _playThread = null;
+                    _isPlaying = false;
+                    throw;
+                }
             }
+
+            if (startup.Wait(StartupHandshakeTimeoutMs, out var started, out var startError))
+            {
+                error = startError;
+                return started;
+            }
+
+            return true;
         }
 
         public void PauseWav()
@@ -559,13 +928,14 @@ namespace AssetStudio.Avalonia
 
             lock (_lock)
             {
-                if (_waveOut == IntPtr.Zero)
+                if (_waveOut == IntPtr.Zero || !_isPlaying || _isPaused || _isCompleted)
                 {
                     return;
                 }
 
                 waveOutPause(_waveOut);
                 _isPaused = true;
+                SignalWakeLocked();
             }
         }
 
@@ -578,22 +948,38 @@ namespace AssetStudio.Avalonia
 
             lock (_lock)
             {
-                if (_waveOut == IntPtr.Zero)
+                if (_waveOut == IntPtr.Zero || !_isPaused)
                 {
                     return;
                 }
 
-                waveOutRestart(_waveOut);
                 _isPaused = false;
+                if (!_seekPending)
+                {
+                    waveOutRestart(_waveOut);
+                }
+
+                SignalWakeLocked();
             }
         }
 
         public void StopWav()
         {
             Thread? threadToJoin;
+            IntPtr handleToReset;
             lock (_lock)
             {
-                StopWavLocked(out threadToJoin);
+                StopWavLocked(out threadToJoin, out handleToReset);
+                _startByte = 0;
+                _waveOutBaseByte = 0;
+                _hasPendingSeek = false;
+                _seekPending = false;
+                _isCompleted = false;
+            }
+
+            if (handleToReset != IntPtr.Zero)
+            {
+                TryResetWaveOut(handleToReset);
             }
 
             JoinPlaybackThread(threadToJoin);
@@ -601,52 +987,52 @@ namespace AssetStudio.Avalonia
 
         public void Seek(long positionMs)
         {
-            bool shouldPlay;
+            IntPtr handleToReset = IntPtr.Zero;
+            int targetSeekGen = 0;
             lock (_lock)
             {
-                if (_isDisposed)
+                if (_isDisposed || _totalMediaBytes <= 0 || !_wavFormat.IsValid)
                 {
                     return;
                 }
 
-                shouldPlay = _isPlaying || _isPaused;
-                if (!shouldPlay)
+                var aligned = _wavFormat.MillisecondsToAlignedByteOffset(positionMs, _totalMediaBytes);
+                var shouldStayActive = (_isPlaying || _isPaused) && _playThread != null;
+                if (!shouldStayActive)
                 {
-                    _startByte = AlignBytePosition((long)(positionMs * _byteRate / 1000.0));
+                    _startByte = aligned;
+                    _waveOutBaseByte = aligned;
+                    _hasPendingSeek = false;
+                    _seekPending = false;
                     _isCompleted = false;
                     return;
                 }
+
+                if (_pcmStream != null && !_pcmStream.CanSeek)
+                {
+                    return;
+                }
+
+                _startByte = aligned;
+                _waveOutBaseByte = aligned;
+                _pendingSeekByte = aligned;
+                _hasPendingSeek = true;
+                _seekPending = true;
+                targetSeekGen = ++_seekGeneration;
+                _isCompleted = false;
+                handleToReset = _waveOut;
+                SignalWakeLocked();
             }
 
-            Play(positionMs);
+            if (handleToReset != IntPtr.Zero && OperatingSystem.IsWindows() && Volatile.Read(ref _appliedSeekGeneration) < targetSeekGen)
+            {
+                TryResetWaveOut(handleToReset);
+            }
         }
 
         public long GetPositionMs()
         {
-            lock (_lock)
-            {
-                var bytes = _startByte;
-                if (OperatingSystem.IsWindows())
-                {
-                    var handle = _waveOut;
-                    if (handle != IntPtr.Zero)
-                    {
-                        var time = new MmTime { wType = TIME_BYTES };
-                        if (waveOutGetPosition(handle, ref time, Marshal.SizeOf<MmTime>()) == MMSYSERR_NOERROR)
-                        {
-                            bytes = _startByte + time.cb;
-                        }
-                    }
-                }
-
-                if (_byteRate <= 0)
-                {
-                    return 0;
-                }
-
-                bytes = Math.Clamp(bytes, 0, _pcmData.Length);
-                return (long)(bytes * 1000.0 / _byteRate);
-            }
+            return GetStateSnapshot().PositionMs;
         }
 
         public void SetVolume(int volume)
@@ -667,215 +1053,709 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        private void StopWavLocked(out Thread? threadToJoin)
+        private long ComputePositionBytesLocked()
         {
-            _activeWavCancellation.RequestStop();
-            _playbackSerial++;
-            var handle = _waveOut;
-            _waveOut = IntPtr.Zero;
-            if (handle != IntPtr.Zero && OperatingSystem.IsWindows())
+            if (_seekPending)
             {
-                try
-                {
-                    waveOutReset(handle);
-                }
-                catch {}
+                return _startByte;
             }
 
+            var bytes = _waveOutBaseByte;
+            if (OperatingSystem.IsWindows() && _waveOut != IntPtr.Zero && _isPlaying)
+            {
+                var time = new MmTime { wType = TIME_BYTES };
+                if (waveOutGetPosition(_waveOut, ref time, Marshal.SizeOf<MmTime>()) == MMSYSERR_NOERROR && time.wType == TIME_BYTES)
+                {
+                    bytes = _waveOutBaseByte + time.cb;
+                }
+            }
+
+            return Math.Clamp(bytes, 0, _totalMediaBytes);
+        }
+
+        private void StopWavLocked(out Thread? threadToJoin, out IntPtr handleToReset)
+        {
+            _playbackSerial++;
+            handleToReset = _waveOut;
+            _waveOut = IntPtr.Zero;
+            SignalWakeLocked();
             threadToJoin = _playThread;
             _playThread = null;
             _isPlaying = false;
             _isPaused = false;
+            _hasPendingSeek = false;
+            _seekPending = false;
+        }
+
+        private void SignalWakeLocked()
+        {
+            var wake = _wavWakeEvent;
+            if (wake != null)
+            {
+                try { wake.Set(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        private IAudioPcmStream? DetachStreamLocked()
+        {
+            var stream = _pcmStream;
+            _pcmStream = null;
+            _streamSourceChannels = 0;
+            return stream;
+        }
+
+        private static void TryResetWaveOut(IntPtr handle)
+        {
+            try { waveOutReset(handle); } catch (Exception) { /* best-effort device reset */ }
         }
 
         private static void JoinPlaybackThread(Thread? thread)
         {
             if (thread != null && thread != Thread.CurrentThread)
             {
-                try
-                {
-                    thread.Join(PlaybackThreadJoinTimeout);
-                }
-                catch
-                {
-                }
+                try { thread.Join(PlaybackThreadJoinTimeout); } catch (Exception) { /* best-effort worker join */ }
             }
         }
 
-        private void PlaybackLoop(PlaybackState state)
+        private unsafe void PlaybackLoop(PlaybackRequest request)
         {
-            var waveFormat = new WaveFormatEx
+            if (!OperatingSystem.IsWindows())
             {
-                wFormatTag = 1,
-                nChannels = state.Channels,
-                nSamplesPerSec = state.SampleRate,
-                nAvgBytesPerSec = state.ByteRate,
-                nBlockAlign = state.BlockAlign,
-                wBitsPerSample = state.BitsPerSample,
-                cbSize = 0
-            };
-
-            var result = waveOutOpen(out var handle, WAVE_MAPPER, ref waveFormat, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
-            if (result != MMSYSERR_NOERROR)
-            {
-                lock (_lock)
-                {
-                    if (state.Serial == _playbackSerial)
-                    {
-                        _isPlaying = false;
-                        _isCompleted = true;
-                    }
-                }
+                request.Startup.Complete(false, "WinMmAudioPlayer playback is only supported on Windows.");
                 return;
             }
 
-            lock (_lock)
-            {
-                if (_isDisposed || state.Serial != _playbackSerial || state.Cancellation.IsStopRequested)
-                {
-                    waveOutClose(handle);
-                    return;
-                }
+            using var wakeEvent = new AutoResetEvent(initialState: false);
+            var safeWaitHandle = wakeEvent.SafeWaitHandle;
+            var eventHandleRefAdded = false;
+            IntPtr handle = IntPtr.Zero;
+            bool usedEventCallback = false;
 
-                _waveOut = handle;
-                waveOutSetVolume(handle, BuildWinMmVolume(_wavVolume));
-                _isPlaying = true;
-            }
+            int chunkBytes = request.Format.ComputeChunkBytes(WaveRingChunkMs);
+            int blockAlign = Math.Max(1, request.Format.BlockAlign);
+            int chunkFrames = Math.Max(1, chunkBytes / blockAlign);
+            var ring = new RingWaveSlot[WaveRingBufferCount];
+            byte[]? stagingBytes = null;
+            short[]? readScratch = null;
+            short[]? downmixScratch = null;
 
             try
             {
-                var offset = (int)Math.Min(state.StartByte, state.PcmData.Length);
-                var count = AlignBufferLength(state.PcmData.Length - offset, state.BlockAlign);
-                if (count <= 0)
+                var waveFormat = new WaveFormatEx
                 {
-                    offset = state.PcmData.Length;
+                    wFormatTag = 1,
+                    nChannels = (short)request.Format.Channels,
+                    nSamplesPerSec = request.Format.SampleRate,
+                    nAvgBytesPerSec = request.Format.ByteRate,
+                    nBlockAlign = (short)request.Format.BlockAlign,
+                    wBitsPerSample = (short)request.Format.BitsPerSample,
+                    cbSize = 0
+                };
+
+                safeWaitHandle.DangerousAddRef(ref eventHandleRefAdded);
+                var eventHandle = safeWaitHandle.DangerousGetHandle();
+
+                var result = waveOutOpen(
+                    out handle,
+                    WAVE_MAPPER,
+                    ref waveFormat,
+                    eventHandle,
+                    IntPtr.Zero,
+                    CALLBACK_EVENT);
+
+                if (result == MMSYSERR_NOERROR && handle != IntPtr.Zero)
+                {
+                    usedEventCallback = true;
                 }
-                else if (WriteBufferWav(handle, state.PcmData, offset, count, state.Cancellation))
+                else
                 {
-                    offset = state.PcmData.Length;
+                    Logger.Debug($"WinMM waveOutOpen(CALLBACK_EVENT) returned MMRESULT={result}; retrying with CALLBACK_NULL.");
+                    if (eventHandleRefAdded)
+                    {
+                        safeWaitHandle.DangerousRelease();
+                        eventHandleRefAdded = false;
+                    }
+
+                    result = waveOutOpen(
+                        out handle,
+                        WAVE_MAPPER,
+                        ref waveFormat,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        CALLBACK_NULL);
+                }
+
+                if (result != MMSYSERR_NOERROR || handle == IntPtr.Zero)
+                {
+                    var openError = $"WinMM waveOutOpen failed (MMRESULT={result}, {request.Format.SampleRate} Hz, {request.Format.Channels} ch, {request.Format.BitsPerSample}-bit).";
+                    Logger.Warning(openError);
+                    lock (_lock)
+                    {
+                        if (request.Serial == _playbackSerial)
+                        {
+                            _isPlaying = false;
+                            _isPaused = false;
+                            _isCompleted = false;
+                            _loopExiting = true;
+                            if (ReferenceEquals(_playThread, Thread.CurrentThread))
+                            {
+                                _playThread = null;
+                            }
+                        }
+                    }
+
+                    request.Startup.Complete(false, openError);
+                    return;
                 }
 
                 lock (_lock)
                 {
-                    if (state.Serial == _playbackSerial)
+                    if (_isDisposed || request.Serial != _playbackSerial)
                     {
-                        _isCompleted = !state.Cancellation.IsStopRequested && offset >= state.PcmData.Length;
+                        request.Startup.Complete(false, "Audio playback was cancelled before starting.");
+                        return;
                     }
+
+                    _waveOut = handle;
+                    _wavWakeEvent = wakeEvent;
+                    waveOutSetVolume(handle, BuildWinMmVolume(_wavVolume));
+                    _loopExiting = false;
+                    _isPlaying = true;
                 }
+
+                request.Startup.Complete(true);
+
+                for (var i = 0; i < ring.Length; i++)
+                {
+                    ring[i] = new RingWaveSlot
+                    {
+                        NativeBuffer = (IntPtr)NativeMemory.Alloc((nuint)chunkBytes),
+                        HeaderPtr = Marshal.AllocHGlobal(WaveHeaderSize),
+                        Capacity = chunkBytes
+                    };
+                }
+
+                if (request.PcmStream != null)
+                {
+                    stagingBytes = ArrayPool<byte>.Shared.Rent(chunkBytes);
+                    readScratch = ArrayPool<short>.Shared.Rent(checked(chunkFrames * Math.Max(1, request.StreamSourceChannels)));
+                    downmixScratch = request.StreamSourceChannels > 2
+                        ? ArrayPool<short>.Shared.Rent(checked(chunkFrames * 2))
+                        : Array.Empty<short>();
+                }
+
+                long offset;
+                int localSeekGen;
+                lock (_lock)
+                {
+                    if (_hasPendingSeek)
+                    {
+                        offset = _pendingSeekByte;
+                        _hasPendingSeek = false;
+                    }
+                    else
+                    {
+                        offset = request.StartByte;
+                    }
+
+                    localSeekGen = _seekGeneration;
+                    Volatile.Write(ref _appliedSeekGeneration, localSeekGen);
+                    _waveOutBaseByte = offset;
+                    _seekPending = false;
+                }
+
+                var totalLength = request.Format.AlignByteOffset(request.TotalBytes, request.TotalBytes);
+                if (request.PcmStream != null
+                    && (offset > 0 || request.PcmStream.PositionFrames != offset / blockAlign)
+                    && !TrySeekStream(request.PcmStream, request.Serial, offset / blockAlign))
+                {
+                    return;
+                }
+
+                var eofReached = request.PcmStream == null && offset >= totalLength;
+                var totalQueuedBytes = 0L;
+
+                while (true)
+                {
+                    ReapRingSlots(handle, ring, forceAll: false);
+
+                    bool isPaused;
+                    bool applySeek;
+                    long seekByte;
+                    bool isDone;
+
+                    lock (_lock)
+                    {
+                        if (_isDisposed || request.Serial != _playbackSerial)
+                        {
+                            _loopExiting = true;
+                            break;
+                        }
+
+                        if (_hasPendingSeek || localSeekGen != _seekGeneration)
+                        {
+                            applySeek = true;
+                            seekByte = _pendingSeekByte;
+                            localSeekGen = _seekGeneration;
+                            _hasPendingSeek = false;
+                        }
+                        else
+                        {
+                            applySeek = false;
+                            seekByte = offset;
+                        }
+
+                        isPaused = _isPaused;
+                        isDone = eofReached && !HasInFlightSlots(ring) && !applySeek;
+                    }
+
+                    if (applySeek)
+                    {
+                        TryResetWaveOut(handle);
+                        ReapRingSlots(handle, ring, forceAll: true);
+                        offset = request.Format.AlignByteOffset(Math.Clamp(seekByte, 0, totalLength), totalLength);
+                        eofReached = offset >= totalLength;
+
+                        if (request.PcmStream != null && !eofReached)
+                        {
+                            if (!TrySeekStream(request.PcmStream, request.Serial, offset / blockAlign))
+                            {
+                                lock (_lock)
+                                {
+                                    _loopExiting = true;
+                                }
+
+                                break;
+                            }
+                        }
+
+                        var waitWhilePaused = false;
+                        lock (_lock)
+                        {
+                            if (_isDisposed || request.Serial != _playbackSerial)
+                            {
+                                _loopExiting = true;
+                                break;
+                            }
+
+                            isPaused = _isPaused;
+                            if (!_hasPendingSeek && localSeekGen == _seekGeneration)
+                            {
+                                _waveOutBaseByte = offset;
+                                _seekPending = false;
+                                Volatile.Write(ref _appliedSeekGeneration, localSeekGen);
+                                if (isPaused)
+                                {
+                                    try { waveOutPause(handle); } catch (Exception) { /* keep device paused after reset */ }
+                                    waitWhilePaused = true;
+                                }
+                                else
+                                {
+                                    try { waveOutRestart(handle); } catch (Exception) { /* best-effort restart after reset */ }
+                                }
+                            }
+                        }
+
+                        if (waitWhilePaused)
+                        {
+                            wakeEvent.WaitOne();
+                        }
+
+                        continue;
+                    }
+
+                    if (isPaused)
+                    {
+                        wakeEvent.WaitOne();
+                        continue;
+                    }
+
+                    if (isDone)
+                    {
+                        lock (_lock)
+                        {
+                            if (_isDisposed || request.Serial != _playbackSerial)
+                            {
+                                _loopExiting = true;
+                                break;
+                            }
+
+                            if (_hasPendingSeek || localSeekGen != _seekGeneration || _isPaused)
+                            {
+                                continue;
+                            }
+
+                            var completed = totalQueuedBytes > 0 || offset >= totalLength;
+                            if (completed)
+                            {
+                                var finalBytes = Math.Max(totalLength, offset);
+                                if (finalBytes > _totalMediaBytes)
+                                {
+                                    _totalMediaBytes = finalBytes;
+                                    _durationMs = request.Format.BytesToMilliseconds(finalBytes);
+                                }
+
+                                _waveOutBaseByte = finalBytes;
+                            }
+                            else
+                            {
+                                _waveOutBaseByte = offset;
+                            }
+
+                            _isCompleted = completed;
+                            _loopExiting = true;
+                        }
+
+                        break;
+                    }
+
+                    var queuedAny = false;
+                    var wroteFailed = false;
+                    var stateChangedInFill = false;
+                    if (!eofReached)
+                    {
+                        for (var i = 0; i < ring.Length; i++)
+                        {
+                            var slot = ring[i];
+                            if (slot.IsInFlight)
+                            {
+                                continue;
+                            }
+
+                            if (request.PcmStream == null && offset >= totalLength)
+                            {
+                                eofReached = true;
+                                break;
+                            }
+
+                            lock (_lock)
+                            {
+                                if (_isDisposed || request.Serial != _playbackSerial || _hasPendingSeek || localSeekGen != _seekGeneration || _isPaused)
+                                {
+                                    stateChangedInFill = true;
+                                    break;
+                                }
+                            }
+
+                            int requestedBytes;
+                            if (request.PcmStream != null)
+                            {
+                                requestedBytes = request.Format.AlignByteCount(chunkBytes);
+                            }
+                            else
+                            {
+                                var remaining = totalLength - offset;
+                                requestedBytes = request.Format.AlignByteCount((int)Math.Min(chunkBytes, remaining));
+                            }
+
+                            if (requestedBytes <= 0)
+                            {
+                                eofReached = true;
+                                break;
+                            }
+
+                            int copyBytes;
+                            if (request.PcmStream != null)
+                            {
+                                copyBytes = ReadStreamChunk(
+                                    request.PcmStream,
+                                    request.Serial,
+                                    request.StreamSourceChannels,
+                                    request.Format.Channels,
+                                    requestedBytes / blockAlign,
+                                    ref readScratch!,
+                                    ref downmixScratch!,
+                                    stagingBytes!.AsSpan(0, requestedBytes));
+
+                                if (copyBytes <= 0)
+                                {
+                                    if (totalQueuedBytes == 0 && offset < totalLength)
+                                    {
+                                        Logger.Warning($"WinMM PCM stream yielded zero frames before any audio was queued (offset={offset}, totalLength={totalLength}).");
+                                    }
+
+                                    eofReached = true;
+                                    break;
+                                }
+
+                                stagingBytes!.AsSpan(0, copyBytes).CopyTo(new Span<byte>((void*)slot.NativeBuffer, slot.Capacity));
+                            }
+                            else
+                            {
+                                copyBytes = requestedBytes;
+                                request.PcmData.AsSpan((int)offset, copyBytes).CopyTo(new Span<byte>((void*)slot.NativeBuffer, slot.Capacity));
+                            }
+
+                            var header = new WaveHeader
+                            {
+                                lpData = slot.NativeBuffer,
+                                dwBufferLength = (uint)copyBytes
+                            };
+                            Marshal.StructureToPtr(header, slot.HeaderPtr, false);
+
+                            var prepareRes = waveOutPrepareHeader(handle, slot.HeaderPtr, WaveHeaderSize);
+                            if (prepareRes != MMSYSERR_NOERROR)
+                            {
+                                Logger.Warning($"WinMM waveOutPrepareHeader failed (MMRESULT={prepareRes}, bytes={copyBytes}).");
+                                wroteFailed = true;
+                                break;
+                            }
+
+                            slot.IsPrepared = true;
+
+                            var writeRes = waveOutWrite(handle, slot.HeaderPtr, WaveHeaderSize);
+                            if (writeRes != MMSYSERR_NOERROR)
+                            {
+                                Logger.Warning($"WinMM waveOutWrite failed (MMRESULT={writeRes}, bytes={copyBytes}).");
+                                try { waveOutUnprepareHeader(handle, slot.HeaderPtr, WaveHeaderSize); } catch (Exception) { /* best-effort header unprepare */ }
+                                slot.IsPrepared = false;
+                                wroteFailed = true;
+                                break;
+                            }
+
+                            slot.IsInFlight = true;
+                            offset += copyBytes;
+                            totalQueuedBytes += copyBytes;
+                            if (offset > totalLength)
+                            {
+                                totalLength = offset;
+                            }
+                            queuedAny = true;
+                        }
+                    }
+
+                    if (wroteFailed)
+                    {
+                        lock (_lock)
+                        {
+                            _loopExiting = true;
+                        }
+
+                        break;
+                    }
+
+                    if (stateChangedInFill || (eofReached && !HasInFlightSlots(ring) && !queuedAny))
+                    {
+                        continue;
+                    }
+
+                    wakeEvent.WaitOne(usedEventCallback ? 50 : 10);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"WinMM playback loop faulted: {ex.Message}");
+                request.Startup.Complete(false, ex.Message);
             }
             finally
             {
+                request.Startup.Complete(false, "WinMM audio playback exited before starting.");
+
+                if (stagingBytes != null)
+                {
+                    ArrayPool<byte>.Shared.Return(stagingBytes);
+                }
+
+                if (readScratch != null && readScratch.Length > 0)
+                {
+                    ArrayPool<short>.Shared.Return(readScratch);
+                }
+
+                if (downmixScratch != null && downmixScratch.Length > 0)
+                {
+                    ArrayPool<short>.Shared.Return(downmixScratch);
+                }
+
                 lock (_lock)
                 {
-                    try
+                    _loopExiting = true;
+                    if (ReferenceEquals(_wavWakeEvent, wakeEvent))
                     {
-                        waveOutReset(handle);
-                        waveOutClose(handle);
+                        _wavWakeEvent = null;
                     }
-                    catch {}
-                    if (state.Serial == _playbackSerial)
+
+                    if (_waveOut == handle)
                     {
                         _waveOut = IntPtr.Zero;
+                    }
+
+                    if (request.Serial == _playbackSerial)
+                    {
+                        if (ReferenceEquals(_playThread, Thread.CurrentThread))
+                        {
+                            _playThread = null;
+                        }
+
                         _isPlaying = false;
                         _isPaused = false;
                     }
                 }
-            }
-        }
 
-        private unsafe bool WriteBufferWav(IntPtr handle, byte[] pcmData, int offset, int count, WavPlaybackCancellation cancellation)
-        {
-            void* nativeBuffer = NativeMemory.Alloc((nuint)count);
-            var headerPtr = IntPtr.Zero;
-            var headerPrepared = false;
-            var headerQueued = false;
-            var playbackDone = false;
-            try
-            {
-                pcmData.AsSpan(offset, count).CopyTo(new Span<byte>(nativeBuffer, count));
-
-                var header = new WaveHeader
+                if (handle != IntPtr.Zero)
                 {
-                    lpData = (IntPtr)nativeBuffer,
-                    dwBufferLength = (uint)count
-                };
-                var headerSize = Marshal.SizeOf<WaveHeader>();
-                headerPtr = Marshal.AllocHGlobal(headerSize);
-                Marshal.StructureToPtr(header, headerPtr, false);
-
-                if (waveOutPrepareHeader(handle, headerPtr, headerSize) != MMSYSERR_NOERROR)
-                {
-                    return false;
-                }
-                headerPrepared = true;
-
-                if (cancellation.IsStopRequested)
-                {
-                    return false;
+                    try { waveOutReset(handle); } catch (Exception) { /* best-effort device reset */ }
+                    ReapRingSlots(handle, ring, forceAll: true);
+                    try { waveOutClose(handle); } catch (Exception) { /* best-effort device close */ }
                 }
 
-                if (waveOutWrite(handle, headerPtr, headerSize) != MMSYSERR_NOERROR)
+                for (var i = 0; i < ring.Length; i++)
                 {
-                    return false;
-                }
-                headerQueued = true;
-
-                while (!cancellation.IsStopRequested)
-                {
-                    var currentHeader = Marshal.PtrToStructure<WaveHeader>(headerPtr);
-                    if ((currentHeader.dwFlags & WHDR_DONE) == WHDR_DONE)
+                    var slot = ring[i];
+                    if (slot == null)
                     {
-                        playbackDone = true;
-                        break;
+                        continue;
                     }
 
-                    Thread.Sleep(5);
-                }
-
-                return !cancellation.IsStopRequested;
-            }
-            finally
-            {
-                if (headerPrepared && headerPtr != IntPtr.Zero)
-                {
-                    if (headerQueued && !playbackDone)
+                    if (slot.HeaderPtr != IntPtr.Zero)
                     {
-                        waveOutReset(handle);
+                        try { Marshal.FreeHGlobal(slot.HeaderPtr); } catch (Exception) { /* best-effort native header free */ }
+                        slot.HeaderPtr = IntPtr.Zero;
                     }
 
-                    waveOutUnprepareHeader(handle, headerPtr, Marshal.SizeOf<WaveHeader>());
+                    if (slot.NativeBuffer != IntPtr.Zero)
+                    {
+                        NativeMemory.Free((void*)slot.NativeBuffer);
+                        slot.NativeBuffer = IntPtr.Zero;
+                    }
                 }
 
-                if (headerPtr != IntPtr.Zero)
+                if (eventHandleRefAdded)
                 {
-                    Marshal.FreeHGlobal(headerPtr);
-                }
-
-                if (nativeBuffer != null)
-                {
-                    NativeMemory.Free(nativeBuffer);
+                    safeWaitHandle.DangerousRelease();
                 }
             }
         }
 
-        private long AlignBytePosition(long bytePosition)
+        private static bool HasInFlightSlots(RingWaveSlot[] ring)
         {
-            if (_blockAlign <= 0)
+            for (var i = 0; i < ring.Length; i++)
             {
-                return Math.Max(0, bytePosition);
+                if (ring[i] != null && ring[i].IsInFlight)
+                {
+                    return true;
+                }
             }
 
-            return Math.Clamp(bytePosition / _blockAlign * _blockAlign, 0, _pcmData.Length);
+            return false;
         }
 
-        private static int AlignBufferLength(int size, short blockAlign)
+        private static void ReapRingSlots(IntPtr handle, RingWaveSlot[] ring, bool forceAll)
         {
-            if (blockAlign <= 0)
+            for (var i = 0; i < ring.Length; i++)
             {
-                return size;
+                var slot = ring[i];
+                if (slot == null || (!slot.IsInFlight && !slot.IsPrepared))
+                {
+                    continue;
+                }
+
+                if (!forceAll && slot.HeaderPtr != IntPtr.Zero)
+                {
+                    var currentHeader = Marshal.PtrToStructure<WaveHeader>(slot.HeaderPtr);
+                    if ((currentHeader.dwFlags & WHDR_DONE) == 0)
+                    {
+                        continue;
+                    }
+                }
+
+                if (slot.IsPrepared && slot.HeaderPtr != IntPtr.Zero)
+                {
+                    try { waveOutUnprepareHeader(handle, slot.HeaderPtr, WaveHeaderSize); } catch (Exception) { /* best-effort header unprepare */ }
+                }
+
+                slot.IsPrepared = false;
+                slot.IsInFlight = false;
+            }
+        }
+
+        private bool TrySeekStream(IAudioPcmStream stream, int serial, long frameIndex)
+        {
+            lock (_streamIoLock)
+            {
+                lock (_lock)
+                {
+                    if (_isDisposed || serial != _playbackSerial || !ReferenceEquals(_pcmStream, stream))
+                    {
+                        return false;
+                    }
+                }
+
+                try
+                {
+                    return stream.TrySeekFrame(frameIndex);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"WinMM PCM stream seek failed at frame {frameIndex}: {ex.Message}");
+                    return false;
+                }
+            }
+        }
+
+        private int ReadStreamChunk(
+            IAudioPcmStream stream,
+            int serial,
+            int sourceChannels,
+            int outputChannels,
+            int framesRequested,
+            ref short[] readScratch,
+            ref short[] downmixScratch,
+            Span<byte> destination)
+        {
+            lock (_streamIoLock)
+            {
+                lock (_lock)
+                {
+                    if (_isDisposed || serial != _playbackSerial || !ReferenceEquals(_pcmStream, stream))
+                    {
+                        return 0;
+                    }
+                }
+
+                try
+                {
+                    return PcmSampleConverter.ReadInterleavedPcm16Bytes(
+                        stream,
+                        sourceChannels,
+                        outputChannels,
+                        framesRequested,
+                        ref readScratch,
+                        ref downmixScratch,
+                        destination,
+                        out _);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"WinMM PCM stream read failed: {ex.Message}");
+                    return 0;
+                }
+            }
+        }
+
+        private void DisposeStreamSafely(IAudioPcmStream? stream)
+        {
+            if (stream == null)
+            {
+                return;
             }
 
-            return size / blockAlign * blockAlign;
+            lock (_streamIoLock)
+            {
+                DisposeStreamQuietly(stream);
+            }
+        }
+
+        private static void DisposeStreamQuietly(IAudioPcmStream stream)
+        {
+            try { stream.Dispose(); } catch (Exception) { /* best-effort stream teardown */ }
         }
 
         private static uint BuildWinMmVolume(int volume)
@@ -883,56 +1763,61 @@ namespace AssetStudio.Avalonia
             var value = (uint)Math.Clamp(volume * 0xFFFF / 100, 0, 0xFFFF);
             return value | (value << 16);
         }
-        #endregion
 
-        #region IDisposable Implementation
         public void Dispose()
         {
             Thread? threadToJoin;
+            IntPtr handleToReset;
+            IAudioPcmStream? streamToDispose;
             lock (_lock)
             {
-                if (_isDisposed) return;
+                if (_isDisposed)
+                {
+                    return;
+                }
+
                 _isDisposed = true;
-                StopWavLocked(out threadToJoin);
+                StopWavLocked(out threadToJoin, out handleToReset);
+                streamToDispose = DetachStreamLocked();
+            }
+
+            if (handleToReset != IntPtr.Zero)
+            {
+                TryResetWaveOut(handleToReset);
             }
 
             JoinPlaybackThread(threadToJoin);
+            DisposeStreamSafely(streamToDispose);
 
             lock (_lock)
             {
                 _pcmData = Array.Empty<byte>();
+                _wavFormat = default;
+                _totalMediaBytes = 0;
+                _durationMs = 0;
                 _startByte = 0;
-                _byteRate = 0;
+                _waveOutBaseByte = 0;
                 _isCompleted = false;
             }
 
-            // Stop and clean up streaming mode resources under _waveOutLock
             lock (_waveOutLock)
             {
                 if (_hWaveOut != IntPtr.Zero && OperatingSystem.IsWindows())
                 {
-                    try
-                    {
-                        waveOutReset(_hWaveOut);
-                    }
-                    catch {}
-
+                    try { waveOutReset(_hWaveOut); } catch (Exception) { /* best-effort device reset */ }
                     ReapCompletedStreamingBuffersLocked(forceAll: true);
-
-                    try
-                    {
-                        waveOutClose(_hWaveOut);
-                    }
-                    catch {}
+                    try { waveOutClose(_hWaveOut); } catch (Exception) { /* best-effort device close */ }
                     _hWaveOut = IntPtr.Zero;
                 }
                 else
                 {
                     ReapCompletedStreamingBuffersLocked(forceAll: true);
                 }
+
+                FreeAllPooledStreamingBuffersLocked();
             }
+
             _playbackClock.Stop();
         }
-        #endregion
     }
 }

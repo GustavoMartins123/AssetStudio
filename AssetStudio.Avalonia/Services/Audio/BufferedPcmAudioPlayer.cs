@@ -1,35 +1,51 @@
+#nullable enable
 using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
+using System.Buffers;
 using System.Threading;
+using AssetStudio.Multimedia;
 using FFmpegVideoPlayer.Core;
 
 namespace AssetStudio.Avalonia.Services.Audio
 {
     /// <summary>
-    /// Platform-agnostic, seekable PCM WAV player backed by any <see cref="IPcmStreamSink"/> factory
+    /// Platform-agnostic, seekable PCM wave preview player backed by any <see cref="IPcmStreamSink"/> factory
     /// (PulseAudio Simple, ALSA, CoreAudio AudioQueue, or fake sinks in tests).
-    /// Streams ~20 ms chunks so pause/resume/seek/volume/stop respond immediately and cleanly.
+    /// Streams ~20 ms chunks directly from <see cref="IAudioPcmStream"/> or in-memory PCM with pooled buffers,
+    /// event-driven waits, and sink reuse across seeks.
     /// </summary>
-    public sealed class BufferedPcmAudioPlayer : IPcmAudioPlayer
+    public sealed class BufferedPcmAudioPlayer : IStreamingPcmAudioPlayer
     {
+        private const int ChunkTargetMs = 20;
+        private const int VolumeRampMs = 3;
+
         private readonly record struct PlaybackRequest(
             int Serial,
             PcmWaveFormat Format,
             byte[] PcmData,
+            IAudioPcmStream? PcmStream,
+            int StreamSourceChannels,
+            long TotalBytes,
             long StartByte);
 
         private readonly object _gate = new();
+        private readonly object _streamIoLock = new();
         private readonly string _backendName;
         private readonly Func<PcmWaveFormat, IPcmStreamSink?> _sinkFactory;
-        private readonly ManualResetEventSlim _pauseGate = new(initialState: true);
 
         private PcmWaveFormat _format;
         private byte[] _pcmData = Array.Empty<byte>();
+        private IAudioPcmStream? _pcmStream;
+        private int _streamSourceChannels;
+        private long _totalMediaBytes;
         private long _durationMs;
         private long _startByte;
         private long _writtenBytes;
         private long _pausedByte;
+        private long _pendingSeekByte;
+        private bool _hasPendingSeek;
+        private int _seekGeneration;
+        private int _appliedSeekGeneration;
+        private int _pauseGeneration;
         private int _volume = 80;
         private int _playbackSerial;
         private volatile bool _isPlaying;
@@ -37,8 +53,6 @@ namespace AssetStudio.Avalonia.Services.Audio
         private volatile bool _isCompleted;
         private IPcmStreamSink? _activeSink;
         private Thread? _playThread;
-        private int _activePlayThreads;
-        private bool _pauseGateReleased;
         private volatile bool _disposed;
 
         public BufferedPcmAudioPlayer(string backendName, Func<PcmWaveFormat, IPcmStreamSink?> sinkFactory)
@@ -62,12 +76,12 @@ namespace AssetStudio.Avalonia.Services.Audio
 
         public bool Load(string path)
         {
-            if (!PcmWaveReader.TryRead(path, out var waveData) || waveData == null)
+            if (!PcmWaveReader.TryOpenFile(path, out var pcmStream, out _) || pcmStream == null)
             {
                 return false;
             }
 
-            return Load(waveData);
+            return LoadStream(pcmStream);
         }
 
         public bool Load(PcmWaveData waveData)
@@ -77,7 +91,31 @@ namespace AssetStudio.Avalonia.Services.Audio
                 return false;
             }
 
-            Stop();
+            IPcmStreamSink? previousSink;
+            Thread? previousThread;
+            IAudioPcmStream? previousStream;
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+
+                previousSink = CancelPlaybackLocked(out previousThread);
+                previousStream = DetachStreamLocked();
+                _pcmData = Array.Empty<byte>();
+                _format = default;
+                _totalMediaBytes = 0;
+                _durationMs = 0;
+                _startByte = 0;
+                _writtenBytes = 0;
+                _pausedByte = 0;
+                _isCompleted = false;
+            }
+
+            FlushQuietly(previousSink);
+            JoinPlaybackThread(previousThread);
+            DisposeStreamSafely(previousStream);
 
             lock (_gate)
             {
@@ -88,14 +126,153 @@ namespace AssetStudio.Avalonia.Services.Audio
 
                 _format = waveData.Format;
                 _pcmData = waveData.PcmBytes;
+                _totalMediaBytes = waveData.Format.AlignByteCount(waveData.PcmBytes.Length);
                 _durationMs = waveData.DurationMs;
                 _startByte = 0;
                 _writtenBytes = 0;
                 _pausedByte = 0;
+                _hasPendingSeek = false;
+                _isPlaying = false;
+                _isPaused = false;
+                _isCompleted = false;
+                return _totalMediaBytes > 0;
+            }
+        }
+
+        public bool LoadStream(IAudioPcmStream pcmStream)
+        {
+            if (pcmStream == null)
+            {
+                return false;
+            }
+
+            if (pcmStream.SampleRate <= 0 || pcmStream.Channels <= 0 || pcmStream.TotalFrames <= 0)
+            {
+                DisposeStreamQuietly(pcmStream);
+                return false;
+            }
+
+            IPcmStreamSink? previousSink;
+            Thread? previousThread;
+            IAudioPcmStream? previousStream = null;
+            bool sameInstance;
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    DisposeStreamQuietly(pcmStream);
+                    return false;
+                }
+
+                sameInstance = ReferenceEquals(_pcmStream, pcmStream);
+                previousSink = CancelPlaybackLocked(out previousThread);
+                if (!sameInstance)
+                {
+                    previousStream = DetachStreamLocked();
+                }
+
+                _pcmData = Array.Empty<byte>();
+                _format = default;
+                _totalMediaBytes = 0;
+                _durationMs = 0;
+                _startByte = 0;
+                _writtenBytes = 0;
+                _pausedByte = 0;
+                _isCompleted = false;
+            }
+
+            FlushQuietly(previousSink);
+            JoinPlaybackThread(previousThread);
+            if (!sameInstance)
+            {
+                DisposeStreamSafely(previousStream);
+            }
+
+            var outputChannels = pcmStream.Channels == 1 ? 1 : 2;
+            var format = new PcmWaveFormat(pcmStream.SampleRate, outputChannels, 16);
+            var totalBytes = pcmStream.TotalFrames * format.BlockAlign;
+            if (!format.IsValid || totalBytes <= 0)
+            {
+                DisposeStreamSafely(pcmStream);
+                return false;
+            }
+
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    DisposeStreamSafely(pcmStream);
+                    return false;
+                }
+
+                _format = format;
+                _pcmData = Array.Empty<byte>();
+                _pcmStream = pcmStream;
+                _streamSourceChannels = pcmStream.Channels;
+                _totalMediaBytes = totalBytes;
+                _durationMs = PcmWaveFormat.FramesToMilliseconds(pcmStream.TotalFrames, pcmStream.SampleRate);
+                _startByte = 0;
+                _writtenBytes = 0;
+                _pausedByte = 0;
+                _hasPendingSeek = false;
                 _isPlaying = false;
                 _isPaused = false;
                 _isCompleted = false;
                 return true;
+            }
+        }
+
+        public void ReleaseMedia()
+        {
+            IPcmStreamSink? sinkToFlush;
+            Thread? playThread;
+            IAudioPcmStream? streamToDispose;
+            lock (_gate)
+            {
+                sinkToFlush = CancelPlaybackLocked(out playThread);
+                streamToDispose = DetachStreamLocked();
+                _pcmData = Array.Empty<byte>();
+                _format = default;
+                _totalMediaBytes = 0;
+                _durationMs = 0;
+                _startByte = 0;
+                _writtenBytes = 0;
+                _pausedByte = 0;
+                _hasPendingSeek = false;
+                _isCompleted = false;
+            }
+
+            FlushQuietly(sinkToFlush);
+            JoinPlaybackThread(playThread);
+            DisposeStreamSafely(streamToDispose);
+        }
+
+        AudioPlaybackStateSnapshot IStreamingPcmAudioPlayer.GetStateSnapshot() => GetStateSnapshot();
+
+        internal AudioPlaybackStateSnapshot GetStateSnapshot()
+        {
+            lock (_gate)
+            {
+                if (_disposed || _format.ByteRate <= 0 || _totalMediaBytes <= 0)
+                {
+                    return new AudioPlaybackStateSnapshot(false, false, false, 0, _disposed ? 0 : _durationMs);
+                }
+
+                var isCompleted = _isCompleted;
+                var isPaused = _isPaused;
+                var isPlaying = _isPlaying && !isPaused && !isCompleted;
+                long positionMs;
+                if (isCompleted)
+                {
+                    positionMs = _durationMs;
+                }
+                else
+                {
+                    var effectiveByte = isPaused ? _pausedByte : ComputeEffectiveBytePositionLocked();
+                    positionMs = _format.BytesToMilliseconds(Math.Clamp(effectiveByte, 0, _totalMediaBytes));
+                }
+
+                return new AudioPlaybackStateSnapshot(isPlaying, isPaused, isCompleted, positionMs, _durationMs);
             }
         }
 
@@ -106,7 +283,7 @@ namespace AssetStudio.Avalonia.Services.Audio
 
             lock (_gate)
             {
-                if (_disposed || _pcmData.Length == 0 || !_format.IsValid)
+                if (_disposed || _totalMediaBytes <= 0 || !_format.IsValid)
                 {
                     return;
                 }
@@ -119,19 +296,21 @@ namespace AssetStudio.Avalonia.Services.Audio
 
             lock (_gate)
             {
-                if (_disposed || reservedSerial != _playbackSerial || _pcmData.Length == 0 || !_format.IsValid)
+                if (_disposed || reservedSerial != _playbackSerial || _totalMediaBytes <= 0 || !_format.IsValid)
                 {
                     return;
                 }
 
-                var alignedStart = _format.MillisecondsToAlignedByteOffset(positionMs, _pcmData.Length);
+                var alignedStart = _format.MillisecondsToAlignedByteOffset(positionMs, _totalMediaBytes);
                 _startByte = alignedStart;
                 _writtenBytes = alignedStart;
                 _pausedByte = alignedStart;
+                _hasPendingSeek = false;
+                _seekGeneration++;
+                Volatile.Write(ref _appliedSeekGeneration, _seekGeneration);
                 _isPaused = false;
-                SetPauseGateQuietly(set: true);
 
-                if (alignedStart >= _pcmData.Length)
+                if (alignedStart >= _totalMediaBytes)
                 {
                     _isPlaying = false;
                     _isCompleted = true;
@@ -140,21 +319,26 @@ namespace AssetStudio.Avalonia.Services.Audio
                 {
                     _isCompleted = false;
                     _isPlaying = true;
-                    var request = new PlaybackRequest(reservedSerial, _format, _pcmData, alignedStart);
+                    var request = new PlaybackRequest(
+                        reservedSerial,
+                        _format,
+                        _pcmData,
+                        _pcmStream,
+                        _streamSourceChannels,
+                        _totalMediaBytes,
+                        alignedStart);
                     var threadToStart = new Thread(() => PlaybackLoop(request))
                     {
                         IsBackground = true,
                         Name = $"PCM Preview ({_backendName})"
                     };
                     _playThread = threadToStart;
-                    _activePlayThreads++;
                     try
                     {
                         threadToStart.Start();
                     }
                     catch
                     {
-                        _activePlayThreads--;
                         _playThread = null;
                         _isPlaying = false;
                         throw;
@@ -165,7 +349,7 @@ namespace AssetStudio.Avalonia.Services.Audio
 
         public void Pause()
         {
-            IPcmStreamSink? sinkToPause = null;
+            IPcmStreamSink? sinkToPause;
             lock (_gate)
             {
                 if (_disposed || !_isPlaying || _isPaused || _isCompleted)
@@ -173,12 +357,11 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return;
                 }
 
-                // Capture pre-flush latency-compensated position BEFORE pausing/flushing the sink
-                // so non-native-pause sinks (PulseAudio/ALSA) rewind accurately on resume.
-                _pausedByte = _format.AlignByteOffset(ComputeEffectiveBytePositionLocked(), _pcmData.Length);
+                _pausedByte = _format.AlignByteOffset(ComputeEffectiveBytePositionLocked(), _totalMediaBytes);
                 _isPaused = true;
-                SetPauseGateQuietly(set: false);
+                _pauseGeneration++;
                 sinkToPause = _activeSink;
+                Monitor.PulseAll(_gate);
             }
 
             if (sinkToPause != null)
@@ -194,7 +377,7 @@ namespace AssetStudio.Avalonia.Services.Audio
 
         public void Resume()
         {
-            IPcmStreamSink? sinkToResume = null;
+            IPcmStreamSink? sinkToResume;
             lock (_gate)
             {
                 if (_disposed || !_isPaused)
@@ -203,8 +386,8 @@ namespace AssetStudio.Avalonia.Services.Audio
                 }
 
                 _isPaused = false;
-                SetPauseGateQuietly(set: true);
                 sinkToResume = _activeSink;
+                Monitor.PulseAll(_gate);
             }
 
             if (sinkToResume != null)
@@ -227,6 +410,7 @@ namespace AssetStudio.Avalonia.Services.Audio
                 _startByte = 0;
                 _writtenBytes = 0;
                 _pausedByte = 0;
+                _hasPendingSeek = false;
                 _isCompleted = false;
             }
 
@@ -235,48 +419,52 @@ namespace AssetStudio.Avalonia.Services.Audio
 
         public void Seek(long positionMs)
         {
-            bool shouldPlay;
+            IPcmStreamSink? sinkToFlush = null;
+            int targetSeekGen = 0;
+
             lock (_gate)
             {
-                if (_disposed || _pcmData.Length == 0 || !_format.IsValid)
+                if (_disposed || _totalMediaBytes <= 0 || !_format.IsValid)
                 {
                     return;
                 }
 
-                shouldPlay = _isPlaying || _isPaused;
-                if (!shouldPlay)
+                var aligned = _format.MillisecondsToAlignedByteOffset(positionMs, _totalMediaBytes);
+                if ((!_isPlaying && !_isPaused) || _playThread == null)
                 {
-                    var aligned = _format.MillisecondsToAlignedByteOffset(positionMs, _pcmData.Length);
                     _startByte = aligned;
                     _writtenBytes = aligned;
                     _pausedByte = aligned;
+                    _hasPendingSeek = false;
                     _isCompleted = false;
                     return;
                 }
+
+                if (_pcmStream != null && !_pcmStream.CanSeek)
+                {
+                    return;
+                }
+
+                _startByte = aligned;
+                _writtenBytes = aligned;
+                _pausedByte = aligned;
+                _pendingSeekByte = aligned;
+                _hasPendingSeek = true;
+                targetSeekGen = ++_seekGeneration;
+                _isCompleted = false;
+                sinkToFlush = _activeSink;
+                Monitor.PulseAll(_gate);
             }
 
-            Play(positionMs);
+            if (sinkToFlush != null && Volatile.Read(ref _appliedSeekGeneration) < targetSeekGen)
+            {
+                FlushQuietly(sinkToFlush);
+            }
         }
 
         public long GetPositionMs()
         {
-            lock (_gate)
-            {
-                if (_disposed || _format.ByteRate <= 0 || _pcmData.Length == 0)
-                {
-                    return 0;
-                }
-
-                if (_isCompleted)
-                {
-                    return _durationMs;
-                }
-
-                var effectiveByte = _isPaused
-                    ? _pausedByte
-                    : ComputeEffectiveBytePositionLocked();
-                return _format.BytesToMilliseconds(Math.Clamp(effectiveByte, 0, _pcmData.Length));
-            }
+            return GetStateSnapshot().PositionMs;
         }
 
         public void SetVolume(int volume)
@@ -304,6 +492,7 @@ namespace AssetStudio.Avalonia.Services.Audio
         {
             IPcmStreamSink? sinkToFlush;
             Thread? playThread;
+            IAudioPcmStream? streamToDispose;
             lock (_gate)
             {
                 if (_disposed)
@@ -313,52 +502,20 @@ namespace AssetStudio.Avalonia.Services.Audio
 
                 _disposed = true;
                 sinkToFlush = CancelPlaybackLocked(out playThread);
+                streamToDispose = DetachStreamLocked();
                 _pcmData = Array.Empty<byte>();
+                _format = default;
+                _totalMediaBytes = 0;
                 _durationMs = 0;
                 _startByte = 0;
                 _writtenBytes = 0;
                 _pausedByte = 0;
+                _hasPendingSeek = false;
             }
 
             FlushQuietly(sinkToFlush);
-
-            if (playThread != null && playThread != Thread.CurrentThread)
-            {
-                try { playThread.Join(TimeSpan.FromMilliseconds(500)); } catch { }
-            }
-
-            bool disposePauseGate = false;
-            lock (_gate)
-            {
-                if (_activePlayThreads == 0 && !_pauseGateReleased)
-                {
-                    _pauseGateReleased = true;
-                    disposePauseGate = true;
-                }
-            }
-
-            if (disposePauseGate)
-            {
-                try { _pauseGate.Dispose(); } catch (ObjectDisposedException) { }
-            }
-        }
-
-        private void SetPauseGateQuietly(bool set)
-        {
-            try
-            {
-                if (set)
-                {
-                    _pauseGate.Set();
-                }
-                else
-                {
-                    _pauseGate.Reset();
-                }
-            }
-            catch (ObjectDisposedException)
-            {
-            }
+            JoinPlaybackThread(playThread);
+            DisposeStreamSafely(streamToDispose);
         }
 
         private IPcmStreamSink? CancelPlaybackLocked(out Thread? thread)
@@ -370,14 +527,23 @@ namespace AssetStudio.Avalonia.Services.Audio
             _playThread = null;
             _isPlaying = false;
             _isPaused = false;
-            SetPauseGateQuietly(set: true);
+            _hasPendingSeek = false;
+            Monitor.PulseAll(_gate);
             return sink;
+        }
+
+        private IAudioPcmStream? DetachStreamLocked()
+        {
+            var stream = _pcmStream;
+            _pcmStream = null;
+            _streamSourceChannels = 0;
+            return stream;
         }
 
         private long ComputeEffectiveBytePositionLocked()
         {
-            var start = Math.Clamp(_startByte, 0, _pcmData.Length);
-            var written = Math.Clamp(Volatile.Read(ref _writtenBytes), start, _pcmData.Length);
+            var start = Math.Clamp(_startByte, 0, _totalMediaBytes);
+            var written = Math.Clamp(Volatile.Read(ref _writtenBytes), start, _totalMediaBytes);
             var sink = _activeSink;
             if (!_isPlaying || sink == null || _format.ByteRate <= 0)
             {
@@ -389,19 +555,20 @@ namespace AssetStudio.Avalonia.Services.Audio
             {
                 latencyMs = Math.Max(0, sink.GetLatencyMs());
             }
-            catch
+            catch (Exception)
             {
+                latencyMs = 0;
             }
 
             var latencyBytes = latencyMs * _format.ByteRate / 1000L;
             return Math.Clamp(written - latencyBytes, start, written);
         }
 
-        private void UpdateWrittenBytesIfCurrent(int serial, long newWrittenBytes)
+        private void UpdateWrittenBytesIfCurrent(int serial, int seekGen, int pauseGen, long newWrittenBytes)
         {
             lock (_gate)
             {
-                if (!_disposed && serial == _playbackSerial)
+                if (!_disposed && serial == _playbackSerial && seekGen == _seekGeneration && pauseGen == _pauseGeneration && !_hasPendingSeek && !_isPaused)
                 {
                     Volatile.Write(ref _writtenBytes, newWrittenBytes);
                 }
@@ -419,6 +586,11 @@ namespace AssetStudio.Avalonia.Services.Audio
         private void PlaybackLoop(PlaybackRequest request)
         {
             IPcmStreamSink? sink = null;
+            byte[]? rentedChunkBuffer = null;
+            byte[]? rentedGainBuffer = null;
+            short[]? readScratch = null;
+            short[]? downmixScratch = null;
+
             try
             {
                 if (!IsGenerationCurrent(request.Serial))
@@ -438,10 +610,16 @@ namespace AssetStudio.Avalonia.Services.Audio
                             _isCompleted = true;
                         }
                     }
+
                     return;
                 }
 
                 int currentVolume;
+                int localSeekGen;
+                int localPauseGen;
+                long offset;
+                bool hasSeekAtStart;
+                long seekByteAtStart;
                 lock (_gate)
                 {
                     if (_disposed || request.Serial != _playbackSerial)
@@ -451,6 +629,13 @@ namespace AssetStudio.Avalonia.Services.Audio
 
                     _activeSink = sink;
                     currentVolume = _volume;
+                    localSeekGen = _seekGeneration;
+                    localPauseGen = _pauseGeneration;
+                    Volatile.Write(ref _appliedSeekGeneration, localSeekGen);
+                    hasSeekAtStart = _hasPendingSeek;
+                    seekByteAtStart = _pendingSeekByte;
+                    _hasPendingSeek = false;
+                    offset = hasSeekAtStart ? seekByteAtStart : request.StartByte;
                 }
 
                 if (sink.SupportsNativeVolume)
@@ -464,70 +649,215 @@ namespace AssetStudio.Avalonia.Services.Audio
                 }
 
                 var blockAlign = Math.Max(1, request.Format.BlockAlign);
-                var twentyMsBytes = Math.Max(blockAlign, request.Format.AlignByteCount(request.Format.ByteRate / 50));
-                var chunkSize = Math.Clamp(twentyMsBytes, blockAlign, 16384 / blockAlign * blockAlign);
-                var gainBuffer = sink.SupportsNativeVolume ? Array.Empty<byte>() : new byte[chunkSize];
+                var chunkSize = request.Format.ComputeChunkBytes(ChunkTargetMs);
+                var chunkFramesMax = Math.Max(1, chunkSize / blockAlign);
 
-                var offset = (int)Math.Min(request.StartByte, request.PcmData.Length);
-                var totalLength = request.Format.AlignByteCount(request.PcmData.Length);
-                var lastAppliedNativeVolume = currentVolume;
-
-                while (offset < totalLength && IsGenerationCurrent(request.Serial))
+                if (request.PcmStream != null)
                 {
-                    if (_isPaused)
+                    rentedChunkBuffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+                    readScratch = ArrayPool<short>.Shared.Rent(checked(chunkFramesMax * Math.Max(1, request.StreamSourceChannels)));
+                    downmixScratch = request.StreamSourceChannels > 2
+                        ? ArrayPool<short>.Shared.Rent(checked(chunkFramesMax * 2))
+                        : Array.Empty<short>();
+
+                    if ((offset > 0 || request.PcmStream.PositionFrames != offset / blockAlign)
+                        && !TrySeekStream(request.PcmStream, request.Serial, offset / blockAlign))
                     {
-                        // For sinks whose Pause() flushes buffered audio (e.g. PulseAudio Simple, ALSA),
-                        // rewind offset to the pre-flush _pausedByte captured in Pause() so resume does not skip.
-                        if (!sink.SupportsNativePause)
+                        return;
+                    }
+                }
+
+                if (!sink.SupportsNativeVolume)
+                {
+                    rentedGainBuffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+                }
+
+                var totalLength = request.Format.AlignByteOffset(request.TotalBytes, request.TotalBytes);
+                var lastAppliedNativeVolume = currentVolume;
+                var currentGain = currentVolume / 100f;
+                var rampTargetGain = currentGain;
+                var rampRemainingFrames = 0;
+                var rampTotalFrames = Math.Max(1, request.Format.SampleRate * VolumeRampMs / 1000);
+                var streamNeedsSeek = false;
+                var hasWrittenAudio = false;
+
+                while (true)
+                {
+                    bool waitPaused;
+                    bool applySeek;
+                    long seekTarget;
+                    int vol;
+
+                    lock (_gate)
+                    {
+                        if (_disposed || request.Serial != _playbackSerial)
                         {
-                            long rewoundByte = offset;
-                            lock (_gate)
+                            break;
+                        }
+
+                        if (_isPaused)
+                        {
+                            if (!sink.SupportsNativePause && !_hasPendingSeek)
                             {
-                                if (!_disposed && request.Serial == _playbackSerial)
+                                var rewoundByte = request.Format.AlignByteOffset(
+                                    Math.Clamp(_pausedByte, _startByte, totalLength),
+                                    totalLength);
+                                Volatile.Write(ref _writtenBytes, rewoundByte);
+                                offset = rewoundByte;
+                                streamNeedsSeek = request.PcmStream != null;
+                                localPauseGen = _pauseGeneration;
+                            }
+
+                            while (_isPaused && !_disposed && request.Serial == _playbackSerial)
+                            {
+                                Monitor.Wait(_gate);
+                            }
+
+                            if (_disposed || request.Serial != _playbackSerial)
+                            {
+                                break;
+                            }
+                        }
+
+                        if (_hasPendingSeek || localSeekGen != _seekGeneration)
+                        {
+                            applySeek = true;
+                            seekTarget = _pendingSeekByte;
+                            localSeekGen = _seekGeneration;
+                            localPauseGen = _pauseGeneration;
+                            _hasPendingSeek = false;
+                            Volatile.Write(ref _appliedSeekGeneration, localSeekGen);
+                        }
+                        else
+                        {
+                            applySeek = false;
+                            seekTarget = offset;
+                            if (localPauseGen != _pauseGeneration)
+                            {
+                                localPauseGen = _pauseGeneration;
+                                if (!sink.SupportsNativePause)
                                 {
-                                    rewoundByte = request.Format.AlignByteOffset(
-                                        Math.Clamp(_pausedByte, request.StartByte, totalLength),
+                                    var rewoundByte = request.Format.AlignByteOffset(
+                                        Math.Clamp(_pausedByte, _startByte, totalLength),
                                         totalLength);
                                     Volatile.Write(ref _writtenBytes, rewoundByte);
+                                    offset = rewoundByte;
+                                    streamNeedsSeek = request.PcmStream != null;
                                 }
                             }
-
-                            offset = (int)rewoundByte;
                         }
 
-                        while (_isPaused && IsGenerationCurrent(request.Serial))
+                        waitPaused = _isPaused;
+                        vol = _volume;
+                    }
+
+                    if (waitPaused)
+                    {
+                        continue;
+                    }
+
+                    if (applySeek)
+                    {
+                        FlushQuietly(sink);
+                        offset = request.Format.AlignByteOffset(Math.Clamp(seekTarget, 0, totalLength), totalLength);
+                        streamNeedsSeek = request.PcmStream != null;
+                    }
+
+                    if (offset >= totalLength)
+                    {
+                        try { sink.Drain(); }
+                        catch (ObjectDisposedException) { break; }
+                        catch (Exception ex)
                         {
-                            try
-                            {
-                                _pauseGate.Wait(25);
-                            }
-                            catch (ObjectDisposedException)
-                            {
-                                return;
-                            }
+                            Logger.Warning($"PCM audio sink drain failed: {ex.Message}");
                         }
 
-                        if (!IsGenerationCurrent(request.Serial))
+                        var completed = false;
+                        lock (_gate)
+                        {
+                            if (_disposed || request.Serial != _playbackSerial)
+                            {
+                                break;
+                            }
+
+                            if (_hasPendingSeek || localSeekGen != _seekGeneration || _isPaused)
+                            {
+                                continue;
+                            }
+
+                            Volatile.Write(ref _writtenBytes, request.TotalBytes);
+                            _isCompleted = true;
+                            completed = true;
+                        }
+
+                        if (completed)
                         {
                             break;
                         }
                     }
 
-                    var remaining = totalLength - offset;
-                    var count = request.Format.AlignByteCount(Math.Min(chunkSize, remaining));
-                    if (count <= 0)
+                    if (request.PcmStream != null && streamNeedsSeek)
                     {
-                        break;
+                        if (!TrySeekStream(request.PcmStream, request.Serial, offset / blockAlign))
+                        {
+                            break;
+                        }
+
+                        streamNeedsSeek = false;
                     }
 
-                    int vol;
-                    lock (_gate)
+                    var remaining = totalLength - offset;
+                    var count = request.Format.AlignByteCount((int)Math.Min(chunkSize, remaining));
+                    if (count <= 0)
                     {
-                        vol = _volume;
+                        offset = totalLength;
+                        continue;
+                    }
+
+                    ReadOnlySpan<byte> sourceSpan;
+                    if (request.PcmStream != null)
+                    {
+                        var bytesRead = ReadStreamChunk(
+                            request.PcmStream,
+                            request.Serial,
+                            request.StreamSourceChannels,
+                            request.Format.Channels,
+                            count / blockAlign,
+                            ref readScratch!,
+                            ref downmixScratch!,
+                            rentedChunkBuffer!.AsSpan(0, count));
+
+                        if (bytesRead <= 0)
+                        {
+                            if (!IsGenerationCurrent(request.Serial))
+                            {
+                                break;
+                            }
+
+                            bool pendingSeek;
+                            lock (_gate)
+                            {
+                                pendingSeek = _hasPendingSeek || localSeekGen != _seekGeneration || _isPaused;
+                            }
+
+                            if (pendingSeek)
+                            {
+                                continue;
+                            }
+
+                            offset = totalLength;
+                            continue;
+                        }
+
+                        sourceSpan = rentedChunkBuffer!.AsSpan(0, bytesRead);
+                        count = bytesRead;
+                    }
+                    else
+                    {
+                        sourceSpan = request.PcmData.AsSpan((int)offset, count);
                     }
 
                     bool wrote;
-                    var sourceSpan = request.PcmData.AsSpan(offset, count);
                     if (sink.SupportsNativeVolume)
                     {
                         if (vol != lastAppliedNativeVolume)
@@ -546,43 +876,73 @@ namespace AssetStudio.Avalonia.Services.Audio
                     }
                     else
                     {
-                        var destSpan = gainBuffer.AsSpan(0, count);
-                        PcmSampleConverter.ApplyGain(sourceSpan, destSpan, request.Format.BitsPerSample, vol / 100f);
+                        var destSpan = rentedGainBuffer!.AsSpan(0, count);
+                        var targetGain = vol / 100f;
+                        if (!hasWrittenAudio)
+                        {
+                            currentGain = targetGain;
+                            rampTargetGain = targetGain;
+                            rampRemainingFrames = 0;
+                            hasWrittenAudio = true;
+                        }
+
+                        ApplyVolumeWithSmoothRamp(
+                            sourceSpan,
+                            destSpan,
+                            request.Format,
+                            targetGain,
+                            rampTotalFrames,
+                            ref currentGain,
+                            ref rampTargetGain,
+                            ref rampRemainingFrames);
                         try { wrote = sink.Write(destSpan); }
                         catch (ObjectDisposedException) { break; }
                     }
 
                     if (!wrote)
                     {
+                        bool retryForSeekOrPause;
+                        lock (_gate)
+                        {
+                            retryForSeekOrPause = !_disposed
+                                && request.Serial == _playbackSerial
+                                && (_hasPendingSeek || localSeekGen != _seekGeneration || _isPaused);
+                        }
+
+                        if (retryForSeekOrPause)
+                        {
+                            continue;
+                        }
+
                         break;
                     }
 
                     offset += count;
-                    UpdateWrittenBytesIfCurrent(request.Serial, offset);
-                }
-
-                if (offset >= totalLength && IsGenerationCurrent(request.Serial))
-                {
-                    try { sink.Drain(); }
-                    catch (ObjectDisposedException) { }
-                    catch (Exception ex)
-                    {
-                        Logger.Warning($"PCM audio sink drain failed: {ex.Message}");
-                    }
-
-                    lock (_gate)
-                    {
-                        if (!_disposed && request.Serial == _playbackSerial)
-                        {
-                            Volatile.Write(ref _writtenBytes, request.PcmData.Length);
-                            _isCompleted = true;
-                        }
-                    }
+                    UpdateWrittenBytesIfCurrent(request.Serial, localSeekGen, localPauseGen, offset);
                 }
             }
             finally
             {
-                bool disposePauseGate = false;
+                if (rentedChunkBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedChunkBuffer);
+                }
+
+                if (rentedGainBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedGainBuffer);
+                }
+
+                if (readScratch != null && readScratch.Length > 0)
+                {
+                    ArrayPool<short>.Shared.Return(readScratch);
+                }
+
+                if (downmixScratch != null && downmixScratch.Length > 0)
+                {
+                    ArrayPool<short>.Shared.Return(downmixScratch);
+                }
+
                 lock (_gate)
                 {
                     if (request.Serial == _playbackSerial)
@@ -592,28 +952,177 @@ namespace AssetStudio.Avalonia.Services.Audio
                             _activeSink = null;
                         }
 
+                        if (ReferenceEquals(_playThread, Thread.CurrentThread))
+                        {
+                            _playThread = null;
+                        }
+
                         _isPlaying = false;
                         _isPaused = false;
-                    }
-
-                    _activePlayThreads--;
-                    if (_disposed && _activePlayThreads == 0 && !_pauseGateReleased)
-                    {
-                        _pauseGateReleased = true;
-                        disposePauseGate = true;
                     }
                 }
 
                 if (sink != null)
                 {
-                    try { sink.Dispose(); } catch { }
-                }
-
-                if (disposePauseGate)
-                {
-                    try { _pauseGate.Dispose(); } catch (ObjectDisposedException) { }
+                    try { sink.Dispose(); } catch (Exception) { /* best-effort sink teardown */ }
                 }
             }
+        }
+
+        private bool TrySeekStream(IAudioPcmStream stream, int serial, long frameIndex)
+        {
+            lock (_streamIoLock)
+            {
+                lock (_gate)
+                {
+                    if (_disposed || serial != _playbackSerial || !ReferenceEquals(_pcmStream, stream))
+                    {
+                        return false;
+                    }
+                }
+
+                try
+                {
+                    return stream.TrySeekFrame(frameIndex);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"PCM stream seek failed at frame {frameIndex}: {ex.Message}");
+                    return false;
+                }
+            }
+        }
+
+        private int ReadStreamChunk(
+            IAudioPcmStream stream,
+            int serial,
+            int sourceChannels,
+            int outputChannels,
+            int framesRequested,
+            ref short[] readScratch,
+            ref short[] downmixScratch,
+            Span<byte> destination)
+        {
+            lock (_streamIoLock)
+            {
+                lock (_gate)
+                {
+                    if (_disposed || serial != _playbackSerial || !ReferenceEquals(_pcmStream, stream))
+                    {
+                        return 0;
+                    }
+                }
+
+                try
+                {
+                    return PcmSampleConverter.ReadInterleavedPcm16Bytes(
+                        stream,
+                        sourceChannels,
+                        outputChannels,
+                        framesRequested,
+                        ref readScratch,
+                        ref downmixScratch,
+                        destination,
+                        out _);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"PCM stream read failed: {ex.Message}");
+                    return 0;
+                }
+            }
+        }
+
+        internal static void ApplyVolumeWithSmoothRamp(
+            ReadOnlySpan<byte> source,
+            Span<byte> destination,
+            PcmWaveFormat format,
+            float targetGain,
+            int rampTotalFrames,
+            ref float currentGain,
+            ref float rampTargetGain,
+            ref int rampRemainingFrames)
+        {
+            if (MathF.Abs(targetGain - rampTargetGain) >= 0.0001f)
+            {
+                rampTargetGain = targetGain;
+                rampRemainingFrames = Math.Max(1, rampTotalFrames);
+            }
+
+            if (rampRemainingFrames <= 0 || MathF.Abs(rampTargetGain - currentGain) < 0.0001f)
+            {
+                currentGain = rampTargetGain;
+                rampRemainingFrames = 0;
+                PcmSampleConverter.ApplyGain(source, destination, format.BitsPerSample, currentGain);
+                return;
+            }
+
+            var blockAlign = Math.Max(1, format.BlockAlign);
+            var totalFrames = source.Length / blockAlign;
+            if (totalFrames <= 0)
+            {
+                return;
+            }
+
+            var rampFrames = Math.Min(totalFrames, rampRemainingFrames);
+            var rampBytes = rampFrames * blockAlign;
+            var nextGain = rampFrames >= rampRemainingFrames
+                ? rampTargetGain
+                : currentGain + (rampTargetGain - currentGain) * (rampFrames / (float)rampRemainingFrames);
+
+            PcmSampleConverter.ApplyGainWithRamp(
+                source.Slice(0, rampBytes),
+                destination.Slice(0, rampBytes),
+                format.BitsPerSample,
+                format.Channels,
+                currentGain,
+                nextGain);
+
+            currentGain = nextGain;
+            rampRemainingFrames -= rampFrames;
+
+            if (rampBytes < source.Length)
+            {
+                PcmSampleConverter.ApplyGain(
+                    source.Slice(rampBytes),
+                    destination.Slice(rampBytes),
+                    format.BitsPerSample,
+                    rampTargetGain);
+            }
+        }
+
+        private static void JoinPlaybackThread(Thread? thread)
+        {
+            if (thread != null && thread != Thread.CurrentThread)
+            {
+                try { thread.Join(TimeSpan.FromMilliseconds(500)); } catch (Exception) { /* best-effort worker join */ }
+            }
+        }
+
+        private void DisposeStreamSafely(IAudioPcmStream? stream)
+        {
+            if (stream == null)
+            {
+                return;
+            }
+
+            lock (_streamIoLock)
+            {
+                DisposeStreamQuietly(stream);
+            }
+        }
+
+        private static void DisposeStreamQuietly(IAudioPcmStream stream)
+        {
+            try { stream.Dispose(); } catch (Exception) { /* best-effort stream teardown */ }
         }
 
         private static void FlushQuietly(IPcmStreamSink? sink)
@@ -627,8 +1136,9 @@ namespace AssetStudio.Avalonia.Services.Audio
             {
                 sink.Flush();
             }
-            catch
+            catch (Exception)
             {
+                // Best-effort flush on stop, seek, or disposal.
             }
         }
     }
@@ -636,24 +1146,29 @@ namespace AssetStudio.Avalonia.Services.Audio
     /// <summary>
     /// Non-blocking streaming <see cref="IAudioPlayer"/> backed by any <see cref="IPcmStreamSink"/>
     /// (used for FFmpeg video/audio streaming on PulseAudio, ALSA, CoreAudio AudioQueue, or fake sinks in tests).
-    /// Uses a bounded queue and dedicated writer thread so FFmpeg's decode loop never stalls.
+    /// Uses a pooled <see cref="PcmRingBuffer"/> and event-driven writer thread so FFmpeg's decode loop never stalls.
     /// </summary>
     public sealed class SinkStreamingAudioPlayer : IAudioPlayer, IDisposable
     {
-        private const int MaxQueuedChunks = 256;
+        private const int RingBufferTargetMs = 500;
+        private const int WriteBackpressureTimeoutMs = 150;
+        private const int VolumeRampMs = 3;
 
         private readonly object _queueLock = new();
         private readonly IPcmStreamSink _sink;
+        private readonly PcmRingBuffer _ringBuffer;
         private readonly int _sampleRate;
         private readonly int _inputChannels;
         private readonly int _outputChannels;
-        private readonly Queue<byte[]> _queue = new();
+        private readonly int _frameBytes;
+        private readonly int _chunkBytes;
         private readonly Thread _writerThread;
 
         private float _volume = 1f;
         private long _writtenFrames;
+        private long _droppedPackets;
         private int _streamGeneration;
-        private int _sinkReleaseRefs = 2;
+        private int _resourceReleaseRefs = 2;
         private bool _isPaused;
         private volatile bool _disposed;
 
@@ -666,6 +1181,11 @@ namespace AssetStudio.Avalonia.Services.Audio
             _sampleRate = sampleRate;
             _inputChannels = channels;
             _outputChannels = sink.Format.Channels;
+            _frameBytes = Math.Max(2, _outputChannels * sizeof(short));
+            _chunkBytes = Math.Max(_frameBytes, sink.Format.ComputeChunkBytes(20));
+
+            var ringCapacity = PcmRingBuffer.ComputeCapacityBytes(sampleRate, _outputChannels, sizeof(short), RingBufferTargetMs);
+            _ringBuffer = new PcmRingBuffer(ringCapacity);
 
             if (_sink.SupportsNativeVolume)
             {
@@ -686,6 +1206,8 @@ namespace AssetStudio.Avalonia.Services.Audio
         }
 
         public string SinkName => _sink.SinkName;
+
+        internal long DroppedPackets => Interlocked.Read(ref _droppedPackets);
 
         public void SetVolume(float volume)
         {
@@ -716,6 +1238,7 @@ namespace AssetStudio.Avalonia.Services.Audio
                 }
 
                 _isPaused = true;
+                Monitor.PulseAll(_queueLock);
             }
 
             try { _sink.Pause(); }
@@ -757,7 +1280,7 @@ namespace AssetStudio.Avalonia.Services.Audio
                 }
 
                 _streamGeneration++;
-                _queue.Clear();
+                _ringBuffer.Clear();
                 _isPaused = false;
                 Volatile.Write(ref _writtenFrames, 0);
                 Monitor.PulseAll(_queueLock);
@@ -798,20 +1321,32 @@ namespace AssetStudio.Avalonia.Services.Audio
                 return;
             }
 
-            byte[] pcmBytes;
             if (_inputChannels == _outputChannels)
             {
-                var byteCount = count * 2;
-                pcmBytes = new byte[byteCount];
-                Marshal.Copy((IntPtr)samples, pcmBytes, 0, byteCount);
-            }
-            else
-            {
-                var span = new ReadOnlySpan<short>(samples, count);
-                pcmBytes = PcmSampleConverter.DownmixS16ToStereoBytes(span, _inputChannels);
+                var byteCount = count * sizeof(short);
+                var span = new ReadOnlySpan<byte>(samples, byteCount);
+                WriteRingBytes(span);
+                return;
             }
 
-            EnqueueChunk(pcmBytes);
+            var source = new ReadOnlySpan<short>(samples, count);
+            var frameCount = count / _inputChannels;
+            if (frameCount <= 0)
+            {
+                return;
+            }
+
+            var byteCapacity = frameCount * _outputChannels * sizeof(short);
+            var pooledBytes = ArrayPool<byte>.Shared.Rent(byteCapacity);
+            try
+            {
+                var written = PcmSampleConverter.DownmixS16ToStereoBytes(source, _inputChannels, pooledBytes.AsSpan(0, byteCapacity));
+                WriteRingBytes(pooledBytes.AsSpan(0, written));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(pooledBytes);
+            }
         }
 
         public void QueueSamples(float[] samples)
@@ -823,17 +1358,43 @@ namespace AssetStudio.Avalonia.Services.Audio
 
             if (_inputChannels == _outputChannels)
             {
-                EnqueueChunk(PcmSampleConverter.FloatSamplesToS16Bytes(samples));
+                var byteCount = samples.Length * sizeof(short);
+                var pooledBytes = ArrayPool<byte>.Shared.Rent(byteCount);
+                try
+                {
+                    var written = PcmSampleConverter.FloatSamplesToS16Bytes(samples, pooledBytes.AsSpan(0, byteCount));
+                    WriteRingBytes(pooledBytes.AsSpan(0, written));
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(pooledBytes);
+                }
+
                 return;
             }
 
-            var shorts = new short[samples.Length];
-            for (var i = 0; i < samples.Length; i++)
+            var pooledShorts = ArrayPool<short>.Shared.Rent(samples.Length);
+            var frameCount = samples.Length / _inputChannels;
+            var byteCapacity = frameCount * _outputChannels * sizeof(short);
+            var pooledBytesDownmix = ArrayPool<byte>.Shared.Rent(Math.Max(1, byteCapacity));
+            try
             {
-                shorts[i] = PcmSampleConverter.FloatToS16(samples[i]);
-            }
+                for (var i = 0; i < samples.Length; i++)
+                {
+                    pooledShorts[i] = PcmSampleConverter.FloatToS16(samples[i]);
+                }
 
-            EnqueueChunk(PcmSampleConverter.DownmixS16ToStereoBytes(shorts, _inputChannels));
+                var written = PcmSampleConverter.DownmixS16ToStereoBytes(
+                    pooledShorts.AsSpan(0, samples.Length),
+                    _inputChannels,
+                    pooledBytesDownmix.AsSpan(0, byteCapacity));
+                WriteRingBytes(pooledBytesDownmix.AsSpan(0, written));
+            }
+            finally
+            {
+                ArrayPool<short>.Shared.Return(pooledShorts);
+                ArrayPool<byte>.Shared.Return(pooledBytesDownmix);
+            }
         }
 
         public void Dispose()
@@ -847,66 +1408,108 @@ namespace AssetStudio.Avalonia.Services.Audio
 
                 _disposed = true;
                 _streamGeneration++;
-                _queue.Clear();
+                _ringBuffer.CompleteWriting();
+                _ringBuffer.Clear();
                 _isPaused = false;
                 Monitor.PulseAll(_queueLock);
             }
 
-            try { _sink.Flush(); } catch { }
+            try { _sink.Flush(); } catch (Exception) { /* best-effort sink flush on dispose */ }
 
             if (_writerThread != Thread.CurrentThread)
             {
-                try { _writerThread.Join(TimeSpan.FromMilliseconds(500)); } catch { }
+                try { _writerThread.Join(TimeSpan.FromMilliseconds(500)); } catch (Exception) { /* best-effort worker join */ }
             }
 
-            ReleaseSinkRef();
+            ReleaseResources();
         }
 
-        private void ReleaseSinkRef()
+        private void ReleaseResources()
         {
-            if (Interlocked.Decrement(ref _sinkReleaseRefs) == 0)
+            if (Interlocked.Decrement(ref _resourceReleaseRefs) == 0)
             {
-                try { _sink.Dispose(); } catch { }
+                try { _ringBuffer.Dispose(); } catch (Exception) { /* best-effort buffer teardown */ }
+                try { _sink.Dispose(); } catch (Exception) { /* best-effort sink teardown */ }
             }
         }
 
-        private void EnqueueChunk(byte[] pcmBytes)
+        private void WriteRingBytes(ReadOnlySpan<byte> pcmBytes)
         {
-            if (pcmBytes.Length == 0)
+            var alignedLength = pcmBytes.Length / _frameBytes * _frameBytes;
+            if (alignedLength <= 0)
             {
                 return;
             }
 
-            lock (_queueLock)
-            {
-                if (_disposed || _queue.Count >= MaxQueuedChunks)
-                {
-                    return;
-                }
+            var data = pcmBytes.Slice(0, alignedLength);
+            var offset = 0;
+            var deadline = Environment.TickCount64 + WriteBackpressureTimeoutMs;
 
-                _queue.Enqueue(pcmBytes);
-                Monitor.Pulse(_queueLock);
+            while (offset < data.Length && !_disposed)
+            {
+                int written;
+                lock (_queueLock)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    written = _ringBuffer.TryWrite(data.Slice(offset));
+                    if (written > 0)
+                    {
+                        offset += written;
+                        Monitor.Pulse(_queueLock);
+                        continue;
+                    }
+
+                    if (_isPaused)
+                    {
+                        Interlocked.Increment(ref _droppedPackets);
+                        return;
+                    }
+
+                    var remainingMs = (int)(deadline - Environment.TickCount64);
+                    if (remainingMs <= 0)
+                    {
+                        Interlocked.Increment(ref _droppedPackets);
+                        return;
+                    }
+
+                    Monitor.Wait(_queueLock, remainingMs);
+                }
             }
         }
 
         private void WriterLoop()
         {
+            var readBuffer = ArrayPool<byte>.Shared.Rent(_chunkBytes);
+            byte[]? gainBuffer = _sink.SupportsNativeVolume ? null : ArrayPool<byte>.Shared.Rent(_chunkBytes);
+
             try
             {
-                var frameBytes = Math.Max(2, _outputChannels * 2);
-                byte[] scaledBuffer = Array.Empty<byte>();
+                float currentGain;
+                lock (_queueLock)
+                {
+                    currentGain = _volume;
+                }
+
+                var rampTargetGain = currentGain;
+                var rampRemainingFrames = 0;
+                var rampTotalFrames = Math.Max(1, _sampleRate * VolumeRampMs / 1000);
+                var hasWrittenAudio = false;
 
                 while (true)
                 {
-                    byte[] chunk;
+                    int bytesRead;
                     float volume;
                     int generation;
 
                     lock (_queueLock)
                     {
-                        while (!_disposed && (_isPaused || _queue.Count == 0))
+                        while (!_disposed && (_isPaused || _ringBuffer.AvailableBytes < _frameBytes))
                         {
-                            Monitor.Wait(_queueLock, 50);
+                            Monitor.Wait(_queueLock);
                         }
 
                         if (_disposed)
@@ -914,32 +1517,50 @@ namespace AssetStudio.Avalonia.Services.Audio
                             return;
                         }
 
-                        chunk = _queue.Dequeue();
+                        var toRead = Math.Min(_chunkBytes, _ringBuffer.AvailableBytes / _frameBytes * _frameBytes);
+                        bytesRead = toRead > 0 ? _ringBuffer.Read(readBuffer.AsSpan(0, toRead)) : 0;
                         volume = _volume;
                         generation = _streamGeneration;
+                        if (bytesRead > 0)
+                        {
+                            Monitor.PulseAll(_queueLock);
+                        }
                     }
 
-                    var alignedLen = chunk.Length / frameBytes * frameBytes;
+                    var alignedLen = bytesRead / _frameBytes * _frameBytes;
                     if (alignedLen <= 0)
                     {
                         continue;
                     }
 
                     bool wrote;
-                    if (_sink.SupportsNativeVolume || volume >= 0.9999f)
+                    var sourceSpan = readBuffer.AsSpan(0, alignedLen);
+                    if (_sink.SupportsNativeVolume)
                     {
-                        try { wrote = _sink.Write(chunk.AsSpan(0, alignedLen)); }
+                        try { wrote = _sink.Write(sourceSpan); }
                         catch (ObjectDisposedException) { return; }
                     }
                     else
                     {
-                        if (scaledBuffer.Length < alignedLen)
+                        if (!hasWrittenAudio)
                         {
-                            scaledBuffer = new byte[alignedLen];
+                            currentGain = volume;
+                            rampTargetGain = volume;
+                            rampRemainingFrames = 0;
+                            hasWrittenAudio = true;
                         }
 
-                        PcmSampleConverter.ApplyGain(chunk.AsSpan(0, alignedLen), scaledBuffer.AsSpan(0, alignedLen), 16, volume);
-                        try { wrote = _sink.Write(scaledBuffer.AsSpan(0, alignedLen)); }
+                        var destSpan = gainBuffer!.AsSpan(0, alignedLen);
+                        BufferedPcmAudioPlayer.ApplyVolumeWithSmoothRamp(
+                            sourceSpan,
+                            destSpan,
+                            _sink.Format,
+                            volume,
+                            rampTotalFrames,
+                            ref currentGain,
+                            ref rampTargetGain,
+                            ref rampRemainingFrames);
+                        try { wrote = _sink.Write(destSpan); }
                         catch (ObjectDisposedException) { return; }
                     }
 
@@ -949,7 +1570,7 @@ namespace AssetStudio.Avalonia.Services.Audio
                         {
                             if (!_disposed && generation == _streamGeneration)
                             {
-                                Interlocked.Add(ref _writtenFrames, alignedLen / frameBytes);
+                                Interlocked.Add(ref _writtenFrames, alignedLen / _frameBytes);
                             }
                         }
                     }
@@ -957,7 +1578,13 @@ namespace AssetStudio.Avalonia.Services.Audio
             }
             finally
             {
-                ReleaseSinkRef();
+                ArrayPool<byte>.Shared.Return(readBuffer);
+                if (gainBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(gainBuffer);
+                }
+
+                ReleaseResources();
             }
         }
     }

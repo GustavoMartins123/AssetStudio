@@ -1,8 +1,16 @@
 using System;
+using AssetStudio.Multimedia;
 using FFmpegVideoPlayer.Core;
 
 namespace AssetStudio.Avalonia.Services.Audio
 {
+    internal readonly record struct AudioPlaybackStateSnapshot(
+        bool IsPlaying,
+        bool IsPaused,
+        bool IsCompleted,
+        long PositionMs,
+        long DurationMs);
+
     public enum AudioPlatformKind
     {
         Windows,
@@ -46,6 +54,22 @@ namespace AssetStudio.Avalonia.Services.Audio
 
         /// <summary>Sets playback volume on the 0..100 scale.</summary>
         void SetVolume(int volume);
+    }
+
+    internal interface IStreamingPcmAudioPlayer : IPcmAudioPlayer
+    {
+        bool LoadStream(IAudioPcmStream pcmStream);
+
+        void ReleaseMedia();
+
+        AudioPlaybackStateSnapshot GetStateSnapshot();
+
+        bool TryPlay(long positionMs, out string? error)
+        {
+            Play(positionMs);
+            error = null;
+            return true;
+        }
     }
 
     /// <summary>

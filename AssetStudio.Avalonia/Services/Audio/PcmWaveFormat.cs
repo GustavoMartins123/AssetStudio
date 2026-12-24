@@ -1,7 +1,10 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
+using AssetStudio.Multimedia;
 
 namespace AssetStudio.Avalonia.Services.Audio
 {
@@ -76,6 +79,35 @@ namespace AssetStudio.Avalonia.Services.Audio
             var rawBytes = (long)(positionMs * (double)ByteRate / 1000.0);
             return AlignByteOffset(rawBytes, dataLength);
         }
+
+        internal int ComputeChunkBytes(int targetMs = 20)
+        {
+            var blockAlign = Math.Max(1, BlockAlign);
+            long rawBytes = (long)Math.Max(1, SampleRate) * blockAlign * Math.Max(1, targetMs) / 1000L;
+            long aligned = Math.Max(blockAlign, rawBytes / blockAlign * blockAlign);
+            long maxAligned = (long)int.MaxValue / blockAlign * blockAlign;
+            return (int)Math.Min(aligned, Math.Max(blockAlign, maxAligned));
+        }
+
+        internal static long FramesToMilliseconds(long frames, int sampleRate)
+        {
+            if (sampleRate <= 0 || frames <= 0)
+            {
+                return 0;
+            }
+
+            return (long)(frames * 1000.0 / sampleRate);
+        }
+
+        internal static long MillisecondsToFrameIndex(long positionMs, int sampleRate, long totalFrames)
+        {
+            if (sampleRate <= 0 || positionMs <= 0 || totalFrames <= 0)
+            {
+                return 0;
+            }
+
+            return Math.Clamp((long)(positionMs * (double)sampleRate / 1000.0), 0, totalFrames);
+        }
     }
 
     /// <summary>
@@ -127,6 +159,37 @@ namespace AssetStudio.Avalonia.Services.Audio
             {
                 return false;
             }
+        }
+
+        public static bool TryOpenStream(
+            Stream stream,
+            bool leaveOpen,
+            out IAudioPcmStream? pcmStream,
+            out string? error)
+        {
+            pcmStream = null;
+            if (WavPcmStream.TryOpen(stream, leaveOpen, out var wavStream, out error, downmixToStereo: true) && wavStream != null)
+            {
+                pcmStream = wavStream;
+                return true;
+            }
+
+            return false;
+        }
+
+        public static bool TryOpenFile(
+            string path,
+            out IAudioPcmStream? pcmStream,
+            out string? error)
+        {
+            pcmStream = null;
+            if (WavPcmStream.TryOpenFile(path, out var wavStream, out error, downmixToStereo: true) && wavStream != null)
+            {
+                pcmStream = wavStream;
+                return true;
+            }
+
+            return false;
         }
 
         public static bool TryRead(string path, out PcmWaveData? waveData)
@@ -492,6 +555,280 @@ namespace AssetStudio.Avalonia.Services.Audio
             }
 
             return output;
+        }
+
+        internal static int FloatSamplesToS16Bytes(ReadOnlySpan<float> samples, Span<byte> destination)
+        {
+            var byteCount = samples.Length * 2;
+            if (samples.IsEmpty || destination.Length < byteCount)
+            {
+                return 0;
+            }
+
+            for (var i = 0; i < samples.Length; i++)
+            {
+                BinaryPrimitives.WriteInt16LittleEndian(destination.Slice(i * 2, 2), FloatToS16(samples[i]));
+            }
+
+            return byteCount;
+        }
+
+        internal static int DownmixS16ToStereo(ReadOnlySpan<short> source, int sourceChannels, Span<short> destination)
+        {
+            if (source.IsEmpty || sourceChannels <= 0)
+            {
+                return 0;
+            }
+
+            if (sourceChannels <= 2)
+            {
+                if (destination.Length < source.Length)
+                {
+                    return 0;
+                }
+
+                source.CopyTo(destination);
+                return source.Length;
+            }
+
+            var frameCount = source.Length / sourceChannels;
+            var outputSamples = frameCount * 2;
+            if (frameCount <= 0 || destination.Length < outputSamples)
+            {
+                return 0;
+            }
+
+            for (var frame = 0; frame < frameCount; frame++)
+            {
+                var frameOffset = frame * sourceChannels;
+                var leftSum = 0;
+                var rightSum = 0;
+                var leftCount = 0;
+                var rightCount = 0;
+
+                for (var ch = 0; ch < sourceChannels; ch++)
+                {
+                    var sample = source[frameOffset + ch];
+                    if ((ch & 1) == 0)
+                    {
+                        leftSum += sample;
+                        leftCount++;
+                    }
+                    else
+                    {
+                        rightSum += sample;
+                        rightCount++;
+                    }
+                }
+
+                destination[frame * 2] = (short)Math.Clamp(leftSum / Math.Max(1, leftCount), short.MinValue, short.MaxValue);
+                destination[frame * 2 + 1] = (short)Math.Clamp(rightSum / Math.Max(1, rightCount), short.MinValue, short.MaxValue);
+            }
+
+            return outputSamples;
+        }
+
+        internal static int WritePcm16Bytes(ReadOnlySpan<short> samples, Span<byte> destination)
+        {
+            if (samples.IsEmpty)
+            {
+                return 0;
+            }
+
+            var byteCount = samples.Length * sizeof(short);
+            if (destination.Length < byteCount)
+            {
+                return 0;
+            }
+
+            if (BitConverter.IsLittleEndian)
+            {
+                MemoryMarshal.AsBytes(samples).CopyTo(destination.Slice(0, byteCount));
+            }
+            else
+            {
+                for (var i = 0; i < samples.Length; i++)
+                {
+                    BinaryPrimitives.WriteInt16LittleEndian(destination.Slice(i * 2, 2), samples[i]);
+                }
+            }
+
+            return byteCount;
+        }
+
+        internal static int DownmixS16ToStereoBytes(ReadOnlySpan<short> samples, int sourceChannels, Span<byte> destination)
+        {
+            if (samples.IsEmpty || sourceChannels <= 0)
+            {
+                return 0;
+            }
+
+            if (sourceChannels <= 2)
+            {
+                return WritePcm16Bytes(samples, destination);
+            }
+
+            var frameCount = samples.Length / sourceChannels;
+            var byteCount = frameCount * 4;
+            if (frameCount <= 0 || destination.Length < byteCount)
+            {
+                return 0;
+            }
+
+            var stereoPool = ArrayPool<short>.Shared.Rent(frameCount * 2);
+            try
+            {
+                var written = DownmixS16ToStereo(samples, sourceChannels, stereoPool.AsSpan(0, frameCount * 2));
+                return WritePcm16Bytes(stereoPool.AsSpan(0, written), destination);
+            }
+            finally
+            {
+                ArrayPool<short>.Shared.Return(stereoPool);
+            }
+        }
+
+        internal static int ReadInterleavedPcm16Bytes(
+            IAudioPcmStream stream,
+            int sourceChannels,
+            int outputChannels,
+            int framesRequested,
+            ref short[] readScratch,
+            ref short[] downmixScratch,
+            Span<byte> destination,
+            out int framesRead)
+        {
+            framesRead = 0;
+            if (framesRequested <= 0 || sourceChannels <= 0 || outputChannels <= 0)
+            {
+                return 0;
+            }
+
+            var maxDestFrames = destination.Length / (outputChannels * sizeof(short));
+            var targetFrames = Math.Min(framesRequested, maxDestFrames);
+            if (targetFrames <= 0)
+            {
+                return 0;
+            }
+
+            var requiredReadSamples = checked(targetFrames * sourceChannels);
+            if (readScratch.Length < requiredReadSamples)
+            {
+                var previous = readScratch;
+                readScratch = Array.Empty<short>();
+                if (previous.Length > 0)
+                {
+                    ArrayPool<short>.Shared.Return(previous);
+                }
+
+                readScratch = ArrayPool<short>.Shared.Rent(requiredReadSamples);
+            }
+
+            framesRead = stream.ReadFrames(readScratch.AsSpan(0, requiredReadSamples));
+            if (framesRead <= 0)
+            {
+                return 0;
+            }
+
+            var sourceSamples = readScratch.AsSpan(0, framesRead * sourceChannels);
+            if (sourceChannels <= 2)
+            {
+                return WritePcm16Bytes(sourceSamples, destination);
+            }
+
+            var requiredStereoSamples = checked(framesRead * 2);
+            if (downmixScratch.Length < requiredStereoSamples)
+            {
+                var previous = downmixScratch;
+                downmixScratch = Array.Empty<short>();
+                if (previous.Length > 0)
+                {
+                    ArrayPool<short>.Shared.Return(previous);
+                }
+
+                downmixScratch = ArrayPool<short>.Shared.Rent(requiredStereoSamples);
+            }
+
+            var stereoSamples = DownmixS16ToStereo(sourceSamples, sourceChannels, downmixScratch.AsSpan(0, requiredStereoSamples));
+            return WritePcm16Bytes(downmixScratch.AsSpan(0, stereoSamples), destination);
+        }
+
+        internal static void ApplyGainWithRamp(
+            ReadOnlySpan<byte> source,
+            Span<byte> destination,
+            int bitsPerSample,
+            int channels,
+            float startGain,
+            float endGain)
+        {
+            var clampedStart = float.IsFinite(startGain) ? Math.Clamp(startGain, 0f, 1f) : 0f;
+            var clampedEnd = float.IsFinite(endGain) ? Math.Clamp(endGain, 0f, 1f) : 0f;
+            if (MathF.Abs(clampedEnd - clampedStart) < 0.0001f || channels <= 0)
+            {
+                ApplyGain(source, destination, bitsPerSample, clampedEnd);
+                return;
+            }
+
+            if (source.Length > destination.Length)
+            {
+                throw new ArgumentException("Destination span must be at least as large as source span.", nameof(destination));
+            }
+
+            if (bitsPerSample == 8)
+            {
+                var frameCount = source.Length / channels;
+                if (frameCount <= 0)
+                {
+                    return;
+                }
+
+                var invDenom = frameCount > 1 ? 1f / (frameCount - 1) : 1f;
+                var delta = clampedEnd - clampedStart;
+                var idx = 0;
+                for (var f = 0; f < frameCount; f++)
+                {
+                    var gain = clampedStart + delta * (f * invDenom);
+                    for (var ch = 0; ch < channels; ch++)
+                    {
+                        var centered = source[idx] - 128;
+                        var scaled = (int)MathF.Round(centered * gain) + 128;
+                        destination[idx] = (byte)Math.Clamp(scaled, 0, 255);
+                        idx++;
+                    }
+                }
+
+                return;
+            }
+
+            if (bitsPerSample == 16)
+            {
+                var frameBytes = channels * 2;
+                var frameCount = source.Length / frameBytes;
+                if (frameCount <= 0)
+                {
+                    return;
+                }
+
+                var invDenom = frameCount > 1 ? 1f / (frameCount - 1) : 1f;
+                var delta = clampedEnd - clampedStart;
+                var byteOffset = 0;
+                for (var f = 0; f < frameCount; f++)
+                {
+                    var gain = clampedStart + delta * (f * invDenom);
+                    for (var ch = 0; ch < channels; ch++)
+                    {
+                        var sample = BinaryPrimitives.ReadInt16LittleEndian(source.Slice(byteOffset, 2));
+                        var scaled = (int)MathF.Round(sample * gain);
+                        BinaryPrimitives.WriteInt16LittleEndian(
+                            destination.Slice(byteOffset, 2),
+                            (short)Math.Clamp(scaled, short.MinValue, short.MaxValue));
+                        byteOffset += 2;
+                    }
+                }
+
+                return;
+            }
+
+            source.CopyTo(destination);
         }
 
         /// <summary>

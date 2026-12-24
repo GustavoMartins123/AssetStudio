@@ -3,12 +3,14 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services.Audio;
+using AssetStudio.Multimedia;
 using FFmpegVideoPlayer.Core;
 
 namespace AssetStudio.Avalonia.Services
@@ -27,6 +29,8 @@ namespace AssetStudio.Avalonia.Services
         public byte[] Data { get; }
         public string? ExistingFilePath { get; init; }
         internal bool OwnsExistingFilePath { get; init; }
+        public Func<IAudioPcmStream?>? OpenPcmStream { get; init; }
+        public bool PreferStreaming { get; init; }
         public string Extension { get; }
         public long DurationMs { get; }
         public string SourceDescription { get; }
@@ -44,6 +48,9 @@ namespace AssetStudio.Avalonia.Services
         }
 
         public string FilePath { get; }
+        public Func<IAudioPcmStream?>? OpenPcmStream { get; init; }
+        public bool PreferStreaming { get; init; }
+        internal bool IsStreaming => OpenPcmStream != null && PreferStreaming;
         public string Extension { get; }
         public long DurationMs { get; }
         public string SourceDescription { get; }
@@ -271,9 +278,50 @@ namespace AssetStudio.Avalonia.Services
             bool preferTranscode,
             CancellationToken cancellationToken,
             string? tempDirectory = null,
-            AudioTranscodeToWav? transcoder = null)
+            AudioTranscodeToWav? transcoder = null) =>
+            PrepareAudioClipForPlayback(
+                audioClip,
+                isLinux,
+                preferTranscode,
+                cancellationToken,
+                tempDirectory,
+                transcoder,
+                allowStreaming: true);
+
+        internal static AudioPreviewSource? PrepareAudioClipForPlayback(
+            AudioClip audioClip,
+            bool isLinux,
+            bool preferTranscode,
+            CancellationToken cancellationToken,
+            string? tempDirectory,
+            AudioTranscodeToWav? transcoder,
+            bool allowStreaming)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (allowStreaming && !preferTranscode && HasAudioClipData(audioClip))
+            {
+                var streamDurationMs = audioClip.m_Length > 0 ? (long)(audioClip.m_Length * 1000.0) : 0L;
+                var sourceDescription = FormatStreamSourceDescription(audioClip);
+                return new AudioPreviewSource(Array.Empty<byte>(), ".wav", streamDurationMs, sourceDescription)
+                {
+                    OpenPcmStream = () =>
+                    {
+                        if (UnityAudioDecoder.TryOpenPcmStream(audioClip, out var pcmStream, out var streamError, downmixToStereo: false))
+                        {
+                            return pcmStream;
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(streamError))
+                        {
+                            Logger.Debug($"Direct PCM decode unavailable for '{audioClip.m_Name}': {streamError}");
+                        }
+
+                        return null;
+                    },
+                    PreferStreaming = true
+                };
+            }
+
             var audioData = audioClip.m_AudioData.GetData();
             cancellationToken.ThrowIfCancellationRequested();
             if (audioData == null || audioData.Length == 0)
@@ -296,6 +344,18 @@ namespace AssetStudio.Avalonia.Services
                 transcoder,
                 audioClip.m_SubsoundIndex,
                 retainTranscodedOutputFile: true);
+        }
+
+        private static bool HasAudioClipData(AudioClip audioClip)
+        {
+            return audioClip.m_AudioData != null && (audioClip.m_AudioData.LongSize > 0 || audioClip.m_Size > 0);
+        }
+
+        internal static string FormatStreamSourceDescription(AudioClip audioClip)
+        {
+            var converter = new AudioClipConverter(audioClip);
+            var ext = AudioPreviewMedia.NormalizeExtension(converter.GetExtensionName()).ToUpperInvariant().TrimStart('.');
+            return string.IsNullOrEmpty(ext) ? "PCM" : $"{ext} -> PCM";
         }
 
         public static AudioPreviewSource? PrepareRawAudioData(
@@ -405,7 +465,8 @@ namespace AssetStudio.Avalonia.Services
                                 var result = new AudioPreviewSource(Array.Empty<byte>(), formatExtension, durationMs, sourceDescription)
                                 {
                                     ExistingFilePath = outputPath,
-                                    OwnsExistingFilePath = true
+                                    OwnsExistingFilePath = true,
+                                    PreferStreaming = true
                                 };
                                 outputOwnershipTransferred = true;
                                 return result;
@@ -714,6 +775,16 @@ namespace AssetStudio.Avalonia.Services
     {
         public const long PrematureEndToleranceMs = 1500;
         public const string TempFilePrefix = "assetstudio_audio_";
+
+        internal static long ComputeEndToleranceMs(long durationMs)
+        {
+            if (durationMs <= 0)
+            {
+                return PrematureEndToleranceMs;
+            }
+
+            return Math.Min(PrematureEndToleranceMs, Math.Max(150L, durationMs / 4L));
+        }
         private const int TempDeleteAttempts = 6;
         private const int TempDeleteRetryDelayMs = 40;
 
@@ -774,7 +845,7 @@ namespace AssetStudio.Avalonia.Services
                 new DelegateAudioPreviewBackendFactory(
                     pcmName,
                     "Failed to initialize native PCM wave audio preview player.",
-                    static media => media.IsWave,
+                    static media => media.IsWave || media.IsStreaming,
                     () =>
                     {
                         var player = getOrCreatePcmPlayer();
@@ -868,8 +939,8 @@ namespace AssetStudio.Avalonia.Services
             {
                 return _backend != null
                     && string.Equals(_assetId, assetId, StringComparison.Ordinal)
-                    && !string.IsNullOrEmpty(_tempPath)
-                    && File.Exists(_tempPath);
+                    && ((_media?.IsStreaming == true)
+                        || (!string.IsNullOrEmpty(_tempPath) && File.Exists(_tempPath)));
             }
         }
 
@@ -984,13 +1055,13 @@ namespace AssetStudio.Avalonia.Services
                     token.ThrowIfCancellationRequested();
                     if (!IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                     {
-                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false, FallbackData: Array.Empty<byte>());
                     }
 
                     var source = prepareSource(token);
                     if (source == null)
                     {
-                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false, FallbackData: Array.Empty<byte>());
                     }
 
                     try
@@ -1002,22 +1073,53 @@ namespace AssetStudio.Avalonia.Services
                             {
                                 MediaTempFiles.TryDeleteNow(source.ExistingFilePath);
                             }
-                            return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                            return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false, FallbackData: Array.Empty<byte>());
                         }
 
-                        if (!string.IsNullOrWhiteSpace(source.ExistingFilePath) && File.Exists(source.ExistingFilePath))
+                        bool hasExistingFile = !string.IsNullOrWhiteSpace(source.ExistingFilePath) && File.Exists(source.ExistingFilePath);
+                        if (source.OpenPcmStream != null && source.PreferStreaming)
+                        {
+                            lock (_gate)
+                            {
+                                if (source.OwnsExistingFilePath && hasExistingFile && (_disposed || session != Interlocked.Read(ref _sessionId)))
+                                {
+                                    MediaTempFiles.TryDeleteNow(source.ExistingFilePath);
+                                    return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false, FallbackData: Array.Empty<byte>());
+                                }
+                            }
+
+                            return (
+                                Media: new AudioPreviewMedia(
+                                    hasExistingFile ? source.ExistingFilePath! : string.Empty,
+                                    source.Extension,
+                                    source.DurationMs,
+                                    source.SourceDescription)
+                                {
+                                    OpenPcmStream = source.OpenPcmStream,
+                                    PreferStreaming = true
+                                },
+                                OwnsTempFile: hasExistingFile && source.OwnsExistingFilePath,
+                                FallbackData: source.Data);
+                        }
+
+                        if (hasExistingFile)
                         {
                             lock (_gate)
                             {
                                 if (source.OwnsExistingFilePath && (_disposed || session != Interlocked.Read(ref _sessionId)))
                                 {
                                     MediaTempFiles.TryDeleteNow(source.ExistingFilePath);
-                                    return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                                    return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false, FallbackData: Array.Empty<byte>());
                                 }
                             }
                             return (
-                                Media: new AudioPreviewMedia(source.ExistingFilePath, source.Extension, source.DurationMs, source.SourceDescription),
-                                OwnsTempFile: source.OwnsExistingFilePath);
+                                Media: new AudioPreviewMedia(source.ExistingFilePath!, source.Extension, source.DurationMs, source.SourceDescription)
+                                {
+                                    OpenPcmStream = source.OpenPcmStream,
+                                    PreferStreaming = source.PreferStreaming
+                                },
+                                OwnsTempFile: source.OwnsExistingFilePath,
+                                FallbackData: Array.Empty<byte>());
                         }
                     }
                     catch
@@ -1031,14 +1133,14 @@ namespace AssetStudio.Avalonia.Services
 
                     if (source.Data.Length == 0)
                     {
-                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false, FallbackData: Array.Empty<byte>());
                     }
 
                     lock (_gate)
                     {
                         if (_disposed || session != Interlocked.Read(ref _sessionId))
                         {
-                            return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                            return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false, FallbackData: Array.Empty<byte>());
                         }
                     }
 
@@ -1059,16 +1161,23 @@ namespace AssetStudio.Avalonia.Services
                     {
                         MediaTempFiles.TryDeleteNow(path);
                         token.ThrowIfCancellationRequested();
-                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false, FallbackData: Array.Empty<byte>());
                     }
 
                     return (
-                        Media: new AudioPreviewMedia(path, source.Extension, source.DurationMs, source.SourceDescription),
-                        OwnsTempFile: true);
+                        Media: new AudioPreviewMedia(path, source.Extension, source.DurationMs, source.SourceDescription)
+                        {
+                            OpenPcmStream = source.OpenPcmStream,
+                            PreferStreaming = source.PreferStreaming
+                        },
+                        OwnsTempFile: true,
+                        FallbackData: Array.Empty<byte>());
                 }, token);
 
                 var media = prepared.Media;
                 var ownsTempFile = prepared.OwnsTempFile;
+                var fallbackData = prepared.FallbackData;
+                var materializedFallback = false;
                 orphanTempPath = ownsTempFile ? media?.FilePath : null;
                 if (!IsCurrent(session, token) || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                 {
@@ -1090,11 +1199,11 @@ namespace AssetStudio.Avalonia.Services
                     }
 
                     _media = media;
-                    _tempPath = media.FilePath;
+                    _tempPath = string.IsNullOrEmpty(media.FilePath) ? null : media.FilePath;
                     _ownsTempPath = ownsTempFile;
                 }
 
-                orphanTempPath = null; // ownership transferred to the session
+                orphanTempPath = null;
 
                 var failureMessage = media.IsRawFsb
                     ? "Raw FSB audio could not be decoded to PCM WAV for preview."
@@ -1115,6 +1224,60 @@ namespace AssetStudio.Avalonia.Services
                     {
                         _log?.Invoke($"Audio preview backend '{factory.Name}' could not be created: {ex.Message}");
                         continue;
+                    }
+
+                    if (candidate is not PcmWaveAudioPreviewBackend
+                        && media.IsStreaming
+                        && string.IsNullOrEmpty(media.FilePath)
+                        && !materializedFallback)
+                    {
+                        materializedFallback = true;
+                        var fallbackPath = await Task.Run(
+                            () => TryMaterializeFallbackAudioFile(media, fallbackData, tempDirectory, token),
+                            token);
+                        if (!IsCurrent(session, token) || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
+                        {
+                            if (!string.IsNullOrEmpty(fallbackPath))
+                            {
+                                MediaTempFiles.TryDeleteNow(fallbackPath);
+                            }
+                            return AudioPreviewResult.Cancelled;
+                        }
+
+                        if (!string.IsNullOrEmpty(fallbackPath))
+                        {
+                            var fallbackExtension = fallbackData.Length > 0 ? media.Extension : ".wav";
+                            var fallbackMedia = new AudioPreviewMedia(
+                                fallbackPath,
+                                fallbackExtension,
+                                media.DurationMs,
+                                media.SourceDescription)
+                            {
+                                OpenPcmStream = media.OpenPcmStream,
+                                PreferStreaming = media.PreferStreaming
+                            };
+                            lock (_gate)
+                            {
+                                if (_disposed
+                                    || session != Interlocked.Read(ref _sessionId)
+                                    || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
+                                {
+                                    orphanTempPath = fallbackPath;
+                                    return AudioPreviewResult.Cancelled;
+                                }
+
+                                media = fallbackMedia;
+                                _media = fallbackMedia;
+                                _tempPath = fallbackPath;
+                                _ownsTempPath = true;
+                            }
+                        }
+                        else
+                        {
+                            DisposeBackend(candidate);
+                            candidate = null;
+                            continue;
+                        }
                     }
 
                     bool loaded;
@@ -1154,6 +1317,18 @@ namespace AssetStudio.Avalonia.Services
                         continue;
                     }
 
+                    var resolvedDurationMs = media.DurationMs > 0
+                        ? media.DurationMs
+                        : (candidate.DurationSeconds > 0 ? (long)Math.Round(candidate.DurationSeconds * 1000.0) : 0L);
+                    if (resolvedDurationMs > 0 && resolvedDurationMs != media.DurationMs)
+                    {
+                        media = new AudioPreviewMedia(media.FilePath, media.Extension, resolvedDurationMs, media.SourceDescription)
+                        {
+                            OpenPcmStream = media.OpenPcmStream,
+                            PreferStreaming = media.PreferStreaming
+                        };
+                    }
+
                     var adopted = candidate;
                     lock (_gate)
                     {
@@ -1166,13 +1341,14 @@ namespace AssetStudio.Avalonia.Services
 
                         adopted.EndReached += OnBackendEndReached;
                         _backend = adopted;
+                        _media = media;
                     }
 
                     candidate = null;
                     orphanTempPath = null;
                     adopted.SetVolume(Volume);
-                    _timeline.Reset(media.DurationMs);
-                    _timeline.OnMediaOpened(media.DurationMs);
+                    _timeline.Reset(resolvedDurationMs);
+                    _timeline.OnMediaOpened(resolvedDurationMs);
                     return new AudioPreviewResult(AudioPreviewResultStatus.Ready, string.Empty);
                 }
 
@@ -1202,6 +1378,23 @@ namespace AssetStudio.Avalonia.Services
             }
             finally
             {
+                if (orphanTempPath == null)
+                {
+                    lock (_gate)
+                    {
+                        if (session == Interlocked.Read(ref _sessionId)
+                            && _backend == null
+                            && _ownsTempPath
+                            && !string.IsNullOrEmpty(_tempPath))
+                        {
+                            orphanTempPath = _tempPath;
+                            _tempPath = null;
+                            _ownsTempPath = false;
+                            _media = null;
+                        }
+                    }
+                }
+
                 Volatile.Write(ref deferredOrphanTempPath, orphanTempPath);
                 var remainingCandidate = candidate;
                 candidate = null;
@@ -1402,6 +1595,12 @@ namespace AssetStudio.Avalonia.Services
             }
 
             var durationMs = DurationMs;
+            var nowTickMs = _nowTickMsProvider();
+            if (backend is PcmWaveAudioPreviewBackend pcmBackend)
+            {
+                return pcmBackend.PollSnapshot(_timeline, durationMs, nowTickMs);
+            }
+
             if (durationMs > 0L && _timeline.DurationMs != durationMs)
             {
                 _timeline.SetDurationMs(durationMs);
@@ -1409,7 +1608,7 @@ namespace AssetStudio.Avalonia.Services
 
             var effectivePosMs = _timeline.ResolvePolledPositionMs(
                 backend.PositionSeconds * 1000.0,
-                _nowTickMsProvider());
+                nowTickMs);
 
             return new AudioPlaybackSnapshot(
                 true,
@@ -1417,6 +1616,69 @@ namespace AssetStudio.Avalonia.Services
                 durationMs,
                 backend.IsPlaying,
                 !_timeline.HasPendingSeek && backend.IsEnded);
+        }
+
+        private static string? TryMaterializeFallbackAudioFile(
+            AudioPreviewMedia media,
+            byte[] fallbackData,
+            string tempDirectory,
+            CancellationToken cancellationToken)
+        {
+            if (fallbackData.Length > 0)
+            {
+                var path = MediaTempFiles.CreateUniquePath(tempDirectory, TempFilePrefix, media.Extension);
+                try
+                {
+                    File.WriteAllBytes(path, fallbackData);
+                    return path;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Logger.Debug($"Failed to materialize fallback audio file: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    MediaTempFiles.TryDeleteNow(path);
+                    return null;
+                }
+            }
+
+            if (media.OpenPcmStream == null)
+            {
+                return null;
+            }
+
+            using var pcmStream = media.OpenPcmStream();
+            if (pcmStream == null)
+            {
+                return null;
+            }
+
+            var wavPath = MediaTempFiles.CreateUniquePath(tempDirectory, TempFilePrefix, ".wav");
+            try
+            {
+                bool hasData;
+                using (var fs = new FileStream(wavPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 65536))
+                {
+                    pcmStream.WriteToWavStream(fs, loopInfo: null, cancellationToken);
+                    hasData = fs.Length > 0;
+                }
+
+                if (hasData)
+                {
+                    return wavPath;
+                }
+
+                MediaTempFiles.TryDeleteNow(wavPath);
+                return null;
+            }
+            catch (OperationCanceledException)
+            {
+                MediaTempFiles.TryDeleteNow(wavPath);
+                throw;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                MediaTempFiles.TryDeleteNow(wavPath);
+                return null;
+            }
         }
 
         public void Dispose()
@@ -1448,7 +1710,8 @@ namespace AssetStudio.Avalonia.Services
                 if (durationMs > 0)
                 {
                     var currentMs = (long)Math.Max(0, backend.PositionSeconds * 1000.0);
-                    if (currentMs + PrematureEndToleranceMs < durationMs)
+                    var toleranceMs = ComputeEndToleranceMs(durationMs);
+                    if (currentMs + toleranceMs < durationMs)
                     {
                         _log?.Invoke($"Ignored premature audio end event at {currentMs} ms of {durationMs} ms.");
                         return;
@@ -1611,50 +1874,143 @@ namespace AssetStudio.Avalonia.Services
     /// </summary>
     internal sealed class PcmWaveAudioPreviewBackend : IAudioPreviewBackend
     {
+        private sealed class SharedPlayerOwnership
+        {
+            public long OwnerToken;
+        }
+
+        private static readonly ConditionalWeakTable<IPcmAudioPlayer, SharedPlayerOwnership> SharedPlayerOwners = new();
+        private static long _nextOwnerToken;
+
         private readonly IPcmAudioPlayer _player;
         private readonly SemaphoreSlim _loadGate;
+        private readonly SharedPlayerOwnership _ownerSlot;
+        private readonly long _ownerToken;
         private readonly MediaTimelineTracker _timeline = new();
         private long _durationMs;
         private volatile int _volume = 80;
-        private bool _hasStarted;
-        private bool _startPending;
-        private bool _disposed;
+        private volatile bool _hasStarted;
+        private volatile bool _startPending;
+        private volatile bool _ownsPlayer;
+        private volatile bool _disposed;
+        private volatile string? _lastPlaybackFailureMessage;
 
         public PcmWaveAudioPreviewBackend(IPcmAudioPlayer player, SemaphoreSlim loadGate)
         {
             _player = player ?? throw new ArgumentNullException(nameof(player));
             _loadGate = loadGate ?? throw new ArgumentNullException(nameof(loadGate));
+            _ownerSlot = SharedPlayerOwners.GetValue(_player, static _ => new SharedPlayerOwnership());
+            _ownerToken = Interlocked.Increment(ref _nextOwnerToken);
         }
 
         public string BackendName => string.IsNullOrEmpty(_player.BackendName) ? "Native PCM" : _player.BackendName;
-        public string PlaybackFailureMessage => "Failed to start PCM wave audio preview playback.";
+        public string PlaybackFailureMessage =>
+            !string.IsNullOrWhiteSpace(_lastPlaybackFailureMessage)
+                ? _lastPlaybackFailureMessage!
+                : "Failed to start PCM wave audio preview playback.";
         public bool CanSeek => true;
 
         public bool IsPlaying
         {
             get
             {
-                if (_player.IsPlaying)
+                var snapshot = GetStateSnapshot();
+                if (snapshot.IsPlaying)
                 {
                     _startPending = false;
                     return true;
                 }
 
-                return _startPending && !_player.IsPaused && !_player.IsCompleted;
+                return _startPending && !snapshot.IsPaused && !snapshot.IsCompleted;
             }
         }
 
-        public bool IsEnded =>
-            _hasStarted
-            && !_timeline.HasPendingSeek
-            && !IsPlaying
-            && (_player.IsCompleted
-                || (_durationMs > 0 && _player.GetPositionMs() >= _durationMs - AudioPlaybackService.PrematureEndToleranceMs));
+        public bool IsEnded
+        {
+            get
+            {
+                if (!_hasStarted || _timeline.HasPendingSeek)
+                {
+                    return false;
+                }
+
+                var snapshot = GetStateSnapshot();
+                if (snapshot.IsPaused)
+                {
+                    return false;
+                }
+
+                var isPlaying = ResolveIsPlaying(snapshot);
+                if (isPlaying)
+                {
+                    return false;
+                }
+
+                var durationMs = _durationMs > 0 ? _durationMs : snapshot.DurationMs;
+                return snapshot.IsCompleted
+                    || (durationMs > 0
+                        && snapshot.PositionMs > 0
+                        && snapshot.PositionMs + AudioPlaybackService.ComputeEndToleranceMs(durationMs) >= durationMs);
+            }
+        }
 
         public double PositionSeconds =>
-            _timeline.ResolvePolledPositionMs(_player.GetPositionMs(), Environment.TickCount64) / 1000.0;
+            _timeline.ResolvePolledPositionMs(GetStateSnapshot().PositionMs, Environment.TickCount64) / 1000.0;
 
         public double DurationSeconds => _durationMs / 1000.0;
+
+        internal AudioPlaybackSnapshot PollSnapshot(MediaTimelineTracker serviceTimeline, long fallbackDurationMs, long nowTickMs)
+        {
+            var snapshot = GetStateSnapshot();
+            var durationMs = fallbackDurationMs > 0
+                ? fallbackDurationMs
+                : (_durationMs > 0 ? _durationMs : snapshot.DurationMs);
+            if (durationMs > 0L && serviceTimeline.DurationMs != durationMs)
+            {
+                serviceTimeline.SetDurationMs(durationMs);
+            }
+
+            var effectivePosMs = _timeline.ResolvePolledPositionMs(snapshot.PositionMs, nowTickMs);
+            effectivePosMs = serviceTimeline.ResolvePolledPositionMs(effectivePosMs, nowTickMs);
+            var isPlaying = ResolveIsPlaying(snapshot);
+            var isEnded = _hasStarted
+                && !_timeline.HasPendingSeek
+                && !serviceTimeline.HasPendingSeek
+                && !snapshot.IsPaused
+                && !isPlaying
+                && (snapshot.IsCompleted
+                    || (durationMs > 0
+                        && snapshot.PositionMs > 0
+                        && snapshot.PositionMs + AudioPlaybackService.ComputeEndToleranceMs(durationMs) >= durationMs));
+
+            return new AudioPlaybackSnapshot(true, effectivePosMs, durationMs, isPlaying, isEnded);
+        }
+
+        private AudioPlaybackStateSnapshot GetStateSnapshot()
+        {
+            if (_player is IStreamingPcmAudioPlayer streamingPlayer)
+            {
+                return streamingPlayer.GetStateSnapshot();
+            }
+
+            return new AudioPlaybackStateSnapshot(
+                _player.IsPlaying,
+                _player.IsPaused,
+                _player.IsCompleted,
+                _player.GetPositionMs(),
+                _player.DurationMs);
+        }
+
+        private bool ResolveIsPlaying(AudioPlaybackStateSnapshot snapshot)
+        {
+            if (snapshot.IsPlaying)
+            {
+                _startPending = false;
+                return true;
+            }
+
+            return _startPending && !snapshot.IsPaused && !snapshot.IsCompleted;
+        }
 
         public event EventHandler? EndReached
         {
@@ -1665,6 +2021,7 @@ namespace AssetStudio.Avalonia.Services
         public async Task<bool> LoadAsync(AudioPreviewMedia media, CancellationToken cancellationToken)
         {
             var path = media.FilePath;
+            var openPcmStream = media.OpenPcmStream;
             var player = _player;
             var gate = _loadGate;
             var loaded = await Task.Run(async () =>
@@ -1673,7 +2030,106 @@ namespace AssetStudio.Avalonia.Services
                 try
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    return player.Load(path);
+                    if (_disposed)
+                    {
+                        return false;
+                    }
+
+                    if (openPcmStream != null && player is IStreamingPcmAudioPlayer streamingPlayer)
+                    {
+                        var pcmStream = openPcmStream();
+                        if (pcmStream != null)
+                        {
+                            if (cancellationToken.IsCancellationRequested || _disposed)
+                            {
+                                pcmStream.Dispose();
+                                cancellationToken.ThrowIfCancellationRequested();
+                                return false;
+                            }
+
+                            var streamLoaded = false;
+                            lock (_ownerSlot)
+                            {
+                                if (_disposed)
+                                {
+                                    pcmStream.Dispose();
+                                    return false;
+                                }
+
+                                _ownerSlot.OwnerToken = _ownerToken;
+                                _ownsPlayer = true;
+                                try
+                                {
+                                    streamLoaded = streamingPlayer.LoadStream(pcmStream);
+                                }
+                                catch
+                                {
+                                    if (_ownerSlot.OwnerToken == _ownerToken)
+                                    {
+                                        _ownerSlot.OwnerToken = 0;
+                                    }
+                                    _ownsPlayer = false;
+                                    DisposeStreamQuietly(pcmStream);
+                                    throw;
+                                }
+
+                                if (!streamLoaded)
+                                {
+                                    if (_ownerSlot.OwnerToken == _ownerToken)
+                                    {
+                                        _ownerSlot.OwnerToken = 0;
+                                    }
+                                    _ownsPlayer = false;
+                                }
+                            }
+
+                            if (streamLoaded)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                    {
+                        return false;
+                    }
+
+                    lock (_ownerSlot)
+                    {
+                        if (_disposed)
+                        {
+                            return false;
+                        }
+
+                        _ownerSlot.OwnerToken = _ownerToken;
+                        _ownsPlayer = true;
+                        var fileLoaded = false;
+                        try
+                        {
+                            fileLoaded = player.Load(path);
+                        }
+                        catch
+                        {
+                            if (_ownerSlot.OwnerToken == _ownerToken)
+                            {
+                                _ownerSlot.OwnerToken = 0;
+                            }
+                            _ownsPlayer = false;
+                            throw;
+                        }
+
+                        if (!fileLoaded)
+                        {
+                            if (_ownerSlot.OwnerToken == _ownerToken)
+                            {
+                                _ownerSlot.OwnerToken = 0;
+                            }
+                            _ownsPlayer = false;
+                        }
+
+                        return fileLoaded;
+                    }
                 }
                 finally
                 {
@@ -1697,6 +2153,37 @@ namespace AssetStudio.Avalonia.Services
 
         public Task<bool> PlayFromStartAsync(CancellationToken cancellationToken)
         {
+            if (_disposed || cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromResult(false);
+            }
+
+            if (_player is IStreamingPcmAudioPlayer streamingPlayer)
+            {
+                return Task.Run(() =>
+                {
+                    if (_disposed || cancellationToken.IsCancellationRequested)
+                    {
+                        return false;
+                    }
+
+                    _lastPlaybackFailureMessage = null;
+                    _player.SetVolume(_volume);
+                    _timeline.OnMediaOpened(_durationMs);
+                    _startPending = true;
+                    _hasStarted = true;
+                    if (streamingPlayer.TryPlay(0, out var startError))
+                    {
+                        return true;
+                    }
+
+                    _hasStarted = false;
+                    _startPending = false;
+                    _lastPlaybackFailureMessage = startError;
+                    return false;
+                }, cancellationToken);
+            }
+
             Restart();
             return Task.FromResult(true);
         }
@@ -1737,12 +2224,13 @@ namespace AssetStudio.Avalonia.Services
         {
             var rawMs = double.IsFinite(seconds) && seconds > 0.0 ? (long)Math.Round(seconds * 1000.0) : 0L;
             var targetMs = _durationMs > 0L ? Math.Clamp(rawMs, 0L, _durationMs) : Math.Max(0L, rawMs);
-            var wasPlayingOrPaused = _player.IsPlaying || _player.IsPaused || _startPending;
+            var snapshot = GetStateSnapshot();
+            var wasPlaying = snapshot.IsPlaying || _startPending;
 
             var seekGen = _timeline.BeginSeek(targetMs);
             try
             {
-                if (wasPlayingOrPaused)
+                if (wasPlaying)
                 {
                     _startPending = true;
                 }
@@ -1775,11 +2263,41 @@ namespace AssetStudio.Avalonia.Services
             _timeline.Reset(0L);
             try
             {
-                _player.Stop();
+                lock (_ownerSlot)
+                {
+                    if (!_ownsPlayer || _ownerSlot.OwnerToken != _ownerToken)
+                    {
+                        _ownsPlayer = false;
+                        return;
+                    }
+
+                    _ownerSlot.OwnerToken = 0;
+                    _ownsPlayer = false;
+                    if (_player is IStreamingPcmAudioPlayer streamingPlayer)
+                    {
+                        streamingPlayer.ReleaseMedia();
+                    }
+                    else
+                    {
+                        _player.Stop();
+                    }
+                }
             }
             catch (Exception ex)
             {
                 Logger.Warning($"Audio player stop faulted: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+
+        private static void DisposeStreamQuietly(IAudioPcmStream pcmStream)
+        {
+            try
+            {
+                pcmStream.Dispose();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger.Debug($"Failed to dispose audio PCM stream: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
     }
@@ -1819,13 +2337,19 @@ namespace AssetStudio.Avalonia.Services
         private readonly Func<FFmpegMediaPlayer?> _createPlayer;
         private readonly AudioPreviewClock _clock = new();
         private readonly object _cleanupGate = new();
+        private readonly object _syncLock = new();
         private volatile PlayerHandle? _handle;
         private string? _path;
         private long _durationMs;
         private volatile int _volume = 80;
         private int _pendingReleases;
         private Action? _finalCleanup;
-        private bool _hasStarted;
+        private volatile bool _hasStarted;
+        private volatile bool _startPending;
+        private volatile bool _isPaused;
+        private double _seekBaseMs;
+        private double _audioOriginSeconds;
+        private bool _hasAudioOrigin;
         private volatile bool _disposed;
 
         public FFmpegAudioPreviewBackend(Func<FFmpegMediaPlayer?> createPlayer)
@@ -1842,7 +2366,18 @@ namespace AssetStudio.Avalonia.Services
             get
             {
                 var player = _handle?.Player;
-                return player != null && (_clock.IsRunning || player.IsPlaying);
+                if (player == null || _isPaused)
+                {
+                    return false;
+                }
+
+                if (player.IsPlaying)
+                {
+                    _startPending = false;
+                    return true;
+                }
+
+                return _clock.IsRunning || _startPending;
             }
         }
 
@@ -1850,28 +2385,56 @@ namespace AssetStudio.Avalonia.Services
         {
             get
             {
+                if (_isPaused || !_hasStarted || _clock.HasPendingSeek)
+                {
+                    return false;
+                }
+
                 var player = _handle?.Player;
-                return _hasStarted
-                    && !_clock.HasPendingSeek
-                    && player != null
-                    && !player.IsPlaying
-                    && _durationMs > 0
-                    && _clock.PositionMs + AudioPlaybackService.PrematureEndToleranceMs >= _durationMs;
+                if (player == null)
+                {
+                    return false;
+                }
+
+                if (player.IsPlaying)
+                {
+                    _startPending = false;
+                    return false;
+                }
+
+                var durationMs = Interlocked.Read(ref _durationMs);
+                var positionMs = GetCurrentPositionMs();
+                if (_startPending && positionMs <= 0)
+                {
+                    return false;
+                }
+
+                return durationMs > 0
+                    && positionMs > 0
+                    && positionMs + AudioPlaybackService.ComputeEndToleranceMs(durationMs) >= durationMs;
             }
         }
 
-        public double PositionSeconds => _clock.PositionMs / 1000.0;
+        public double PositionSeconds => GetCurrentPositionMs() / 1000.0;
 
-        public double DurationSeconds => _durationMs / 1000.0;
+        public double DurationSeconds => Interlocked.Read(ref _durationMs) / 1000.0;
 
         public event EventHandler? EndReached;
 
         public Task<bool> LoadAsync(AudioPreviewMedia media, CancellationToken cancellationToken)
         {
             _path = media.FilePath;
-            _durationMs = media.DurationMs;
-            _clock.SetDuration(_durationMs);
-            _hasStarted = false;
+            Interlocked.Exchange(ref _durationMs, media.DurationMs);
+            _clock.SetDuration(media.DurationMs);
+            lock (_syncLock)
+            {
+                _hasStarted = false;
+                _startPending = false;
+                _isPaused = false;
+                _seekBaseMs = 0.0;
+                _audioOriginSeconds = 0.0;
+                _hasAudioOrigin = false;
+            }
             return OpenNewPlayerAsync(cancellationToken);
         }
 
@@ -1888,7 +2451,15 @@ namespace AssetStudio.Avalonia.Services
                 return false;
             }
 
-            _hasStarted = true;
+            lock (_syncLock)
+            {
+                _hasStarted = true;
+                _startPending = true;
+                _isPaused = false;
+                _seekBaseMs = 0.0;
+                _audioOriginSeconds = 0.0;
+                _hasAudioOrigin = true;
+            }
             _clock.Start(0);
             player.Play();
             return true;
@@ -1902,7 +2473,14 @@ namespace AssetStudio.Avalonia.Services
                 return;
             }
 
-            _hasStarted = true;
+            var hasAudioTime = TryGetAudioPlaybackSeconds(player, out var resumeAudioSeconds);
+            lock (_syncLock)
+            {
+                _hasStarted = true;
+                _isPaused = false;
+                _audioOriginSeconds = hasAudioTime ? resumeAudioSeconds : 0.0;
+                _hasAudioOrigin = hasAudioTime;
+            }
             TrySetVolume(player, _volume);
             _clock.Start();
             player.Play();
@@ -1916,13 +2494,30 @@ namespace AssetStudio.Avalonia.Services
                 return;
             }
 
+            var syncedMs = GetCurrentPositionMs();
+            var hasAudioTime = TryGetAudioPlaybackSeconds(player, out var pauseAudioSeconds);
+            lock (_syncLock)
+            {
+                _isPaused = true;
+                _seekBaseMs = syncedMs;
+                _audioOriginSeconds = hasAudioTime ? pauseAudioSeconds : 0.0;
+                _hasAudioOrigin = hasAudioTime;
+            }
             player.Pause();
+            _clock.SetPosition(syncedMs);
             _clock.Pause();
         }
 
         public void Stop()
         {
-            _hasStarted = false;
+            lock (_syncLock)
+            {
+                _hasStarted = false;
+                _isPaused = false;
+                _seekBaseMs = 0.0;
+                _audioOriginSeconds = 0.0;
+                _hasAudioOrigin = false;
+            }
             VideoPreviewService.SafeStopPlayer(_handle?.Player);
             _clock.Reset();
         }
@@ -1946,7 +2541,14 @@ namespace AssetStudio.Avalonia.Services
             }
 
             TrySetVolume(player, _volume);
-            _hasStarted = true;
+            lock (_syncLock)
+            {
+                _hasStarted = true;
+                _isPaused = false;
+                _seekBaseMs = 0.0;
+                _audioOriginSeconds = 0.0;
+                _hasAudioOrigin = true;
+            }
             _clock.Start(0);
             player.Play();
         }
@@ -1954,23 +2556,98 @@ namespace AssetStudio.Avalonia.Services
         public void Seek(double seconds)
         {
             var player = _handle?.Player;
-            if (player == null || _durationMs <= 0)
+            var durationMs = Interlocked.Read(ref _durationMs);
+            if (player == null || durationMs <= 0)
             {
                 return;
             }
 
-            var rawMs = double.IsFinite(seconds) && seconds > 0.0 ? (long)Math.Round(seconds * 1000.0) : 0L;
-            var positionMs = Math.Clamp(rawMs, 0L, _durationMs);
+            var rawMs = double.IsFinite(seconds) && seconds > 0.0 ? seconds * 1000.0 : 0.0;
+            var clampedMs = Math.Clamp(rawMs, 0.0, durationMs);
+            var positionMs = (long)Math.Round(clampedMs);
+            var seekRatio = Math.Clamp(clampedMs / durationMs, 0.0, 1.0);
             var seekGen = _clock.BeginSeek(positionMs);
             try
             {
+                lock (_syncLock)
+                {
+                    _seekBaseMs = clampedMs;
+                }
                 _clock.SetPosition(positionMs);
-                VideoPreviewService.SafeSeekPlayer(player, (float)(positionMs / (double)_durationMs));
+                VideoPreviewService.SafeSeekPlayer(player, (float)seekRatio);
+                var hasOrigin = TryGetAudioPlaybackSeconds(player, out var originSec);
+                lock (_syncLock)
+                {
+                    _audioOriginSeconds = hasOrigin ? originSec : 0.0;
+                    _hasAudioOrigin = hasOrigin;
+                }
             }
             finally
             {
                 _clock.MarkSeekBarrierReached(seekGen, Environment.TickCount64);
             }
+        }
+
+        private long GetCurrentPositionMs()
+        {
+            if (_isPaused || !_hasStarted || _clock.HasPendingSeek)
+            {
+                return _clock.PositionMs;
+            }
+
+            var player = _handle?.Player;
+            var durationMs = Interlocked.Read(ref _durationMs);
+            if (player != null && TryGetAudioPlaybackSeconds(player, out var audioSeconds) && audioSeconds > 0.0)
+            {
+                double seekBaseMs;
+                double elapsedMs;
+                lock (_syncLock)
+                {
+                    if (!_hasAudioOrigin || audioSeconds < _audioOriginSeconds)
+                    {
+                        _audioOriginSeconds = 0.0;
+                        _hasAudioOrigin = true;
+                    }
+
+                    seekBaseMs = _seekBaseMs;
+                    elapsedMs = (audioSeconds - _audioOriginSeconds) * 1000.0;
+                }
+
+                if (double.IsFinite(elapsedMs) && elapsedMs >= 0.0)
+                {
+                    var syncedMs = seekBaseMs + elapsedMs;
+                    var rounded = (long)Math.Round(durationMs > 0 ? Math.Clamp(syncedMs, 0.0, durationMs) : Math.Max(0.0, syncedMs));
+                    return rounded;
+                }
+            }
+
+            return _clock.PositionMs;
+        }
+
+        private static bool TryGetAudioPlaybackSeconds(FFmpegMediaPlayer player, out double seconds)
+        {
+            seconds = 0.0;
+            var audioPlayer = player.AudioPlayer;
+            if (audioPlayer == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                var value = audioPlayer.GetPlaybackTime();
+                if (double.IsFinite(value) && value >= 0.0)
+                {
+                    seconds = value;
+                    return true;
+                }
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger.Debug($"Audio player playback time query failed: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+
+            return false;
         }
 
         public void SetVolume(int volume)

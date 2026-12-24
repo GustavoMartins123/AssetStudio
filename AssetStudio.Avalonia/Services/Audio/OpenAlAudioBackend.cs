@@ -1,7 +1,11 @@
+#nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
+using AssetStudio.Multimedia;
 using FFmpegVideoPlayer.Core;
 using OpenTK.Audio.OpenAL;
 
@@ -83,11 +87,9 @@ namespace AssetStudio.Avalonia.Services.Audio
                 Add(Path.Combine(frameworksDir, "libopenal.dylib"));
             }
 
-            // Stock macOS system framework (present in dyld shared cache on Intel and Apple Silicon).
             Add(MacOsSystemFramework);
             Add("/System/Library/Frameworks/OpenAL.framework/Versions/A/OpenAL");
 
-            // Homebrew OpenAL-Soft fallbacks (Apple Silicon /opt/homebrew and Intel /usr/local).
             Add("/opt/homebrew/opt/openal-soft/lib/libopenal.1.dylib");
             Add("/opt/homebrew/opt/openal-soft/lib/libopenal.dylib");
             Add("/opt/homebrew/lib/libopenal.1.dylib");
@@ -97,7 +99,6 @@ namespace AssetStudio.Avalonia.Services.Audio
             Add("/usr/local/lib/libopenal.1.dylib");
             Add("/usr/local/lib/libopenal.dylib");
 
-            // Default dyld search path fallback.
             Add("libopenal.1.dylib");
             Add("libopenal.dylib");
 
@@ -164,11 +165,11 @@ namespace AssetStudio.Avalonia.Services.Audio
                 string? vendor = null;
                 string? renderer = null;
                 string? version = null;
-                try { deviceSpec = ALC.GetString(_device, AlcGetString.DeviceSpecifier); } catch { }
-                try { vendor = AL.Get(ALGetString.Vendor); } catch { }
-                try { renderer = AL.Get(ALGetString.Renderer); } catch { }
-                try { version = AL.Get(ALGetString.Version); } catch { }
-                try { _ = AL.GetError(); } catch { }
+                try { deviceSpec = ALC.GetString(_device, AlcGetString.DeviceSpecifier); } catch (Exception) { deviceSpec = null; }
+                try { vendor = AL.Get(ALGetString.Vendor); } catch (Exception) { vendor = null; }
+                try { renderer = AL.Get(ALGetString.Renderer); } catch (Exception) { renderer = null; }
+                try { version = AL.Get(ALGetString.Version); } catch (Exception) { version = null; }
+                try { _ = AL.GetError(); } catch (Exception) { /* diagnostic probe cleanup */ }
                 return new OpenAlDiagnostics(_resolvedLibraryPath, deviceSpec, vendor, renderer, version);
             }
         }
@@ -207,7 +208,7 @@ namespace AssetStudio.Avalonia.Services.Audio
                     var context = ALC.CreateContext(device, (int[]?)null);
                     if (context == ALContext.Null)
                     {
-                        try { ALC.CloseDevice(device); } catch { }
+                        try { ALC.CloseDevice(device); } catch (Exception) { /* best-effort device close */ }
                         lease = null;
                         error = "OpenAL could not create an audio context.";
                         return false;
@@ -215,15 +216,14 @@ namespace AssetStudio.Avalonia.Services.Audio
 
                     if (!ALC.MakeContextCurrent(context))
                     {
-                        try { ALC.DestroyContext(context); } catch { }
-                        try { ALC.CloseDevice(device); } catch { }
+                        try { ALC.DestroyContext(context); } catch (Exception) { /* best-effort context destroy */ }
+                        try { ALC.CloseDevice(device); } catch (Exception) { /* best-effort device close */ }
                         lease = null;
                         error = "OpenAL could not activate its audio context.";
                         return false;
                     }
 
-                    // Clear any initial error state.
-                    try { _ = AL.GetError(); } catch { }
+                    try { _ = AL.GetError(); } catch (Exception) { /* clear initial AL error state */ }
 
                     _device = device;
                     _context = context;
@@ -306,16 +306,19 @@ namespace AssetStudio.Avalonia.Services.Audio
                         ALC.MakeContextCurrent(ALContext.Null);
                     }
                 }
-                catch { }
+                catch (Exception)
+                {
+                    // Best-effort context detach during release.
+                }
 
                 if (context != ALContext.Null)
                 {
-                    try { ALC.DestroyContext(context); } catch { }
+                    try { ALC.DestroyContext(context); } catch (Exception) { /* best-effort context destroy */ }
                 }
 
-                if (device != ALDevice.Null)
+                if (device != ALContext.Null)
                 {
-                    try { ALC.CloseDevice(device); } catch { }
+                    try { ALC.CloseDevice(device); } catch (Exception) { /* best-effort device close */ }
                 }
             }
         }
@@ -335,7 +338,7 @@ namespace AssetStudio.Avalonia.Services.Audio
 
         public void Dispose()
         {
-            if (System.Threading.Interlocked.Exchange(ref _disposed, 1) == 0)
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
                 OpenAlContextManager.ReleaseLease();
             }
@@ -343,24 +346,44 @@ namespace AssetStudio.Avalonia.Services.Audio
     }
 
     /// <summary>
-    /// Native cross-platform OpenAL static PCM WAV player (zero background thread, hardware/OpenAL-Soft
-    /// mixed gain, exact <c>AL_BYTE_OFFSET</c> seek and position reporting).
-    /// Works on Linux (<c>libopenal.so.1</c>), macOS (<c>OpenAL.framework</c>), and Windows (<c>openal32.dll</c>).
+    /// Native cross-platform OpenAL PCM WAV player supporting both zero-retention static buffers
+    /// for in-memory clips and a 6-buffer circular streaming ring for <see cref="IAudioPcmStream"/> sources.
     /// </summary>
-    public sealed class OpenAlPcmAudioPlayer : IPcmAudioPlayer
+    public sealed class OpenAlPcmAudioPlayer : IStreamingPcmAudioPlayer
     {
+        private const int StreamingBufferCount = 6;
+        private const int StreamingChunkMs = 40;
+        private const int StreamingRefillWaitMs = 20;
+
+        private readonly record struct QueuedStreamBuffer(int BufferId, long FrameCount);
+
         private readonly object _lock = new();
+        private readonly object _streamIoLock = new();
         private readonly OpenAlContextLease _lease;
+        private readonly Queue<QueuedStreamBuffer> _queuedStreamBuffers = new();
+        private readonly Stack<int> _streamFreeBuffers = new();
+
         private int _source;
         private int _buffer;
         private PcmWaveFormat _format;
-        private byte[] _pcmData = Array.Empty<byte>();
+        private long _staticByteLength;
+        private IAudioPcmStream? _pcmStream;
+        private int _streamSourceChannels;
+        private long _streamTotalFrames;
         private long _durationMs;
         private int _volume = 80;
         private long _anchorByte;
+        private long _anchorFrame;
+        private long _completedFrames;
         private bool _hasStarted;
         private bool _isPaused;
         private bool _isCompleted;
+        private bool _eofReached;
+        private bool _hasPendingSeek;
+        private long _pendingSeekFrame;
+        private int _mediaGeneration;
+        private int _feederSerial;
+        private Thread? _feederThread;
         private bool _disposed;
 
         private OpenAlPcmAudioPlayer(OpenAlContextLease lease, int source)
@@ -390,6 +413,7 @@ namespace AssetStudio.Avalonia.Services.Audio
                         {
                             AL.DeleteSource(sid);
                         }
+
                         return 0;
                     }
 
@@ -423,50 +447,20 @@ namespace AssetStudio.Avalonia.Services.Audio
             get { lock (_lock) { return _durationMs; } }
         }
 
-        public bool IsPlaying
-        {
-            get
-            {
-                lock (_lock)
-                {
-                    RefreshStateLocked();
-                    return _hasStarted && !_isPaused && !_isCompleted;
-                }
-            }
-        }
+        public bool IsPlaying => GetStateSnapshot().IsPlaying;
 
-        public bool IsPaused
-        {
-            get
-            {
-                lock (_lock)
-                {
-                    RefreshStateLocked();
-                    return _isPaused;
-                }
-            }
-        }
+        public bool IsPaused => GetStateSnapshot().IsPaused;
 
-        public bool IsCompleted
-        {
-            get
-            {
-                lock (_lock)
-                {
-                    RefreshStateLocked();
-                    return _isCompleted;
-                }
-            }
-        }
+        public bool IsCompleted => GetStateSnapshot().IsCompleted;
 
         public bool Load(string path)
         {
-            if (!PcmWaveReader.TryRead(path, out var waveData) || waveData == null)
+            if (!PcmWaveReader.TryOpenFile(path, out var pcmStream, out _) || pcmStream == null)
             {
                 return false;
             }
 
-            return Load(waveData);
+            return LoadStream(pcmStream);
         }
 
         public bool Load(PcmWaveData waveData)
@@ -482,6 +476,8 @@ namespace AssetStudio.Avalonia.Services.Audio
                 return false;
             }
 
+            Thread? priorFeeder;
+            IAudioPcmStream? priorStream;
             lock (_lock)
             {
                 if (_disposed || _source == 0)
@@ -489,77 +485,88 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return false;
                 }
 
-                var oldBuffer = _buffer;
-                var loadOutcome = OpenAlContextManager.Execute(() =>
+                priorFeeder = CancelFeederLocked();
+                priorStream = DetachStreamLocked();
+                _mediaGeneration++;
+                _hasStarted = false;
+                _isPaused = false;
+                _isCompleted = false;
+                _eofReached = false;
+                _hasPendingSeek = false;
+            }
+
+            JoinThread(priorFeeder);
+            DisposeStreamSafely(priorStream);
+
+            lock (_lock)
+            {
+                if (_disposed || _source == 0)
                 {
+                    return false;
+                }
+
+                var alignedLength = waveData.Format.AlignByteCount(waveData.PcmBytes.Length);
+                if (alignedLength <= 0)
+                {
+                    return false;
+                }
+
+                var loaded = OpenAlContextManager.Execute(() =>
+                {
+                    _ = AL.GetError();
+                    AL.SourceStop(_source);
+                    DeleteStreamingBuffersLocked();
+
+                    // Detach and delete the previous static buffer before allocating/uploading the new one
+                    // to avoid holding multiple full-clip native copies simultaneously.
+                    AL.Source(_source, ALSourcei.Buffer, 0);
+                    if (_buffer != 0)
+                    {
+                        try { AL.DeleteBuffer(_buffer); } catch (Exception) { /* best-effort buffer delete */ }
+                        _buffer = 0;
+                    }
+
                     _ = AL.GetError();
                     var newBuffer = AL.GenBuffer();
                     if (newBuffer == 0)
                     {
-                        return 0;
+                        return false;
                     }
 
-                    AL.BufferData(newBuffer, alFormat.Value, (ReadOnlySpan<byte>)waveData.PcmBytes, waveData.Format.SampleRate);
+                    AL.BufferData(newBuffer, alFormat.Value, (ReadOnlySpan<byte>)waveData.PcmBytes.AsSpan(0, alignedLength), waveData.Format.SampleRate);
                     if (AL.GetError() != ALError.NoError)
                     {
                         AL.DeleteBuffer(newBuffer);
-                        return 0;
+                        return false;
                     }
 
-                    AL.SourceStop(_source);
-                    AL.Source(_source, ALSourcei.Buffer, 0);
                     AL.Source(_source, ALSourcei.Buffer, newBuffer);
                     AL.Source(_source, ALSourcef.Gain, _volume / 100f);
                     if (AL.GetError() != ALError.NoError)
                     {
                         AL.Source(_source, ALSourcei.Buffer, 0);
                         AL.DeleteBuffer(newBuffer);
-                        if (oldBuffer != 0)
-                        {
-                            AL.Source(_source, ALSourcei.Buffer, oldBuffer);
-                            if (AL.GetError() == ALError.NoError)
-                            {
-                                return 0;
-                            }
-
-                            AL.Source(_source, ALSourcei.Buffer, 0);
-                            AL.DeleteBuffer(oldBuffer);
-                            _buffer = 0;
-                            return -1;
-                        }
-
-                        return -1;
-                    }
-
-                    if (oldBuffer != 0)
-                    {
-                        AL.DeleteBuffer(oldBuffer);
+                        return false;
                     }
 
                     _buffer = newBuffer;
-                    return 1;
+                    return true;
                 });
 
-                if (loadOutcome != 1)
+                if (!loaded)
                 {
-                    if (loadOutcome < 0)
-                    {
-                        _format = default;
-                        _pcmData = Array.Empty<byte>();
-                        _durationMs = 0;
-                        _anchorByte = 0;
-                        _hasStarted = false;
-                        _isPaused = false;
-                        _isCompleted = false;
-                    }
-
+                    ClearMetadataLocked();
                     return false;
                 }
 
                 _format = waveData.Format;
-                _pcmData = waveData.PcmBytes;
+                _staticByteLength = alignedLength;
+                _streamTotalFrames = 0;
+                _streamSourceChannels = 0;
                 _durationMs = waveData.DurationMs;
                 _anchorByte = 0;
+                _anchorFrame = 0;
+                _completedFrames = 0;
                 _hasStarted = false;
                 _isPaused = false;
                 _isCompleted = false;
@@ -567,23 +574,330 @@ namespace AssetStudio.Avalonia.Services.Audio
             }
         }
 
-        public void Play(long positionMs = 0)
+        public bool LoadStream(IAudioPcmStream pcmStream)
+        {
+            if (pcmStream == null)
+            {
+                return false;
+            }
+
+            if (pcmStream.SampleRate <= 0 || pcmStream.Channels <= 0 || pcmStream.TotalFrames <= 0)
+            {
+                DisposeStreamQuietly(pcmStream);
+                return false;
+            }
+
+            var outputChannels = pcmStream.Channels == 1 ? 1 : 2;
+            var format = new PcmWaveFormat(pcmStream.SampleRate, outputChannels, 16);
+            if (!format.IsValid || MapFormat(format) == null)
+            {
+                DisposeStreamQuietly(pcmStream);
+                return false;
+            }
+
+            Thread? priorFeeder;
+            IAudioPcmStream? priorStream = null;
+            bool sameInstance;
+            lock (_lock)
+            {
+                if (_disposed || _source == 0)
+                {
+                    DisposeStreamQuietly(pcmStream);
+                    return false;
+                }
+
+                sameInstance = ReferenceEquals(_pcmStream, pcmStream);
+                priorFeeder = CancelFeederLocked();
+                if (!sameInstance)
+                {
+                    priorStream = DetachStreamLocked();
+                }
+
+                _mediaGeneration++;
+                _hasStarted = false;
+                _isPaused = false;
+                _isCompleted = false;
+                _eofReached = false;
+                _hasPendingSeek = false;
+            }
+
+            JoinThread(priorFeeder);
+            if (!sameInstance)
+            {
+                DisposeStreamSafely(priorStream);
+            }
+
+            lock (_lock)
+            {
+                if (_disposed || _source == 0)
+                {
+                    DisposeStreamSafely(pcmStream);
+                    return false;
+                }
+
+                OpenAlContextManager.Execute(() =>
+                {
+                    _ = AL.GetError();
+                    AL.SourceStop(_source);
+                    DeleteStreamingBuffersLocked();
+                    AL.Source(_source, ALSourcei.Buffer, 0);
+                    if (_buffer != 0)
+                    {
+                        try { AL.DeleteBuffer(_buffer); } catch (Exception) { /* best-effort buffer delete */ }
+                        _buffer = 0;
+                    }
+
+                    _ = AL.GetError();
+                });
+
+                _format = format;
+                _staticByteLength = 0;
+                _pcmStream = pcmStream;
+                _streamSourceChannels = pcmStream.Channels;
+                _streamTotalFrames = pcmStream.TotalFrames;
+                _durationMs = PcmWaveFormat.FramesToMilliseconds(pcmStream.TotalFrames, pcmStream.SampleRate);
+                _anchorByte = 0;
+                _anchorFrame = 0;
+                _completedFrames = 0;
+                _eofReached = false;
+                _hasPendingSeek = false;
+                _hasStarted = false;
+                _isPaused = false;
+                _isCompleted = false;
+                return true;
+            }
+        }
+
+        public void ReleaseMedia()
+        {
+            Thread? priorFeeder;
+            IAudioPcmStream? priorStream;
+            lock (_lock)
+            {
+                priorFeeder = CancelFeederLocked();
+                priorStream = DetachStreamLocked();
+                _mediaGeneration++;
+                ClearMetadataLocked();
+
+                if (!_disposed && _source != 0)
+                {
+                    OpenAlContextManager.Execute(() =>
+                    {
+                        try { AL.SourceStop(_source); } catch (Exception) { /* best-effort source stop */ }
+                        DeleteStreamingBuffersLocked();
+                        try { AL.Source(_source, ALSourcei.Buffer, 0); } catch (Exception) { /* best-effort buffer detach */ }
+                        if (_buffer != 0)
+                        {
+                            try { AL.DeleteBuffer(_buffer); } catch (Exception) { /* best-effort buffer delete */ }
+                            _buffer = 0;
+                        }
+
+                        try { _ = AL.GetError(); } catch (Exception) { /* clear AL error state */ }
+                    });
+                }
+            }
+
+            JoinThread(priorFeeder);
+            DisposeStreamSafely(priorStream);
+        }
+
+        AudioPlaybackStateSnapshot IStreamingPcmAudioPlayer.GetStateSnapshot() => GetStateSnapshot();
+
+        internal AudioPlaybackStateSnapshot GetStateSnapshot()
         {
             lock (_lock)
             {
-                if (_disposed || _source == 0 || _buffer == 0 || _pcmData.Length == 0)
+                if (_disposed || _format.ByteRate <= 0)
+                {
+                    return new AudioPlaybackStateSnapshot(false, false, false, 0, _disposed ? 0 : _durationMs);
+                }
+
+                if (_pcmStream != null && _streamTotalFrames > 0)
+                {
+                    long currentFrame = _anchorFrame;
+                    if (_hasStarted && !_isPaused && !_isCompleted && _source != 0)
+                    {
+                        currentFrame = OpenAlContextManager.Execute(() =>
+                        {
+                            RefreshStreamingStateLocked();
+                            if (_isCompleted)
+                            {
+                                return _streamTotalFrames;
+                            }
+
+                            var state = (ALSourceState)AL.GetSource(_source, ALGetSourcei.SourceState);
+                            var sampleOffset = state is ALSourceState.Playing or ALSourceState.Paused
+                                ? Math.Max(0, AL.GetSource(_source, ALGetSourcei.SampleOffset))
+                                : 0;
+                            var observed = _queuedStreamBuffers.Count > 0
+                                ? Math.Clamp(_completedFrames + sampleOffset, 0, _streamTotalFrames)
+                                : _anchorFrame;
+                            _anchorFrame = observed;
+                            return observed;
+                        }, fallback: _anchorFrame);
+                    }
+                    else if (_isCompleted)
+                    {
+                        currentFrame = _streamTotalFrames;
+                    }
+
+                    var posMs = _isCompleted
+                        ? _durationMs
+                        : PcmWaveFormat.FramesToMilliseconds(Math.Clamp(currentFrame, 0, _streamTotalFrames), _format.SampleRate);
+                    return new AudioPlaybackStateSnapshot(
+                        _hasStarted && !_isPaused && !_isCompleted,
+                        _isPaused,
+                        _isCompleted,
+                        posMs,
+                        _durationMs);
+                }
+
+                if (_staticByteLength <= 0)
+                {
+                    return new AudioPlaybackStateSnapshot(false, false, false, 0, _durationMs);
+                }
+
+                long bytePos = _anchorByte;
+                if (_hasStarted && !_isPaused && !_isCompleted && _source != 0)
+                {
+                    bytePos = OpenAlContextManager.Execute(() =>
+                    {
+                        var state = (ALSourceState)AL.GetSource(_source, ALGetSourcei.SourceState);
+                        if (state == ALSourceState.Stopped)
+                        {
+                            _isCompleted = true;
+                            _hasStarted = false;
+                            _isPaused = false;
+                            _anchorByte = _staticByteLength;
+                            return _staticByteLength;
+                        }
+
+                        var liveOffset = AL.GetSource(_source, ALGetSourcei.ByteOffset);
+                        if (liveOffset >= 0)
+                        {
+                            var clamped = Math.Clamp(liveOffset, 0, _staticByteLength);
+                            _anchorByte = clamped;
+                            return clamped;
+                        }
+
+                        return _anchorByte;
+                    }, fallback: _anchorByte);
+                }
+                else if (_isCompleted)
+                {
+                    bytePos = _staticByteLength;
+                }
+
+                var staticPosMs = _isCompleted
+                    ? _durationMs
+                    : _format.BytesToMilliseconds(Math.Clamp(bytePos, 0, _staticByteLength));
+                return new AudioPlaybackStateSnapshot(
+                    _hasStarted && !_isPaused && !_isCompleted,
+                    _isPaused,
+                    _isCompleted,
+                    staticPosMs,
+                    _durationMs);
+            }
+        }
+
+        public void Play(long positionMs = 0)
+        {
+            Thread? priorFeeder = null;
+            IAudioPcmStream? streamToPlay = null;
+            int streamChannels = 0;
+            PcmWaveFormat streamFormat = default;
+            int serial = 0;
+            int mediaGen = 0;
+            long startFrame = 0;
+            bool isStreaming = false;
+
+            lock (_lock)
+            {
+                if (_disposed || _source == 0)
                 {
                     return;
                 }
 
-                var alignedByte = (int)Math.Min(
-                    _format.MillisecondsToAlignedByteOffset(positionMs, _pcmData.Length),
-                    int.MaxValue);
-
-                if (alignedByte >= _pcmData.Length)
+                if (_pcmStream != null && _streamTotalFrames > 0)
                 {
-                    OpenAlContextManager.Execute(() => AL.SourceStop(_source));
-                    _anchorByte = _pcmData.Length;
+                    isStreaming = true;
+                    priorFeeder = CancelFeederLocked();
+                    streamToPlay = _pcmStream;
+                    streamChannels = _streamSourceChannels;
+                    streamFormat = _format;
+                    serial = _feederSerial;
+                    mediaGen = _mediaGeneration;
+                    startFrame = PcmWaveFormat.MillisecondsToFrameIndex(positionMs, streamFormat.SampleRate, _streamTotalFrames);
+                }
+                else
+                {
+                    if (_buffer == 0 || _staticByteLength <= 0)
+                    {
+                        return;
+                    }
+
+                    var alignedByte = (int)Math.Min(
+                        _format.MillisecondsToAlignedByteOffset(positionMs, _staticByteLength),
+                        int.MaxValue);
+
+                    if (alignedByte >= _staticByteLength)
+                    {
+                        OpenAlContextManager.Execute(() => AL.SourceStop(_source));
+                        _anchorByte = _staticByteLength;
+                        _hasStarted = false;
+                        _isPaused = false;
+                        _isCompleted = true;
+                        return;
+                    }
+
+                    OpenAlContextManager.Execute(() =>
+                    {
+                        AL.SourceStop(_source);
+                        AL.Source(_source, ALSourcef.Gain, _volume / 100f);
+                        AL.Source(_source, ALSourcei.ByteOffset, alignedByte);
+                        AL.SourcePlay(_source);
+                        if (alignedByte > 0)
+                        {
+                            var observed = AL.GetSource(_source, ALGetSourcei.ByteOffset);
+                            if (observed == 0)
+                            {
+                                AL.Source(_source, ALSourcei.ByteOffset, alignedByte);
+                            }
+                        }
+                    });
+
+                    _anchorByte = alignedByte;
+                    _hasStarted = true;
+                    _isPaused = false;
+                    _isCompleted = false;
+                    return;
+                }
+            }
+
+            if (!isStreaming || streamToPlay == null)
+            {
+                return;
+            }
+
+            JoinThread(priorFeeder);
+
+            lock (_lock)
+            {
+                if (_disposed || _source == 0 || mediaGen != _mediaGeneration || serial != _feederSerial || !ReferenceEquals(_pcmStream, streamToPlay))
+                {
+                    return;
+                }
+
+                if (startFrame >= _streamTotalFrames)
+                {
+                    OpenAlContextManager.Execute(() =>
+                    {
+                        AL.SourceStop(_source);
+                        UnqueueStreamingBuffersLocked();
+                    });
+                    _anchorFrame = _streamTotalFrames;
+                    _completedFrames = _streamTotalFrames;
+                    _eofReached = true;
                     _hasStarted = false;
                     _isPaused = false;
                     _isCompleted = true;
@@ -593,23 +907,105 @@ namespace AssetStudio.Avalonia.Services.Audio
                 OpenAlContextManager.Execute(() =>
                 {
                     AL.SourceStop(_source);
-                    AL.Source(_source, ALSourcef.Gain, _volume / 100f);
-                    AL.Source(_source, ALSourcei.ByteOffset, alignedByte);
-                    AL.SourcePlay(_source);
-                    if (alignedByte > 0)
-                    {
-                        var observed = AL.GetSource(_source, ALGetSourcei.ByteOffset);
-                        if (observed == 0)
-                        {
-                            AL.Source(_source, ALSourcei.ByteOffset, alignedByte);
-                        }
-                    }
+                    UnqueueStreamingBuffersLocked();
+                    AL.Source(_source, ALSourcei.Buffer, 0);
+                    _ = AL.GetError();
                 });
 
-                _anchorByte = alignedByte;
+                _anchorFrame = startFrame;
+                _completedFrames = startFrame;
+                _eofReached = false;
+                _hasPendingSeek = false;
                 _hasStarted = true;
                 _isPaused = false;
                 _isCompleted = false;
+            }
+
+            var chunkBytes = streamFormat.ComputeChunkBytes(StreamingChunkMs);
+            var chunkFrames = Math.Max(1, chunkBytes / streamFormat.BlockAlign);
+            var byteBuffer = ArrayPool<byte>.Shared.Rent(chunkBytes);
+            var readScratch = ArrayPool<short>.Shared.Rent(checked(chunkFrames * Math.Max(1, streamChannels)));
+            var downmixScratch = streamChannels > 2
+                ? ArrayPool<short>.Shared.Rent(checked(chunkFrames * 2))
+                : Array.Empty<short>();
+
+            try
+            {
+                if ((startFrame > 0 || streamToPlay.PositionFrames != startFrame)
+                    && !SeekStreamLocked(streamToPlay, mediaGen, startFrame))
+                {
+                    lock (_lock)
+                    {
+                        if (mediaGen == _mediaGeneration && serial == _feederSerial)
+                        {
+                            _hasStarted = false;
+                            _isCompleted = true;
+                        }
+                    }
+
+                    return;
+                }
+
+                bool eof = false;
+                var queuedAny = PrimeStreamingBuffers(
+                    streamToPlay,
+                    mediaGen,
+                    serial,
+                    streamFormat,
+                    streamChannels,
+                    chunkFrames,
+                    ref readScratch,
+                    ref downmixScratch,
+                    byteBuffer,
+                    out eof);
+
+                lock (_lock)
+                {
+                    if (_disposed || _source == 0 || mediaGen != _mediaGeneration || serial != _feederSerial)
+                    {
+                        return;
+                    }
+
+                    _eofReached = eof;
+                    if (!queuedAny)
+                    {
+                        _hasStarted = false;
+                        _isCompleted = true;
+                        return;
+                    }
+
+                    OpenAlContextManager.Execute(() =>
+                    {
+                        AL.Source(_source, ALSourcef.Gain, _volume / 100f);
+                        AL.SourcePlay(_source);
+                    });
+
+                    var feeder = new Thread(() => StreamingFeederLoop(streamToPlay, mediaGen, serial, streamFormat, streamChannels, chunkBytes, chunkFrames))
+                    {
+                        IsBackground = true,
+                        Name = "OpenAL PCM Streamer"
+                    };
+                    _feederThread = feeder;
+                    try
+                    {
+                        feeder.Start();
+                    }
+                    catch
+                    {
+                        _feederThread = null;
+                        _hasStarted = false;
+                        throw;
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(byteBuffer);
+                ArrayPool<short>.Shared.Return(readScratch);
+                if (downmixScratch.Length > 0)
+                {
+                    ArrayPool<short>.Shared.Return(downmixScratch);
+                }
             }
         }
 
@@ -622,7 +1018,38 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return;
                 }
 
-                RefreshStateLocked();
+                if (_pcmStream != null && _streamTotalFrames > 0)
+                {
+                    OpenAlContextManager.Execute(() =>
+                    {
+                        RefreshStreamingStateLocked();
+                        if (!_hasStarted || _isCompleted)
+                        {
+                            return;
+                        }
+
+                        var state = (ALSourceState)AL.GetSource(_source, ALGetSourcei.SourceState);
+                        var sampleOffset = state is ALSourceState.Playing or ALSourceState.Paused
+                            ? Math.Max(0, AL.GetSource(_source, ALGetSourcei.SampleOffset))
+                            : 0;
+                        if (_queuedStreamBuffers.Count > 0)
+                        {
+                            _anchorFrame = Math.Clamp(_completedFrames + sampleOffset, 0, _streamTotalFrames);
+                        }
+
+                        AL.SourcePause(_source);
+                    });
+
+                    if (!_isCompleted)
+                    {
+                        _isPaused = true;
+                        Monitor.PulseAll(_lock);
+                    }
+
+                    return;
+                }
+
+                RefreshStaticStateLocked();
                 if (!_hasStarted || _isCompleted)
                 {
                     return;
@@ -633,7 +1060,7 @@ namespace AssetStudio.Avalonia.Services.Audio
                     var offset = AL.GetSource(_source, ALGetSourcei.ByteOffset);
                     if (offset >= 0)
                     {
-                        _anchorByte = Math.Clamp(offset, 0, _pcmData.Length);
+                        _anchorByte = Math.Clamp(offset, 0, _staticByteLength);
                     }
 
                     AL.SourcePause(_source);
@@ -647,7 +1074,33 @@ namespace AssetStudio.Avalonia.Services.Audio
         {
             lock (_lock)
             {
-                if (_disposed || _source == 0 || _buffer == 0 || !_isPaused)
+                if (_disposed || _source == 0 || !_isPaused)
+                {
+                    return;
+                }
+
+                if (_pcmStream != null && _streamTotalFrames > 0)
+                {
+                    _isPaused = false;
+                    _hasStarted = true;
+                    _isCompleted = false;
+                    if (!_hasPendingSeek)
+                    {
+                        OpenAlContextManager.Execute(() =>
+                        {
+                            if (_queuedStreamBuffers.Count > 0)
+                            {
+                                AL.Source(_source, ALSourcef.Gain, _volume / 100f);
+                                AL.SourcePlay(_source);
+                            }
+                        });
+                    }
+
+                    Monitor.PulseAll(_lock);
+                    return;
+                }
+
+                if (_buffer == 0)
                 {
                     return;
                 }
@@ -666,6 +1119,7 @@ namespace AssetStudio.Avalonia.Services.Audio
 
         public void Stop()
         {
+            Thread? priorFeeder;
             lock (_lock)
             {
                 if (_disposed || _source == 0)
@@ -673,29 +1127,81 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return;
                 }
 
+                priorFeeder = CancelFeederLocked();
                 OpenAlContextManager.Execute(() =>
                 {
                     AL.SourceStop(_source);
-                    AL.SourceRewind(_source);
+                    if (_pcmStream != null)
+                    {
+                        UnqueueStreamingBuffersLocked();
+                    }
+                    else
+                    {
+                        AL.SourceRewind(_source);
+                    }
                 });
 
                 _anchorByte = 0;
+                _anchorFrame = 0;
+                _completedFrames = 0;
+                _eofReached = false;
+                _hasPendingSeek = false;
                 _hasStarted = false;
                 _isPaused = false;
                 _isCompleted = false;
             }
+
+            JoinThread(priorFeeder);
         }
 
         public void Seek(long positionMs)
         {
             lock (_lock)
             {
-                if (_disposed || _pcmData.Length == 0)
+                if (_disposed || _source == 0)
                 {
                     return;
                 }
 
-                RefreshStateLocked();
+                if (_pcmStream != null && _streamTotalFrames > 0)
+                {
+                    if (!_pcmStream.CanSeek)
+                    {
+                        return;
+                    }
+
+                    var targetFrame = PcmWaveFormat.MillisecondsToFrameIndex(positionMs, _format.SampleRate, _streamTotalFrames);
+                    var shouldStayActive = (_hasStarted && !_isCompleted) || _isPaused;
+                    if (!shouldStayActive)
+                    {
+                        _anchorFrame = targetFrame;
+                        _completedFrames = targetFrame;
+                        _isCompleted = false;
+                        return;
+                    }
+
+                    OpenAlContextManager.Execute(() =>
+                    {
+                        AL.SourceStop(_source);
+                        UnqueueStreamingBuffersLocked();
+                    });
+
+                    _anchorFrame = targetFrame;
+                    _completedFrames = targetFrame;
+                    _eofReached = false;
+                    _isCompleted = false;
+                    _pendingSeekFrame = targetFrame;
+                    _hasPendingSeek = true;
+                    Monitor.PulseAll(_lock);
+                    return;
+                }
+
+                if (_staticByteLength <= 0)
+                {
+                    return;
+                }
+
+                RefreshStaticStateLocked();
                 var shouldPlay = (_hasStarted && !_isCompleted) || _isPaused;
                 if (shouldPlay)
                 {
@@ -703,42 +1209,14 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return;
                 }
 
-                _anchorByte = _format.MillisecondsToAlignedByteOffset(positionMs, _pcmData.Length);
+                _anchorByte = _format.MillisecondsToAlignedByteOffset(positionMs, _staticByteLength);
                 _isCompleted = false;
             }
         }
 
         public long GetPositionMs()
         {
-            lock (_lock)
-            {
-                if (_disposed || _format.ByteRate <= 0 || _pcmData.Length == 0)
-                {
-                    return 0;
-                }
-
-                RefreshStateLocked();
-                if (_isCompleted)
-                {
-                    return _durationMs;
-                }
-
-                long bytePos = _anchorByte;
-                if (_hasStarted && !_isPaused && _source != 0)
-                {
-                    var liveOffset = OpenAlContextManager.Execute(
-                        () => AL.GetSource(_source, ALGetSourcei.ByteOffset),
-                        fallback: -1);
-                    if (liveOffset >= 0)
-                    {
-                        bytePos = liveOffset;
-                        _anchorByte = Math.Clamp(liveOffset, 0, _pcmData.Length);
-                    }
-                }
-
-                bytePos = Math.Clamp(bytePos, 0, _pcmData.Length);
-                return _format.BytesToMilliseconds(bytePos);
-            }
+            return GetStateSnapshot().PositionMs;
         }
 
         public void SetVolume(int volume)
@@ -758,6 +1236,12 @@ namespace AssetStudio.Avalonia.Services.Audio
 
         public void Dispose()
         {
+            Thread? feederToJoin;
+            IAudioPcmStream? streamToDispose;
+            int source;
+            int buffer;
+            List<int> trackedBufferIds;
+
             lock (_lock)
             {
                 if (_disposed)
@@ -766,40 +1250,554 @@ namespace AssetStudio.Avalonia.Services.Audio
                 }
 
                 _disposed = true;
-                _hasStarted = false;
-                _isPaused = false;
-                _isCompleted = false;
-                _format = default;
-                _pcmData = Array.Empty<byte>();
-                _durationMs = 0;
-                _anchorByte = 0;
-                var source = _source;
-                var buffer = _buffer;
+                feederToJoin = CancelFeederLocked();
+                streamToDispose = DetachStreamLocked();
+                _mediaGeneration++;
+                ClearMetadataLocked();
+                source = _source;
+                buffer = _buffer;
                 _source = 0;
                 _buffer = 0;
 
-                OpenAlContextManager.Execute(() =>
+                trackedBufferIds = new List<int>(_queuedStreamBuffers.Count + _streamFreeBuffers.Count + (buffer != 0 ? 1 : 0));
+                if (buffer != 0)
                 {
-                    if (source != 0)
+                    trackedBufferIds.Add(buffer);
+                }
+
+                while (_queuedStreamBuffers.Count > 0)
+                {
+                    var id = _queuedStreamBuffers.Dequeue().BufferId;
+                    if (id != 0)
                     {
-                        try { AL.SourceStop(source); } catch { }
-                        try { AL.Source(source, ALSourcei.Buffer, 0); } catch { }
-                        try { AL.DeleteSource(source); } catch { }
+                        trackedBufferIds.Add(id);
+                    }
+                }
+
+                while (_streamFreeBuffers.Count > 0)
+                {
+                    var id = _streamFreeBuffers.Pop();
+                    if (id != 0)
+                    {
+                        trackedBufferIds.Add(id);
+                    }
+                }
+            }
+
+            JoinThread(feederToJoin);
+
+            OpenAlContextManager.Execute(() =>
+            {
+                var idsToDelete = new HashSet<int>(trackedBufferIds);
+                if (source != 0)
+                {
+                    try { AL.SourceStop(source); } catch (Exception) { /* best-effort source stop */ }
+                    try { UnqueueAndCollectBuffers(source, idsToDelete); } catch (Exception) { /* best-effort unqueue */ }
+                    try { AL.Source(source, ALSourcei.Buffer, 0); } catch (Exception) { /* best-effort buffer detach */ }
+                    try { AL.DeleteSource(source); } catch (Exception) { /* best-effort source delete */ }
+                }
+
+                foreach (var id in idsToDelete)
+                {
+                    try { AL.DeleteBuffer(id); } catch (Exception) { /* best-effort buffer delete */ }
+                }
+
+                try { _ = AL.GetError(); } catch (Exception) { /* clear AL error state */ }
+            });
+
+            DisposeStreamSafely(streamToDispose);
+            _lease.Dispose();
+        }
+
+        private Thread? CancelFeederLocked()
+        {
+            _feederSerial++;
+            var feeder = _feederThread;
+            _feederThread = null;
+            Monitor.PulseAll(_lock);
+            return feeder;
+        }
+
+        private IAudioPcmStream? DetachStreamLocked()
+        {
+            var stream = _pcmStream;
+            _pcmStream = null;
+            _streamSourceChannels = 0;
+            _streamTotalFrames = 0;
+            return stream;
+        }
+
+        private void ClearMetadataLocked()
+        {
+            _format = default;
+            _staticByteLength = 0;
+            _durationMs = 0;
+            _anchorByte = 0;
+            _anchorFrame = 0;
+            _completedFrames = 0;
+            _eofReached = false;
+            _hasPendingSeek = false;
+            _hasStarted = false;
+            _isPaused = false;
+            _isCompleted = false;
+        }
+
+        private void StreamingFeederLoop(
+            IAudioPcmStream stream,
+            int mediaGen,
+            int serial,
+            PcmWaveFormat format,
+            int sourceChannels,
+            int chunkBytes,
+            int chunkFrames)
+        {
+            var byteBuffer = ArrayPool<byte>.Shared.Rent(chunkBytes);
+            var readScratch = ArrayPool<short>.Shared.Rent(checked(chunkFrames * Math.Max(1, sourceChannels)));
+            var downmixScratch = sourceChannels > 2
+                ? ArrayPool<short>.Shared.Rent(checked(chunkFrames * 2))
+                : Array.Empty<short>();
+
+            try
+            {
+                while (true)
+                {
+                    bool applySeek;
+                    long seekFrame;
+                    bool needMoreBuffers;
+
+                    lock (_lock)
+                    {
+                        while (!_disposed && mediaGen == _mediaGeneration && serial == _feederSerial && (_isPaused || _isCompleted))
+                        {
+                            Monitor.Wait(_lock);
+                        }
+
+                        if (_disposed || mediaGen != _mediaGeneration || serial != _feederSerial || !ReferenceEquals(_pcmStream, stream))
+                        {
+                            return;
+                        }
+
+                        if (_hasPendingSeek)
+                        {
+                            applySeek = true;
+                            seekFrame = _pendingSeekFrame;
+                            _hasPendingSeek = false;
+                            needMoreBuffers = true;
+                        }
+                        else
+                        {
+                            applySeek = false;
+                            seekFrame = 0;
+                            needMoreBuffers = !_eofReached;
+                        }
                     }
 
-                    if (buffer != 0)
+                    if (applySeek)
                     {
-                        try { AL.DeleteBuffer(buffer); } catch { }
+                        if (!SeekStreamLocked(stream, mediaGen, seekFrame))
+                        {
+                            lock (_lock)
+                            {
+                                if (mediaGen == _mediaGeneration && serial == _feederSerial)
+                                {
+                                    _hasStarted = false;
+                                    _isCompleted = true;
+                                }
+                            }
+
+                            return;
+                        }
+
+                        bool eofAfterSeek;
+                        var queuedAfterSeek = PrimeStreamingBuffers(
+                            stream,
+                            mediaGen,
+                            serial,
+                            format,
+                            sourceChannels,
+                            chunkFrames,
+                            ref readScratch,
+                            ref downmixScratch,
+                            byteBuffer,
+                            out eofAfterSeek);
+
+                        lock (_lock)
+                        {
+                            if (_disposed || mediaGen != _mediaGeneration || serial != _feederSerial)
+                            {
+                                return;
+                            }
+
+                            if (_hasPendingSeek)
+                            {
+                                continue;
+                            }
+
+                            _eofReached = eofAfterSeek;
+                            if (!queuedAfterSeek)
+                            {
+                                _hasStarted = false;
+                                _isCompleted = true;
+                            }
+                            else if (!_isPaused)
+                            {
+                                OpenAlContextManager.Execute(() =>
+                                {
+                                    AL.Source(_source, ALSourcef.Gain, _volume / 100f);
+                                    AL.SourcePlay(_source);
+                                });
+                            }
+                        }
+
+                        continue;
                     }
 
-                    try { _ = AL.GetError(); } catch { }
-                });
+                    if (needMoreBuffers)
+                    {
+                        int availableSlots;
+                        lock (_lock)
+                        {
+                            if (_disposed || mediaGen != _mediaGeneration || serial != _feederSerial || _isPaused)
+                            {
+                                continue;
+                            }
 
-                _lease.Dispose();
+                            OpenAlContextManager.Execute(ReapStreamingBuffersLocked);
+                            availableSlots = StreamingBufferCount - _queuedStreamBuffers.Count;
+                        }
+
+                        while (availableSlots > 0)
+                        {
+                            var bytesRead = ReadStreamChunk(
+                                stream,
+                                mediaGen,
+                                sourceChannels,
+                                format.Channels,
+                                chunkFrames,
+                                ref readScratch,
+                                ref downmixScratch,
+                                byteBuffer.AsSpan(0, chunkBytes),
+                                out var framesRead);
+
+                            if (bytesRead <= 0 || framesRead <= 0)
+                            {
+                                lock (_lock)
+                                {
+                                    if (mediaGen == _mediaGeneration && serial == _feederSerial && !_hasPendingSeek)
+                                    {
+                                        _eofReached = true;
+                                    }
+                                }
+
+                                break;
+                            }
+
+                            bool queuedOk;
+                            bool shouldAbort;
+                            lock (_lock)
+                            {
+                                if (_disposed || _source == 0 || mediaGen != _mediaGeneration || serial != _feederSerial)
+                                {
+                                    return;
+                                }
+
+                                if (_hasPendingSeek || _isPaused)
+                                {
+                                    shouldAbort = true;
+                                    queuedOk = false;
+                                }
+                                else
+                                {
+                                    shouldAbort = false;
+                                    queuedOk = QueueStreamBufferLocked(format, byteBuffer, 0, bytesRead, framesRead);
+                                }
+                            }
+
+                            if (shouldAbort || !queuedOk)
+                            {
+                                break;
+                            }
+
+                            availableSlots--;
+                        }
+                    }
+
+                    lock (_lock)
+                    {
+                        if (_disposed || mediaGen != _mediaGeneration || serial != _feederSerial)
+                        {
+                            return;
+                        }
+
+                        if (_hasPendingSeek || _isPaused)
+                        {
+                            continue;
+                        }
+
+                        OpenAlContextManager.Execute(() =>
+                        {
+                            RefreshStreamingStateLocked();
+                            if (!_isCompleted && !_isPaused && _queuedStreamBuffers.Count > 0)
+                            {
+                                var state = (ALSourceState)AL.GetSource(_source, ALGetSourcei.SourceState);
+                                if (state != ALSourceState.Playing)
+                                {
+                                    AL.Source(_source, ALSourcef.Gain, _volume / 100f);
+                                    AL.SourcePlay(_source);
+                                }
+                            }
+                        });
+
+                        if (_isCompleted)
+                        {
+                            continue;
+                        }
+
+                        Monitor.Wait(_lock, StreamingRefillWaitMs);
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(byteBuffer);
+                ArrayPool<short>.Shared.Return(readScratch);
+                if (downmixScratch.Length > 0)
+                {
+                    ArrayPool<short>.Shared.Return(downmixScratch);
+                }
+
+                lock (_lock)
+                {
+                    if (ReferenceEquals(_feederThread, Thread.CurrentThread))
+                    {
+                        _feederThread = null;
+                    }
+                }
             }
         }
 
-        private void RefreshStateLocked()
+        private bool PrimeStreamingBuffers(
+            IAudioPcmStream stream,
+            int mediaGen,
+            int serial,
+            PcmWaveFormat format,
+            int sourceChannels,
+            int chunkFrames,
+            ref short[] readScratch,
+            ref short[] downmixScratch,
+            byte[] byteBuffer,
+            out bool eofReached)
+        {
+            eofReached = false;
+            var queuedAny = false;
+            for (var i = 0; i < StreamingBufferCount; i++)
+            {
+                var bytesRead = ReadStreamChunk(
+                    stream,
+                    mediaGen,
+                    sourceChannels,
+                    format.Channels,
+                    chunkFrames,
+                    ref readScratch,
+                    ref downmixScratch,
+                    byteBuffer.AsSpan(0, chunkFrames * format.BlockAlign),
+                    out var framesRead);
+
+                if (bytesRead <= 0 || framesRead <= 0)
+                {
+                    eofReached = true;
+                    break;
+                }
+
+                lock (_lock)
+                {
+                    if (_disposed || _source == 0 || mediaGen != _mediaGeneration || serial != _feederSerial || _hasPendingSeek)
+                    {
+                        return queuedAny;
+                    }
+
+                    if (!QueueStreamBufferLocked(format, byteBuffer, 0, bytesRead, framesRead))
+                    {
+                        break;
+                    }
+
+                    queuedAny = true;
+                }
+            }
+
+            return queuedAny;
+        }
+
+        private bool QueueStreamBufferLocked(PcmWaveFormat format, byte[] pcmBuffer, int offset, int byteCount, int frameCount)
+        {
+            var alFormat = MapFormat(format);
+            if (alFormat == null || _source == 0 || pcmBuffer == null || byteCount <= 0 || offset < 0 || offset + byteCount > pcmBuffer.Length || frameCount <= 0)
+            {
+                return false;
+            }
+
+            return OpenAlContextManager.Execute(() =>
+            {
+                _ = AL.GetError();
+                var bufferId = _streamFreeBuffers.Count > 0 ? _streamFreeBuffers.Pop() : AL.GenBuffer();
+                if (bufferId == 0)
+                {
+                    return false;
+                }
+
+                AL.BufferData(bufferId, alFormat.Value, (ReadOnlySpan<byte>)pcmBuffer.AsSpan(offset, byteCount), format.SampleRate);
+                if (AL.GetError() != ALError.NoError)
+                {
+                    _streamFreeBuffers.Push(bufferId);
+                    return false;
+                }
+
+                AL.SourceQueueBuffer(_source, bufferId);
+                if (AL.GetError() != ALError.NoError)
+                {
+                    _streamFreeBuffers.Push(bufferId);
+                    return false;
+                }
+
+                _queuedStreamBuffers.Enqueue(new QueuedStreamBuffer(bufferId, frameCount));
+                return true;
+            }, fallback: false);
+        }
+
+        private void ReapStreamingBuffersLocked()
+        {
+            if (_source == 0 || _queuedStreamBuffers.Count == 0)
+            {
+                return;
+            }
+
+            var processed = AL.GetSource(_source, ALGetSourcei.BuffersProcessed);
+            while (processed-- > 0 && _queuedStreamBuffers.Count > 0)
+            {
+                var bufferId = AL.SourceUnqueueBuffer(_source);
+                var entry = _queuedStreamBuffers.Dequeue();
+                _completedFrames += entry.FrameCount;
+                if (bufferId != 0)
+                {
+                    _streamFreeBuffers.Push(bufferId);
+                }
+            }
+        }
+
+        private void UnqueueStreamingBuffersLocked()
+        {
+            if (_source == 0)
+            {
+                _queuedStreamBuffers.Clear();
+                return;
+            }
+
+            var reclaimed = new HashSet<int>();
+            var processed = AL.GetSource(_source, ALGetSourcei.BuffersProcessed);
+            while (processed-- > 0)
+            {
+                var bufferId = AL.SourceUnqueueBuffer(_source);
+                if (bufferId != 0 && reclaimed.Add(bufferId))
+                {
+                    _streamFreeBuffers.Push(bufferId);
+                }
+            }
+
+            AL.Source(_source, ALSourcei.Buffer, 0);
+            _ = AL.GetError();
+
+            while (_queuedStreamBuffers.Count > 0)
+            {
+                var entry = _queuedStreamBuffers.Dequeue();
+                if (entry.BufferId != 0 && reclaimed.Add(entry.BufferId))
+                {
+                    _streamFreeBuffers.Push(entry.BufferId);
+                }
+            }
+        }
+
+        private void DeleteStreamingBuffersLocked()
+        {
+            var ids = new HashSet<int>();
+            if (_source != 0)
+            {
+                try
+                {
+                    var processed = AL.GetSource(_source, ALGetSourcei.BuffersProcessed);
+                    while (processed-- > 0)
+                    {
+                        var id = AL.SourceUnqueueBuffer(_source);
+                        if (id != 0)
+                        {
+                            ids.Add(id);
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    // Best-effort unqueue before deleting remaining buffers.
+                }
+
+                try { AL.Source(_source, ALSourcei.Buffer, 0); } catch (Exception) { /* best-effort buffer detach */ }
+                try { _ = AL.GetError(); } catch (Exception) { /* clear AL error state */ }
+            }
+
+            while (_queuedStreamBuffers.Count > 0)
+            {
+                var id = _queuedStreamBuffers.Dequeue().BufferId;
+                if (id != 0)
+                {
+                    ids.Add(id);
+                }
+            }
+
+            while (_streamFreeBuffers.Count > 0)
+            {
+                var id = _streamFreeBuffers.Pop();
+                if (id != 0)
+                {
+                    ids.Add(id);
+                }
+            }
+
+            foreach (var id in ids)
+            {
+                try { AL.DeleteBuffer(id); } catch (Exception) { /* best-effort buffer delete */ }
+            }
+        }
+
+        private static void UnqueueAndCollectBuffers(int source, HashSet<int> collected)
+        {
+            var processed = AL.GetSource(source, ALGetSourcei.BuffersProcessed);
+            while (processed-- > 0)
+            {
+                var id = AL.SourceUnqueueBuffer(source);
+                if (id != 0)
+                {
+                    collected.Add(id);
+                }
+            }
+        }
+
+        private void RefreshStreamingStateLocked()
+        {
+            if (_disposed || !_hasStarted || _isPaused || _isCompleted || _source == 0)
+            {
+                return;
+            }
+
+            ReapStreamingBuffersLocked();
+            var state = (ALSourceState)AL.GetSource(_source, ALGetSourcei.SourceState);
+            if (state == ALSourceState.Stopped && _eofReached && _queuedStreamBuffers.Count == 0)
+            {
+                _isCompleted = true;
+                _hasStarted = false;
+                _isPaused = false;
+                _anchorFrame = _streamTotalFrames;
+            }
+        }
+
+        private void RefreshStaticStateLocked()
         {
             if (_disposed || !_hasStarted || _isPaused || _isCompleted || _source == 0)
             {
@@ -815,8 +1813,108 @@ namespace AssetStudio.Avalonia.Services.Audio
                 _isCompleted = true;
                 _hasStarted = false;
                 _isPaused = false;
-                _anchorByte = _pcmData.Length;
+                _anchorByte = _staticByteLength;
             }
+        }
+
+        private bool SeekStreamLocked(IAudioPcmStream stream, int mediaGen, long frameIndex)
+        {
+            lock (_streamIoLock)
+            {
+                lock (_lock)
+                {
+                    if (_disposed || mediaGen != _mediaGeneration || !ReferenceEquals(_pcmStream, stream))
+                    {
+                        return false;
+                    }
+                }
+
+                try
+                {
+                    return stream.TrySeekFrame(frameIndex);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"OpenAL PCM stream seek failed at frame {frameIndex}: {ex.Message}");
+                    return false;
+                }
+            }
+        }
+
+        private int ReadStreamChunk(
+            IAudioPcmStream stream,
+            int mediaGen,
+            int sourceChannels,
+            int outputChannels,
+            int framesRequested,
+            ref short[] readScratch,
+            ref short[] downmixScratch,
+            Span<byte> destination,
+            out int framesRead)
+        {
+            framesRead = 0;
+            lock (_streamIoLock)
+            {
+                lock (_lock)
+                {
+                    if (_disposed || mediaGen != _mediaGeneration || !ReferenceEquals(_pcmStream, stream))
+                    {
+                        return 0;
+                    }
+                }
+
+                try
+                {
+                    return PcmSampleConverter.ReadInterleavedPcm16Bytes(
+                        stream,
+                        sourceChannels,
+                        outputChannels,
+                        framesRequested,
+                        ref readScratch,
+                        ref downmixScratch,
+                        destination,
+                        out framesRead);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"OpenAL PCM stream read failed: {ex.Message}");
+                    return 0;
+                }
+            }
+        }
+
+        private static void JoinThread(Thread? thread)
+        {
+            if (thread != null && thread != Thread.CurrentThread)
+            {
+                try { thread.Join(TimeSpan.FromMilliseconds(500)); } catch (Exception) { /* best-effort worker join */ }
+            }
+        }
+
+        private void DisposeStreamSafely(IAudioPcmStream? stream)
+        {
+            if (stream == null)
+            {
+                return;
+            }
+
+            lock (_streamIoLock)
+            {
+                DisposeStreamQuietly(stream);
+            }
+        }
+
+        private static void DisposeStreamQuietly(IAudioPcmStream stream)
+        {
+            try { stream.Dispose(); } catch (Exception) { /* best-effort stream teardown */ }
         }
 
         private static ALFormat? MapFormat(PcmWaveFormat format)
@@ -834,12 +1932,14 @@ namespace AssetStudio.Avalonia.Services.Audio
 
     /// <summary>
     /// Native cross-platform OpenAL streaming <see cref="IAudioPlayer"/> for <c>FFmpegMediaPlayer</c>
-    /// and <c>VideoPlayerControl</c>. Reuses pooled OpenAL buffers, downmixes &gt;2 channels to stereo,
-    /// and reports accurate sample-frame playback time for A/V sync.
+    /// and <c>VideoPlayerControl</c>. Reuses pooled OpenAL buffers and pooled staging arrays, downmixes
+    /// &gt;2 channels to stereo, applies bounded backpressure before dropping, and reports sample-frame time.
     /// </summary>
     public sealed class OpenAlStreamingAudioPlayer : IAudioPlayer, IDisposable
     {
         private const int MaxQueuedBuffers = 256;
+        private const int BackpressureTimeoutMs = 150;
+        private const int BackpressurePollMs = 5;
 
         private readonly record struct QueuedBuffer(int BufferId, long FrameCount);
 
@@ -854,10 +1954,13 @@ namespace AssetStudio.Avalonia.Services.Audio
         private int _source;
         private float _volume = 1f;
         private long _completedFrames;
+        private long _droppedPackets;
         private bool _isPaused;
         private bool _disposed;
 
         internal ALError LastDisposeError { get; private set; } = ALError.NoError;
+
+        internal long DroppedPackets => Interlocked.Read(ref _droppedPackets);
 
         private OpenAlStreamingAudioPlayer(OpenAlContextLease lease, int source, int sampleRate, int inputChannels)
         {
@@ -896,6 +1999,7 @@ namespace AssetStudio.Avalonia.Services.Audio
                         {
                             AL.DeleteSource(sid);
                         }
+
                         return 0;
                     }
 
@@ -1021,20 +2125,31 @@ namespace AssetStudio.Avalonia.Services.Audio
                 return;
             }
 
-            byte[] pcmBytes;
             if (_inputChannels <= 2)
             {
-                var byteCount = count * 2;
-                pcmBytes = new byte[byteCount];
-                Marshal.Copy((IntPtr)samples, pcmBytes, 0, byteCount);
-            }
-            else
-            {
-                var span = new ReadOnlySpan<short>(samples, count);
-                pcmBytes = PcmSampleConverter.DownmixS16ToStereoBytes(span, _inputChannels);
+                var byteCount = count * sizeof(short);
+                QueuePcmData(managedBuffer: null, offset: 0, rawPointer: (nint)samples, byteCount: byteCount);
+                return;
             }
 
-            QueuePcmBytes(pcmBytes);
+            var span = new ReadOnlySpan<short>(samples, count);
+            var frameCount = count / _inputChannels;
+            if (frameCount <= 0)
+            {
+                return;
+            }
+
+            var byteCapacity = frameCount * _outputChannels * sizeof(short);
+            var pooledBytes = ArrayPool<byte>.Shared.Rent(byteCapacity);
+            try
+            {
+                var written = PcmSampleConverter.DownmixS16ToStereoBytes(span, _inputChannels, pooledBytes.AsSpan(0, byteCapacity));
+                QueuePcmData(pooledBytes, offset: 0, rawPointer: IntPtr.Zero, byteCount: written);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(pooledBytes);
+            }
         }
 
         public void QueueSamples(float[] samples)
@@ -1046,78 +2161,142 @@ namespace AssetStudio.Avalonia.Services.Audio
 
             if (_inputChannels <= 2)
             {
-                QueuePcmBytes(PcmSampleConverter.FloatSamplesToS16Bytes(samples));
-                return;
-            }
-
-            var shorts = new short[samples.Length];
-            for (var i = 0; i < samples.Length; i++)
-            {
-                shorts[i] = PcmSampleConverter.FloatToS16(samples[i]);
-            }
-
-            QueuePcmBytes(PcmSampleConverter.DownmixS16ToStereoBytes(shorts, _inputChannels));
-        }
-
-        private void QueuePcmBytes(byte[] pcmBytes)
-        {
-            var frameBytes = _outputChannels * 2;
-            if (pcmBytes.Length < frameBytes)
-            {
-                return;
-            }
-
-            var alignedLen = pcmBytes.Length / frameBytes * frameBytes;
-            var frameCount = alignedLen / frameBytes;
-
-            lock (_lock)
-            {
-                if (_disposed || _source == 0)
+                var byteCount = samples.Length * sizeof(short);
+                var pooledBytes = ArrayPool<byte>.Shared.Rent(byteCount);
+                try
                 {
-                    return;
+                    var written = PcmSampleConverter.FloatSamplesToS16Bytes(samples, pooledBytes.AsSpan(0, byteCount));
+                    QueuePcmData(pooledBytes, offset: 0, rawPointer: IntPtr.Zero, byteCount: written);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(pooledBytes);
                 }
 
-                OpenAlContextManager.Execute(() =>
+                return;
+            }
+
+            var pooledShorts = ArrayPool<short>.Shared.Rent(samples.Length);
+            var frameCount = samples.Length / _inputChannels;
+            var byteCapacity = frameCount * _outputChannels * sizeof(short);
+            var pooledBytesDownmix = ArrayPool<byte>.Shared.Rent(Math.Max(1, byteCapacity));
+            try
+            {
+                for (var i = 0; i < samples.Length; i++)
                 {
-                    ReapProcessedBuffersLocked();
-                    if (_queuedBuffers.Count >= MaxQueuedBuffers)
+                    pooledShorts[i] = PcmSampleConverter.FloatToS16(samples[i]);
+                }
+
+                var written = PcmSampleConverter.DownmixS16ToStereoBytes(
+                    pooledShorts.AsSpan(0, samples.Length),
+                    _inputChannels,
+                    pooledBytesDownmix.AsSpan(0, byteCapacity));
+                QueuePcmData(pooledBytesDownmix, offset: 0, rawPointer: IntPtr.Zero, byteCount: written);
+            }
+            finally
+            {
+                ArrayPool<short>.Shared.Return(pooledShorts);
+                ArrayPool<byte>.Shared.Return(pooledBytesDownmix);
+            }
+        }
+
+        private unsafe void QueuePcmData(byte[]? managedBuffer, int offset, nint rawPointer, int byteCount)
+        {
+            var frameBytes = _outputChannels * sizeof(short);
+            if (byteCount < frameBytes)
+            {
+                return;
+            }
+
+            if (managedBuffer != null && (offset < 0 || offset + byteCount > managedBuffer.Length))
+            {
+                return;
+            }
+
+            if (managedBuffer == null && rawPointer == IntPtr.Zero)
+            {
+                return;
+            }
+
+            var alignedLen = byteCount / frameBytes * frameBytes;
+            var frameCount = alignedLen / frameBytes;
+            var deadline = Environment.TickCount64 + BackpressureTimeoutMs;
+
+            while (true)
+            {
+                bool shouldRetry = false;
+                lock (_lock)
+                {
+                    if (_disposed || _source == 0)
                     {
                         return;
                     }
 
-                    _ = AL.GetError();
-                    var bufferId = _freeBuffers.Count > 0 ? _freeBuffers.Pop() : AL.GenBuffer();
-                    if (bufferId == 0)
+                    bool queued = OpenAlContextManager.Execute(() =>
                     {
-                        return;
-                    }
-
-                    AL.BufferData(bufferId, _alFormat, (ReadOnlySpan<byte>)pcmBytes.AsSpan(0, alignedLen), _sampleRate);
-                    if (AL.GetError() != ALError.NoError)
-                    {
-                        _freeBuffers.Push(bufferId);
-                        return;
-                    }
-
-                    AL.SourceQueueBuffer(_source, bufferId);
-                    if (AL.GetError() != ALError.NoError)
-                    {
-                        _freeBuffers.Push(bufferId);
-                        return;
-                    }
-
-                    _queuedBuffers.Enqueue(new QueuedBuffer(bufferId, frameCount));
-
-                    if (!_isPaused)
-                    {
-                        var state = (ALSourceState)AL.GetSource(_source, ALGetSourcei.SourceState);
-                        if (state != ALSourceState.Playing)
+                        ReapProcessedBuffersLocked();
+                        if (_queuedBuffers.Count >= MaxQueuedBuffers)
                         {
-                            AL.Source(_source, ALSourcef.Gain, _volume);
-                            AL.SourcePlay(_source);
+                            return false;
                         }
+
+                        _ = AL.GetError();
+                        var bufferId = _freeBuffers.Count > 0 ? _freeBuffers.Pop() : AL.GenBuffer();
+                        if (bufferId == 0)
+                        {
+                            return true;
+                        }
+
+                        ReadOnlySpan<byte> sourceSpan = managedBuffer != null
+                            ? (ReadOnlySpan<byte>)managedBuffer.AsSpan(offset, alignedLen)
+                            : new ReadOnlySpan<byte>((void*)rawPointer, alignedLen);
+                        AL.BufferData(bufferId, _alFormat, sourceSpan, _sampleRate);
+                        if (AL.GetError() != ALError.NoError)
+                        {
+                            _freeBuffers.Push(bufferId);
+                            return true;
+                        }
+
+                        AL.SourceQueueBuffer(_source, bufferId);
+                        if (AL.GetError() != ALError.NoError)
+                        {
+                            _freeBuffers.Push(bufferId);
+                            return true;
+                        }
+
+                        _queuedBuffers.Enqueue(new QueuedBuffer(bufferId, frameCount));
+
+                        if (!_isPaused)
+                        {
+                            var state = (ALSourceState)AL.GetSource(_source, ALGetSourcei.SourceState);
+                            if (state != ALSourceState.Playing)
+                            {
+                                AL.Source(_source, ALSourcef.Gain, _volume);
+                                AL.SourcePlay(_source);
+                            }
+                        }
+
+                        return true;
+                    }, fallback: true);
+
+                    if (queued)
+                    {
+                        return;
                     }
-                });
+
+                    if (_isPaused || Environment.TickCount64 >= deadline)
+                    {
+                        Interlocked.Increment(ref _droppedPackets);
+                        return;
+                    }
+
+                    shouldRetry = true;
+                }
+
+                if (shouldRetry)
+                {
+                    Thread.Sleep(BackpressurePollMs);
+                }
             }
         }
 
@@ -1136,12 +2315,12 @@ namespace AssetStudio.Avalonia.Services.Audio
 
                 OpenAlContextManager.Execute(() =>
                 {
-                    try { _ = AL.GetError(); } catch { }
+                    try { _ = AL.GetError(); } catch (Exception) { /* clear AL error state */ }
                     var buffersToDelete = new HashSet<int>();
 
                     if (source != 0)
                     {
-                        try { AL.SourceStop(source); } catch { }
+                        try { AL.SourceStop(source); } catch (Exception) { /* best-effort source stop */ }
                         try
                         {
                             var processed = AL.GetSource(source, ALGetSourcei.BuffersProcessed);
@@ -1154,13 +2333,14 @@ namespace AssetStudio.Avalonia.Services.Audio
                                 }
                             }
                         }
-                        catch { }
+                        catch (Exception)
+                        {
+                            // Best-effort unqueue before detaching buffers.
+                        }
 
-                        // Explicitly detach any remaining queued buffer (critical on Apple's OpenAL.framework
-                        // where alDeleteBuffers returns AL_INVALID_OPERATION if any buffer stays attached).
-                        try { AL.Source(source, ALSourcei.Buffer, 0); } catch { }
-                        try { _ = AL.GetError(); } catch { }
-                        try { AL.DeleteSource(source); } catch { }
+                        try { AL.Source(source, ALSourcei.Buffer, 0); } catch (Exception) { /* best-effort buffer detach */ }
+                        try { _ = AL.GetError(); } catch (Exception) { /* clear AL error state */ }
+                        try { AL.DeleteSource(source); } catch (Exception) { /* best-effort source delete */ }
                     }
 
                     while (_queuedBuffers.Count > 0)
@@ -1183,7 +2363,7 @@ namespace AssetStudio.Avalonia.Services.Audio
 
                     foreach (var id in buffersToDelete)
                     {
-                        try { AL.DeleteBuffer(id); } catch { }
+                        try { AL.DeleteBuffer(id); } catch (Exception) { /* best-effort buffer delete */ }
                     }
 
                     try
@@ -1191,7 +2371,10 @@ namespace AssetStudio.Avalonia.Services.Audio
                         LastDisposeError = AL.GetError();
                         while (AL.GetError() != ALError.NoError) { }
                     }
-                    catch { }
+                    catch (Exception)
+                    {
+                        // Best-effort diagnostic error drain during teardown.
+                    }
                 });
 
                 _lease.Dispose();
@@ -1237,7 +2420,6 @@ namespace AssetStudio.Avalonia.Services.Audio
                 }
             }
 
-            // Ensure all remaining queued buffers are detached (Apple OpenAL.framework compatibility).
             AL.Source(_source, ALSourcei.Buffer, 0);
             _ = AL.GetError();
 

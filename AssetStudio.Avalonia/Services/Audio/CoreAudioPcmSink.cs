@@ -450,10 +450,12 @@ namespace AssetStudio.Avalonia.Services.Audio
                         {
                             // Never leave enqueued buffers stranded on an unstarted queue (which would starve _freeBufferSignal).
                             LastError = $"CoreAudio AudioQueueStart failed (OSStatus {startStatus}).";
-                            try { AudioQueueStop(_queue, 1); } catch { }
-                            try { AudioQueueReset(_queue); } catch { }
+                            try { AudioQueueStop(_queue, 1); } catch (Exception) { /* best-effort teardown */ }
+                            try { AudioQueueReset(_queue); } catch (Exception) { /* best-effort teardown */ }
                             _started = false;
+                            Volatile.Write(ref _activeBufferCount, 0);
                             Volatile.Write(ref _bufferedBytes, 0);
+                            TrySetDrainedSignal();
                             return false;
                         }
                     }
@@ -510,7 +512,9 @@ namespace AssetStudio.Avalonia.Services.Audio
                 AudioQueueReset(_queue);
                 _started = false;
                 _paused = false;
+                Volatile.Write(ref _activeBufferCount, 0);
                 Volatile.Write(ref _bufferedBytes, 0);
+                TrySetDrainedSignal();
             }
         }
 
@@ -581,7 +585,7 @@ namespace AssetStudio.Avalonia.Services.Audio
                 _queue = IntPtr.Zero;
                 if (queue != IntPtr.Zero)
                 {
-                    try { AudioQueueDispose(queue, 1); } catch { }
+                    try { AudioQueueDispose(queue, 1); } catch (Exception) { /* best-effort teardown */ }
                 }
 
                 // Free the GCHandle ONLY after AudioQueueDispose(queue, true) returns,
@@ -593,9 +597,9 @@ namespace AssetStudio.Avalonia.Services.Audio
             }
 
             TrySetDrainedSignal();
-            try { _freeBufferSignal.Release(); } catch { }
-            try { _drainedSignal.Dispose(); } catch { }
-            try { _freeBufferSignal.Dispose(); } catch { }
+            try { _freeBufferSignal.Release(); } catch (Exception) { /* signal may already be full or disposed */ }
+            try { _drainedSignal.Dispose(); } catch (ObjectDisposedException) { }
+            try { _freeBufferSignal.Dispose(); } catch (ObjectDisposedException) { }
         }
 
         private void TryReturnFreeBuffer(IntPtr bufferPtr)
