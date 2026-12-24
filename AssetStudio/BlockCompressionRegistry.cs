@@ -1211,8 +1211,8 @@ namespace AssetStudio
         internal long CoalescedRequestCount => _engine.CoalescedRequestCount;
         internal long PrefetchScheduledCount => _engine.PrefetchScheduledCount;
         internal long PrefetchHitCount => _engine.PrefetchHitCount;
-        internal long TotalDecompressedBytes => _engine.TotalDecompressedBytes;
-        internal long DirectZeroCopyReadBytes => _engine.DirectZeroCopyReadBytes;
+        public long TotalDecompressedBytes => _engine.TotalDecompressedBytes;
+        public long DirectZeroCopyReadBytes => _engine.DirectZeroCopyReadBytes;
 
         internal bool EnableAdaptivePrefetch
         {

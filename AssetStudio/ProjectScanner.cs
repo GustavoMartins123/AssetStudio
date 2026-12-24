@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Enumeration;
@@ -11,6 +12,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using AssetStudio.Containers;
+using AssetStudio.Performance;
 using AssetStudio.Scheduling;
 
 namespace AssetStudio
@@ -239,6 +241,28 @@ namespace AssetStudio
             string path,
             CancellationToken cancellationToken = default,
             IProgress<ScanProgress>? progress = null)
+        {
+            var hub = PerformanceMetricsHub.Default;
+            bool trackPerf = hub.IsDetailedCollectionEnabled;
+            using var opScope = trackPerf ? hub.BeginOperationScope(PerformanceOperationKind.Scan) : null;
+            long scanStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
+            try
+            {
+                return ScanFolderCore(path, cancellationToken, progress);
+            }
+            finally
+            {
+                if (trackPerf)
+                {
+                    hub.RecordLoadDuration(PerformanceLoadStage.Scan, Stopwatch.GetElapsedTime(scanStart).TotalMilliseconds);
+                }
+            }
+        }
+
+        private static ProjectScanResult ScanFolderCore(
+            string path,
+            CancellationToken cancellationToken,
+            IProgress<ScanProgress>? progress)
         {
             var result = new ProjectScanResult
             {

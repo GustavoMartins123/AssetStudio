@@ -9,6 +9,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using AssetStudio.Performance;
 
 namespace AssetStudio.Diagnostics;
 
@@ -172,6 +173,8 @@ public sealed record SanitizedDiagnosticReport
     public IReadOnlyList<SanitizedUnreadableFileEntry> UnreadableFiles { get; init; } = Array.Empty<SanitizedUnreadableFileEntry>();
     public IReadOnlyList<SanitizedPluginSummaryEntry> PluginSummaries { get; init; } = Array.Empty<SanitizedPluginSummaryEntry>();
     public DiagnosticReportSummaryCounts SummaryCounts { get; init; } = new(0, 0, 0, 0, 0, 0, 0);
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PerformanceRegressionReport? PerformanceMetrics { get; init; }
 
     public string ToJson(bool indented = true)
     {

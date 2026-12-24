@@ -5,6 +5,9 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using AssetStudio.Performance;
 
 namespace AssetStudio
 {
@@ -27,15 +30,87 @@ namespace AssetStudio
 
         public FileReader(string path) : this(path, OpenReadStream(path)) { }
 
-        private static FileStream OpenReadStream(string path) =>
-            new FileStream(path, new FileStreamOptions
+        private static FileStream OpenReadStream(string path)
+        {
+            var options = new FileStreamOptions
             {
                 Mode = FileMode.Open,
                 Access = FileAccess.Read,
                 Share = FileShare.ReadWrite | FileShare.Delete,
                 BufferSize = 4096,
                 Options = FileOptions.SequentialScan
-            });
+            };
+            return PerformanceMetricsHub.Default.IsDetailedCollectionEnabled
+                ? new MeteringReadFileStream(path, options)
+                : new FileStream(path, options);
+        }
+
+        private sealed class MeteringReadFileStream : FileStream
+        {
+            public MeteringReadFileStream(string path, FileStreamOptions options) : base(path, options)
+            {
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int read = base.Read(buffer, offset, count);
+                if (read > 0 && PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                {
+                    PerformanceMetricsHub.Default.RecordIoRead(read, 1);
+                }
+                return read;
+            }
+
+            public override int Read(Span<byte> buffer)
+            {
+                int read = base.Read(buffer);
+                if (read > 0 && PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                {
+                    PerformanceMetricsHub.Default.RecordIoRead(read, 1);
+                }
+                return read;
+            }
+
+            public override int ReadByte()
+            {
+                int value = base.ReadByte();
+                if (value >= 0 && PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                {
+                    PerformanceMetricsHub.Default.RecordIoRead(1, 1);
+                }
+                return value;
+            }
+
+            public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                int read = await base.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
+                if (read > 0 && PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                {
+                    PerformanceMetricsHub.Default.RecordIoRead(read, 1);
+                }
+                return read;
+            }
+
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                int read = await base.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (read > 0 && PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                {
+                    PerformanceMetricsHub.Default.RecordIoRead(read, 1);
+                }
+                return read;
+            }
+
+            public override long Seek(long offset, SeekOrigin origin)
+            {
+                long position = base.Seek(offset, origin);
+                if (PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                {
+                    PerformanceMetricsHub.Default.RecordIoSeek(1);
+                }
+                return position;
+            }
+        }
 
         public FileReader(string path, Stream stream)
             : this(path, PrepareStream(stream, path), EndianType.BigEndian, isInitialOpen: true)

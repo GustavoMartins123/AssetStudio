@@ -4038,6 +4038,7 @@ namespace AssetStudio.Indexing
                     }
                 }
 
+                Interlocked.Exchange(ref _pendingLazySemanticWriteCount, _pendingLazySemanticWritesByKey.Count);
                 EnsureBackgroundWriterRunningLocked();
             }
 
@@ -4069,6 +4070,7 @@ namespace AssetStudio.Indexing
                                 _pendingLazySemanticWritesByKey[pressureFlushWork.Key] = pressureFlushWork;
                             }
 
+                            Interlocked.Exchange(ref _pendingLazySemanticWriteCount, _pendingLazySemanticWritesByKey.Count);
                             EnsureBackgroundWriterRunningLocked();
                         }
                     }
@@ -4097,9 +4099,10 @@ namespace AssetStudio.Indexing
                     {
                         _pendingPreviewCacheWrites.Enqueue(previewWork);
                         _pendingPreviewCacheWritesByKey[previewWork.Key] = previewWork;
+                        Interlocked.Exchange(ref _pendingPreviewWriteCount, _pendingPreviewCacheWritesByKey.Count);
                         if (previewWork.PayloadBytes != null)
                         {
-                            _pendingPreviewQueuedBytes += previewWork.PayloadBytes.LongLength;
+                            Interlocked.Add(ref _pendingPreviewQueuedBytes, previewWork.PayloadBytes.LongLength);
                         }
                     }
                     else
@@ -4116,6 +4119,7 @@ namespace AssetStudio.Indexing
                     {
                         _pendingLazySemanticWrites.Enqueue(semanticWork);
                         _pendingLazySemanticWritesByKey[semanticWork.Key] = semanticWork;
+                        Interlocked.Exchange(ref _pendingLazySemanticWriteCount, _pendingLazySemanticWritesByKey.Count);
                     }
                     else
                     {
@@ -4671,7 +4675,9 @@ namespace AssetStudio.Indexing
                                 }
                                 _pendingPreviewCacheWrites.Clear();
                                 _pendingPreviewCacheWritesByKey.Clear();
-                                _pendingPreviewQueuedBytes = 0;
+                                Interlocked.Exchange(ref _pendingLazySemanticWriteCount, 0);
+                                Interlocked.Exchange(ref _pendingPreviewWriteCount, 0);
+                                Interlocked.Exchange(ref _pendingPreviewQueuedBytes, 0L);
                             }
                             return;
                         }
@@ -4681,6 +4687,7 @@ namespace AssetStudio.Indexing
                             var head = _pendingLazySemanticWrites.Dequeue();
                             if (_pendingLazySemanticWritesByKey.Remove(head.Key, out var latest))
                             {
+                                Interlocked.Exchange(ref _pendingLazySemanticWriteCount, _pendingLazySemanticWritesByKey.Count);
                                 semanticWork = latest;
                             }
                         }
@@ -4689,13 +4696,14 @@ namespace AssetStudio.Indexing
                             var head = _pendingPreviewCacheWrites.Dequeue();
                             if (_pendingPreviewCacheWritesByKey.Remove(head.Key, out var latest))
                             {
+                                Interlocked.Exchange(ref _pendingPreviewWriteCount, _pendingPreviewCacheWritesByKey.Count);
                                 if (latest.PayloadBytes != null)
                                 {
-                                    _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - latest.PayloadBytes.LongLength);
+                                    AddPendingPreviewQueuedBytes(-latest.PayloadBytes.LongLength);
                                 }
                                 if (_pendingPreviewCacheWritesByKey.Count == 0)
                                 {
-                                    _pendingPreviewQueuedBytes = 0;
+                                    Interlocked.Exchange(ref _pendingPreviewQueuedBytes, 0L);
                                 }
                                 previewWork = latest;
                             }
@@ -4771,6 +4779,7 @@ namespace AssetStudio.Indexing
                                             {
                                                 _pendingLazySemanticWrites.Enqueue(semanticWork);
                                                 _pendingLazySemanticWritesByKey[semanticWork.Key] = semanticWork;
+                                                Interlocked.Exchange(ref _pendingLazySemanticWriteCount, _pendingLazySemanticWritesByKey.Count);
                                             }
                                             else
                                             {
@@ -4872,9 +4881,10 @@ namespace AssetStudio.Indexing
                                         {
                                             _pendingPreviewCacheWrites.Enqueue(previewWork);
                                             _pendingPreviewCacheWritesByKey[previewWork.Key] = previewWork;
+                                            Interlocked.Exchange(ref _pendingPreviewWriteCount, _pendingPreviewCacheWritesByKey.Count);
                                             if (previewWork.PayloadBytes != null)
                                             {
-                                                _pendingPreviewQueuedBytes += previewWork.PayloadBytes.LongLength;
+                                                Interlocked.Add(ref _pendingPreviewQueuedBytes, previewWork.PayloadBytes.LongLength);
                                             }
                                             requeued = true;
                                         }
@@ -4962,6 +4972,7 @@ namespace AssetStudio.Indexing
                         var head = _pendingLazySemanticWrites.Dequeue();
                         if (_pendingLazySemanticWritesByKey.Remove(head.Key, out var latest))
                         {
+                            Interlocked.Exchange(ref _pendingLazySemanticWriteCount, _pendingLazySemanticWritesByKey.Count);
                             semanticWork = latest;
                         }
                     }
@@ -4970,13 +4981,14 @@ namespace AssetStudio.Indexing
                         var head = _pendingPreviewCacheWrites.Dequeue();
                         if (_pendingPreviewCacheWritesByKey.Remove(head.Key, out var latest))
                         {
+                            Interlocked.Exchange(ref _pendingPreviewWriteCount, _pendingPreviewCacheWritesByKey.Count);
                             if (latest.PayloadBytes != null)
                             {
-                                _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - latest.PayloadBytes.LongLength);
+                                AddPendingPreviewQueuedBytes(-latest.PayloadBytes.LongLength);
                             }
                             if (_pendingPreviewCacheWritesByKey.Count == 0)
                             {
-                                _pendingPreviewQueuedBytes = 0;
+                                Interlocked.Exchange(ref _pendingPreviewQueuedBytes, 0L);
                             }
                             previewWork = latest;
                         }

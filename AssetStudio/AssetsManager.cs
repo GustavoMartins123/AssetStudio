@@ -71,8 +71,25 @@ namespace AssetStudio
         private readonly ExternalTypeTreeLoader externalTypeTrees;
 
         internal AssetHandleMaterializer Materializer => materializer;
-        internal long MaterializationDecodeCount => materializer.MaterializationDecodeCount;
-        internal long CoalescedMaterializationCount => materializer.CoalescedMaterializationCount;
+        public long MaterializationDecodeCount => materializer.MaterializationDecodeCount;
+        public long CoalescedMaterializationCount => materializer.CoalescedMaterializationCount;
+
+        public long GetMaterializedObjectCount()
+        {
+            long total = 0;
+            lock (loadLock)
+            {
+                for (int i = 0; i < assetsFileList.Count; i++)
+                {
+                    var objects = assetsFileList[i].Objects;
+                    if (objects != null)
+                    {
+                        total += objects.Count;
+                    }
+                }
+            }
+            return total;
+        }
 
         public AssetsManager()
         {

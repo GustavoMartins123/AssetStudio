@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Performance;
 
 namespace AssetStudio
 {
@@ -104,6 +105,26 @@ namespace AssetStudio
                 Volatile.Write(ref _completion, created);
                 return created;
             }
+        }
+
+        private static long s_globalDecompressedBlockReads;
+        private static long s_globalDecompressedBytes;
+        private static long s_globalDirectZeroCopyReadBytes;
+
+        internal static long GlobalDecompressedBlockReads => Interlocked.Read(ref s_globalDecompressedBlockReads);
+        internal static long GlobalDecompressedBytes => Interlocked.Read(ref s_globalDecompressedBytes);
+        internal static long GlobalDirectZeroCopyReadBytes => Interlocked.Read(ref s_globalDirectZeroCopyReadBytes);
+
+        static BundleBlockCacheEngine()
+        {
+            PerformanceMetricsHub.Default.RegisterResetCallback(ResetGlobalPerformanceCounters);
+        }
+
+        private static void ResetGlobalPerformanceCounters()
+        {
+            Interlocked.Exchange(ref s_globalDecompressedBlockReads, 0L);
+            Interlocked.Exchange(ref s_globalDecompressedBytes, 0L);
+            Interlocked.Exchange(ref s_globalDirectZeroCopyReadBytes, 0L);
         }
 
         private readonly object _stateLock = new();
@@ -363,6 +384,10 @@ namespace AssetStudio
                         long sourceOffset = checked(_sourceBaseOffset + entry.CompressedOffset + offsetInBlock);
                         ReadExactFromSource(destination.Slice(copied, remainingInBlock), sourceOffset);
                         Interlocked.Add(ref _directZeroCopyReadBytes, remainingInBlock);
+                        if (PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                        {
+                            Interlocked.Add(ref s_globalDirectZeroCopyReadBytes, remainingInBlock);
+                        }
                         copied += remainingInBlock;
                         pos += remainingInBlock;
                         continue;
@@ -455,6 +480,10 @@ namespace AssetStudio
                         long sourceOffset = checked(_sourceBaseOffset + entry.CompressedOffset + offsetInBlock);
                         ReadExactFromSource(destination.Span.Slice(copied, remainingInBlock), sourceOffset);
                         Interlocked.Add(ref _directZeroCopyReadBytes, remainingInBlock);
+                        if (PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                        {
+                            Interlocked.Add(ref s_globalDirectZeroCopyReadBytes, remainingInBlock);
+                        }
                         copied += remainingInBlock;
                         pos += remainingInBlock;
                         continue;
@@ -878,6 +907,11 @@ namespace AssetStudio
 
                 Interlocked.Increment(ref _decompressedBlockReadCount);
                 Interlocked.Add(ref _totalDecompressedBytes, uncompressedSize);
+                if (PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                {
+                    Interlocked.Increment(ref s_globalDecompressedBlockReads);
+                    Interlocked.Add(ref s_globalDecompressedBytes, uncompressedSize);
+                }
                 AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.DecompressedBundle);
 
                 lock (_stateLock)

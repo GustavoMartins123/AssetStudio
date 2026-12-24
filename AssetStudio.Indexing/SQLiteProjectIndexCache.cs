@@ -248,6 +248,8 @@ namespace AssetStudio.Indexing
         private readonly Dictionary<string, PendingLazySemanticWrite> _pendingLazySemanticWritesByKey = new(StringComparer.Ordinal);
         private readonly Queue<PendingPreviewCacheWrite> _pendingPreviewCacheWrites = new();
         private readonly Dictionary<string, PendingPreviewCacheWrite> _pendingPreviewCacheWritesByKey = new(StringComparer.Ordinal);
+        private int _pendingLazySemanticWriteCount;
+        private int _pendingPreviewWriteCount;
         private long _pendingPreviewQueuedBytes;
         private readonly object _previewTouchLock = new();
         private readonly Dictionary<string, Dictionary<long, string>> _pendingPreviewTouchesByDb;
@@ -318,6 +320,38 @@ namespace AssetStudio.Indexing
         internal bool CaseSensitivePaths => _caseSensitivePaths;
         internal long PhysicalReadConnectionsOpened => Interlocked.Read(ref _physicalReadConnectionsOpened);
         internal long ReadPoolHits => Interlocked.Read(ref _readPoolHits);
+        public int PendingLazySemanticWriteCount => Interlocked.CompareExchange(ref _pendingLazySemanticWriteCount, 0, 0);
+        public int PendingPreviewWriteCount => Interlocked.CompareExchange(ref _pendingPreviewWriteCount, 0, 0);
+        public long PendingPreviewQueuedBytes => Interlocked.Read(ref _pendingPreviewQueuedBytes);
+
+        private void AddPendingPreviewQueuedBytes(long delta)
+        {
+            if (delta == 0)
+            {
+                return;
+            }
+
+            if (delta > 0)
+            {
+                Interlocked.Add(ref _pendingPreviewQueuedBytes, delta);
+                return;
+            }
+
+            while (true)
+            {
+                long current = Interlocked.Read(ref _pendingPreviewQueuedBytes);
+                long next = current + delta;
+                if (next < 0L)
+                {
+                    next = 0L;
+                }
+
+                if (Interlocked.CompareExchange(ref _pendingPreviewQueuedBytes, next, current) == current)
+                {
+                    return;
+                }
+            }
+        }
 
         public CacheDiagnosticEvent? LastDiagnostic
         {
@@ -2730,7 +2764,9 @@ namespace AssetStudio.Indexing
                     _pendingLazySemanticWritesByKey.Clear();
                     _pendingPreviewCacheWrites.Clear();
                     _pendingPreviewCacheWritesByKey.Clear();
-                    _pendingPreviewQueuedBytes = 0;
+                    Interlocked.Exchange(ref _pendingLazySemanticWriteCount, 0);
+                    Interlocked.Exchange(ref _pendingPreviewWriteCount, 0);
+                    Interlocked.Exchange(ref _pendingPreviewQueuedBytes, 0L);
                     bgTask = _bgWriterTask;
                     try
                     {

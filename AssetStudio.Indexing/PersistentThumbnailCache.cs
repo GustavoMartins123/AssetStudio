@@ -166,6 +166,7 @@ namespace AssetStudio.Indexing
         private long _missCount;
         private long _writeCount;
         private long _evictionCount;
+        private int _pendingWriteCount;
         private int _disposed;
 
         public PersistentThumbnailCache(
@@ -216,6 +217,7 @@ namespace AssetStudio.Indexing
 
         public string CacheRoot { get; }
         public string DatabasePath { get; }
+        public int PendingWriteCount => Math.Max(0, Volatile.Read(ref _pendingWriteCount));
 
         public long MaxDiskBytes
         {
@@ -271,6 +273,7 @@ namespace AssetStudio.Indexing
                 var pending = new PendingWrite(nextSeq, key, keyHash, metadata, compressedBytes);
                 if (_writeChannel.Writer.TryWrite(new QueueCommand(pending)))
                 {
+                    Interlocked.Increment(ref _pendingWriteCount);
                     _nextSeq = nextSeq;
                     EnsureWriterStartedLocked();
                 }
@@ -753,6 +756,7 @@ namespace AssetStudio.Indexing
                             case QueueItemKind.Write:
                                 if (command.Write != null)
                                 {
+                                    Interlocked.Decrement(ref _pendingWriteCount);
                                     batchWrites.Add(command.Write);
                                 }
                                 break;
@@ -802,7 +806,11 @@ namespace AssetStudio.Indexing
 
                 while (reader.TryRead(out var leftover))
                 {
-                    if (leftover.Kind == QueueItemKind.Flush)
+                    if (leftover.Kind == QueueItemKind.Write && leftover.Write != null)
+                    {
+                        Interlocked.Decrement(ref _pendingWriteCount);
+                    }
+                    else if (leftover.Kind == QueueItemKind.Flush)
                     {
                         leftover.FlushTcs?.TrySetResult();
                     }

@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using AssetStudio.Performance;
 
 namespace AssetStudio;
 
@@ -392,17 +393,34 @@ public static class ObjectExportService
             || options.Dependencies.Distinct().Count() != options.Dependencies.Count)
             throw new InvalidDataException("The selection contains a duplicate asset or dependency.");
 
+        var hub = PerformanceMetricsHub.Default;
+        bool trackPerf = hub.IsDetailedCollectionEnabled;
+        using var opScope = trackPerf ? hub.BeginOperationScope(PerformanceOperationKind.Export) : null;
+        long exportStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
         using var suspension = manager.LruCache.SuspendEviction();
         ExportReport? innerReport = null;
         string finalDestination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
-        WriteDirectory(destination, token, directory =>
+        try
         {
-            innerReport = ExportTo(manager, primary, mode, directory, finalDestination, options, allowPartialSingleAsset, token);
-        });
-        sw.Stop();
-        return innerReport != null
-            ? RebaseReportElapsedAndDestination(innerReport, finalDestination, sw.ElapsedMilliseconds)
-            : BuildSingleObjectSuccessReport(primary, mode, finalDestination, sw.ElapsedMilliseconds, exportedCount: 1);
+            WriteDirectory(destination, token, directory =>
+            {
+                innerReport = ExportTo(manager, primary, mode, directory, finalDestination, options, allowPartialSingleAsset, token);
+            });
+            sw.Stop();
+            return innerReport != null
+                ? RebaseReportElapsedAndDestination(innerReport, finalDestination, sw.ElapsedMilliseconds)
+                : BuildSingleObjectSuccessReport(primary, mode, finalDestination, sw.ElapsedMilliseconds, exportedCount: 1);
+        }
+        finally
+        {
+            if (trackPerf)
+            {
+                hub.RecordExportDuration(
+                    PerformanceExportStage.TotalExport,
+                    Stopwatch.GetElapsedTime(exportStart).TotalMilliseconds,
+                    items: innerReport?.ExportedCount ?? 0);
+            }
+        }
     }
 
     private static ExportReport ExportTo(AssetsManager manager, ExportObjectReference primary, string mode,
@@ -417,7 +435,12 @@ public static class ObjectExportService
         }
         var asset = primary.Resolve(manager);
         token.ThrowIfCancellationRequested();
-        switch (mode)
+        var perfHub = PerformanceMetricsHub.Default;
+        bool trackPerf = perfHub.IsDetailedCollectionEnabled;
+        long convertStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
+        try
+        {
+            switch (mode)
         {
             case "dump":
                 AssemblyLoader? loader = null;
@@ -529,6 +552,16 @@ public static class ObjectExportService
                 return ExportHierarchy(manager, primary, root, options, mode, directory, finalDestination, token);
             default:
                 throw new InvalidDataException($"Cannot export {asset.type} as {mode}.");
+            }
+        }
+        finally
+        {
+            if (trackPerf)
+            {
+                perfHub.RecordExportDuration(
+                    PerformanceExportStage.Convert,
+                    Stopwatch.GetElapsedTime(convertStart).TotalMilliseconds);
+            }
         }
     }
 

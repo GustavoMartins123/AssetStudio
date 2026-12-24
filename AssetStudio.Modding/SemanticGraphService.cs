@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Performance;
 using AssetStudio.Scheduling;
 
 namespace AssetStudio.Modding
@@ -147,95 +149,111 @@ namespace AssetStudio.Modding
             out SemanticAssetRelations semanticRelationsOut,
             CancellationToken cancellationToken = default)
         {
-            var localObjectToAssetItemCache = new Dictionary<AssetStudio.Object, AssetItem>(localExportableAssets.Count);
-            foreach (var item in localExportableAssets)
+            var perfHub = PerformanceMetricsHub.Default;
+            bool trackPerf = perfHub.IsDetailedCollectionEnabled;
+            using var linkScope = trackPerf ? perfHub.BeginOperationScope(PerformanceOperationKind.LinkBuild) : null;
+            long linkStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var asset = item.Asset;
-                if (asset != null)
+                var localObjectToAssetItemCache = new Dictionary<AssetStudio.Object, AssetItem>(localExportableAssets.Count);
+                foreach (var item in localExportableAssets)
                 {
-                    localObjectToAssetItemCache[asset] = item;
-                }
-            }
-
-            var localMeshToMaterialsCache = new Dictionary<Mesh, List<Material?>>();
-            var localMeshAssociatedRenderersCache = new Dictionary<Mesh, List<string>>();
-            var localMeshSourceTypesCache = new Dictionary<Mesh, HashSet<string>>();
-            var localMaterialMainTextureCache = new Dictionary<Material, Texture2D?>();
-            var localMaterialPreviewMaterialCache = new Dictionary<Material, Material?>();
-            var localMaterialTextureSlotsCache = new Dictionary<Material, Dictionary<string, Texture2D?>>();
-            var localSemanticRelations = new SemanticAssetRelations();
-
-            var sharedExternalLookup = BuildSharedExternalFileLookup(assetsFileList);
-            var fileResults = new AssetReferenceIndexBuildResult?[assetsFileList.Count];
-            Parallel.For(0, assetsFileList.Count, CreateSemanticGraphParallelOptions(0, cancellationToken), index =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                fileResults[index] = BuildAssetReferenceIndexForFile(assetsFileList[index], sharedExternalLookup, cancellationToken);
-            });
-
-            foreach (var fileResult in fileResults)
-            {
-                if (fileResult == null)
-                {
-                    continue;
-                }
-
-                foreach (var entry in fileResult.MaterialPreviewMaterialCache)
-                {
-                    localMaterialPreviewMaterialCache[entry.Key] = entry.Value;
-                }
-
-                foreach (var entry in fileResult.MaterialTextureSlotsCache)
-                {
-                    localMaterialTextureSlotsCache[entry.Key] = entry.Value;
-                }
-
-                foreach (var entry in fileResult.MaterialMainTextureCache)
-                {
-                    localMaterialMainTextureCache[entry.Key] = entry.Value;
-                }
-
-                localSemanticRelations.Merge(fileResult.SemanticRelations);
-
-                foreach (var entry in fileResult.MeshToMaterialsCache)
-                {
-                    AddMeshMaterialsToCache(localMeshToMaterialsCache, entry.Key, entry.Value);
-                }
-
-                foreach (var entry in fileResult.MeshSourceTypesCache)
-                {
-                    foreach (var sourceType in entry.Value)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var asset = item.Asset;
+                    if (asset != null)
                     {
-                        AddMeshAssociationToCache(
-                            localMeshSourceTypesCache,
-                            localMeshAssociatedRenderersCache,
-                            entry.Key,
-                            sourceType,
-                            null);
+                        localObjectToAssetItemCache[asset] = item;
                     }
                 }
 
-                foreach (var entry in fileResult.MeshAssociatedRenderersCache)
+                var localMeshToMaterialsCache = new Dictionary<Mesh, List<Material?>>();
+                var localMeshAssociatedRenderersCache = new Dictionary<Mesh, List<string>>();
+                var localMeshSourceTypesCache = new Dictionary<Mesh, HashSet<string>>();
+                var localMaterialMainTextureCache = new Dictionary<Material, Texture2D?>();
+                var localMaterialPreviewMaterialCache = new Dictionary<Material, Material?>();
+                var localMaterialTextureSlotsCache = new Dictionary<Material, Dictionary<string, Texture2D?>>();
+                var localSemanticRelations = new SemanticAssetRelations();
+
+                var sharedExternalLookup = BuildSharedExternalFileLookup(assetsFileList);
+                var fileResults = new AssetReferenceIndexBuildResult?[assetsFileList.Count];
+                Parallel.For(0, assetsFileList.Count, CreateSemanticGraphParallelOptions(0, cancellationToken), index =>
                 {
-                    if (!localMeshAssociatedRenderersCache.TryGetValue(entry.Key, out var renderers))
+                    cancellationToken.ThrowIfCancellationRequested();
+                    fileResults[index] = BuildAssetReferenceIndexForFile(assetsFileList[index], sharedExternalLookup, cancellationToken);
+                });
+
+                foreach (var fileResult in fileResults)
+                {
+                    if (fileResult == null)
                     {
-                        renderers = new List<string>();
-                        localMeshAssociatedRenderersCache[entry.Key] = renderers;
+                        continue;
                     }
 
-                    renderers.AddRange(entry.Value);
+                    foreach (var entry in fileResult.MaterialPreviewMaterialCache)
+                    {
+                        localMaterialPreviewMaterialCache[entry.Key] = entry.Value;
+                    }
+
+                    foreach (var entry in fileResult.MaterialTextureSlotsCache)
+                    {
+                        localMaterialTextureSlotsCache[entry.Key] = entry.Value;
+                    }
+
+                    foreach (var entry in fileResult.MaterialMainTextureCache)
+                    {
+                        localMaterialMainTextureCache[entry.Key] = entry.Value;
+                    }
+
+                    localSemanticRelations.Merge(fileResult.SemanticRelations);
+
+                    foreach (var entry in fileResult.MeshToMaterialsCache)
+                    {
+                        AddMeshMaterialsToCache(localMeshToMaterialsCache, entry.Key, entry.Value);
+                    }
+
+                    foreach (var entry in fileResult.MeshSourceTypesCache)
+                    {
+                        foreach (var sourceType in entry.Value)
+                        {
+                            AddMeshAssociationToCache(
+                                localMeshSourceTypesCache,
+                                localMeshAssociatedRenderersCache,
+                                entry.Key,
+                                sourceType,
+                                null);
+                        }
+                    }
+
+                    foreach (var entry in fileResult.MeshAssociatedRenderersCache)
+                    {
+                        if (!localMeshAssociatedRenderersCache.TryGetValue(entry.Key, out var renderers))
+                        {
+                            renderers = new List<string>();
+                            localMeshAssociatedRenderersCache[entry.Key] = renderers;
+                        }
+
+                        renderers.AddRange(entry.Value);
+                    }
+                }
+
+                objectToAssetItemCacheOut = localObjectToAssetItemCache;
+                meshToMaterialsCacheOut = localMeshToMaterialsCache;
+                meshAssociatedRenderersCacheOut = localMeshAssociatedRenderersCache;
+                meshSourceTypesCacheOut = localMeshSourceTypesCache;
+                materialMainTextureCacheOut = localMaterialMainTextureCache;
+                materialPreviewMaterialCacheOut = localMaterialPreviewMaterialCache;
+                materialTextureSlotsCacheOut = localMaterialTextureSlotsCache;
+                semanticRelationsOut = localSemanticRelations;
+            }
+            finally
+            {
+                if (trackPerf)
+                {
+                    perfHub.RecordLoadDuration(
+                        PerformanceLoadStage.SemanticLinks,
+                        Stopwatch.GetElapsedTime(linkStart).TotalMilliseconds);
                 }
             }
-
-            objectToAssetItemCacheOut = localObjectToAssetItemCache;
-            meshToMaterialsCacheOut = localMeshToMaterialsCache;
-            meshAssociatedRenderersCacheOut = localMeshAssociatedRenderersCache;
-            meshSourceTypesCacheOut = localMeshSourceTypesCache;
-            materialMainTextureCacheOut = localMaterialMainTextureCache;
-            materialPreviewMaterialCacheOut = localMaterialPreviewMaterialCache;
-            materialTextureSlotsCacheOut = localMaterialTextureSlotsCache;
-            semanticRelationsOut = localSemanticRelations;
         }
 
         internal static void BuildSemanticRelationsForFilesBackground(
@@ -256,39 +274,55 @@ namespace AssetStudio.Modding
                 return;
             }
 
-            var sharedExternalLookup = BuildSharedExternalFileLookup(assetsFileList);
-            if (assetsFileList.Count == 1 || maxDegreeOfParallelism == 1)
+            var perfHub = PerformanceMetricsHub.Default;
+            bool trackPerf = perfHub.IsDetailedCollectionEnabled;
+            using var linkScope = trackPerf ? perfHub.BeginOperationScope(PerformanceOperationKind.LinkBuild) : null;
+            long linkStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
+            try
             {
-                for (int i = 0; i < assetsFileList.Count; i++)
+                var sharedExternalLookup = BuildSharedExternalFileLookup(assetsFileList);
+                if (assetsFileList.Count == 1 || maxDegreeOfParallelism == 1)
+                {
+                    for (int i = 0; i < assetsFileList.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var singleFile = assetsFileList[i];
+                        if (singleFile != null)
+                        {
+                            var singleResult = BuildAssetReferenceIndexForFile(singleFile, sharedExternalLookup, cancellationToken);
+                            targetRelations.Merge(singleResult.SemanticRelations);
+                        }
+                    }
+                    return;
+                }
+
+                var fileResults = new SemanticAssetRelations?[assetsFileList.Count];
+                var parallelOptions = CreateSemanticGraphParallelOptions(maxDegreeOfParallelism, cancellationToken);
+                Parallel.For(0, assetsFileList.Count, parallelOptions, index =>
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var singleFile = assetsFileList[i];
-                    if (singleFile != null)
+                    var file = assetsFileList[index];
+                    if (file != null)
                     {
-                        var singleResult = BuildAssetReferenceIndexForFile(singleFile, sharedExternalLookup, cancellationToken);
-                        targetRelations.Merge(singleResult.SemanticRelations);
+                        fileResults[index] = BuildAssetReferenceIndexForFile(file, sharedExternalLookup, cancellationToken).SemanticRelations;
+                    }
+                });
+
+                foreach (var fileRelations in fileResults)
+                {
+                    if (fileRelations != null)
+                    {
+                        targetRelations.Merge(fileRelations);
                     }
                 }
-                return;
             }
-
-            var fileResults = new SemanticAssetRelations?[assetsFileList.Count];
-            var parallelOptions = CreateSemanticGraphParallelOptions(maxDegreeOfParallelism, cancellationToken);
-            Parallel.For(0, assetsFileList.Count, parallelOptions, index =>
+            finally
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var file = assetsFileList[index];
-                if (file != null)
+                if (trackPerf)
                 {
-                    fileResults[index] = BuildAssetReferenceIndexForFile(file, sharedExternalLookup, cancellationToken).SemanticRelations;
-                }
-            });
-
-            foreach (var fileRelations in fileResults)
-            {
-                if (fileRelations != null)
-                {
-                    targetRelations.Merge(fileRelations);
+                    perfHub.RecordLoadDuration(
+                        PerformanceLoadStage.SemanticLinks,
+                        Stopwatch.GetElapsedTime(linkStart).TotalMilliseconds);
                 }
             }
         }
@@ -2454,6 +2488,12 @@ namespace AssetStudio.Modding
             var effectiveFlushThreshold = Math.Max(1, stagingFlushRowThreshold);
             const int batchSize = 24;
             var parallelOptions = CreateSemanticGraphParallelOptions(0, cancellationToken);
+            var perfHub = PerformanceMetricsHub.Default;
+            bool trackPerf = perfHub.IsDetailedCollectionEnabled;
+            using var linkScope = trackPerf ? perfHub.BeginOperationScope(PerformanceOperationKind.LinkBuild) : null;
+            long linkStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
+            try
+            {
 
             for (var i = 0; i < sourcePaths.Count; i += batchSize)
             {
@@ -2724,6 +2764,16 @@ namespace AssetStudio.Modding
             }
 
             return new LazyConnectionBuildResult(mergedRelations, diagnostics);
+            }
+            finally
+            {
+                if (trackPerf)
+                {
+                    perfHub.RecordLoadDuration(
+                        PerformanceLoadStage.SemanticLinks,
+                        Stopwatch.GetElapsedTime(linkStart).TotalMilliseconds);
+                }
+            }
         }
 
         private static bool TryExtractCancellationException(

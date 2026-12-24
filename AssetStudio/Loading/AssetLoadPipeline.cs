@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Performance;
 using static AssetStudio.ImportHelper;
 
 namespace AssetStudio;
@@ -138,15 +140,25 @@ internal sealed class AssetLoadPipeline
         int threads = manager.LazyLoading
             ? AssetLoadConcurrency.GetConfiguredThreadCountOrDefault("ASSETSTUDIO_LAZY_LOAD_THREADS", AssetLoadConcurrency.DefaultLazyLoadThreadCount)
             : AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_LOAD_THREADS", AssetsManager.DefaultLoadThreadRatio);
+        var hub = PerformanceMetricsHub.Default;
+        bool trackPerf = hub.IsDetailedCollectionEnabled;
+        using var opScope = trackPerf ? hub.BeginOperationScope(PerformanceOperationKind.Load) : null;
+        long totalStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
+
         var stage = AssetOperationStage.Read;
         try
         {
+            long decompStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
             await queue.DrainLoadQueueAsync(context, highPriority, threads, IncrementCompleted).ConfigureAwait(false);
             manager.ThrowIfCanceledOrSuperseded(context);
             if (allowCatalog && manager.AutoLoadCatalogDependencies && !manager.EffectiveShouldStopLoading)
             {
                 await catalog.ResolveAndLoadAutoDependenciesAsync(files, context, highPriority, threads, IncrementCompleted).ConfigureAwait(false);
                 manager.ThrowIfCanceledOrSuperseded(context);
+            }
+            if (trackPerf)
+            {
+                hub.RecordLoadDuration(PerformanceLoadStage.Decompression, Stopwatch.GetElapsedTime(decompStart).TotalMilliseconds);
             }
 
             if (context.FirstLoadError is { } error)
@@ -157,12 +169,22 @@ internal sealed class AssetLoadPipeline
                 manager.LogInfo($"Skipped {skipped} external .assets dependency file(s) due to cascade settings.");
 
             stage = AssetOperationStage.Decoding;
+            long objectLoadStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
             await objects.ReadAssetsAsync(highPriority, context).ConfigureAwait(false);
+            if (trackPerf)
+            {
+                hub.RecordLoadDuration(PerformanceLoadStage.ObjectLoad, Stopwatch.GetElapsedTime(objectLoadStart).TotalMilliseconds);
+            }
             if (!manager.LazyLoading)
             {
                 manager.ThrowIfCanceledOrSuperseded(context);
                 stage = AssetOperationStage.ReferenceResolution;
+                long structStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
                 linker.ProcessAssets(context);
+                if (trackPerf)
+                {
+                    hub.RecordLoadDuration(PerformanceLoadStage.StructureBuild, Stopwatch.GetElapsedTime(structStart).TotalMilliseconds);
+                }
                 manager.ThrowIfCanceledOrSuperseded(context);
             }
             // A completed partial load deliberately keeps its valid files. An exception aborts the operation.
@@ -198,6 +220,13 @@ internal sealed class AssetLoadPipeline
         {
             manager.Files.Rollback(context);
             throw;
+        }
+        finally
+        {
+            if (trackPerf)
+            {
+                hub.RecordLoadDuration(PerformanceLoadStage.TotalProjectOpen, Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds);
+            }
         }
     }
 }

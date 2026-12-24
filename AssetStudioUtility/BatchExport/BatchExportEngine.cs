@@ -14,6 +14,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Interchange;
+using AssetStudio.Performance;
 using AssetStudio.Security;
 using AssetStudio.SpecializedExport;
 
@@ -53,6 +54,69 @@ namespace AssetStudio.BatchExport
     public sealed class BatchExportEngine
     {
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+        private static readonly object s_globalPipelineLock = new();
+        private static readonly List<ByteBackpressureGate> s_activePipelineGates = new();
+        private static long s_globalCompletedPeakInFlightBytes;
+        private static long s_globalCompletedBackpressureWaitCount;
+
+        public static (long InFlightBytes, long PeakInFlightBytes, long BackpressureWaits) GetGlobalPipelineTelemetry()
+        {
+            long inFlight = 0;
+            long peak = Interlocked.Read(ref s_globalCompletedPeakInFlightBytes);
+            long waits = Interlocked.Read(ref s_globalCompletedBackpressureWaitCount);
+
+            lock (s_globalPipelineLock)
+            {
+                for (int i = 0; i < s_activePipelineGates.Count; i++)
+                {
+                    var gate = s_activePipelineGates[i];
+                    inFlight += gate.InFlightBytes;
+                    long activePeak = gate.PeakInFlightBytes;
+                    if (activePeak > peak)
+                    {
+                        peak = activePeak;
+                    }
+                    waits += gate.BackpressureWaitCount;
+                }
+            }
+
+            return (inFlight, peak, waits);
+        }
+
+        private static void RegisterGlobalActivePipelineGate(ByteBackpressureGate gate)
+        {
+            lock (s_globalPipelineLock)
+            {
+                s_activePipelineGates.Add(gate);
+            }
+        }
+
+        private static void UnregisterGlobalActivePipelineGate(ByteBackpressureGate gate)
+        {
+            lock (s_globalPipelineLock)
+            {
+                s_activePipelineGates.Remove(gate);
+            }
+
+            RecordGlobalCompletedPeakInFlightBytes(gate.PeakInFlightBytes);
+            Interlocked.Add(ref s_globalCompletedBackpressureWaitCount, gate.BackpressureWaitCount);
+        }
+
+        private static void RecordGlobalCompletedPeakInFlightBytes(long candidatePeak)
+        {
+            while (true)
+            {
+                long current = Interlocked.Read(ref s_globalCompletedPeakInFlightBytes);
+                if (candidatePeak <= current)
+                {
+                    return;
+                }
+                if (Interlocked.CompareExchange(ref s_globalCompletedPeakInFlightBytes, candidatePeak, current) == current)
+                {
+                    return;
+                }
+            }
+        }
 
         public static readonly IReadOnlyList<ClassIDType> AllSupportedTypes = new[]
         {
@@ -86,6 +150,66 @@ namespace AssetStudio.BatchExport
         private AssemblyLoader? _assemblyLoader;
         private Dictionary<uint, string>? _bonePathHash;
         private Dictionary<uint, string>? _morphChannelNames;
+        private WeakReference<ByteBackpressureGate>? _activeBackpressureGate;
+        private long _completedPeakInFlightBytes;
+        private long _completedBackpressureWaitCount;
+
+        public long ActiveBackpressureInFlightBytes
+        {
+            get
+            {
+                var gateRef = Volatile.Read(ref _activeBackpressureGate);
+                return gateRef != null && gateRef.TryGetTarget(out var gate) ? gate.InFlightBytes : 0;
+            }
+        }
+
+        public long PeakBackpressureInFlightBytes
+        {
+            get
+            {
+                long peak = Interlocked.Read(ref _completedPeakInFlightBytes);
+                var gateRef = Volatile.Read(ref _activeBackpressureGate);
+                if (gateRef != null && gateRef.TryGetTarget(out var gate))
+                {
+                    long activePeak = gate.PeakInFlightBytes;
+                    if (activePeak > peak)
+                    {
+                        peak = activePeak;
+                    }
+                }
+                return peak;
+            }
+        }
+
+        public long BackpressureWaitCount
+        {
+            get
+            {
+                long waits = Interlocked.Read(ref _completedBackpressureWaitCount);
+                var gateRef = Volatile.Read(ref _activeBackpressureGate);
+                if (gateRef != null && gateRef.TryGetTarget(out var gate))
+                {
+                    waits += gate.BackpressureWaitCount;
+                }
+                return waits;
+            }
+        }
+
+        private void RecordCompletedPeakInFlightBytes(long candidatePeak)
+        {
+            while (true)
+            {
+                long current = Interlocked.Read(ref _completedPeakInFlightBytes);
+                if (candidatePeak <= current)
+                {
+                    return;
+                }
+                if (Interlocked.CompareExchange(ref _completedPeakInFlightBytes, candidatePeak, current) == current)
+                {
+                    return;
+                }
+            }
+        }
 
         public BatchExportEngine(AssetsManager assetsManager, ExportPreset preset)
         {
@@ -220,6 +344,13 @@ namespace AssetStudio.BatchExport
             }
 
             var sw = Stopwatch.StartNew();
+            var perfHub = PerformanceMetricsHub.Default;
+            bool trackPerf = perfHub.IsDetailedCollectionEnabled;
+            using var exportScope = trackPerf ? perfHub.BeginOperationScope(PerformanceOperationKind.Export) : null;
+            long totalExportStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
+            int totalExportedForPerf = 0;
+            try
+            {
             string fullOutputRoot = Path.GetFullPath(request.OutputDirectory);
             string manifestPath = !string.IsNullOrWhiteSpace(request.ManifestPath)
                 ? Path.GetFullPath(request.ManifestPath)
@@ -242,11 +373,16 @@ namespace AssetStudio.BatchExport
 
             var previousByKey = BuildPreviousEntryLookup(canReusePreviousManifest ? previousManifest : null);
 
+            long discoveryStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
             var matchedHandles = ExportFilterEvaluator.SelectHandles(
                 _assetsManager,
                 _preset.Filter,
                 request.DependencyResolver,
                 SupportedTypeSet);
+            if (trackPerf)
+            {
+                perfHub.RecordExportDuration(PerformanceExportStage.Discovery, Stopwatch.GetElapsedTime(discoveryStart).TotalMilliseconds);
+            }
 
             var resolver = new ExportPathResolver(fullOutputRoot, _preset.PathLayout);
             var entries = new List<BatchExportManifestEntry>(matchedHandles.Count);
@@ -291,6 +427,7 @@ namespace AssetStudio.BatchExport
             var hashBuffer = _preset.Execution.ComputeSourceChecksums
                 ? ArrayPool<byte>.Shared.Rent(64 * 1024)
                 : null;
+            long decodePlanStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
             try
             {
                 for (int p = 0; p < localityPreplan.Count; p++)
@@ -316,6 +453,10 @@ namespace AssetStudio.BatchExport
                 if (hashBuffer != null)
                 {
                     ArrayPool<byte>.Shared.Return(hashBuffer);
+                }
+                if (trackPerf)
+                {
+                    perfHub.RecordExportDuration(PerformanceExportStage.Decode, Stopwatch.GetElapsedTime(decodePlanStart).TotalMilliseconds);
                 }
             }
 
@@ -514,6 +655,14 @@ namespace AssetStudio.BatchExport
                         BoundedQueueCapacity = Math.Max(2, effectiveWrite * 2)
                     };
 
+                    using var pipelineGate = new ByteBackpressureGate(Math.Max(1L, effectivePlan.MaxPendingWriteBytes));
+                    bool registeredGate = false;
+                    if (trackPerf)
+                    {
+                        Volatile.Write(ref _activeBackpressureGate, new WeakReference<ByteBackpressureGate>(pipelineGate));
+                        RegisterGlobalActivePipelineGate(pipelineGate);
+                        registeredGate = true;
+                    }
                     try
                     {
                         BoundedStagedPipeline.RunAsync<LocalityOrderedItem<CanonicalItemPlan>, LocalityOrderedItem<CanonicalItemPlan>, StagedAssetResult>(
@@ -527,6 +676,7 @@ namespace AssetStudio.BatchExport
                             estimatePendingBytes: static item => Math.Max(1024L, item.Item.Handle.ByteSize),
                             writeStage: (item, ct) =>
                             {
+                                long itemStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
                                 var staged = ExecuteSingleItem(
                                     item.CanonicalIndex,
                                     item.Item,
@@ -536,6 +686,10 @@ namespace AssetStudio.BatchExport
                                     dryRun,
                                     runContext,
                                     ct);
+                                if (trackPerf)
+                                {
+                                    perfHub.RecordExportDuration(PerformanceExportStage.Encode, Stopwatch.GetElapsedTime(itemStart).TotalMilliseconds);
+                                }
                                 return ValueTask.FromResult(staged);
                             },
                             finalizeInOrder: (staged, _) => RecordSlotAndDrain(staged),
@@ -566,6 +720,7 @@ namespace AssetStudio.BatchExport
                                 });
                             },
                             cancellationToken: runCts.Token,
+                            backpressureGate: pipelineGate,
                             preserveFinalizationOrder: false).GetAwaiter().GetResult();
                     }
                     catch (OperationCanceledException) when (runCts.IsCancellationRequested || request.CancellationToken.IsCancellationRequested)
@@ -574,6 +729,16 @@ namespace AssetStudio.BatchExport
                         {
                             wasCancelled = true;
                         }
+                    }
+                    finally
+                    {
+                        if (registeredGate)
+                        {
+                            Volatile.Write(ref _activeBackpressureGate, null);
+                            UnregisterGlobalActivePipelineGate(pipelineGate);
+                        }
+                        RecordCompletedPeakInFlightBytes(pipelineGate.PeakInFlightBytes);
+                        Interlocked.Add(ref _completedBackpressureWaitCount, pipelineGate.BackpressureWaitCount);
                     }
                 }
             }
@@ -633,6 +798,7 @@ namespace AssetStudio.BatchExport
                 writtenManifestPath = manifestPath;
             }
 
+            totalExportedForPerf = exportedCount;
             return new BatchExportResult
             {
                 Manifest = manifest,
@@ -641,6 +807,14 @@ namespace AssetStudio.BatchExport
                 ElapsedMs = sw.ElapsedMilliseconds,
                 WasCancelled = wasCancelled
             };
+            }
+            finally
+            {
+                if (trackPerf)
+                {
+                    perfHub.RecordExportDuration(PerformanceExportStage.TotalExport, Stopwatch.GetElapsedTime(totalExportStart).TotalMilliseconds, items: totalExportedForPerf);
+                }
+            }
         }
 
         private void CommitSingleAssetResult(
@@ -676,10 +850,17 @@ namespace AssetStudio.BatchExport
 
                 if (!dryRun && !string.IsNullOrEmpty(commit.TempPath))
                 {
+                    var perfHub = PerformanceMetricsHub.Default;
+                    bool trackWritePerf = perfHub.IsDetailedCollectionEnabled;
+                    long writeStart = trackWritePerf ? Stopwatch.GetTimestamp() : 0;
                     EnsureParentDirectory(commit.FinalPath);
                     File.Move(commit.TempPath, commit.FinalPath, overwrite: true);
                     commit.TempPath = null;
                     commit.Committed = true;
+                    if (trackWritePerf && entry.OutputByteSize > 0)
+                    {
+                        perfHub.RecordIoWrite(entry.OutputByteSize, 1);
+                    }
 
                     if (commit.UncommittedSideFiles != null)
                     {
@@ -714,6 +895,11 @@ namespace AssetStudio.BatchExport
                     {
                         companions ??= new List<BatchCompanionArtifact>();
                         commit.WriteCompanionsAfterCommit(commit.FinalPath, entry.Sha256, companions);
+                    }
+
+                    if (trackWritePerf)
+                    {
+                        perfHub.RecordExportDuration(PerformanceExportStage.Write, Stopwatch.GetElapsedTime(writeStart).TotalMilliseconds);
                     }
 
                     if (companions != null && companions.Count > 0 && !ReferenceEquals(companions, entry.CompanionArtifacts))
@@ -1276,16 +1462,32 @@ namespace AssetStudio.BatchExport
 
             string sourceSha256 = plan.SourceSha256;
 
-            var stagedItems = StageAsset(
-                plan,
-                obj,
-                sourceSha256,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                runContext,
-                cancellationToken);
+            var perfHub = PerformanceMetricsHub.Default;
+            bool trackPerf = perfHub.IsDetailedCollectionEnabled;
+            long convertStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
+            List<StagedFileCommit> stagedItems;
+            try
+            {
+                stagedItems = StageAsset(
+                    plan,
+                    obj,
+                    sourceSha256,
+                    resolver,
+                    fullOutputRoot,
+                    previousByKey,
+                    dryRun,
+                    runContext,
+                    cancellationToken);
+            }
+            finally
+            {
+                if (trackPerf)
+                {
+                    perfHub.RecordExportDuration(
+                        PerformanceExportStage.Convert,
+                        Stopwatch.GetElapsedTime(convertStart).TotalMilliseconds);
+                }
+            }
 
             return new StagedAssetResult
             {

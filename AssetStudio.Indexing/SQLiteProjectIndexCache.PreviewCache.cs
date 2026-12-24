@@ -744,10 +744,10 @@ namespace AssetStudio.Indexing
 
                     if (_pendingPreviewCacheWritesByKey.Count == 0)
                     {
-                        _pendingPreviewQueuedBytes = 0;
+                        Interlocked.Exchange(ref _pendingPreviewQueuedBytes, 0L);
                     }
 
-                    var queuedBytes = _pendingPreviewQueuedBytes;
+                    var queuedBytes = Interlocked.Read(ref _pendingPreviewQueuedBytes);
                     if (queuedBytes + payloadLength > budgetBytes)
                     {
                         long recomputedBytes = 0;
@@ -760,7 +760,7 @@ namespace AssetStudio.Indexing
                         }
 
                         queuedBytes = recomputedBytes;
-                        _pendingPreviewQueuedBytes = recomputedBytes;
+                        Interlocked.Exchange(ref _pendingPreviewQueuedBytes, recomputedBytes);
                     }
 
                     if (queuedBytes + payloadLength <= budgetBytes)
@@ -783,7 +783,7 @@ namespace AssetStudio.Indexing
                         {
                             if (previous.PayloadBytes != null)
                             {
-                                _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - previous.PayloadBytes.LongLength);
+                                AddPendingPreviewQueuedBytes(-previous.PayloadBytes.LongLength);
                             }
 
                             TryDeleteSpilledTempFile(previous.SpilledTempPath);
@@ -795,7 +795,8 @@ namespace AssetStudio.Indexing
                             _pendingPreviewCacheWritesByKey[key] = item;
                         }
 
-                        _pendingPreviewQueuedBytes += payloadLength;
+                        Interlocked.Add(ref _pendingPreviewQueuedBytes, payloadLength);
+                        Interlocked.Exchange(ref _pendingPreviewWriteCount, _pendingPreviewCacheWritesByKey.Count);
                         EnsureBackgroundWriterRunningLocked();
                         return;
                     }
@@ -809,9 +810,14 @@ namespace AssetStudio.Indexing
                         var head = _pendingPreviewCacheWrites.Dequeue();
                         if (_pendingPreviewCacheWritesByKey.Remove(head.Key, out var latest))
                         {
+                            Interlocked.Exchange(ref _pendingPreviewWriteCount, _pendingPreviewCacheWritesByKey.Count);
                             if (latest.PayloadBytes != null)
                             {
-                                _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - latest.PayloadBytes.LongLength);
+                                AddPendingPreviewQueuedBytes(-latest.PayloadBytes.LongLength);
+                            }
+                            if (_pendingPreviewCacheWritesByKey.Count == 0)
+                            {
+                                Interlocked.Exchange(ref _pendingPreviewQueuedBytes, 0L);
                             }
 
                             drainHead = latest;
@@ -847,7 +853,7 @@ namespace AssetStudio.Indexing
                         {
                             if (previous.PayloadBytes != null)
                             {
-                                _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - previous.PayloadBytes.LongLength);
+                                AddPendingPreviewQueuedBytes(-previous.PayloadBytes.LongLength);
                             }
 
                             TryDeleteSpilledTempFile(previous.SpilledTempPath);
@@ -861,9 +867,10 @@ namespace AssetStudio.Indexing
 
                         if (incomingOnly.PayloadBytes != null)
                         {
-                            _pendingPreviewQueuedBytes += incomingOnly.PayloadBytes.LongLength;
+                            Interlocked.Add(ref _pendingPreviewQueuedBytes, incomingOnly.PayloadBytes.LongLength);
                         }
 
+                        Interlocked.Exchange(ref _pendingPreviewWriteCount, _pendingPreviewCacheWritesByKey.Count);
                         EnsureBackgroundWriterRunningLocked();
                         return;
                     }
@@ -927,9 +934,10 @@ namespace AssetStudio.Indexing
                         {
                             _pendingPreviewCacheWrites.Enqueue(itemToRequeue);
                             _pendingPreviewCacheWritesByKey[itemToRequeue.Key] = itemToRequeue;
+                            Interlocked.Exchange(ref _pendingPreviewWriteCount, _pendingPreviewCacheWritesByKey.Count);
                             if (itemToRequeue.PayloadBytes != null)
                             {
-                                _pendingPreviewQueuedBytes += itemToRequeue.PayloadBytes.LongLength;
+                                Interlocked.Add(ref _pendingPreviewQueuedBytes, itemToRequeue.PayloadBytes.LongLength);
                             }
                         }
                         else
@@ -941,7 +949,7 @@ namespace AssetStudio.Indexing
                         {
                             if (previous.PayloadBytes != null)
                             {
-                                _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - previous.PayloadBytes.LongLength);
+                                AddPendingPreviewQueuedBytes(-previous.PayloadBytes.LongLength);
                             }
 
                             TryDeleteSpilledTempFile(previous.SpilledTempPath);
@@ -955,9 +963,10 @@ namespace AssetStudio.Indexing
 
                         if (incoming.PayloadBytes != null)
                         {
-                            _pendingPreviewQueuedBytes += incoming.PayloadBytes.LongLength;
+                            Interlocked.Add(ref _pendingPreviewQueuedBytes, incoming.PayloadBytes.LongLength);
                         }
 
+                        Interlocked.Exchange(ref _pendingPreviewWriteCount, _pendingPreviewCacheWritesByKey.Count);
                         EnsureBackgroundWriterRunningLocked();
                         return;
                     }

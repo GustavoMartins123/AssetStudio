@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Performance;
 using Microsoft.Win32.SafeHandles;
 
 namespace AssetStudio
@@ -827,6 +828,11 @@ namespace AssetStudio
                         break;
                     }
 
+                    if (PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                    {
+                        PerformanceMetricsHub.Default.RecordIoRead(read, 1);
+                    }
+
                     pos += read;
                     totalCopied += read;
                     break;
@@ -843,6 +849,11 @@ namespace AssetStudio
                 using (var lease = _pool.AcquireLease(_entry))
                 {
                     filled = RandomAccess.Read(lease.Handle, buf.AsSpan(0, refillSize), pos);
+                }
+
+                if (filled > 0 && PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                {
+                    PerformanceMetricsHub.Default.RecordIoRead(filled, 1);
                 }
 
                 _readBufferFilePos = pos;
@@ -929,6 +940,10 @@ namespace AssetStudio
                 int read = await RandomAccess.ReadAsync(directLease.Handle, buffer, pos, cancellationToken).ConfigureAwait(false);
                 if (read > 0)
                 {
+                    if (PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+                    {
+                        PerformanceMetricsHub.Default.RecordIoRead(read, 1);
+                    }
                     Volatile.Write(ref _position, pos + read);
                 }
                 return read;
@@ -947,6 +962,11 @@ namespace AssetStudio
             using (var lease = _pool.AcquireLease(_entry))
             {
                 filled = await RandomAccess.ReadAsync(lease.Handle, buf.AsMemory(0, refillSize), pos, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (filled > 0 && PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+            {
+                PerformanceMetricsHub.Default.RecordIoRead(filled, 1);
             }
 
             _readBufferFilePos = pos;
@@ -992,6 +1012,10 @@ namespace AssetStudio
             }
 
             Volatile.Write(ref _position, target);
+            if (PerformanceMetricsHub.Default.IsDetailedCollectionEnabled)
+            {
+                PerformanceMetricsHub.Default.RecordIoSeek(1);
+            }
             return target;
         }
 
