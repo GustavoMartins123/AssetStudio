@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Buffers.Text;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -54,8 +55,22 @@ namespace AssetStudio.Analysis
         public string StructuralFingerprint { get; init; } = string.Empty;
         public string? ContentHash { get; init; }
         public string? SemanticPayloadHash { get; init; }
-        public IReadOnlyList<PortableSnapshotExternalResource> ExternalResources { get; init; } =
+        public IReadOnlyList<PortableSnapshotExternalResource> ExternalResources
+        {
+            get => _externalResources;
+            init => _externalResources = value;
+        }
+        private IReadOnlyList<PortableSnapshotExternalResource> _externalResources =
             Array.Empty<PortableSnapshotExternalResource>();
+
+        internal void FreezeCollections(bool cloneMutable)
+        {
+            _externalResources = PortableBuildSnapshotBuilder.FreezeList(_externalResources, cloneMutable);
+            for (int i = 0; i < _externalResources.Count; i++)
+            {
+                _externalResources[i]?.FreezeCollections(cloneMutable);
+            }
+        }
     }
 
     public sealed class PortableSnapshotExternalResource
@@ -63,8 +78,18 @@ namespace AssetStudio.Analysis
         public string RelativePath { get; init; } = string.Empty;
         public long Offset { get; init; }
         public long Size { get; init; }
-        public IReadOnlyList<PortableSnapshotExternalResourceInterval> IntervalHashes { get; init; } =
+        public IReadOnlyList<PortableSnapshotExternalResourceInterval> IntervalHashes
+        {
+            get => _intervalHashes;
+            init => _intervalHashes = value;
+        }
+        private IReadOnlyList<PortableSnapshotExternalResourceInterval> _intervalHashes =
             Array.Empty<PortableSnapshotExternalResourceInterval>();
+
+        internal void FreezeCollections(bool cloneMutable)
+        {
+            _intervalHashes = PortableBuildSnapshotBuilder.FreezeList(_intervalHashes, cloneMutable);
+        }
     }
 
     public sealed class PortableSnapshotExternalResourceInterval
@@ -78,6 +103,8 @@ namespace AssetStudio.Analysis
     {
         public const int CurrentSchemaVersion = 3;
 
+        private bool _isCanonicalValidated;
+
         public int SchemaVersion { get; init; } = CurrentSchemaVersion;
         public DateTimeOffset CreatedUtc { get; init; } = DateTimeOffset.UtcNow;
         public string EngineVersion { get; init; } = string.Empty;
@@ -85,8 +112,53 @@ namespace AssetStudio.Analysis
         public bool IncludesContentHashes { get; init; }
         public bool IncludesResourceFiles { get; init; } = true;
         public string SnapshotId { get; init; } = string.Empty;
-        public IReadOnlyList<PortableSnapshotFileEntry> Files { get; init; } = Array.Empty<PortableSnapshotFileEntry>();
-        public IReadOnlyList<PortableSnapshotAssetEntry> Assets { get; init; } = Array.Empty<PortableSnapshotAssetEntry>();
+        public IReadOnlyList<PortableSnapshotFileEntry> Files
+        {
+            get => _files;
+            init => _files = value;
+        }
+        private IReadOnlyList<PortableSnapshotFileEntry> _files = Array.Empty<PortableSnapshotFileEntry>();
+
+        public IReadOnlyList<PortableSnapshotAssetEntry> Assets
+        {
+            get => _assets;
+            init => _assets = value;
+        }
+        private IReadOnlyList<PortableSnapshotAssetEntry> _assets = Array.Empty<PortableSnapshotAssetEntry>();
+
+        internal bool IsCanonicalValidated => _isCanonicalValidated;
+
+        internal void FreezeAndMarkCanonicalValidated(bool cloneNestedLists)
+        {
+            _files = PortableBuildSnapshotBuilder.FreezeList(_files, cloneMutable: false);
+            _assets = PortableBuildSnapshotBuilder.FreezeList(_assets, cloneMutable: false);
+            for (int i = 0; i < _assets.Count; i++)
+            {
+                _assets[i]?.FreezeCollections(cloneNestedLists);
+            }
+
+            _isCanonicalValidated = true;
+        }
+
+        public void WriteJson(Stream stream, bool indented = true, CancellationToken cancellationToken = default)
+        {
+            PortableBuildSnapshotBuilder.WriteJson(this, stream, indented, cancellationToken);
+        }
+
+        public void WriteJsonFile(string path, bool indented = true, CancellationToken cancellationToken = default)
+        {
+            PortableBuildSnapshotBuilder.WriteJsonFile(this, path, indented, cancellationToken);
+        }
+
+        public static PortableBuildSnapshot ReadJson(Stream stream, CancellationToken cancellationToken = default)
+        {
+            return PortableBuildSnapshotBuilder.ReadJson(stream, cancellationToken);
+        }
+
+        public static PortableBuildSnapshot ReadJsonFile(string path, CancellationToken cancellationToken = default)
+        {
+            return PortableBuildSnapshotBuilder.ReadJsonFile(path, cancellationToken);
+        }
     }
 
     public sealed class SnapshotIncrementalStats
@@ -144,6 +216,7 @@ namespace AssetStudio.Analysis
         };
 
         private const int Sha256BufferSize = 128 * 1024;
+        private const int JsonFlushThresholdBytes = 64 * 1024;
         private const int MaxProbeBlocksInfoBytes = 32 * 1024 * 1024;
         private const int MaxSemanticObjectBufferBytes = 16 * 1024 * 1024;
 
@@ -154,6 +227,62 @@ namespace AssetStudio.Analysis
             DefaultIgnoreCondition = JsonIgnoreCondition.Never,
             Converters = { new JsonStringEnumConverter() }
         };
+
+        private static readonly JsonEncodedText PropSchemaVersion = JsonEncodedText.Encode("SchemaVersion");
+        private static readonly JsonEncodedText PropCreatedUtc = JsonEncodedText.Encode("CreatedUtc");
+        private static readonly JsonEncodedText PropEngineVersion = JsonEncodedText.Encode("EngineVersion");
+        private static readonly JsonEncodedText PropReadProfile = JsonEncodedText.Encode("ReadProfile");
+        private static readonly JsonEncodedText PropIncludesContentHashes = JsonEncodedText.Encode("IncludesContentHashes");
+        private static readonly JsonEncodedText PropIncludesResourceFiles = JsonEncodedText.Encode("IncludesResourceFiles");
+        private static readonly JsonEncodedText PropSnapshotId = JsonEncodedText.Encode("SnapshotId");
+        private static readonly JsonEncodedText PropFiles = JsonEncodedText.Encode("Files");
+        private static readonly JsonEncodedText PropAssets = JsonEncodedText.Encode("Assets");
+
+        private static readonly JsonEncodedText PropRelativePath = JsonEncodedText.Encode("RelativePath");
+        private static readonly JsonEncodedText PropFileSize = JsonEncodedText.Encode("FileSize");
+        private static readonly JsonEncodedText PropFileSha256 = JsonEncodedText.Encode("FileSha256");
+        private static readonly JsonEncodedText PropUnityVersion = JsonEncodedText.Encode("UnityVersion");
+        private static readonly JsonEncodedText PropFormatVersion = JsonEncodedText.Encode("FormatVersion");
+        private static readonly JsonEncodedText PropBundleFormatVersion = JsonEncodedText.Encode("BundleFormatVersion");
+        private static readonly JsonEncodedText PropContainerKind = JsonEncodedText.Encode("ContainerKind");
+        private static readonly JsonEncodedText PropObjectCount = JsonEncodedText.Encode("ObjectCount");
+        private static readonly JsonEncodedText PropHasTypeTrees = JsonEncodedText.Encode("HasTypeTrees");
+        private static readonly JsonEncodedText PropCompressionKind = JsonEncodedText.Encode("CompressionKind");
+
+        private static readonly JsonEncodedText PropRelativeFilePath = JsonEncodedText.Encode("RelativeFilePath");
+        private static readonly JsonEncodedText PropSerializedFileName = JsonEncodedText.Encode("SerializedFileName");
+        private static readonly JsonEncodedText PropPathId = JsonEncodedText.Encode("PathId");
+        private static readonly JsonEncodedText PropType = JsonEncodedText.Encode("Type");
+        private static readonly JsonEncodedText PropName = JsonEncodedText.Encode("Name");
+        private static readonly JsonEncodedText PropContainerPath = JsonEncodedText.Encode("ContainerPath");
+        private static readonly JsonEncodedText PropByteSize = JsonEncodedText.Encode("ByteSize");
+        private static readonly JsonEncodedText PropByteStart = JsonEncodedText.Encode("ByteStart");
+        private static readonly JsonEncodedText PropExternalStreamOffset = JsonEncodedText.Encode("ExternalStreamOffset");
+        private static readonly JsonEncodedText PropExternalStreamPath = JsonEncodedText.Encode("ExternalStreamPath");
+        private static readonly JsonEncodedText PropStructuralFingerprint = JsonEncodedText.Encode("StructuralFingerprint");
+        private static readonly JsonEncodedText PropContentHash = JsonEncodedText.Encode("ContentHash");
+        private static readonly JsonEncodedText PropSemanticPayloadHash = JsonEncodedText.Encode("SemanticPayloadHash");
+        private static readonly JsonEncodedText PropExternalResources = JsonEncodedText.Encode("ExternalResources");
+
+        private static readonly JsonEncodedText PropOffset = JsonEncodedText.Encode("Offset");
+        private static readonly JsonEncodedText PropSize = JsonEncodedText.Encode("Size");
+        private static readonly JsonEncodedText PropIntervalHashes = JsonEncodedText.Encode("IntervalHashes");
+        private static readonly JsonEncodedText PropSha256 = JsonEncodedText.Encode("Sha256");
+
+        private static readonly Dictionary<ClassIDType, JsonEncodedText> ClassIdJsonNames = BuildClassIdJsonNames();
+
+        private static Dictionary<ClassIDType, JsonEncodedText> BuildClassIdJsonNames()
+        {
+            var values = Enum.GetValues<ClassIDType>();
+            var map = new Dictionary<ClassIDType, JsonEncodedText>(values.Length);
+            for (int i = 0; i < values.Length; i++)
+            {
+                var value = values[i];
+                map.TryAdd(value, JsonEncodedText.Encode(value.ToString()));
+            }
+
+            return map;
+        }
 
         public static PortableBuildSnapshot Create(
             IEnumerable<PortableSnapshotFileEntry> files,
@@ -198,7 +327,13 @@ namespace AssetStudio.Analysis
                 Assets = sortedAssets
             };
 
-            EnsureValid(snapshot, cancellationToken);
+            var fieldErrors = ValidateFieldsCore(snapshot, cancellationToken);
+            if (fieldErrors.Count > 0)
+            {
+                new PortableSnapshotValidationResult(fieldErrors).ThrowIfInvalid();
+            }
+
+            snapshot.FreezeAndMarkCanonicalValidated(cloneNestedLists: true);
             return snapshot;
         }
 
@@ -486,6 +621,9 @@ namespace AssetStudio.Analysis
             if (options.IncludeContentHashes
                 && (changedResourcePaths.Count > 0 || !options.IncludeResourceFiles))
             {
+                var changedResourcePathSet = changedResourcePaths.Count > 0
+                    ? new HashSet<string>(changedResourcePaths, pathComparer)
+                    : null;
                 for (int i = 0; i < currentHashes.Count; i++)
                 {
                     if (!initialReuseFlags[i])
@@ -501,11 +639,10 @@ namespace AssetStudio.Analysis
                             out var previousAssets);
                         if (!ExternalResourcesUnchangedForFile(
                             previousAssets,
-                            changedResourcePaths,
+                            changedResourcePathSet,
                             currentPathSet,
-                            rootFullPath,
-                            pathComparer,
                             options.IncludeResourceFiles,
+                            rootFullPath,
                             cancellationToken))
                         {
                             initialReuseFlags[i] = false;
@@ -585,6 +722,39 @@ namespace AssetStudio.Analysis
             ArgumentNullException.ThrowIfNull(snapshot);
             cancellationToken.ThrowIfCancellationRequested();
 
+            var errors = ValidateFieldsCore(snapshot, cancellationToken);
+
+            if (string.IsNullOrWhiteSpace(snapshot.SnapshotId))
+            {
+                errors.Add("SnapshotId is missing.");
+            }
+            else if (errors.Count == 0)
+            {
+                var filesForHash = IsFilesSorted(snapshot.Files!) ? snapshot.Files! : SortFiles(snapshot.Files!);
+                var assetsForHash = IsAssetsSorted(snapshot.Assets!) ? snapshot.Assets! : SortAssets(snapshot.Assets!);
+                var expectedId = ComputeSnapshotId(
+                    snapshot.SchemaVersion,
+                    snapshot.EngineVersion ?? string.Empty,
+                    snapshot.ReadProfile ?? string.Empty,
+                    snapshot.IncludesContentHashes,
+                    filesForHash,
+                    assetsForHash,
+                    cancellationToken,
+                    snapshot.IncludesResourceFiles);
+
+                if (!string.Equals(snapshot.SnapshotId, expectedId, StringComparison.Ordinal))
+                {
+                    errors.Add($"SnapshotId digest mismatch: recorded '{snapshot.SnapshotId}', computed '{expectedId}'.");
+                }
+            }
+
+            return new PortableSnapshotValidationResult(errors);
+        }
+
+        private static List<string> ValidateFieldsCore(
+            PortableBuildSnapshot snapshot,
+            CancellationToken cancellationToken)
+        {
             var errors = new List<string>();
 
             if (snapshot.SchemaVersion != PortableBuildSnapshot.CurrentSchemaVersion)
@@ -604,11 +774,11 @@ namespace AssetStudio.Analysis
 
             if (errors.Count > 0)
             {
-                return new PortableSnapshotValidationResult(errors);
+                return errors;
             }
 
-            var seenFiles = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < snapshot.Files!.Count; i++)
+            var seenFiles = new HashSet<string>(snapshot.Files!.Count, StringComparer.Ordinal);
+            for (int i = 0; i < snapshot.Files.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var file = snapshot.Files[i];
@@ -649,10 +819,14 @@ namespace AssetStudio.Analysis
                 }
             }
 
-            var seenAssets = new HashSet<(string RelativeFilePath, string SerializedFileName, long PathId)>();
-            for (int i = 0; i < snapshot.Assets!.Count; i++)
+            var seenAssets = new HashSet<(string RelativeFilePath, string SerializedFileName, long PathId)>(snapshot.Assets!.Count);
+            for (int i = 0; i < snapshot.Assets.Count; i++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                if ((i & 0x3FF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 var asset = snapshot.Assets[i];
                 if (asset == null)
                 {
@@ -737,9 +911,11 @@ namespace AssetStudio.Analysis
                 {
                     errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) contains ExternalResources when IncludesContentHashes is false.");
                 }
-                else
+                else if (asset.ExternalResources.Count > 0)
                 {
-                    var seenResources = new HashSet<(string RelativePath, long Offset, long Size)>();
+                    var seenResources = asset.ExternalResources.Count > 1
+                        ? new HashSet<(string RelativePath, long Offset, long Size)>(asset.ExternalResources.Count)
+                        : null;
                     for (int resourceIndex = 0; resourceIndex < asset.ExternalResources.Count; resourceIndex++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
@@ -760,7 +936,7 @@ namespace AssetStudio.Analysis
                         {
                             errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) has invalid external resource range ({resource.Offset}, {resource.Size}).");
                         }
-                        if (!seenResources.Add((resource.RelativePath ?? string.Empty, resource.Offset, resource.Size)))
+                        if (seenResources != null && !seenResources.Add((resource.RelativePath ?? string.Empty, resource.Offset, resource.Size)))
                         {
                             errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) has duplicate external resource range '{resource.RelativePath}' at offset {resource.Offset}.");
                         }
@@ -809,33 +985,18 @@ namespace AssetStudio.Analysis
                 }
             }
 
-            if (string.IsNullOrWhiteSpace(snapshot.SnapshotId))
-            {
-                errors.Add("SnapshotId is missing.");
-            }
-            else if (errors.Count == 0)
-            {
-                var expectedId = ComputeSnapshotId(
-                    snapshot.SchemaVersion,
-                    snapshot.EngineVersion ?? string.Empty,
-                    snapshot.ReadProfile ?? string.Empty,
-                    snapshot.IncludesContentHashes,
-                    SortFiles(snapshot.Files),
-                    SortAssets(snapshot.Assets),
-                    cancellationToken,
-                    snapshot.IncludesResourceFiles);
-
-                if (!string.Equals(snapshot.SnapshotId, expectedId, StringComparison.Ordinal))
-                {
-                    errors.Add($"SnapshotId digest mismatch: recorded '{snapshot.SnapshotId}', computed '{expectedId}'.");
-                }
-            }
-
-            return new PortableSnapshotValidationResult(errors);
+            return errors;
         }
 
         public static void EnsureValid(PortableBuildSnapshot snapshot, CancellationToken cancellationToken = default)
         {
+            ArgumentNullException.ThrowIfNull(snapshot);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (snapshot.IsCanonicalValidated)
+            {
+                return;
+            }
+
             ValidateIntegrity(snapshot, cancellationToken).ThrowIfInvalid();
         }
 
@@ -843,7 +1004,238 @@ namespace AssetStudio.Analysis
         {
             ArgumentNullException.ThrowIfNull(snapshot);
             EnsureValid(snapshot);
-            return JsonSerializer.Serialize(snapshot, JsonOptions);
+            using var ms = new MemoryStream();
+            WriteJsonCore(snapshot, ms, indented: true, CancellationToken.None);
+            return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+        }
+
+        public static void WriteJson(
+            PortableBuildSnapshot snapshot,
+            Stream stream,
+            bool indented = true,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(snapshot);
+            ArgumentNullException.ThrowIfNull(stream);
+            EnsureValid(snapshot, cancellationToken);
+            WriteJsonCore(snapshot, stream, indented, cancellationToken);
+        }
+
+        public static void WriteJsonFile(
+            PortableBuildSnapshot snapshot,
+            string path,
+            bool indented = true,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(snapshot);
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                throw new ArgumentException("Output path must not be empty.", nameof(path));
+            }
+
+            EnsureValid(snapshot, cancellationToken);
+            var fullPath = Path.GetFullPath(path);
+            var dir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            using var stream = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
+            WriteJsonCore(snapshot, stream, indented, cancellationToken);
+        }
+
+        private static void WriteJsonCore(
+            PortableBuildSnapshot snapshot,
+            Stream stream,
+            bool indented,
+            CancellationToken cancellationToken)
+        {
+            using var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = indented });
+            writer.WriteStartObject();
+            writer.WriteNumber(PropSchemaVersion, snapshot.SchemaVersion);
+            writer.WriteString(PropCreatedUtc, snapshot.CreatedUtc);
+            writer.WriteString(PropEngineVersion, snapshot.EngineVersion);
+            writer.WriteString(PropReadProfile, snapshot.ReadProfile);
+            writer.WriteBoolean(PropIncludesContentHashes, snapshot.IncludesContentHashes);
+            writer.WriteBoolean(PropIncludesResourceFiles, snapshot.IncludesResourceFiles);
+            writer.WriteString(PropSnapshotId, snapshot.SnapshotId);
+
+            writer.WritePropertyName(PropFiles);
+            writer.WriteStartArray();
+            for (int i = 0; i < snapshot.Files.Count; i++)
+            {
+                if ((i & 0xFF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (writer.BytesPending >= JsonFlushThresholdBytes)
+                    {
+                        writer.Flush();
+                    }
+                }
+
+                WriteFileEntryJson(writer, snapshot.Files[i]);
+            }
+            writer.WriteEndArray();
+
+            writer.WritePropertyName(PropAssets);
+            writer.WriteStartArray();
+            for (int i = 0; i < snapshot.Assets.Count; i++)
+            {
+                if ((i & 0xFF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (writer.BytesPending >= JsonFlushThresholdBytes)
+                    {
+                        writer.Flush();
+                    }
+                }
+
+                WriteAssetEntryJson(writer, snapshot.Assets[i]);
+            }
+            writer.WriteEndArray();
+
+            writer.WriteEndObject();
+            writer.Flush();
+        }
+
+        internal static void WriteFileEntryJson(Utf8JsonWriter writer, PortableSnapshotFileEntry file)
+        {
+            writer.WriteStartObject();
+            writer.WriteString(PropRelativePath, file.RelativePath);
+            writer.WriteNumber(PropFileSize, file.FileSize);
+            writer.WriteString(PropFileSha256, file.FileSha256);
+            writer.WriteString(PropUnityVersion, file.UnityVersion);
+            writer.WriteNumber(PropFormatVersion, file.FormatVersion);
+            if (file.BundleFormatVersion.HasValue)
+            {
+                writer.WriteNumber(PropBundleFormatVersion, file.BundleFormatVersion.Value);
+            }
+            else
+            {
+                writer.WriteNull(PropBundleFormatVersion);
+            }
+
+            writer.WriteString(PropContainerKind, file.ContainerKind);
+            writer.WriteNumber(PropObjectCount, file.ObjectCount);
+            if (file.HasTypeTrees.HasValue)
+            {
+                writer.WriteBoolean(PropHasTypeTrees, file.HasTypeTrees.Value);
+            }
+            else
+            {
+                writer.WriteNull(PropHasTypeTrees);
+            }
+
+            if (file.CompressionKind != null)
+            {
+                writer.WriteString(PropCompressionKind, file.CompressionKind);
+            }
+            else
+            {
+                writer.WriteNull(PropCompressionKind);
+            }
+
+            writer.WriteEndObject();
+        }
+
+        internal static void WriteAssetEntryJson(Utf8JsonWriter writer, PortableSnapshotAssetEntry asset)
+        {
+            writer.WriteStartObject();
+            writer.WriteString(PropRelativeFilePath, asset.RelativeFilePath);
+            writer.WriteString(PropSerializedFileName, asset.SerializedFileName);
+            writer.WriteNumber(PropPathId, asset.PathId);
+            if (ClassIdJsonNames.TryGetValue(asset.Type, out var typeName))
+            {
+                writer.WriteString(PropType, typeName);
+            }
+            else
+            {
+                writer.WriteNumber(PropType, (int)asset.Type);
+            }
+
+            writer.WriteString(PropName, asset.Name);
+            writer.WriteString(PropContainerPath, asset.ContainerPath);
+            writer.WriteNumber(PropByteSize, asset.ByteSize);
+            if (asset.ByteStart.HasValue)
+            {
+                writer.WriteNumber(PropByteStart, asset.ByteStart.Value);
+            }
+            else
+            {
+                writer.WriteNull(PropByteStart);
+            }
+
+            if (asset.ExternalStreamOffset.HasValue)
+            {
+                writer.WriteNumber(PropExternalStreamOffset, asset.ExternalStreamOffset.Value);
+            }
+            else
+            {
+                writer.WriteNull(PropExternalStreamOffset);
+            }
+
+            if (asset.ExternalStreamPath != null)
+            {
+                writer.WriteString(PropExternalStreamPath, asset.ExternalStreamPath);
+            }
+            else
+            {
+                writer.WriteNull(PropExternalStreamPath);
+            }
+
+            writer.WriteString(PropStructuralFingerprint, asset.StructuralFingerprint);
+            if (asset.ContentHash != null)
+            {
+                writer.WriteString(PropContentHash, asset.ContentHash);
+            }
+            else
+            {
+                writer.WriteNull(PropContentHash);
+            }
+
+            if (asset.SemanticPayloadHash != null)
+            {
+                writer.WriteString(PropSemanticPayloadHash, asset.SemanticPayloadHash);
+            }
+            else
+            {
+                writer.WriteNull(PropSemanticPayloadHash);
+            }
+
+            writer.WritePropertyName(PropExternalResources);
+            writer.WriteStartArray();
+            var resources = asset.ExternalResources;
+            if (resources != null)
+            {
+                for (int r = 0; r < resources.Count; r++)
+                {
+                    var resource = resources[r];
+                    writer.WriteStartObject();
+                    writer.WriteString(PropRelativePath, resource.RelativePath);
+                    writer.WriteNumber(PropOffset, resource.Offset);
+                    writer.WriteNumber(PropSize, resource.Size);
+                    writer.WritePropertyName(PropIntervalHashes);
+                    writer.WriteStartArray();
+                    var intervals = resource.IntervalHashes;
+                    if (intervals != null)
+                    {
+                        for (int k = 0; k < intervals.Count; k++)
+                        {
+                            var interval = intervals[k];
+                            writer.WriteStartObject();
+                            writer.WriteNumber(PropOffset, interval.Offset);
+                            writer.WriteNumber(PropSize, interval.Size);
+                            writer.WriteString(PropSha256, interval.Sha256);
+                            writer.WriteEndObject();
+                        }
+                    }
+                    writer.WriteEndArray();
+                    writer.WriteEndObject();
+                }
+            }
+            writer.WriteEndArray();
+            writer.WriteEndObject();
         }
 
         public static PortableBuildSnapshot FromJson(string json, CancellationToken cancellationToken = default)
@@ -870,7 +1262,55 @@ namespace AssetStudio.Analysis
             }
 
             EnsureValid(snapshot, cancellationToken);
+            snapshot.FreezeAndMarkCanonicalValidated(cloneNestedLists: false);
             return snapshot;
+        }
+
+        public static PortableBuildSnapshot ReadJson(Stream stream, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (stream.CanSeek && stream.Length == 0)
+            {
+                throw new InvalidDataException("Portable build snapshot JSON must not be empty.");
+            }
+
+            PortableBuildSnapshot? snapshot;
+            try
+            {
+                snapshot = JsonSerializer.Deserialize<PortableBuildSnapshot>(stream, JsonOptions);
+            }
+            catch (JsonException ex)
+            {
+                throw new InvalidDataException($"Portable build snapshot JSON is malformed: {ex.Message}", ex);
+            }
+
+            if (snapshot == null)
+            {
+                throw new InvalidDataException("Portable build snapshot JSON deserialized to null.");
+            }
+
+            EnsureValid(snapshot, cancellationToken);
+            snapshot.FreezeAndMarkCanonicalValidated(cloneNestedLists: false);
+            return snapshot;
+        }
+
+        public static PortableBuildSnapshot ReadJsonFile(string path, CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                throw new ArgumentException("Snapshot path must not be empty.", nameof(path));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 65536,
+                FileOptions.SequentialScan);
+            return ReadJson(stream, cancellationToken);
         }
 
         public static bool TryValidatePortableRelativePath(string? relativePath, out string error)
@@ -991,100 +1431,126 @@ namespace AssetStudio.Analysis
         {
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             AppendField(hash, "AssetStudio.PortableBuildSnapshot.v3");
-            AppendField(hash, schemaVersion.ToString(CultureInfo.InvariantCulture));
+            AppendField(hash, schemaVersion);
             AppendField(hash, engineVersion ?? string.Empty);
             AppendField(hash, readProfile ?? string.Empty);
             AppendField(hash, includesContentHashes ? "1" : "0");
             AppendField(hash, includesResourceFiles ? "1" : "0");
 
-            AppendField(hash, sortedFiles.Count.ToString(CultureInfo.InvariantCulture));
+            AppendField(hash, sortedFiles.Count);
             for (int i = 0; i < sortedFiles.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var f = sortedFiles[i];
                 AppendField(hash, "F");
                 AppendField(hash, f.RelativePath);
-                AppendField(hash, f.FileSize.ToString(CultureInfo.InvariantCulture));
+                AppendField(hash, f.FileSize);
                 AppendField(hash, f.FileSha256);
                 AppendField(hash, f.UnityVersion);
-                AppendField(hash, f.FormatVersion.ToString(CultureInfo.InvariantCulture));
+                AppendField(hash, f.FormatVersion);
                 AppendField(hash, f.ContainerKind);
-                AppendField(hash, f.ObjectCount.ToString(CultureInfo.InvariantCulture));
-                AppendField(hash, f.HasTypeTrees.HasValue ? (f.HasTypeTrees.Value ? "1" : "0") : "");
+                AppendField(hash, f.ObjectCount);
+                AppendField(hash, f.HasTypeTrees.HasValue ? (f.HasTypeTrees.Value ? "1" : "0") : string.Empty);
                 AppendField(hash, f.CompressionKind ?? string.Empty);
                 if (f.BundleFormatVersion.HasValue)
                 {
                     AppendField(hash, "BFV");
-                    AppendField(hash, f.BundleFormatVersion.Value.ToString(CultureInfo.InvariantCulture));
+                    AppendField(hash, f.BundleFormatVersion.Value);
                 }
             }
 
-            AppendField(hash, sortedAssets.Count.ToString(CultureInfo.InvariantCulture));
+            AppendField(hash, sortedAssets.Count);
             for (int i = 0; i < sortedAssets.Count; i++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                if ((i & 0x3FF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 var a = sortedAssets[i];
                 AppendField(hash, "A");
                 AppendField(hash, a.RelativeFilePath);
                 AppendField(hash, a.SerializedFileName);
-                AppendField(hash, a.PathId.ToString(CultureInfo.InvariantCulture));
-                AppendField(hash, ((int)a.Type).ToString(CultureInfo.InvariantCulture));
+                AppendField(hash, a.PathId);
+                AppendField(hash, (int)a.Type);
                 AppendField(hash, a.Name);
                 AppendField(hash, a.ContainerPath);
-                AppendField(hash, a.ByteSize.ToString(CultureInfo.InvariantCulture));
+                AppendField(hash, a.ByteSize);
                 AppendField(hash, a.StructuralFingerprint);
                 AppendField(hash, a.ContentHash ?? string.Empty);
-                var externalResources = (a.ExternalResources ?? Array.Empty<PortableSnapshotExternalResource>())
-                    .OrderBy(static resource => resource?.RelativePath ?? string.Empty, StringComparer.Ordinal)
-                    .ThenBy(static resource => resource?.Offset ?? 0L)
-                    .ThenBy(static resource => resource?.Size ?? 0L)
-                    .ToArray();
-                AppendField(hash, externalResources.Length.ToString(CultureInfo.InvariantCulture));
-                for (int j = 0; j < externalResources.Length; j++)
+                var rawExternalResources = a.ExternalResources;
+                if (rawExternalResources == null || rawExternalResources.Count == 0)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var resource = externalResources[j];
-                    if (resource == null)
+                    AppendField(hash, 0);
+                }
+                else
+                {
+                    IReadOnlyList<PortableSnapshotExternalResource> externalResources =
+                        IsExternalResourcesSorted(rawExternalResources)
+                            ? rawExternalResources
+                            : rawExternalResources
+                                .OrderBy(static resource => resource?.RelativePath ?? string.Empty, StringComparer.Ordinal)
+                                .ThenBy(static resource => resource?.Offset ?? 0L)
+                                .ThenBy(static resource => resource?.Size ?? 0L)
+                                .ToArray();
+                    AppendField(hash, externalResources.Count);
+                    for (int j = 0; j < externalResources.Count; j++)
                     {
-                        AppendField(hash, string.Empty);
-                        AppendField(hash, string.Empty);
-                        AppendField(hash, string.Empty);
-                        AppendField(hash, string.Empty);
-                        continue;
-                    }
-                    AppendField(hash, resource.RelativePath);
-                    AppendField(hash, resource.Offset.ToString(CultureInfo.InvariantCulture));
-                    AppendField(hash, resource.Size.ToString(CultureInfo.InvariantCulture));
-                    var intervals = (resource.IntervalHashes ?? Array.Empty<PortableSnapshotExternalResourceInterval>())
-                        .OrderBy(static interval => interval?.Offset ?? 0L)
-                        .ThenBy(static interval => interval?.Size ?? 0L)
-                        .ThenBy(static interval => interval?.Sha256 ?? string.Empty, StringComparer.Ordinal)
-                        .ToArray();
-                    AppendField(hash, intervals.Length.ToString(CultureInfo.InvariantCulture));
-                    for (int k = 0; k < intervals.Length; k++)
-                    {
-                        var interval = intervals[k];
-                        if (interval == null)
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var resource = externalResources[j];
+                        if (resource == null)
                         {
+                            AppendField(hash, string.Empty);
                             AppendField(hash, string.Empty);
                             AppendField(hash, string.Empty);
                             AppendField(hash, string.Empty);
                             continue;
                         }
-                        AppendField(hash, interval.Offset.ToString(CultureInfo.InvariantCulture));
-                        AppendField(hash, interval.Size.ToString(CultureInfo.InvariantCulture));
-                        AppendField(hash, interval.Sha256);
+                        AppendField(hash, resource.RelativePath);
+                        AppendField(hash, resource.Offset);
+                        AppendField(hash, resource.Size);
+                        var rawIntervals = resource.IntervalHashes;
+                        if (rawIntervals == null || rawIntervals.Count == 0)
+                        {
+                            AppendField(hash, 0);
+                        }
+                        else
+                        {
+                            IReadOnlyList<PortableSnapshotExternalResourceInterval> intervals =
+                                IsIntervalHashesSorted(rawIntervals)
+                                    ? rawIntervals
+                                    : rawIntervals
+                                        .OrderBy(static interval => interval?.Offset ?? 0L)
+                                        .ThenBy(static interval => interval?.Size ?? 0L)
+                                        .ThenBy(static interval => interval?.Sha256 ?? string.Empty, StringComparer.Ordinal)
+                                        .ToArray();
+                            AppendField(hash, intervals.Count);
+                            for (int k = 0; k < intervals.Count; k++)
+                            {
+                                var interval = intervals[k];
+                                if (interval == null)
+                                {
+                                    AppendField(hash, string.Empty);
+                                    AppendField(hash, string.Empty);
+                                    AppendField(hash, string.Empty);
+                                    continue;
+                                }
+                                AppendField(hash, interval.Offset);
+                                AppendField(hash, interval.Size);
+                                AppendField(hash, interval.Sha256);
+                            }
+                        }
                     }
                 }
                 if (a.ByteStart.HasValue)
                 {
                     AppendField(hash, "BS");
-                    AppendField(hash, a.ByteStart.Value.ToString(CultureInfo.InvariantCulture));
+                    AppendField(hash, a.ByteStart.Value);
                 }
                 if (a.ExternalStreamOffset.HasValue)
                 {
                     AppendField(hash, "ESO");
-                    AppendField(hash, a.ExternalStreamOffset.Value.ToString(CultureInfo.InvariantCulture));
+                    AppendField(hash, a.ExternalStreamOffset.Value);
                 }
                 if (!string.IsNullOrEmpty(a.ExternalStreamPath))
                 {
@@ -1098,7 +1564,9 @@ namespace AssetStudio.Analysis
                 }
             }
 
-            return Convert.ToHexStringLower(hash.GetHashAndReset());
+            Span<byte> digest = stackalloc byte[32];
+            hash.TryGetHashAndReset(digest, out _);
+            return Convert.ToHexStringLower(digest);
         }
 
         private readonly record struct ScannedCandidate(string FullPath, string RelativePath, ScannedFileInfo Info);
@@ -1298,17 +1766,37 @@ namespace AssetStudio.Analysis
                         Array.Empty<PortableSnapshotExternalResource>();
                     if (includeContentHashes)
                     {
-                        var externalResource = TryCreateExternalResourceSignature(
-                            sf,
-                            parsedObj,
-                            relativeFilePath,
-                            rootDirectory,
-                            cancellationToken);
-                        if (externalResource != null)
+                        string? resolvedResourceRelativePath = null;
+                        string? resolvedResourceFullPath = null;
+                        if (hasExternalResource
+                            && TryResolveExternalResourceRelativePath(
+                                rootDirectory,
+                                relativeFilePath,
+                                externalSourcePath,
+                                out var candidateRelativePath))
                         {
-                            externalResources = new[] { externalResource };
-                            externalStreamPath = externalResource.RelativePath;
+                            try
+                            {
+                                var candidateFullPath = Path.Combine(
+                                    rootDirectory,
+                                    candidateRelativePath.Replace('/', Path.DirectorySeparatorChar));
+                                var fileInfo = new FileInfo(candidateFullPath);
+                                if (fileInfo.Exists
+                                    && externalOffset <= fileInfo.Length
+                                    && externalSize <= fileInfo.Length - externalOffset)
+                                {
+                                    resolvedResourceRelativePath = candidateRelativePath;
+                                    resolvedResourceFullPath = candidateFullPath;
+                                }
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                or InvalidDataException or OverflowException)
+                            {
+                                resolvedResourceRelativePath = null;
+                                resolvedResourceFullPath = null;
+                            }
                         }
+
                         if (!hasExternalResource || resourceReader != null)
                         {
                             ComputeAssetContentAndSemanticHashes(
@@ -1322,9 +1810,43 @@ namespace AssetStudio.Analysis
                                 externalSourcePath,
                                 externalOffset,
                                 externalSize,
+                                resolvedResourceRelativePath,
                                 cancellationToken,
                                 out contentHash,
-                                out semanticPayloadHash);
+                                out semanticPayloadHash,
+                                out var externalResource);
+                            if (externalResource == null
+                                && resolvedResourceRelativePath != null
+                                && resolvedResourceFullPath != null
+                                && contentHash != null)
+                            {
+                                externalResource = CreateExternalResourceSignatureFromFile(
+                                    resolvedResourceFullPath,
+                                    resolvedResourceRelativePath,
+                                    externalOffset,
+                                    externalSize,
+                                    cancellationToken);
+                            }
+
+                            if (externalResource != null)
+                            {
+                                externalResources = new[] { externalResource };
+                                externalStreamPath = externalResource.RelativePath;
+                            }
+                        }
+                        else if (resolvedResourceRelativePath != null && resolvedResourceFullPath != null)
+                        {
+                            var externalResource = CreateExternalResourceSignatureFromFile(
+                                resolvedResourceFullPath,
+                                resolvedResourceRelativePath,
+                                externalOffset,
+                                externalSize,
+                                cancellationToken);
+                            if (externalResource != null)
+                            {
+                                externalResources = new[] { externalResource };
+                                externalStreamPath = externalResource.RelativePath;
+                            }
                         }
                     }
 
@@ -1771,12 +2293,15 @@ namespace AssetStudio.Analysis
             string externalSourcePath,
             long externalOffset,
             long externalSize,
+            string? resolvedResourceRelativePath,
             CancellationToken cancellationToken,
             out string? contentHash,
-            out string? semanticPayloadHash)
+            out string? semanticPayloadHash,
+            out PortableSnapshotExternalResource? externalResource)
         {
             contentHash = null;
             semanticPayloadHash = null;
+            externalResource = null;
 
             // Without a decoded streaming asset, its serialized bytes alone cannot prove content identity.
             if (info.byteSize > 0 && parsedObj == null && MayHaveExternalStreamedResource(type, sf))
@@ -1797,9 +2322,8 @@ namespace AssetStudio.Analysis
                 {
                     AppendField(hash, "content-v1");
 
-                    // Hash exact raw serialized object bytes.
-                    int size = checked((int)info.byteSize);
-                    if (info.byteStart < 0 || info.byteStart + size > localReader.BaseStream.Length)
+                    long size = info.byteSize;
+                    if (info.byteStart < 0 || size < 0 || info.byteStart > localReader.BaseStream.Length - size)
                     {
                         throw new InvalidDataException("Serialized data lies outside the source file.");
                     }
@@ -1807,15 +2331,16 @@ namespace AssetStudio.Analysis
                     localReader.Position = info.byteStart;
                     if (hasExternalResource && size > 0 && size <= MaxSemanticObjectBufferBytes)
                     {
-                        var objectBuffer = ArrayPool<byte>.Shared.Rent(size);
+                        int intSize = (int)size;
+                        var objectBuffer = ArrayPool<byte>.Shared.Rent(intSize);
                         try
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            localReader.BaseStream.ReadExactly(objectBuffer.AsSpan(0, size));
-                            hash.AppendData(objectBuffer, 0, size);
+                            localReader.BaseStream.ReadExactly(objectBuffer.AsSpan(0, intSize));
+                            hash.AppendData(objectBuffer, 0, intSize);
 
                             if (TryLocateExternalStreamMetadataSpan(
-                                    objectBuffer.AsSpan(0, size),
+                                    objectBuffer.AsSpan(0, intSize),
                                     sf,
                                     parsedObj,
                                     externalSourcePath,
@@ -1826,10 +2351,10 @@ namespace AssetStudio.Analysis
                             {
                                 semanticHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                                 AppendField(semanticHash, "semantic-v1");
-                                AppendField(semanticHash, ((int)type).ToString(CultureInfo.InvariantCulture));
+                                AppendField(semanticHash, (int)type);
                                 AppendRawSpan(semanticHash, objectBuffer.AsSpan(0, spanStart));
-                                AppendField(semanticHash, externalSize.ToString(CultureInfo.InvariantCulture));
-                                AppendRawSpan(semanticHash, objectBuffer.AsSpan(spanEnd, size - spanEnd));
+                                AppendField(semanticHash, externalSize);
+                                AppendRawSpan(semanticHash, objectBuffer.AsSpan(spanEnd, intSize - spanEnd));
                             }
                         }
                         finally
@@ -1837,16 +2362,16 @@ namespace AssetStudio.Analysis
                             ArrayPool<byte>.Shared.Return(objectBuffer);
                         }
                     }
-                    else
+                    else if (size > 0)
                     {
                         var buffer = ArrayPool<byte>.Shared.Rent(Sha256BufferSize);
                         try
                         {
-                            int remaining = size;
+                            long remaining = size;
                             while (remaining > 0)
                             {
                                 cancellationToken.ThrowIfCancellationRequested();
-                                int chunk = Math.Min(remaining, buffer.Length);
+                                int chunk = (int)Math.Min(remaining, Sha256BufferSize);
                                 localReader.BaseStream.ReadExactly(buffer.AsSpan(0, chunk));
                                 hash.AppendData(buffer, 0, chunk);
                                 remaining -= chunk;
@@ -1861,43 +2386,84 @@ namespace AssetStudio.Analysis
                     if (hasExternalResource)
                     {
                         var streamBuffer = ArrayPool<byte>.Shared.Rent(Sha256BufferSize);
+                        IncrementalHash? intervalHash = null;
                         try
                         {
                             using var resource = resourceReader!.OpenReadSession();
                             AppendField(hash, "stream-v1");
-                            AppendField(hash, resource.Size.ToString(CultureInfo.InvariantCulture));
+                            AppendField(hash, resource.Size);
                             if (semanticHash != null)
                             {
                                 AppendField(semanticHash, "stream-v1");
-                                AppendField(semanticHash, resource.Size.ToString(CultureInfo.InvariantCulture));
+                                AppendField(semanticHash, resource.Size);
                             }
 
+                            bool recordIntervals = !string.IsNullOrEmpty(resolvedResourceRelativePath)
+                                && resource.Size == externalSize;
+                            List<PortableSnapshotExternalResourceInterval>? intervals = null;
+                            if (recordIntervals)
+                            {
+                                intervalHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                intervals = new List<PortableSnapshotExternalResourceInterval>(
+                                    EstimateIntervalCount(resource.Size));
+                            }
+
+                            Span<byte> intervalDigest = stackalloc byte[32];
                             for (long offset = 0; offset < resource.Size;)
                             {
                                 cancellationToken.ThrowIfCancellationRequested();
-                                int chunk = (int)Math.Min(resource.Size - offset, streamBuffer.Length);
+                                int chunk = (int)Math.Min(resource.Size - offset, Sha256BufferSize);
                                 resource.ReadSegment(offset, streamBuffer, 0, chunk);
                                 hash.AppendData(streamBuffer, 0, chunk);
                                 semanticHash?.AppendData(streamBuffer, 0, chunk);
+                                if (intervalHash != null)
+                                {
+                                    intervalHash.AppendData(streamBuffer, 0, chunk);
+                                    intervalHash.TryGetHashAndReset(intervalDigest, out _);
+                                    intervals!.Add(new PortableSnapshotExternalResourceInterval
+                                    {
+                                        Offset = offset,
+                                        Size = chunk,
+                                        Sha256 = Convert.ToHexStringLower(intervalDigest)
+                                    });
+                                }
+
                                 offset += chunk;
+                            }
+
+                            if (intervals != null)
+                            {
+                                externalResource = new PortableSnapshotExternalResource
+                                {
+                                    RelativePath = resolvedResourceRelativePath!,
+                                    Offset = externalOffset,
+                                    Size = externalSize,
+                                    IntervalHashes = intervals
+                                };
                             }
                         }
                         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException or InvalidDataException or UnauthorizedAccessException)
                         {
                             // External streamed resource (.resS / .resource) is missing, truncated, or unreadable:
                             // omit ContentHash and SemanticPayloadHash so comparison marks this asset unverified.
+                            externalResource = null;
                             return;
                         }
                         finally
                         {
+                            intervalHash?.Dispose();
                             ArrayPool<byte>.Shared.Return(streamBuffer);
                         }
                     }
 
-                    contentHash = Convert.ToHexStringLower(hash.GetHashAndReset());
-                    semanticPayloadHash = semanticHash != null
-                        ? Convert.ToHexStringLower(semanticHash.GetHashAndReset())
-                        : null;
+                    Span<byte> digest = stackalloc byte[32];
+                    hash.TryGetHashAndReset(digest, out _);
+                    contentHash = Convert.ToHexStringLower(digest);
+                    if (semanticHash != null)
+                    {
+                        semanticHash.TryGetHashAndReset(digest, out _);
+                        semanticPayloadHash = Convert.ToHexStringLower(digest);
+                    }
                 }
                 finally
                 {
@@ -1950,41 +2516,57 @@ namespace AssetStudio.Analysis
                 return false;
             }
 
-            byte[] pathUtf8 = Encoding.UTF8.GetBytes(externalSourcePath);
-            int alignPad = (4 - (pathUtf8.Length & 3)) & 3;
-
-            if (parsedObj is AudioClip or VideoClip)
+            int maxPathUtf8Bytes = Encoding.UTF8.GetMaxByteCount(externalSourcePath.Length);
+            byte[]? rentedPathUtf8 = maxPathUtf8Bytes > 256 ? ArrayPool<byte>.Shared.Rent(maxPathUtf8Bytes) : null;
+            try
             {
-                int alignedPathLen = pathUtf8.Length + alignPad;
-                int structLen = 4 + alignedPathLen + 8 + 8;
-                if (structLen > rawBytes.Length)
+                Span<byte> pathUtf8Buffer = rentedPathUtf8 != null
+                    ? rentedPathUtf8.AsSpan(0, maxPathUtf8Bytes)
+                    : stackalloc byte[256];
+                int pathUtf8Len = Encoding.UTF8.GetBytes(externalSourcePath, pathUtf8Buffer);
+                ReadOnlySpan<byte> pathUtf8 = pathUtf8Buffer.Slice(0, pathUtf8Len);
+                int alignPad = (4 - (pathUtf8Len & 3)) & 3;
+
+                if (parsedObj is AudioClip or VideoClip)
                 {
+                    int alignedPathLen = pathUtf8Len + alignPad;
+                    int structLen = 4 + alignedPathLen + 8 + 8;
+                    if (structLen > rawBytes.Length)
+                    {
+                        return false;
+                    }
+
+                    for (int idx = rawBytes.Length - structLen; idx >= 0; idx--)
+                    {
+                        if (ReadInt32Endian(rawBytes.Slice(idx, 4), isBigEndian) == pathUtf8Len
+                            && rawBytes.Slice(idx + 4, pathUtf8Len).SequenceEqual(pathUtf8)
+                            && ReadInt64Endian(rawBytes.Slice(idx + 4 + alignedPathLen, 8), isBigEndian) == externalOffset
+                            && ReadInt64Endian(rawBytes.Slice(idx + 4 + alignedPathLen + 8, 8), isBigEndian) == externalSize)
+                        {
+                            spanStart = idx;
+                            spanEnd = idx + structLen;
+                            return true;
+                        }
+                    }
+
                     return false;
                 }
 
-                for (int idx = rawBytes.Length - structLen; idx >= 0; idx--)
+                bool primary64Bit = sf.version != null && sf.version.Length > 0 && sf.version[0] >= 2020;
+                if (TryFindStreamingInfoSpan(rawBytes, pathUtf8, alignPad, externalOffset, externalSize, isBigEndian, primary64Bit, out spanStart, out spanEnd))
                 {
-                    if (ReadInt32Endian(rawBytes.Slice(idx, 4), isBigEndian) == pathUtf8.Length
-                        && rawBytes.Slice(idx + 4, pathUtf8.Length).SequenceEqual(pathUtf8)
-                        && ReadInt64Endian(rawBytes.Slice(idx + 4 + alignedPathLen, 8), isBigEndian) == externalOffset
-                        && ReadInt64Endian(rawBytes.Slice(idx + 4 + alignedPathLen + 8, 8), isBigEndian) == externalSize)
-                    {
-                        spanStart = idx;
-                        spanEnd = idx + structLen;
-                        return true;
-                    }
+                    return true;
                 }
 
-                return false;
+                return TryFindStreamingInfoSpan(rawBytes, pathUtf8, alignPad, externalOffset, externalSize, isBigEndian, !primary64Bit, out spanStart, out spanEnd);
             }
-
-            bool primary64Bit = sf.version != null && sf.version.Length > 0 && sf.version[0] >= 2020;
-            if (TryFindStreamingInfoSpan(rawBytes, pathUtf8, alignPad, externalOffset, externalSize, isBigEndian, primary64Bit, out spanStart, out spanEnd))
+            finally
             {
-                return true;
+                if (rentedPathUtf8 != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedPathUtf8);
+                }
             }
-
-            return TryFindStreamingInfoSpan(rawBytes, pathUtf8, alignPad, externalOffset, externalSize, isBigEndian, !primary64Bit, out spanStart, out spanEnd);
         }
 
         private static bool TryFindStreamingInfoSpan(
@@ -2220,45 +2802,65 @@ namespace AssetStudio.Analysis
             return !string.IsNullOrEmpty(sourcePath) && offset >= 0 && size > 0;
         }
 
-        private static PortableSnapshotExternalResource? TryCreateExternalResourceSignature(
-            SerializedFile sf,
-            Object? parsedObj,
-            string serializedRelativePath,
-            string rootDirectory,
-            CancellationToken cancellationToken)
+        private static int EstimateIntervalCount(long size) =>
+            size <= 0 ? 0 : (int)Math.Min(int.MaxValue, ((size - 1) / Sha256BufferSize) + 1);
+
+        internal static IReadOnlyList<T> FreezeList<T>(IReadOnlyList<T>? list, bool cloneMutable)
         {
-            if (!TryGetExternalStreamedResourceInfo(
-                    sf,
-                    parsedObj,
-                    out _,
-                    out var sourcePath,
-                    out var offset,
-                    out var size))
+            if (list == null || list.Count == 0)
             {
-                return null;
+                return Array.Empty<T>();
             }
 
-            if (!TryResolveExternalResourceRelativePath(
-                    rootDirectory,
-                    serializedRelativePath,
-                    sourcePath,
-                    out var relativePath))
+            if (!cloneMutable && list is System.Collections.ObjectModel.ReadOnlyCollection<T>)
+            {
+                return list;
+            }
+
+            if (cloneMutable)
+            {
+                var copy = new T[list.Count];
+                for (int i = 0; i < list.Count; i++)
+                {
+                    copy[i] = list[i];
+                }
+
+                return Array.AsReadOnly(copy);
+            }
+
+            if (list is T[] array)
+            {
+                return Array.AsReadOnly(array);
+            }
+
+            if (list is List<T> concreteList)
+            {
+                return concreteList.AsReadOnly();
+            }
+
+            var fallbackCopy = new T[list.Count];
+            for (int i = 0; i < list.Count; i++)
+            {
+                fallbackCopy[i] = list[i];
+            }
+
+            return Array.AsReadOnly(fallbackCopy);
+        }
+
+        private static PortableSnapshotExternalResource? CreateExternalResourceSignatureFromFile(
+            string fullPath,
+            string relativePath,
+            long offset,
+            long size,
+            CancellationToken cancellationToken)
+        {
+            if (offset < 0 || size <= 0)
             {
                 return null;
             }
 
             try
             {
-                var fullPath = Path.Combine(
-                    rootDirectory,
-                    relativePath.Replace('/', Path.DirectorySeparatorChar));
-                var fileInfo = new FileInfo(fullPath);
-                if (offset > fileInfo.Length || size > fileInfo.Length - offset)
-                {
-                    return null;
-                }
-
-                var intervals = new List<PortableSnapshotExternalResourceInterval>();
                 using var stream = new FileStream(
                     fullPath,
                     FileMode.Open,
@@ -2266,22 +2868,31 @@ namespace AssetStudio.Analysis
                     FileShare.ReadWrite | FileShare.Delete,
                     Sha256BufferSize,
                     FileOptions.RandomAccess);
+                if (offset > stream.Length || size > stream.Length - offset)
+                {
+                    return null;
+                }
+
+                var intervals = new List<PortableSnapshotExternalResourceInterval>(EstimateIntervalCount(size));
+
+                using var intervalHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 var buffer = ArrayPool<byte>.Shared.Rent(Sha256BufferSize);
                 try
                 {
+                    Span<byte> digest = stackalloc byte[32];
                     for (long relativeOffset = 0; relativeOffset < size;)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        var intervalSize = Math.Min(size - relativeOffset, buffer.Length);
+                        int intervalSize = (int)Math.Min(size - relativeOffset, Sha256BufferSize);
                         stream.Position = checked(offset + relativeOffset);
-                        stream.ReadExactly(buffer.AsSpan(0, checked((int)intervalSize)));
-                        using var intervalHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                        intervalHash.AppendData(buffer, 0, checked((int)intervalSize));
+                        stream.ReadExactly(buffer.AsSpan(0, intervalSize));
+                        intervalHash.AppendData(buffer, 0, intervalSize);
+                        intervalHash.TryGetHashAndReset(digest, out _);
                         intervals.Add(new PortableSnapshotExternalResourceInterval
                         {
                             Offset = relativeOffset,
                             Size = intervalSize,
-                            Sha256 = Convert.ToHexStringLower(intervalHash.GetHashAndReset())
+                            Sha256 = Convert.ToHexStringLower(digest)
                         });
                         relativeOffset += intervalSize;
                     }
@@ -3039,94 +3650,6 @@ namespace AssetStudio.Analysis
                 || relativePath.EndsWith(".resource", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static Dictionary<string, List<ExternalResourceIntervalSignature>>
-            BuildExternalResourceSignatureMap(
-                PortableBuildSnapshot snapshot,
-                StringComparer pathComparer)
-        {
-            var result = new Dictionary<string, List<ExternalResourceIntervalSignature>>(pathComparer);
-            for (int assetIndex = 0; assetIndex < snapshot.Assets.Count; assetIndex++)
-            {
-                var asset = snapshot.Assets[assetIndex];
-                if (asset?.ExternalResources == null)
-                {
-                    continue;
-                }
-
-                for (int resourceIndex = 0; resourceIndex < asset.ExternalResources.Count; resourceIndex++)
-                {
-                    var resource = asset.ExternalResources[resourceIndex];
-                    if (resource?.IntervalHashes == null)
-                    {
-                        continue;
-                    }
-
-                    if (!result.TryGetValue(resource.RelativePath, out var signatures))
-                    {
-                        signatures = new List<ExternalResourceIntervalSignature>();
-                        result[resource.RelativePath] = signatures;
-                    }
-
-                    for (int intervalIndex = 0; intervalIndex < resource.IntervalHashes.Count; intervalIndex++)
-                    {
-                        var interval = resource.IntervalHashes[intervalIndex];
-                        if (interval == null)
-                        {
-                            continue;
-                        }
-
-                        long absoluteOffset;
-                        try
-                        {
-                            absoluteOffset = checked(resource.Offset + interval.Offset);
-                        }
-                        catch (OverflowException)
-                        {
-                            // The snapshot was already validated before this method is called. Keep
-                            // the guard here so a future caller cannot turn malformed metadata into a
-                            // wrapped file offset.
-                            continue;
-                        }
-
-                        signatures.Add(new ExternalResourceIntervalSignature(
-                            absoluteOffset,
-                            interval.Size,
-                            interval.Sha256));
-                    }
-                }
-            }
-
-            foreach (var pair in result)
-            {
-                pair.Value.Sort(static (left, right) =>
-                {
-                    var offset = left.Offset.CompareTo(right.Offset);
-                    if (offset != 0)
-                    {
-                        return offset;
-                    }
-
-                    var size = left.Size.CompareTo(right.Size);
-                    if (size != 0)
-                    {
-                        return size;
-                    }
-
-                    return string.CompareOrdinal(left.Sha256, right.Sha256);
-                });
-
-                for (int i = pair.Value.Count - 1; i > 0; i--)
-                {
-                    if (pair.Value[i] == pair.Value[i - 1])
-                    {
-                        pair.Value.RemoveAt(i);
-                    }
-                }
-            }
-
-            return result;
-        }
-
         private static bool ExternalResourceIntervalsMatch(
             string fullPath,
             IReadOnlyList<ExternalResourceIntervalSignature> signatures,
@@ -3149,34 +3672,43 @@ namespace AssetStudio.Analysis
                     FileShare.ReadWrite | FileShare.Delete,
                     Sha256BufferSize,
                     FileOptions.RandomAccess);
-                var observed = new Dictionary<(long Offset, long Size), string>();
-                for (int i = 0; i < signatures.Count; i++)
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var buffer = ArrayPool<byte>.Shared.Rent(Sha256BufferSize);
+                try
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var signature = signatures[i];
-                    if (signature.Offset < 0
-                        || signature.Size <= 0
-                        || signature.Offset > stream.Length
-                        || signature.Size > stream.Length - signature.Offset
-                        || !IsValidSha256Hex(signature.Sha256))
+                    var observed = new Dictionary<(long Offset, long Size), string>();
+                    for (int i = 0; i < signatures.Count; i++)
                     {
-                        return false;
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var signature = signatures[i];
+                        if (signature.Offset < 0
+                            || signature.Size <= 0
+                            || signature.Offset > stream.Length
+                            || signature.Size > stream.Length - signature.Offset
+                            || !IsValidSha256Hex(signature.Sha256))
+                        {
+                            return false;
+                        }
+
+                        var key = (signature.Offset, signature.Size);
+                        if (!observed.TryGetValue(key, out var actualHash))
+                        {
+                            actualHash = ComputeFileRangeSha256(stream, hash, buffer, signature.Offset, signature.Size, cancellationToken);
+                            observed[key] = actualHash;
+                        }
+
+                        if (!string.Equals(actualHash, signature.Sha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
                     }
 
-                    var key = (signature.Offset, signature.Size);
-                    if (!observed.TryGetValue(key, out var actualHash))
-                    {
-                        actualHash = ComputeFileRangeSha256(stream, signature.Offset, signature.Size, cancellationToken);
-                        observed[key] = actualHash;
-                    }
-
-                    if (!string.Equals(actualHash, signature.Sha256, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return false;
-                    }
+                    return true;
                 }
-
-                return true;
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or OverflowException)
             {
@@ -3186,64 +3718,34 @@ namespace AssetStudio.Analysis
 
         private static string ComputeFileRangeSha256(
             FileStream stream,
+            IncrementalHash hash,
+            byte[] buffer,
             long offset,
             long size,
             CancellationToken cancellationToken)
         {
             stream.Position = offset;
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = ArrayPool<byte>.Shared.Rent(Sha256BufferSize);
-            try
+            long remaining = size;
+            while (remaining > 0)
             {
-                long remaining = size;
-                while (remaining > 0)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var chunk = (int)Math.Min(remaining, buffer.Length);
-                    stream.ReadExactly(buffer.AsSpan(0, chunk));
-                    hash.AppendData(buffer, 0, chunk);
-                    remaining -= chunk;
-                }
-
-                return Convert.ToHexStringLower(hash.GetHashAndReset());
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
-        }
-
-        private static bool MayHaveExternalStreamedAsset(
-            IReadOnlyDictionary<string, List<PortableSnapshotAssetEntry>> previousAssetsByFile,
-            string relativePath)
-        {
-            // A missing or empty asset list means the previous snapshot did not
-            // establish the file's object coverage. Re-read it conservatively.
-            if (!previousAssetsByFile.TryGetValue(relativePath, out var assets)
-                || assets.Count == 0)
-            {
-                return true;
+                cancellationToken.ThrowIfCancellationRequested();
+                var chunk = (int)Math.Min(remaining, Sha256BufferSize);
+                stream.ReadExactly(buffer.AsSpan(0, chunk));
+                hash.AppendData(buffer, 0, chunk);
+                remaining -= chunk;
             }
 
-            for (int i = 0; i < assets.Count; i++)
-            {
-                if (MayHaveExternalStreamedResource(assets[i].Type)
-                    || assets[i].Type == ClassIDType.UnknownType)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            Span<byte> digest = stackalloc byte[32];
+            hash.TryGetHashAndReset(digest, out _);
+            return Convert.ToHexStringLower(digest);
         }
 
         private static bool ExternalResourcesUnchangedForFile(
             IReadOnlyList<PortableSnapshotAssetEntry>? assets,
-            IReadOnlyList<string> changedResourcePaths,
+            IReadOnlySet<string>? changedResourcePaths,
             IReadOnlySet<string> currentPathSet,
-            string rootFullPath,
-            StringComparer pathComparer,
             bool includeResourceFiles,
+            string rootFullPath,
             CancellationToken cancellationToken)
         {
             if (assets == null || assets.Count == 0)
@@ -3251,7 +3753,6 @@ namespace AssetStudio.Analysis
                 return false;
             }
 
-            var changedPaths = new HashSet<string>(changedResourcePaths, pathComparer);
             for (int assetIndex = 0; assetIndex < assets.Count; assetIndex++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -3301,7 +3802,7 @@ namespace AssetStudio.Analysis
                         return false;
                     }
 
-                    if (!changedPaths.Contains(resource.RelativePath))
+                    if (changedResourcePaths == null || !changedResourcePaths.Contains(resource.RelativePath))
                     {
                         continue;
                     }
@@ -3358,40 +3859,6 @@ namespace AssetStudio.Analysis
             }
 
             return signatures;
-        }
-
-        private static bool HasMatchingChangedCompanionResource(
-            string serializedRelativePath,
-            IReadOnlyList<string> changedResourcePaths,
-            StringComparer pathComparer)
-        {
-            var comparison = pathComparer == StringComparer.Ordinal
-                ? StringComparison.Ordinal
-                : StringComparison.OrdinalIgnoreCase;
-
-            var dir = GetPosixDirectory(serializedRelativePath);
-            var fileName = GetPosixFileName(serializedRelativePath);
-            var baseName = Path.GetFileNameWithoutExtension(fileName);
-            var prefixWithExt = fileName + ".";
-            var prefixWithoutExt = baseName + ".";
-
-            for (int i = 0; i < changedResourcePaths.Count; i++)
-            {
-                var resPath = changedResourcePaths[i];
-                if (!string.Equals(GetPosixDirectory(resPath), dir, comparison))
-                {
-                    continue;
-                }
-
-                var resFileName = GetPosixFileName(resPath);
-                if (resFileName.StartsWith(prefixWithExt, comparison)
-                    || resFileName.StartsWith(prefixWithoutExt, comparison))
-                {
-                    return true;
-                }
-            }
-
-            return false;
         }
 
         private static string GetPosixDirectory(string posixPath)
@@ -3469,6 +3936,95 @@ namespace AssetStudio.Analysis
             }
 
             return includesContentHashes ? "full-content" : "metadata-only";
+        }
+
+        private static bool IsFilesSorted(IReadOnlyList<PortableSnapshotFileEntry> files)
+        {
+            for (int i = 1; i < files.Count; i++)
+            {
+                if (string.CompareOrdinal(files[i - 1].RelativePath ?? string.Empty, files[i].RelativePath ?? string.Empty) > 0)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool IsAssetsSorted(IReadOnlyList<PortableSnapshotAssetEntry> assets)
+        {
+            for (int i = 1; i < assets.Count; i++)
+            {
+                var prev = assets[i - 1];
+                var curr = assets[i];
+                int cmp = string.CompareOrdinal(prev.RelativeFilePath ?? string.Empty, curr.RelativeFilePath ?? string.Empty);
+                if (cmp == 0)
+                {
+                    cmp = string.CompareOrdinal(prev.SerializedFileName ?? string.Empty, curr.SerializedFileName ?? string.Empty);
+                }
+                if (cmp == 0)
+                {
+                    cmp = prev.PathId.CompareTo(curr.PathId);
+                }
+                if (cmp == 0)
+                {
+                    cmp = ((int)prev.Type).CompareTo((int)curr.Type);
+                }
+                if (cmp > 0)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool IsExternalResourcesSorted(IReadOnlyList<PortableSnapshotExternalResource> resources)
+        {
+            for (int i = 1; i < resources.Count; i++)
+            {
+                var prev = resources[i - 1];
+                var curr = resources[i];
+                int cmp = string.CompareOrdinal(prev?.RelativePath ?? string.Empty, curr?.RelativePath ?? string.Empty);
+                if (cmp == 0)
+                {
+                    cmp = (prev?.Offset ?? 0L).CompareTo(curr?.Offset ?? 0L);
+                }
+                if (cmp == 0)
+                {
+                    cmp = (prev?.Size ?? 0L).CompareTo(curr?.Size ?? 0L);
+                }
+                if (cmp > 0)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool IsIntervalHashesSorted(IReadOnlyList<PortableSnapshotExternalResourceInterval> intervals)
+        {
+            for (int i = 1; i < intervals.Count; i++)
+            {
+                var prev = intervals[i - 1];
+                var curr = intervals[i];
+                int cmp = (prev?.Offset ?? 0L).CompareTo(curr?.Offset ?? 0L);
+                if (cmp == 0)
+                {
+                    cmp = (prev?.Size ?? 0L).CompareTo(curr?.Size ?? 0L);
+                }
+                if (cmp == 0)
+                {
+                    cmp = string.CompareOrdinal(prev?.Sha256 ?? string.Empty, curr?.Sha256 ?? string.Empty);
+                }
+                if (cmp > 0)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private static IReadOnlyList<PortableSnapshotFileEntry> SortFiles(IEnumerable<PortableSnapshotFileEntry> files)
@@ -3576,15 +4132,79 @@ namespace AssetStudio.Analysis
             return true;
         }
 
-        private static void AppendField(IncrementalHash hash, string value)
+        private static void AppendField(IncrementalHash hash, int value)
         {
-            var bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
-            Span<byte> lenPrefix = stackalloc byte[4];
-            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(lenPrefix, bytes.Length);
-            hash.AppendData(lenPrefix);
-            if (bytes.Length > 0)
+            Span<byte> buf = stackalloc byte[36];
+            Utf8Formatter.TryFormat(value, buf.Slice(4), out int written);
+            BinaryPrimitives.WriteInt32LittleEndian(buf, written);
+            hash.AppendData(buf.Slice(0, 4 + written));
+        }
+
+        private static void AppendField(IncrementalHash hash, uint value)
+        {
+            Span<byte> buf = stackalloc byte[36];
+            Utf8Formatter.TryFormat(value, buf.Slice(4), out int written);
+            BinaryPrimitives.WriteInt32LittleEndian(buf, written);
+            hash.AppendData(buf.Slice(0, 4 + written));
+        }
+
+        private static void AppendField(IncrementalHash hash, long value)
+        {
+            Span<byte> buf = stackalloc byte[36];
+            Utf8Formatter.TryFormat(value, buf.Slice(4), out int written);
+            BinaryPrimitives.WriteInt32LittleEndian(buf, written);
+            hash.AppendData(buf.Slice(0, 4 + written));
+        }
+
+        private static void AppendField(IncrementalHash hash, string? value)
+        {
+            if (string.IsNullOrEmpty(value))
             {
-                hash.AppendData(bytes);
+                Span<byte> zeroLen = stackalloc byte[4];
+                zeroLen.Clear();
+                hash.AppendData(zeroLen);
+                return;
+            }
+
+            if (value.Length <= 128)
+            {
+                Span<byte> buf = stackalloc byte[4 + (128 * 3)];
+                int byteCount = Encoding.UTF8.GetBytes(value, buf.Slice(4));
+                BinaryPrimitives.WriteInt32LittleEndian(buf, byteCount);
+                hash.AppendData(buf.Slice(0, 4 + byteCount));
+                return;
+            }
+
+            int totalUtf8Bytes = Encoding.UTF8.GetByteCount(value);
+            Span<byte> lenPrefix = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(lenPrefix, totalUtf8Bytes);
+            hash.AppendData(lenPrefix);
+
+            const int chunkByteSize = 16 * 1024;
+            int rentSize = Math.Min(totalUtf8Bytes, chunkByteSize);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(rentSize);
+            try
+            {
+                var encoder = Encoding.UTF8.GetEncoder();
+                ReadOnlySpan<char> remaining = value.AsSpan();
+                while (!remaining.IsEmpty)
+                {
+                    encoder.Convert(remaining, rented.AsSpan(0, rentSize), flush: true, out int charsUsed, out int bytesUsed, out bool completed);
+                    if (bytesUsed > 0)
+                    {
+                        hash.AppendData(rented, 0, bytesUsed);
+                    }
+
+                    remaining = remaining.Slice(charsUsed);
+                    if (completed)
+                    {
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
             }
         }
     }

@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Threading;
 using AssetStudio;
 
@@ -93,12 +92,6 @@ namespace AssetStudio.Analysis
 
     public sealed class SnapshotBuildComparisonReport
     {
-        private static readonly JsonSerializerOptions JsonOptions = new()
-        {
-            WriteIndented = true,
-            Converters = { new JsonStringEnumConverter() }
-        };
-
         public string BaselineSnapshotId { get; init; } = string.Empty;
         public string TargetSnapshotId { get; init; } = string.Empty;
         public string BaselineEngineVersion { get; init; } = string.Empty;
@@ -181,8 +174,198 @@ namespace AssetStudio.Analysis
 
         public string ToJson()
         {
-            return JsonSerializer.Serialize(this, JsonOptions);
+            using var ms = new MemoryStream();
+            WriteJson(ms, indented: true);
+            return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
         }
+
+        public void WriteJson(Stream stream, bool indented = true, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            const int flushThresholdBytes = 64 * 1024;
+            using var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = indented });
+            writer.WriteStartObject();
+            writer.WriteString("BaselineSnapshotId", BaselineSnapshotId);
+            writer.WriteString("TargetSnapshotId", TargetSnapshotId);
+            writer.WriteString("BaselineEngineVersion", BaselineEngineVersion);
+            writer.WriteString("TargetEngineVersion", TargetEngineVersion);
+            writer.WriteBoolean("BaselineIncludesContentHashes", BaselineIncludesContentHashes);
+            writer.WriteBoolean("TargetIncludesContentHashes", TargetIncludesContentHashes);
+            writer.WriteString("ContentScopeNote", ContentScopeNote);
+            writer.WriteNumber("ContentVerifiedAssetsCount", ContentVerifiedAssetsCount);
+            writer.WriteNumber("ContentUnverifiedAssetsCount", ContentUnverifiedAssetsCount);
+            writer.WriteNumber("ContentVerifiedFilesCount", ContentVerifiedFilesCount);
+            writer.WriteNumber("ContentUnverifiedFilesCount", ContentUnverifiedFilesCount);
+
+            writer.WritePropertyName("FileDiffs");
+            writer.WriteStartArray();
+            for (int i = 0; i < FileDiffs.Count; i++)
+            {
+                if ((i & 0xFF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (writer.BytesPending >= flushThresholdBytes)
+                    {
+                        writer.Flush();
+                    }
+                }
+
+                var f = FileDiffs[i];
+                writer.WriteStartObject();
+                writer.WriteString("RelativePath", f.RelativePath);
+                writer.WriteString("ChangeKind", f.ChangeKind.ToString());
+                writer.WriteString("SemanticChangeKind", f.SemanticChangeKind.ToString());
+                writer.WriteString("Confidence", f.Confidence.ToString());
+                writer.WriteBoolean("ContentVerified", f.ContentVerified);
+                writer.WritePropertyName("BaselineFile");
+                if (f.BaselineFile != null)
+                {
+                    PortableBuildSnapshotBuilder.WriteFileEntryJson(writer, f.BaselineFile);
+                }
+                else
+                {
+                    writer.WriteNullValue();
+                }
+
+                writer.WritePropertyName("TargetFile");
+                if (f.TargetFile != null)
+                {
+                    PortableBuildSnapshotBuilder.WriteFileEntryJson(writer, f.TargetFile);
+                }
+                else
+                {
+                    writer.WriteNullValue();
+                }
+
+                writer.WriteNumber("SizeDelta", f.SizeDelta);
+                writer.WritePropertyName("ChangedFields");
+                writer.WriteStartArray();
+                for (int c = 0; c < f.ChangedFields.Count; c++)
+                {
+                    writer.WriteStringValue(f.ChangedFields[c]);
+                }
+                writer.WriteEndArray();
+                writer.WriteString("Reason", f.Reason);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+
+            writer.WritePropertyName("AssetDiffs");
+            writer.WriteStartArray();
+            for (int i = 0; i < AssetDiffs.Count; i++)
+            {
+                if ((i & 0xFF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (writer.BytesPending >= flushThresholdBytes)
+                    {
+                        writer.Flush();
+                    }
+                }
+
+                var a = AssetDiffs[i];
+                writer.WriteStartObject();
+                writer.WriteString("ChangeKind", a.ChangeKind.ToString());
+                writer.WriteString("SemanticChangeKind", a.SemanticChangeKind.ToString());
+                writer.WriteString("Confidence", a.Confidence.ToString());
+                writer.WriteBoolean("ContentVerified", a.ContentVerified);
+                writer.WritePropertyName("BaselineAsset");
+                if (a.BaselineAsset != null)
+                {
+                    PortableBuildSnapshotBuilder.WriteAssetEntryJson(writer, a.BaselineAsset);
+                }
+                else
+                {
+                    writer.WriteNullValue();
+                }
+
+                writer.WritePropertyName("TargetAsset");
+                if (a.TargetAsset != null)
+                {
+                    PortableBuildSnapshotBuilder.WriteAssetEntryJson(writer, a.TargetAsset);
+                }
+                else
+                {
+                    writer.WriteNullValue();
+                }
+
+                writer.WritePropertyName("ChangedFields");
+                writer.WriteStartArray();
+                for (int c = 0; c < a.ChangedFields.Count; c++)
+                {
+                    writer.WriteStringValue(a.ChangedFields[c]);
+                }
+                writer.WriteEndArray();
+                writer.WriteString("Reason", a.Reason);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+
+            writer.WriteNumber("AddedFilesCount", AddedFilesCount);
+            writer.WriteNumber("RemovedFilesCount", RemovedFilesCount);
+            writer.WriteNumber("ModifiedFilesCount", ModifiedFilesCount);
+            writer.WriteNumber("UnchangedFilesCount", UnchangedFilesCount);
+            writer.WriteNumber("RepackedFilesCount", RepackedFilesCount);
+            writer.WriteNumber("CompressionOnlyFilesCount", CompressionOnlyFilesCount);
+            writer.WriteNumber("MetadataOnlyFilesCount", MetadataOnlyFilesCount);
+
+            writer.WriteNumber("UnchangedContentVerifiedCount", UnchangedContentVerifiedCount);
+            writer.WriteNumber("UnchangedMetadataOnlyCount", UnchangedMetadataOnlyCount);
+            writer.WriteNumber("UnchangedCount", UnchangedCount);
+            writer.WriteNumber("ModifiedCount", ModifiedCount);
+            writer.WriteNumber("AddedCount", AddedCount);
+            writer.WriteNumber("RemovedCount", RemovedCount);
+            writer.WriteNumber("RenamedCount", RenamedCount);
+            writer.WriteNumber("MovedCount", MovedCount);
+            writer.WriteNumber("RepackagedCount", RepackagedCount);
+            writer.WriteNumber("RelocatedCount", RelocatedCount);
+            writer.WriteNumber("RepackedCount", RepackedCount);
+            writer.WriteNumber("CompressionOnlyCount", CompressionOnlyCount);
+            writer.WriteNumber("MetadataOnlyCount", MetadataOnlyCount);
+
+            writer.WritePropertyName("CountsByChangeKind");
+            writer.WriteStartObject();
+            foreach (var kvp in CountsByChangeKind)
+            {
+                writer.WriteNumber(kvp.Key.ToString(), kvp.Value);
+            }
+            writer.WriteEndObject();
+
+            writer.WritePropertyName("CountsBySemanticChangeKind");
+            writer.WriteStartObject();
+            foreach (var kvp in CountsBySemanticChangeKind)
+            {
+                writer.WriteNumber(kvp.Key.ToString(), kvp.Value);
+            }
+            writer.WriteEndObject();
+
+            writer.WriteEndObject();
+            writer.Flush();
+        }
+
+        public void ExportJson(string outputPath, bool indented = true, CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(outputPath))
+            {
+                throw new ArgumentException("Output path must not be empty.", nameof(outputPath));
+            }
+
+            var fullPath = Path.GetFullPath(outputPath);
+            var dir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            using var stream = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
+            WriteJson(stream, indented, cancellationToken);
+        }
+    }
+
+    public sealed class SnapshotComparisonOptions
+    {
+        public bool IncludeUnchanged { get; set; } = true;
+        public Action<SnapshotAssetDiffEntry>? OnAssetDiff { get; set; }
     }
 
     public static class SnapshotBuildComparator
@@ -221,8 +404,7 @@ namespace AssetStudio.Analysis
                 try
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var json = File.ReadAllText(path);
-                    return PortableBuildSnapshotBuilder.FromJson(json, cancellationToken);
+                    return PortableBuildSnapshot.ReadJsonFile(path, cancellationToken);
                 }
                 catch (InvalidDataException ex)
                 {
@@ -257,23 +439,59 @@ namespace AssetStudio.Analysis
             PortableBuildSnapshot target,
             CancellationToken cancellationToken = default)
         {
+            return Compare(baseline, target, options: null, cancellationToken);
+        }
+
+        public static SnapshotBuildComparisonReport Compare(
+            PortableBuildSnapshot baseline,
+            PortableBuildSnapshot target,
+            SnapshotComparisonOptions? options,
+            CancellationToken cancellationToken = default)
+        {
             ArgumentNullException.ThrowIfNull(baseline);
             ArgumentNullException.ThrowIfNull(target);
 
             PortableBuildSnapshotBuilder.EnsureValid(baseline, cancellationToken);
             PortableBuildSnapshotBuilder.EnsureValid(target, cancellationToken);
 
-            var baselineFilesByPath = baseline.Files.ToDictionary(static f => f.RelativePath, StringComparer.Ordinal);
-            var targetFilesByPath = target.Files.ToDictionary(static f => f.RelativePath, StringComparer.Ordinal);
+            bool includeUnchanged = options?.IncludeUnchanged ?? true;
+            var onAssetDiff = options?.OnAssetDiff;
 
-            var assetDiffs = CompareAssets(baseline, target, baselineFilesByPath, targetFilesByPath, cancellationToken);
+            var baselineFilesByPath = new Dictionary<string, PortableSnapshotFileEntry>(baseline.Files.Count, StringComparer.Ordinal);
+            for (int i = 0; i < baseline.Files.Count; i++)
+            {
+                var f = baseline.Files[i];
+                baselineFilesByPath[f.RelativePath] = f;
+            }
+
+            var targetFilesByPath = new Dictionary<string, PortableSnapshotFileEntry>(target.Files.Count, StringComparer.Ordinal);
+            for (int i = 0; i < target.Files.Count; i++)
+            {
+                var f = target.Files[i];
+                targetFilesByPath[f.RelativePath] = f;
+            }
+
+            var assetDiffs = CompareAssets(
+                baseline,
+                target,
+                baselineFilesByPath,
+                targetFilesByPath,
+                includeUnchanged,
+                cancellationToken,
+                out var fileAssetStats,
+                out var countsByKind,
+                out var countsBySemantic,
+                out int verifiedAssetsCount,
+                out int unverifiedAssetsCount);
+
             var fileDiffs = CompareFiles(
                 baselineFilesByPath,
                 targetFilesByPath,
-                assetDiffs,
+                fileAssetStats,
                 cancellationToken,
                 out var fileCounts,
                 out var filesWithContentOrMembershipChanges);
+
             RefineAssetDiffsWithFileContext(
                 assetDiffs,
                 baselineFilesByPath,
@@ -281,40 +499,13 @@ namespace AssetStudio.Analysis
                 filesWithContentOrMembershipChanges,
                 cancellationToken);
 
-            var countsByKind = new Dictionary<SnapshotAssetChangeKind, int>
-            {
-                [SnapshotAssetChangeKind.UnchangedContentVerified] = 0,
-                [SnapshotAssetChangeKind.UnchangedMetadataOnly] = 0,
-                [SnapshotAssetChangeKind.Modified] = 0,
-                [SnapshotAssetChangeKind.Added] = 0,
-                [SnapshotAssetChangeKind.Removed] = 0,
-                [SnapshotAssetChangeKind.Renamed] = 0,
-                [SnapshotAssetChangeKind.Moved] = 0,
-                [SnapshotAssetChangeKind.Repackaged] = 0,
-                [SnapshotAssetChangeKind.Relocated] = 0,
-                [SnapshotAssetChangeKind.CompressionOnly] = 0,
-                [SnapshotAssetChangeKind.MetadataOnly] = 0
-            };
-
-            var countsBySemantic = new Dictionary<SnapshotSemanticChangeKind, int>
-            {
-                [SnapshotSemanticChangeKind.Unchanged] = 0,
-                [SnapshotSemanticChangeKind.Modified] = 0,
-                [SnapshotSemanticChangeKind.Added] = 0,
-                [SnapshotSemanticChangeKind.Removed] = 0,
-                [SnapshotSemanticChangeKind.Renamed] = 0,
-                [SnapshotSemanticChangeKind.Moved] = 0,
-                [SnapshotSemanticChangeKind.Relocated] = 0,
-                [SnapshotSemanticChangeKind.Repacked] = 0,
-                [SnapshotSemanticChangeKind.CompressionOnly] = 0,
-                [SnapshotSemanticChangeKind.MetadataOnly] = 0
-            };
-
-            int verifiedAssetsCount = 0;
-            int unverifiedAssetsCount = 0;
             for (int i = 0; i < assetDiffs.Count; i++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                if ((i & 0x3FF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 var entry = assetDiffs[i];
                 countsByKind[entry.ChangeKind]++;
                 countsBySemantic[entry.SemanticChangeKind]++;
@@ -329,6 +520,8 @@ namespace AssetStudio.Analysis
                         unverifiedAssetsCount++;
                     }
                 }
+
+                onAssetDiff?.Invoke(entry);
             }
 
             int verifiedFilesCount = 0;
@@ -434,7 +627,7 @@ namespace AssetStudio.Analysis
         private static List<SnapshotFileDiffEntry> CompareFiles(
             Dictionary<string, PortableSnapshotFileEntry> baselineFiles,
             Dictionary<string, PortableSnapshotFileEntry> targetFiles,
-            IReadOnlyList<SnapshotAssetDiffEntry> assetDiffs,
+            Dictionary<string, FileAssetDiffSummary> fileAssetStats,
             CancellationToken cancellationToken,
             out FileCounts counts,
             out HashSet<string> filesWithContentOrMembershipChanges)
@@ -442,57 +635,6 @@ namespace AssetStudio.Analysis
             counts = default;
             filesWithContentOrMembershipChanges = new HashSet<string>(StringComparer.Ordinal);
             var diffs = new List<SnapshotFileDiffEntry>(baselineFiles.Count + targetFiles.Count);
-
-            var fileAssetStats = new Dictionary<string, FileAssetDiffSummary>(StringComparer.Ordinal);
-            for (int i = 0; i < assetDiffs.Count; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var d = assetDiffs[i];
-                string? bPath = d.BaselineAsset?.RelativeFilePath;
-                string? tPath = d.TargetAsset?.RelativeFilePath;
-
-                bool isContentOrMembershipChange = d.ChangeKind is SnapshotAssetChangeKind.Added
-                    or SnapshotAssetChangeKind.Removed
-                    or SnapshotAssetChangeKind.Modified
-                    or SnapshotAssetChangeKind.Renamed
-                    or SnapshotAssetChangeKind.Moved;
-                bool isRelocated = d.BaselineAsset != null && d.TargetAsset != null
-                    && IsRelocatedPair(d.BaselineAsset, d.TargetAsset);
-
-                if (!string.IsNullOrEmpty(bPath) && string.Equals(bPath, tPath, StringComparison.Ordinal))
-                {
-                    fileAssetStats.TryGetValue(bPath, out var summary);
-                    summary.MatchedCount++;
-                    if (isContentOrMembershipChange)
-                    {
-                        summary.HasContentOrMembershipChanges = true;
-                    }
-                    if (!d.ContentVerified)
-                    {
-                        summary.HasUnverifiedAssets = true;
-                    }
-                    if (isRelocated)
-                    {
-                        summary.HasRelocatedAssets = true;
-                    }
-                    fileAssetStats[bPath] = summary;
-                }
-                else
-                {
-                    if (!string.IsNullOrEmpty(bPath))
-                    {
-                        fileAssetStats.TryGetValue(bPath, out var bSummary);
-                        bSummary.HasContentOrMembershipChanges = true;
-                        fileAssetStats[bPath] = bSummary;
-                    }
-                    if (!string.IsNullOrEmpty(tPath))
-                    {
-                        fileAssetStats.TryGetValue(tPath, out var tSummary);
-                        tSummary.HasContentOrMembershipChanges = true;
-                        fileAssetStats[tPath] = tSummary;
-                    }
-                }
-            }
 
             foreach (var (path, bFile) in baselineFiles)
             {
@@ -681,10 +823,19 @@ namespace AssetStudio.Analysis
             HashSet<string> filesWithContentOrMembershipChanges,
             CancellationToken cancellationToken)
         {
-            bool anyChangeKindUpdated = false;
+            if (filesWithContentOrMembershipChanges.Count == 0)
+            {
+                return;
+            }
+
+            bool needsSort = false;
             for (int i = 0; i < assetDiffs.Count; i++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                if ((i & 0x3FF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 var entry = assetDiffs[i];
                 if (entry.BaselineAsset == null || entry.TargetAsset == null)
                 {
@@ -720,10 +871,10 @@ namespace AssetStudio.Analysis
                         && IsBundleContainerKind(tFile.ContainerKind);
                     bool isRelocated = IsRelocatedPair(entry.BaselineAsset, entry.TargetAsset);
 
+                    SnapshotAssetDiffEntry? updated = null;
                     if (isBundle)
                     {
-                        anyChangeKindUpdated = true;
-                        assetDiffs[i] = new SnapshotAssetDiffEntry
+                        updated = new SnapshotAssetDiffEntry
                         {
                             ChangeKind = SnapshotAssetChangeKind.Repackaged,
                             SemanticChangeKind = isRelocated ? SnapshotSemanticChangeKind.Relocated : SnapshotSemanticChangeKind.Repacked,
@@ -739,8 +890,7 @@ namespace AssetStudio.Analysis
                     }
                     else if (isRelocated)
                     {
-                        anyChangeKindUpdated = true;
-                        assetDiffs[i] = new SnapshotAssetDiffEntry
+                        updated = new SnapshotAssetDiffEntry
                         {
                             ChangeKind = SnapshotAssetChangeKind.Relocated,
                             SemanticChangeKind = SnapshotSemanticChangeKind.Relocated,
@@ -752,12 +902,42 @@ namespace AssetStudio.Analysis
                             Reason = BuildRelocationReason(entry.BaselineAsset, entry.TargetAsset, viaExternalSemanticHash: false)
                         };
                     }
+
+                    if (updated != null)
+                    {
+                        if (!needsSort && GetAssetSortRank(updated.ChangeKind) != GetAssetSortRank(entry.ChangeKind))
+                        {
+                            if ((i > 0 && CompareAssetDiffEntries(assetDiffs[i - 1], updated) > 0)
+                                || (i + 1 < assetDiffs.Count && CompareAssetDiffEntries(updated, assetDiffs[i + 1]) > 0))
+                            {
+                                needsSort = true;
+                            }
+                        }
+
+                        assetDiffs[i] = updated;
+                    }
                 }
             }
 
-            if (anyChangeKindUpdated)
+            if (needsSort)
             {
                 assetDiffs.Sort(CompareAssetDiffEntries);
+            }
+        }
+
+        private struct IndexList
+        {
+            public int First;
+            public List<int>? Rest;
+
+            public int Count => 1 + (Rest?.Count ?? 0);
+
+            public int this[int index] => index == 0 ? First : Rest![index - 1];
+
+            public void Add(int value)
+            {
+                Rest ??= new List<int>(2);
+                Rest.Add(value);
             }
         }
 
@@ -766,360 +946,540 @@ namespace AssetStudio.Analysis
             PortableBuildSnapshot target,
             Dictionary<string, PortableSnapshotFileEntry> baselineFiles,
             Dictionary<string, PortableSnapshotFileEntry> targetFiles,
-            CancellationToken cancellationToken)
+            bool includeUnchanged,
+            CancellationToken cancellationToken,
+            out Dictionary<string, FileAssetDiffSummary> fileAssetStats,
+            out Dictionary<SnapshotAssetChangeKind, int> countsByKind,
+            out Dictionary<SnapshotSemanticChangeKind, int> countsBySemantic,
+            out int verifiedAssetsCount,
+            out int unverifiedAssetsCount)
         {
             var baselineAssets = baseline.Assets;
             var targetAssets = target.Assets;
             var baselineMatched = new bool[baselineAssets.Count];
             var targetMatched = new bool[targetAssets.Count];
-            var results = new List<SnapshotAssetDiffEntry>(Math.Max(baselineAssets.Count, targetAssets.Count));
-            var identicalFiles = new HashSet<string>(baselineFiles.Values.Where(b =>
-                !string.IsNullOrEmpty(b.FileSha256)
-                && targetFiles.TryGetValue(b.RelativePath, out var t)
-                && string.Equals(b.FileSha256, t.FileSha256, StringComparison.Ordinal)).Select(static f => f.RelativePath),
-                StringComparer.Ordinal);
+            var results = includeUnchanged
+                ? new List<SnapshotAssetDiffEntry>(Math.Max(baselineAssets.Count, targetAssets.Count))
+                : new List<SnapshotAssetDiffEntry>();
 
-            // -----------------------------------------------------------------
-            // Step 1a: Exact stable key (RelativeFilePath, SerializedFileName, PathId, Type)
-            //          then unique (RelativeFilePath, PathId, Type) for in-place rebuilt bundles.
-            // -----------------------------------------------------------------
+            fileAssetStats = new Dictionary<string, FileAssetDiffSummary>(Math.Max(baselineFiles.Count, targetFiles.Count), StringComparer.Ordinal);
+            countsByKind = new Dictionary<SnapshotAssetChangeKind, int>
+            {
+                [SnapshotAssetChangeKind.UnchangedContentVerified] = 0,
+                [SnapshotAssetChangeKind.UnchangedMetadataOnly] = 0,
+                [SnapshotAssetChangeKind.Modified] = 0,
+                [SnapshotAssetChangeKind.Added] = 0,
+                [SnapshotAssetChangeKind.Removed] = 0,
+                [SnapshotAssetChangeKind.Renamed] = 0,
+                [SnapshotAssetChangeKind.Moved] = 0,
+                [SnapshotAssetChangeKind.Repackaged] = 0,
+                [SnapshotAssetChangeKind.Relocated] = 0,
+                [SnapshotAssetChangeKind.CompressionOnly] = 0,
+                [SnapshotAssetChangeKind.MetadataOnly] = 0
+            };
+            countsBySemantic = new Dictionary<SnapshotSemanticChangeKind, int>
+            {
+                [SnapshotSemanticChangeKind.Unchanged] = 0,
+                [SnapshotSemanticChangeKind.Modified] = 0,
+                [SnapshotSemanticChangeKind.Added] = 0,
+                [SnapshotSemanticChangeKind.Removed] = 0,
+                [SnapshotSemanticChangeKind.Renamed] = 0,
+                [SnapshotSemanticChangeKind.Moved] = 0,
+                [SnapshotSemanticChangeKind.Relocated] = 0,
+                [SnapshotSemanticChangeKind.Repacked] = 0,
+                [SnapshotSemanticChangeKind.CompressionOnly] = 0,
+                [SnapshotSemanticChangeKind.MetadataOnly] = 0
+            };
+            int skippedVerifiedAssets = 0;
+            int skippedUnverifiedAssets = 0;
+            int skippedUnchangedVerified = 0;
+            int skippedUnchangedMetadata = 0;
+
+            void RecordEntry(
+                SnapshotAssetDiffEntry entry,
+                Dictionary<string, FileAssetDiffSummary> stats)
+            {
+                string? bPath = entry.BaselineAsset?.RelativeFilePath;
+                string? tPath = entry.TargetAsset?.RelativeFilePath;
+                bool isContentOrMembershipChange = entry.ChangeKind is SnapshotAssetChangeKind.Added
+                    or SnapshotAssetChangeKind.Removed
+                    or SnapshotAssetChangeKind.Modified
+                    or SnapshotAssetChangeKind.Renamed
+                    or SnapshotAssetChangeKind.Moved;
+                bool isRelocated = entry.BaselineAsset != null && entry.TargetAsset != null
+                    && IsRelocatedPair(entry.BaselineAsset, entry.TargetAsset);
+
+                if (!string.IsNullOrEmpty(bPath) && string.Equals(bPath, tPath, StringComparison.Ordinal))
+                {
+                    stats.TryGetValue(bPath, out var summary);
+                    summary.MatchedCount++;
+                    if (isContentOrMembershipChange) summary.HasContentOrMembershipChanges = true;
+                    if (!entry.ContentVerified) summary.HasUnverifiedAssets = true;
+                    if (isRelocated) summary.HasRelocatedAssets = true;
+                    stats[bPath] = summary;
+                }
+                else
+                {
+                    if (!string.IsNullOrEmpty(bPath))
+                    {
+                        stats.TryGetValue(bPath, out var bSummary);
+                        bSummary.HasContentOrMembershipChanges = true;
+                        stats[bPath] = bSummary;
+                    }
+                    if (!string.IsNullOrEmpty(tPath))
+                    {
+                        stats.TryGetValue(tPath, out var tSummary);
+                        tSummary.HasContentOrMembershipChanges = true;
+                        stats[tPath] = tSummary;
+                    }
+                }
+
+                if (!includeUnchanged && entry.ChangeKind is SnapshotAssetChangeKind.UnchangedContentVerified or SnapshotAssetChangeKind.UnchangedMetadataOnly)
+                {
+                    if (entry.ChangeKind == SnapshotAssetChangeKind.UnchangedContentVerified)
+                    {
+                        skippedUnchangedVerified++;
+                    }
+                    else
+                    {
+                        skippedUnchangedMetadata++;
+                    }
+
+                    if (entry.BaselineAsset != null && entry.TargetAsset != null)
+                    {
+                        if (entry.ContentVerified) skippedVerifiedAssets++;
+                        else skippedUnverifiedAssets++;
+                    }
+
+                    return;
+                }
+
+                results.Add(entry);
+            }
+
+            var identicalFiles = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var bFile in baselineFiles.Values)
+            {
+                if (!string.IsNullOrEmpty(bFile.FileSha256)
+                    && targetFiles.TryGetValue(bFile.RelativePath, out var tFile)
+                    && string.Equals(bFile.FileSha256, tFile.FileSha256, StringComparison.Ordinal))
+                {
+                    identicalFiles.Add(bFile.RelativePath);
+                }
+            }
+
+            // Exact stable key (RelativeFilePath, SerializedFileName, PathId, Type).
             var targetByFullKey = new Dictionary<(string RelativeFilePath, string SerializedFileName, long PathId, ClassIDType Type), int>(targetAssets.Count);
             for (int ti = 0; ti < targetAssets.Count; ti++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                if ((ti & 0x3FF) == 0) cancellationToken.ThrowIfCancellationRequested();
                 var t = targetAssets[ti];
-                var key = (t.RelativeFilePath, t.SerializedFileName ?? string.Empty, t.PathId, t.Type);
-                targetByFullKey.Add(key, ti);
+                targetByFullKey.Add((t.RelativeFilePath, t.SerializedFileName ?? string.Empty, t.PathId, t.Type), ti);
             }
 
+            int unmatchedBaseCount = baselineAssets.Count;
+            int unmatchedTargetCount = targetAssets.Count;
+            bool hasUnmatchedBaseGameObject = false;
+            bool hasUnmatchedTargetGameObject = false;
             for (int bi = 0; bi < baselineAssets.Count; bi++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                if ((bi & 0x3FF) == 0) cancellationToken.ThrowIfCancellationRequested();
                 var b = baselineAssets[bi];
                 var key = (b.RelativeFilePath, b.SerializedFileName ?? string.Empty, b.PathId, b.Type);
                 if (!targetByFullKey.TryGetValue(key, out int ti))
                 {
+                    if (b.Type == ClassIDType.GameObject) hasUnmatchedBaseGameObject = true;
                     continue;
                 }
 
                 var match = ClassifyExactIdentityMatch(b, targetAssets[ti], baselineFiles, targetFiles, matchedByContainer: false);
-                // Rebuilt scenes can recycle IDs. Keep unchanged entries even when their names repeat.
                 if (b.Type == ClassIDType.GameObject && !identicalFiles.Contains(b.RelativeFilePath)
                     && match.ChangeKind is not (SnapshotAssetChangeKind.UnchangedMetadataOnly or SnapshotAssetChangeKind.UnchangedContentVerified))
                 {
+                    hasUnmatchedBaseGameObject = true;
                     continue;
                 }
 
                 baselineMatched[bi] = true;
                 targetMatched[ti] = true;
-                results.Add(match);
+                unmatchedBaseCount--;
+                unmatchedTargetCount--;
+                RecordEntry(match, fileAssetStats);
             }
 
-            // Secondary exact key within the same file ignoring SerializedFileName when unique (e.g. bundle CAB hash changed in-place).
-            var unmatchedBaseByFilePathId = new Dictionary<(string RelativeFilePath, long PathId, ClassIDType Type), List<int>>();
-            var unmatchedTargetByFilePathId = new Dictionary<(string RelativeFilePath, long PathId, ClassIDType Type), List<int>>();
-            for (int bi = 0; bi < baselineAssets.Count; bi++)
+            targetByFullKey.Clear();
+            targetByFullKey = null!;
+
+            // Secondary exact key within the same file ignoring SerializedFileName when unique.
+            if (unmatchedBaseCount > 0 && unmatchedTargetCount > 0)
             {
-                if (baselineMatched[bi]) continue;
-                var b = baselineAssets[bi];
-                if (b.Type != ClassIDType.GameObject)
+                var unmatchedBaseByFilePathId = new Dictionary<(string RelativeFilePath, long PathId, ClassIDType Type), int>();
+                var unmatchedTargetByFilePathId = new Dictionary<(string RelativeFilePath, long PathId, ClassIDType Type), int>();
+                for (int bi = 0; bi < baselineAssets.Count; bi++)
                 {
-                    AddToGroup(unmatchedBaseByFilePathId, (b.RelativeFilePath, b.PathId, b.Type), bi);
+                    if (baselineMatched[bi]) continue;
+                    var b = baselineAssets[bi];
+                    if (b.Type != ClassIDType.GameObject)
+                    {
+                        AddUniqueIndex(unmatchedBaseByFilePathId, (b.RelativeFilePath, b.PathId, b.Type), bi);
+                    }
                 }
-            }
-            for (int ti = 0; ti < targetAssets.Count; ti++)
-            {
-                if (targetMatched[ti]) continue;
-                var t = targetAssets[ti];
-                if (t.Type != ClassIDType.GameObject)
+                for (int ti = 0; ti < targetAssets.Count; ti++)
                 {
-                    AddToGroup(unmatchedTargetByFilePathId, (t.RelativeFilePath, t.PathId, t.Type), ti);
+                    if (targetMatched[ti]) continue;
+                    var t = targetAssets[ti];
+                    if (t.Type == ClassIDType.GameObject)
+                    {
+                        hasUnmatchedTargetGameObject = true;
+                    }
+                    else
+                    {
+                        AddUniqueIndex(unmatchedTargetByFilePathId, (t.RelativeFilePath, t.PathId, t.Type), ti);
+                    }
                 }
+
+                foreach (var (key, bi) in unmatchedBaseByFilePathId)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (bi >= 0
+                        && unmatchedTargetByFilePathId.TryGetValue(key, out int ti)
+                        && ti >= 0)
+                    {
+                        baselineMatched[bi] = true;
+                        targetMatched[ti] = true;
+                        unmatchedBaseCount--;
+                        unmatchedTargetCount--;
+                        RecordEntry(ClassifyExactIdentityMatch(baselineAssets[bi], targetAssets[ti], baselineFiles, targetFiles, matchedByContainer: false), fileAssetStats);
+                    }
+                }
+
+                unmatchedBaseByFilePathId.Clear();
+                unmatchedTargetByFilePathId.Clear();
             }
 
-            foreach (var (key, baseIndices) in unmatchedBaseByFilePathId)
+            // Unique (ContainerPath, Type) among remaining unmatched assets.
+            if (unmatchedBaseCount > 0 && unmatchedTargetCount > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (baseIndices.Count == 1
-                    && unmatchedTargetByFilePathId.TryGetValue(key, out var targetIndices)
-                    && targetIndices.Count == 1)
+                var unmatchedBaseByContainer = new Dictionary<(string ContainerPath, ClassIDType Type), int>();
+                var unmatchedTargetByContainer = new Dictionary<(string ContainerPath, ClassIDType Type), int>();
+                for (int bi = 0; bi < baselineAssets.Count; bi++)
                 {
-                    int bi = baseIndices[0];
-                    int ti = targetIndices[0];
+                    if (baselineMatched[bi]) continue;
+                    var b = baselineAssets[bi];
+                    if (!string.IsNullOrEmpty(b.ContainerPath))
+                    {
+                        AddUniqueIndex(unmatchedBaseByContainer, (b.ContainerPath, b.Type), bi);
+                    }
+                }
+                for (int ti = 0; ti < targetAssets.Count; ti++)
+                {
+                    if (targetMatched[ti]) continue;
+                    var t = targetAssets[ti];
+                    if (!string.IsNullOrEmpty(t.ContainerPath))
+                    {
+                        AddUniqueIndex(unmatchedTargetByContainer, (t.ContainerPath, t.Type), ti);
+                    }
+                }
+
+                foreach (var (key, bi) in unmatchedBaseByContainer)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (bi >= 0
+                        && unmatchedTargetByContainer.TryGetValue(key, out int ti)
+                        && ti >= 0)
+                    {
+                        baselineMatched[bi] = true;
+                        targetMatched[ti] = true;
+                        unmatchedBaseCount--;
+                        unmatchedTargetCount--;
+                        RecordEntry(ClassifyExactIdentityMatch(baselineAssets[bi], targetAssets[ti], baselineFiles, targetFiles, matchedByContainer: true), fileAssetStats);
+                    }
+                }
+
+                unmatchedBaseByContainer.Clear();
+                unmatchedTargetByContainer.Clear();
+            }
+
+            // Rebuilt scenes can recycle GameObject PathIds. Only count names across GameObjects
+            // when at least one GameObject remains unmatched on both sides.
+            if (hasUnmatchedBaseGameObject && hasUnmatchedTargetGameObject && unmatchedBaseCount > 0 && unmatchedTargetCount > 0)
+            {
+                var baselineGameObjects = CountUniqueGameObjectsByName(baselineAssets, cancellationToken);
+                var targetGameObjects = CountUniqueGameObjectsByName(targetAssets, cancellationToken);
+                foreach (var (key, bi) in baselineGameObjects)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (bi < 0
+                        || !targetGameObjects.TryGetValue(key, out int ti)
+                        || ti < 0
+                        || baselineMatched[bi]
+                        || targetMatched[ti])
+                    {
+                        continue;
+                    }
+
+                    var b = baselineAssets[bi];
+                    var t = targetAssets[ti];
+                    bool scopedIdMatches = b.PathId == t.PathId
+                        && string.Equals(b.SerializedFileName, t.SerializedFileName, StringComparison.Ordinal);
+                    if (scopedIdMatches)
+                    {
+                        RecordEntry(ClassifyExactIdentityMatch(b, t, baselineFiles, targetFiles, matchedByContainer: false), fileAssetStats);
+                    }
+                    else if (string.Equals(b.StructuralFingerprint, t.StructuralFingerprint, StringComparison.Ordinal))
+                    {
+                        bool sameContent = !string.IsNullOrEmpty(b.ContentHash)
+                            && string.Equals(b.ContentHash, t.ContentHash, StringComparison.Ordinal);
+                        RecordEntry(
+                            sameContent
+                                ? ClassifyContentHashMatch(b, t, baselineFiles, targetFiles)
+                                : ClassifyStructuralOnlyMatch(b, t, "matched by unique GameObject name and matching structure in the same file"),
+                            fileAssetStats);
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
                     baselineMatched[bi] = true;
                     targetMatched[ti] = true;
-                    results.Add(ClassifyExactIdentityMatch(baselineAssets[bi], targetAssets[ti], baselineFiles, targetFiles, matchedByContainer: false));
+                    unmatchedBaseCount--;
+                    unmatchedTargetCount--;
+                }
+
+                baselineGameObjects.Clear();
+                targetGameObjects.Clear();
+            }
+
+            // Match remaining unmatched assets of same Type by exact ContentHash.
+            if (unmatchedBaseCount > 0 && unmatchedTargetCount > 0)
+            {
+                var unmatchedBaseByContent = new Dictionary<(ClassIDType Type, string ContentHash), IndexList>();
+                var unmatchedTargetByContent = new Dictionary<(ClassIDType Type, string ContentHash), IndexList>();
+
+                for (int bi = 0; bi < baselineAssets.Count; bi++)
+                {
+                    if (baselineMatched[bi]) continue;
+                    var b = baselineAssets[bi];
+                    if (!string.IsNullOrEmpty(b.ContentHash))
+                    {
+                        AddToIndexList(unmatchedBaseByContent, (b.Type, b.ContentHash), bi);
+                    }
+                }
+                if (unmatchedBaseByContent.Count > 0)
+                {
+                    for (int ti = 0; ti < targetAssets.Count; ti++)
+                    {
+                        if (targetMatched[ti]) continue;
+                        var t = targetAssets[ti];
+                        if (!string.IsNullOrEmpty(t.ContentHash))
+                        {
+                            AddToIndexList(unmatchedTargetByContent, (t.Type, t.ContentHash), ti);
+                        }
+                    }
+
+                    foreach (var (key, baseIndices) in unmatchedBaseByContent)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!unmatchedTargetByContent.TryGetValue(key, out var targetIndices))
+                        {
+                            continue;
+                        }
+
+                        var pairs = PairByBestAffinity(baselineAssets, targetAssets, baseIndices, targetIndices, cancellationToken);
+                        foreach (var (bi, ti) in pairs)
+                        {
+                            baselineMatched[bi] = true;
+                            targetMatched[ti] = true;
+                            unmatchedBaseCount--;
+                            unmatchedTargetCount--;
+                            RecordEntry(ClassifyContentHashMatch(baselineAssets[bi], targetAssets[ti], baselineFiles, targetFiles), fileAssetStats);
+                        }
+                    }
+                }
+
+                unmatchedBaseByContent.Clear();
+                unmatchedTargetByContent.Clear();
+            }
+
+            // Match remaining unmatched streamed assets by exact SemanticPayloadHash.
+            if (unmatchedBaseCount > 0 && unmatchedTargetCount > 0)
+            {
+                var unmatchedBaseBySemantic = new Dictionary<(ClassIDType Type, string SemanticPayloadHash), IndexList>();
+                for (int bi = 0; bi < baselineAssets.Count; bi++)
+                {
+                    if (baselineMatched[bi]) continue;
+                    var b = baselineAssets[bi];
+                    if (!string.IsNullOrEmpty(b.SemanticPayloadHash))
+                    {
+                        AddToIndexList(unmatchedBaseBySemantic, (b.Type, b.SemanticPayloadHash), bi);
+                    }
+                }
+
+                if (unmatchedBaseBySemantic.Count > 0)
+                {
+                    var unmatchedTargetBySemantic = new Dictionary<(ClassIDType Type, string SemanticPayloadHash), IndexList>();
+                    for (int ti = 0; ti < targetAssets.Count; ti++)
+                    {
+                        if (targetMatched[ti]) continue;
+                        var t = targetAssets[ti];
+                        if (!string.IsNullOrEmpty(t.SemanticPayloadHash))
+                        {
+                            AddToIndexList(unmatchedTargetBySemantic, (t.Type, t.SemanticPayloadHash), ti);
+                        }
+                    }
+
+                    foreach (var (key, baseIndices) in unmatchedBaseBySemantic)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!unmatchedTargetBySemantic.TryGetValue(key, out var targetIndices))
+                        {
+                            continue;
+                        }
+
+                        var pairs = PairByBestAffinity(baselineAssets, targetAssets, baseIndices, targetIndices, cancellationToken);
+                        foreach (var (bi, ti) in pairs)
+                        {
+                            baselineMatched[bi] = true;
+                            targetMatched[ti] = true;
+                            unmatchedBaseCount--;
+                            unmatchedTargetCount--;
+                            RecordEntry(ClassifyContentHashMatch(baselineAssets[bi], targetAssets[ti], baselineFiles, targetFiles), fileAssetStats);
+                        }
+                    }
+
+                    unmatchedTargetBySemantic.Clear();
+                }
+
+                unmatchedBaseBySemantic.Clear();
+            }
+
+            // Match remaining unmatched assets of same Type by unique StructuralFingerprint.
+            if (unmatchedBaseCount > 0 && unmatchedTargetCount > 0)
+            {
+                var unmatchedBaseByStructure = new Dictionary<(ClassIDType Type, string StructuralFingerprint), int>();
+                var unmatchedTargetByStructure = new Dictionary<(ClassIDType Type, string StructuralFingerprint), int>();
+
+                for (int bi = 0; bi < baselineAssets.Count; bi++)
+                {
+                    if (baselineMatched[bi]) continue;
+                    var b = baselineAssets[bi];
+                    if (b.Type != ClassIDType.GameObject && !string.IsNullOrEmpty(b.StructuralFingerprint))
+                    {
+                        AddUniqueIndex(unmatchedBaseByStructure, (b.Type, b.StructuralFingerprint), bi);
+                    }
+                }
+                if (unmatchedBaseByStructure.Count > 0)
+                {
+                    for (int ti = 0; ti < targetAssets.Count; ti++)
+                    {
+                        if (targetMatched[ti]) continue;
+                        var t = targetAssets[ti];
+                        if (t.Type != ClassIDType.GameObject && !string.IsNullOrEmpty(t.StructuralFingerprint))
+                        {
+                            AddUniqueIndex(unmatchedTargetByStructure, (t.Type, t.StructuralFingerprint), ti);
+                        }
+                    }
+
+                    foreach (var (key, bi) in unmatchedBaseByStructure)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (bi >= 0
+                            && unmatchedTargetByStructure.TryGetValue(key, out int ti)
+                            && ti >= 0)
+                        {
+                            baselineMatched[bi] = true;
+                            targetMatched[ti] = true;
+                            unmatchedBaseCount--;
+                            unmatchedTargetCount--;
+                            RecordEntry(ClassifyStructuralOnlyMatch(baselineAssets[bi], targetAssets[ti]), fileAssetStats);
+                        }
+                    }
+
+                    unmatchedTargetByStructure.Clear();
+                }
+
+                unmatchedBaseByStructure.Clear();
+            }
+
+            // Remaining unmatched entries become Removed or Added.
+            if (unmatchedBaseCount > 0)
+            {
+                for (int bi = 0; bi < baselineAssets.Count; bi++)
+                {
+                    if (baselineMatched[bi]) continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var b = baselineAssets[bi];
+                    RecordEntry(new SnapshotAssetDiffEntry
+                    {
+                        ChangeKind = SnapshotAssetChangeKind.Removed,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.Removed,
+                        Confidence = SnapshotMatchConfidence.ExactIdentity,
+                        BaselineAsset = b,
+                        TargetAsset = null,
+                        ChangedFields = new[] { "Removed" },
+                        Reason = $"Asset removed from '{b.RelativeFilePath}' (PathId={b.PathId}, {b.ByteSize.ToString("N0", CultureInfo.InvariantCulture)} B)"
+                    }, fileAssetStats);
                 }
             }
 
-            // -----------------------------------------------------------------
-            // Step 1b: Unique (ContainerPath, Type) among remaining unmatched assets.
-            // -----------------------------------------------------------------
-            var unmatchedBaseByContainer = new Dictionary<(string ContainerPath, ClassIDType Type), List<int>>();
-            var unmatchedTargetByContainer = new Dictionary<(string ContainerPath, ClassIDType Type), List<int>>();
-            for (int bi = 0; bi < baselineAssets.Count; bi++)
+            if (unmatchedTargetCount > 0)
             {
-                if (baselineMatched[bi]) continue;
-                var b = baselineAssets[bi];
-                if (!string.IsNullOrEmpty(b.ContainerPath))
+                for (int ti = 0; ti < targetAssets.Count; ti++)
                 {
-                    AddToGroup(unmatchedBaseByContainer, (b.ContainerPath, b.Type), bi);
+                    if (targetMatched[ti]) continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var t = targetAssets[ti];
+                    RecordEntry(new SnapshotAssetDiffEntry
+                    {
+                        ChangeKind = SnapshotAssetChangeKind.Added,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.Added,
+                        Confidence = SnapshotMatchConfidence.ExactIdentity,
+                        BaselineAsset = null,
+                        TargetAsset = t,
+                        ChangedFields = new[] { "Added" },
+                        Reason = $"Asset added in '{t.RelativeFilePath}' (PathId={t.PathId}, +{t.ByteSize.ToString("N0", CultureInfo.InvariantCulture)} B)"
+                    }, fileAssetStats);
                 }
-            }
-            for (int ti = 0; ti < targetAssets.Count; ti++)
-            {
-                if (targetMatched[ti]) continue;
-                var t = targetAssets[ti];
-                if (!string.IsNullOrEmpty(t.ContainerPath))
-                {
-                    AddToGroup(unmatchedTargetByContainer, (t.ContainerPath, t.Type), ti);
-                }
-            }
-
-            foreach (var (key, baseIndices) in unmatchedBaseByContainer)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (baseIndices.Count == 1
-                    && unmatchedTargetByContainer.TryGetValue(key, out var targetIndices)
-                    && targetIndices.Count == 1)
-                {
-                    int bi = baseIndices[0];
-                    int ti = targetIndices[0];
-                    baselineMatched[bi] = true;
-                    targetMatched[ti] = true;
-                    results.Add(ClassifyExactIdentityMatch(baselineAssets[bi], targetAssets[ti], baselineFiles, targetFiles, matchedByContainer: true));
-                }
-            }
-
-            // Rebuilt scenes can recycle GameObject PathIds. A unique name within the source file
-            // can support a match when either the scoped ID or the structural fingerprint agrees.
-            var baselineGameObjects = GroupGameObjectsByName(baselineAssets, cancellationToken);
-            var targetGameObjects = GroupGameObjectsByName(targetAssets, cancellationToken);
-            foreach (var (key, baselineIndices) in baselineGameObjects)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (baselineIndices.Count != 1
-                    || !targetGameObjects.TryGetValue(key, out var targetIndices)
-                    || targetIndices.Count != 1)
-                {
-                    continue;
-                }
-
-                int bi = baselineIndices[0];
-                int ti = targetIndices[0];
-                if (baselineMatched[bi] || targetMatched[ti])
-                {
-                    continue;
-                }
-
-                var b = baselineAssets[bi];
-                var t = targetAssets[ti];
-                bool scopedIdMatches = b.PathId == t.PathId
-                    && string.Equals(b.SerializedFileName, t.SerializedFileName, StringComparison.Ordinal);
-                if (scopedIdMatches)
-                {
-                    results.Add(ClassifyExactIdentityMatch(b, t, baselineFiles, targetFiles, matchedByContainer: false));
-                }
-                else if (string.Equals(b.StructuralFingerprint, t.StructuralFingerprint, StringComparison.Ordinal))
-                {
-                    bool sameContent = !string.IsNullOrEmpty(b.ContentHash)
-                        && string.Equals(b.ContentHash, t.ContentHash, StringComparison.Ordinal);
-                    results.Add(sameContent
-                        ? ClassifyContentHashMatch(b, t, baselineFiles, targetFiles)
-                        : ClassifyStructuralOnlyMatch(b, t,
-                            "matched by unique GameObject name and matching structure in the same file"));
-                }
-                else
-                {
-                    continue;
-                }
-
-                baselineMatched[bi] = true;
-                targetMatched[ti] = true;
-            }
-
-            // -----------------------------------------------------------------
-            // Step 2: Match remaining unmatched assets of same Type by exact ContentHash
-            //         (Confidence = ProvenContentHash) -> Renamed, Moved, or Repackaged.
-            // -----------------------------------------------------------------
-            var unmatchedBaseByContent = new Dictionary<(ClassIDType Type, string ContentHash), List<int>>();
-            var unmatchedTargetByContent = new Dictionary<(ClassIDType Type, string ContentHash), List<int>>();
-
-            for (int bi = 0; bi < baselineAssets.Count; bi++)
-            {
-                if (baselineMatched[bi]) continue;
-                var b = baselineAssets[bi];
-                if (!string.IsNullOrEmpty(b.ContentHash))
-                {
-                    AddToGroup(unmatchedBaseByContent, (b.Type, b.ContentHash), bi);
-                }
-            }
-            for (int ti = 0; ti < targetAssets.Count; ti++)
-            {
-                if (targetMatched[ti]) continue;
-                var t = targetAssets[ti];
-                if (!string.IsNullOrEmpty(t.ContentHash))
-                {
-                    AddToGroup(unmatchedTargetByContent, (t.Type, t.ContentHash), ti);
-                }
-            }
-
-            foreach (var (key, baseIndices) in unmatchedBaseByContent)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!unmatchedTargetByContent.TryGetValue(key, out var targetIndices))
-                {
-                    continue;
-                }
-
-                var pairs = PairByBestAffinity(baselineAssets, targetAssets, baseIndices, targetIndices, cancellationToken);
-                foreach (var (bi, ti) in pairs)
-                {
-                    baselineMatched[bi] = true;
-                    targetMatched[ti] = true;
-                    results.Add(ClassifyContentHashMatch(baselineAssets[bi], targetAssets[ti], baselineFiles, targetFiles));
-                }
-            }
-
-            // Step 2b: Match remaining unmatched streamed assets by exact SemanticPayloadHash
-            // so assets whose PathId and external stream offset both shifted are still recognized.
-            var unmatchedBaseBySemantic = new Dictionary<(ClassIDType Type, string SemanticPayloadHash), List<int>>();
-            var unmatchedTargetBySemantic = new Dictionary<(ClassIDType Type, string SemanticPayloadHash), List<int>>();
-
-            for (int bi = 0; bi < baselineAssets.Count; bi++)
-            {
-                if (baselineMatched[bi]) continue;
-                var b = baselineAssets[bi];
-                if (!string.IsNullOrEmpty(b.SemanticPayloadHash))
-                {
-                    AddToGroup(unmatchedBaseBySemantic, (b.Type, b.SemanticPayloadHash), bi);
-                }
-            }
-            for (int ti = 0; ti < targetAssets.Count; ti++)
-            {
-                if (targetMatched[ti]) continue;
-                var t = targetAssets[ti];
-                if (!string.IsNullOrEmpty(t.SemanticPayloadHash))
-                {
-                    AddToGroup(unmatchedTargetBySemantic, (t.Type, t.SemanticPayloadHash), ti);
-                }
-            }
-
-            foreach (var (key, baseIndices) in unmatchedBaseBySemantic)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!unmatchedTargetBySemantic.TryGetValue(key, out var targetIndices))
-                {
-                    continue;
-                }
-
-                var pairs = PairByBestAffinity(baselineAssets, targetAssets, baseIndices, targetIndices, cancellationToken);
-                foreach (var (bi, ti) in pairs)
-                {
-                    baselineMatched[bi] = true;
-                    targetMatched[ti] = true;
-                    results.Add(ClassifyContentHashMatch(baselineAssets[bi], targetAssets[ti], baselineFiles, targetFiles));
-                }
-            }
-
-            // -----------------------------------------------------------------
-            // Step 3: Match remaining unmatched assets of same Type by UNIQUE StructuralFingerprint
-            //         (Confidence = StructuralFingerprintOnly) -> Renamed or Moved.
-            // -----------------------------------------------------------------
-            var unmatchedBaseByStructure = new Dictionary<(ClassIDType Type, string StructuralFingerprint), List<int>>();
-            var unmatchedTargetByStructure = new Dictionary<(ClassIDType Type, string StructuralFingerprint), List<int>>();
-
-            for (int bi = 0; bi < baselineAssets.Count; bi++)
-            {
-                if (baselineMatched[bi]) continue;
-                var b = baselineAssets[bi];
-                if (b.Type != ClassIDType.GameObject && !string.IsNullOrEmpty(b.StructuralFingerprint))
-                {
-                    AddToGroup(unmatchedBaseByStructure, (b.Type, b.StructuralFingerprint), bi);
-                }
-            }
-            for (int ti = 0; ti < targetAssets.Count; ti++)
-            {
-                if (targetMatched[ti]) continue;
-                var t = targetAssets[ti];
-                if (t.Type != ClassIDType.GameObject && !string.IsNullOrEmpty(t.StructuralFingerprint))
-                {
-                    AddToGroup(unmatchedTargetByStructure, (t.Type, t.StructuralFingerprint), ti);
-                }
-            }
-
-            foreach (var (key, baseIndices) in unmatchedBaseByStructure)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (baseIndices.Count == 1
-                    && unmatchedTargetByStructure.TryGetValue(key, out var targetIndices)
-                    && targetIndices.Count == 1)
-                {
-                    int bi = baseIndices[0];
-                    int ti = targetIndices[0];
-                    baselineMatched[bi] = true;
-                    targetMatched[ti] = true;
-                    results.Add(ClassifyStructuralOnlyMatch(baselineAssets[bi], targetAssets[ti]));
-                }
-            }
-
-            // -----------------------------------------------------------------
-            // Step 4: Remaining unmatched -> Removed / Added.
-            // -----------------------------------------------------------------
-            for (int bi = 0; bi < baselineAssets.Count; bi++)
-            {
-                if (baselineMatched[bi]) continue;
-                cancellationToken.ThrowIfCancellationRequested();
-                var b = baselineAssets[bi];
-                results.Add(new SnapshotAssetDiffEntry
-                {
-                    ChangeKind = SnapshotAssetChangeKind.Removed,
-                    SemanticChangeKind = SnapshotSemanticChangeKind.Removed,
-                    Confidence = SnapshotMatchConfidence.ExactIdentity,
-                    BaselineAsset = b,
-                    TargetAsset = null,
-                    ChangedFields = new[] { "Removed" },
-                    Reason = $"Asset removed from '{b.RelativeFilePath}' (PathId={b.PathId}, {b.ByteSize.ToString("N0", CultureInfo.InvariantCulture)} B)"
-                });
-            }
-
-            for (int ti = 0; ti < targetAssets.Count; ti++)
-            {
-                if (targetMatched[ti]) continue;
-                cancellationToken.ThrowIfCancellationRequested();
-                var t = targetAssets[ti];
-                results.Add(new SnapshotAssetDiffEntry
-                {
-                    ChangeKind = SnapshotAssetChangeKind.Added,
-                    SemanticChangeKind = SnapshotSemanticChangeKind.Added,
-                    Confidence = SnapshotMatchConfidence.ExactIdentity,
-                    BaselineAsset = null,
-                    TargetAsset = t,
-                    ChangedFields = new[] { "Added" },
-                    Reason = $"Asset added in '{t.RelativeFilePath}' (PathId={t.PathId}, +{t.ByteSize.ToString("N0", CultureInfo.InvariantCulture)} B)"
-                });
             }
 
             results.Sort(CompareAssetDiffEntries);
+
+            if (skippedUnchangedVerified > 0)
+            {
+                countsByKind[SnapshotAssetChangeKind.UnchangedContentVerified] = skippedUnchangedVerified;
+            }
+            if (skippedUnchangedMetadata > 0)
+            {
+                countsByKind[SnapshotAssetChangeKind.UnchangedMetadataOnly] = skippedUnchangedMetadata;
+            }
+            countsBySemantic[SnapshotSemanticChangeKind.Unchanged] = skippedUnchangedVerified + skippedUnchangedMetadata;
+            verifiedAssetsCount = skippedVerifiedAssets;
+            unverifiedAssetsCount = skippedUnverifiedAssets;
+
             return results;
         }
 
-        private static Dictionary<(string RelativeFilePath, string Name), List<int>> GroupGameObjectsByName(
+        private static Dictionary<(string RelativeFilePath, string Name), int> CountUniqueGameObjectsByName(
             IReadOnlyList<PortableSnapshotAssetEntry> assets,
             CancellationToken cancellationToken)
         {
-            var groups = new Dictionary<(string RelativeFilePath, string Name), List<int>>();
+            var unique = new Dictionary<(string RelativeFilePath, string Name), int>();
             for (int i = 0; i < assets.Count; i++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                if ((i & 0x3FF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 var asset = assets[i];
                 if (asset.Type == ClassIDType.GameObject && !string.IsNullOrEmpty(asset.Name))
                 {
-                    AddToGroup(groups, (asset.RelativeFilePath, asset.Name), i);
+                    AddUniqueIndex(unique, (asset.RelativeFilePath, asset.Name), i);
                 }
             }
 
-            return groups;
+            return unique;
         }
 
         private static SnapshotAssetDiffEntry ClassifyExactIdentityMatch(
@@ -1847,8 +2207,8 @@ namespace AssetStudio.Analysis
         private static List<(int BaseIndex, int TargetIndex)> PairByBestAffinity(
             IReadOnlyList<PortableSnapshotAssetEntry> baselineAssets,
             IReadOnlyList<PortableSnapshotAssetEntry> targetAssets,
-            List<int> baseIndices,
-            List<int> targetIndices,
+            IndexList baseIndices,
+            IndexList targetIndices,
             CancellationToken cancellationToken)
         {
             if (baseIndices.Count == 1 && targetIndices.Count == 1)
@@ -1856,15 +2216,69 @@ namespace AssetStudio.Analysis
                 return new List<(int, int)>(1) { (baseIndices[0], targetIndices[0]) };
             }
 
+            bool baseHasContainer = false;
+            bool baseHasName = false;
+            var firstBase = baselineAssets[baseIndices[0]];
+            string? firstContainer = firstBase.ContainerPath;
+            string? firstName = firstBase.Name;
+            long firstPathId = firstBase.PathId;
+            string? firstFile = firstBase.RelativeFilePath;
+            string? firstSf = firstBase.SerializedFileName;
+            bool allSameContainer = !string.IsNullOrEmpty(firstContainer);
+            bool allSameName = !string.IsNullOrEmpty(firstName);
+            bool allSamePathId = true;
+            bool allSameFile = true;
+            bool allSameSf = true;
+
+            for (int i = 0; i < baseIndices.Count; i++)
+            {
+                var a = baselineAssets[baseIndices[i]];
+                if (!string.IsNullOrEmpty(a.ContainerPath)) baseHasContainer = true;
+                if (!string.IsNullOrEmpty(a.Name)) baseHasName = true;
+                if (allSameContainer && !string.Equals(a.ContainerPath, firstContainer, StringComparison.Ordinal)) allSameContainer = false;
+                if (allSameName && !string.Equals(a.Name, firstName, StringComparison.Ordinal)) allSameName = false;
+                if (allSamePathId && a.PathId != firstPathId) allSamePathId = false;
+                if (allSameFile && !string.Equals(a.RelativeFilePath, firstFile, StringComparison.Ordinal)) allSameFile = false;
+                if (allSameSf && !string.Equals(a.SerializedFileName, firstSf, StringComparison.Ordinal)) allSameSf = false;
+            }
+
+            bool targetHasContainer = false;
+            bool targetHasName = false;
+            for (int j = 0; j < targetIndices.Count; j++)
+            {
+                var a = targetAssets[targetIndices[j]];
+                if (!string.IsNullOrEmpty(a.ContainerPath)) targetHasContainer = true;
+                if (!string.IsNullOrEmpty(a.Name)) targetHasName = true;
+                if (allSameContainer && !string.Equals(a.ContainerPath, firstContainer, StringComparison.Ordinal)) allSameContainer = false;
+                if (allSameName && !string.Equals(a.Name, firstName, StringComparison.Ordinal)) allSameName = false;
+                if (allSamePathId && a.PathId != firstPathId) allSamePathId = false;
+                if (allSameFile && !string.Equals(a.RelativeFilePath, firstFile, StringComparison.Ordinal)) allSameFile = false;
+                if (allSameSf && !string.Equals(a.SerializedFileName, firstSf, StringComparison.Ordinal)) allSameSf = false;
+            }
+
+            int possibleMask = 7;
+            if (baseHasContainer && targetHasContainer) possibleMask |= 16;
+            if (baseHasName && targetHasName) possibleMask |= 8;
+
+            int constantMask = 0;
+            if (allSameContainer) constantMask |= 16;
+            if (allSameName) constantMask |= 8;
+            if (allSamePathId) constantMask |= 4;
+            if (allSameFile) constantMask |= 2;
+            if (allSameSf) constantMask |= 1;
+
             var usedBaseline = new bool[baseIndices.Count];
             var usedTarget = new bool[targetIndices.Count];
             int pairCount = Math.Min(baseIndices.Count, targetIndices.Count);
             var pairs = new List<(int, int)>(pairCount);
-            // A pair with a higher score was already considered. At this score, equal keys
-            // are sufficient, so targets can be visited in input order without listing every pair.
             var targetsByKey = new Dictionary<(string? Container, string? Name, long PathId, string? File, string? SerializedFile), Queue<int>>();
-            for (int score = 31; score >= 0 && pairs.Count < pairCount; score--)
+            for (int score = possibleMask; score >= 0 && pairs.Count < pairCount; score--)
             {
+                if ((score & ~possibleMask) != 0 || (score & constantMask) != constantMask)
+                {
+                    continue;
+                }
+
                 targetsByKey.Clear();
                 for (int j = 0; j < targetIndices.Count; j++)
                 {
@@ -1879,6 +2293,11 @@ namespace AssetStudio.Analysis
                         targetsByKey[key] = indices = new Queue<int>(1);
                     }
                     indices.Enqueue(j);
+                }
+
+                if (targetsByKey.Count == 0)
+                {
+                    continue;
                 }
 
                 for (int i = 0; i < baseIndices.Count; i++)
@@ -1920,16 +2339,28 @@ namespace AssetStudio.Analysis
                 (score & 1) != 0 ? asset.SerializedFileName : null);
         }
 
-        private static void AddToGroup<TKey>(Dictionary<TKey, List<int>> dict, TKey key, int index)
+        private static void AddUniqueIndex<TKey>(Dictionary<TKey, int> dict, TKey key, int index)
+            where TKey : notnull
+        {
+            if (dict.TryAdd(key, index))
+            {
+                return;
+            }
+
+            dict[key] = -1;
+        }
+
+        private static void AddToIndexList<TKey>(Dictionary<TKey, IndexList> dict, TKey key, int index)
             where TKey : notnull
         {
             if (!dict.TryGetValue(key, out var list))
             {
-                list = new List<int>(1);
-                dict[key] = list;
+                dict[key] = new IndexList { First = index };
+                return;
             }
 
             list.Add(index);
+            dict[key] = list;
         }
 
         private static int CompareAssetDiffEntries(SnapshotAssetDiffEntry a, SnapshotAssetDiffEntry b)

@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Buffers.Text;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
@@ -358,6 +359,10 @@ namespace AssetStudio.Analysis
         private const int MaxMyersStepsPerSplit = 4096;
 
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+        private static readonly SearchValues<char> CsvSpecialChars = SearchValues.Create(",\"\r\n");
+        private static readonly SearchValues<char> PathSeparators = SearchValues.Create("/\\");
+        private const int CompactArrayThreshold = 16;
+        private const int HashChunkBytes = 128 * 1024;
 
         private static readonly JsonSerializerOptions IndentedJsonOptions = new()
         {
@@ -778,6 +783,94 @@ namespace AssetStudio.Analysis
                         false);
                     return;
 
+                case sbyte[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<sbyte>(arr.AsSpan(), "sbyte");
+                    return;
+
+                case short[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<short>(arr.AsSpan(), "short");
+                    return;
+
+                case ushort[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<ushort>(arr.AsSpan(), "ushort");
+                    return;
+
+                case int[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<int>(arr.AsSpan(), "int");
+                    return;
+
+                case uint[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<uint>(arr.AsSpan(), "uint");
+                    return;
+
+                case long[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<long>(arr.AsSpan(), "long");
+                    return;
+
+                case ulong[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<ulong>(arr.AsSpan(), "ulong");
+                    return;
+
+                case float[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<float>(arr.AsSpan(), "float");
+                    return;
+
+                case double[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<double>(arr.AsSpan(), "double");
+                    return;
+
+                case bool[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<bool>(arr.AsSpan(), "bool");
+                    return;
+
+                case char[] arr when arr.Length > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<char>(arr.AsSpan(), "char");
+                    return;
+
+                case List<byte> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<byte>(CollectionsMarshal.AsSpan(typedList), "byte");
+                    return;
+
+                case List<sbyte> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<sbyte>(CollectionsMarshal.AsSpan(typedList), "sbyte");
+                    return;
+
+                case List<short> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<short>(CollectionsMarshal.AsSpan(typedList), "short");
+                    return;
+
+                case List<ushort> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<ushort>(CollectionsMarshal.AsSpan(typedList), "ushort");
+                    return;
+
+                case List<int> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<int>(CollectionsMarshal.AsSpan(typedList), "int");
+                    return;
+
+                case List<uint> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<uint>(CollectionsMarshal.AsSpan(typedList), "uint");
+                    return;
+
+                case List<long> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<long>(CollectionsMarshal.AsSpan(typedList), "long");
+                    return;
+
+                case List<ulong> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<ulong>(CollectionsMarshal.AsSpan(typedList), "ulong");
+                    return;
+
+                case List<float> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<float>(CollectionsMarshal.AsSpan(typedList), "float");
+                    return;
+
+                case List<double> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<double>(CollectionsMarshal.AsSpan(typedList), "double");
+                    return;
+
+                case List<bool> typedList when typedList.Count > CompactArrayThreshold:
+                    map[path] = HashPrimitiveArrayField<bool>(CollectionsMarshal.AsSpan(typedList), "bool");
+                    return;
+
                 case string s:
                     map[path] = new StructuralFieldValue(s, "string", false);
                     return;
@@ -805,6 +898,12 @@ namespace AssetStudio.Analysis
                         return;
                     }
 
+                    if (list.Count > CompactArrayThreshold && TryHashUniformPrimitiveList(list, ct, out var hashedListValue))
+                    {
+                        map[path] = hashedListValue;
+                        return;
+                    }
+
                     for (int i = 0; i < list.Count; i++)
                     {
                         if ((i & 0xFF) == 0)
@@ -820,6 +919,128 @@ namespace AssetStudio.Analysis
                     map[path] = new StructuralFieldValue(value.ToString() ?? string.Empty, value.GetType().Name, false);
                     return;
             }
+        }
+
+        private static unsafe StructuralFieldValue HashPrimitiveArrayField<T>(ReadOnlySpan<T> values, string elementTypeName)
+            where T : unmanaged
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            int elemSize = sizeof(T);
+            int maxChunkElems = Math.Max(1, HashChunkBytes / elemSize);
+            for (int offset = 0; offset < values.Length; offset += maxChunkElems)
+            {
+                int count = Math.Min(maxChunkElems, values.Length - offset);
+                hash.AppendData(MemoryMarshal.AsBytes(values.Slice(offset, count)));
+            }
+
+            Span<byte> digest = stackalloc byte[32];
+            hash.TryGetHashAndReset(digest, out _);
+            return new StructuralFieldValue(
+                $"{elementTypeName}[{values.Length}] sha256={Convert.ToHexStringLower(digest)}",
+                $"{elementTypeName}[]",
+                false);
+        }
+
+        private static bool TryHashUniformPrimitiveList(
+            IList list,
+            CancellationToken ct,
+            out StructuralFieldValue result)
+        {
+            result = default;
+            var first = list[0];
+            if (first is not (byte or sbyte or short or ushort or int or uint or long or ulong or float or double or bool))
+            {
+                return false;
+            }
+
+            var elemType = first.GetType();
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            Span<byte> buf = stackalloc byte[8];
+            for (int i = 0; i < list.Count; i++)
+            {
+                if ((i & 0xFF) == 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                var item = list[i];
+                if (item == null || item.GetType() != elemType)
+                {
+                    return false;
+                }
+
+                switch (item)
+                {
+                    case byte b:
+                        buf[0] = b;
+                        hash.AppendData(buf.Slice(0, 1));
+                        break;
+                    case sbyte sb:
+                        buf[0] = unchecked((byte)sb);
+                        hash.AppendData(buf.Slice(0, 1));
+                        break;
+                    case bool bl:
+                        buf[0] = bl ? (byte)1 : (byte)0;
+                        hash.AppendData(buf.Slice(0, 1));
+                        break;
+                    case short s:
+                        BinaryPrimitives.WriteInt16LittleEndian(buf, s);
+                        hash.AppendData(buf.Slice(0, 2));
+                        break;
+                    case ushort us:
+                        BinaryPrimitives.WriteUInt16LittleEndian(buf, us);
+                        hash.AppendData(buf.Slice(0, 2));
+                        break;
+                    case int iv:
+                        BinaryPrimitives.WriteInt32LittleEndian(buf, iv);
+                        hash.AppendData(buf.Slice(0, 4));
+                        break;
+                    case uint uv:
+                        BinaryPrimitives.WriteUInt32LittleEndian(buf, uv);
+                        hash.AppendData(buf.Slice(0, 4));
+                        break;
+                    case float fv:
+                        BinaryPrimitives.WriteInt32LittleEndian(buf, BitConverter.SingleToInt32Bits(fv));
+                        hash.AppendData(buf.Slice(0, 4));
+                        break;
+                    case long lv:
+                        BinaryPrimitives.WriteInt64LittleEndian(buf, lv);
+                        hash.AppendData(buf.Slice(0, 8));
+                        break;
+                    case ulong ulv:
+                        BinaryPrimitives.WriteUInt64LittleEndian(buf, ulv);
+                        hash.AppendData(buf.Slice(0, 8));
+                        break;
+                    case double dv:
+                        BinaryPrimitives.WriteInt64LittleEndian(buf, BitConverter.DoubleToInt64Bits(dv));
+                        hash.AppendData(buf.Slice(0, 8));
+                        break;
+                }
+            }
+
+            string typeName = first switch
+            {
+                byte => "byte",
+                sbyte => "sbyte",
+                short => "short",
+                ushort => "ushort",
+                int => "int",
+                uint => "uint",
+                long => "long",
+                ulong => "ulong",
+                float => "float",
+                double => "double",
+                bool => "bool",
+                _ => elemType.Name
+            };
+
+            Span<byte> digest = stackalloc byte[32];
+            hash.TryGetHashAndReset(digest, out _);
+            result = new StructuralFieldValue(
+                $"{typeName}[{list.Count}] sha256={Convert.ToHexStringLower(digest)}",
+                $"{typeName}[]",
+                false);
+            return true;
         }
 
         private static bool TryFormatTypeTreePPtr(
@@ -1059,6 +1280,9 @@ namespace AssetStudio.Analysis
                 ct: ct);
         }
 
+        private readonly record struct LineSpan(int Start, int Length);
+        private readonly record struct RawDiffOp(TextDiffLineKind Kind, int BaselineLineNumber, int TargetLineNumber, int LineIndex);
+
         public static TextualDiffResult DiffText(
             string baselineText,
             string targetText,
@@ -1069,12 +1293,14 @@ namespace AssetStudio.Analysis
             CancellationToken ct = default)
         {
             ct.ThrowIfCancellationRequested();
-            var baseLines = SplitNormalizedLines(baselineText ?? string.Empty);
-            var targetLines = SplitNormalizedLines(targetText ?? string.Empty);
-            var baseHashes = ComputeLineHashes(baseLines);
-            var targetHashes = ComputeLineHashes(targetLines);
+            var safeBaseline = baselineText ?? string.Empty;
+            var safeTarget = targetText ?? string.Empty;
+            var baseSpans = SplitNormalizedLineSpans(safeBaseline);
+            var targetSpans = SplitNormalizedLineSpans(safeTarget);
+            var baseHashes = ComputeLineHashes(safeBaseline, baseSpans);
+            var targetHashes = ComputeLineHashes(safeTarget, targetSpans);
 
-            var ops = ComputeLinearSpaceDiff(baseLines, baseHashes, targetLines, targetHashes, ct);
+            var ops = ComputeLinearSpaceDiff(safeBaseline, baseSpans, baseHashes, safeTarget, targetSpans, targetHashes, ct);
 
             int added = 0;
             int removed = 0;
@@ -1095,14 +1321,14 @@ namespace AssetStudio.Analysis
                 }
             }
 
-            var hunks = BuildUnifiedHunks(ops, Math.Max(0, contextLines));
+            var hunks = BuildUnifiedHunks(safeBaseline, baseSpans, safeTarget, targetSpans, ops, Math.Max(0, contextLines));
             return new TextualDiffResult
             {
                 BaselineLabel = SanitizeReportLabel(baselineLabel),
                 TargetLabel = SanitizeReportLabel(targetLabel),
                 MediaKind = mediaKind,
-                BaselineLineCount = baseLines.Count,
-                TargetLineCount = targetLines.Count,
+                BaselineLineCount = baseSpans.Count,
+                TargetLineCount = targetSpans.Count,
                 AddedLines = added,
                 RemovedLines = removed,
                 UnchangedLines = unchanged,
@@ -1110,9 +1336,9 @@ namespace AssetStudio.Analysis
             };
         }
 
-        private static List<string> SplitNormalizedLines(string text)
+        private static List<LineSpan> SplitNormalizedLineSpans(string text)
         {
-            var lines = new List<string>();
+            var lines = new List<LineSpan>();
             if (string.IsNullOrEmpty(text))
             {
                 return lines;
@@ -1129,7 +1355,7 @@ namespace AssetStudio.Analysis
                         len--;
                     }
 
-                    lines.Add(text.Substring(start, len));
+                    lines.Add(new LineSpan(start, len));
                     start = i + 1;
                 }
             }
@@ -1142,18 +1368,19 @@ namespace AssetStudio.Analysis
                     len--;
                 }
 
-                lines.Add(text.Substring(start, len));
+                lines.Add(new LineSpan(start, len));
             }
 
             return lines;
         }
 
-        private static ulong[] ComputeLineHashes(List<string> lines)
+        private static ulong[] ComputeLineHashes(string text, List<LineSpan> spans)
         {
-            var hashes = new ulong[lines.Count];
-            for (int i = 0; i < lines.Count; i++)
+            var hashes = new ulong[spans.Count];
+            var textSpan = text.AsSpan();
+            for (int i = 0; i < spans.Count; i++)
             {
-                var line = lines[i];
+                var line = textSpan.Slice(spans[i].Start, spans[i].Length);
                 ulong h = 14695981039346656037UL;
                 for (int c = 0; c < line.Length; c++)
                 {
@@ -1167,21 +1394,24 @@ namespace AssetStudio.Analysis
             return hashes;
         }
 
-        private static List<TextDiffLine> ComputeLinearSpaceDiff(
-            List<string> a,
+        private static List<RawDiffOp> ComputeLinearSpaceDiff(
+            string baseText,
+            List<LineSpan> a,
             ulong[] aHash,
-            List<string> b,
+            string targetText,
+            List<LineSpan> b,
             ulong[] bHash,
             CancellationToken ct)
         {
-            var result = new List<TextDiffLine>(Math.Max(a.Count, b.Count));
-            int maxArrayLen = 2 * ((a.Count + b.Count + 1) / 2 + 1) + 4;
+            var result = new List<RawDiffOp>(Math.Max(a.Count, b.Count));
+            int maxD = Math.Min((a.Count + b.Count + 1) / 2, MaxMyersStepsPerSplit);
+            int maxArrayLen = 2 * maxD + 4;
             int[] vf = ArrayPool<int>.Shared.Rent(maxArrayLen);
             int[] vb = ArrayPool<int>.Shared.Rent(maxArrayLen);
 
             try
             {
-                var state = new MyersDiffState(a, aHash, b, bHash, vf, vb, result, ct);
+                var state = new MyersDiffState(baseText, a, aHash, targetText, b, bHash, vf, vb, result, ct);
                 state.DiffRange(0, a.Count, 0, b.Count);
                 return result;
             }
@@ -1194,27 +1424,33 @@ namespace AssetStudio.Analysis
 
         private sealed class MyersDiffState
         {
-            private readonly List<string> _a;
+            private readonly string _baseText;
+            private readonly List<LineSpan> _a;
             private readonly ulong[] _aHash;
-            private readonly List<string> _b;
+            private readonly string _targetText;
+            private readonly List<LineSpan> _b;
             private readonly ulong[] _bHash;
             private readonly int[] _vf;
             private readonly int[] _vb;
-            private readonly List<TextDiffLine> _output;
+            private readonly List<RawDiffOp> _output;
             private readonly CancellationToken _ct;
 
             public MyersDiffState(
-                List<string> a,
+                string baseText,
+                List<LineSpan> a,
                 ulong[] aHash,
-                List<string> b,
+                string targetText,
+                List<LineSpan> b,
                 ulong[] bHash,
                 int[] vf,
                 int[] vb,
-                List<TextDiffLine> output,
+                List<RawDiffOp> output,
                 CancellationToken ct)
             {
+                _baseText = baseText;
                 _a = a;
                 _aHash = aHash;
+                _targetText = targetText;
                 _b = b;
                 _bHash = bHash;
                 _vf = vf;
@@ -1224,7 +1460,9 @@ namespace AssetStudio.Analysis
             }
 
             private bool LinesEqual(int ai, int bi) =>
-                _aHash[ai] == _bHash[bi] && string.Equals(_a[ai], _b[bi], StringComparison.Ordinal);
+                _aHash[ai] == _bHash[bi]
+                && _a[ai].Length == _b[bi].Length
+                && _baseText.AsSpan(_a[ai].Start, _a[ai].Length).SequenceEqual(_targetText.AsSpan(_b[bi].Start, _b[bi].Length));
 
             public void DiffRange(int a0, int a1, int b0, int b1)
             {
@@ -1232,7 +1470,7 @@ namespace AssetStudio.Analysis
 
                 while (a0 < a1 && b0 < b1 && LinesEqual(a0, b0))
                 {
-                    _output.Add(new TextDiffLine(TextDiffLineKind.Context, a0 + 1, b0 + 1, _a[a0]));
+                    _output.Add(new RawDiffOp(TextDiffLineKind.Context, a0 + 1, b0 + 1, a0));
                     a0++;
                     b0++;
                 }
@@ -1252,14 +1490,14 @@ namespace AssetStudio.Analysis
                 {
                     for (int bi = b0; bi < suffixStartB; bi++)
                     {
-                        _output.Add(new TextDiffLine(TextDiffLineKind.Added, a0, bi + 1, _b[bi]));
+                        _output.Add(new RawDiffOp(TextDiffLineKind.Added, a0, bi + 1, bi));
                     }
                 }
                 else if (m == 0)
                 {
                     for (int ai = a0; ai < suffixStartA; ai++)
                     {
-                        _output.Add(new TextDiffLine(TextDiffLineKind.Removed, ai + 1, b0, _a[ai]));
+                        _output.Add(new RawDiffOp(TextDiffLineKind.Removed, ai + 1, b0, ai));
                     }
                 }
                 else if (TryFindMiddleSnake(a0, suffixStartA, b0, suffixStartB, out int x, out int y, out int u, out int v))
@@ -1267,7 +1505,7 @@ namespace AssetStudio.Analysis
                     DiffRange(a0, x, b0, y);
                     for (int ai = x, bi = y; ai < u && bi < v; ai++, bi++)
                     {
-                        _output.Add(new TextDiffLine(TextDiffLineKind.Context, ai + 1, bi + 1, _a[ai]));
+                        _output.Add(new RawDiffOp(TextDiffLineKind.Context, ai + 1, bi + 1, ai));
                     }
                     DiffRange(u, suffixStartA, v, suffixStartB);
                 }
@@ -1275,17 +1513,17 @@ namespace AssetStudio.Analysis
                 {
                     for (int ai = a0; ai < suffixStartA; ai++)
                     {
-                        _output.Add(new TextDiffLine(TextDiffLineKind.Removed, ai + 1, b0, _a[ai]));
+                        _output.Add(new RawDiffOp(TextDiffLineKind.Removed, ai + 1, b0, ai));
                     }
                     for (int bi = b0; bi < suffixStartB; bi++)
                     {
-                        _output.Add(new TextDiffLine(TextDiffLineKind.Added, suffixStartA, bi + 1, _b[bi]));
+                        _output.Add(new RawDiffOp(TextDiffLineKind.Added, suffixStartA, bi + 1, bi));
                     }
                 }
 
                 for (int ai = suffixStartA, bi = suffixStartB; ai < a1 && bi < b1; ai++, bi++)
                 {
-                    _output.Add(new TextDiffLine(TextDiffLineKind.Context, ai + 1, bi + 1, _a[ai]));
+                    _output.Add(new RawDiffOp(TextDiffLineKind.Context, ai + 1, bi + 1, ai));
                 }
             }
 
@@ -1399,7 +1637,13 @@ namespace AssetStudio.Analysis
             }
         }
 
-        private static List<TextDiffHunk> BuildUnifiedHunks(List<TextDiffLine> lines, int contextLines)
+        private static List<TextDiffHunk> BuildUnifiedHunks(
+            string baseText,
+            List<LineSpan> baseSpans,
+            string targetText,
+            List<LineSpan> targetSpans,
+            List<RawDiffOp> lines,
+            int contextLines)
         {
             var hunks = new List<TextDiffHunk>();
             int count = lines.Count;
@@ -1450,21 +1694,24 @@ namespace AssetStudio.Analysis
 
                 for (int i = hunkStart; i < hunkEnd; i++)
                 {
-                    var line = lines[i];
-                    hunkLines.Add(line);
-                    if (line.Kind != TextDiffLineKind.Added)
+                    var op = lines[i];
+                    string text = op.Kind == TextDiffLineKind.Added
+                        ? SliceLine(targetText, targetSpans[op.LineIndex])
+                        : SliceLine(baseText, baseSpans[op.LineIndex]);
+                    hunkLines.Add(new TextDiffLine(op.Kind, op.BaselineLineNumber, op.TargetLineNumber, text));
+                    if (op.Kind != TextDiffLineKind.Added)
                     {
                         if (baseStart == 0)
                         {
-                            baseStart = line.BaselineLineNumber;
+                            baseStart = op.BaselineLineNumber;
                         }
                         baseCount++;
                     }
-                    if (line.Kind != TextDiffLineKind.Removed)
+                    if (op.Kind != TextDiffLineKind.Removed)
                     {
                         if (targetStart == 0)
                         {
-                            targetStart = line.TargetLineNumber;
+                            targetStart = op.TargetLineNumber;
                         }
                         targetCount++;
                     }
@@ -1485,6 +1732,9 @@ namespace AssetStudio.Analysis
             return hunks;
         }
 
+        private static string SliceLine(string source, LineSpan span) =>
+            span.Length == 0 ? string.Empty : source.Substring(span.Start, span.Length);
+
         private static string SerializeObjectToCanonicalJson(Object obj, CancellationToken ct)
         {
             var fields = ExtractStructuralFields(obj, ct);
@@ -1501,6 +1751,51 @@ namespace AssetStudio.Analysis
         // 3. Reference Graph Diff (Added / Removed / Retargeted + Group Impact)
         // =====================================================================
 
+        private struct EdgeTargetSet
+        {
+            public ScopedAssetKey First;
+            public List<ScopedAssetKey>? Extra;
+
+            public readonly bool HasMultiple => Extra != null && Extra.Count > 0;
+            public readonly int TotalCount => 1 + (Extra?.Count ?? 0);
+
+            public void AddAdditional(ScopedAssetKey target)
+            {
+                Extra ??= new List<ScopedAssetKey>(2);
+                Extra.Add(target);
+            }
+
+            public readonly ScopedAssetKey GetAt(int index) => index == 0 ? First : Extra![index - 1];
+
+            public readonly bool SequenceEquals(in EdgeTargetSet other)
+            {
+                if (TotalCount != other.TotalCount || !First.Equals(other.First))
+                {
+                    return false;
+                }
+
+                if (Extra != null)
+                {
+                    var otherExtra = other.Extra!;
+                    for (int i = 0; i < Extra.Count; i++)
+                    {
+                        if (!Extra[i].Equals(otherExtra[i]))
+                        {
+                            return false;
+                        }
+                    }
+                }
+
+                return true;
+            }
+        }
+
+        private readonly record struct DeltaNodeRef(
+            ScopedAssetKey Source,
+            ScopedAssetKey? BaseTarget,
+            ScopedAssetKey? TargetTarget,
+            ReferenceDeltaKind ChangeKind);
+
         public static ReferenceGraphDiffResult DiffReferenceGraphs(
             AssetDependencyGraph baseline,
             AssetDependencyGraph target,
@@ -1514,97 +1809,221 @@ namespace AssetStudio.Analysis
             var baseBySourceRel = IndexEdgesBySourceAndRelation(baseline, includeHeuristic, ct);
             var targetBySourceRel = IndexEdgesBySourceAndRelation(target, includeHeuristic, ct);
 
-            var allKeys = new HashSet<(ScopedAssetKey Source, string Relation)>(baseBySourceRel.Keys);
-            allKeys.UnionWith(targetBySourceRel.Keys);
-
             var outgoing = new List<ReferenceGraphDeltaEntry>();
+            var deltaNodeRefs = new List<DeltaNodeRef>();
             int added = 0;
             int removed = 0;
             int retargeted = 0;
 
-            foreach (var key in allKeys)
+            HashSet<ScopedAssetKey>? scratchBaseSet = null;
+            HashSet<ScopedAssetKey>? scratchTargetSet = null;
+            List<ScopedAssetKey>? scratchOnlyBase = null;
+            List<ScopedAssetKey>? scratchOnlyTarget = null;
+
+            void EmitRemoved(ScopedAssetKey source, string relation, string srcName, ClassIDType srcType, ScopedAssetKey oldTarget)
             {
-                ct.ThrowIfCancellationRequested();
-                baseBySourceRel.TryGetValue(key, out var bTargets);
-                targetBySourceRel.TryGetValue(key, out var tTargets);
+                ResolveNodeInfo(baseline, target, oldTarget, out string oldName, out ClassIDType oldType);
+                removed++;
+                string oldKey = oldTarget.FormattedKey;
+                outgoing.Add(new ReferenceGraphDeltaEntry
+                {
+                    ChangeKind = ReferenceDeltaKind.Removed,
+                    SourceKey = source.FormattedKey,
+                    SourceName = srcName,
+                    SourceType = srcType,
+                    RelationLabel = relation,
+                    BaselineTargetKey = oldKey,
+                    BaselineTargetName = oldName,
+                    BaselineTargetType = oldType,
+                    Detail = $"Removed {relation} -> {oldKey} ({oldName})"
+                });
+                deltaNodeRefs.Add(new DeltaNodeRef(source, oldTarget, null, ReferenceDeltaKind.Removed));
+            }
 
-                var bSet = bTargets != null ? new HashSet<ScopedAssetKey>(bTargets) : new HashSet<ScopedAssetKey>();
-                var tSet = tTargets != null ? new HashSet<ScopedAssetKey>(tTargets) : new HashSet<ScopedAssetKey>();
+            void EmitAdded(ScopedAssetKey source, string relation, string srcName, ClassIDType srcType, ScopedAssetKey newTarget)
+            {
+                ResolveNodeInfo(target, baseline, newTarget, out string newName, out ClassIDType newType);
+                added++;
+                string newKey = newTarget.FormattedKey;
+                outgoing.Add(new ReferenceGraphDeltaEntry
+                {
+                    ChangeKind = ReferenceDeltaKind.Added,
+                    SourceKey = source.FormattedKey,
+                    SourceName = srcName,
+                    SourceType = srcType,
+                    RelationLabel = relation,
+                    TargetTargetKey = newKey,
+                    TargetTargetName = newName,
+                    TargetTargetType = newType,
+                    Detail = $"Added {relation} -> {newKey} ({newName})"
+                });
+                deltaNodeRefs.Add(new DeltaNodeRef(source, null, newTarget, ReferenceDeltaKind.Added));
+            }
 
-                var onlyInBase = bSet.Where(k => !tSet.Contains(k)).OrderBy(static k => k).ToList();
-                var onlyInTarget = tSet.Where(k => !bSet.Contains(k)).OrderBy(static k => k).ToList();
+            void EmitRetargeted(ScopedAssetKey source, string relation, string srcName, ClassIDType srcType, ScopedAssetKey oldTarget, ScopedAssetKey newTarget)
+            {
+                ResolveNodeInfo(baseline, target, oldTarget, out string oldName, out ClassIDType oldType);
+                ResolveNodeInfo(target, baseline, newTarget, out string newName, out ClassIDType newType);
+                retargeted++;
+                string oldKey = oldTarget.FormattedKey;
+                string newKey = newTarget.FormattedKey;
+                outgoing.Add(new ReferenceGraphDeltaEntry
+                {
+                    ChangeKind = ReferenceDeltaKind.Retargeted,
+                    SourceKey = source.FormattedKey,
+                    SourceName = srcName,
+                    SourceType = srcType,
+                    RelationLabel = relation,
+                    BaselineTargetKey = oldKey,
+                    BaselineTargetName = oldName,
+                    BaselineTargetType = oldType,
+                    TargetTargetKey = newKey,
+                    TargetTargetName = newName,
+                    TargetTargetType = newType,
+                    Detail = $"Retargeted {relation}: {oldKey} ({oldName}) -> {newKey} ({newName})"
+                });
+                deltaNodeRefs.Add(new DeltaNodeRef(source, oldTarget, newTarget, ReferenceDeltaKind.Retargeted));
+            }
 
-                if (onlyInBase.Count == 0 && onlyInTarget.Count == 0)
+            int visited = 0;
+            foreach (var (key, bTargets) in baseBySourceRel)
+            {
+                if ((visited++ & 0x3FF) == 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                if (!targetBySourceRel.TryGetValue(key, out var tTargets))
+                {
+                    ResolveNodeInfo(baseline, target, key.Source, out string srcName, out ClassIDType srcType);
+                    if (!bTargets.HasMultiple)
+                    {
+                        EmitRemoved(key.Source, key.Relation, srcName, srcType, bTargets.First);
+                        continue;
+                    }
+
+                    scratchBaseSet ??= new HashSet<ScopedAssetKey>();
+                    scratchOnlyBase ??= new List<ScopedAssetKey>();
+                    scratchBaseSet.Clear();
+                    scratchOnlyBase.Clear();
+                    for (int i = 0; i < bTargets.TotalCount; i++)
+                    {
+                        var item = bTargets.GetAt(i);
+                        if (scratchBaseSet.Add(item)) scratchOnlyBase.Add(item);
+                    }
+                    scratchOnlyBase.Sort();
+                    for (int i = 0; i < scratchOnlyBase.Count; i++)
+                    {
+                        EmitRemoved(key.Source, key.Relation, srcName, srcType, scratchOnlyBase[i]);
+                    }
+                    continue;
+                }
+
+                if (!bTargets.HasMultiple && !tTargets.HasMultiple)
+                {
+                    if (bTargets.First.Equals(tTargets.First))
+                    {
+                        continue;
+                    }
+
+                    ResolveNodeInfo(baseline, target, key.Source, out string srcName, out ClassIDType srcType);
+                    EmitRetargeted(key.Source, key.Relation, srcName, srcType, bTargets.First, tTargets.First);
+                    continue;
+                }
+
+                if (bTargets.SequenceEquals(in tTargets))
+                {
+                    continue;
+                }
+
+                scratchBaseSet ??= new HashSet<ScopedAssetKey>();
+                scratchTargetSet ??= new HashSet<ScopedAssetKey>();
+                scratchOnlyBase ??= new List<ScopedAssetKey>();
+                scratchOnlyTarget ??= new List<ScopedAssetKey>();
+                scratchBaseSet.Clear();
+                scratchTargetSet.Clear();
+                scratchOnlyBase.Clear();
+                scratchOnlyTarget.Clear();
+
+                for (int i = 0; i < bTargets.TotalCount; i++)
+                {
+                    scratchBaseSet.Add(bTargets.GetAt(i));
+                }
+                for (int i = 0; i < tTargets.TotalCount; i++)
+                {
+                    scratchTargetSet.Add(tTargets.GetAt(i));
+                }
+
+                foreach (var item in scratchBaseSet)
+                {
+                    if (!scratchTargetSet.Contains(item)) scratchOnlyBase.Add(item);
+                }
+                foreach (var item in scratchTargetSet)
+                {
+                    if (!scratchBaseSet.Contains(item)) scratchOnlyTarget.Add(item);
+                }
+
+                if (scratchOnlyBase.Count == 0 && scratchOnlyTarget.Count == 0)
+                {
+                    continue;
+                }
+
+                scratchOnlyBase.Sort();
+                scratchOnlyTarget.Sort();
+                ResolveNodeInfo(baseline, target, key.Source, out string multiSrcName, out ClassIDType multiSrcType);
+                if (scratchOnlyBase.Count == 1 && scratchOnlyTarget.Count == 1)
+                {
+                    EmitRetargeted(key.Source, key.Relation, multiSrcName, multiSrcType, scratchOnlyBase[0], scratchOnlyTarget[0]);
+                    continue;
+                }
+
+                for (int i = 0; i < scratchOnlyBase.Count; i++)
+                {
+                    EmitRemoved(key.Source, key.Relation, multiSrcName, multiSrcType, scratchOnlyBase[i]);
+                }
+                for (int i = 0; i < scratchOnlyTarget.Count; i++)
+                {
+                    EmitAdded(key.Source, key.Relation, multiSrcName, multiSrcType, scratchOnlyTarget[i]);
+                }
+            }
+
+            foreach (var (key, tTargets) in targetBySourceRel)
+            {
+                if ((visited++ & 0x3FF) == 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                if (baseBySourceRel.ContainsKey(key))
                 {
                     continue;
                 }
 
                 ResolveNodeInfo(baseline, target, key.Source, out string srcName, out ClassIDType srcType);
-
-                if (onlyInBase.Count == 1 && onlyInTarget.Count == 1)
+                if (!tTargets.HasMultiple)
                 {
-                    var oldTarget = onlyInBase[0];
-                    var newTarget = onlyInTarget[0];
-                    ResolveNodeInfo(baseline, target, oldTarget, out string oldName, out ClassIDType oldType);
-                    ResolveNodeInfo(target, baseline, newTarget, out string newName, out ClassIDType newType);
-
-                    retargeted++;
-                    outgoing.Add(new ReferenceGraphDeltaEntry
-                    {
-                        ChangeKind = ReferenceDeltaKind.Retargeted,
-                        SourceKey = key.Source.FormattedKey,
-                        SourceName = srcName,
-                        SourceType = srcType,
-                        RelationLabel = key.Relation,
-                        BaselineTargetKey = oldTarget.FormattedKey,
-                        BaselineTargetName = oldName,
-                        BaselineTargetType = oldType,
-                        TargetTargetKey = newTarget.FormattedKey,
-                        TargetTargetName = newName,
-                        TargetTargetType = newType,
-                        Detail = $"Retargeted {key.Relation}: {oldTarget.FormattedKey} ({oldName}) -> {newTarget.FormattedKey} ({newName})"
-                    });
+                    EmitAdded(key.Source, key.Relation, srcName, srcType, tTargets.First);
                     continue;
                 }
 
-                for (int i = 0; i < onlyInBase.Count; i++)
+                scratchTargetSet ??= new HashSet<ScopedAssetKey>();
+                scratchOnlyTarget ??= new List<ScopedAssetKey>();
+                scratchTargetSet.Clear();
+                scratchOnlyTarget.Clear();
+                for (int i = 0; i < tTargets.TotalCount; i++)
                 {
-                    var oldTarget = onlyInBase[i];
-                    ResolveNodeInfo(baseline, target, oldTarget, out string oldName, out ClassIDType oldType);
-                    removed++;
-                    outgoing.Add(new ReferenceGraphDeltaEntry
-                    {
-                        ChangeKind = ReferenceDeltaKind.Removed,
-                        SourceKey = key.Source.FormattedKey,
-                        SourceName = srcName,
-                        SourceType = srcType,
-                        RelationLabel = key.Relation,
-                        BaselineTargetKey = oldTarget.FormattedKey,
-                        BaselineTargetName = oldName,
-                        BaselineTargetType = oldType,
-                        Detail = $"Removed {key.Relation} -> {oldTarget.FormattedKey} ({oldName})"
-                    });
+                    var item = tTargets.GetAt(i);
+                    if (scratchTargetSet.Add(item)) scratchOnlyTarget.Add(item);
                 }
-
-                for (int i = 0; i < onlyInTarget.Count; i++)
+                scratchOnlyTarget.Sort();
+                for (int i = 0; i < scratchOnlyTarget.Count; i++)
                 {
-                    var newTarget = onlyInTarget[i];
-                    ResolveNodeInfo(target, baseline, newTarget, out string newName, out ClassIDType newType);
-                    added++;
-                    outgoing.Add(new ReferenceGraphDeltaEntry
-                    {
-                        ChangeKind = ReferenceDeltaKind.Added,
-                        SourceKey = key.Source.FormattedKey,
-                        SourceName = srcName,
-                        SourceType = srcType,
-                        RelationLabel = key.Relation,
-                        TargetTargetKey = newTarget.FormattedKey,
-                        TargetTargetName = newName,
-                        TargetTargetType = newType,
-                        Detail = $"Added {key.Relation} -> {newTarget.FormattedKey} ({newName})"
-                    });
+                    EmitAdded(key.Source, key.Relation, srcName, srcType, scratchOnlyTarget[i]);
                 }
             }
+
+            baseBySourceRel.Clear();
+            targetBySourceRel.Clear();
 
             outgoing.Sort(static (a, b) =>
             {
@@ -1630,7 +2049,7 @@ namespace AssetStudio.Analysis
                 return StringComparer.Ordinal.Compare(a.RelationLabel, b.RelationLabel);
             });
 
-            var affectedGroups = SummarizeAffectedGroups(baseline, target, outgoing, ct);
+            var affectedGroups = SummarizeAffectedGroups(baseline, target, deltaNodeRefs, ct);
 
             return new ReferenceGraphDiffResult
             {
@@ -1647,13 +2066,13 @@ namespace AssetStudio.Analysis
             };
         }
 
-        private static Dictionary<(ScopedAssetKey Source, string Relation), List<ScopedAssetKey>> IndexEdgesBySourceAndRelation(
+        private static Dictionary<(ScopedAssetKey Source, string Relation), EdgeTargetSet> IndexEdgesBySourceAndRelation(
             AssetDependencyGraph graph,
             bool includeHeuristic,
             CancellationToken ct)
         {
-            var index = new Dictionary<(ScopedAssetKey Source, string Relation), List<ScopedAssetKey>>();
             var edges = graph.Edges;
+            var index = new Dictionary<(ScopedAssetKey Source, string Relation), EdgeTargetSet>(edges.Count);
             for (int i = 0; i < edges.Count; i++)
             {
                 if ((i & 0x3FF) == 0)
@@ -1673,13 +2092,14 @@ namespace AssetStudio.Analysis
                 }
 
                 var k = (edge.Source, edge.RelationLabel ?? string.Empty);
-                if (!index.TryGetValue(k, out var list))
+                if (!index.TryGetValue(k, out var set))
                 {
-                    list = new List<ScopedAssetKey>(1);
-                    index[k] = list;
+                    index[k] = new EdgeTargetSet { First = edge.Target.Value };
+                    continue;
                 }
 
-                list.Add(edge.Target.Value);
+                set.AddAdditional(edge.Target.Value);
+                index[k] = set;
             }
 
             return index;
@@ -1713,7 +2133,7 @@ namespace AssetStudio.Analysis
         private static List<AffectedGroupSummary> SummarizeAffectedGroups(
             AssetDependencyGraph baseline,
             AssetDependencyGraph target,
-            List<ReferenceGraphDeltaEntry> deltas,
+            List<DeltaNodeRef> deltas,
             CancellationToken ct)
         {
             if (deltas.Count == 0)
@@ -1721,39 +2141,56 @@ namespace AssetStudio.Analysis
                 return new List<AffectedGroupSummary>();
             }
 
-            var nodeToGroups = new Dictionary<string, List<(AssetGroupingKind Kind, string GroupKey, string DisplayName)>>(StringComparer.Ordinal);
-            var kinds = new[]
+            var touchedNodeKeys = new HashSet<ScopedAssetKey>(deltas.Count * 3);
+            for (int i = 0; i < deltas.Count; i++)
             {
+                var d = deltas[i];
+                touchedNodeKeys.Add(d.Source);
+                if (d.BaseTarget.HasValue) touchedNodeKeys.Add(d.BaseTarget.Value);
+                if (d.TargetTarget.HasValue) touchedNodeKeys.Add(d.TargetTarget.Value);
+            }
+
+            var nodeToGroups = new Dictionary<ScopedAssetKey, HashSet<(AssetGroupingKind Kind, string GroupKey)>>(touchedNodeKeys.Count);
+            var groupDisplayNames = new Dictionary<(AssetGroupingKind Kind, string GroupKey), string>();
+            AssetGroupingKind[] kinds =
+            [
                 AssetGroupingKind.Scene,
                 AssetGroupingKind.Prefab,
                 AssetGroupingKind.Hierarchy,
                 AssetGroupingKind.Material,
                 AssetGroupingKind.Skeleton,
                 AssetGroupingKind.Container
-            };
+            ];
 
             void RegisterGraphGroups(AssetDependencyGraph g)
             {
-                foreach (var kind in kinds)
+                for (int k = 0; k < kinds.Length; k++)
                 {
+                    var kind = kinds[k];
                     var groups = g.GroupNodes(kind);
                     for (int i = 0; i < groups.Count; i++)
                     {
                         ct.ThrowIfCancellationRequested();
                         var grp = groups[i];
-                        for (int n = 0; n < grp.Nodes.Count; n++)
+                        var grpNodes = grp.Nodes;
+                        for (int n = 0; n < grpNodes.Count; n++)
                         {
-                            var nk = grp.Nodes[n].Key.FormattedKey;
-                            if (!nodeToGroups.TryGetValue(nk, out var list))
+                            var nk = grpNodes[n].Key;
+                            if (!touchedNodeKeys.Contains(nk))
                             {
-                                list = new List<(AssetGroupingKind, string, string)>(2);
-                                nodeToGroups[nk] = list;
+                                continue;
                             }
 
-                            var item = (kind, grp.GroupKey, grp.DisplayName);
-                            if (!list.Contains(item))
+                            if (!nodeToGroups.TryGetValue(nk, out var set))
                             {
-                                list.Add(item);
+                                set = new HashSet<(AssetGroupingKind, string)>();
+                                nodeToGroups[nk] = set;
+                            }
+
+                            var groupId = (kind, grp.GroupKey);
+                            if (set.Add(groupId))
+                            {
+                                groupDisplayNames.TryAdd(groupId, grp.DisplayName);
                             }
                         }
                     }
@@ -1763,22 +2200,20 @@ namespace AssetStudio.Analysis
             RegisterGraphGroups(baseline);
             RegisterGraphGroups(target);
 
-            var accum = new Dictionary<(AssetGroupingKind Kind, string GroupKey), (string DisplayName, int Added, int Removed, int Retargeted, HashSet<string> Nodes)>();
+            var accum = new Dictionary<(AssetGroupingKind Kind, string GroupKey), (string DisplayName, int Added, int Removed, int Retargeted, HashSet<ScopedAssetKey> Nodes)>();
 
-            void Touch(string? nodeKey, ReferenceDeltaKind changeKind)
+            void Touch(ScopedAssetKey nodeKey, ReferenceDeltaKind changeKind)
             {
-                if (string.IsNullOrEmpty(nodeKey) || !nodeToGroups.TryGetValue(nodeKey, out var groups))
+                if (!nodeToGroups.TryGetValue(nodeKey, out var groups))
                 {
                     return;
                 }
 
-                for (int i = 0; i < groups.Count; i++)
+                foreach (var ak in groups)
                 {
-                    var (kind, gk, disp) = groups[i];
-                    var ak = (kind, gk);
                     if (!accum.TryGetValue(ak, out var entry))
                     {
-                        entry = (disp, 0, 0, 0, new HashSet<string>(StringComparer.Ordinal));
+                        entry = (groupDisplayNames[ak], 0, 0, 0, new HashSet<ScopedAssetKey>());
                     }
 
                     entry.Nodes.Add(nodeKey);
@@ -1802,9 +2237,9 @@ namespace AssetStudio.Analysis
             for (int i = 0; i < deltas.Count; i++)
             {
                 var d = deltas[i];
-                Touch(d.SourceKey, d.ChangeKind);
-                Touch(d.BaselineTargetKey, d.ChangeKind);
-                Touch(d.TargetTargetKey, d.ChangeKind);
+                Touch(d.Source, d.ChangeKind);
+                if (d.BaseTarget.HasValue) Touch(d.BaseTarget.Value, d.ChangeKind);
+                if (d.TargetTarget.HasValue) Touch(d.TargetTarget.Value, d.ChangeKind);
             }
 
             var summaries = new List<AffectedGroupSummary>(accum.Count);
@@ -2871,11 +3306,54 @@ namespace AssetStudio.Analysis
 
         private static void AppendHashTag(IncrementalHash hash, string value)
         {
-            var bytes = Encoding.UTF8.GetBytes(value);
+            if (string.IsNullOrEmpty(value))
+            {
+                Span<byte> zeroLen = stackalloc byte[4];
+                zeroLen.Clear();
+                hash.AppendData(zeroLen);
+                return;
+            }
+
+            if (value.Length <= 128)
+            {
+                Span<byte> buf = stackalloc byte[4 + (128 * 3)];
+                int byteCount = Encoding.UTF8.GetBytes(value, buf.Slice(4));
+                BinaryPrimitives.WriteInt32LittleEndian(buf, byteCount);
+                hash.AppendData(buf.Slice(0, 4 + byteCount));
+                return;
+            }
+
+            int totalUtf8Bytes = Encoding.UTF8.GetByteCount(value);
             Span<byte> len = stackalloc byte[4];
-            BinaryPrimitives.WriteInt32LittleEndian(len, bytes.Length);
+            BinaryPrimitives.WriteInt32LittleEndian(len, totalUtf8Bytes);
             hash.AppendData(len);
-            hash.AppendData(bytes);
+
+            const int chunkByteSize = 16 * 1024;
+            int rentSize = Math.Min(totalUtf8Bytes, chunkByteSize);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(rentSize);
+            try
+            {
+                var encoder = Encoding.UTF8.GetEncoder();
+                ReadOnlySpan<char> remaining = value.AsSpan();
+                while (!remaining.IsEmpty)
+                {
+                    encoder.Convert(remaining, rented.AsSpan(0, rentSize), flush: true, out int charsUsed, out int bytesUsed, out bool completed);
+                    if (bytesUsed > 0)
+                    {
+                        hash.AppendData(rented, 0, bytesUsed);
+                    }
+
+                    remaining = remaining.Slice(charsUsed);
+                    if (completed)
+                    {
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
 
         private static float ComputeClipDuration(AnimationClip clip)
@@ -3453,36 +3931,22 @@ namespace AssetStudio.Analysis
             ct.ThrowIfCancellationRequested();
             try
             {
-                var basePaths = baselineSnapshot.Files
-                    .Where(static f => !string.Equals(f.ContainerKind, "ResourceFile", StringComparison.OrdinalIgnoreCase))
-                    .Select(f => Path.Combine(baselineRoot, f.RelativePath.Replace('/', Path.DirectorySeparatorChar)))
-                    .Where(File.Exists)
-                    .ToArray();
-                var targetPaths = targetSnapshot.Files
-                    .Where(static f => !string.Equals(f.ContainerKind, "ResourceFile", StringComparison.OrdinalIgnoreCase))
-                    .Select(f => Path.Combine(targetRoot, f.RelativePath.Replace('/', Path.DirectorySeparatorChar)))
-                    .Where(File.Exists)
-                    .ToArray();
+                var basePaths = CollectGraphInputPaths(baselineSnapshot, baselineRoot);
+                var targetPaths = CollectGraphInputPaths(targetSnapshot, targetRoot);
 
-                if (basePaths.Length == 0 && targetPaths.Length == 0)
+                if (basePaths.Count == 0 && targetPaths.Count == 0)
                 {
                     return null;
                 }
 
-                AssetDependencyGraph baseGraph;
-                using (var baseMgr = new AssetsManager { LazyLoading = false, AutoLoadCatalogDependencies = false, AutoLoadExternalDependencies = false })
-                {
-                    if (basePaths.Length > 0) baseMgr.LoadFiles(basePaths, ct);
-                    baseGraph = AssetDependencyGraph.Build(baseMgr.assetsFileList, new DependencyGraphBuildOptions { BaseDirectory = baselineRoot });
-                }
-
+                var baseGraph = BuildDependencyGraphIncrementally(basePaths, baselineRoot, "baseline", ct, out int baseLoaded);
                 ct.ThrowIfCancellationRequested();
+                var targetGraph = BuildDependencyGraphIncrementally(targetPaths, targetRoot, "target", ct, out int targetLoaded);
 
-                AssetDependencyGraph targetGraph;
-                using (var targetMgr = new AssetsManager { LazyLoading = false, AutoLoadCatalogDependencies = false, AutoLoadExternalDependencies = false })
+                if ((basePaths.Count > 0 || targetPaths.Count > 0) && baseLoaded == 0 && targetLoaded == 0)
                 {
-                    if (targetPaths.Length > 0) targetMgr.LoadFiles(targetPaths, ct);
-                    targetGraph = AssetDependencyGraph.Build(targetMgr.assetsFileList, new DependencyGraphBuildOptions { BaseDirectory = targetRoot });
+                    Logger.Warning("Reference graph diff skipped because no readable build files could be extracted from baseline or target.");
+                    return null;
                 }
 
                 return DiffReferenceGraphs(baseGraph, targetGraph, includeHeuristic: false, ct);
@@ -3491,10 +3955,141 @@ namespace AssetStudio.Analysis
             {
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Reference graph diff failed: {ex.Message}");
                 return null;
             }
+        }
+
+        private static List<string> CollectGraphInputPaths(PortableBuildSnapshot snapshot, string root)
+        {
+            var paths = new List<string>(snapshot.Files.Count);
+            for (int i = 0; i < snapshot.Files.Count; i++)
+            {
+                var file = snapshot.Files[i];
+                if (string.Equals(file.ContainerKind, "ResourceFile", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string fullPath = Path.Combine(root, file.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(fullPath))
+                {
+                    paths.Add(fullPath);
+                }
+            }
+
+            return paths;
+        }
+
+        private static AssetDependencyGraph BuildDependencyGraphIncrementally(
+            IReadOnlyList<string> filePaths,
+            string rootDirectory,
+            string sideLabel,
+            CancellationToken ct,
+            out int loadedFileCount)
+        {
+            const int batchFileFlushCount = 16;
+            loadedFileCount = 0;
+            var options = new DependencyGraphBuildOptions { BaseDirectory = rootDirectory };
+            var graph = AssetDependencyGraph.Build(Array.Empty<SerializedFile>(), options);
+
+            var batchManagers = new List<AssetsManager>(batchFileFlushCount);
+            var batchFiles = new List<SerializedFile>(batchFileFlushCount);
+
+            void FlushBatch()
+            {
+                if (batchFiles.Count == 0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    graph.ApplyDelta(batchFiles);
+                }
+                finally
+                {
+                    for (int s = 0; s < batchFiles.Count; s++)
+                    {
+                        batchFiles[s].ClearMaterializedObjects();
+                    }
+
+                    for (int m = 0; m < batchManagers.Count; m++)
+                    {
+                        batchManagers[m].Dispose();
+                    }
+
+                    batchFiles.Clear();
+                    batchManagers.Clear();
+                }
+            }
+
+            try
+            {
+                for (int i = 0; i < filePaths.Count; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string filePath = filePaths[i];
+                    AssetsManager? fileMgr = null;
+                    try
+                    {
+                        fileMgr = new AssetsManager
+                        {
+                            LazyLoading = false,
+                            AutoLoadCatalogDependencies = false,
+                            AutoLoadExternalDependencies = false
+                        };
+                        fileMgr.LoadFiles(new[] { filePath }, ct);
+                        if (fileMgr.assetsFileList.Count == 0)
+                        {
+                            fileMgr.Dispose();
+                            fileMgr = null;
+                            continue;
+                        }
+
+                        batchManagers.Add(fileMgr);
+                        batchFiles.AddRange(fileMgr.assetsFileList);
+                        fileMgr = null;
+                        loadedFileCount++;
+
+                        if (batchManagers.Count >= batchFileFlushCount)
+                        {
+                            FlushBatch();
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        fileMgr?.Dispose();
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        fileMgr?.Dispose();
+                        Logger.Warning($"Skipping {sideLabel} file '{SanitizeReportLabel(filePath)}' during reference graph diff: {ex.Message}");
+                    }
+                }
+
+                FlushBatch();
+            }
+            finally
+            {
+                for (int s = 0; s < batchFiles.Count; s++)
+                {
+                    batchFiles[s].ClearMaterializedObjects();
+                }
+
+                for (int m = 0; m < batchManagers.Count; m++)
+                {
+                    batchManagers[m].Dispose();
+                }
+
+                batchFiles.Clear();
+                batchManagers.Clear();
+            }
+
+            return graph;
         }
 
         private static Object? ResolveObjectFromManager(AssetsManager manager, PortableSnapshotAssetEntry entry)
@@ -3583,20 +4178,28 @@ namespace AssetStudio.Analysis
         {
             ArgumentNullException.ThrowIfNull(report);
             EnsureParentDirectory(outputPath);
-            File.WriteAllText(outputPath, ToJson(report, indented), Utf8NoBom);
+            using var stream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
+            JsonSerializer.Serialize(stream, report, indented ? IndentedJsonOptions : CompactJsonOptions);
         }
 
         public static string ToCsv(SemanticBuildDiffReport report)
         {
             ArgumentNullException.ThrowIfNull(report);
             var sb = new StringBuilder(2048);
-            sb.AppendLine("Category,ChangeKind,SemanticallyModified,Type,Name,BaselineFile,TargetFile,BaselinePathID,TargetPathID,Detail,SemanticChangeKind");
+            using var writer = new StringWriter(sb, CultureInfo.InvariantCulture);
+            WriteCsv(report, writer);
+            return sb.ToString();
+        }
+
+        private static void WriteCsv(SemanticBuildDiffReport report, TextWriter writer)
+        {
+            writer.WriteLine("Category,ChangeKind,SemanticallyModified,Type,Name,BaselineFile,TargetFile,BaselinePathID,TargetPathID,Detail,SemanticChangeKind");
 
             for (int i = 0; i < report.AssetDiffs.Count; i++)
             {
                 var a = report.AssetDiffs[i];
-                AppendCsvRow(
-                    sb,
+                WriteCsvRow11(
+                    writer,
                     "Asset",
                     a.SnapshotChangeKind.ToString(),
                     a.IsSemanticallyModified ? "true" : "false",
@@ -3612,11 +4215,12 @@ namespace AssetStudio.Analysis
 
             if (report.ReferenceGraphDiff != null)
             {
-                for (int i = 0; i < report.ReferenceGraphDiff.OutgoingDeltas.Count; i++)
+                var deltas = report.ReferenceGraphDiff.OutgoingDeltas;
+                for (int i = 0; i < deltas.Count; i++)
                 {
-                    var d = report.ReferenceGraphDiff.OutgoingDeltas[i];
-                    AppendCsvRow(
-                        sb,
+                    var d = deltas[i];
+                    WriteCsvRow11(
+                        writer,
                         "ReferenceEdge",
                         d.ChangeKind.ToString(),
                         "true",
@@ -3630,77 +4234,105 @@ namespace AssetStudio.Analysis
                         d.ChangeKind.ToString());
                 }
             }
-
-            return sb.ToString();
         }
 
         public static void ExportCsv(SemanticBuildDiffReport report, string outputPath)
         {
             ArgumentNullException.ThrowIfNull(report);
             EnsureParentDirectory(outputPath);
-            File.WriteAllText(outputPath, ToCsv(report), Utf8NoBom);
+            using var stream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
+            using var writer = new StreamWriter(stream, Utf8NoBom, bufferSize: 65536);
+            WriteCsv(report, writer);
         }
 
         public static string ToMarkdown(SemanticBuildDiffReport report)
         {
             ArgumentNullException.ThrowIfNull(report);
             var sb = new StringBuilder(2048);
-            sb.AppendLine("# Semantic Build Diff Report");
-            sb.AppendLine();
-            sb.AppendLine($"- **Baseline**: `{report.BaselineLabel}`");
-            sb.AppendLine($"- **Target**: `{report.TargetLabel}`");
-            sb.AppendLine($"- **Generated (UTC)**: `{report.GeneratedUtc:O}`");
-            sb.AppendLine();
-            sb.AppendLine("## Summary");
-            sb.AppendLine();
-            sb.AppendLine("| Metric | Count |");
-            sb.AppendLine("| --- | ---: |");
-            sb.AppendLine($"| Semantically Modified | {report.SemanticallyModifiedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
-            sb.AppendLine($"| Repackaged / Identical Content | {report.RepackagedIdenticalCount.ToString("N0", CultureInfo.InvariantCulture)} |");
-            sb.AppendLine($"| Relocated | {report.RelocatedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
-            sb.AppendLine($"| Repacked | {report.RepackedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
-            sb.AppendLine($"| Compression Only | {report.CompressionOnlyCount.ToString("N0", CultureInfo.InvariantCulture)} |");
-            sb.AppendLine($"| Metadata Only | {report.MetadataOnlyCount.ToString("N0", CultureInfo.InvariantCulture)} |");
-            sb.AppendLine($"| Unchanged | {report.UnchangedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
-            sb.AppendLine($"| Added | {report.AddedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
-            sb.AppendLine($"| Removed | {report.RemovedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            using var writer = new StringWriter(sb, CultureInfo.InvariantCulture);
+            WriteMarkdown(report, writer);
+            return sb.ToString();
+        }
+
+        private static void WriteMarkdown(SemanticBuildDiffReport report, TextWriter writer)
+        {
+            writer.WriteLine("# Semantic Build Diff Report");
+            writer.WriteLine();
+            writer.Write("- **Baseline**: `");
+            writer.Write(report.BaselineLabel);
+            writer.WriteLine('`');
+            writer.Write("- **Target**: `");
+            writer.Write(report.TargetLabel);
+            writer.WriteLine('`');
+            writer.Write("- **Generated (UTC)**: `");
+            writer.Write(report.GeneratedUtc.ToString("O", CultureInfo.InvariantCulture));
+            writer.WriteLine('`');
+            writer.WriteLine();
+            writer.WriteLine("## Summary");
+            writer.WriteLine();
+            writer.WriteLine("| Metric | Count |");
+            writer.WriteLine("| --- | ---: |");
+            writer.WriteLine($"| Semantically Modified | {report.SemanticallyModifiedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            writer.WriteLine($"| Repackaged / Identical Content | {report.RepackagedIdenticalCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            writer.WriteLine($"| Relocated | {report.RelocatedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            writer.WriteLine($"| Repacked | {report.RepackedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            writer.WriteLine($"| Compression Only | {report.CompressionOnlyCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            writer.WriteLine($"| Metadata Only | {report.MetadataOnlyCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            writer.WriteLine($"| Unchanged | {report.UnchangedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            writer.WriteLine($"| Added | {report.AddedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            writer.WriteLine($"| Removed | {report.RemovedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
 
             if (report.ReferenceGraphDiff != null)
             {
                 var g = report.ReferenceGraphDiff;
-                sb.AppendLine();
-                sb.AppendLine("## Reference Graph Deltas");
-                sb.AppendLine();
-                sb.AppendLine("| Metric | Count |");
-                sb.AppendLine("| --- | ---: |");
-                sb.AppendLine($"| Added Edges | {g.AddedEdgeCount.ToString("N0", CultureInfo.InvariantCulture)} |");
-                sb.AppendLine($"| Removed Edges | {g.RemovedEdgeCount.ToString("N0", CultureInfo.InvariantCulture)} |");
-                sb.AppendLine($"| Retargeted Edges | {g.RetargetedEdgeCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+                writer.WriteLine();
+                writer.WriteLine("## Reference Graph Deltas");
+                writer.WriteLine();
+                writer.WriteLine("| Metric | Count |");
+                writer.WriteLine("| --- | ---: |");
+                writer.WriteLine($"| Added Edges | {g.AddedEdgeCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+                writer.WriteLine($"| Removed Edges | {g.RemovedEdgeCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+                writer.WriteLine($"| Retargeted Edges | {g.RetargetedEdgeCount.ToString("N0", CultureInfo.InvariantCulture)} |");
             }
 
             if (report.AssetDiffs.Count > 0)
             {
-                sb.AppendLine();
-                sb.AppendLine("## Asset Semantic Deltas");
-                sb.AppendLine();
-                sb.AppendLine("| Change | Classification | Semantic | Type | Name | Target File | PathID | Summary |");
-                sb.AppendLine("| --- | --- | --- | --- | --- | --- | ---: | --- |");
+                writer.WriteLine();
+                writer.WriteLine("## Asset Semantic Deltas");
+                writer.WriteLine();
+                writer.WriteLine("| Change | Classification | Semantic | Type | Name | Target File | PathID | Summary |");
+                writer.WriteLine("| --- | --- | --- | --- | --- | --- | ---: | --- |");
                 for (int i = 0; i < report.AssetDiffs.Count; i++)
                 {
                     var a = report.AssetDiffs[i];
-                    sb.AppendLine(
-                        $"| {a.SnapshotChangeKind} | {a.SemanticChangeKind} | {(a.IsSemanticallyModified ? "Modified" : "Identical")} | {EscapeMd(a.TypeName)} | {EscapeMd(a.Name)} | {EscapeMd(a.TargetRelativePath)} | {a.TargetPathId.ToString(CultureInfo.InvariantCulture)} | {EscapeMd(a.Summary)} |");
+                    writer.Write("| ");
+                    writer.Write(a.SnapshotChangeKind);
+                    writer.Write(" | ");
+                    writer.Write(a.SemanticChangeKind);
+                    writer.Write(" | ");
+                    writer.Write(a.IsSemanticallyModified ? "Modified" : "Identical");
+                    writer.Write(" | ");
+                    writer.Write(EscapeMd(a.TypeName));
+                    writer.Write(" | ");
+                    writer.Write(EscapeMd(a.Name));
+                    writer.Write(" | ");
+                    writer.Write(EscapeMd(a.TargetRelativePath));
+                    writer.Write(" | ");
+                    writer.Write(a.TargetPathId.ToString(CultureInfo.InvariantCulture));
+                    writer.Write(" | ");
+                    writer.Write(EscapeMd(a.Summary));
+                    writer.WriteLine(" |");
                 }
             }
-
-            return sb.ToString();
         }
 
         public static void ExportMarkdown(SemanticBuildDiffReport report, string outputPath)
         {
             ArgumentNullException.ThrowIfNull(report);
             EnsureParentDirectory(outputPath);
-            File.WriteAllText(outputPath, ToMarkdown(report), Utf8NoBom);
+            using var stream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
+            using var writer = new StreamWriter(stream, Utf8NoBom, bufferSize: 65536);
+            WriteMarkdown(report, writer);
         }
 
         // =====================================================================
@@ -3721,7 +4353,7 @@ namespace AssetStudio.Analysis
                 || trimmed.StartsWith("\\\\", StringComparison.Ordinal))
             {
                 string cleaned = trimmed.TrimEnd('/', '\\');
-                int lastSep = cleaned.LastIndexOfAny(new[] { '/', '\\' });
+                int lastSep = cleaned.AsSpan().LastIndexOfAny(PathSeparators);
                 string leaf = lastSep >= 0 ? cleaned.Substring(lastSep + 1) : cleaned;
                 return string.IsNullOrEmpty(leaf) ? "root" : leaf;
             }
@@ -3869,23 +4501,53 @@ namespace AssetStudio.Analysis
             }
         }
 
-        private static void AppendCsvRow(StringBuilder sb, params string[] fields)
+        private static void WriteCsvRow11(
+            TextWriter writer,
+            string f0, string f1, string f2, string f3, string f4,
+            string f5, string f6, string f7, string f8, string f9, string f10)
         {
-            for (int i = 0; i < fields.Length; i++)
+            WriteCsvField(writer, f0); writer.Write(',');
+            WriteCsvField(writer, f1); writer.Write(',');
+            WriteCsvField(writer, f2); writer.Write(',');
+            WriteCsvField(writer, f3); writer.Write(',');
+            WriteCsvField(writer, f4); writer.Write(',');
+            WriteCsvField(writer, f5); writer.Write(',');
+            WriteCsvField(writer, f6); writer.Write(',');
+            WriteCsvField(writer, f7); writer.Write(',');
+            WriteCsvField(writer, f8); writer.Write(',');
+            WriteCsvField(writer, f9); writer.Write(',');
+            WriteCsvField(writer, f10);
+            writer.WriteLine();
+        }
+
+        private static void WriteCsvField(TextWriter writer, string? value)
+        {
+            string text = value ?? string.Empty;
+            var span = text.AsSpan();
+            if (span.IndexOfAny(CsvSpecialChars) < 0)
             {
-                if (i > 0) sb.Append(',');
-                string text = fields[i] ?? string.Empty;
-                if (text.IndexOfAny(new[] { ',', '"', '\r', '\n' }) < 0)
-                {
-                    sb.Append(text);
-                }
-                else
-                {
-                    sb.Append('"').Append(text.Replace("\"", "\"\"", StringComparison.Ordinal)).Append('"');
-                }
+                writer.Write(span);
+                return;
             }
 
-            sb.AppendLine();
+            writer.Write('"');
+            int quoteIdx;
+            while ((quoteIdx = span.IndexOf('"')) >= 0)
+            {
+                if (quoteIdx > 0)
+                {
+                    writer.Write(span.Slice(0, quoteIdx));
+                }
+
+                writer.Write("\"\"");
+                span = span.Slice(quoteIdx + 1);
+            }
+
+            if (!span.IsEmpty)
+            {
+                writer.Write(span);
+            }
+            writer.Write('"');
         }
 
         private static string EscapeMd(string? value)

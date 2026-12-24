@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -107,6 +108,7 @@ namespace AssetStudio.Analysis
     public static class BuildDiffService
     {
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+        private static readonly SearchValues<char> CsvSpecialChars = SearchValues.Create(",\"\r\n");
 
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
@@ -183,68 +185,131 @@ namespace AssetStudio.Analysis
                 out var baselineBytes,
                 out var targetBytes);
 
-            // Attempt asset-level diff from loadedBaselineIndex / .idx sidecar / SQLite cache.
-            BuildDiffSnapshotLoadResult baselineSnapshots;
-            if (loadedBaselineIndex != null && loadedBaselineIndex.Count > 0)
-            {
-                var extracted = ExtractSnapshotsFromProjectIndex(loadedBaselineIndex, ct);
-                baselineSnapshots = new BuildDiffSnapshotLoadResult
-                {
-                    HasSnapshots = extracted.Count > 0,
-                    Source = "LoadedIndex",
-                    DiagnosticNote = $"Loaded {extracted.Count:N0} baseline asset(s) from active in-memory index.",
-                    Snapshots = extracted
-                };
-            }
-            else if (sqliteCache != null)
-            {
-                var baselineSig = sqliteCache.GetFolderSignature(baselineScan);
-                baselineSnapshots = sqliteCache.LoadAssetDiffSnapshots(baselineFolder, baselineSig, ct);
-            }
-            else
-            {
-                baselineSnapshots = BuildDiffSnapshotLoadResult.Unavailable(
-                    "No SQLite index cache or loaded ProjectIndex was provided for baseline folder.");
-            }
-
-            ct.ThrowIfCancellationRequested();
-
-            BuildDiffSnapshotLoadResult targetSnapshots;
-            if (sqliteCache != null)
-            {
-                var targetSig = sqliteCache.GetFolderSignature(targetScan);
-                targetSnapshots = sqliteCache.LoadAssetDiffSnapshots(targetFolder, targetSig, ct);
-            }
-            else
-            {
-                targetSnapshots = BuildDiffSnapshotLoadResult.Unavailable(
-                    "No SQLite index cache was provided for target folder.");
-            }
-
-            var hasAssetDiff = baselineSnapshots.HasSnapshots && targetSnapshots.HasSnapshots;
+            var hasAssetDiff = false;
+            var baselineCount = 0;
+            var targetCount = 0;
             IReadOnlyList<BuildDiffAssetEntry> assetEntries = Array.Empty<BuildDiffAssetEntry>();
             AssetDiffCounts assetCounts = default;
             string assetDiffNote;
 
-            if (hasAssetDiff)
+            var verifier = verifyContent ? new BuildDiffContentVerifier(caseSensitive) : null;
+            if (loadedBaselineIndex != null && loadedBaselineIndex.Count > 0)
             {
-                var verifier = verifyContent ? new BuildDiffContentVerifier(caseSensitive) : null;
-                assetEntries = DiffAssetSnapshotsCore(baselineSnapshots.Snapshots, targetSnapshots.Snapshots, verifier, ct, out assetCounts);
-                assetDiffNote = $"Asset-level diff computed: {baselineSnapshots.Snapshots.Count:N0} baseline ({baselineSnapshots.Source}) vs {targetSnapshots.Snapshots.Count:N0} target ({targetSnapshots.Source}).";
+                baselineCount = loadedBaselineIndex.Count;
+                if (sqliteCache != null)
+                {
+                    var targetSig = sqliteCache.GetFolderSignature(targetScan);
+                    var matcher = new StreamingAssetSnapshotMatcher(verifier, ct, baselineCount);
+                    var targetOk = sqliteCache.StreamAssetDiffSnapshots(
+                        targetFolder,
+                        targetSig,
+                        matcher.AddTarget,
+                        out var targetSource,
+                        out _,
+                        out var targetNote,
+                        out targetCount,
+                        ct);
+
+                    if (targetOk)
+                    {
+                        var arena = loadedBaselineIndex.Arena;
+                        for (var i = 0; i < arena.Count; i++)
+                        {
+                            if ((i & 0xFFF) == 0)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                            }
+
+                            var origin = arena.GetOrigin(i);
+                            matcher.ProcessBaseline(new BuildDiffAssetSnapshot(
+                                AssetUniqueId: arena.GetUniqueId(i),
+                                SerializedFileName: origin.SerializedFileName,
+                                OriginalPath: origin.OriginalPath,
+                                PathId: arena.GetPathId(i),
+                                Name: arena.GetName(i),
+                                Type: arena.GetType(i),
+                                Container: arena.GetContainer(i),
+                                ByteStart: arena.GetByteStart(i),
+                                ByteSize: arena.GetByteSize(i)));
+                        }
+
+                        assetEntries = matcher.Complete(out assetCounts);
+                        hasAssetDiff = true;
+                        assetDiffNote = $"Asset-level diff computed: {baselineCount:N0} baseline (LoadedIndex) vs {targetCount:N0} target ({targetSource}).";
+                    }
+                    else
+                    {
+                        assetDiffNote = $"File-level diff only (open and index both folders to enable asset-level diff). Target: {targetNote}";
+                    }
+                }
+                else
+                {
+                    assetDiffNote = "File-level diff only (open and index both folders to enable asset-level diff). Target: No SQLite index cache was provided for target folder.";
+                }
+            }
+            else if (sqliteCache != null)
+            {
+                var targetSig = sqliteCache.GetFolderSignature(targetScan);
+                var matcher = new StreamingAssetSnapshotMatcher(verifier, ct);
+                var targetOk = sqliteCache.StreamAssetDiffSnapshots(
+                    targetFolder,
+                    targetSig,
+                    matcher.AddTarget,
+                    out var targetSource,
+                    out _,
+                    out var targetNote,
+                    out targetCount,
+                    ct);
+
+                ct.ThrowIfCancellationRequested();
+                var baselineSig = sqliteCache.GetFolderSignature(baselineScan);
+                if (targetOk)
+                {
+                    var baselineOk = sqliteCache.StreamAssetDiffSnapshots(
+                        baselineFolder,
+                        baselineSig,
+                        matcher.ProcessBaseline,
+                        out var baselineSource,
+                        out _,
+                        out var baselineNote,
+                        out baselineCount,
+                        ct);
+
+                    if (baselineOk)
+                    {
+                        assetEntries = matcher.Complete(out assetCounts);
+                        hasAssetDiff = true;
+                        assetDiffNote = $"Asset-level diff computed: {baselineCount:N0} baseline ({baselineSource}) vs {targetCount:N0} target ({targetSource}).";
+                    }
+                    else
+                    {
+                        assetDiffNote = $"File-level diff only (open and index both folders to enable asset-level diff). Baseline: {baselineNote}";
+                    }
+                }
+                else
+                {
+                    var baselineOk = sqliteCache.StreamAssetDiffSnapshots(
+                        baselineFolder,
+                        baselineSig,
+                        static _ => { },
+                        out _,
+                        out _,
+                        out var baselineNote,
+                        out _,
+                        ct);
+
+                    var missingReasons = new List<string>(2);
+                    if (!baselineOk)
+                    {
+                        missingReasons.Add($"Baseline: {baselineNote}");
+                    }
+                    missingReasons.Add($"Target: {targetNote}");
+                    assetDiffNote = "File-level diff only (open and index both folders to enable asset-level diff). " + string.Join(" ", missingReasons);
+                }
             }
             else
             {
-                var missingReasons = new List<string>(2);
-                if (!baselineSnapshots.HasSnapshots)
-                {
-                    missingReasons.Add($"Baseline: {baselineSnapshots.DiagnosticNote}");
-                }
-                if (!targetSnapshots.HasSnapshots)
-                {
-                    missingReasons.Add($"Target: {targetSnapshots.DiagnosticNote}");
-                }
-
-                assetDiffNote = "File-level diff only (open and index both folders to enable asset-level diff). " + string.Join(" ", missingReasons);
+                assetDiffNote = "File-level diff only (open and index both folders to enable asset-level diff). Baseline: No SQLite index cache or loaded ProjectIndex was provided for baseline folder. Target: No SQLite index cache was provided for target folder.";
             }
 
             sw.Stop();
@@ -274,8 +339,8 @@ namespace AssetStudio.Analysis
                 MovedAssets = assetCounts.Moved,
                 RelocatedAssets = assetCounts.Relocated,
                 UnchangedAssets = assetCounts.Unchanged,
-                TotalBaselineAssets = hasAssetDiff ? baselineSnapshots.Snapshots.Count : 0,
-                TotalTargetAssets = hasAssetDiff ? targetSnapshots.Snapshots.Count : 0,
+                TotalBaselineAssets = hasAssetDiff ? baselineCount : 0,
+                TotalTargetAssets = hasAssetDiff ? targetCount : 0,
                 FileEntries = fileEntries,
                 AssetEntries = assetEntries
             };
@@ -460,14 +525,13 @@ namespace AssetStudio.Analysis
             }
 
             EnsureParentDirectory(outputPath);
-            var json = JsonSerializer.Serialize(report, JsonOptions);
-            File.WriteAllText(outputPath, json, Utf8NoBom);
+            using var stream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
+            JsonSerializer.Serialize(stream, report, JsonOptions);
         }
 
         internal static void ExportJson(SnapshotBuildComparisonReport report, string outputPath)
         {
-            EnsureParentDirectory(outputPath);
-            File.WriteAllText(outputPath, report.ToJson(), Utf8NoBom);
+            report.ExportJson(outputPath, indented: true);
         }
 
         public static void ExportCsv(BuildDiffReport report, string outputPath)
@@ -479,14 +543,15 @@ namespace AssetStudio.Analysis
             }
 
             EnsureParentDirectory(outputPath);
-            var sb = new StringBuilder(4096);
-            sb.AppendLine("Scope,ChangeKind,Type,NameOrPath,PathID,BaselineSource,TargetSource,BaselineBytes,TargetBytes,SizeDelta,Detail");
+            using var stream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
+            using var writer = new StreamWriter(stream, Utf8NoBom, bufferSize: 65536);
+            writer.WriteLine("Scope,ChangeKind,Type,NameOrPath,PathID,BaselineSource,TargetSource,BaselineBytes,TargetBytes,SizeDelta,Detail");
 
             for (var i = 0; i < report.FileEntries.Count; i++)
             {
                 var f = report.FileEntries[i];
-                AppendCsvRow(
-                    sb,
+                WriteCsvRow11(
+                    writer,
                     "File",
                     f.ChangeKind.ToString(),
                     f.FileKind.ToString(),
@@ -503,8 +568,8 @@ namespace AssetStudio.Analysis
             for (var i = 0; i < report.AssetEntries.Count; i++)
             {
                 var a = report.AssetEntries[i];
-                AppendCsvRow(
-                    sb,
+                WriteCsvRow11(
+                    writer,
                     "Asset",
                     a.ChangeKind.ToString(),
                     a.TypeName,
@@ -517,20 +582,20 @@ namespace AssetStudio.Analysis
                     a.SizeDelta.ToString(CultureInfo.InvariantCulture),
                     a.Detail);
             }
-
-            File.WriteAllText(outputPath, sb.ToString(), Utf8NoBom);
         }
 
         internal static void ExportCsv(SnapshotBuildComparisonReport report, string outputPath)
         {
             EnsureParentDirectory(outputPath);
-            var sb = new StringBuilder(4096);
-            sb.AppendLine("Scope,ChangeKind,Type,NameOrPath,PathID,BaselineSource,TargetSource,BaselineBytes,TargetBytes,SizeDelta,Detail,Confidence,ChangedFields,SemanticChangeKind");
+            using var stream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
+            using var writer = new StreamWriter(stream, Utf8NoBom, bufferSize: 65536);
+            writer.WriteLine("Scope,ChangeKind,Type,NameOrPath,PathID,BaselineSource,TargetSource,BaselineBytes,TargetBytes,SizeDelta,Detail,Confidence,ChangedFields,SemanticChangeKind");
 
-            foreach (var diff in report.FileDiffs)
+            for (var i = 0; i < report.FileDiffs.Count; i++)
             {
-                AppendCsvRow(
-                    sb,
+                var diff = report.FileDiffs[i];
+                WriteCsvRow14(
+                    writer,
                     "File",
                     diff.ChangeKind.ToString(),
                     (diff.TargetFile ?? diff.BaselineFile)!.ContainerKind,
@@ -538,22 +603,25 @@ namespace AssetStudio.Analysis
                     string.Empty,
                     diff.BaselineFile?.RelativePath ?? string.Empty,
                     diff.TargetFile?.RelativePath ?? string.Empty,
-                    diff.BaselineFile?.FileSize.ToString(CultureInfo.InvariantCulture) ?? "0",
-                    diff.TargetFile?.FileSize.ToString(CultureInfo.InvariantCulture) ?? "0",
+                    (diff.BaselineFile?.FileSize ?? 0L).ToString(CultureInfo.InvariantCulture),
+                    (diff.TargetFile?.FileSize ?? 0L).ToString(CultureInfo.InvariantCulture),
                     diff.SizeDelta.ToString(CultureInfo.InvariantCulture),
                     diff.Reason,
                     diff.Confidence.ToString(),
-                    string.Join(";", diff.ChangedFields),
+                    diff.ChangedFields,
                     diff.SemanticChangeKind.ToString());
             }
 
-            foreach (var diff in report.AssetDiffs)
+            for (var i = 0; i < report.AssetDiffs.Count; i++)
             {
+                var diff = report.AssetDiffs[i];
                 var baseline = diff.BaselineAsset;
                 var target = diff.TargetAsset;
                 var asset = (target ?? baseline)!;
-                AppendCsvRow(
-                    sb,
+                long baseBytes = baseline?.ByteSize ?? 0L;
+                long targetBytes = target?.ByteSize ?? 0L;
+                WriteCsvRow14(
+                    writer,
                     "Asset",
                     diff.ChangeKind.ToString(),
                     asset.Type.ToString(),
@@ -561,16 +629,14 @@ namespace AssetStudio.Analysis
                     asset.PathId.ToString(CultureInfo.InvariantCulture),
                     baseline?.SerializedFileName ?? string.Empty,
                     target?.SerializedFileName ?? string.Empty,
-                    baseline?.ByteSize.ToString(CultureInfo.InvariantCulture) ?? "0",
-                    target?.ByteSize.ToString(CultureInfo.InvariantCulture) ?? "0",
-                    ((target?.ByteSize ?? 0) - (baseline?.ByteSize ?? 0)).ToString(CultureInfo.InvariantCulture),
+                    baseBytes.ToString(CultureInfo.InvariantCulture),
+                    targetBytes.ToString(CultureInfo.InvariantCulture),
+                    (targetBytes - baseBytes).ToString(CultureInfo.InvariantCulture),
                     diff.Reason,
                     diff.Confidence.ToString(),
-                    string.Join(";", diff.ChangedFields),
+                    diff.ChangedFields,
                     diff.SemanticChangeKind.ToString());
             }
-
-            File.WriteAllText(outputPath, sb.ToString(), Utf8NoBom);
         }
 
         public static string FormatSummaryMarkdown(BuildDiffReport report)
@@ -850,215 +916,476 @@ namespace AssetStudio.Analysis
             CancellationToken ct,
             out AssetDiffCounts counts)
         {
-            counts = default;
-            var entries = new List<BuildDiffAssetEntry>(Math.Max(baseline.Count, target.Count));
-
-            // Step 1: Index target assets by (SerializedFileName, PathID)
-            var targetByFileAndPath = new Dictionary<(string FileName, long PathId), Queue<BuildDiffAssetSnapshot>>(target.Count);
+            var matcher = new StreamingAssetSnapshotMatcher(verifier, ct, baseline.Count, target.Count);
             for (var i = 0; i < target.Count; i++)
             {
                 if ((i & 0xFFF) == 0) ct.ThrowIfCancellationRequested();
-                var t = target[i];
-                var key = (NormalizeKey(t.SerializedFileName), t.PathId);
-                if (!targetByFileAndPath.TryGetValue(key, out var queue))
-                {
-                    queue = new Queue<BuildDiffAssetSnapshot>(1);
-                    targetByFileAndPath[key] = queue;
-                }
-
-                queue.Enqueue(t);
+                matcher.AddTarget(target[i]);
             }
-
-            var unmatchedBaseline = new List<BuildDiffAssetSnapshot>();
 
             for (var i = 0; i < baseline.Count; i++)
             {
                 if ((i & 0xFFF) == 0) ct.ThrowIfCancellationRequested();
-                var b = baseline[i];
-                var key = (NormalizeKey(b.SerializedFileName), b.PathId);
-                if (targetByFileAndPath.TryGetValue(key, out var queue) && queue.Count > 0)
+                matcher.ProcessBaseline(baseline[i]);
+            }
+
+            return matcher.Complete(out counts);
+        }
+
+        private struct SnapshotBucket
+        {
+            public BuildDiffAssetSnapshot First;
+            public Queue<BuildDiffAssetSnapshot>? Extra;
+
+            public void Enqueue(BuildDiffAssetSnapshot snapshot)
+            {
+                Extra ??= new Queue<BuildDiffAssetSnapshot>(1);
+                Extra.Enqueue(snapshot);
+            }
+        }
+
+        private static ReadOnlySpan<char> FastTrim(string value)
+        {
+            var span = value.AsSpan();
+            if (span.Length == 0
+                || ((uint)(span[0] - 0x21) < (0x7F - 0x21) && (uint)(span[^1] - 0x21) < (0x7F - 0x21)))
+            {
+                return span;
+            }
+
+            return span.Trim();
+        }
+
+        private static int MixHash(int stringHash, long pathId)
+        {
+            ulong x = ((ulong)(uint)stringHash << 32) ^ (ulong)pathId;
+            x ^= x >> 30;
+            x *= 0xbf58476d1ce4e5b9UL;
+            x ^= x >> 27;
+            x *= 0x94d049bb133111ebUL;
+            x ^= x >> 31;
+            return (int)(x ^ (x >> 32));
+        }
+
+        private static int ComputeTrimmedIgnoreCaseHash(string value)
+        {
+            var span = FastTrim(value);
+            return string.GetHashCode(span, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private sealed class TrimmedFileAndPathComparer : IEqualityComparer<(string FileName, long PathId)>
+        {
+            private string? _lastFileName;
+            private int _lastFileNameHash;
+
+            public bool Equals((string FileName, long PathId) x, (string FileName, long PathId) y) =>
+                x.PathId == y.PathId
+                && (ReferenceEquals(x.FileName, y.FileName)
+                    || FastTrim(x.FileName).Equals(FastTrim(y.FileName), StringComparison.OrdinalIgnoreCase));
+
+            public int GetHashCode((string FileName, long PathId) obj)
+            {
+                int fileHash;
+                if (ReferenceEquals(obj.FileName, _lastFileName))
                 {
-                    var t = queue.Dequeue();
-                    var changes = DescribeAssetFieldChanges(b, t);
-                    var byteStartShifted = b.ByteStart >= 0 && t.ByteStart >= 0 && b.ByteStart != t.ByteStart;
-                    if (changes.Length > 0)
+                    fileHash = _lastFileNameHash;
+                }
+                else
+                {
+                    fileHash = ComputeTrimmedIgnoreCaseHash(obj.FileName);
+                    _lastFileName = obj.FileName;
+                    _lastFileNameHash = fileHash;
+                }
+
+                return MixHash(fileHash, obj.PathId);
+            }
+        }
+
+        private sealed class TrimmedMoveKeyComparer : IEqualityComparer<(long PathId, ClassIDType Type, string Name)>
+        {
+            private string? _lastName;
+            private int _lastNameHash;
+
+            public bool Equals((long PathId, ClassIDType Type, string Name) x, (long PathId, ClassIDType Type, string Name) y) =>
+                x.PathId == y.PathId
+                && x.Type == y.Type
+                && (ReferenceEquals(x.Name, y.Name)
+                    || FastTrim(x.Name).Equals(FastTrim(y.Name), StringComparison.OrdinalIgnoreCase));
+
+            public int GetHashCode((long PathId, ClassIDType Type, string Name) obj)
+            {
+                int nameHash;
+                if (ReferenceEquals(obj.Name, _lastName))
+                {
+                    nameHash = _lastNameHash;
+                }
+                else
+                {
+                    nameHash = ComputeTrimmedIgnoreCaseHash(obj.Name);
+                    _lastName = obj.Name;
+                    _lastNameHash = nameHash;
+                }
+
+                return MixHash(nameHash ^ ((int)obj.Type * 397), obj.PathId);
+            }
+        }
+
+        private readonly record struct PendingContentCheck(
+            int EntryIndex,
+            BuildDiffAssetSnapshot Baseline,
+            BuildDiffAssetSnapshot Target,
+            bool IsMove,
+            bool ByteStartShifted);
+
+        private sealed class StreamingAssetSnapshotMatcher
+        {
+            private readonly BuildDiffContentVerifier? _verifier;
+            private readonly CancellationToken _ct;
+            private readonly Dictionary<(string FileName, long PathId), SnapshotBucket> _targetByFileAndPath;
+            private readonly List<BuildDiffAssetSnapshot> _unmatchedBaseline = new();
+            private readonly List<BuildDiffAssetEntry> _entries;
+            private List<PendingContentCheck>? _pendingChecks;
+            private AssetDiffCounts _counts;
+            private int _baselineSeen;
+
+            public StreamingAssetSnapshotMatcher(
+                BuildDiffContentVerifier? verifier,
+                CancellationToken ct,
+                int expectedBaselineCount = 0,
+                int expectedTargetCount = 0)
+            {
+                _verifier = verifier;
+                _ct = ct;
+                int targetCapacity = expectedTargetCount > 0 ? expectedTargetCount : expectedBaselineCount;
+                int entryCapacity = Math.Max(expectedBaselineCount, expectedTargetCount);
+                _targetByFileAndPath = new Dictionary<(string FileName, long PathId), SnapshotBucket>(
+                    targetCapacity,
+                    new TrimmedFileAndPathComparer());
+                _entries = new List<BuildDiffAssetEntry>(entryCapacity);
+            }
+
+            public void AddTarget(BuildDiffAssetSnapshot target)
+            {
+                var key = (target.SerializedFileName ?? string.Empty, target.PathId);
+                if (!_targetByFileAndPath.TryGetValue(key, out var bucket))
+                {
+                    _targetByFileAndPath[key] = new SnapshotBucket { First = target };
+                    return;
+                }
+
+                bucket.Enqueue(target);
+                _targetByFileAndPath[key] = bucket;
+            }
+
+            public void ProcessBaseline(BuildDiffAssetSnapshot baseline)
+            {
+                if ((_baselineSeen++ & 0xFFF) == 0)
+                {
+                    _ct.ThrowIfCancellationRequested();
+                }
+
+                var key = (baseline.SerializedFileName ?? string.Empty, baseline.PathId);
+                if (!_targetByFileAndPath.TryGetValue(key, out var bucket))
+                {
+                    _unmatchedBaseline.Add(baseline);
+                    return;
+                }
+
+                var target = bucket.First;
+                if (bucket.Extra is { Count: > 0 } extra)
+                {
+                    bucket.First = extra.Dequeue();
+                    _targetByFileAndPath[key] = bucket;
+                }
+                else
+                {
+                    _targetByFileAndPath.Remove(key);
+                }
+
+                var changes = DescribeAssetFieldChanges(baseline, target);
+                var byteStartShifted = baseline.ByteStart >= 0 && target.ByteStart >= 0 && baseline.ByteStart != target.ByteStart;
+                if (changes.Length > 0)
+                {
+                    _counts.Modified++;
+                    var detail = byteStartShifted
+                        ? $"{changes}; ByteStart: {baseline.ByteStart:N0} -> {target.ByteStart:N0}"
+                        : changes;
+                    _entries.Add(BuildAssetEntry(BuildDiffChangeKind.Modified, baseline, target, detail));
+                }
+                else if (_verifier == null)
+                {
+                    if (byteStartShifted)
                     {
-                        counts.Modified++;
-                        var detail = byteStartShifted
-                            ? $"{changes}; ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}"
-                            : changes;
-                        entries.Add(BuildAssetEntry(BuildDiffChangeKind.Modified, b, t, detail));
-                    }
-                    else if (verifier == null)
-                    {
-                        if (byteStartShifted)
-                        {
-                            counts.Relocated++;
-                            counts.ContentUnverified++;
-                            entries.Add(BuildAssetEntry(
-                                BuildDiffChangeKind.Relocated,
-                                b,
-                                t,
-                                $"Relocated (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; metadata unchanged, content not verified)",
-                                contentVerified: false,
-                                isRelocated: true));
-                        }
-                        else
-                        {
-                            counts.Unchanged++;
-                            counts.ContentUnverified++;
-                            entries.Add(BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, "Metadata unchanged (content not verified)"));
-                        }
+                        _counts.Relocated++;
+                        _counts.ContentUnverified++;
+                        _entries.Add(BuildAssetEntry(
+                            BuildDiffChangeKind.Relocated,
+                            baseline,
+                            target,
+                            $"Relocated (ByteStart: {baseline.ByteStart:N0} -> {target.ByteStart:N0}; metadata unchanged, content not verified)",
+                            contentVerified: false,
+                            isRelocated: true));
                     }
                     else
                     {
-                        switch (verifier.Compare(b, t, ct, out var reason))
+                        _counts.Unchanged++;
+                        _counts.ContentUnverified++;
+                        _entries.Add(BuildAssetEntry(BuildDiffChangeKind.Unchanged, baseline, target, "Metadata unchanged (content not verified)"));
+                    }
+                }
+                else
+                {
+                    var fast = _verifier.TryCompareFast(baseline, target, _ct, out var reason);
+                    if (fast == BuildDiffContentVerdict.Identical)
+                    {
+                        ApplyIdenticalResult(baseline, target, byteStartShifted);
+                    }
+                    else if (fast == BuildDiffContentVerdict.Unverified)
+                    {
+                        ApplyUnverifiedResult(baseline, target, byteStartShifted, reason);
+                    }
+                    else
+                    {
+                        _verifier.RequestObject(baseline.OriginalPath, baseline.SerializedFileName ?? string.Empty, baseline.PathId);
+                        _verifier.RequestObject(target.OriginalPath, target.SerializedFileName ?? string.Empty, target.PathId);
+                        _pendingChecks ??= new List<PendingContentCheck>();
+                        _pendingChecks.Add(new PendingContentCheck(_entries.Count, baseline, target, IsMove: false, byteStartShifted));
+                        _entries.Add(null!);
+                    }
+                }
+            }
+
+            public List<BuildDiffAssetEntry> Complete(out AssetDiffCounts counts)
+            {
+                if (_unmatchedBaseline.Count > 0 || _targetByFileAndPath.Count > 0)
+                {
+                    var unmatchedTargetByMoveKey = new Dictionary<(long PathId, ClassIDType Type, string Name), SnapshotBucket>(
+                        _targetByFileAndPath.Count,
+                        new TrimmedMoveKeyComparer());
+
+                    foreach (var bucket in _targetByFileAndPath.Values)
+                    {
+                        EnqueueMoveTarget(unmatchedTargetByMoveKey, bucket.First);
+                        if (bucket.Extra != null)
                         {
-                            case BuildDiffContentVerdict.Identical:
-                                if (byteStartShifted)
-                                {
-                                    counts.Relocated++;
-                                    counts.ContentVerified++;
-                                    entries.Add(BuildAssetEntry(
-                                        BuildDiffChangeKind.Relocated,
-                                        b,
-                                        t,
-                                        $"Relocated (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; content identical)",
-                                        contentVerified: true,
-                                        isRelocated: true));
-                                }
-                                else
-                                {
-                                    counts.Unchanged++;
-                                    counts.ContentVerified++;
-                                    entries.Add(BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, "Content identical", contentVerified: true));
-                                }
-                                break;
-                            case BuildDiffContentVerdict.Different:
-                                counts.Modified++;
-                                counts.ContentVerified++;
-                                var modifiedDetail = byteStartShifted
-                                    ? $"Content changed (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; same name, type, size and container)"
-                                    : "Content changed (same name, type, size and container)";
-                                entries.Add(BuildAssetEntry(BuildDiffChangeKind.Modified, b, t, modifiedDetail, contentVerified: true));
-                                break;
-                            default:
-                                if (byteStartShifted)
-                                {
-                                    counts.Relocated++;
-                                    counts.ContentUnverified++;
-                                    entries.Add(BuildAssetEntry(
-                                        BuildDiffChangeKind.Relocated,
-                                        b,
-                                        t,
-                                        $"Relocated (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; content not verified: {reason})",
-                                        contentVerified: false,
-                                        isRelocated: true));
-                                }
-                                else
-                                {
-                                    counts.Unchanged++;
-                                    counts.ContentUnverified++;
-                                    entries.Add(BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, $"Metadata unchanged (content not verified: {reason})"));
-                                }
-                                break;
+                            while (bucket.Extra.Count > 0)
+                            {
+                                EnqueueMoveTarget(unmatchedTargetByMoveKey, bucket.Extra.Dequeue());
+                            }
                         }
                     }
-                }
-                else
-                {
-                    unmatchedBaseline.Add(b);
-                }
-            }
 
-            // Collect remaining unmatched target assets and index by (PathID, Type, Name) to detect Moved assets!
-            var unmatchedTargetByMoveKey = new Dictionary<(long PathId, ClassIDType Type, string Name), Queue<BuildDiffAssetSnapshot>>();
-            foreach (var queue in targetByFileAndPath.Values)
-            {
-                while (queue.Count > 0)
-                {
-                    var t = queue.Dequeue();
-                    var moveKey = (t.PathId, t.Type, NormalizeKey(t.Name));
-                    if (!unmatchedTargetByMoveKey.TryGetValue(moveKey, out var mq))
+                    _targetByFileAndPath.Clear();
+
+                    for (var i = 0; i < _unmatchedBaseline.Count; i++)
                     {
-                        mq = new Queue<BuildDiffAssetSnapshot>(1);
-                        unmatchedTargetByMoveKey[moveKey] = mq;
-                    }
-
-                    mq.Enqueue(t);
-                }
-            }
-
-            for (var i = 0; i < unmatchedBaseline.Count; i++)
-            {
-                if ((i & 0xFFF) == 0) ct.ThrowIfCancellationRequested();
-                var b = unmatchedBaseline[i];
-                var moveKey = (b.PathId, b.Type, NormalizeKey(b.Name));
-                if (unmatchedTargetByMoveKey.TryGetValue(moveKey, out var mq) && mq.Count > 0)
-                {
-                    var t = mq.Dequeue();
-                    counts.Moved++;
-                    var extraChanges = DescribeAssetFieldChanges(b, t);
-                    var moveDetail = $"Moved: {b.SerializedFileName} -> {t.SerializedFileName}";
-                    if (extraChanges.Length > 0)
-                    {
-                        moveDetail = $"{moveDetail}; {extraChanges}";
-                    }
-
-                    var moveVerified = false;
-                    if (verifier != null && extraChanges.Length == 0)
-                    {
-                        var verdict = verifier.Compare(b, t, ct, out var reason);
-                        moveVerified = verdict != BuildDiffContentVerdict.Unverified;
-                        moveDetail += verdict switch
+                        if ((i & 0xFFF) == 0) _ct.ThrowIfCancellationRequested();
+                        var b = _unmatchedBaseline[i];
+                        var moveKey = (b.PathId, b.Type, b.Name ?? string.Empty);
+                        if (unmatchedTargetByMoveKey.TryGetValue(moveKey, out var mq))
                         {
-                            BuildDiffContentVerdict.Identical => "; content identical",
-                            BuildDiffContentVerdict.Different => "; content changed",
-                            _ => $"; content not verified: {reason}"
-                        };
+                            var t = mq.First;
+                            if (mq.Extra is { Count: > 0 } extra)
+                            {
+                                mq.First = extra.Dequeue();
+                                unmatchedTargetByMoveKey[moveKey] = mq;
+                            }
+                            else
+                            {
+                                unmatchedTargetByMoveKey.Remove(moveKey);
+                            }
+
+                            _counts.Moved++;
+                            var extraChanges = DescribeAssetFieldChanges(b, t);
+                            var moveDetail = $"Moved: {b.SerializedFileName} -> {t.SerializedFileName}";
+                            if (extraChanges.Length > 0)
+                            {
+                                moveDetail = $"{moveDetail}; {extraChanges}";
+                                _entries.Add(BuildAssetEntry(BuildDiffChangeKind.Moved, b, t, moveDetail, contentVerified: false));
+                            }
+                            else if (_verifier != null)
+                            {
+                                var fast = _verifier.TryCompareFast(b, t, _ct, out var reason);
+                                if (fast == BuildDiffContentVerdict.Identical)
+                                {
+                                    _counts.ContentVerified++;
+                                    _entries.Add(BuildAssetEntry(BuildDiffChangeKind.Moved, b, t, $"{moveDetail}; content identical", contentVerified: true));
+                                }
+                                else if (fast == BuildDiffContentVerdict.Unverified)
+                                {
+                                    _counts.ContentUnverified++;
+                                    _entries.Add(BuildAssetEntry(BuildDiffChangeKind.Moved, b, t, $"{moveDetail}; content not verified: {reason}", contentVerified: false));
+                                }
+                                else
+                                {
+                                    _verifier.RequestObject(b.OriginalPath, b.SerializedFileName ?? string.Empty, b.PathId);
+                                    _verifier.RequestObject(t.OriginalPath, t.SerializedFileName ?? string.Empty, t.PathId);
+                                    _pendingChecks ??= new List<PendingContentCheck>();
+                                    _pendingChecks.Add(new PendingContentCheck(_entries.Count, b, t, IsMove: true, ByteStartShifted: false));
+                                    _entries.Add(null!);
+                                }
+                            }
+                            else
+                            {
+                                _counts.ContentUnverified++;
+                                _entries.Add(BuildAssetEntry(BuildDiffChangeKind.Moved, b, t, moveDetail, contentVerified: false));
+                            }
+                        }
+                        else
+                        {
+                            _counts.Removed++;
+                            _entries.Add(BuildAssetEntry(BuildDiffChangeKind.Removed, b, target: null, $"Removed ({b.ByteSize:N0} B)"));
+                        }
                     }
 
-                    if (moveVerified)
+                    foreach (var mq in unmatchedTargetByMoveKey.Values)
                     {
-                        counts.ContentVerified++;
-                    }
-                    else if (extraChanges.Length == 0)
-                    {
-                        counts.ContentUnverified++;
+                        _ct.ThrowIfCancellationRequested();
+                        _counts.Added++;
+                        _entries.Add(BuildAssetEntry(BuildDiffChangeKind.Added, baseline: null, mq.First, $"Added (+{mq.First.ByteSize:N0} B)"));
+                        if (mq.Extra != null)
+                        {
+                            while (mq.Extra.Count > 0)
+                            {
+                                _ct.ThrowIfCancellationRequested();
+                                var extraTarget = mq.Extra.Dequeue();
+                                _counts.Added++;
+                                _entries.Add(BuildAssetEntry(BuildDiffChangeKind.Added, baseline: null, extraTarget, $"Added (+{extraTarget.ByteSize:N0} B)"));
+                            }
+                        }
                     }
 
-                    entries.Add(BuildAssetEntry(BuildDiffChangeKind.Moved, b, t, moveDetail, moveVerified));
+                    unmatchedTargetByMoveKey.Clear();
                 }
-                else
+
+                if (_pendingChecks != null && _verifier != null)
                 {
-                    counts.Removed++;
-                    entries.Add(BuildAssetEntry(BuildDiffChangeKind.Removed, b, target: null, $"Removed ({b.ByteSize:N0} B)"));
+                    for (var i = 0; i < _pendingChecks.Count; i++)
+                    {
+                        _ct.ThrowIfCancellationRequested();
+                        var p = _pendingChecks[i];
+                        var verdict = _verifier.Compare(p.Baseline, p.Target, _ct, out var reason);
+                        if (p.IsMove)
+                        {
+                            var moveDetail = $"Moved: {p.Baseline.SerializedFileName} -> {p.Target.SerializedFileName}";
+                            var verified = verdict != BuildDiffContentVerdict.Unverified;
+                            moveDetail += verdict switch
+                            {
+                                BuildDiffContentVerdict.Identical => "; content identical",
+                                BuildDiffContentVerdict.Different => "; content changed",
+                                _ => $"; content not verified: {reason}"
+                            };
+                            if (verified) _counts.ContentVerified++;
+                            else _counts.ContentUnverified++;
+                            _entries[p.EntryIndex] = BuildAssetEntry(BuildDiffChangeKind.Moved, p.Baseline, p.Target, moveDetail, verified);
+                        }
+                        else
+                        {
+                            _entries[p.EntryIndex] = verdict switch
+                            {
+                                BuildDiffContentVerdict.Identical => CreateIdenticalEntry(p.Baseline, p.Target, p.ByteStartShifted),
+                                BuildDiffContentVerdict.Different => CreateDifferentEntry(p.Baseline, p.Target, p.ByteStartShifted),
+                                _ => CreateUnverifiedEntry(p.Baseline, p.Target, p.ByteStartShifted, reason)
+                            };
+                        }
+                    }
+
+                    _pendingChecks.Clear();
                 }
+
+                _entries.Sort(static (a, b) =>
+                {
+                    var cmp = GetChangeSortRank(a.ChangeKind).CompareTo(GetChangeSortRank(b.ChangeKind));
+                    if (cmp != 0) return cmp;
+                    if (!ReferenceEquals(a.TypeName, b.TypeName))
+                    {
+                        cmp = string.Compare(a.TypeName, b.TypeName, StringComparison.OrdinalIgnoreCase);
+                        if (cmp != 0) return cmp;
+                    }
+                    if (!ReferenceEquals(a.Name, b.Name))
+                    {
+                        cmp = string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                        if (cmp != 0) return cmp;
+                    }
+                    return a.PathId.CompareTo(b.PathId);
+                });
+
+                counts = _counts;
+                return _entries;
             }
 
-            foreach (var mq in unmatchedTargetByMoveKey.Values)
+            private void ApplyIdenticalResult(BuildDiffAssetSnapshot b, BuildDiffAssetSnapshot t, bool byteStartShifted)
             {
-                while (mq.Count > 0)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var t = mq.Dequeue();
-                    counts.Added++;
-                    entries.Add(BuildAssetEntry(BuildDiffChangeKind.Added, baseline: null, t, $"Added (+{t.ByteSize:N0} B)"));
-                }
+                _entries.Add(CreateIdenticalEntry(b, t, byteStartShifted));
             }
 
-            entries.Sort(static (a, b) =>
+            private void ApplyUnverifiedResult(BuildDiffAssetSnapshot b, BuildDiffAssetSnapshot t, bool byteStartShifted, string reason)
             {
-                var cmp = GetChangeSortRank(a.ChangeKind).CompareTo(GetChangeSortRank(b.ChangeKind));
-                if (cmp != 0) return cmp;
-                cmp = string.Compare(a.TypeName, b.TypeName, StringComparison.OrdinalIgnoreCase);
-                if (cmp != 0) return cmp;
-                cmp = string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-                if (cmp != 0) return cmp;
-                return a.PathId.CompareTo(b.PathId);
-            });
+                _entries.Add(CreateUnverifiedEntry(b, t, byteStartShifted, reason));
+            }
 
-            return entries;
+            private BuildDiffAssetEntry CreateIdenticalEntry(BuildDiffAssetSnapshot b, BuildDiffAssetSnapshot t, bool byteStartShifted)
+            {
+                _counts.ContentVerified++;
+                if (byteStartShifted)
+                {
+                    _counts.Relocated++;
+                    return BuildAssetEntry(
+                        BuildDiffChangeKind.Relocated,
+                        b,
+                        t,
+                        $"Relocated (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; content identical)",
+                        contentVerified: true,
+                        isRelocated: true);
+                }
+
+                _counts.Unchanged++;
+                return BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, "Content identical", contentVerified: true);
+            }
+
+            private BuildDiffAssetEntry CreateDifferentEntry(BuildDiffAssetSnapshot b, BuildDiffAssetSnapshot t, bool byteStartShifted)
+            {
+                _counts.Modified++;
+                _counts.ContentVerified++;
+                var modifiedDetail = byteStartShifted
+                    ? $"Content changed (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; same name, type, size and container)"
+                    : "Content changed (same name, type, size and container)";
+                return BuildAssetEntry(BuildDiffChangeKind.Modified, b, t, modifiedDetail, contentVerified: true);
+            }
+
+            private BuildDiffAssetEntry CreateUnverifiedEntry(BuildDiffAssetSnapshot b, BuildDiffAssetSnapshot t, bool byteStartShifted, string reason)
+            {
+                _counts.ContentUnverified++;
+                if (byteStartShifted)
+                {
+                    _counts.Relocated++;
+                    return BuildAssetEntry(
+                        BuildDiffChangeKind.Relocated,
+                        b,
+                        t,
+                        $"Relocated (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; content not verified: {reason})",
+                        contentVerified: false,
+                        isRelocated: true);
+                }
+
+                _counts.Unchanged++;
+                return BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, $"Metadata unchanged (content not verified: {reason})");
+            }
+
+            private static void EnqueueMoveTarget(
+                Dictionary<(long PathId, ClassIDType Type, string Name), SnapshotBucket> map,
+                BuildDiffAssetSnapshot snapshot)
+            {
+                var moveKey = (snapshot.PathId, snapshot.Type, snapshot.Name ?? string.Empty);
+                if (!map.TryGetValue(moveKey, out var mq))
+                {
+                    map[moveKey] = new SnapshotBucket { First = snapshot };
+                    return;
+                }
+
+                mq.Enqueue(snapshot);
+                map[moveKey] = mq;
+            }
         }
 
         private static BuildDiffAssetEntry BuildAssetEntry(
@@ -1104,25 +1431,29 @@ namespace AssetStudio.Analysis
 
         private static string DescribeAssetFieldChanges(BuildDiffAssetSnapshot baseline, BuildDiffAssetSnapshot target)
         {
-            var parts = new List<string>(4);
+            List<string>? parts = null;
             if (baseline.ByteSize != target.ByteSize)
             {
+                parts ??= new List<string>(4);
                 parts.Add($"Size: {baseline.ByteSize:N0} -> {target.ByteSize:N0} ({FormatSignedBytes(target.ByteSize - baseline.ByteSize)})");
             }
             if (!string.Equals(baseline.Name, target.Name, StringComparison.Ordinal))
             {
+                parts ??= new List<string>(4);
                 parts.Add($"Name: '{baseline.Name}' -> '{target.Name}'");
             }
             if (baseline.Type != target.Type)
             {
+                parts ??= new List<string>(4);
                 parts.Add($"Type: {baseline.Type} -> {target.Type}");
             }
             if (!string.Equals(baseline.Container, target.Container, StringComparison.OrdinalIgnoreCase))
             {
+                parts ??= new List<string>(4);
                 parts.Add($"Container: '{baseline.Container}' -> '{target.Container}'");
             }
 
-            return parts.Count == 0 ? string.Empty : string.Join("; ", parts);
+            return parts == null ? string.Empty : string.Join("; ", parts);
         }
 
         private static string GetDisplayRelativePath(string rootNorm, string filePath)
@@ -1145,11 +1476,6 @@ namespace AssetStudio.Analysis
             {
                 return filePath.Replace('\\', '/');
             }
-        }
-
-        private static string NormalizeKey(string? value)
-        {
-            return string.IsNullOrEmpty(value) ? string.Empty : value.Trim().ToUpperInvariant();
         }
 
         private static int GetChangeSortRank(BuildDiffChangeKind kind) => kind switch
@@ -1176,33 +1502,123 @@ namespace AssetStudio.Analysis
             }
         }
 
-        private static void AppendCsvRow(StringBuilder sb, params string[] fields)
+        private static void WriteCsvRow11(
+            StreamWriter writer,
+            string f0, string f1, string f2, string f3, string f4,
+            string f5, string f6, string f7, string f8, string f9, string f10)
         {
-            for (var i = 0; i < fields.Length; i++)
-            {
-                if (i > 0)
-                {
-                    sb.Append(',');
-                }
-
-                AppendCsvField(sb, fields[i]);
-            }
-
-            sb.AppendLine();
+            WriteCsvField(writer, f0); writer.Write(',');
+            WriteCsvField(writer, f1); writer.Write(',');
+            WriteCsvField(writer, f2); writer.Write(',');
+            WriteCsvField(writer, f3); writer.Write(',');
+            WriteCsvField(writer, f4); writer.Write(',');
+            WriteCsvField(writer, f5); writer.Write(',');
+            WriteCsvField(writer, f6); writer.Write(',');
+            WriteCsvField(writer, f7); writer.Write(',');
+            WriteCsvField(writer, f8); writer.Write(',');
+            WriteCsvField(writer, f9); writer.Write(',');
+            WriteCsvField(writer, f10);
+            writer.WriteLine();
         }
 
-        private static void AppendCsvField(StringBuilder sb, string? value)
+        private static void WriteCsvRow14(
+            StreamWriter writer,
+            string f0, string f1, string f2, string f3, string f4,
+            string f5, string f6, string f7, string f8, string f9,
+            string f10, string f11, IReadOnlyList<string> f12, string f13)
         {
-            var text = value ?? string.Empty;
-            if (text.IndexOfAny(new[] { ',', '"', '\r', '\n' }) < 0)
+            WriteCsvField(writer, f0); writer.Write(',');
+            WriteCsvField(writer, f1); writer.Write(',');
+            WriteCsvField(writer, f2); writer.Write(',');
+            WriteCsvField(writer, f3); writer.Write(',');
+            WriteCsvField(writer, f4); writer.Write(',');
+            WriteCsvField(writer, f5); writer.Write(',');
+            WriteCsvField(writer, f6); writer.Write(',');
+            WriteCsvField(writer, f7); writer.Write(',');
+            WriteCsvField(writer, f8); writer.Write(',');
+            WriteCsvField(writer, f9); writer.Write(',');
+            WriteCsvField(writer, f10); writer.Write(',');
+            WriteCsvField(writer, f11); writer.Write(',');
+            WriteCsvJoinedField(writer, f12); writer.Write(',');
+            WriteCsvField(writer, f13);
+            writer.WriteLine();
+        }
+
+        private static void WriteCsvJoinedField(StreamWriter writer, IReadOnlyList<string> values)
+        {
+            if (values.Count == 0)
             {
-                sb.Append(text);
                 return;
             }
 
-            sb.Append('"');
-            sb.Append(text.Replace("\"", "\"\"", StringComparison.Ordinal));
-            sb.Append('"');
+            if (values.Count == 1)
+            {
+                WriteCsvField(writer, values[0]);
+                return;
+            }
+
+            bool needsQuoting = false;
+            for (var i = 0; i < values.Count; i++)
+            {
+                if (values[i] != null && values[i].AsSpan().IndexOfAny(CsvSpecialChars) >= 0)
+                {
+                    needsQuoting = true;
+                    break;
+                }
+            }
+
+            if (!needsQuoting)
+            {
+                for (var i = 0; i < values.Count; i++)
+                {
+                    if (i > 0) writer.Write(';');
+                    writer.Write(values[i]);
+                }
+                return;
+            }
+
+            writer.Write('"');
+            for (var i = 0; i < values.Count; i++)
+            {
+                if (i > 0) writer.Write(';');
+                WriteEscapedQuoteRun(writer, values[i] ?? string.Empty);
+            }
+            writer.Write('"');
+        }
+
+        private static void WriteCsvField(StreamWriter writer, string? value)
+        {
+            var text = value ?? string.Empty;
+            if (text.AsSpan().IndexOfAny(CsvSpecialChars) < 0)
+            {
+                writer.Write(text);
+                return;
+            }
+
+            writer.Write('"');
+            WriteEscapedQuoteRun(writer, text);
+            writer.Write('"');
+        }
+
+        private static void WriteEscapedQuoteRun(StreamWriter writer, string text)
+        {
+            var span = text.AsSpan();
+            int quoteIdx;
+            while ((quoteIdx = span.IndexOf('"')) >= 0)
+            {
+                if (quoteIdx > 0)
+                {
+                    writer.Write(span.Slice(0, quoteIdx));
+                }
+
+                writer.Write("\"\"");
+                span = span.Slice(quoteIdx + 1);
+            }
+
+            if (!span.IsEmpty)
+            {
+                writer.Write(span);
+            }
         }
 
         private static string EscapeMarkdownCell(string? value)
