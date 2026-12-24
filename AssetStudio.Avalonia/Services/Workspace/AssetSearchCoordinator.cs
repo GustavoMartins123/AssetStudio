@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.Services.Workspace
 {
@@ -141,7 +142,10 @@ namespace AssetStudio.Avalonia.Services.Workspace
                 return;
             }
 
-            _host.SelectAndScrollToSceneNode(selectedNode);
+            if (_host.SceneHierarchy.ContainsVisibleNode(selectedNode))
+            {
+                _host.SelectAndScrollToSceneNode(selectedNode);
+            }
             _host.StatusStripUpdate(_host.SceneHierarchy.SearchStatusText);
         }
 
@@ -177,12 +181,21 @@ namespace AssetStudio.Avalonia.Services.Workspace
 
 namespace AssetStudio.Avalonia
 {
+    internal sealed record NonResidentSceneSearchMatch(
+        GameObjectNode SceneRoot,
+        GameObjectNode MatchNode,
+        string HierarchyPath,
+        bool FromSqliteCache);
+
     /// <summary>
     /// Stack-safe scene hierarchy name search (iterative pre-order, same order as the legacy recursive DFS).
     /// </summary>
     internal static class SceneTreeSearch
     {
         private const int CancellationCheckMask = 1023;
+
+        internal static bool IsNonResidentLazySceneRoot(GameObjectNode? node) =>
+            node is { IsLazySceneRoot: true, IsSceneLoaded: false, LazyScene: not null };
 
         internal static GameObjectNode[] FindMatches(IReadOnlyList<GameObjectNode> roots, string query, CancellationToken cancellationToken)
         {
@@ -225,6 +238,168 @@ namespace AssetStudio.Avalonia
             cancellationToken.ThrowIfCancellationRequested();
             return results.ToArray();
         }
+
+        internal static GameObjectNode[] FindMatches(
+            IReadOnlyList<GameObjectNode> roots,
+            string query,
+            CancellationToken cancellationToken,
+            Func<GameObjectNode, string, CancellationToken, IReadOnlyList<NonResidentSceneSearchMatch>>? nonResidentSceneResolver,
+            out Dictionary<GameObjectNode, NonResidentSceneSearchMatch>? nonResidentMatchOwners)
+        {
+            if (nonResidentSceneResolver == null)
+            {
+                nonResidentMatchOwners = null;
+                return FindMatches(roots, query, cancellationToken);
+            }
+
+            ArgumentNullException.ThrowIfNull(roots);
+            ArgumentNullException.ThrowIfNull(query);
+
+            var results = new List<GameObjectNode>();
+            Dictionary<GameObjectNode, NonResidentSceneSearchMatch>? owners = null;
+            var stack = new Stack<GameObjectNode>();
+            for (int r = roots.Count - 1; r >= 0; r--)
+            {
+                stack.Push(roots[r]);
+            }
+
+            var visited = 0;
+            while (stack.Count > 0)
+            {
+                if ((++visited & CancellationCheckMask) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                var node = stack.Pop();
+                if (node.IsPlaceholder)
+                {
+                    continue;
+                }
+
+                if (node.Name is { } name && name.Contains(query, StringComparison.OrdinalIgnoreCase))
+                {
+                    results.Add(node);
+                }
+
+                if (IsNonResidentLazySceneRoot(node))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var nonResidentMatches = nonResidentSceneResolver(node, query, cancellationToken);
+                    for (int m = 0; m < nonResidentMatches.Count; m++)
+                    {
+                        var match = nonResidentMatches[m];
+                        if (match?.MatchNode == null || match.MatchNode.IsPlaceholder)
+                        {
+                            continue;
+                        }
+
+                        results.Add(match.MatchNode);
+                        owners ??= new Dictionary<GameObjectNode, NonResidentSceneSearchMatch>(ReferenceEqualityComparer.Instance);
+                        owners[match.MatchNode] = match;
+                    }
+
+                    continue;
+                }
+
+                var children = node.Children;
+                for (int i = children.Count - 1; i >= 0; i--)
+                {
+                    stack.Push(children[i]);
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            nonResidentMatchOwners = owners;
+            return results.ToArray();
+        }
+
+        internal static List<NonResidentSceneSearchMatch> FindMatchesInCachedHierarchy(
+            GameObjectNode sceneRoot,
+            IReadOnlyList<GameObjectNode> cachedRoots,
+            string query,
+            CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(sceneRoot);
+            ArgumentNullException.ThrowIfNull(cachedRoots);
+            ArgumentNullException.ThrowIfNull(query);
+
+            var matches = new List<NonResidentSceneSearchMatch>();
+            if (cachedRoots.Count == 0)
+            {
+                return matches;
+            }
+
+            var stack = new Stack<(GameObjectNode Node, string ParentPath)>(Math.Min(cachedRoots.Count, 256));
+            var sceneName = sceneRoot.Name ?? string.Empty;
+            for (int r = cachedRoots.Count - 1; r >= 0; r--)
+            {
+                var root = cachedRoots[r];
+                if (root != null && !root.IsPlaceholder)
+                {
+                    stack.Push((root, sceneName));
+                }
+            }
+
+            var visited = 0;
+            while (stack.Count > 0)
+            {
+                if ((++visited & CancellationCheckMask) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                var (node, parentPath) = stack.Pop();
+                if (node.IsPlaceholder)
+                {
+                    continue;
+                }
+
+                var nodeName = node.Name ?? string.Empty;
+                var currentPath = string.IsNullOrEmpty(parentPath)
+                    ? nodeName
+                    : (string.IsNullOrEmpty(nodeName) ? parentPath : $"{parentPath}/{nodeName}");
+
+                if (nodeName.Contains(query, StringComparison.OrdinalIgnoreCase))
+                {
+                    var detached = new GameObjectNode
+                    {
+                        Name = nodeName,
+                        Subtitle = !string.IsNullOrEmpty(node.Subtitle)
+                            ? node.Subtitle
+                            : $"[{sceneName} • cached]",
+                        LazyScene = sceneRoot.LazyScene,
+                        CachedGameObjectPathId = node.GameObject?.m_PathID ?? node.CachedGameObjectPathId,
+                        CachedSerializedFileName = node.GameObject?.assetsFile?.fileName
+                            ?? node.CachedSerializedFileName
+                            ?? sceneRoot.LazyScene?.SerializedFileName,
+                        IsCachedInactive = node.IsInactiveGameObject,
+                        HasCachedRenderer = node.GameObject != null
+                            ? (node.GameObject.m_MeshRenderer != null || node.GameObject.m_SkinnedMeshRenderer != null)
+                            : node.HasCachedRenderer
+                    };
+
+                    matches.Add(new NonResidentSceneSearchMatch(
+                        sceneRoot,
+                        detached,
+                        currentPath,
+                        FromSqliteCache: true));
+                }
+
+                var children = node.Children;
+                for (int i = children.Count - 1; i >= 0; i--)
+                {
+                    var child = children[i];
+                    if (child != null && !child.IsPlaceholder)
+                    {
+                        stack.Push((child, currentPath));
+                    }
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return matches;
+        }
     }
 
     /// <summary>
@@ -251,11 +426,88 @@ namespace AssetStudio.Avalonia
         private int cachedRootCount;
         private long cachedStructureVersion;
         private GameObjectNode[] cachedMatches = Array.Empty<GameObjectNode>();
+        private Dictionary<GameObjectNode, NonResidentSceneSearchMatch>? cachedNonResidentOwners;
+        private Func<GameObjectNode, string, CancellationToken, IReadOnlyList<NonResidentSceneSearchMatch>>? nonResidentSceneResolver;
 
         private int traversalCount;
 
         /// <summary>Number of full hierarchy traversals started (diagnostics/tests).</summary>
         public int TraversalCount => Volatile.Read(ref traversalCount);
+
+        internal Func<GameObjectNode, string, CancellationToken, IReadOnlyList<NonResidentSceneSearchMatch>>? NonResidentSceneResolver
+        {
+            get
+            {
+                lock (gate)
+                {
+                    return nonResidentSceneResolver;
+                }
+            }
+            set => SetNonResidentSceneResolver(value);
+        }
+
+        internal void SetNonResidentSceneResolver(
+            Func<GameObjectNode, string, CancellationToken, IReadOnlyList<NonResidentSceneSearchMatch>>? resolver)
+        {
+            lock (gate)
+            {
+                if (ReferenceEquals(nonResidentSceneResolver, resolver))
+                {
+                    return;
+                }
+
+                nonResidentSceneResolver = resolver;
+                currentStructureVersion++;
+                CancelActiveLocked();
+                ClearCacheLocked();
+            }
+        }
+
+        internal bool TryGetNonResidentMatchInfo(GameObjectNode? node, out NonResidentSceneSearchMatch? info)
+        {
+            if (node == null)
+            {
+                info = null;
+                return false;
+            }
+
+            lock (gate)
+            {
+                if (cachedNonResidentOwners != null && cachedNonResidentOwners.TryGetValue(node, out info))
+                {
+                    return true;
+                }
+            }
+
+            info = null;
+            return false;
+        }
+
+        internal void RememberNonResidentMatchOwner(GameObjectNode node, NonResidentSceneSearchMatch info)
+        {
+            ArgumentNullException.ThrowIfNull(node);
+            ArgumentNullException.ThrowIfNull(info);
+
+            lock (gate)
+            {
+                cachedNonResidentOwners ??= new Dictionary<GameObjectNode, NonResidentSceneSearchMatch>(ReferenceEqualityComparer.Instance);
+                cachedNonResidentOwners[node] = info;
+            }
+        }
+
+        internal void UpdateCachedMatches(GameObjectNode[] previous, GameObjectNode[] updated)
+        {
+            ArgumentNullException.ThrowIfNull(previous);
+            ArgumentNullException.ThrowIfNull(updated);
+
+            lock (gate)
+            {
+                if (hasCache && ReferenceEquals(cachedMatches, previous))
+                {
+                    cachedMatches = updated;
+                }
+            }
+        }
 
         public bool IsSearching
         {
@@ -412,7 +664,8 @@ namespace AssetStudio.Avalonia
             activeRoots = roots;
             activeRootCount = snapshot.Length;
             activeStructureVersion = treeStructureVersion;
-            var task = RunSearchAsync(cts, snapshot, roots, query, treeStructureVersion);
+            var resolver = nonResidentSceneResolver;
+            var task = RunSearchAsync(cts, snapshot, roots, query, treeStructureVersion, resolver);
             if (ReferenceEquals(activeCts, cts))
             {
                 activeTask = task;
@@ -426,15 +679,19 @@ namespace AssetStudio.Avalonia
             GameObjectNode[] snapshot,
             IReadOnlyList<GameObjectNode> roots,
             string query,
-            long treeStructureVersion)
+            long treeStructureVersion,
+            Func<GameObjectNode, string, CancellationToken, IReadOnlyList<NonResidentSceneSearchMatch>>? resolver)
         {
             var token = cts.Token;
             try
             {
+                Dictionary<GameObjectNode, NonResidentSceneSearchMatch>? matchOwners = null;
                 var matches = await Task.Run(() =>
                 {
                     Interlocked.Increment(ref traversalCount);
-                    return SceneTreeSearch.FindMatches(snapshot, query, token);
+                    return resolver == null
+                        ? SceneTreeSearch.FindMatches(snapshot, query, token)
+                        : SceneTreeSearch.FindMatches(snapshot, query, token, resolver, out matchOwners);
                 }, token).ConfigureAwait(true);
 
                 lock (gate)
@@ -453,6 +710,7 @@ namespace AssetStudio.Avalonia
                     cachedRootCount = snapshot.Length;
                     cachedStructureVersion = treeStructureVersion;
                     cachedMatches = matches;
+                    cachedNonResidentOwners = matchOwners;
                     return matches;
                 }
             }
@@ -504,6 +762,7 @@ namespace AssetStudio.Avalonia
             cachedRootCount = 0;
             cachedStructureVersion = 0;
             cachedMatches = Array.Empty<GameObjectNode>();
+            cachedNonResidentOwners = null;
         }
 
         private void CancelActiveLocked()

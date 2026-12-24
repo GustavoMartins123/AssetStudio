@@ -63,6 +63,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private GameObjectNode? _currentMatchNode;
         private ContainerTreeNode? _selectedContainerNode;
         private int _nextMatchZeroBasedIndex;
+        private int _suppressSearchInvalidationDepth;
+        private long _matchNavigationGeneration;
+        private CancellationTokenSource? _matchHydrationCts;
         private bool _suppressQueryInvalidation;
         private bool _wasLastSearchSuperseded;
         private int _realGeometrySceneCount;
@@ -182,6 +185,13 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<ContainerTreeNode?, Task>? ShowContainerAssetInListHandlerAsync { get; set; }
         public Func<ContainerTreeNode?, Task>? CopyContainerPathHandlerAsync { get; set; }
         public Func<ContainerTreeNode?, Task>? ExportContainerAssetHandlerAsync { get; set; }
+        internal Func<GameObjectNode, string, CancellationToken, IReadOnlyList<NonResidentSceneSearchMatch>>? NonResidentSceneSearchResolver
+        {
+            get => _searchSession.NonResidentSceneResolver;
+            set => _searchSession.SetNonResidentSceneResolver(value);
+        }
+        internal Func<NonResidentSceneSearchMatch, CancellationToken, Task<GameObjectNode?>>? ResolveNonResidentMatchForSelectionAsync { get; set; }
+        internal Action<GameObjectNode, NonResidentSceneSearchMatch>? NonResidentMatchSelectedHandler { get; set; }
 
         public RelayCommand ShowScenesModeCommand { get; }
         public RelayCommand ShowContainersModeCommand { get; }
@@ -437,9 +447,11 @@ namespace AssetStudio.Avalonia.ViewModels
             _dispatchToUi(() =>
             {
                 CancellationTokenSource? canceledExpand;
+                CancellationTokenSource? canceledHydration;
                 lock (_stateLock)
                 {
                     canceledExpand = DetachSubtreeExpandCtsLocked();
+                    canceledHydration = DetachMatchHydrationCtsLocked();
                     _rootNodesSource = effectiveRoots;
                     Interlocked.Increment(ref _treeStructureVersion);
                     _realGeometrySceneCount = realGeometrySceneCount;
@@ -447,6 +459,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 CancelAndDisposeCts(canceledExpand);
+                CancelCtsOnly(canceledHydration);
                 IsLazyMode = isLazyMode;
                 if (effectiveRoots.Count == 0)
                 {
@@ -995,8 +1008,12 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void OnObservedNodeChildrenChanged(GameObjectNode node)
         {
-            Interlocked.Increment(ref _treeStructureVersion);
-            _searchSession.NotifyStructureChanged();
+            var suppressSearchInvalidation = Volatile.Read(ref _suppressSearchInvalidationDepth) > 0;
+            if (!suppressSearchInvalidation)
+            {
+                Interlocked.Increment(ref _treeStructureVersion);
+                _searchSession.NotifyStructureChanged();
+            }
 
             _dispatchToUi(() =>
             {
@@ -1007,7 +1024,10 @@ namespace AssetStudio.Avalonia.ViewModels
                         return;
                     }
 
-                    InvalidateSearchStateLocked(clearStatus: false);
+                    if (!suppressSearchInvalidation)
+                    {
+                        InvalidateSearchStateLocked(clearStatus: false);
+                    }
                 }
 
                 if (!_suppressVisibleRebuild && node.IsExpanded)
@@ -1015,6 +1035,185 @@ namespace AssetStudio.Avalonia.ViewModels
                     ApplyIncrementalNodeSubtreeReplace(node);
                 }
             });
+        }
+
+        internal IDisposable SuppressSearchInvalidationScope()
+        {
+            Interlocked.Increment(ref _suppressSearchInvalidationDepth);
+            return new SearchInvalidationSuppressionScope(this);
+        }
+
+        internal void RemapMatchesForHydratedScene(
+            GameObjectNode sceneRoot,
+            IReadOnlyDictionary<(string FileName, long PathId), GameObjectNode> liveNodesByKey)
+        {
+            if (sceneRoot == null || liveNodesByKey.Count == 0)
+            {
+                return;
+            }
+
+            lock (_stateLock)
+            {
+                var matches = _appliedMatches;
+                if (matches == null || matches.Length == 0)
+                {
+                    return;
+                }
+
+                GameObjectNode[]? updated = null;
+                for (var i = 0; i < matches.Length; i++)
+                {
+                    var candidate = matches[i];
+                    if (!_searchSession.TryGetNonResidentMatchInfo(candidate, out var info)
+                        || info == null
+                        || !ReferenceEquals(info.SceneRoot, sceneRoot))
+                    {
+                        continue;
+                    }
+
+                    var pathId = candidate.GameObject?.m_PathID ?? candidate.CachedGameObjectPathId;
+                    if (pathId == 0)
+                    {
+                        continue;
+                    }
+
+                    var fileName = candidate.GameObject?.assetsFile?.fileName
+                        ?? candidate.CachedSerializedFileName
+                        ?? sceneRoot.LazyScene?.SerializedFileName
+                        ?? string.Empty;
+                    if (!liveNodesByKey.TryGetValue((fileName, pathId), out var liveNode))
+                    {
+                        continue;
+                    }
+
+                    updated ??= (GameObjectNode[])matches.Clone();
+                    updated[i] = liveNode;
+                }
+
+                if (updated != null)
+                {
+                    _appliedMatches = updated;
+                    _searchSession.UpdateCachedMatches(matches, updated);
+                }
+            }
+        }
+
+        internal void PrepareLazySceneDehydration(GameObjectNode sceneRoot)
+        {
+            if (sceneRoot == null || Volatile.Read(ref _suppressSearchInvalidationDepth) <= 0)
+            {
+                return;
+            }
+
+            GameObjectNode? updatedCurrentMatch = null;
+            GameObjectNode? updatedSelectedNode = null;
+            lock (_stateLock)
+            {
+                var matches = _appliedMatches;
+                if (matches == null || matches.Length == 0)
+                {
+                    return;
+                }
+
+                GameObjectNode[]? updated = null;
+                for (var i = 0; i < matches.Length; i++)
+                {
+                    var candidate = matches[i];
+                    if (candidate == null || ReferenceEquals(candidate, sceneRoot))
+                    {
+                        continue;
+                    }
+
+                    if (!ReferenceEquals(SceneGlbExportService.FindSceneRootNode(candidate), sceneRoot))
+                    {
+                        continue;
+                    }
+
+                    var detached = new GameObjectNode
+                    {
+                        Name = candidate.Name,
+                        Subtitle = !string.IsNullOrEmpty(candidate.Subtitle)
+                            ? candidate.Subtitle
+                            : $"[{sceneRoot.Name} • cached]",
+                        LazyScene = sceneRoot.LazyScene,
+                        CachedGameObjectPathId = candidate.GameObject?.m_PathID ?? candidate.CachedGameObjectPathId,
+                        CachedSerializedFileName = candidate.GameObject?.assetsFile?.fileName
+                            ?? candidate.CachedSerializedFileName
+                            ?? sceneRoot.LazyScene?.SerializedFileName,
+                        IsCachedInactive = candidate.IsInactiveGameObject,
+                        HasCachedRenderer = candidate.GameObject != null
+                            ? (candidate.GameObject.m_MeshRenderer != null || candidate.GameObject.m_SkinnedMeshRenderer != null)
+                            : candidate.HasCachedRenderer
+                    };
+
+                    var info = new NonResidentSceneSearchMatch(
+                        sceneRoot,
+                        detached,
+                        GameObjectInspectorService.BuildHierarchyPath(candidate),
+                        FromSqliteCache: true);
+                    _searchSession.RememberNonResidentMatchOwner(detached, info);
+
+                    if (ReferenceEquals(_currentMatchNode, candidate))
+                    {
+                        updatedCurrentMatch = detached;
+                    }
+                    if (ReferenceEquals(_selectedNode, candidate))
+                    {
+                        updatedSelectedNode = detached;
+                    }
+
+                    updated ??= (GameObjectNode[])matches.Clone();
+                    updated[i] = detached;
+                }
+
+                if (updated != null)
+                {
+                    _appliedMatches = updated;
+                    _searchSession.UpdateCachedMatches(matches, updated);
+                }
+            }
+
+            if (updatedCurrentMatch != null || updatedSelectedNode != null)
+            {
+                _dispatchToUi(() =>
+                {
+                    if (updatedCurrentMatch != null)
+                    {
+                        CurrentMatchNode = updatedCurrentMatch;
+                    }
+                    if (updatedSelectedNode != null)
+                    {
+                        SelectedNode = updatedSelectedNode;
+                    }
+                });
+            }
+        }
+
+        internal void NotifyLazySceneDehydrated(GameObjectNode sceneRoot)
+        {
+            if (sceneRoot == null)
+            {
+                return;
+            }
+
+            if (Volatile.Read(ref _suppressSearchInvalidationDepth) <= 0)
+            {
+                InvalidateSearchCache();
+            }
+        }
+
+        private sealed class SearchInvalidationSuppressionScope(SceneHierarchyViewModel owner) : IDisposable
+        {
+            private SceneHierarchyViewModel? _owner = owner;
+
+            public void Dispose()
+            {
+                var target = Interlocked.Exchange(ref _owner, null);
+                if (target != null)
+                {
+                    Interlocked.Decrement(ref target._suppressSearchInvalidationDepth);
+                }
+            }
         }
 
         public void SetContainerIndex(VirtualContainerTreeIndex? index)
@@ -2037,6 +2236,28 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
+        public Task<ContainerSearchResult> LoadContainerSearchPageAsync(
+            string? query,
+            int startIndex,
+            int pageSize = SceneHierarchyBuilderService.DefaultContainerSearchCap,
+            CancellationToken cancellationToken = default)
+        {
+            VirtualContainerTreeIndex? indexSnapshot;
+            lock (_stateLock)
+            {
+                indexSnapshot = _containerIndex;
+            }
+
+            if (indexSnapshot == null || indexSnapshot.TotalAssetCount == 0)
+            {
+                return Task.FromResult(new ContainerSearchResult());
+            }
+
+            var trimmed = query?.Trim() ?? string.Empty;
+            var safeStart = Math.Max(0, startIndex);
+            return Task.Run(() => indexSnapshot.SearchPage(trimmed, safeStart, pageSize, cancellationToken), cancellationToken);
+        }
+
         public async Task<ContainerSearchResult> FilterContainersAsync(
             string? query,
             int maxLeafMatches = SceneHierarchyBuilderService.DefaultContainerSearchCap)
@@ -2370,12 +2591,17 @@ namespace AssetStudio.Avalonia.ViewModels
             long structureVersionSnapshot;
             long sessionVersionSnapshot;
 
+            long navGeneration;
+            CancellationTokenSource? canceledHydration;
+
             lock (_stateLock)
             {
                 if (_disposed)
                 {
                     return null;
                 }
+                canceledHydration = DetachMatchHydrationCtsLocked();
+                navGeneration = _matchNavigationGeneration;
                 _wasLastSearchSuperseded = false;
                 if (query != null)
                 {
@@ -2412,6 +2638,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 sessionVersionSnapshot = _searchSession.CurrentStructureVersion;
                 TotalRootCount = rootsSnapshot.Count;
             }
+
+            CancelCtsOnly(canceledHydration);
 
             if (string.IsNullOrEmpty(trimmedQuery))
             {
@@ -2465,6 +2693,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     isStillCurrent = searched != null
                         && !_disposed
+                        && navGeneration == _matchNavigationGeneration
                         && structureVersionSnapshot == Volatile.Read(ref _treeStructureVersion)
                         && sessionVersionSnapshot == _searchSession.CurrentStructureVersion
                         && ReferenceEquals(rootsSnapshot, _rootNodesSource)
@@ -2486,16 +2715,20 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             GameObjectNode? selectedMatch = null;
+            var capturedTargetIndex = -1;
             _dispatchToUi(() =>
             {
                 GameObjectNode? nodeToReveal = null;
+                NonResidentSceneSearchMatch? nonResidentMatchInfo = null;
                 var matchTotal = 0;
                 var matchDisplayIndex = 0;
+                var targetIndex = -1;
                 var superseded = false;
                 var noMatches = false;
                 lock (_stateLock)
                 {
                     if (_disposed
+                        || navGeneration != _matchNavigationGeneration
                         || structureVersionSnapshot != Volatile.Read(ref _treeStructureVersion)
                         || sessionVersionSnapshot != _searchSession.CurrentStructureVersion
                         || !ReferenceEquals(rootsSnapshot, _rootNodesSource)
@@ -2508,17 +2741,17 @@ namespace AssetStudio.Avalonia.ViewModels
                     else
                     {
                         ApplyMatchesLocked(matches, trimmedQuery);
-                        matchTotal = matches.Length;
-                        if (matches.Length == 0)
+                        var activeMatches = _appliedMatches ?? matches;
+                        matchTotal = activeMatches.Length;
+                        if (activeMatches.Length == 0)
                         {
                             noMatches = true;
                         }
                         else
                         {
-                            int targetIndex;
                             if (stepDirection >= 0)
                             {
-                                if (_nextMatchZeroBasedIndex >= matches.Length || _nextMatchZeroBasedIndex < 0)
+                                if (_nextMatchZeroBasedIndex >= activeMatches.Length || _nextMatchZeroBasedIndex < 0)
                                 {
                                     _nextMatchZeroBasedIndex = 0;
                                 }
@@ -2530,18 +2763,20 @@ namespace AssetStudio.Avalonia.ViewModels
                             {
                                 if (_currentMatchIndex <= 0)
                                 {
-                                    targetIndex = matches.Length - 1;
+                                    targetIndex = activeMatches.Length - 1;
                                 }
                                 else
                                 {
-                                    targetIndex = (_currentMatchIndex - 2 + matches.Length) % matches.Length;
+                                    targetIndex = (_currentMatchIndex - 2 + activeMatches.Length) % activeMatches.Length;
                                 }
 
-                                _nextMatchZeroBasedIndex = (targetIndex + 1) % matches.Length;
+                                _nextMatchZeroBasedIndex = (targetIndex + 1) % activeMatches.Length;
                             }
 
-                            nodeToReveal = matches[targetIndex];
+                            capturedTargetIndex = targetIndex;
+                            nodeToReveal = activeMatches[targetIndex];
                             matchDisplayIndex = targetIndex + 1;
+                            _searchSession.TryGetNonResidentMatchInfo(nodeToReveal, out nonResidentMatchInfo);
                         }
                     }
                 }
@@ -2556,15 +2791,38 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                IsSearching = false;
                 if (noMatches)
                 {
+                    IsSearching = false;
                     SearchStatusText = $"No scene hierarchy match for '{trimmedQuery}'.";
                     selectedMatch = null;
                     return;
                 }
 
                 var node = nodeToReveal!;
+                if (nonResidentMatchInfo != null && node.Parent == null)
+                {
+                    IsSearching = false;
+                    _suppressVisibleRebuild = true;
+                    try
+                    {
+                        nonResidentMatchInfo.SceneRoot.ExpandAncestors();
+                    }
+                    finally
+                    {
+                        _suppressVisibleRebuild = false;
+                    }
+
+                    RebuildVisibleNodesInternal();
+                    CurrentMatchNode = node;
+                    SelectedNode = node;
+                    CurrentMatchIndex = matchDisplayIndex;
+                    SearchStatusText = $"Scene hierarchy match {matchDisplayIndex}/{matchTotal}: {node.Name} [non-resident in '{nonResidentMatchInfo.SceneRoot.Name}']";
+                    selectedMatch = node;
+                    return;
+                }
+
+                IsSearching = false;
                 _suppressVisibleRebuild = true;
                 try
                 {
@@ -2582,6 +2840,170 @@ namespace AssetStudio.Avalonia.ViewModels
                 SearchStatusText = $"Scene hierarchy match {matchDisplayIndex}/{matchTotal}: {node.Name}";
                 selectedMatch = node;
             });
+
+            if (selectedMatch != null
+                && _searchSession.TryGetNonResidentMatchInfo(selectedMatch, out var pendingNonResident)
+                && pendingNonResident != null
+                && selectedMatch.Parent == null)
+            {
+                if (pendingNonResident.FromSqliteCache && ResolveNonResidentMatchForSelectionAsync != null)
+                {
+                    CancellationTokenSource? hydrationCts = null;
+                    CancellationTokenSource? previousHydrationCts = null;
+                    CancellationToken hydrationToken;
+                    lock (_stateLock)
+                    {
+                        if (_disposed || navGeneration != _matchNavigationGeneration)
+                        {
+                            _wasLastSearchSuperseded = true;
+                            return null;
+                        }
+
+                        previousHydrationCts = _matchHydrationCts;
+                        hydrationCts = new CancellationTokenSource();
+                        _matchHydrationCts = hydrationCts;
+                        hydrationToken = hydrationCts.Token;
+                    }
+
+                    CancelCtsOnly(previousHydrationCts);
+
+                    GameObjectNode? hydratedNode = null;
+                    try
+                    {
+                        hydratedNode = await ResolveNonResidentMatchForSelectionAsync(pendingNonResident, hydrationToken).ConfigureAwait(true);
+                    }
+                    catch (OperationCanceledException) when (hydrationToken.IsCancellationRequested)
+                    {
+                        return null;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warning($"Failed to hydrate cached scene hierarchy for search match '{pendingNonResident.MatchNode.Name}': {ex.Message}");
+                        hydratedNode = null;
+                    }
+                    finally
+                    {
+                        lock (_stateLock)
+                        {
+                            if (ReferenceEquals(_matchHydrationCts, hydrationCts))
+                            {
+                                _matchHydrationCts = null;
+                            }
+                        }
+
+                        hydrationCts.Dispose();
+                    }
+
+                    var stillCurrent = false;
+                    lock (_stateLock)
+                    {
+                        stillCurrent = !_disposed
+                            && navGeneration == _matchNavigationGeneration
+                            && structureVersionSnapshot == Volatile.Read(ref _treeStructureVersion)
+                            && sessionVersionSnapshot == _searchSession.CurrentStructureVersion
+                            && ReferenceEquals(rootsSnapshot, _rootNodesSource)
+                            && rootsSnapshot.Count == _rootNodesSource.Count
+                            && string.Equals(trimmedQuery, _searchQuery.Trim(), StringComparison.Ordinal);
+                        if (!stillCurrent)
+                        {
+                            _wasLastSearchSuperseded = true;
+                        }
+                    }
+
+                    if (!stillCurrent)
+                    {
+                        return null;
+                    }
+
+                    if (hydratedNode != null)
+                    {
+                        _dispatchToUi(() =>
+                        {
+                            var matchTotal = 0;
+                            var matchDisplayIndex = 0;
+                            lock (_stateLock)
+                            {
+                                if (_disposed || navGeneration != _matchNavigationGeneration)
+                                {
+                                    return;
+                                }
+
+                                var currentArr = _appliedMatches;
+                                if (currentArr != null)
+                                {
+                                    if (capturedTargetIndex >= 0
+                                        && capturedTargetIndex < currentArr.Length
+                                        && (ReferenceEquals(currentArr[capturedTargetIndex], selectedMatch)
+                                            || ReferenceEquals(currentArr[capturedTargetIndex], hydratedNode)))
+                                    {
+                                        if (!ReferenceEquals(currentArr[capturedTargetIndex], hydratedNode))
+                                        {
+                                            var cloned = (GameObjectNode[])currentArr.Clone();
+                                            cloned[capturedTargetIndex] = hydratedNode;
+                                            _appliedMatches = cloned;
+                                            _searchSession.UpdateCachedMatches(currentArr, cloned);
+                                        }
+
+                                        matchDisplayIndex = capturedTargetIndex + 1;
+                                    }
+                                    else
+                                    {
+                                        for (var i = 0; i < currentArr.Length; i++)
+                                        {
+                                            if (ReferenceEquals(currentArr[i], selectedMatch)
+                                                || ReferenceEquals(currentArr[i], hydratedNode))
+                                            {
+                                                if (!ReferenceEquals(currentArr[i], hydratedNode))
+                                                {
+                                                    var cloned = (GameObjectNode[])currentArr.Clone();
+                                                    cloned[i] = hydratedNode;
+                                                    _appliedMatches = cloned;
+                                                    _searchSession.UpdateCachedMatches(currentArr, cloned);
+                                                }
+
+                                                matchDisplayIndex = i + 1;
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    matchTotal = _appliedMatches!.Length;
+                                }
+                            }
+
+                            _suppressVisibleRebuild = true;
+                            try
+                            {
+                                hydratedNode.ExpandAncestors();
+                            }
+                            finally
+                            {
+                                _suppressVisibleRebuild = false;
+                            }
+
+                            RebuildVisibleNodesInternal();
+                            CurrentMatchNode = hydratedNode;
+                            SelectedNode = hydratedNode;
+                            if (matchDisplayIndex > 0)
+                            {
+                                CurrentMatchIndex = matchDisplayIndex;
+                                SearchStatusText = $"Scene hierarchy match {matchDisplayIndex}/{matchTotal}: {hydratedNode.Name} ({pendingNonResident.SceneRoot.Name})";
+                            }
+                            else
+                            {
+                                SearchStatusText = $"Scene hierarchy match: {hydratedNode.Name} ({pendingNonResident.SceneRoot.Name})";
+                            }
+                        });
+
+                        return hydratedNode;
+                    }
+
+                    // Keep SQLite-backed matches metadata-only when cached hierarchy load fails or misses.
+                    return selectedMatch;
+                }
+
+                NonResidentMatchSelectedHandler?.Invoke(selectedMatch, pendingNonResident);
+            }
 
             return selectedMatch;
         }
@@ -3064,6 +3486,9 @@ namespace AssetStudio.Avalonia.ViewModels
             ShowContainerAssetInListHandlerAsync = null;
             CopyContainerPathHandlerAsync = null;
             ExportContainerAssetHandlerAsync = null;
+            NonResidentSceneSearchResolver = null;
+            ResolveNonResidentMatchForSelectionAsync = null;
+            NonResidentMatchSelectedHandler = null;
         }
 
         private Task ExecuteRefreshAsync()
@@ -3164,6 +3589,7 @@ namespace AssetStudio.Avalonia.ViewModels
             bool shouldDisposeSearchSession;
             CancellationTokenSource? canceledMat;
             CancellationTokenSource? canceledExpand;
+            CancellationTokenSource? canceledHydration;
             lock (_stateLock)
             {
                 if (_disposed)
@@ -3177,15 +3603,44 @@ namespace AssetStudio.Avalonia.ViewModels
                 _containerMaterializationCts = null;
                 _containerMaterializationGeneration++;
                 canceledExpand = DetachSubtreeExpandCtsLocked();
+                canceledHydration = DetachMatchHydrationCtsLocked();
                 shouldDisposeSearchSession = _ownsSearchSession;
             }
 
             CancelAndDisposeCts(canceledMat);
             CancelAndDisposeCts(canceledExpand);
+            CancelCtsOnly(canceledHydration);
+            ResolveNonResidentMatchForSelectionAsync = null;
+            NonResidentMatchSelectedHandler = null;
+            NonResidentSceneSearchResolver = null;
 
             if (shouldDisposeSearchSession)
             {
                 _searchSession.Dispose();
+            }
+        }
+
+        private CancellationTokenSource? DetachMatchHydrationCtsLocked()
+        {
+            var previous = _matchHydrationCts;
+            _matchHydrationCts = null;
+            _matchNavigationGeneration++;
+            return previous;
+        }
+
+        private static void CancelCtsOnly(CancellationTokenSource? cts)
+        {
+            if (cts == null)
+            {
+                return;
+            }
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
 
@@ -3263,6 +3718,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void InvalidateSearchStateLocked(bool clearStatus)
         {
+            CancelCtsOnly(DetachMatchHydrationCtsLocked());
             _searchSession.Invalidate();
             _appliedMatches = null;
             _activeOrCachedQuery = null;

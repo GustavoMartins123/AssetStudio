@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -88,7 +89,18 @@ namespace AssetStudio.Avalonia.Services.Workspace
 
     internal sealed class AssetNavigationCoordinator : IDisposable
     {
+        private static readonly FrozenSet<ClassIDType> GameObjectTypeFilter = new[] { ClassIDType.GameObject }.ToFrozenSet();
         private readonly IAssetNavigationHost _host;
+        private readonly object _searchCacheSignatureLock = new();
+        private string? _cachedSearchCacheFolder;
+        private ProjectScanResult? _cachedSearchScanResult;
+        private int _cachedSearchScanFileCount = -1;
+        private long _cachedSearchSessionId = -1;
+        private int _cachedSearchIndexCount = -1;
+        private string? _cachedSearchFolderSignature;
+        private readonly Func<GameObjectNode, string, CancellationToken, IReadOnlyList<NonResidentSceneSearchMatch>> _nonResidentSceneSearchResolver;
+        private readonly Func<NonResidentSceneSearchMatch, CancellationToken, Task<GameObjectNode?>> _resolveNonResidentMatchForSelectionAsync;
+        private readonly Action<GameObjectNode, NonResidentSceneSearchMatch> _nonResidentMatchSelectedHandler;
         private readonly IUiDispatcher _uiDispatcher;
         private readonly HydratedLazySceneLru _hydratedLazySceneLru;
         private readonly SemaphoreSlim _lazySceneLoadGate = new(1, 1);
@@ -115,6 +127,12 @@ namespace AssetStudio.Avalonia.Services.Workspace
             _host = host ?? throw new ArgumentNullException(nameof(host));
             _hydratedLazySceneLru = hydratedLazySceneLru ?? new HydratedLazySceneLru(HydratedLazySceneLru.DefaultMaxHydratedScenes);
             _uiDispatcher = uiDispatcher ?? ImmediateUiDispatcher.Instance;
+            _nonResidentSceneSearchResolver = ResolveNonResidentSceneSearchMatches;
+            _resolveNonResidentMatchForSelectionAsync = HydrateLightweightCachedSceneForMatchAsync;
+            _nonResidentMatchSelectedHandler = HandleNonResidentMatchSelected;
+            _host.SceneHierarchy.NonResidentSceneSearchResolver = _nonResidentSceneSearchResolver;
+            _host.SceneHierarchy.ResolveNonResidentMatchForSelectionAsync = _resolveNonResidentMatchForSelectionAsync;
+            _host.SceneHierarchy.NonResidentMatchSelectedHandler = _nonResidentMatchSelectedHandler;
         }
 
         internal HydratedLazySceneLru HydratedLazySceneLru => _hydratedLazySceneLru;
@@ -182,6 +200,15 @@ namespace AssetStudio.Avalonia.Services.Workspace
             _lazySceneHierarchyPendingRefresh = false;
             _lazySceneHierarchyLoadedSessionId = -1;
             _lazySceneHierarchyFullScanIndexCount = -1;
+            lock (_searchCacheSignatureLock)
+            {
+                _cachedSearchCacheFolder = null;
+                _cachedSearchScanResult = null;
+                _cachedSearchScanFileCount = -1;
+                _cachedSearchSessionId = -1;
+                _cachedSearchIndexCount = -1;
+                _cachedSearchFolderSignature = null;
+            }
             _hydratedLazySceneLru.Clear();
             Interlocked.Increment(ref _containerPreviewRequestId);
         }
@@ -191,6 +218,19 @@ namespace AssetStudio.Avalonia.Services.Workspace
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
                 return;
+            }
+
+            if (ReferenceEquals(_host.SceneHierarchy.NonResidentSceneSearchResolver, _nonResidentSceneSearchResolver))
+            {
+                _host.SceneHierarchy.NonResidentSceneSearchResolver = null;
+            }
+            if (ReferenceEquals(_host.SceneHierarchy.ResolveNonResidentMatchForSelectionAsync, _resolveNonResidentMatchForSelectionAsync))
+            {
+                _host.SceneHierarchy.ResolveNonResidentMatchForSelectionAsync = null;
+            }
+            if (ReferenceEquals(_host.SceneHierarchy.NonResidentMatchSelectedHandler, _nonResidentMatchSelectedHandler))
+            {
+                _host.SceneHierarchy.NonResidentMatchSelectedHandler = null;
             }
 
             CancelLazySceneHierarchyOperations();
@@ -1250,9 +1290,14 @@ namespace AssetStudio.Avalonia.Services.Workspace
 
                     _uiDispatcher.Post(() =>
                     {
+                        var isSelectedTreeNode = ReferenceEquals(_host.SelectedSceneTreeNode, node);
+                        var isSelectedNonResidentMatch =
+                            ReferenceEquals(_host.SceneHierarchy.SelectedNode, node)
+                            && ReferenceEquals(_host.SceneHierarchy.CurrentMatchNode, node)
+                            && !_host.SceneHierarchy.ContainsVisibleNode(node);
                         if (_host.IsClosingOrClosed
                             || !_host.PreviewSession.IsGameObjectInspectorRequestCurrent(requestId, token)
-                            || !ReferenceEquals(_host.SelectedSceneTreeNode, node))
+                            || (!isSelectedTreeNode && !isSelectedNonResidentMatch))
                         {
                             return;
                         }
@@ -1358,6 +1403,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
             for (int i = 0; i < evicted.Count; i++)
             {
                 var entry = evicted[i];
+                _host.SceneHierarchy.PrepareLazySceneDehydration(entry.SceneRoot);
                 var allFiles = CollectLoadedSerializedFilesForDescriptor(entry.SceneRoot.LazyScene, entry.AssociatedFiles);
                 enrichedEvicted.Add(new HydratedLazySceneLru.EvictedLazyScene(entry.SceneRoot, allFiles));
             }
@@ -1377,7 +1423,383 @@ namespace AssetStudio.Avalonia.Services.Workspace
                 _host.AssetsManager,
                 filesHeldByKeptScenes,
                 IsFileProtected,
-                onNodeDehydrated: root => _host.SceneTreeNodes.Remove(root));
+                onNodeDehydrated: root =>
+                {
+                    _host.SceneTreeNodes.Remove(root);
+                    _host.SceneHierarchy.NotifyLazySceneDehydrated(root);
+                });
+        }
+
+        private string? GetCachedSearchFolderSignature(string? cacheFolder)
+        {
+            var scanResult = _host.CurrentScanResult;
+            if (scanResult == null || string.IsNullOrWhiteSpace(cacheFolder) || !Directory.Exists(cacheFolder))
+            {
+                return null;
+            }
+
+            var scanFileCount = scanResult.Files.Count;
+            var sessionId = _host.LazyIndexingSessionId;
+            var indexCount = _host.AssetsManager.ProjectIndex.Count;
+            lock (_searchCacheSignatureLock)
+            {
+                if (ReferenceEquals(_cachedSearchScanResult, scanResult)
+                    && string.Equals(_cachedSearchCacheFolder, cacheFolder, StringComparison.OrdinalIgnoreCase)
+                    && _cachedSearchScanFileCount == scanFileCount
+                    && _cachedSearchSessionId == sessionId
+                    && _cachedSearchIndexCount == indexCount
+                    && _cachedSearchFolderSignature != null)
+                {
+                    return _cachedSearchFolderSignature;
+                }
+
+                var sig = _host.SqliteCache.GetFolderSignature(scanResult);
+                _cachedSearchCacheFolder = cacheFolder;
+                _cachedSearchScanResult = scanResult;
+                _cachedSearchScanFileCount = scanFileCount;
+                _cachedSearchSessionId = sessionId;
+                _cachedSearchIndexCount = indexCount;
+                _cachedSearchFolderSignature = sig;
+                return sig;
+            }
+        }
+
+        private IReadOnlyList<NonResidentSceneSearchMatch> ResolveNonResidentSceneSearchMatches(
+            GameObjectNode sceneRoot,
+            string query,
+            CancellationToken cancellationToken)
+        {
+            if (_host.IsClosingOrClosed
+                || _host.IsReturningToProjectManager
+                || !_host.AssetsManager.LazyLoading
+                || sceneRoot?.LazyScene == null
+                || string.IsNullOrWhiteSpace(query))
+            {
+                return Array.Empty<NonResidentSceneSearchMatch>();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var descriptor = sceneRoot.LazyScene;
+            var cacheFolder = _host.GetCurrentCacheFolderPath();
+            var cacheSignature = GetCachedSearchFolderSignature(cacheFolder);
+            if (!string.IsNullOrWhiteSpace(cacheFolder) && !string.IsNullOrWhiteSpace(cacheSignature))
+            {
+                var sceneCacheKey = SQLiteProjectIndexCache.BuildSceneCacheKey(descriptor);
+                if (_host.SqliteCache.TryLoadCachedSceneHierarchy(cacheFolder, cacheSignature, sceneCacheKey, out var cached)
+                    && cached != null
+                    && cached.RootChildren.Count > 0)
+                {
+                    return SceneTreeSearch.FindMatchesInCachedHierarchy(sceneRoot, cached.RootChildren, query, cancellationToken);
+                }
+            }
+
+            // Fallback to persistent AssetList / ProjectIndex metadata without bundle I/O or GPU loading.
+            var arena = _host.AssetsManager.ProjectIndex.Arena;
+            if (arena.Count == 0)
+            {
+                return Array.Empty<NonResidentSceneSearchMatch>();
+            }
+
+            var candidateFiles = new List<string>(1 + (descriptor.CompanionStageFiles?.Count ?? 0));
+            var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(descriptor.SerializedFileName) && seenFiles.Add(descriptor.SerializedFileName))
+            {
+                candidateFiles.Add(descriptor.SerializedFileName);
+            }
+            if (descriptor.CompanionStageFiles != null)
+            {
+                for (var i = 0; i < descriptor.CompanionStageFiles.Count; i++)
+                {
+                    var compName = descriptor.CompanionStageFiles[i].SerializedFileName;
+                    if (!string.IsNullOrWhiteSpace(compName) && seenFiles.Add(compName))
+                    {
+                        candidateFiles.Add(compName);
+                    }
+                }
+            }
+
+            if (candidateFiles.Count == 0)
+            {
+                return Array.Empty<NonResidentSceneSearchMatch>();
+            }
+
+            var sceneName = sceneRoot.Name ?? string.Empty;
+            List<NonResidentSceneSearchMatch>? matches = null;
+            var seenPathIds = new HashSet<(string FileName, long PathId)>(SceneNodeKeyComparer.Instance);
+            for (var f = 0; f < candidateFiles.Count; f++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var sfName = candidateFiles[f];
+                var indices = arena.GetIndicesForFile(sfName, GameObjectTypeFilter, int.MaxValue);
+                for (var i = 0; i < indices.Length; i++)
+                {
+                    if ((i & 1023) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    var idx = indices[i];
+                    var name = arena.GetName(idx);
+                    if (string.IsNullOrEmpty(name) || !name.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var pathId = arena.GetPathId(idx);
+                    var resolvedFileName = arena.GetSerializedFileName(idx);
+                    if (!seenPathIds.Add((resolvedFileName, pathId)))
+                    {
+                        continue;
+                    }
+
+                    var detached = new GameObjectNode
+                    {
+                        Name = name,
+                        Subtitle = $"[{sceneName} • index]",
+                        LazyScene = descriptor,
+                        CachedGameObjectPathId = pathId,
+                        CachedSerializedFileName = resolvedFileName
+                    };
+
+                    matches ??= new List<NonResidentSceneSearchMatch>();
+                    matches.Add(new NonResidentSceneSearchMatch(
+                        sceneRoot,
+                        detached,
+                        string.IsNullOrEmpty(sceneName) ? name : $"{sceneName}/{name}",
+                        FromSqliteCache: false));
+                }
+            }
+
+            return matches ?? (IReadOnlyList<NonResidentSceneSearchMatch>)Array.Empty<NonResidentSceneSearchMatch>();
+        }
+
+        private async Task<GameObjectNode?> HydrateLightweightCachedSceneForMatchAsync(
+            NonResidentSceneSearchMatch match,
+            CancellationToken cancellationToken)
+        {
+            if (_host.IsClosingOrClosed
+                || _host.IsReturningToProjectManager
+                || match?.SceneRoot?.LazyScene == null
+                || match.MatchNode == null)
+            {
+                return null;
+            }
+
+            var sceneRoot = match.SceneRoot;
+            var descriptor = sceneRoot.LazyScene;
+            var targetPathId = match.MatchNode.GameObject?.m_PathID ?? match.MatchNode.CachedGameObjectPathId;
+            var targetFileName = match.MatchNode.GameObject?.assetsFile?.fileName
+                ?? match.MatchNode.CachedSerializedFileName
+                ?? descriptor.SerializedFileName
+                ?? string.Empty;
+
+            if (!SceneTreeSearch.IsNonResidentLazySceneRoot(sceneRoot))
+            {
+                return FindLiveNodeInSubtree(sceneRoot, targetFileName, targetPathId, match.MatchNode.Name);
+            }
+
+            var cacheFolder = _host.GetCurrentCacheFolderPath();
+            var cacheSignature = GetCachedSearchFolderSignature(cacheFolder);
+            if (string.IsNullOrWhiteSpace(cacheFolder) || string.IsNullOrWhiteSpace(cacheSignature))
+            {
+                return null;
+            }
+
+            var sessionId = _host.LazyIndexingSessionId;
+            var sceneCacheKey = SQLiteProjectIndexCache.BuildSceneCacheKey(descriptor);
+            var cached = await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return _host.SqliteCache.TryLoadCachedSceneHierarchy(cacheFolder, cacheSignature, sceneCacheKey, out var data)
+                    ? data
+                    : null;
+            }, cancellationToken).ConfigureAwait(false);
+
+            if (cached == null || cached.RootChildren.Count == 0 || cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            GameObjectNode? resolvedNode = null;
+            await _uiDispatcher.InvokeAsync(() =>
+            {
+                if (_host.IsClosingOrClosed
+                    || _host.IsReturningToProjectManager
+                    || sessionId != _host.LazyIndexingSessionId
+                    || cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (!SceneTreeSearch.IsNonResidentLazySceneRoot(sceneRoot))
+                {
+                    resolvedNode = FindLiveNodeInSubtree(sceneRoot, targetFileName, targetPathId, match.MatchNode.Name);
+                    return;
+                }
+
+                using (_host.SceneHierarchy.SuppressSearchInvalidationScope())
+                {
+                    sceneRoot.ReplaceChildren(cached.RootChildren);
+                    sceneRoot.IsSceneLoading = false;
+                    sceneRoot.IsSceneLoaded = true;
+
+                    var goLabel = cached.TotalGameObjects == 1 ? "object" : "objects";
+                    var rendLabel = cached.RendererCount == 1 ? "renderer" : "renderers";
+                    var companionPart = cached.CompanionAttachmentCount > 0
+                        ? string.Create(CultureInfo.InvariantCulture, $" +{cached.CompanionAttachmentCount:N0} preset(s)")
+                        : string.Empty;
+                    sceneRoot.Subtitle = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"({cached.TotalGameObjects:N0} {goLabel}, {cached.RendererCount:N0} {rendLabel}{companionPart} [cached])");
+
+                    if (!_host.SceneTreeNodes.Contains(sceneRoot))
+                    {
+                        _host.SceneTreeNodes.Add(sceneRoot);
+                    }
+
+                    var liveNodesByKey = BuildLiveNodeKeyMap(cached.RootChildren, descriptor.SerializedFileName);
+                    _host.SceneHierarchy.RemapMatchesForHydratedScene(sceneRoot, liveNodesByKey);
+
+                    if (targetPathId != 0 && liveNodesByKey.TryGetValue((targetFileName, targetPathId), out var exactMatch))
+                    {
+                        resolvedNode = exactMatch;
+                    }
+                    else
+                    {
+                        resolvedNode = FindLiveNodeInSubtree(sceneRoot, targetFileName, targetPathId, match.MatchNode.Name);
+                    }
+
+                    TrackAndEnforceHydratedLazySceneCap(sceneRoot, Array.Empty<SerializedFile>());
+                }
+
+                _host.SceneHierarchy.NotifySceneNodeStateChanged();
+            });
+
+            return resolvedNode;
+        }
+
+        private void HandleNonResidentMatchSelected(GameObjectNode matchNode, NonResidentSceneSearchMatch info)
+        {
+            if (_host.IsClosingOrClosed || matchNode == null || info?.SceneRoot == null)
+            {
+                return;
+            }
+
+            if (!_host.EnablePreviewOption)
+            {
+                _host.OnWorkspaceTabsSceneHierarchyNodeSelected(matchNode);
+                return;
+            }
+
+            _host.InspectSceneHierarchyNode(matchNode, updateWorkspaceTab: true);
+        }
+
+        private static Dictionary<(string FileName, long PathId), GameObjectNode> BuildLiveNodeKeyMap(
+            IReadOnlyList<GameObjectNode> roots,
+            string? defaultFileName)
+        {
+            var map = new Dictionary<(string FileName, long PathId), GameObjectNode>(SceneNodeKeyComparer.Instance);
+            var stack = new Stack<GameObjectNode>(Math.Min(roots.Count, 256));
+            for (var r = roots.Count - 1; r >= 0; r--)
+            {
+                if (roots[r] != null && !roots[r].IsPlaceholder)
+                {
+                    stack.Push(roots[r]);
+                }
+            }
+
+            while (stack.Count > 0)
+            {
+                var node = stack.Pop();
+                var pathId = node.GameObject?.m_PathID ?? node.CachedGameObjectPathId;
+                if (pathId != 0)
+                {
+                    var fileName = node.GameObject?.assetsFile?.fileName
+                        ?? node.CachedSerializedFileName
+                        ?? defaultFileName
+                        ?? string.Empty;
+                    map.TryAdd((fileName, pathId), node);
+                }
+
+                var children = node.Children;
+                for (var i = children.Count - 1; i >= 0; i--)
+                {
+                    var child = children[i];
+                    if (child != null && !child.IsPlaceholder)
+                    {
+                        stack.Push(child);
+                    }
+                }
+            }
+
+            return map;
+        }
+
+        private static GameObjectNode? FindLiveNodeInSubtree(
+            GameObjectNode sceneRoot,
+            string targetFileName,
+            long targetPathId,
+            string? targetName)
+        {
+            GameObjectNode? nameFallback = null;
+            var stack = new Stack<GameObjectNode>();
+            var children = sceneRoot.Children;
+            for (var i = children.Count - 1; i >= 0; i--)
+            {
+                var child = children[i];
+                if (child != null && !child.IsPlaceholder)
+                {
+                    stack.Push(child);
+                }
+            }
+
+            while (stack.Count > 0)
+            {
+                var node = stack.Pop();
+                var pathId = node.GameObject?.m_PathID ?? node.CachedGameObjectPathId;
+                var fileName = node.GameObject?.assetsFile?.fileName
+                    ?? node.CachedSerializedFileName
+                    ?? sceneRoot.LazyScene?.SerializedFileName
+                    ?? string.Empty;
+
+                if (targetPathId != 0
+                    && pathId == targetPathId
+                    && (string.IsNullOrEmpty(targetFileName)
+                        || string.Equals(fileName, targetFileName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return node;
+                }
+
+                if (nameFallback == null
+                    && !string.IsNullOrEmpty(targetName)
+                    && string.Equals(node.Name, targetName, StringComparison.Ordinal))
+                {
+                    nameFallback = node;
+                }
+
+                var nodeChildren = node.Children;
+                for (var i = nodeChildren.Count - 1; i >= 0; i--)
+                {
+                    var child = nodeChildren[i];
+                    if (child != null && !child.IsPlaceholder)
+                    {
+                        stack.Push(child);
+                    }
+                }
+            }
+
+            return nameFallback;
+        }
+
+        private sealed class SceneNodeKeyComparer : IEqualityComparer<(string FileName, long PathId)>
+        {
+            public static readonly SceneNodeKeyComparer Instance = new();
+
+            public bool Equals((string FileName, long PathId) x, (string FileName, long PathId) y) =>
+                x.PathId == y.PathId && string.Equals(x.FileName, y.FileName, StringComparison.OrdinalIgnoreCase);
+
+            public int GetHashCode((string FileName, long PathId) obj) =>
+                HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FileName ?? string.Empty), obj.PathId);
         }
 
         private GameObjectNode? GetSelectedSceneRootForProtection()

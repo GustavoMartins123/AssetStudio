@@ -28,6 +28,10 @@ namespace AssetStudio.Avalonia.Services
         public IReadOnlyList<ContainerTreeNode> RootNodes { get; init; } = Array.Empty<ContainerTreeNode>();
         public int TotalMatchedAssets { get; init; }
         public int DisplayedMatchedAssets { get; init; }
+        public int StartIndex { get; init; }
+        public int PageMatchedAssets { get; init; }
+        public int NextStartIndex => StartIndex + PageMatchedAssets;
+        public bool HasMoreMatches => NextStartIndex < TotalMatchedAssets;
         public bool WasTruncated => TotalMatchedAssets > DisplayedMatchedAssets;
     }
 
@@ -2130,12 +2134,77 @@ namespace AssetStudio.Avalonia.Services
                 {
                     RootNodes = CreateRootNodes(),
                     TotalMatchedAssets = TotalAssetCount,
-                    DisplayedMatchedAssets = TotalAssetCount
+                    DisplayedMatchedAssets = TotalAssetCount,
+                    StartIndex = 0,
+                    PageMatchedAssets = TotalAssetCount
                 };
             }
 
-            var cap = Math.Max(1, maxLeafMatches);
-            var matchedEntryIndices = new List<int>(Math.Min(cap, 256));
+            var clampedMax = Math.Max(1, maxLeafMatches);
+            return SearchPage(needle, startIndex: 0, pageSize: clampedMax, cancellationToken);
+        }
+
+        public ContainerSearchResult SearchPage(
+            string? query,
+            int startIndex,
+            int pageSize = SceneHierarchyBuilderService.DefaultContainerSearchCap,
+            CancellationToken cancellationToken = default)
+        {
+            var needle = query?.Trim() ?? string.Empty;
+            var safeStart = Math.Max(0, startIndex);
+            var unbounded = pageSize <= 0;
+            var effectivePageSize = unbounded ? int.MaxValue : pageSize;
+
+            if (needle.Length == 0)
+            {
+                if (safeStart == 0 && (unbounded || effectivePageSize >= TotalAssetCount))
+                {
+                    return new ContainerSearchResult
+                    {
+                        RootNodes = CreateRootNodes(),
+                        TotalMatchedAssets = TotalAssetCount,
+                        DisplayedMatchedAssets = TotalAssetCount,
+                        StartIndex = 0,
+                        PageMatchedAssets = TotalAssetCount
+                    };
+                }
+
+                var sliceCount = safeStart >= _sourceIndices.Length
+                    ? 0
+                    : Math.Min(effectivePageSize, _sourceIndices.Length - safeStart);
+                if (sliceCount == 0)
+                {
+                    return new ContainerSearchResult
+                    {
+                        RootNodes = Array.Empty<ContainerTreeNode>(),
+                        TotalMatchedAssets = TotalAssetCount,
+                        DisplayedMatchedAssets = TotalAssetCount,
+                        StartIndex = Math.Min(safeStart, TotalAssetCount),
+                        PageMatchedAssets = 0
+                    };
+                }
+
+                var sliceIndices = new List<int>(Math.Min(sliceCount, 1024));
+                for (var e = safeStart; e < safeStart + sliceCount; e++)
+                {
+                    if ((e & 4095) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    sliceIndices.Add(e);
+                }
+
+                return new ContainerSearchResult
+                {
+                    RootNodes = BuildMaterializedTreeForSubset(sliceIndices, autoExpand: sliceIndices.Count <= 200),
+                    TotalMatchedAssets = TotalAssetCount,
+                    DisplayedMatchedAssets = safeStart + sliceIndices.Count,
+                    StartIndex = safeStart,
+                    PageMatchedAssets = sliceIndices.Count
+                };
+            }
+
+            var matchedEntryIndices = new List<int>(unbounded ? 256 : Math.Min(effectivePageSize, 256));
             var totalMatched = 0;
 
             for (var e = 0; e < _sourceIndices.Length; e++)
@@ -2150,20 +2219,23 @@ namespace AssetStudio.Avalonia.Services
                     continue;
                 }
 
-                totalMatched++;
-                if (matchedEntryIndices.Count < cap)
+                if (totalMatched >= safeStart && matchedEntryIndices.Count < effectivePageSize)
                 {
                     matchedEntryIndices.Add(e);
                 }
+
+                totalMatched++;
             }
 
-            if (matchedEntryIndices.Count == 0)
+            if (totalMatched == 0 || matchedEntryIndices.Count == 0)
             {
                 return new ContainerSearchResult
                 {
                     RootNodes = Array.Empty<ContainerTreeNode>(),
-                    TotalMatchedAssets = 0,
-                    DisplayedMatchedAssets = 0
+                    TotalMatchedAssets = totalMatched,
+                    DisplayedMatchedAssets = totalMatched == 0 ? 0 : Math.Min(safeStart, totalMatched),
+                    StartIndex = Math.Min(safeStart, totalMatched),
+                    PageMatchedAssets = 0
                 };
             }
 
@@ -2173,8 +2245,29 @@ namespace AssetStudio.Avalonia.Services
             {
                 RootNodes = treeRoots,
                 TotalMatchedAssets = totalMatched,
-                DisplayedMatchedAssets = matchedEntryIndices.Count
+                DisplayedMatchedAssets = safeStart + matchedEntryIndices.Count,
+                StartIndex = safeStart,
+                PageMatchedAssets = matchedEntryIndices.Count
             };
+        }
+
+        public IEnumerable<int> EnumerateMatchingEntryIndices(
+            string? query,
+            CancellationToken cancellationToken = default)
+        {
+            var needle = query?.Trim() ?? string.Empty;
+            for (var e = 0; e < _sourceIndices.Length; e++)
+            {
+                if ((e & 4095) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                if (needle.Length == 0 || EntryMatchesQuery(e, needle))
+                {
+                    yield return e;
+                }
+            }
         }
 
         private List<ContainerTreeNode> BuildChildrenForEntries(
