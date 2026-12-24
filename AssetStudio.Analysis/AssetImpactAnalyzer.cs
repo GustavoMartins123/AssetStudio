@@ -1,3 +1,5 @@
+#nullable enable
+
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -5,6 +7,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AssetStudio.Indexing.Graph;
 
 namespace AssetStudio.Analysis;
 
@@ -137,6 +140,35 @@ public sealed class AssetImpactReport
 
 public static class AssetImpactAnalyzer
 {
+    private readonly record struct WarningDedupeKey(
+        ImpactWarningKind Kind,
+        int SourceNodeId,
+        int TargetNodeId,
+        int LabelId,
+        int LabelSlotIndex,
+        int ExternalNameId,
+        int ReasonCode,
+        bool IsClosureWarning);
+
+    private readonly record struct HeuristicDedupeKey(
+        int SourceNodeId,
+        int TargetNodeId,
+        int LabelId,
+        int LabelSlotIndex);
+
+    private sealed class SharedImpactComputation
+    {
+        public List<ScopedAssetKey> OrderedTargets { get; init; } = new();
+        public List<AssetGraphNode> TargetNodes { get; init; } = new();
+        public List<AssetGraphNode> ProvenDirectConsumers { get; init; } = new();
+        public List<AssetGraphNode> ProvenTransitiveConsumers { get; init; } = new();
+        public List<AssetDependencyEdge> HeuristicAssociations { get; init; } = new();
+        public List<string> AffectedExternalFiles { get; init; } = new();
+        public List<string> DirectRewriteFiles { get; init; } = new();
+        public List<AssetImpactWarning> BaseWarnings { get; init; } = new();
+        public List<AssetGraphNode> SelectiveExportClosure { get; init; } = new();
+    }
+
     public static AssetImpactReport Analyze(
         AssetDependencyGraph graph,
         ScopedAssetKey target,
@@ -153,290 +185,430 @@ public static class AssetImpactAnalyzer
         ArgumentNullException.ThrowIfNull(graph);
         ArgumentNullException.ThrowIfNull(targets);
 
-        var orderedTargets = targets.Distinct().OrderBy(static k => k).ToList();
-        var targetSet = new HashSet<ScopedAssetKey>(orderedTargets);
+        var shared = ComputeShared(graph, targets);
+        return BuildReportFromShared(shared, operation);
+    }
 
-        var targetNodes = new List<AssetGraphNode>(orderedTargets.Count);
-        var targetFileScopes = new HashSet<string>(ScopedAssetKey.ScopeComparer);
-        var warnings = new List<AssetImpactWarning>();
-        var seenWarnings = new HashSet<string>(StringComparer.Ordinal);
+    internal static void AnalyzeModifyAndRemove(
+        AssetDependencyGraph graph,
+        ScopedAssetKey target,
+        out AssetImpactReport modifyReport,
+        out AssetImpactReport removeReport)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
 
-        void AddWarning(AssetImpactWarning warning)
+        var shared = ComputeShared(graph, new[] { target });
+        modifyReport = BuildReportFromShared(shared, ImpactOperationKind.Modify);
+        removeReport = BuildReportFromShared(shared, ImpactOperationKind.Remove);
+    }
+
+    private static AssetImpactReport BuildReportFromShared(SharedImpactComputation shared, ImpactOperationKind operation)
+    {
+        var warnings = shared.BaseWarnings;
+        List<AssetImpactWarning>? operationWarnings = null;
+
+        void AddOperationWarning(AssetImpactWarning warning)
         {
-            string dedupeKey = $"{warning.Kind}|{warning.Source?.FormattedKey}|{warning.Target?.FormattedKey}|{warning.RelationLabel}|{warning.ExternalFileName}|{warning.Message}";
-            if (seenWarnings.Add(dedupeKey))
+            if (operationWarnings == null)
             {
-                warnings.Add(warning);
+                operationWarnings = new List<AssetImpactWarning>(shared.BaseWarnings.Count + 1);
+                operationWarnings.AddRange(shared.BaseWarnings);
             }
+            operationWarnings.Add(warning);
         }
 
-        for (int i = 0; i < orderedTargets.Count; i++)
-        {
-            var key = orderedTargets[i];
-            if (graph.TryGetNode(key, out var node) && node != null)
-            {
-                targetNodes.Add(node);
-                targetFileScopes.Add(node.Key.FileScopeKey);
-            }
-            else
-            {
-                AddWarning(new AssetImpactWarning
-                {
-                    Kind = ImpactWarningKind.TargetNotFound,
-                    Target = key,
-                    Message = $"Target asset '{key.FormattedKey}' was not found in the dependency graph."
-                });
-            }
-        }
-
-        // 1. Proven direct consumers (strictly IsProven == true; never heuristic, never ambiguous)
-        var provenDirectKeys = new HashSet<ScopedAssetKey>();
-        var directRewriteFileScopes = new HashSet<string>(ScopedAssetKey.ScopeComparer);
-
-        for (int i = 0; i < targetNodes.Count; i++)
-        {
-            var targetKey = targetNodes[i].Key;
-            var incoming = graph.GetIncomingEdgesRaw(targetKey);
-            for (int e = 0; e < incoming.Count; e++)
-            {
-                var edge = incoming[e];
-                if (edge.IsProven && !targetSet.Contains(edge.Source))
-                {
-                    provenDirectKeys.Add(edge.Source);
-                    directRewriteFileScopes.Add(edge.Source.FileScopeKey);
-                }
-            }
-        }
-
-        // 2. Proven transitive consumers (strictly BFS along edge.IsProven == true, cycle-safe)
-        var provenTransitiveKeys = new HashSet<ScopedAssetKey>();
-        var reverseVisited = new HashSet<ScopedAssetKey>(targetSet);
-        var reverseQueue = new Queue<ScopedAssetKey>();
-        for (int i = 0; i < targetNodes.Count; i++)
-        {
-            reverseQueue.Enqueue(targetNodes[i].Key);
-        }
-
-        while (reverseQueue.Count > 0)
-        {
-            var current = reverseQueue.Dequeue();
-            var incoming = graph.GetIncomingEdgesRaw(current);
-            for (int e = 0; e < incoming.Count; e++)
-            {
-                var edge = incoming[e];
-                if (!edge.IsProven)
-                {
-                    continue;
-                }
-
-                if (reverseVisited.Add(edge.Source))
-                {
-                    provenTransitiveKeys.Add(edge.Source);
-                    reverseQueue.Enqueue(edge.Source);
-                }
-            }
-        }
-
-        var provenDirectConsumers = ResolveOrderedNodes(graph, provenDirectKeys);
-        var provenTransitiveConsumers = ResolveOrderedNodes(graph, provenTransitiveKeys);
-
-        // 3. Selective export closure (target nodes + all proven transitive forward dependencies, cycle-safe)
-        var closureKeys = new HashSet<ScopedAssetKey>();
-        var forwardQueue = new Queue<ScopedAssetKey>();
-        for (int i = 0; i < targetNodes.Count; i++)
-        {
-            if (closureKeys.Add(targetNodes[i].Key))
-            {
-                forwardQueue.Enqueue(targetNodes[i].Key);
-            }
-        }
-
-        while (forwardQueue.Count > 0)
-        {
-            var current = forwardQueue.Dequeue();
-            var outgoing = graph.GetOutgoingEdgesRaw(current);
-            for (int e = 0; e < outgoing.Count; e++)
-            {
-                var edge = outgoing[e];
-                if (!edge.IsProven || !edge.Target.HasValue)
-                {
-                    continue;
-                }
-
-                if (closureKeys.Add(edge.Target.Value))
-                {
-                    forwardQueue.Enqueue(edge.Target.Value);
-                }
-            }
-        }
-
-        var selectiveExportClosure = ResolveOrderedNodes(graph, closureKeys);
-
-        // 4. Affected external files (distinct file scopes outside target file scopes containing proven consumers)
-        var affectedExternalFileScopes = new HashSet<string>(ScopedAssetKey.ScopeComparer);
-        for (int i = 0; i < provenTransitiveConsumers.Count; i++)
-        {
-            var scope = provenTransitiveConsumers[i].Key.FileScopeKey;
-            if (!targetFileScopes.Contains(scope))
-            {
-                affectedExternalFileScopes.Add(scope);
-            }
-        }
-
-        // Also include external files required by selective export closure if modifying/replacing/changing identity?
-        // Keep AffectedExternalFiles strictly focused on external files impacted by consumers that require updates.
-        var orderedAffectedExternalFiles = affectedExternalFileScopes
-            .OrderBy(static s => s, ScopedAssetKey.ScopeComparer)
-            .ToList();
-
-        var orderedRewriteFiles = directRewriteFileScopes
-            .OrderBy(static s => s, ScopedAssetKey.ScopeComparer)
-            .ToList();
-
-        // 5. Strictly separate HeuristicMatch associations (never mixed into proven consumers)
-        var impactedScopeKeys = new HashSet<ScopedAssetKey>(targetSet);
-        impactedScopeKeys.UnionWith(provenTransitiveKeys);
-
-        var heuristicAssociations = new List<AssetDependencyEdge>();
-        var seenHeuristics = new HashSet<(ScopedAssetKey Source, ScopedAssetKey? Target, string Relation)>();
-
-        foreach (var key in impactedScopeKeys)
-        {
-            var incoming = graph.GetIncomingEdgesRaw(key);
-            for (int e = 0; e < incoming.Count; e++)
-            {
-                var edge = incoming[e];
-                if (edge.EvidenceKind == DependencyEvidenceKind.HeuristicMatch
-                    && seenHeuristics.Add((edge.Source, edge.Target, edge.RelationLabel)))
-                {
-                    heuristicAssociations.Add(edge);
-                }
-            }
-        }
-
-        for (int i = 0; i < targetNodes.Count; i++)
-        {
-            var outgoing = graph.GetOutgoingEdgesRaw(targetNodes[i].Key);
-            for (int e = 0; e < outgoing.Count; e++)
-            {
-                var edge = outgoing[e];
-                if (edge.EvidenceKind == DependencyEvidenceKind.HeuristicMatch
-                    && seenHeuristics.Add((edge.Source, edge.Target, edge.RelationLabel)))
-                {
-                    heuristicAssociations.Add(edge);
-                }
-            }
-        }
-
-        heuristicAssociations.Sort(static (a, b) =>
-        {
-            int cmp = a.Source.CompareTo(b.Source);
-            if (cmp != 0) return cmp;
-            cmp = string.Compare(a.RelationLabel, b.RelationLabel, StringComparison.Ordinal);
-            if (cmp != 0) return cmp;
-            if (a.Target.HasValue && b.Target.HasValue)
-            {
-                return a.Target.Value.CompareTo(b.Target.Value);
-            }
-            return a.Target.HasValue.CompareTo(b.Target.HasValue);
-        });
-
-        // 6. Ambiguous and broken edge warnings touching targets, consumers, or selective export closure
-        foreach (var key in impactedScopeKeys)
-        {
-            var ambiguousEdges = graph.GetAmbiguousEdgesForCandidate(key);
-            for (int e = 0; e < ambiguousEdges.Count; e++)
-            {
-                var edge = ambiguousEdges[e];
-                AddWarning(new AssetImpactWarning
-                {
-                    Kind = ImpactWarningKind.AmbiguousReference,
-                    Source = edge.Source,
-                    Target = key,
-                    RelationLabel = edge.RelationLabel,
-                    ExternalFileName = edge.ExternalFileName,
-                    CandidateTargets = edge.CandidateTargets,
-                    Message = $"Ambiguous incoming reference from '{edge.Source.FormattedKey}' via '{edge.RelationLabel}' ({edge.ExternalFileName}) has candidate '{key.FormattedKey}'; impact cannot be proven unambiguously."
-                });
-            }
-
-            var incoming = graph.GetIncomingEdgesRaw(key);
-            for (int e = 0; e < incoming.Count; e++)
-            {
-                var edge = incoming[e];
-                if (edge.ResolutionStatus is DependencyResolutionStatus.Incompatible or DependencyResolutionStatus.Circular)
-                {
-                    AddWarning(new AssetImpactWarning
-                    {
-                        Kind = edge.ResolutionStatus == DependencyResolutionStatus.Incompatible
-                            ? ImpactWarningKind.IncompatibleReference
-                            : ImpactWarningKind.CircularReference,
-                        Source = edge.Source,
-                        Target = edge.Target,
-                        RelationLabel = edge.RelationLabel,
-                        ExternalFileName = edge.ExternalFileName,
-                        Message = edge.Reason
-                    });
-                }
-            }
-        }
-
-        foreach (var closureKey in closureKeys)
-        {
-            var outgoing = graph.GetOutgoingEdgesRaw(closureKey);
-            for (int e = 0; e < outgoing.Count; e++)
-            {
-                var edge = outgoing[e];
-                if (edge.ResolutionStatus == DependencyResolutionStatus.Resolved)
-                {
-                    continue;
-                }
-
-                AddWarning(new AssetImpactWarning
-                {
-                    Kind = edge.ResolutionStatus switch
-                    {
-                        DependencyResolutionStatus.Missing => ImpactWarningKind.MissingDependency,
-                        DependencyResolutionStatus.Ambiguous => ImpactWarningKind.AmbiguousReference,
-                        DependencyResolutionStatus.Incompatible => ImpactWarningKind.IncompatibleReference,
-                        DependencyResolutionStatus.Circular => ImpactWarningKind.CircularReference,
-                        _ => ImpactWarningKind.MissingDependency
-                    },
-                    Source = edge.Source,
-                    Target = edge.Target,
-                    RelationLabel = edge.RelationLabel,
-                    ExternalFileName = edge.ExternalFileName,
-                    CandidateTargets = edge.CandidateTargets,
-                    Message = $"Selective export closure node '{edge.Source.FormattedKey}' has {edge.ResolutionStatus} dependency '{edge.RelationLabel}': {edge.Reason}"
-                });
-            }
-        }
-
-        // 7. Operation-specific warnings and actionable guidance
         string guidance = BuildOperationGuidanceAndWarnings(
             operation,
-            targetNodes,
-            provenDirectConsumers,
-            provenTransitiveConsumers,
-            orderedAffectedExternalFiles,
-            orderedRewriteFiles,
-            AddWarning);
+            shared.TargetNodes,
+            shared.ProvenDirectConsumers,
+            shared.ProvenTransitiveConsumers,
+            shared.AffectedExternalFiles,
+            shared.DirectRewriteFiles,
+            AddOperationWarning);
 
         return new AssetImpactReport
         {
             SchemaVersion = AssetImpactReport.CurrentSchemaVersion,
             Operation = operation,
-            Targets = orderedTargets,
-            TargetNodes = targetNodes,
-            ProvenDirectConsumers = provenDirectConsumers,
-            ProvenTransitiveConsumers = provenTransitiveConsumers,
-            HeuristicAssociations = heuristicAssociations,
-            AffectedExternalFiles = orderedAffectedExternalFiles,
-            DirectReferenceFilesRequiringRewrite = orderedRewriteFiles,
-            AmbiguousOrBrokenWarnings = warnings,
-            SelectiveExportClosure = selectiveExportClosure,
+            Targets = shared.OrderedTargets,
+            TargetNodes = shared.TargetNodes,
+            ProvenDirectConsumers = shared.ProvenDirectConsumers,
+            ProvenTransitiveConsumers = shared.ProvenTransitiveConsumers,
+            HeuristicAssociations = shared.HeuristicAssociations,
+            AffectedExternalFiles = shared.AffectedExternalFiles,
+            DirectReferenceFilesRequiringRewrite = shared.DirectRewriteFiles,
+            AmbiguousOrBrokenWarnings = operationWarnings ?? warnings,
+            SelectiveExportClosure = shared.SelectiveExportClosure,
             OperationGuidance = guidance
         };
+    }
+
+    private static SharedImpactComputation ComputeShared(
+        AssetDependencyGraph graph,
+        IEnumerable<ScopedAssetKey> targets)
+    {
+        var orderedTargets = targets.Distinct().OrderBy(static k => k).ToList();
+        var compact = graph.CompactGraph;
+        int nodeCount = compact.NodeCount;
+
+        var targetNodeIdsList = new List<int>(orderedTargets.Count);
+        var targetNodes = new List<AssetGraphNode>(orderedTargets.Count);
+        var targetScopeIds = new HashSet<int>();
+        var warnings = new List<AssetImpactWarning>();
+        var seenWarningKeys = new HashSet<WarningDedupeKey>();
+
+        void AddWarning(in WarningDedupeKey dedupeKey, AssetImpactWarning warning)
+        {
+            if (seenWarningKeys.Add(dedupeKey))
+            {
+                warnings.Add(warning);
+            }
+        }
+
+        PooledBitSet targetBits = default;
+        PooledBitSet directConsumerBits = default;
+        PooledBitSet impactedBits = default;
+
+        try
+        {
+            targetBits = new PooledBitSet(nodeCount);
+            for (int i = 0; i < orderedTargets.Count; i++)
+            {
+                var key = orderedTargets[i];
+                if (graph.TryGetNodeId(key, out int nodeId))
+                {
+                    if (targetBits.TryAdd(nodeId))
+                    {
+                        targetNodeIdsList.Add(nodeId);
+                        targetNodes.Add(graph.MaterializeNode(nodeId));
+                        targetScopeIds.Add(graph.GetNodeScopeId(nodeId));
+                    }
+                }
+                else
+                {
+                    AddWarning(
+                        new WarningDedupeKey(ImpactWarningKind.TargetNotFound, -1, -(i + 1), -1, -1, -1, 0, false),
+                        new AssetImpactWarning
+                        {
+                            Kind = ImpactWarningKind.TargetNotFound,
+                            Target = key,
+                            Message = $"Target asset '{key.FormattedKey}' was not found in the dependency graph."
+                        });
+                }
+            }
+
+            int[] targetNodeIds = targetNodeIdsList.Count == 0 ? Array.Empty<int>() : targetNodeIdsList.ToArray();
+
+            directConsumerBits = new PooledBitSet(nodeCount);
+            var directRewriteScopeIds = new HashSet<int>();
+            for (int i = 0; i < targetNodeIds.Length; i++)
+            {
+                var incoming = compact.GetIncomingEdgeIds(targetNodeIds[i]);
+                for (int e = 0; e < incoming.Length; e++)
+                {
+                    ref readonly CompactEdgeRecord edge = ref compact.GetEdge(incoming[e]);
+                    if (edge.IsProven && !targetBits.Contains(edge.SourceNode))
+                    {
+                        directConsumerBits.TryAdd(edge.SourceNode);
+                        directRewriteScopeIds.Add(graph.GetNodeScopeId(edge.SourceNode));
+                    }
+                }
+            }
+
+            var provenFilter = CompactEdgeFilter.ProvenOnly;
+            var provenTransitiveBitSet = CompactGraphAlgorithms.CollectTransitiveReachableBitSet(
+                compact,
+                targetNodeIds,
+                GraphTraversalDirection.Incoming,
+                in provenFilter,
+                includeStartNodes: false);
+
+            var closureBitSet = CompactGraphAlgorithms.CollectTransitiveReachableBitSet(
+                compact,
+                targetNodeIds,
+                GraphTraversalDirection.Outgoing,
+                in provenFilter,
+                includeStartNodes: true);
+
+            var directNodeIdBuffer = new List<int>(directConsumerBits.Count());
+            directConsumerBits.CopySetBitsTo(directNodeIdBuffer);
+            var provenDirectConsumers = new List<AssetGraphNode>(directNodeIdBuffer.Count);
+            graph.AppendOrderedNodes(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(directNodeIdBuffer), provenDirectConsumers);
+
+            var transitiveNodeIdBuffer = new List<int>(provenTransitiveBitSet.Count);
+            provenTransitiveBitSet.CopySetBitsTo(transitiveNodeIdBuffer);
+            var provenTransitiveConsumers = new List<AssetGraphNode>(transitiveNodeIdBuffer.Count);
+            graph.AppendOrderedNodes(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(transitiveNodeIdBuffer), provenTransitiveConsumers);
+
+            var closureNodeIdBuffer = new List<int>(closureBitSet.Count);
+            closureBitSet.CopySetBitsTo(closureNodeIdBuffer);
+            var selectiveExportClosure = new List<AssetGraphNode>(closureNodeIdBuffer.Count);
+            graph.AppendOrderedNodes(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(closureNodeIdBuffer), selectiveExportClosure);
+
+            var affectedExternalScopeIds = new HashSet<int>();
+            for (int i = 0; i < transitiveNodeIdBuffer.Count; i++)
+            {
+                int scopeId = graph.GetNodeScopeId(transitiveNodeIdBuffer[i]);
+                if (!targetScopeIds.Contains(scopeId))
+                {
+                    affectedExternalScopeIds.Add(scopeId);
+                }
+            }
+
+            var orderedAffectedExternalFiles = ResolveOrderedScopeKeys(graph, affectedExternalScopeIds);
+            var orderedRewriteFiles = ResolveOrderedScopeKeys(graph, directRewriteScopeIds);
+
+            impactedBits = new PooledBitSet(nodeCount);
+            var impactedNodeIdBuffer = new List<int>(targetNodeIds.Length + transitiveNodeIdBuffer.Count);
+            for (int i = 0; i < targetNodeIds.Length; i++)
+            {
+                int id = targetNodeIds[i];
+                if (impactedBits.TryAdd(id))
+                {
+                    impactedNodeIdBuffer.Add(id);
+                }
+            }
+            for (int i = 0; i < transitiveNodeIdBuffer.Count; i++)
+            {
+                int id = transitiveNodeIdBuffer[i];
+                if (impactedBits.TryAdd(id))
+                {
+                    impactedNodeIdBuffer.Add(id);
+                }
+            }
+
+            var heuristicEdgeIds = new List<int>();
+            var seenHeuristics = new HashSet<HeuristicDedupeKey>();
+
+            for (int i = 0; i < impactedNodeIdBuffer.Count; i++)
+            {
+                var incoming = compact.GetIncomingEdgeIds(impactedNodeIdBuffer[i]);
+                for (int e = 0; e < incoming.Length; e++)
+                {
+                    int edgeId = incoming[e];
+                    ref readonly CompactEdgeRecord edge = ref compact.GetEdge(edgeId);
+                    if (edge.IsHeuristic
+                        && seenHeuristics.Add(new HeuristicDedupeKey(edge.SourceNode, edge.TargetNode, edge.LabelId, edge.LabelSlotIndex)))
+                    {
+                        heuristicEdgeIds.Add(edgeId);
+                    }
+                }
+            }
+
+            for (int i = 0; i < targetNodeIds.Length; i++)
+            {
+                var outgoing = compact.GetOutgoingEdgeIds(targetNodeIds[i]);
+                for (int e = 0; e < outgoing.Length; e++)
+                {
+                    int edgeId = outgoing[e];
+                    ref readonly CompactEdgeRecord edge = ref compact.GetEdge(edgeId);
+                    if (edge.IsHeuristic
+                        && seenHeuristics.Add(new HeuristicDedupeKey(edge.SourceNode, edge.TargetNode, edge.LabelId, edge.LabelSlotIndex)))
+                    {
+                        heuristicEdgeIds.Add(edgeId);
+                    }
+                }
+            }
+
+            var heuristicAssociations = new List<AssetDependencyEdge>(heuristicEdgeIds.Count);
+            for (int i = 0; i < heuristicEdgeIds.Count; i++)
+            {
+                heuristicAssociations.Add(graph.MaterializeEdge(heuristicEdgeIds[i]));
+            }
+
+            if (heuristicAssociations.Count > 1)
+            {
+                heuristicAssociations.Sort(static (a, b) =>
+                {
+                    int cmp = a.Source.CompareTo(b.Source);
+                    if (cmp != 0) return cmp;
+                    cmp = string.Compare(a.RelationLabel, b.RelationLabel, StringComparison.Ordinal);
+                    if (cmp != 0) return cmp;
+                    if (a.Target.HasValue && b.Target.HasValue)
+                    {
+                        return a.Target.Value.CompareTo(b.Target.Value);
+                    }
+                    return a.Target.HasValue.CompareTo(b.Target.HasValue);
+                });
+            }
+
+            for (int i = 0; i < impactedNodeIdBuffer.Count; i++)
+            {
+                int nodeId = impactedNodeIdBuffer[i];
+                ScopedAssetKey candidateKey = default;
+                bool hasCandidateKey = false;
+
+                var ambiguousIncoming = compact.GetAmbiguousIncomingEdgeIds(nodeId);
+                for (int e = 0; e < ambiguousIncoming.Length; e++)
+                {
+                    int edgeId = ambiguousIncoming[e];
+                    ref readonly CompactEdgeRecord edge = ref compact.GetEdge(edgeId);
+                    var dedupe = new WarningDedupeKey(
+                        ImpactWarningKind.AmbiguousReference,
+                        edge.SourceNode,
+                        nodeId,
+                        edge.LabelId,
+                        edge.LabelSlotIndex,
+                        graph.GetEdgeExternalNameId(edgeId),
+                        graph.GetEdgeReasonCode(edgeId),
+                        IsClosureWarning: false);
+                    if (!seenWarningKeys.Add(dedupe))
+                    {
+                        continue;
+                    }
+
+                    if (!hasCandidateKey)
+                    {
+                        candidateKey = graph.GetNodeKey(nodeId);
+                        hasCandidateKey = true;
+                    }
+
+                    var srcKey = graph.GetNodeKey(edge.SourceNode);
+                    string rel = graph.FormatEdgeRelationLabel(in edge);
+                    string extFile = graph.FormatEdgeExternalFileName(edgeId);
+                    var candKeys = graph.MaterializeAmbiguousCandidates(edge.AuxIndex);
+
+                    warnings.Add(new AssetImpactWarning
+                    {
+                        Kind = ImpactWarningKind.AmbiguousReference,
+                        Source = srcKey,
+                        Target = candidateKey,
+                        RelationLabel = rel,
+                        ExternalFileName = extFile,
+                        CandidateTargets = candKeys,
+                        Message = $"Ambiguous incoming reference from '{srcKey.FormattedKey}' via '{rel}' ({extFile}) has candidate '{candidateKey.FormattedKey}'; impact cannot be proven unambiguously."
+                    });
+                }
+
+                var incoming = compact.GetIncomingEdgeIds(nodeId);
+                for (int e = 0; e < incoming.Length; e++)
+                {
+                    int edgeId = incoming[e];
+                    ref readonly CompactEdgeRecord edge = ref compact.GetEdge(edgeId);
+                    if (edge.ResolutionStatus is not (CompactResolutionStatus.Incompatible or CompactResolutionStatus.Circular))
+                    {
+                        continue;
+                    }
+
+                    var kind = edge.ResolutionStatus == CompactResolutionStatus.Incompatible
+                        ? ImpactWarningKind.IncompatibleReference
+                        : ImpactWarningKind.CircularReference;
+                    var dedupe = new WarningDedupeKey(
+                        kind,
+                        edge.SourceNode,
+                        edge.TargetNode,
+                        edge.LabelId,
+                        edge.LabelSlotIndex,
+                        graph.GetEdgeExternalNameId(edgeId),
+                        graph.GetEdgeReasonCode(edgeId),
+                        IsClosureWarning: false);
+                    if (!seenWarningKeys.Add(dedupe))
+                    {
+                        continue;
+                    }
+
+                    warnings.Add(new AssetImpactWarning
+                    {
+                        Kind = kind,
+                        Source = graph.GetNodeKey(edge.SourceNode),
+                        Target = edge.TargetNode >= 0 ? graph.GetNodeKey(edge.TargetNode) : null,
+                        RelationLabel = graph.FormatEdgeRelationLabel(in edge),
+                        ExternalFileName = graph.FormatEdgeExternalFileName(edgeId),
+                        Message = graph.FormatEdgeReason(edgeId)
+                    });
+                }
+            }
+
+            for (int i = 0; i < closureNodeIdBuffer.Count; i++)
+            {
+                int nodeId = closureNodeIdBuffer[i];
+                var outgoing = compact.GetOutgoingEdgeIds(nodeId);
+                for (int e = 0; e < outgoing.Length; e++)
+                {
+                    int edgeId = outgoing[e];
+                    ref readonly CompactEdgeRecord edge = ref compact.GetEdge(edgeId);
+                    if (edge.ResolutionStatus == CompactResolutionStatus.Resolved)
+                    {
+                        continue;
+                    }
+
+                    var kind = edge.ResolutionStatus switch
+                    {
+                        CompactResolutionStatus.Missing => ImpactWarningKind.MissingDependency,
+                        CompactResolutionStatus.Ambiguous => ImpactWarningKind.AmbiguousReference,
+                        CompactResolutionStatus.Incompatible => ImpactWarningKind.IncompatibleReference,
+                        CompactResolutionStatus.Circular => ImpactWarningKind.CircularReference,
+                        _ => ImpactWarningKind.MissingDependency
+                    };
+                    var dedupe = new WarningDedupeKey(
+                        kind,
+                        edge.SourceNode,
+                        edge.TargetNode,
+                        edge.LabelId,
+                        edge.LabelSlotIndex,
+                        graph.GetEdgeExternalNameId(edgeId),
+                        graph.GetEdgeReasonCode(edgeId),
+                        IsClosureWarning: true);
+                    if (!seenWarningKeys.Add(dedupe))
+                    {
+                        continue;
+                    }
+
+                    var srcKey = graph.GetNodeKey(edge.SourceNode);
+                    string rel = graph.FormatEdgeRelationLabel(in edge);
+                    string reason = graph.FormatEdgeReason(edgeId);
+                    var candKeys = edge.HasAmbiguousCandidates
+                        ? graph.MaterializeAmbiguousCandidates(edge.AuxIndex)
+                        : Array.Empty<ScopedAssetKey>();
+
+                    warnings.Add(new AssetImpactWarning
+                    {
+                        Kind = kind,
+                        Source = srcKey,
+                        Target = edge.TargetNode >= 0 ? graph.GetNodeKey(edge.TargetNode) : null,
+                        RelationLabel = rel,
+                        ExternalFileName = graph.FormatEdgeExternalFileName(edgeId),
+                        CandidateTargets = candKeys,
+                        Message = $"Selective export closure node '{srcKey.FormattedKey}' has {edge.ResolutionStatus} dependency '{rel}': {reason}"
+                    });
+                }
+            }
+
+            return new SharedImpactComputation
+            {
+                OrderedTargets = orderedTargets,
+                TargetNodes = targetNodes,
+                ProvenDirectConsumers = provenDirectConsumers,
+                ProvenTransitiveConsumers = provenTransitiveConsumers,
+                HeuristicAssociations = heuristicAssociations,
+                AffectedExternalFiles = orderedAffectedExternalFiles,
+                DirectRewriteFiles = orderedRewriteFiles,
+                BaseWarnings = warnings,
+                SelectiveExportClosure = selectiveExportClosure
+            };
+        }
+        finally
+        {
+            targetBits.Dispose();
+            directConsumerBits.Dispose();
+            impactedBits.Dispose();
+        }
+    }
+
+    private static List<string> ResolveOrderedScopeKeys(AssetDependencyGraph graph, HashSet<int> scopeIds)
+    {
+        if (scopeIds.Count == 0)
+        {
+            return new List<string>(0);
+        }
+
+        var result = new List<string>(scopeIds.Count);
+        foreach (int scopeId in scopeIds)
+        {
+            result.Add(graph.GetScopeKey(scopeId));
+        }
+        result.Sort(ScopedAssetKey.ScopeComparer);
+        return result;
     }
 
     private static string BuildOperationGuidanceAndWarnings(
@@ -503,22 +675,5 @@ public static class AssetImpactAnalyzer
             default:
                 return string.Empty;
         }
-    }
-
-    private static List<AssetGraphNode> ResolveOrderedNodes(
-        AssetDependencyGraph graph,
-        HashSet<ScopedAssetKey> keys)
-    {
-        var nodes = new List<AssetGraphNode>(keys.Count);
-        foreach (var key in keys)
-        {
-            if (graph.TryGetNode(key, out var node) && node != null)
-            {
-                nodes.Add(node);
-            }
-        }
-
-        nodes.Sort(static (a, b) => a.Key.CompareTo(b.Key));
-        return nodes;
     }
 }

@@ -1,4 +1,5 @@
 #nullable enable
+
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -157,6 +158,164 @@ public sealed class EditImpactPreviewOptions
 /// </summary>
 public static class EditImpactPreviewService
 {
+    private sealed class LoadedFileIndex
+    {
+        private readonly Dictionary<string, List<SerializedFile>> _byScope;
+        private readonly Dictionary<string, List<SerializedFile>> _byOriginalPath;
+        private readonly Dictionary<string, List<SerializedFile>> _byFileName;
+        private readonly List<SerializedFile> _allFiles;
+        private readonly Dictionary<SerializedFile, string> _graphScopeByFile;
+
+        public LoadedFileIndex(
+            IReadOnlyList<SerializedFile> loadedFiles,
+            AssetDependencyGraph graph,
+            string? baseDirectory,
+            StringComparer pathComparer)
+        {
+            _byScope = new Dictionary<string, List<SerializedFile>>(ScopedAssetKey.ScopeComparer);
+            _byOriginalPath = new Dictionary<string, List<SerializedFile>>(pathComparer);
+            _byFileName = new Dictionary<string, List<SerializedFile>>(StringComparer.OrdinalIgnoreCase);
+            _allFiles = new List<SerializedFile>(loadedFiles.Count);
+            _graphScopeByFile = new Dictionary<SerializedFile, string>(ReferenceEqualityComparer.Instance);
+
+            for (int i = 0; i < loadedFiles.Count; i++)
+            {
+                var sf = loadedFiles[i];
+                if (sf == null)
+                {
+                    continue;
+                }
+
+                _allFiles.Add(sf);
+
+                string graphScope = graph.GetFileScopeKey(sf);
+                _graphScopeByFile[sf] = graphScope;
+                AddUnique(_byScope, graphScope, sf);
+
+                string canonicalScope = AssetEditTarget.ComputeCanonicalFileScopeKey(sf, baseDirectory);
+                if (!string.Equals(canonicalScope, graphScope, ScopedAssetKey.ScopeComparison))
+                {
+                    AddUnique(_byScope, canonicalScope, sf);
+                }
+
+                if (!string.IsNullOrWhiteSpace(sf.originalPath))
+                {
+                    AddUnique(_byOriginalPath, NormalizeDiskPath(sf.originalPath), sf);
+                }
+
+                if (!string.IsNullOrWhiteSpace(sf.fileName))
+                {
+                    AddUnique(_byFileName, sf.fileName, sf);
+                }
+            }
+        }
+
+        public bool TryResolveTargetObject(
+            AssetEditTarget target,
+            out SerializedFile? matchedFile,
+            out Object? matchedObject)
+        {
+            matchedFile = null;
+            matchedObject = null;
+
+            if (ScopedAssetKey.TryParse(target.ScopedKey, out var parsedKey)
+                && _byScope.TryGetValue(parsedKey.FileScopeKey, out var scopeMatches))
+            {
+                for (int i = 0; i < scopeMatches.Count; i++)
+                {
+                    var sf = scopeMatches[i];
+                    if (sf.TryGetObject(target.PathId, out var obj) && obj != null)
+                    {
+                        matchedFile = sf;
+                        matchedObject = obj;
+                        return true;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(target.ContainerFilePath))
+            {
+                string normContainer = NormalizeDiskPath(target.ContainerFilePath);
+                if (_byOriginalPath.TryGetValue(normContainer, out var pathMatches))
+                {
+                    for (int i = 0; i < pathMatches.Count; i++)
+                    {
+                        var sf = pathMatches[i];
+                        bool nameMatches = string.IsNullOrWhiteSpace(target.SerializedFileName)
+                            || string.Equals(sf.fileName, target.SerializedFileName, StringComparison.OrdinalIgnoreCase);
+                        if (nameMatches && sf.TryGetObject(target.PathId, out var obj) && obj != null)
+                        {
+                            matchedFile = sf;
+                            matchedObject = obj;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            List<SerializedFile> candidates = !string.IsNullOrWhiteSpace(target.SerializedFileName)
+                ? (_byFileName.TryGetValue(target.SerializedFileName, out var byName) ? byName : new List<SerializedFile>(0))
+                : _allFiles;
+
+            SerializedFile? candidateFile = null;
+            Object? candidateObj = null;
+            int matchCount = 0;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                var sf = candidates[i];
+                if (sf.TryGetObject(target.PathId, out var obj) && obj != null)
+                {
+                    candidateFile = sf;
+                    candidateObj = obj;
+                    matchCount++;
+                    if (matchCount > 1)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            if (matchCount == 1)
+            {
+                matchedFile = candidateFile;
+                matchedObject = candidateObj;
+                return true;
+            }
+
+            return false;
+        }
+
+        public ScopedAssetKey ResolveGraphKey(AssetEditTarget target, SerializedFile resolvedFile, Object resolvedObject, AssetDependencyGraph graph)
+        {
+            if (ScopedAssetKey.TryParse(target.ScopedKey, out var parsed) && graph.TryGetNodeId(parsed, out _))
+            {
+                return parsed;
+            }
+
+            if (_graphScopeByFile.TryGetValue(resolvedFile, out string? scope))
+            {
+                return new ScopedAssetKey(scope, resolvedObject.m_PathID);
+            }
+
+            return graph.GetAssetKey(resolvedObject);
+        }
+
+        private static void AddUnique(Dictionary<string, List<SerializedFile>> map, string key, SerializedFile file)
+        {
+            if (!map.TryGetValue(key, out var list))
+            {
+                list = new List<SerializedFile>(1) { file };
+                map[key] = list;
+                return;
+            }
+
+            if (!list.Contains(file))
+            {
+                list.Add(file);
+            }
+        }
+    }
+
     public static ImpactOperationKind MapCommandKindToImpactOperation(
         AssetEditCommandKind kind,
         AssetEditCommand? command = null)
@@ -229,7 +388,6 @@ public static class EditImpactPreviewService
         var effectiveOptions = options ?? new EditImpactPreviewOptions();
         var registry = effectiveOptions.CapabilityRegistry ?? AssetEditCapabilityRegistry.Default;
         var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
         var blockingIssues = new List<string>();
         var seenBlocking = new HashSet<string>(StringComparer.Ordinal);
@@ -241,7 +399,6 @@ public static class EditImpactPreviewService
             }
         }
 
-        // Normalize expected source file fingerprints
         var expectedHashes = new Dictionary<string, string>(pathComparer);
         if (effectiveOptions.ExpectedSourceFileSha256ByPath != null)
         {
@@ -254,7 +411,6 @@ public static class EditImpactPreviewService
             }
         }
 
-        // Cache container capability probes per disk path
         var probeCache = new Dictionary<string, ContainerCapabilityProbeResult>(pathComparer);
         ContainerCapabilityProbeResult? GetProbe(string path)
         {
@@ -271,8 +427,9 @@ public static class EditImpactPreviewService
             return cached;
         }
 
+        var fileIndex = new LoadedFileIndex(loadedFiles, graph, effectiveOptions.BaseDirectory, pathComparer);
         var commandPreviews = new List<CommandValidationPreview>(commands.Count);
-        var targetsByOperation = new Dictionary<ImpactOperationKind, List<ScopedAssetKey>>();
+        var targetsByOperation = new Dictionary<ImpactOperationKind, HashSet<ScopedAssetKey>>();
         var referencedContainerPaths = new HashSet<string>(pathComparer);
         foreach (string key in expectedHashes.Keys)
         {
@@ -303,7 +460,7 @@ public static class EditImpactPreviewService
 
             ImpactOperationKind opKind = MapCommandKindToImpactOperation(cmd.Kind, cmd);
 
-            if (!TryResolveTargetObject(cmd.Target, loadedFiles, graph, effectiveOptions.BaseDirectory, pathComparison, out SerializedFile? sf, out Object? obj))
+            if (!fileIndex.TryResolveTargetObject(cmd.Target, out SerializedFile? sf, out Object? obj))
             {
                 string notFoundMsg = $"Command '{cmd.CommandId}' target '{cmd.Target.ScopedKey}' ({cmd.Target.ClassId}#{cmd.Target.PathId}) was not found in loaded SerializedFiles.";
                 var missingIssue = new AssetEditValidationIssue(
@@ -327,7 +484,6 @@ public static class EditImpactPreviewService
                 });
                 AddBlocking(notFoundMsg);
 
-                // Still map ScopedKey into impact analysis if parseable so missing targets appear in report warnings
                 if (ScopedAssetKey.TryParse(cmd.Target.ScopedKey, out var fallbackKey))
                 {
                     AddTargetForOperation(targetsByOperation, opKind, fallbackKey);
@@ -375,7 +531,6 @@ public static class EditImpactPreviewService
                      && effectiveOptions.AllowExperimentalCommands
                      && !cmd.AllowExperimental)
             {
-                // Options explicitly opted into experimental commands; downgrade only CAPABILITY_EXPERIMENTAL error to warning
                 for (int idx = 0; idx < effectiveIssues.Count; idx++)
                 {
                     if (effectiveIssues[idx].Code == "CAPABILITY_EXPERIMENTAL"
@@ -398,7 +553,7 @@ public static class EditImpactPreviewService
                 }
             }
 
-            ScopedAssetKey resolvedGraphKey = ResolveGraphKey(cmd.Target, obj!, graph);
+            ScopedAssetKey resolvedGraphKey = fileIndex.ResolveGraphKey(cmd.Target, sf!, obj!, graph);
             AddTargetForOperation(targetsByOperation, opKind, resolvedGraphKey);
 
             commandPreviews.Add(new CommandValidationPreview
@@ -420,7 +575,6 @@ public static class EditImpactPreviewService
             });
         }
 
-        // 2. Source file on-disk SHA-256 verification against expected fingerprints (concurrent edit detection)
         var hashChecks = new List<SourceFileHashCheckResult>(referencedContainerPaths.Count);
         foreach (string containerPath in referencedContainerPaths.OrderBy(static p => p, pathComparer))
         {
@@ -433,7 +587,6 @@ public static class EditImpactPreviewService
             }
         }
 
-        // 3. Run AssetImpactAnalyzer per ImpactOperationKind group
         var impactReports = new List<AssetImpactReport>(targetsByOperation.Count);
         foreach (var opKind in targetsByOperation.Keys.OrderBy(static k => (int)k))
         {
@@ -458,55 +611,82 @@ public static class EditImpactPreviewService
             }
         }
 
-        // 4. Aggregate proven direct consumers, proven transitive consumers, and strictly separate heuristic associations
-        var directMap = new Dictionary<ScopedAssetKey, AssetGraphNode>();
-        var transitiveMap = new Dictionary<ScopedAssetKey, AssetGraphNode>();
-        var heuristicList = new List<AssetDependencyEdge>();
-        var seenHeuristics = new HashSet<(ScopedAssetKey Source, ScopedAssetKey? Target, string Relation)>();
-        var affectedExternalSet = new HashSet<string>(ScopedAssetKey.ScopeComparer);
+        IReadOnlyList<AssetGraphNode> allDirect;
+        IReadOnlyList<AssetGraphNode> allTransitive;
+        IReadOnlyList<AssetDependencyEdge> allHeuristics;
+        IReadOnlyList<string> affectedExternals;
 
-        foreach (var report in impactReports)
+        if (impactReports.Count == 0)
         {
-            foreach (var node in report.ProvenDirectConsumers)
-            {
-                directMap.TryAdd(node.Key, node);
-            }
+            allDirect = Array.Empty<AssetGraphNode>();
+            allTransitive = Array.Empty<AssetGraphNode>();
+            allHeuristics = Array.Empty<AssetDependencyEdge>();
+            affectedExternals = Array.Empty<string>();
+        }
+        else if (impactReports.Count == 1)
+        {
+            var single = impactReports[0];
+            allDirect = single.ProvenDirectConsumers;
+            allTransitive = single.ProvenTransitiveConsumers;
+            allHeuristics = single.HeuristicAssociations;
+            affectedExternals = single.AffectedExternalFiles;
+        }
+        else
+        {
+            var directMap = new Dictionary<ScopedAssetKey, AssetGraphNode>();
+            var transitiveMap = new Dictionary<ScopedAssetKey, AssetGraphNode>();
+            var heuristicList = new List<AssetDependencyEdge>();
+            var seenHeuristics = new HashSet<(ScopedAssetKey Source, ScopedAssetKey? Target, string Relation)>();
+            var affectedExternalSet = new HashSet<string>(ScopedAssetKey.ScopeComparer);
 
-            foreach (var node in report.ProvenTransitiveConsumers)
+            for (int i = 0; i < impactReports.Count; i++)
             {
-                transitiveMap.TryAdd(node.Key, node);
-            }
-
-            foreach (var edge in report.HeuristicAssociations)
-            {
-                if (edge.EvidenceKind == DependencyEvidenceKind.HeuristicMatch
-                    && seenHeuristics.Add((edge.Source, edge.Target, edge.RelationLabel)))
+                var report = impactReports[i];
+                for (int d = 0; d < report.ProvenDirectConsumers.Count; d++)
                 {
-                    heuristicList.Add(edge);
+                    var node = report.ProvenDirectConsumers[d];
+                    directMap.TryAdd(node.Key, node);
+                }
+
+                for (int t = 0; t < report.ProvenTransitiveConsumers.Count; t++)
+                {
+                    var node = report.ProvenTransitiveConsumers[t];
+                    transitiveMap.TryAdd(node.Key, node);
+                }
+
+                for (int h = 0; h < report.HeuristicAssociations.Count; h++)
+                {
+                    var edge = report.HeuristicAssociations[h];
+                    if (edge.EvidenceKind == DependencyEvidenceKind.HeuristicMatch
+                        && seenHeuristics.Add((edge.Source, edge.Target, edge.RelationLabel)))
+                    {
+                        heuristicList.Add(edge);
+                    }
+                }
+
+                for (int e = 0; e < report.AffectedExternalFiles.Count; e++)
+                {
+                    affectedExternalSet.Add(report.AffectedExternalFiles[e]);
                 }
             }
 
-            foreach (string extFile in report.AffectedExternalFiles)
+            allDirect = directMap.Values.OrderBy(static n => n.Key).ToArray();
+            allTransitive = transitiveMap.Values.OrderBy(static n => n.Key).ToArray();
+            heuristicList.Sort(static (a, b) =>
             {
-                affectedExternalSet.Add(extFile);
-            }
+                int cmp = a.Source.CompareTo(b.Source);
+                if (cmp != 0) return cmp;
+                cmp = string.Compare(a.RelationLabel, b.RelationLabel, StringComparison.Ordinal);
+                if (cmp != 0) return cmp;
+                if (a.Target.HasValue && b.Target.HasValue)
+                {
+                    return a.Target.Value.CompareTo(b.Target.Value);
+                }
+                return a.Target.HasValue.CompareTo(b.Target.HasValue);
+            });
+            allHeuristics = heuristicList;
+            affectedExternals = affectedExternalSet.OrderBy(static s => s, ScopedAssetKey.ScopeComparer).ToArray();
         }
-
-        var allDirect = directMap.Values.OrderBy(static n => n.Key).ToArray();
-        var allTransitive = transitiveMap.Values.OrderBy(static n => n.Key).ToArray();
-        heuristicList.Sort(static (a, b) =>
-        {
-            int cmp = a.Source.CompareTo(b.Source);
-            if (cmp != 0) return cmp;
-            cmp = string.Compare(a.RelationLabel, b.RelationLabel, StringComparison.Ordinal);
-            if (cmp != 0) return cmp;
-            if (a.Target.HasValue && b.Target.HasValue)
-            {
-                return a.Target.Value.CompareTo(b.Target.Value);
-            }
-            return a.Target.HasValue.CompareTo(b.Target.HasValue);
-        });
-        var affectedExternals = affectedExternalSet.OrderBy(static s => s, ScopedAssetKey.ScopeComparer).ToArray();
 
         return new PreWriteEditImpactPreview
         {
@@ -517,7 +697,7 @@ public static class EditImpactPreviewService
             ImpactReports = impactReports,
             AllProvenDirectConsumers = allDirect,
             AllProvenTransitiveConsumers = allTransitive,
-            AllHeuristicAssociations = heuristicList,
+            AllHeuristicAssociations = allHeuristics,
             AffectedExternalFiles = affectedExternals,
             SourceFileHashChecks = hashChecks,
             GeneratedUtc = DateTimeOffset.UtcNow
@@ -593,122 +773,17 @@ public static class EditImpactPreviewService
         }
     }
 
-    private static bool TryResolveTargetObject(
-        AssetEditTarget target,
-        IReadOnlyList<SerializedFile> loadedFiles,
-        AssetDependencyGraph graph,
-        string? baseDirectory,
-        StringComparison pathComparison,
-        out SerializedFile? matchedFile,
-        out Object? matchedObject)
-    {
-        matchedFile = null;
-        matchedObject = null;
-
-        bool hasParsedKey = ScopedAssetKey.TryParse(target.ScopedKey, out var parsedKey);
-        string normContainer = !string.IsNullOrWhiteSpace(target.ContainerFilePath)
-            ? NormalizeDiskPath(target.ContainerFilePath)
-            : string.Empty;
-
-        // 1. Exact match by graph FileScopeKey + PathID
-        if (hasParsedKey)
-        {
-            for (int i = 0; i < loadedFiles.Count; i++)
-            {
-                var sf = loadedFiles[i];
-                if (sf == null) continue;
-                string sfGraphScope = graph.GetFileScopeKey(sf);
-                string sfCanonicalScope = AssetEditTarget.ComputeCanonicalFileScopeKey(sf, baseDirectory);
-                if (string.Equals(sfGraphScope, parsedKey.FileScopeKey, ScopedAssetKey.ScopeComparison)
-                    || string.Equals(sfCanonicalScope, parsedKey.FileScopeKey, ScopedAssetKey.ScopeComparison))
-                {
-                    if (sf.TryGetObject(target.PathId, out var obj) && obj != null)
-                    {
-                        matchedFile = sf;
-                        matchedObject = obj;
-                        return true;
-                    }
-                }
-            }
-        }
-
-        // 2. Match by container path + serialized file name + PathID
-        if (!string.IsNullOrWhiteSpace(normContainer))
-        {
-            for (int i = 0; i < loadedFiles.Count; i++)
-            {
-                var sf = loadedFiles[i];
-                if (sf == null) continue;
-                string sfOrig = !string.IsNullOrWhiteSpace(sf.originalPath) ? NormalizeDiskPath(sf.originalPath) : string.Empty;
-                bool containerMatches = string.Equals(sfOrig, normContainer, pathComparison);
-                bool nameMatches = string.IsNullOrWhiteSpace(target.SerializedFileName)
-                    || string.Equals(sf.fileName, target.SerializedFileName, StringComparison.OrdinalIgnoreCase);
-
-                if (containerMatches && nameMatches && sf.TryGetObject(target.PathId, out var obj) && obj != null)
-                {
-                    matchedFile = sf;
-                    matchedObject = obj;
-                    return true;
-                }
-            }
-        }
-
-        // 3. Unambiguous match by SerializedFileName + PathID
-        SerializedFile? candidateFile = null;
-        Object? candidateObj = null;
-        int matchCount = 0;
-
-        for (int i = 0; i < loadedFiles.Count; i++)
-        {
-            var sf = loadedFiles[i];
-            if (sf == null) continue;
-            bool nameMatches = string.IsNullOrWhiteSpace(target.SerializedFileName)
-                || string.Equals(sf.fileName, target.SerializedFileName, StringComparison.OrdinalIgnoreCase);
-            if (nameMatches && sf.TryGetObject(target.PathId, out var obj) && obj != null)
-            {
-                candidateFile = sf;
-                candidateObj = obj;
-                matchCount++;
-            }
-        }
-
-        if (matchCount == 1)
-        {
-            matchedFile = candidateFile;
-            matchedObject = candidateObj;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static ScopedAssetKey ResolveGraphKey(
-        AssetEditTarget target,
-        Object resolvedObject,
-        AssetDependencyGraph graph)
-    {
-        if (ScopedAssetKey.TryParse(target.ScopedKey, out var parsed) && graph.TryGetNode(parsed, out _))
-        {
-            return parsed;
-        }
-
-        return graph.GetAssetKey(resolvedObject);
-    }
-
     private static void AddTargetForOperation(
-        Dictionary<ImpactOperationKind, List<ScopedAssetKey>> map,
+        Dictionary<ImpactOperationKind, HashSet<ScopedAssetKey>> map,
         ImpactOperationKind op,
         ScopedAssetKey key)
     {
-        if (!map.TryGetValue(op, out var list))
+        if (!map.TryGetValue(op, out var set))
         {
-            list = new List<ScopedAssetKey>();
-            map[op] = list;
+            set = new HashSet<ScopedAssetKey>();
+            map[op] = set;
         }
-        if (!list.Contains(key))
-        {
-            list.Add(key);
-        }
+        set.Add(key);
     }
 
     private static string NormalizeDiskPath(string path)

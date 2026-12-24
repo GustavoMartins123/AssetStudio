@@ -4,10 +4,12 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Indexing.Graph;
 
 namespace AssetStudio.Analysis
 {
@@ -79,6 +81,10 @@ namespace AssetStudio.Analysis
         public AssetDependencyGraph? DependencyGraph { get; init; }
         public PortableBuildSnapshot? SnapshotForContentHashes { get; init; }
         public IReadOnlyDictionary<string, string>? ContentHashesByUniqueId { get; init; }
+        public bool OnlyProvenRelations { get; init; }
+        public bool IncludeHeuristicRelations { get; init; } = true;
+        public bool IncludeBrokenRelations { get; init; } = true;
+        public bool RetainHitsWhenStreaming { get; init; } = true;
     }
 
     public sealed class GlobalSearchHit
@@ -132,7 +138,102 @@ namespace AssetStudio.Analysis
         private static readonly object RegexCacheLock = new();
         private static readonly Dictionary<RegexCacheKey, LinkedListNode<(RegexCacheKey Key, Regex Value)>> RegexCacheMap = new();
         private static readonly LinkedList<(RegexCacheKey Key, Regex Value)> RegexCacheLru = new();
+        private static readonly ConditionalWeakTable<AssetsManager, CachedDependencyGraphEntry> s_dependencyGraphCache = new();
         private static readonly (ClassIDType Type, string Name)[] KnownClassTypes = BuildKnownClassTypes();
+
+        private sealed class CachedDependencyGraphEntry
+        {
+            public readonly AssetDependencyGraph Graph;
+            private readonly WeakReference<SerializedFile>?[] _weakFiles;
+            private readonly long[] _fileObjectVersions;
+            private readonly int _fileCount;
+
+            public CachedDependencyGraphEntry(AssetDependencyGraph graph, IReadOnlyList<SerializedFile> files)
+            {
+                Graph = graph;
+                _fileCount = files.Count;
+                _weakFiles = new WeakReference<SerializedFile>?[_fileCount];
+                _fileObjectVersions = new long[_fileCount];
+                for (var i = 0; i < _fileCount; i++)
+                {
+                    var file = files[i];
+                    if (file == null)
+                    {
+                        _fileObjectVersions[i] = -1;
+                        continue;
+                    }
+
+                    _weakFiles[i] = new WeakReference<SerializedFile>(file);
+                    _fileObjectVersions[i] = file.ObjectsVersion;
+                }
+            }
+
+            public bool IsValidFor(IReadOnlyList<SerializedFile> files)
+            {
+                if (files.Count != _fileCount)
+                {
+                    return false;
+                }
+
+                for (var i = 0; i < _fileCount; i++)
+                {
+                    var file = files[i];
+                    var weak = _weakFiles[i];
+                    if (file == null)
+                    {
+                        if (weak != null || _fileObjectVersions[i] != -1)
+                        {
+                            return false;
+                        }
+
+                        continue;
+                    }
+
+                    if (weak == null
+                        || !weak.TryGetTarget(out var cached)
+                        || !ReferenceEquals(cached, file)
+                        || file.ObjectsVersion != _fileObjectVersions[i])
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+        }
+
+        private static AssetDependencyGraph GetOrBuildCachedDependencyGraph(AssetsManager assetsManager, SerializedFile[] filesSnapshot)
+        {
+            if (s_dependencyGraphCache.TryGetValue(assetsManager, out var entry) && entry.IsValidFor(filesSnapshot))
+            {
+                return entry.Graph;
+            }
+
+            var graph = AssetDependencyGraph.Build(filesSnapshot);
+            s_dependencyGraphCache.AddOrUpdate(assetsManager, new CachedDependencyGraphEntry(graph, filesSnapshot));
+            return graph;
+        }
+
+        private static CompactEdgeFilter ResolveRelationEdgeFilter(GlobalSearchQuery query)
+        {
+            if (query.OnlyProvenRelations)
+            {
+                return CompactEdgeFilter.ProvenOnly;
+            }
+
+            if (query.IncludeHeuristicRelations && query.IncludeBrokenRelations)
+            {
+                return CompactEdgeFilter.All;
+            }
+
+            return new CompactEdgeFilter(
+                includeProven: true,
+                includeHeuristic: query.IncludeHeuristicRelations,
+                includeAmbiguous: query.IncludeBrokenRelations,
+                includeMissing: query.IncludeBrokenRelations,
+                includeIncompatible: query.IncludeBrokenRelations,
+                includeCircular: query.IncludeBrokenRelations);
+        }
 
         private static (ClassIDType Type, string Name)[] BuildKnownClassTypes()
         {
@@ -295,6 +396,28 @@ namespace AssetStudio.Analysis
             string? assetName = null,
             int maxResults = SQLiteProjectIndexCache.DefaultAnalysisGraphMaxResults)
         {
+            return FindWhoUsesAsset(
+                sqliteCache,
+                folderPath,
+                signature,
+                assetUniqueId,
+                assetType,
+                assetName,
+                maxResults,
+                CancellationToken.None);
+        }
+
+        public static SemanticGraphUsageResult FindWhoUsesAsset(
+            SQLiteProjectIndexCache? sqliteCache,
+            string? folderPath,
+            string? signature,
+            string assetUniqueId,
+            ClassIDType assetType,
+            string? assetName,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             if (sqliteCache == null
                 || string.IsNullOrWhiteSpace(folderPath)
                 || string.IsNullOrWhiteSpace(signature))
@@ -315,7 +438,8 @@ namespace AssetStudio.Analysis
                 assetUniqueId ?? string.Empty,
                 assetType,
                 assetName,
-                maxResults);
+                maxResults,
+                cancellationToken);
         }
 
         private static GlobalSearchResult SearchAssetsCore(
@@ -522,6 +646,10 @@ namespace AssetStudio.Analysis
                 }
 
                 FlushPendingBatch(force: true);
+                if (streamingPagination && !query.RetainHitsWhenStreaming && onBatch != null)
+                {
+                    hits.Clear();
+                }
                 sw.Stop();
 
                 return FinalizeSearchResult(
@@ -550,6 +678,10 @@ namespace AssetStudio.Analysis
             {
                 wasCancelled = true;
                 FlushPendingBatch(force: true);
+                if (streamingPagination && !query.RetainHitsWhenStreaming && onBatch != null)
+                {
+                    hits.Clear();
+                }
                 sw.Stop();
 
                 var loadedAssetsCount = CountLoadedAssets(assetsManager);
@@ -1806,6 +1938,11 @@ namespace AssetStudio.Analysis
             string origPath,
             long pathId)
         {
+            if (relationContext.CandidateArenaBitSet is { } relBits)
+            {
+                return relBits.Contains(index);
+            }
+
             Span<byte> uidUtf8Buf = stackalloc byte[256];
             if (view.TryFormatUniqueIdUtf8(index, uidUtf8Buf, out int utf8Len))
             {
@@ -1824,12 +1961,44 @@ namespace AssetStudio.Analysis
             AssetIndexArena arena,
             ParsedQuery parsed,
             GlobalSearchQuery query,
+            RelationFilterContext? relationContext,
             int arenaCount,
             CancellationToken ct)
         {
             if (parsed.HasInvalidPathIdFilter)
             {
                 return Array.Empty<int>();
+            }
+
+            var relBits = relationContext?.CandidateArenaBitSet;
+            if (relBits != null && relBits.IsEmpty)
+            {
+                return Array.Empty<int>();
+            }
+
+            int[]? FilterByRelationBits(int[]? baseCandidates)
+            {
+                if (relBits == null)
+                {
+                    return baseCandidates;
+                }
+
+                if (baseCandidates == null)
+                {
+                    return relBits.Count <= arenaCount / 2 ? relBits.ToSortedArray() : null;
+                }
+
+                var filtered = new List<int>(Math.Min(baseCandidates.Length, relBits.Count));
+                for (var i = 0; i < baseCandidates.Length; i++)
+                {
+                    var idx = baseCandidates[i];
+                    if (relBits.Contains(idx))
+                    {
+                        filtered.Add(idx);
+                    }
+                }
+
+                return filtered.Count == 0 ? Array.Empty<int>() : filtered.ToArray();
             }
 
             if (parsed.IncludePathIds.Count > 0)
@@ -1840,7 +2009,7 @@ namespace AssetStudio.Analysis
                     {
                         return parsed.ExcludePathIds.Contains(pid)
                             ? Array.Empty<int>()
-                            : arena.GetIndicesByPathIdSnapshot(pid);
+                            : FilterByRelationBits(arena.GetIndicesByPathIdSnapshot(pid));
                     }
                 }
 
@@ -1856,7 +2025,11 @@ namespace AssetStudio.Analysis
                     var bucket = arena.GetIndicesByPathIdSnapshot(pid);
                     for (var b = 0; b < bucket.Length; b++)
                     {
-                        collected.Add(bucket[b]);
+                        var idx = bucket[b];
+                        if (relBits == null || relBits.Contains(idx))
+                        {
+                            collected.Add(idx);
+                        }
                     }
                 }
 
@@ -1919,10 +2092,15 @@ namespace AssetStudio.Analysis
             {
                 ct.ThrowIfCancellationRequested();
                 var merged = arena.GetIndicesForClassesSnapshot(allowedTypes);
+                if (relBits != null)
+                {
+                    return FilterByRelationBits(merged);
+                }
+
                 return merged.Length <= arenaCount / 2 ? merged : null;
             }
 
-            return null;
+            return FilterByRelationBits(null);
         }
 
         private static int FindFirstIndexGreaterThan(int[] sortedIndices, int value)
@@ -1982,7 +2160,7 @@ namespace AssetStudio.Analysis
             var needDeferredCheck = hashContext != null || parsed.IncludeGuids.Count > 0;
             var deferredIndices = needDeferredCheck ? new List<int>(64) : null;
 
-            var candidateIndices = TryBuildIndexedCandidateArray(arena, parsed, query, count, ct);
+            var candidateIndices = TryBuildIndexedCandidateArray(arena, parsed, query, relationContext, count, ct);
             var iterStart = 0;
             var iterEnd = candidateIndices != null ? candidateIndices.Length : count;
             if (startAfterArenaIndex >= 0)
@@ -2616,15 +2794,22 @@ namespace AssetStudio.Analysis
                         continue;
                     }
 
-                    var uid = AssetHandle.BuildUniqueID(sf, pathId);
-                    if (relationContext != null && !relationContext.Matches(uid, sfName, origPath, pathId))
+                    var name = obj is NamedObject named ? (named.m_Name ?? string.Empty) : string.Empty;
+                    var typeName = AssetItem.GetCachedTypeString(assetType);
+                    if (MatchesNegativeTerms(name, container, sfName, typeName, parsed, regexStats))
                     {
                         continue;
                     }
 
-                    var name = obj is NamedObject named ? (named.m_Name ?? string.Empty) : string.Empty;
-                    var typeName = AssetItem.GetCachedTypeString(assetType);
-                    if (MatchesNegativeTerms(name, container, sfName, typeName, parsed, regexStats))
+                    var matchedPositiveMetadata = MatchesPositiveMetadata(name, container, sfName, typeName, pathId, parsed, regexStats, out var matchReason);
+                    var canAttemptTextContent = canSearchTextContent && obj is TextAsset && parsed.IncludeGuids.Count == 0;
+                    if (!matchedPositiveMetadata && !canAttemptTextContent && hashContext == null && parsed.IncludeGuids.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    var uid = AssetHandle.BuildUniqueID(sf, pathId);
+                    if (relationContext != null && !relationContext.Matches(uid, sfName, origPath, pathId))
                     {
                         continue;
                     }
@@ -2647,7 +2832,7 @@ namespace AssetStudio.Analysis
                         }
                     }
 
-                    if (MatchesPositiveMetadata(name, container, sfName, typeName, pathId, parsed, regexStats, out var matchReason))
+                    if (matchedPositiveMetadata)
                     {
                         if (hits.Count >= maxResults)
                         {
@@ -3746,23 +3931,40 @@ namespace AssetStudio.Analysis
                 return null;
             }
 
-            var hasSqlite = sqliteCache != null
+            bool hasSqlite = false;
+            long completedAssetCount = -1;
+            CompactSemanticGraphSidecar? semanticSidecar = null;
+            if (sqliteCache != null
                 && !string.IsNullOrWhiteSpace(folderPath)
                 && !string.IsNullOrWhiteSpace(signature)
-                && System.IO.File.Exists(sqliteCache.GetDbPath(folderPath))
-                && sqliteCache.HasCompletedIndexForSignature(folderPath, signature);
+                && System.IO.File.Exists(sqliteCache.GetDbPath(folderPath)))
+            {
+                sqliteCache.TryPrepareRelationQueryContext(
+                    folderPath!,
+                    signature!,
+                    out hasSqlite,
+                    out completedAssetCount,
+                    out semanticSidecar,
+                    ct);
+            }
 
             var isIndexCompleteForSignature = hasSqlite
                 && (streamingSidecar != null
                     || indexSource == GlobalSearchIndexSource.SqliteCacheHydrated
                     || (arena != null
                         && arena.Count > 0
-                        && sqliteCache!.GetCompletedAssetCountForSignature(folderPath!, signature!, ct) == arena.Count));
+                        && completedAssetCount == arena.Count));
+
+            var edgeFilter = ResolveRelationEdgeFilter(query);
 
             AssetDependencyGraph? graph = query.DependencyGraph;
-            if (graph == null && !hasSqlite && assetsManager != null && assetsManager.assetsFileList.Count > 0)
+            if (graph == null && !hasSqlite && assetsManager != null)
             {
-                graph = AssetDependencyGraph.Build(assetsManager.assetsFileList);
+                var filesSnapshot = assetsManager.SnapshotLoadedFiles();
+                if (filesSnapshot.Length > 0)
+                {
+                    graph = GetOrBuildCachedDependencyGraph(assetsManager, filesSnapshot);
+                }
             }
 
             RelationMatchSet ResolveSet(string term, bool isUses)
@@ -3774,22 +3976,62 @@ namespace AssetStudio.Analysis
                     if (isIndexCompleteForSignature && arena != null && arena.Count > 0)
                     {
                         var preMatchedIds = FindArenaUniqueIdsMatchingTerm(arena, term, ct);
-                        ids = isUses
-                            ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, preMatchedIds, ct)
-                            : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, preMatchedIds, ct);
+                        if (semanticSidecar != null)
+                        {
+                            var targets = preMatchedIds;
+                            var trimmed = term.Trim();
+                            if (!string.IsNullOrWhiteSpace(trimmed))
+                            {
+                                targets.Add(trimmed);
+                            }
+
+                            ids = isUses
+                                ? semanticSidecar.CollectIncomingUniqueIds(targets, in edgeFilter, coreQueryPartitionOnly: true, ct)
+                                : semanticSidecar.CollectOutgoingUniqueIds(targets, in edgeFilter, coreQueryPartitionOnly: true, ct);
+                            if (isUses && edgeFilter.IncludeProven)
+                            {
+                                semanticSidecar.CollectMaterialUniqueIdsByShaderName(trimmed, ids, ct);
+                            }
+                        }
+                        else
+                        {
+                            ids = isUses
+                                ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, preMatchedIds, in edgeFilter, ct)
+                                : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, preMatchedIds, in edgeFilter, ct);
+                        }
                     }
                     else if (isIndexCompleteForSignature && streamingSidecar != null)
                     {
                         var preMatchedIds = FindSidecarUniqueIdsMatchingTerm(streamingSidecar, term, ct);
-                        ids = isUses
-                            ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, preMatchedIds, ct)
-                            : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, preMatchedIds, ct);
+                        if (semanticSidecar != null)
+                        {
+                            var targets = preMatchedIds;
+                            var trimmed = term.Trim();
+                            if (!string.IsNullOrWhiteSpace(trimmed))
+                            {
+                                targets.Add(trimmed);
+                            }
+
+                            ids = isUses
+                                ? semanticSidecar.CollectIncomingUniqueIds(targets, in edgeFilter, coreQueryPartitionOnly: true, ct)
+                                : semanticSidecar.CollectOutgoingUniqueIds(targets, in edgeFilter, coreQueryPartitionOnly: true, ct);
+                            if (isUses && edgeFilter.IncludeProven)
+                            {
+                                semanticSidecar.CollectMaterialUniqueIdsByShaderName(trimmed, ids, ct);
+                            }
+                        }
+                        else
+                        {
+                            ids = isUses
+                                ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, preMatchedIds, in edgeFilter, ct)
+                                : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, preMatchedIds, in edgeFilter, ct);
+                        }
                     }
                     else
                     {
                         ids = isUses
-                            ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, ct)
-                            : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, ct);
+                            ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, preMatchedAssetIds: null, in edgeFilter, ct)
+                            : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, preMatchedAssetIds: null, in edgeFilter, ct);
                     }
 
                     foreach (var id in ids)
@@ -3854,7 +4096,177 @@ namespace AssetStudio.Analysis
                 excludeSets.Add(ResolveSet(parsed.ExcludeUsedByTerms[i], isUses: false));
             }
 
-            return new RelationFilterContext(includeSets, excludeSets);
+            CompactBitSet? candidateBitSet = null;
+            if (arena != null && arena.Count > 0 && includeSets.Count > 0)
+            {
+                candidateBitSet = BuildArenaCandidateBitSet(arena, includeSets, excludeSets, ct);
+            }
+
+            return new RelationFilterContext(includeSets, excludeSets, candidateBitSet);
+        }
+
+        private static CompactBitSet BuildArenaCandidateBitSet(
+            AssetIndexArena arena,
+            List<RelationMatchSet> includeSets,
+            List<RelationMatchSet> excludeSets,
+            CancellationToken ct)
+        {
+            var arenaCount = arena.Count;
+            var combined = new CompactBitSet(arenaCount);
+            PopulateArenaBitsForMatchSet(arena, includeSets[0], combined, ct);
+
+            if (!combined.IsEmpty && includeSets.Count > 1)
+            {
+                var next = new CompactBitSet(arenaCount);
+                for (var s = 1; s < includeSets.Count && !combined.IsEmpty; s++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    next.Clear();
+                    PopulateArenaBitsForMatchSet(arena, includeSets[s], next, ct);
+                    combined.IntersectWith(next);
+                }
+            }
+
+            if (!combined.IsEmpty && excludeSets.Count > 0)
+            {
+                for (var s = 0; s < excludeSets.Count && !combined.IsEmpty; s++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    RemoveArenaBitsForMatchSet(arena, excludeSets[s], combined, ct);
+                }
+            }
+
+            return combined;
+        }
+
+        private static void PopulateArenaBitsForMatchSet(
+            AssetIndexArena arena,
+            RelationMatchSet matchSet,
+            CompactBitSet target,
+            CancellationToken ct)
+        {
+            if (matchSet.UniqueIds.Count > 0)
+            {
+                foreach (var uid in matchSet.UniqueIds)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (arena.TryGetIndexByUniqueId(uid, out var idx))
+                    {
+                        target.TryAdd(idx);
+                    }
+                }
+            }
+
+            if (matchSet.FileAndPathIds.Count == 0 && matchSet.RelativePathsByPathId.Count == 0)
+            {
+                return;
+            }
+
+            var seenPathIds = new HashSet<long>(matchSet.FileAndPathIds.Count + matchSet.RelativePathsByPathId.Count);
+            foreach (var (_, pathId) in matchSet.FileAndPathIds)
+            {
+                if (!seenPathIds.Add(pathId))
+                {
+                    continue;
+                }
+
+                ct.ThrowIfCancellationRequested();
+                var indices = arena.GetIndicesByPathIdSnapshot(pathId);
+                for (var i = 0; i < indices.Length; i++)
+                {
+                    var idx = indices[i];
+                    var origin = arena.GetOrigin(idx);
+                    if (matchSet.ContainsByLocation(origin.SerializedFileName, origin.OriginalPath, pathId))
+                    {
+                        target.TryAdd(idx);
+                    }
+                }
+            }
+
+            foreach (var pathId in matchSet.RelativePathsByPathId.Keys)
+            {
+                if (!seenPathIds.Add(pathId))
+                {
+                    continue;
+                }
+
+                ct.ThrowIfCancellationRequested();
+                var indices = arena.GetIndicesByPathIdSnapshot(pathId);
+                for (var i = 0; i < indices.Length; i++)
+                {
+                    var idx = indices[i];
+                    var origin = arena.GetOrigin(idx);
+                    if (matchSet.ContainsByLocation(origin.SerializedFileName, origin.OriginalPath, pathId))
+                    {
+                        target.TryAdd(idx);
+                    }
+                }
+            }
+        }
+
+        private static void RemoveArenaBitsForMatchSet(
+            AssetIndexArena arena,
+            RelationMatchSet matchSet,
+            CompactBitSet target,
+            CancellationToken ct)
+        {
+            if (matchSet.UniqueIds.Count > 0)
+            {
+                foreach (var uid in matchSet.UniqueIds)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (arena.TryGetIndexByUniqueId(uid, out var idx))
+                    {
+                        target.Remove(idx);
+                    }
+                }
+            }
+
+            if (matchSet.FileAndPathIds.Count == 0 && matchSet.RelativePathsByPathId.Count == 0)
+            {
+                return;
+            }
+
+            var seenPathIds = new HashSet<long>(matchSet.FileAndPathIds.Count + matchSet.RelativePathsByPathId.Count);
+            foreach (var (_, pathId) in matchSet.FileAndPathIds)
+            {
+                if (!seenPathIds.Add(pathId))
+                {
+                    continue;
+                }
+
+                ct.ThrowIfCancellationRequested();
+                var indices = arena.GetIndicesByPathIdSnapshot(pathId);
+                for (var i = 0; i < indices.Length; i++)
+                {
+                    var idx = indices[i];
+                    var origin = arena.GetOrigin(idx);
+                    if (matchSet.ContainsByLocation(origin.SerializedFileName, origin.OriginalPath, pathId))
+                    {
+                        target.Remove(idx);
+                    }
+                }
+            }
+
+            foreach (var pathId in matchSet.RelativePathsByPathId.Keys)
+            {
+                if (!seenPathIds.Add(pathId))
+                {
+                    continue;
+                }
+
+                ct.ThrowIfCancellationRequested();
+                var indices = arena.GetIndicesByPathIdSnapshot(pathId);
+                for (var i = 0; i < indices.Length; i++)
+                {
+                    var idx = indices[i];
+                    var origin = arena.GetOrigin(idx);
+                    if (matchSet.ContainsByLocation(origin.SerializedFileName, origin.OriginalPath, pathId))
+                    {
+                        target.Remove(idx);
+                    }
+                }
+            }
         }
 
         private static List<string> FindArenaUniqueIdsMatchingTerm(AssetIndexArena arena, string term, CancellationToken ct)
@@ -3988,11 +4400,23 @@ namespace AssetStudio.Analysis
             }
         }
 
+        private sealed class FilePathIdComparer : IEqualityComparer<(string FileName, long PathId)>
+        {
+            public static readonly FilePathIdComparer Instance = new();
+
+            public bool Equals((string FileName, long PathId) x, (string FileName, long PathId) y) =>
+                x.PathId == y.PathId
+                && StringComparer.OrdinalIgnoreCase.Equals(x.FileName, y.FileName);
+
+            public int GetHashCode((string FileName, long PathId) obj) =>
+                HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FileName), obj.PathId);
+        }
+
         private sealed class RelationMatchSet
         {
             public HashSet<string> UniqueIds { get; } = new(StringComparer.Ordinal);
-            public HashSet<(string FileName, long PathId)> FileAndPathIds { get; } = new();
-            public HashSet<(string RelativePath, long PathId)> RelativePathAndPathIds { get; } = new();
+            public HashSet<(string FileName, long PathId)> FileAndPathIds { get; } = new(FilePathIdComparer.Instance);
+            public Dictionary<long, HashSet<string>> RelativePathsByPathId { get; } = new();
 
             public void AddNode(AssetGraphNode node)
             {
@@ -4002,7 +4426,13 @@ namespace AssetStudio.Analysis
                 }
                 if (!string.IsNullOrWhiteSpace(node.RelativeFilePath))
                 {
-                    RelativePathAndPathIds.Add((NormalizePathKey(node.RelativeFilePath), node.Key.PathId));
+                    var normPath = NormalizePathKey(node.RelativeFilePath);
+                    if (!RelativePathsByPathId.TryGetValue(node.Key.PathId, out var set))
+                    {
+                        set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        RelativePathsByPathId[node.Key.PathId] = set;
+                    }
+                    set.Add(normPath);
                 }
             }
 
@@ -4030,22 +4460,33 @@ namespace AssetStudio.Analysis
                 return ContainsByLocation(sfName, origPath, pathId);
             }
 
-            private bool ContainsByLocation(string sfName, string origPath, long pathId)
+            internal bool ContainsByLocation(string sfName, string origPath, long pathId)
             {
-                if (!string.IsNullOrEmpty(origPath) && RelativePathAndPathIds.Count > 0)
+                if (!string.IsNullOrEmpty(origPath)
+                    && RelativePathsByPathId.Count > 0
+                    && RelativePathsByPathId.TryGetValue(pathId, out var relPaths))
                 {
                     var normOrig = NormalizePathKey(origPath);
-                    foreach (var (rel, pid) in RelativePathAndPathIds)
+                    if (relPaths.Contains(normOrig))
                     {
-                        if (pid == pathId && (string.Equals(normOrig, rel, StringComparison.OrdinalIgnoreCase)
-                            || normOrig.EndsWith("/" + rel, StringComparison.OrdinalIgnoreCase)))
+                        return true;
+                    }
+
+                    var normSpan = normOrig.AsSpan();
+                    foreach (var rel in relPaths)
+                    {
+                        if (normSpan.Length > rel.Length
+                            && normSpan[normSpan.Length - rel.Length - 1] == '/'
+                            && normSpan.EndsWith(rel.AsSpan(), StringComparison.OrdinalIgnoreCase))
                         {
                             return true;
                         }
                     }
                 }
 
-                if (!string.IsNullOrEmpty(sfName) && FileAndPathIds.Contains((NormalizeFileKey(sfName), pathId)))
+                if (!string.IsNullOrEmpty(sfName)
+                    && FileAndPathIds.Count > 0
+                    && FileAndPathIds.Contains((NormalizeFileKey(sfName), pathId)))
                 {
                     return true;
                 }
@@ -4053,22 +4494,45 @@ namespace AssetStudio.Analysis
                 return false;
             }
 
-            private static string NormalizeFileKey(string fileName) =>
-                fileName.Trim().Replace('\\', '/').ToUpperInvariant();
+            private static string NormalizeFileKey(string fileName)
+            {
+                var trimmed = fileName.AsSpan().Trim();
+                if (trimmed.Length == fileName.Length && !trimmed.Contains('\\'))
+                {
+                    return fileName;
+                }
 
-            private static string NormalizePathKey(string path) =>
-                path.Trim().Replace('\\', '/').TrimStart('/');
+                var result = trimmed.ToString();
+                return result.Contains('\\') ? result.Replace('\\', '/') : result;
+            }
+
+            private static string NormalizePathKey(string path)
+            {
+                var span = path.AsSpan().Trim().TrimStart('/');
+                if (span.Length == path.Length && !span.Contains('\\'))
+                {
+                    return path;
+                }
+
+                var result = span.ToString();
+                return result.Contains('\\') ? result.Replace('\\', '/') : result;
+            }
         }
 
         private sealed class RelationFilterContext
         {
             private readonly List<RelationMatchSet> _includeSets;
             private readonly List<RelationMatchSet> _excludeSets;
+            public readonly CompactBitSet? CandidateArenaBitSet;
 
-            public RelationFilterContext(List<RelationMatchSet> includeSets, List<RelationMatchSet> excludeSets)
+            public RelationFilterContext(
+                List<RelationMatchSet> includeSets,
+                List<RelationMatchSet> excludeSets,
+                CompactBitSet? candidateArenaBitSet)
             {
                 _includeSets = includeSets;
                 _excludeSets = excludeSets;
+                CandidateArenaBitSet = candidateArenaBitSet;
             }
 
             public bool Matches(string uid, string sfName, string origPath, long pathId)

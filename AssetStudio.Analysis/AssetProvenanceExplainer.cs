@@ -1,4 +1,7 @@
+#nullable enable
+
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -8,6 +11,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Indexing.Graph;
 
 namespace AssetStudio.Analysis
 {
@@ -87,6 +91,22 @@ namespace AssetStudio.Analysis
     {
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
+        private static readonly CompactEdgeFilter DirectOutgoingStrictFilter = new(
+            includeProven: true,
+            includeHeuristic: false,
+            includeAmbiguous: true,
+            includeMissing: true,
+            includeIncompatible: true,
+            includeCircular: true);
+
+        private static readonly CompactEdgeFilter OutgoingTraversalStrictFilter = new(
+            includeProven: true,
+            includeHeuristic: false,
+            includeAmbiguous: false,
+            includeMissing: false,
+            includeIncompatible: true,
+            includeCircular: true);
+
         private static readonly JsonSerializerOptions IndentedJsonOptions = new()
         {
             WriteIndented = true,
@@ -99,6 +119,13 @@ namespace AssetStudio.Analysis
             Converters = { new JsonStringEnumConverter() }
         };
 
+        private readonly record struct CachedNodeDisplay(
+            string AssetKey,
+            string Name,
+            ClassIDType AssetType,
+            string TypeName,
+            string ShortLabel);
+
         public static AssetProvenanceReport Explain(
             AssetDependencyGraph graph,
             ScopedAssetKey targetKey,
@@ -107,9 +134,38 @@ namespace AssetStudio.Analysis
             CancellationToken ct = default)
         {
             ArgumentNullException.ThrowIfNull(graph);
+            return ExplainCore(graph, targetKey, loadedFiles, snapshot, snapshotIndex: null, ct);
+        }
+
+        internal static Dictionary<long, List<PortableSnapshotAssetEntry>> BuildSnapshotAssetIndex(PortableBuildSnapshot snapshot)
+        {
+            ArgumentNullException.ThrowIfNull(snapshot);
+            var index = new Dictionary<long, List<PortableSnapshotAssetEntry>>();
+            for (int i = 0; i < snapshot.Assets.Count; i++)
+            {
+                var entry = snapshot.Assets[i];
+                if (!index.TryGetValue(entry.PathId, out var list))
+                {
+                    list = new List<PortableSnapshotAssetEntry>(1);
+                    index[entry.PathId] = list;
+                }
+                list.Add(entry);
+            }
+            return index;
+        }
+
+        internal static AssetProvenanceReport ExplainCore(
+            AssetDependencyGraph graph,
+            ScopedAssetKey targetKey,
+            IReadOnlyList<SerializedFile>? loadedFiles,
+            PortableBuildSnapshot? snapshot,
+            Dictionary<long, List<PortableSnapshotAssetEntry>>? snapshotIndex,
+            CancellationToken ct)
+        {
             ct.ThrowIfCancellationRequested();
 
-            graph.TryGetNode(targetKey, out var node);
+            bool hasNode = graph.TryGetNodeId(targetKey, out int targetNodeId);
+            AssetGraphNode? node = hasNode ? graph.MaterializeNode(targetNodeId) : null;
             string name = node?.Name ?? string.Empty;
             var assetType = node?.Type ?? ClassIDType.UnknownType;
             string typeName = AssetItem.GetCachedTypeString(assetType);
@@ -126,7 +182,9 @@ namespace AssetStudio.Analysis
 
             if (snapshot != null)
             {
-                var snapAsset = FindSnapshotAsset(snapshot, relFile, sfName, targetKey.PathId);
+                var snapAsset = snapshotIndex != null
+                    ? FindSnapshotAssetIndexed(snapshotIndex, relFile, sfName, targetKey.PathId)
+                    : FindSnapshotAsset(snapshot, relFile, sfName, targetKey.PathId);
                 if (snapAsset != null)
                 {
                     if (string.IsNullOrEmpty(name)) name = snapAsset.Name;
@@ -240,47 +298,93 @@ namespace AssetStudio.Analysis
                     string.IsNullOrWhiteSpace(name) ? null : name);
             }
 
-            var directIncomingEdges = graph.GetDirectConsumers(targetKey);
-            var directOutgoingEdges = graph.GetDirectDependencies(targetKey);
+            var directIncoming = new List<ProvenanceChainStep>();
+            var directOutgoing = new List<ProvenanceChainStep>();
+            List<ProvenanceDependencyChain> incomingChains;
+            List<ProvenanceDependencyChain> outgoingChains;
+            List<string> rootAnchors;
 
-            var directIncoming = new List<ProvenanceChainStep>(directIncomingEdges.Count);
-            for (int i = 0; i < directIncomingEdges.Count; i++)
+            if (hasNode)
             {
-                var e = directIncomingEdges[i];
-                graph.TryGetNode(e.Source, out var srcNode);
-                directIncoming.Add(CreateStep(e.Source, srcNode, e.RelationLabel, e.EvidenceKind.ToString()));
-            }
-            directIncoming.Sort(CompareSteps);
+                var compact = graph.CompactGraph;
+                var displayCache = new Dictionary<int, CachedNodeDisplay>();
+                var incomingFilter = CompactEdgeFilter.ProvenAndCircular;
 
-            var directOutgoing = new List<ProvenanceChainStep>(directOutgoingEdges.Count);
-            for (int i = 0; i < directOutgoingEdges.Count; i++)
-            {
-                var e = directOutgoingEdges[i];
-                if (e.Target.HasValue)
+                var incomingEdgeIds = compact.GetIncomingEdgeIds(targetNodeId);
+                for (int i = 0; i < incomingEdgeIds.Length; i++)
                 {
-                    graph.TryGetNode(e.Target.Value, out var tgtNode);
-                    directOutgoing.Add(CreateStep(e.Target.Value, tgtNode, e.RelationLabel, e.EvidenceKind.ToString()));
-                }
-                else
-                {
-                    directOutgoing.Add(new ProvenanceChainStep
+                    int edgeId = incomingEdgeIds[i];
+                    ref readonly CompactEdgeRecord edge = ref compact.GetEdge(edgeId);
+                    if (!edge.Matches(in incomingFilter))
                     {
-                        AssetKey = string.IsNullOrEmpty(e.ExternalFileName) ? "<unresolved>" : e.ExternalFileName,
-                        Name = e.Reason,
-                        AssetType = ClassIDType.UnknownType,
-                        TypeName = e.ResolutionStatus.ToString(),
-                        RelationLabel = e.RelationLabel,
-                        EvidenceKind = e.EvidenceKind.ToString()
+                        continue;
+                    }
+
+                    var srcDisplay = GetOrCacheNodeDisplay(graph, displayCache, edge.SourceNode);
+                    directIncoming.Add(new ProvenanceChainStep
+                    {
+                        AssetKey = srcDisplay.AssetKey,
+                        Name = srcDisplay.Name,
+                        AssetType = srcDisplay.AssetType,
+                        TypeName = srcDisplay.TypeName,
+                        RelationLabel = graph.FormatEdgeRelationLabel(in edge),
+                        EvidenceKind = edge.EvidenceKind.ToString()
                     });
                 }
+                directIncoming.Sort(CompareSteps);
+
+                var outgoingEdgeIds = compact.GetOutgoingEdgeIds(targetNodeId);
+                for (int i = 0; i < outgoingEdgeIds.Length; i++)
+                {
+                    int edgeId = outgoingEdgeIds[i];
+                    ref readonly CompactEdgeRecord edge = ref compact.GetEdge(edgeId);
+                    if (!edge.Matches(in DirectOutgoingStrictFilter))
+                    {
+                        continue;
+                    }
+
+                    string relation = graph.FormatEdgeRelationLabel(in edge);
+                    string evidence = edge.EvidenceKind.ToString();
+                    if (edge.TargetNode >= 0)
+                    {
+                        var tgtDisplay = GetOrCacheNodeDisplay(graph, displayCache, edge.TargetNode);
+                        directOutgoing.Add(new ProvenanceChainStep
+                        {
+                            AssetKey = tgtDisplay.AssetKey,
+                            Name = tgtDisplay.Name,
+                            AssetType = tgtDisplay.AssetType,
+                            TypeName = tgtDisplay.TypeName,
+                            RelationLabel = relation,
+                            EvidenceKind = evidence
+                        });
+                    }
+                    else
+                    {
+                        string extFile = graph.FormatEdgeExternalFileName(edgeId);
+                        directOutgoing.Add(new ProvenanceChainStep
+                        {
+                            AssetKey = string.IsNullOrEmpty(extFile) ? "<unresolved>" : extFile,
+                            Name = graph.FormatEdgeReason(edgeId),
+                            AssetType = ClassIDType.UnknownType,
+                            TypeName = edge.ResolutionStatus.ToString(),
+                            RelationLabel = relation,
+                            EvidenceKind = evidence
+                        });
+                    }
+                }
+                directOutgoing.Sort(CompareSteps);
+
+                incomingChains = BuildIncomingChains(graph, targetNodeId, displayCache, out rootAnchors, ct);
+                outgoingChains = BuildOutgoingChains(graph, targetNodeId, displayCache, ct);
             }
-            directOutgoing.Sort(CompareSteps);
+            else
+            {
+                incomingChains = new List<ProvenanceDependencyChain>(0);
+                outgoingChains = new List<ProvenanceDependencyChain>(0);
+                rootAnchors = new List<string>(0);
+            }
 
-            var incomingChains = BuildIncomingChains(graph, targetKey, out var rootAnchors, ct);
-            var outgoingChains = BuildOutgoingChains(graph, targetKey, ct);
-
-            var modifyReport = AssetImpactAnalyzer.Analyze(graph, targetKey, ImpactOperationKind.Modify);
-            var deleteReport = AssetImpactAnalyzer.Analyze(graph, targetKey, ImpactOperationKind.Remove);
+            AssetImpactAnalyzer.AnalyzeModifyAndRemove(graph, targetKey, out var modifyReport, out var deleteReport);
             var modifySummary = ToImpactSummary(modifyReport);
             var deleteSummary = ToImpactSummary(deleteReport);
 
@@ -399,100 +503,111 @@ namespace AssetStudio.Analysis
                 meta.PathId,
                 string.IsNullOrWhiteSpace(meta.Name) ? null : meta.Name);
 
-            var incomingSteps = meta.IncomingReferences
-                .Select(r => new ProvenanceChainStep
-                {
-                    AssetKey = !string.IsNullOrWhiteSpace(r.SerializedFileName)
-                        ? $"{SanitizeFileName(r.SerializedFileName)}#{r.PathId}"
-                        : r.AssetUniqueId,
-                    Name = r.Name,
-                    AssetType = r.AssetType,
-                    TypeName = string.IsNullOrWhiteSpace(r.TypeName) ? AssetItem.GetCachedTypeString(r.AssetType) : r.TypeName,
-                    RelationLabel = r.Relation,
-                    EvidenceKind = "SQLiteSemanticIndex"
-                })
-                .OrderBy(static s => s.AssetKey, StringComparer.Ordinal)
-                .ThenBy(static s => s.RelationLabel, StringComparer.Ordinal)
+            var incomingEntries = meta.IncomingReferences
+                .Select(static r => (Item: r, Step: BuildSqliteStep(r)))
+                .OrderBy(static e => e.Step.AssetKey, StringComparer.Ordinal)
+                .ThenBy(static e => e.Step.RelationLabel, StringComparer.Ordinal)
                 .ToList();
 
-            var outgoingSteps = meta.OutgoingReferences
-                .Select(r => new ProvenanceChainStep
-                {
-                    AssetKey = !string.IsNullOrWhiteSpace(r.SerializedFileName)
-                        ? $"{SanitizeFileName(r.SerializedFileName)}#{r.PathId}"
-                        : r.AssetUniqueId,
-                    Name = r.Name,
-                    AssetType = r.AssetType,
-                    TypeName = string.IsNullOrWhiteSpace(r.TypeName) ? AssetItem.GetCachedTypeString(r.AssetType) : r.TypeName,
-                    RelationLabel = r.Relation,
-                    EvidenceKind = "SQLiteSemanticIndex"
-                })
-                .OrderBy(static s => s.AssetKey, StringComparer.Ordinal)
-                .ThenBy(static s => s.RelationLabel, StringComparer.Ordinal)
+            var outgoingEntries = meta.OutgoingReferences
+                .Select(static r => (Item: r, Step: BuildSqliteStep(r)))
+                .OrderBy(static e => e.Step.AssetKey, StringComparer.Ordinal)
+                .ThenBy(static e => e.Step.RelationLabel, StringComparer.Ordinal)
                 .ToList();
 
-            var incomingChains = incomingSteps
-                .Select(s => new ProvenanceDependencyChain
+            var incomingSteps = incomingEntries.Select(static e => e.Step).ToList();
+            var outgoingSteps = outgoingEntries.Select(static e => e.Step).ToList();
+
+            var incomingChains = incomingEntries
+                .Select(e =>
                 {
-                    Direction = "Incoming",
-                    HopCount = 1,
-                    Steps = new[] { s },
-                    Summary = $"{s.Name} [{s.TypeName}] --({s.RelationLabel})--> {displayName} [{typeName}]"
+                    var s = e.Step;
+                    string suffix = FormatSqliteStatusTag(e.Item);
+                    return new ProvenanceDependencyChain
+                    {
+                        Direction = "Incoming",
+                        HopCount = 1,
+                        Steps = new[] { s },
+                        Summary = $"{s.Name} [{s.TypeName}] --({s.RelationLabel}{suffix})--> {displayName} [{typeName}]"
+                    };
                 })
                 .ToList();
 
-            var outgoingChains = outgoingSteps
-                .Select(s => new ProvenanceDependencyChain
+            var outgoingChains = outgoingEntries
+                .Select(e =>
                 {
-                    Direction = "Outgoing",
-                    HopCount = 1,
-                    Steps = new[] { s },
-                    Summary = $"{displayName} [{typeName}] --({s.RelationLabel})--> {s.Name} [{s.TypeName}]"
+                    var s = e.Step;
+                    string suffix = FormatSqliteStatusTag(e.Item);
+                    return new ProvenanceDependencyChain
+                    {
+                        Direction = "Outgoing",
+                        HopCount = 1,
+                        Steps = new[] { s },
+                        Summary = $"{displayName} [{typeName}] --({s.RelationLabel}{suffix})--> {s.Name} [{s.TypeName}]"
+                    };
                 })
                 .ToList();
 
-            var rootAnchors = incomingSteps
-                .Select(static s => $"{s.Name} ({s.TypeName}, {s.AssetKey})")
+            var provenIncoming = incomingEntries.Where(static e => e.Item.IsProven).ToList();
+            int provenIncomingCount = provenIncoming.Count;
+            int unprovenIncomingCount = incomingEntries.Count - provenIncomingCount;
+
+            var rootAnchors = provenIncoming
+                .Select(static e => $"{e.Step.Name} ({e.Step.TypeName}, {e.Step.AssetKey})")
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
 
-            var affectedExternalFiles = meta.IncomingReferences
-                .Select(r => SanitizeFileName(r.SerializedFileName))
+            var affectedExternalFiles = provenIncoming
+                .Select(e => SanitizeFileName(e.Item.SerializedFileName))
                 .Where(f => !string.IsNullOrEmpty(f) && !string.Equals(f, sfName, StringComparison.OrdinalIgnoreCase))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(static f => f, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
+            var warnings = new List<string>();
+            if (provenIncomingCount > 0)
+            {
+                warnings.Add($"Deleting this asset will break {provenIncomingCount.ToString("N0", CultureInfo.InvariantCulture)} proven direct indexed consumer reference(s).");
+            }
+            if (unprovenIncomingCount > 0)
+            {
+                warnings.Add($"{unprovenIncomingCount.ToString("N0", CultureInfo.InvariantCulture)} incoming reference(s) are heuristic or unresolved and excluded from proven consumer counts.");
+            }
+            int unresolvedOutgoingCount = outgoingEntries.Count(static e => !e.Item.IsResolved || e.Item.ResolutionStatus != AssetReferenceResolutionStatus.Resolved);
+            if (unresolvedOutgoingCount > 0)
+            {
+                warnings.Add($"{unresolvedOutgoingCount.ToString("N0", CultureInfo.InvariantCulture)} outgoing reference(s) are unresolved or non-clean in the index.");
+            }
+
+            var modifyWarnings = provenIncomingCount > 0 ? warnings.Skip(1).ToList() : warnings;
             var modifyImpact = new ProvenanceImpactSummary
             {
                 Operation = ImpactOperationKind.Modify,
-                ProvenDirectConsumerCount = incomingSteps.Count,
-                ProvenTransitiveConsumerCount = incomingSteps.Count,
+                ProvenDirectConsumerCount = provenIncomingCount,
+                ProvenTransitiveConsumerCount = provenIncomingCount,
                 AffectedExternalFileCount = affectedExternalFiles.Count,
+                WarningCount = modifyWarnings.Count,
                 AffectedExternalFiles = affectedExternalFiles,
                 DirectRewriteFiles = affectedExternalFiles,
-                Guidance = incomingSteps.Count == 0
-                    ? "No indexed consumers reference this asset; in-place modification is isolated."
-                    : $"Modifying this asset affects {incomingSteps.Count.ToString("N0", CultureInfo.InvariantCulture)} direct indexed consumer(s) across {affectedExternalFiles.Count.ToString("N0", CultureInfo.InvariantCulture)} external file(s)."
+                Warnings = modifyWarnings,
+                Guidance = provenIncomingCount == 0
+                    ? "No proven indexed consumers reference this asset; in-place modification is isolated."
+                    : $"Modifying this asset affects {provenIncomingCount.ToString("N0", CultureInfo.InvariantCulture)} proven direct indexed consumer(s) across {affectedExternalFiles.Count.ToString("N0", CultureInfo.InvariantCulture)} external file(s)."
             };
-
-            var deleteWarnings = incomingSteps.Count > 0
-                ? new[] { $"Deleting this asset will break {incomingSteps.Count.ToString("N0", CultureInfo.InvariantCulture)} direct indexed consumer reference(s)." }
-                : Array.Empty<string>();
 
             var deleteImpact = new ProvenanceImpactSummary
             {
                 Operation = ImpactOperationKind.Remove,
-                ProvenDirectConsumerCount = incomingSteps.Count,
-                ProvenTransitiveConsumerCount = incomingSteps.Count,
+                ProvenDirectConsumerCount = provenIncomingCount,
+                ProvenTransitiveConsumerCount = provenIncomingCount,
                 AffectedExternalFileCount = affectedExternalFiles.Count,
-                WarningCount = deleteWarnings.Length,
+                WarningCount = warnings.Count,
                 AffectedExternalFiles = affectedExternalFiles,
                 DirectRewriteFiles = affectedExternalFiles,
-                Warnings = deleteWarnings,
-                Guidance = incomingSteps.Count == 0
-                    ? "No indexed consumers reference this asset; removal leaves no indexed dangling references."
-                    : $"Deleting this asset leaves dangling references in {incomingSteps.Count.ToString("N0", CultureInfo.InvariantCulture)} direct consumer(s); update consumers first."
+                Warnings = warnings,
+                Guidance = provenIncomingCount == 0
+                    ? "No proven indexed consumers reference this asset; removal leaves no proven indexed dangling references."
+                    : $"Deleting this asset leaves dangling references in {provenIncomingCount.ToString("N0", CultureInfo.InvariantCulture)} proven direct consumer(s); update consumers first."
             };
 
             return new AssetProvenanceReport
@@ -513,7 +628,7 @@ namespace AssetStudio.Analysis
                 AssetGuid = guid,
                 ContentSha256 = sha256,
                 ExternalResourceRange = extRange,
-                ExistenceReason = BuildExistenceReason(displayName, typeName, meta.Container, relPath, incomingSteps.Count, incomingSteps.Count, rootAnchors),
+                ExistenceReason = BuildExistenceReason(displayName, typeName, meta.Container, relPath, provenIncomingCount, provenIncomingCount, rootAnchors),
                 RootAnchors = rootAnchors,
                 DirectIncomingReferences = incomingSteps,
                 DirectOutgoingDependencies = outgoingSteps,
@@ -523,10 +638,6 @@ namespace AssetStudio.Analysis
                 DeleteImpact = deleteImpact
             };
         }
-
-        // =====================================================================
-        // Exports: JSON, Markdown, Plain Text
-        // =====================================================================
 
         public static string ToJson(AssetProvenanceReport report, bool indented = true)
         {
@@ -665,197 +776,317 @@ namespace AssetStudio.Analysis
             File.WriteAllText(outputPath, ToPlainText(report), Utf8NoBom);
         }
 
-        // =====================================================================
-        // Transitive Chain Builders (Cycle-Safe BFS, Zero Artificial Limits)
-        // =====================================================================
-
         private static List<ProvenanceDependencyChain> BuildIncomingChains(
             AssetDependencyGraph graph,
-            ScopedAssetKey targetKey,
+            int targetNodeId,
+            Dictionary<int, CachedNodeDisplay> displayCache,
             out List<string> rootAnchors,
             CancellationToken ct)
         {
+            var compact = graph.CompactGraph;
+            int nodeCount = compact.NodeCount;
             rootAnchors = new List<string>();
-            var visited = new HashSet<ScopedAssetKey> { targetKey };
-            var childEdgeByNode = new Dictionary<ScopedAssetKey, AssetDependencyEdge>();
-            var queue = new Queue<ScopedAssetKey>();
-            queue.Enqueue(targetKey);
-
-            var reachedConsumers = new List<ScopedAssetKey>();
-            while (queue.Count > 0)
+            if (nodeCount == 0)
             {
-                ct.ThrowIfCancellationRequested();
-                var current = queue.Dequeue();
-                var incoming = graph.GetDirectConsumers(current);
-                for (int i = 0; i < incoming.Count; i++)
-                {
-                    var edge = incoming[i];
-                    if (visited.Add(edge.Source))
-                    {
-                        childEdgeByNode[edge.Source] = edge;
-                        reachedConsumers.Add(edge.Source);
-                        queue.Enqueue(edge.Source);
-                    }
-                }
+                return new List<ProvenanceDependencyChain>(0);
             }
 
-            var chains = new List<ProvenanceDependencyChain>(reachedConsumers.Count);
-            graph.TryGetNode(targetKey, out var targetNode);
-            string targetDisplay = FormatNodeShort(targetKey, targetNode);
+            int[]? parentEdgeIds = null;
+            int[]? parentNodeIds = null;
 
-            for (int i = 0; i < reachedConsumers.Count; i++)
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                var consumerKey = reachedConsumers[i];
-                var steps = new List<ProvenanceChainStep>();
-                var cursor = consumerKey;
-                var guard = new HashSet<ScopedAssetKey>();
+                parentEdgeIds = ArrayPool<int>.Shared.Rent(nodeCount);
+                parentNodeIds = ArrayPool<int>.Shared.Rent(nodeCount);
 
-                while (cursor != targetKey && guard.Add(cursor) && childEdgeByNode.TryGetValue(cursor, out var edge))
+                var filter = CompactEdgeFilter.ProvenAndCircular;
+                ReadOnlySpan<int> start = stackalloc int[1] { targetNodeId };
+                var reachedBitSet = CompactGraphAlgorithms.FindShortestPathsToAll(
+                    compact,
+                    start,
+                    GraphTraversalDirection.Incoming,
+                    in filter,
+                    parentEdgeIds,
+                    parentNodeIds,
+                    distances: null,
+                    maxDepth: int.MaxValue,
+                    includeStartNodes: false,
+                    cancellationToken: ct);
+
+                if (reachedBitSet.IsEmpty)
                 {
-                    graph.TryGetNode(edge.Source, out var srcNode);
-                    steps.Add(CreateStep(edge.Source, srcNode, edge.RelationLabel, edge.EvidenceKind.ToString()));
-                    if (!edge.Target.HasValue)
+                    return new List<ProvenanceDependencyChain>(0);
+                }
+
+                var reachedNodes = new List<int>(reachedBitSet.Count);
+                reachedBitSet.CopySetBitsTo(reachedNodes);
+
+                var chains = new List<ProvenanceDependencyChain>(reachedNodes.Count);
+                var targetDisplay = GetOrCacheNodeDisplay(graph, displayCache, targetNodeId).ShortLabel;
+                var edgePathScratch = new List<int>(16);
+                var sb = new StringBuilder(160);
+
+                for (int i = 0; i < reachedNodes.Count; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int consumerNodeId = reachedNodes[i];
+                    edgePathScratch.Clear();
+                    CompactGraphAlgorithms.ReconstructEdgePath(
+                        compact,
+                        consumerNodeId,
+                        parentEdgeIds,
+                        parentNodeIds,
+                        edgePathScratch);
+
+                    if (edgePathScratch.Count == 0)
                     {
-                        break;
+                        continue;
                     }
-                    cursor = edge.Target.Value;
+
+                    var steps = new ProvenanceChainStep[edgePathScratch.Count];
+                    sb.Clear();
+                    for (int s = 0; s < edgePathScratch.Count; s++)
+                    {
+                        int edgeId = edgePathScratch[edgePathScratch.Count - 1 - s];
+                        ref readonly CompactEdgeRecord edge = ref compact.GetEdge(edgeId);
+                        var srcDisplay = GetOrCacheNodeDisplay(graph, displayCache, edge.SourceNode);
+                        string rel = graph.FormatEdgeRelationLabel(in edge);
+                        steps[s] = new ProvenanceChainStep
+                        {
+                            AssetKey = srcDisplay.AssetKey,
+                            Name = srcDisplay.Name,
+                            AssetType = srcDisplay.AssetType,
+                            TypeName = srcDisplay.TypeName,
+                            RelationLabel = rel,
+                            EvidenceKind = edge.EvidenceKind.ToString()
+                        };
+
+                        sb.Append(srcDisplay.Name)
+                            .Append(" [")
+                            .Append(srcDisplay.TypeName)
+                            .Append("] --(")
+                            .Append(rel)
+                            .Append(")--> ");
+                    }
+                    sb.Append(targetDisplay);
+
+                    bool isRoot = true;
+                    var consumerIncoming = compact.GetIncomingEdgeIds(consumerNodeId);
+                    for (int e = 0; e < consumerIncoming.Length; e++)
+                    {
+                        if (compact.GetEdge(consumerIncoming[e]).Matches(in filter))
+                        {
+                            isRoot = false;
+                            break;
+                        }
+                    }
+
+                    if (isRoot)
+                    {
+                        rootAnchors.Add(GetOrCacheNodeDisplay(graph, displayCache, consumerNodeId).ShortLabel);
+                    }
+
+                    chains.Add(new ProvenanceDependencyChain
+                    {
+                        Direction = "Incoming",
+                        HopCount = steps.Length,
+                        Steps = steps,
+                        Summary = sb.ToString()
+                    });
                 }
 
-                if (steps.Count == 0)
+                rootAnchors.Sort(StringComparer.Ordinal);
+                chains.Sort(static (a, b) =>
                 {
-                    continue;
-                }
-
-                bool isRoot = graph.GetDirectConsumers(consumerKey).Count == 0;
-                if (isRoot)
-                {
-                    graph.TryGetNode(consumerKey, out var rootNode);
-                    rootAnchors.Add(FormatNodeShort(consumerKey, rootNode));
-                }
-
-                var sb = new StringBuilder();
-                for (int s = 0; s < steps.Count; s++)
-                {
-                    var step = steps[s];
-                    sb.Append(step.Name)
-                        .Append(" [")
-                        .Append(step.TypeName)
-                        .Append("] --(")
-                        .Append(step.RelationLabel)
-                        .Append(")--> ");
-                }
-                sb.Append(targetDisplay);
-
-                chains.Add(new ProvenanceDependencyChain
-                {
-                    Direction = "Incoming",
-                    HopCount = steps.Count,
-                    Steps = steps,
-                    Summary = sb.ToString()
+                    int cmp = a.HopCount.CompareTo(b.HopCount);
+                    return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Summary, b.Summary);
                 });
+                return chains;
             }
-
-            rootAnchors.Sort(StringComparer.Ordinal);
-            chains.Sort(static (a, b) =>
+            finally
             {
-                int cmp = a.HopCount.CompareTo(b.HopCount);
-                return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Summary, b.Summary);
-            });
-            return chains;
+                if (parentEdgeIds != null) ArrayPool<int>.Shared.Return(parentEdgeIds, clearArray: false);
+                if (parentNodeIds != null) ArrayPool<int>.Shared.Return(parentNodeIds, clearArray: false);
+            }
         }
 
         private static List<ProvenanceDependencyChain> BuildOutgoingChains(
             AssetDependencyGraph graph,
-            ScopedAssetKey sourceKey,
+            int sourceNodeId,
+            Dictionary<int, CachedNodeDisplay> displayCache,
             CancellationToken ct)
         {
-            var visited = new HashSet<ScopedAssetKey> { sourceKey };
-            var parentEdgeByNode = new Dictionary<ScopedAssetKey, AssetDependencyEdge>();
-            var queue = new Queue<ScopedAssetKey>();
-            queue.Enqueue(sourceKey);
-
-            var reachedDeps = new List<ScopedAssetKey>();
-            while (queue.Count > 0)
+            var compact = graph.CompactGraph;
+            int nodeCount = compact.NodeCount;
+            if (nodeCount == 0)
             {
-                ct.ThrowIfCancellationRequested();
-                var current = queue.Dequeue();
-                var outgoing = graph.GetDirectDependencies(current);
-                for (int i = 0; i < outgoing.Count; i++)
+                return new List<ProvenanceDependencyChain>(0);
+            }
+
+            int[]? parentEdgeIds = null;
+            int[]? parentNodeIds = null;
+
+            try
+            {
+                parentEdgeIds = ArrayPool<int>.Shared.Rent(nodeCount);
+                parentNodeIds = ArrayPool<int>.Shared.Rent(nodeCount);
+
+                ReadOnlySpan<int> start = stackalloc int[1] { sourceNodeId };
+                var reachedBitSet = CompactGraphAlgorithms.FindShortestPathsToAll(
+                    compact,
+                    start,
+                    GraphTraversalDirection.Outgoing,
+                    in OutgoingTraversalStrictFilter,
+                    parentEdgeIds,
+                    parentNodeIds,
+                    distances: null,
+                    maxDepth: int.MaxValue,
+                    includeStartNodes: false,
+                    cancellationToken: ct);
+
+                if (reachedBitSet.IsEmpty)
                 {
-                    var edge = outgoing[i];
-                    if (edge.Target.HasValue && visited.Add(edge.Target.Value))
+                    return new List<ProvenanceDependencyChain>(0);
+                }
+
+                var reachedNodes = new List<int>(reachedBitSet.Count);
+                reachedBitSet.CopySetBitsTo(reachedNodes);
+
+                var chains = new List<ProvenanceDependencyChain>(reachedNodes.Count);
+                var sourceDisplay = GetOrCacheNodeDisplay(graph, displayCache, sourceNodeId).ShortLabel;
+                var edgePathScratch = new List<int>(16);
+                var sb = new StringBuilder(160);
+
+                for (int i = 0; i < reachedNodes.Count; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int depNodeId = reachedNodes[i];
+                    edgePathScratch.Clear();
+                    CompactGraphAlgorithms.ReconstructEdgePath(
+                        compact,
+                        depNodeId,
+                        parentEdgeIds,
+                        parentNodeIds,
+                        edgePathScratch);
+
+                    if (edgePathScratch.Count == 0)
                     {
-                        parentEdgeByNode[edge.Target.Value] = edge;
-                        reachedDeps.Add(edge.Target.Value);
-                        queue.Enqueue(edge.Target.Value);
+                        continue;
                     }
-                }
-            }
 
-            var chains = new List<ProvenanceDependencyChain>(reachedDeps.Count);
-            graph.TryGetNode(sourceKey, out var sourceNode);
-            string sourceDisplay = FormatNodeShort(sourceKey, sourceNode);
+                    var steps = new ProvenanceChainStep[edgePathScratch.Count];
+                    sb.Clear();
+                    sb.Append(sourceDisplay);
+                    for (int s = 0; s < edgePathScratch.Count; s++)
+                    {
+                        int edgeId = edgePathScratch[s];
+                        ref readonly CompactEdgeRecord edge = ref compact.GetEdge(edgeId);
+                        var tgtDisplay = GetOrCacheNodeDisplay(graph, displayCache, edge.TargetNode);
+                        string rel = graph.FormatEdgeRelationLabel(in edge);
+                        steps[s] = new ProvenanceChainStep
+                        {
+                            AssetKey = tgtDisplay.AssetKey,
+                            Name = tgtDisplay.Name,
+                            AssetType = tgtDisplay.AssetType,
+                            TypeName = tgtDisplay.TypeName,
+                            RelationLabel = rel,
+                            EvidenceKind = edge.EvidenceKind.ToString()
+                        };
 
-            for (int i = 0; i < reachedDeps.Count; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                var depKey = reachedDeps[i];
-                var reversedEdges = new List<AssetDependencyEdge>();
-                var cursor = depKey;
-                var guard = new HashSet<ScopedAssetKey>();
+                        sb.Append(" --(")
+                            .Append(rel)
+                            .Append(")--> ")
+                            .Append(tgtDisplay.Name)
+                            .Append(" [")
+                            .Append(tgtDisplay.TypeName)
+                            .Append(']');
+                    }
 
-                while (cursor != sourceKey && guard.Add(cursor) && parentEdgeByNode.TryGetValue(cursor, out var edge))
-                {
-                    reversedEdges.Add(edge);
-                    cursor = edge.Source;
-                }
-
-                if (reversedEdges.Count == 0)
-                {
-                    continue;
-                }
-
-                reversedEdges.Reverse();
-                var steps = new List<ProvenanceChainStep>(reversedEdges.Count);
-                var sb = new StringBuilder();
-                sb.Append(sourceDisplay);
-                for (int s = 0; s < reversedEdges.Count; s++)
-                {
-                    var edge = reversedEdges[s];
-                    var tgtKey = edge.Target!.Value;
-                    graph.TryGetNode(tgtKey, out var tgtNode);
-                    var step = CreateStep(tgtKey, tgtNode, edge.RelationLabel, edge.EvidenceKind.ToString());
-                    steps.Add(step);
-                    sb.Append(" --(")
-                        .Append(step.RelationLabel)
-                        .Append(")--> ")
-                        .Append(step.Name)
-                        .Append(" [")
-                        .Append(step.TypeName)
-                        .Append(']');
+                    chains.Add(new ProvenanceDependencyChain
+                    {
+                        Direction = "Outgoing",
+                        HopCount = steps.Length,
+                        Steps = steps,
+                        Summary = sb.ToString()
+                    });
                 }
 
-                chains.Add(new ProvenanceDependencyChain
+                chains.Sort(static (a, b) =>
                 {
-                    Direction = "Outgoing",
-                    HopCount = steps.Count,
-                    Steps = steps,
-                    Summary = sb.ToString()
+                    int cmp = a.HopCount.CompareTo(b.HopCount);
+                    return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Summary, b.Summary);
                 });
+                return chains;
             }
-
-            chains.Sort(static (a, b) =>
+            finally
             {
-                int cmp = a.HopCount.CompareTo(b.HopCount);
-                return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Summary, b.Summary);
-            });
-            return chains;
+                if (parentEdgeIds != null) ArrayPool<int>.Shared.Return(parentEdgeIds, clearArray: false);
+                if (parentNodeIds != null) ArrayPool<int>.Shared.Return(parentNodeIds, clearArray: false);
+            }
         }
 
-        // =====================================================================
-        // Helpers
-        // =====================================================================
+        private static CachedNodeDisplay GetOrCacheNodeDisplay(
+            AssetDependencyGraph graph,
+            Dictionary<int, CachedNodeDisplay> cache,
+            int nodeId)
+        {
+            if (cache.TryGetValue(nodeId, out var existing))
+            {
+                return existing;
+            }
+
+            graph.GetNodeSummary(nodeId, out var key, out string rawName, out var type);
+            string typeName = AssetItem.GetCachedTypeString(type);
+            string name = !string.IsNullOrWhiteSpace(rawName) ? rawName : $"{typeName} ({key.PathId})";
+            var display = new CachedNodeDisplay(
+                key.FormattedKey,
+                name,
+                type,
+                typeName,
+                $"{name} [{typeName}]");
+            cache[nodeId] = display;
+            return display;
+        }
+
+        private static ProvenanceChainStep BuildSqliteStep(AssetReferenceItem r)
+        {
+            string typeName = !string.IsNullOrWhiteSpace(r.TypeName)
+                ? r.TypeName
+                : (!r.IsResolved && r.ResolutionStatus != AssetReferenceResolutionStatus.Resolved
+                    ? r.ResolutionStatus.ToString()
+                    : AssetItem.GetCachedTypeString(r.AssetType));
+            string assetKey = !string.IsNullOrWhiteSpace(r.SerializedFileName)
+                ? $"{SanitizeFileName(r.SerializedFileName)}#{r.PathId}"
+                : (!string.IsNullOrWhiteSpace(r.AssetUniqueId) ? r.AssetUniqueId : "<unresolved>");
+            string evidenceKind = r.EvidenceKind != AssetReferenceEvidenceKind.Unknown
+                ? r.EvidenceKind.ToString()
+                : "SQLiteSemanticIndex";
+
+            return new ProvenanceChainStep
+            {
+                AssetKey = assetKey,
+                Name = r.Name,
+                AssetType = r.AssetType,
+                TypeName = typeName,
+                RelationLabel = r.Relation,
+                EvidenceKind = evidenceKind
+            };
+        }
+
+        private static string FormatSqliteStatusTag(AssetReferenceItem r)
+        {
+            if (r.ResolutionStatus != AssetReferenceResolutionStatus.Resolved)
+            {
+                return $" | {r.ResolutionStatus}";
+            }
+
+            if (r.EvidenceKind == AssetReferenceEvidenceKind.Heuristic)
+            {
+                return " | Heuristic";
+            }
+
+            return !r.IsResolved ? " | Unresolved" : string.Empty;
+        }
 
         private static ProvenanceImpactSummary ToImpactSummary(AssetImpactReport report)
         {
@@ -911,38 +1142,39 @@ namespace AssetStudio.Analysis
             return sb.ToString();
         }
 
-        private static ProvenanceChainStep CreateStep(
-            ScopedAssetKey key,
-            AssetGraphNode? node,
-            string relationLabel,
-            string evidenceKind)
-        {
-            var type = node?.Type ?? ClassIDType.UnknownType;
-            string typeName = AssetItem.GetCachedTypeString(type);
-            string name = !string.IsNullOrWhiteSpace(node?.Name) ? node!.Name : $"{typeName} ({key.PathId})";
-            return new ProvenanceChainStep
-            {
-                AssetKey = key.FormattedKey,
-                Name = name,
-                AssetType = type,
-                TypeName = typeName,
-                RelationLabel = relationLabel ?? string.Empty,
-                EvidenceKind = evidenceKind ?? string.Empty
-            };
-        }
-
-        private static string FormatNodeShort(ScopedAssetKey key, AssetGraphNode? node)
-        {
-            var type = node?.Type ?? ClassIDType.UnknownType;
-            string typeName = AssetItem.GetCachedTypeString(type);
-            string name = !string.IsNullOrWhiteSpace(node?.Name) ? node!.Name : $"{typeName} ({key.PathId})";
-            return $"{name} [{typeName}]";
-        }
-
         private static int CompareSteps(ProvenanceChainStep a, ProvenanceChainStep b)
         {
             int cmp = StringComparer.Ordinal.Compare(a.AssetKey, b.AssetKey);
             return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.RelationLabel, b.RelationLabel);
+        }
+
+        private static PortableSnapshotAssetEntry? FindSnapshotAssetIndexed(
+            Dictionary<long, List<PortableSnapshotAssetEntry>> index,
+            string relFile,
+            string sfName,
+            long pathId)
+        {
+            if (!index.TryGetValue(pathId, out var candidates))
+            {
+                return null;
+            }
+
+            PortableSnapshotAssetEntry? fallback = null;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                var a = candidates[i];
+                if (!string.IsNullOrEmpty(relFile) && string.Equals(a.RelativeFilePath, relFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    return a;
+                }
+
+                if (!string.IsNullOrEmpty(sfName) && string.Equals(a.SerializedFileName, sfName, StringComparison.OrdinalIgnoreCase))
+                {
+                    fallback = a;
+                }
+            }
+
+            return fallback;
         }
 
         private static PortableSnapshotAssetEntry? FindSnapshotAsset(
