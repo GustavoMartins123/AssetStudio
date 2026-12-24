@@ -1670,16 +1670,19 @@ namespace AssetStudio.Indexing
                     }
                 }
 
+                DecompressedBundleCache? retentionDecompCache = null;
                 if (!string.IsNullOrWhiteSpace(effectiveDecompressedRoot) && Directory.Exists(effectiveDecompressedRoot))
                 {
+                    retentionDecompCache = new DecompressedBundleCache(effectiveDecompressedRoot);
                     foreach (var bundleDir in EnumerateDecompressedBundleDirectories(effectiveDecompressedRoot))
                     {
                         try
                         {
                             if (bundleDir.LastAccessUtc < cutoffUtc!.Value
-                                && CacheObservabilityService.IsPathStrictlyInsideCacheRoot(effectiveDecompressedRoot, bundleDir.DirectoryPath, allowEqualRoot: false, caseSensitive))
+                                && CacheObservabilityService.IsPathStrictlyInsideCacheRoot(effectiveDecompressedRoot, bundleDir.DirectoryPath, allowEqualRoot: false, caseSensitive)
+                                && !AssetStudio.Storage.StoragePathProtection.IsProtectedPath(bundleDir.DirectoryPath)
+                                && retentionDecompCache.TryEvictBundleDirectory(bundleDir.DirectoryPath, out _))
                             {
-                                Directory.Delete(bundleDir.DirectoryPath, recursive: true);
                                 removedDecompressedDirs++;
                             }
                         }
@@ -1746,9 +1749,9 @@ namespace AssetStudio.Indexing
                     : Math.Max(0L, (long)Math.Floor(policy.MaxDiskCacheBytes * policy.HighWaterRatio));
                 long bytesToReclaim = Math.Max(0L, currentBytes - targetBytes);
 
-                // 3a. Prune LRU decompressed bundle directories first (typically largest cold footprint).
                 if (bytesToReclaim > 0 && !string.IsNullOrWhiteSpace(effectiveDecompressedRoot) && Directory.Exists(effectiveDecompressedRoot))
                 {
+                    var decompCache = new DecompressedBundleCache(effectiveDecompressedRoot);
                     var bundleDirs = EnumerateDecompressedBundleDirectories(effectiveDecompressedRoot)
                         .OrderBy(static d => d.LastAccessUtc)
                         .ToList();
@@ -1759,22 +1762,16 @@ namespace AssetStudio.Indexing
                             break;
                         }
 
-                        if (CacheObservabilityService.IsPathStrictlyInsideCacheRoot(effectiveDecompressedRoot, dir.DirectoryPath, allowEqualRoot: false, caseSensitive))
+                        if (CacheObservabilityService.IsPathStrictlyInsideCacheRoot(effectiveDecompressedRoot, dir.DirectoryPath, allowEqualRoot: false, caseSensitive)
+                            && !AssetStudio.Storage.StoragePathProtection.IsProtectedPath(dir.DirectoryPath)
+                            && decompCache.TryEvictBundleDirectory(dir.DirectoryPath, out long evictedDirBytes))
                         {
-                            try
-                            {
-                                Directory.Delete(dir.DirectoryPath, recursive: true);
-                                removedDecompressedDirs++;
-                                bytesToReclaim -= dir.TotalBytes;
-                            }
-                            catch
-                            {
-                            }
+                            removedDecompressedDirs++;
+                            bytesToReclaim -= evictedDirBytes > 0 ? evictedDirBytes : dir.TotalBytes;
                         }
                     }
                 }
 
-                // 3b. Prune LRU external preview files under PreviewCacheRoot or IndexCacheRoot/PreviewPayloads.
                 if (bytesToReclaim > 0)
                 {
                     var externalPreviewCandidates = new List<(string FilePath, string Root, DateTime LastAccessUtc, long Bytes)>();
@@ -1782,7 +1779,9 @@ namespace AssetStudio.Indexing
                     {
                         foreach (var file in EnumerateFilesSafe(effectivePreviewRoot))
                         {
-                            if (TryGetFileMeta(file, out var len, out var mtime))
+                            if (!AssetStudio.Storage.StoragePathProtection.IsProtectedPath(file)
+                                && !string.Equals(Path.GetFileName(file), AssetStudio.Storage.StoragePathProtection.OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase)
+                                && TryGetFileMeta(file, out var len, out var mtime))
                             {
                                 externalPreviewCandidates.Add((file, effectivePreviewRoot, mtime, len));
                             }
@@ -1794,12 +1793,17 @@ namespace AssetStudio.Indexing
                     {
                         foreach (var file in EnumerateFilesSafe(inlinePayloadsDir))
                         {
-                            if (TryGetFileMeta(file, out var len, out var mtime))
+                            if (!AssetStudio.Storage.StoragePathProtection.IsProtectedPath(file)
+                                && !string.Equals(Path.GetFileName(file), AssetStudio.Storage.StoragePathProtection.OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase)
+                                && TryGetFileMeta(file, out var len, out var mtime))
                             {
                                 externalPreviewCandidates.Add((file, effectiveIndexRoot, mtime, len));
                             }
                         }
                     }
+
+                    var dbReferencesByPath = BuildExternalPayloadReferenceMap(effectiveIndexRoot, dbFiles, caseSensitive, out bool allDatabasesReadable);
+                    var pathComparer = caseSensitive ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
                     foreach (var candidate in externalPreviewCandidates.OrderBy(static c => c.LastAccessUtc))
                     {
@@ -1808,11 +1812,61 @@ namespace AssetStudio.Indexing
                             break;
                         }
 
-                        if (CacheObservabilityService.IsPathStrictlyInsideCacheRoot(candidate.Root, candidate.FilePath, allowEqualRoot: false, caseSensitive)
-                            && TryDeleteFileSafe(candidate.FilePath, out var removedLen))
+                        if (!CacheObservabilityService.IsPathStrictlyInsideCacheRoot(candidate.Root, candidate.FilePath, allowEqualRoot: false, caseSensitive)
+                            || AssetStudio.Storage.StoragePathProtection.IsProtectedPath(candidate.FilePath))
+                        {
+                            continue;
+                        }
+
+                        string normalizedCandidate;
+                        try
+                        {
+                            normalizedCandidate = AssetStudio.Storage.StoragePathProtection.NormalizeFullPath(candidate.FilePath);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+
+                        if (!allDatabasesReadable)
+                        {
+                            continue;
+                        }
+
+                        bool rowsCleared = true;
+                        if (dbReferencesByPath.TryGetValue(normalizedCandidate, out var referencingDbs))
+                        {
+                            foreach (var refDb in referencingDbs)
+                            {
+                                if (!TryDeleteExternalPayloadRows(
+                                        refDb,
+                                        candidate.FilePath,
+                                        normalizedCandidate,
+                                        pathComparer,
+                                        out int deletedArtifacts,
+                                        out int deletedPreviews))
+                                {
+                                    rowsCleared = false;
+                                    break;
+                                }
+
+                                if (deletedArtifacts > 0 || deletedPreviews > 0)
+                                {
+                                    lruArtifacts += deletedArtifacts;
+                                    lruPreviews += deletedPreviews;
+                                    modifiedDbs.Add(refDb);
+                                }
+                            }
+                        }
+
+                        if (rowsCleared && TryDeleteFileSafe(candidate.FilePath, out var removedLen))
                         {
                             deletedExternalFiles++;
                             bytesToReclaim -= removedLen;
+                            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordEviction(
+                                AssetStudio.Caching.CacheCategory.Thumbnail,
+                                null,
+                                removedLen);
                         }
                     }
                 }
@@ -2000,6 +2054,13 @@ namespace AssetStudio.Indexing
             int vacuumedDbs = vacuumedDbSet.Count;
             long bytesAfter = MeasureTotalDiskBytes(activeRoots);
             long reclaimed = Math.Max(0L, bytesBefore - bytesAfter);
+            if (reclaimed > 0)
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordReclaimedBytes(
+                    AssetStudio.Caching.CacheCategory.Sqlite,
+                    null,
+                    reclaimed);
+            }
             bool withinBudget = bytesAfter <= policy.MaxDiskCacheBytes;
             var summary = string.Create(
                 CultureInfo.InvariantCulture,
@@ -2024,6 +2085,219 @@ namespace AssetStudio.Indexing
         // =========================================================================
         // Internal Helpers
         // =========================================================================
+
+        private static Dictionary<string, List<string>> BuildExternalPayloadReferenceMap(
+            string effectiveIndexRoot,
+            string[] dbFiles,
+            bool caseSensitive,
+            out bool allDatabasesReadable)
+        {
+            allDatabasesReadable = true;
+            var comparer = caseSensitive ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            var map = new Dictionary<string, List<string>>(comparer);
+
+            void RecordRef(string? rawPath, string dbPath)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath))
+                {
+                    return;
+                }
+
+                string normalized;
+                try
+                {
+                    normalized = AssetStudio.Storage.StoragePathProtection.NormalizeFullPath(rawPath);
+                }
+                catch
+                {
+                    return;
+                }
+
+                if (!map.TryGetValue(normalized, out var list))
+                {
+                    list = new List<string>(1);
+                    map[normalized] = list;
+                }
+
+                if (!list.Contains(dbPath, comparer))
+                {
+                    list.Add(dbPath);
+                }
+            }
+
+            foreach (var dbPath in dbFiles)
+            {
+                if (!CacheObservabilityService.IsPathStrictlyInsideCacheRoot(effectiveIndexRoot, dbPath, allowEqualRoot: false, caseSensitive))
+                {
+                    allDatabasesReadable = false;
+                    continue;
+                }
+
+                if (!SQLiteProjectIndexCache.HasValidSqliteHeader(dbPath))
+                {
+                    allDatabasesReadable = false;
+                    continue;
+                }
+
+                try
+                {
+                    using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false);
+                    using var tx = conn.BeginTransaction();
+
+                    if (TableExists(conn, tx, "PreviewCacheEntries"))
+                    {
+                        using var cmd = conn.CreateCommand();
+                        cmd.Transaction = tx;
+                        cmd.CommandText = "SELECT DISTINCT PayloadPath FROM PreviewCacheEntries WHERE PayloadPath <> '';";
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            if (!reader.IsDBNull(0))
+                            {
+                                RecordRef(reader.GetString(0), dbPath);
+                            }
+                        }
+                    }
+
+                    if (TableExists(conn, tx, "CacheArtifactEntries"))
+                    {
+                        using var cmd = conn.CreateCommand();
+                        cmd.Transaction = tx;
+                        cmd.CommandText = "SELECT DISTINCT PayloadPath FROM CacheArtifactEntries WHERE PayloadPath <> '';";
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            if (!reader.IsDBNull(0))
+                            {
+                                RecordRef(reader.GetString(0), dbPath);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    allDatabasesReadable = false;
+                }
+            }
+
+            return map;
+        }
+
+        private static bool TryDeleteExternalPayloadRows(
+            string dbPath,
+            string rawPath,
+            string normalizedTarget,
+            StringComparer pathComparer,
+            out int deletedArtifacts,
+            out int deletedPreviews)
+        {
+            deletedArtifacts = 0;
+            deletedPreviews = 0;
+            try
+            {
+                using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false);
+                using var tx = conn.BeginTransaction();
+
+                if (TableExists(conn, tx, "PreviewCacheEntries"))
+                {
+                    var matchingIds = new List<long>();
+                    using (var selCmd = conn.CreateCommand())
+                    {
+                        selCmd.Transaction = tx;
+                        selCmd.CommandText = "SELECT Id, PayloadPath FROM PreviewCacheEntries WHERE PayloadPath <> '';";
+                        using var reader = selCmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            if (!reader.IsDBNull(1))
+                            {
+                                string rowPath = reader.GetString(1);
+                                if (pathComparer.Equals(rowPath, rawPath) || pathComparer.Equals(TryNormalizeSafe(rowPath), normalizedTarget))
+                                {
+                                    matchingIds.Add(reader.GetInt64(0));
+                                }
+                            }
+                        }
+                    }
+
+                    if (matchingIds.Count > 0)
+                    {
+                        using var delCmd = conn.CreateCommand();
+                        delCmd.Transaction = tx;
+                        delCmd.CommandText = "DELETE FROM PreviewCacheEntries WHERE Id = @id;";
+                        var pId = delCmd.Parameters.Add("@id", SqliteType.Integer);
+                        for (int i = 0; i < matchingIds.Count; i++)
+                        {
+                            pId.Value = matchingIds[i];
+                            deletedPreviews += delCmd.ExecuteNonQuery();
+                        }
+                    }
+                }
+
+                if (TableExists(conn, tx, "CacheArtifactEntries"))
+                {
+                    var matchingArtifacts = new List<(long ProjectId, string SourcePath, string Kind, string Qualifier)>();
+                    using (var selCmd = conn.CreateCommand())
+                    {
+                        selCmd.Transaction = tx;
+                        selCmd.CommandText = "SELECT ProjectId, SourceRelativePath, ArtifactKind, ArtifactQualifier, PayloadPath FROM CacheArtifactEntries WHERE PayloadPath <> '';";
+                        using var reader = selCmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            if (!reader.IsDBNull(4))
+                            {
+                                string rowPath = reader.GetString(4);
+                                if (pathComparer.Equals(rowPath, rawPath) || pathComparer.Equals(TryNormalizeSafe(rowPath), normalizedTarget))
+                                {
+                                    matchingArtifacts.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
+                                }
+                            }
+                        }
+                    }
+
+                    if (matchingArtifacts.Count > 0)
+                    {
+                        using var delCmd = conn.CreateCommand();
+                        delCmd.Transaction = tx;
+                        delCmd.CommandText = @"
+                            DELETE FROM CacheArtifactEntries
+                            WHERE ProjectId = @pid AND SourceRelativePath = @path
+                              AND ArtifactKind = @kind AND ArtifactQualifier = @qual;";
+                        var pPid = delCmd.Parameters.Add("@pid", SqliteType.Integer);
+                        var pPath = delCmd.Parameters.Add("@path", SqliteType.Text);
+                        var pKind = delCmd.Parameters.Add("@kind", SqliteType.Text);
+                        var pQual = delCmd.Parameters.Add("@qual", SqliteType.Text);
+                        for (int i = 0; i < matchingArtifacts.Count; i++)
+                        {
+                            var item = matchingArtifacts[i];
+                            pPid.Value = item.ProjectId;
+                            pPath.Value = item.SourcePath;
+                            pKind.Value = item.Kind;
+                            pQual.Value = item.Qualifier;
+                            deletedArtifacts += delCmd.ExecuteNonQuery();
+                        }
+                    }
+                }
+
+                tx.Commit();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string TryNormalizeSafe(string path)
+        {
+            try
+            {
+                return AssetStudio.Storage.StoragePathProtection.NormalizeFullPath(path);
+            }
+            catch
+            {
+                return path;
+            }
+        }
 
         private static List<string> FilterUnreferencedExternalPaths(
             SqliteConnection conn,

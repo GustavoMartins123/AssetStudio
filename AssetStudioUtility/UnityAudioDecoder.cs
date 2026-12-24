@@ -255,7 +255,10 @@ namespace AssetStudio
 
                     if (codec == UnityAudioCodec.Vorbis)
                     {
-                        string tempOggPath = MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_fsbvorb_", ".ogg");
+                        string tempOggPath = MediaTempFiles.CreateUniquePath(
+                            AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false),
+                            "assetstudio_fsbvorb_",
+                            ".ogg");
                         bool reconstructed = false;
                         try
                         {

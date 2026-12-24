@@ -109,7 +109,7 @@ namespace AssetStudio
 
             if (!outputStream.CanSeek && estimatedBytes > MaxInMemoryBufferBytes)
             {
-                string tempPath = Path.Combine(Path.GetTempPath(), $"assetstudio_fbx_{Guid.NewGuid():N}.tmp");
+                string tempPath = AssetStudio.Storage.TempStorageRouter.Default.ResolveTempFilePath("assetstudio_fbx", ".tmp", estimatedBytes);
                 using var tempStream = new FileStream(
                     tempPath,
                     FileMode.CreateNew,

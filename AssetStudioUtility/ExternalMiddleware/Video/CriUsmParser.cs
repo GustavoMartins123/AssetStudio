@@ -1433,7 +1433,10 @@ namespace AssetStudio.ExternalMiddleware.Video
                 ? options.MaxDurationSeconds
                 : null;
 
-            string tempPath = MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_usm_audio_", ".sfa");
+            string tempPath = MediaTempFiles.CreateUniquePath(
+                AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false),
+                "assetstudio_usm_audio_",
+                ".sfa");
             try
             {
                 long written;
@@ -1622,7 +1625,10 @@ namespace AssetStudio.ExternalMiddleware.Video
                 : ExternalPreviewOptions.DefaultMaxPreviewBytes;
             long? effectiveMaxBytes = maxBytes == int.MaxValue ? null : maxBytes;
 
-            string tempFilePath = MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_usm_preview_", ".sfa");
+            string tempFilePath = MediaTempFiles.CreateUniquePath(
+                AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false),
+                "assetstudio_usm_preview_",
+                ".sfa");
             try
             {
                 using (var demuxBuffer = new FileStream(tempFilePath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, CopyBufferSize, FileOptions.DeleteOnClose))

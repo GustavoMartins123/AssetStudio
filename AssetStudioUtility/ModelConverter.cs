@@ -2730,8 +2730,16 @@ namespace AssetStudio
         {
             // Instances reuse the same immutable buffers and keep their own material bindings.
             if (!combine && _staticMeshGeometryCache.TryGetValue(mesh, out var cached))
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Mesh);
                 return BindStaticMeshInstance(meshR, mesh, iMesh, m_GameObject2, resolvedTargetFrame,
                     firstSubMesh, preResolvedSubmeshMaterials, cached);
+            }
+
+            if (!combine)
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Mesh);
+            }
 
             ModelMeshGeometry.DescribeChannels(mesh, iMesh);
             var parts = PrepareStaticSubmeshes(meshR, mesh, m_GameObject2, resolvedTargetFrame,

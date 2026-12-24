@@ -1343,6 +1343,15 @@ namespace AssetStudio
                     {
                         if (cached.Matches(m_Texture2D, matchByFile))
                         {
+                            cached.AccessCount++;
+                            if (cached.AccessCount >= 2 && !cached.IsProtected)
+                            {
+                                cached.IsProtected = true;
+                                int maxCount = isThumbnailPool ? _maxCachedThumbAtlases : _maxCachedAtlases;
+                                long configuredMaxBytes = isThumbnailPool ? _maxCachedThumbBytes : _maxCachedBytes;
+                                DemoteExcessProtectedLocked(isThumbnailPool, maxCount, GetEffectiveByteBudgetLocked(configuredMaxBytes), cached);
+                            }
+
                             if (cached.LruNode != null && cached.LruNode != lruList.First)
                             {
                                 lruList.Remove(cached.LruNode);
@@ -1385,6 +1394,7 @@ namespace AssetStudio
 
                 if (cachedHit != null)
                 {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Texture);
                     return new AtlasLease(cachedHit);
                 }
 
@@ -1446,6 +1456,7 @@ namespace AssetStudio
 
                 AtlasCacheEntry? decodedEntry = null;
                 Exception? decodeException = null;
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Texture);
                 try
                 {
                     var decoded = DecodeAtlasImage(m_Texture2D, targetWidth, targetHeight, mipLevel, colorOptions, isThumbnailPool, cancellationToken);
@@ -1494,10 +1505,16 @@ namespace AssetStudio
                                 }
 
                                 decodedEntry.AddRef();
+                                decodedEntry.AccessCount = 1;
+                                decodedEntry.IsProtected = false;
                                 decodedEntry.LastAccessSequence = ++_accessSequence;
                                 decodedEntry.LruNode = lruList.AddFirst(decodedEntry);
                                 cacheByKey[key] = decodedEntry;
                                 currentBytes += decodedEntry.EstimatedBytes;
+                                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(
+                                    AssetStudio.Caching.CacheCategory.Texture,
+                                    null,
+                                    decodedEntry.EstimatedBytes);
 
                                 EvictCombinedOverflowLocked(isThumbnailPool, maxCount, configuredMaxBytes, ref evictedToDispose);
                             }
@@ -1738,6 +1755,81 @@ namespace AssetStudio
             }
         }
 
+        private static void DemoteExcessProtectedLocked(
+            bool isThumbnailPool,
+            int maxCount,
+            long effectiveMaxBytes,
+            AtlasCacheEntry promoted)
+        {
+            var colorLru = isThumbnailPool ? _thumbLruList : _lruList;
+            var alphaLru = isThumbnailPool ? _thumbAlphaLruList : _alphaLruList;
+            int protectedCountLimit = maxCount <= 1 ? 0 : Math.Max(1, maxCount - Math.Max(1, maxCount / 4));
+            long protectedByteLimit = effectiveMaxBytes <= 1 ? 0 : Math.Max(1L, effectiveMaxBytes - Math.Max(1L, effectiveMaxBytes / 4));
+
+            while (true)
+            {
+                int protectedCount = 0;
+                long protectedBytes = 0;
+                AtlasCacheEntry? oldestProtected = null;
+
+                CountProtectedEntriesLocked(colorLru, promoted, ref protectedCount, ref protectedBytes, ref oldestProtected);
+                CountProtectedEntriesLocked(alphaLru, promoted, ref protectedCount, ref protectedBytes, ref oldestProtected);
+
+                if ((protectedCount <= protectedCountLimit && protectedBytes <= protectedByteLimit) || oldestProtected == null)
+                {
+                    break;
+                }
+
+                oldestProtected.IsProtected = false;
+                oldestProtected.AccessCount = 1;
+            }
+        }
+
+        private static void CountProtectedEntriesLocked(
+            LinkedList<AtlasCacheEntry> list,
+            AtlasCacheEntry promoted,
+            ref int protectedCount,
+            ref long protectedBytes,
+            ref AtlasCacheEntry? oldestProtected)
+        {
+            for (var node = list.First; node != null; node = node.Next)
+            {
+                var entry = node.Value;
+                if (!entry.IsProtected)
+                {
+                    continue;
+                }
+
+                protectedCount++;
+                protectedBytes += entry.EstimatedBytes;
+                if (!ReferenceEquals(entry, promoted)
+                    && (oldestProtected == null || entry.LastAccessSequence < oldestProtected.LastAccessSequence))
+                {
+                    oldestProtected = entry;
+                }
+            }
+        }
+
+        private static AtlasCacheEntry? FindOldestVictimLocked(LinkedList<AtlasCacheEntry> list, bool protectedOnly)
+        {
+            AtlasCacheEntry? victim = null;
+            for (var node = list.Last; node != null; node = node.Previous)
+            {
+                var entry = node.Value;
+                if (entry.IsProtected != protectedOnly)
+                {
+                    continue;
+                }
+
+                if (victim == null || entry.LastAccessSequence < victim.LastAccessSequence)
+                {
+                    victim = entry;
+                }
+            }
+
+            return victim;
+        }
+
         private static void EvictCombinedOverflowLocked(
             bool isThumbnailPool,
             int maxCount,
@@ -1759,22 +1851,33 @@ namespace AssetStudio
             long effectiveMaxBytes = GetEffectiveByteBudgetLocked(maxBytes);
             while (colorLru.Count + alphaLru.Count > maxCount || colorBytes + alphaBytes > effectiveMaxBytes)
             {
-                var colorTail = colorLru.Last;
-                var alphaTail = alphaLru.Last;
-                if (colorTail == null && alphaTail == null)
+                AtlasCacheEntry? colorVictim = FindOldestVictimLocked(colorLru, protectedOnly: false);
+                AtlasCacheEntry? alphaVictim = FindOldestVictimLocked(alphaLru, protectedOnly: false);
+
+                if (colorVictim == null && alphaVictim == null)
+                {
+                    colorVictim = FindOldestVictimLocked(colorLru, protectedOnly: true);
+                    alphaVictim = FindOldestVictimLocked(alphaLru, protectedOnly: true);
+                }
+
+                if (colorVictim == null && alphaVictim == null)
                 {
                     break;
                 }
 
-                bool evictAlpha = colorTail == null
-                    || (alphaTail != null && alphaTail.Value.LastAccessSequence < colorTail.Value.LastAccessSequence);
+                bool evictAlpha = colorVictim == null
+                    || (alphaVictim != null && alphaVictim.LastAccessSequence < colorVictim.LastAccessSequence);
                 if (evictAlpha)
                 {
-                    RemoveEntryLocked(alphaCache, alphaLru, ref alphaBytes, alphaTail!.Value, ref toDispose);
+                    long evictedBytes = alphaVictim!.EstimatedBytes;
+                    RemoveEntryLocked(alphaCache, alphaLru, ref alphaBytes, alphaVictim, ref toDispose);
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordEviction(AssetStudio.Caching.CacheCategory.Texture, null, evictedBytes);
                 }
                 else
                 {
-                    RemoveEntryLocked(colorCache, colorLru, ref colorBytes, colorTail!.Value, ref toDispose);
+                    long evictedBytes = colorVictim!.EstimatedBytes;
+                    RemoveEntryLocked(colorCache, colorLru, ref colorBytes, colorVictim, ref toDispose);
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordEviction(AssetStudio.Caching.CacheCategory.Texture, null, evictedBytes);
                 }
             }
         }
@@ -1798,6 +1901,13 @@ namespace AssetStudio
                 cacheByKey.Remove(entry.Key);
             }
             currentBytes = Math.Max(0L, currentBytes - entry.EstimatedBytes);
+            if (entry.EstimatedBytes > 0)
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(
+                    AssetStudio.Caching.CacheCategory.Texture,
+                    null,
+                    -entry.EstimatedBytes);
+            }
 
             if (entry.Release())
             {
@@ -1904,6 +2014,8 @@ namespace AssetStudio
             public readonly object SyncRoot = new object();
             public LinkedListNode<AtlasCacheEntry>? LruNode;
             public long LastAccessSequence;
+            public int AccessCount;
+            public bool IsProtected;
 
             private int _refCount;
 

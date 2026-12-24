@@ -24,6 +24,8 @@ public sealed class CompactSemanticGraphSidecar
     {
         public readonly object WriteGate = new();
         public readonly Dictionary<string, CompactSemanticGraphSidecar> Entries = new(StringComparer.OrdinalIgnoreCase);
+        public readonly AssetStudio.Caching.SingleFlightCoalescer<string, (bool IsCompleted, CompactSemanticGraphSidecar? Sidecar)> LoadCoalescer =
+            new(StringComparer.OrdinalIgnoreCase);
     }
 
     private static readonly ConditionalWeakTable<SQLiteProjectIndexCache, CacheBucket> s_memoryCache = new();
@@ -446,9 +448,29 @@ public sealed class CompactSemanticGraphSidecar
             return false;
         }
 
+        var bucket = s_memoryCache.GetOrCreateValue(cache);
+        string flightKey = $"{dbPath}|{signature}|{(requireCompletedIndex ? "1" : "0")}";
+        var (completed, loadedSidecar) = bucket.LoadCoalescer.Execute(
+            flightKey,
+            _ => LoadOrBuildSingleFlight(cache, bucket, dbPath, folderPath, signature, requireCompletedIndex),
+            cancellationToken);
+
+        hasCompletedIndex = completed;
+        sidecar = loadedSidecar;
+        return sidecar != null;
+    }
+
+    private static (bool IsCompleted, CompactSemanticGraphSidecar? Sidecar) LoadOrBuildSingleFlight(
+        SQLiteProjectIndexCache cache,
+        CacheBucket bucket,
+        string dbPath,
+        string folderPath,
+        string signature,
+        bool requireCompletedIndex)
+    {
         bool isCompleted = false;
         CompactSemanticGraphSidecar? loaded = null;
-        cache.ExecuteSidecarRead(folderPath, signature, cancellationToken, (conn, tx, projectId) =>
+        cache.ExecuteSidecarRead(folderPath, signature, CancellationToken.None, (conn, tx, projectId) =>
         {
             if (requireCompletedIndex)
             {
@@ -474,12 +496,12 @@ public sealed class CompactSemanticGraphSidecar
             var sourceSigHex = Convert.ToHexString(sourceSigBytes);
             var sidecarPath = GetSidecarPath(dbPath, projectId);
 
-            var bucket = s_memoryCache.GetOrCreateValue(cache);
             lock (bucket.WriteGate)
             {
                 if (bucket.Entries.TryGetValue(sidecarPath, out var existing)
                     && string.Equals(existing._sourceSignatureHex, sourceSigHex, StringComparison.Ordinal))
                 {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Sidecar, folderPath);
                     loaded = existing;
                     return;
                 }
@@ -494,8 +516,8 @@ public sealed class CompactSemanticGraphSidecar
                 StringComparer.Ordinal))
             {
                 var diskTables = ReadExistingTables(conn, tx);
-                var diskAssetCount = ReadAssetCount(conn, tx, projectId, diskTables, cancellationToken);
-                var diskShaderMaterials = ReadShaderMaterials(conn, tx, projectId, diskTables, cancellationToken);
+                var diskAssetCount = ReadAssetCount(conn, tx, projectId, diskTables, CancellationToken.None);
+                var diskShaderMaterials = ReadShaderMaterials(conn, tx, projectId, diskTables, CancellationToken.None);
                 var fromDisk = new CompactSemanticGraphSidecar(
                     diskSnapshot,
                     sidecarPath,
@@ -504,17 +526,19 @@ public sealed class CompactSemanticGraphSidecar
                     diskAssetCount,
                     diskShaderMaterials);
                 StoreInMemoryCache(bucket, sidecarPath, fromDisk);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Sidecar, folderPath);
                 loaded = fromDisk;
                 return;
             }
 
+            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Sidecar, folderPath);
             var builtSnapshot = BuildSnapshotFromDatabase(
                 conn,
                 tx,
                 projectId,
                 out var builtAssetCount,
                 out var builtShaderMaterials,
-                cancellationToken);
+                CancellationToken.None);
             var built = new CompactSemanticGraphSidecar(
                 builtSnapshot,
                 sidecarPath,
@@ -546,9 +570,7 @@ public sealed class CompactSemanticGraphSidecar
             loaded = built;
         });
 
-        hasCompletedIndex = isCompleted;
-        sidecar = loaded;
-        return sidecar != null;
+        return (isCompleted, loaded);
     }
 
     private static long ReadAssetCount(

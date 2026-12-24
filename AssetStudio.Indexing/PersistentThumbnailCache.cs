@@ -20,7 +20,6 @@ namespace AssetStudio.Indexing
         private const double EvictionHighWaterRatio = 0.85;
         private const int BusyTimeoutMs = 5000;
         private const int DrainBatchSize = 64;
-        private static readonly int WriteQueueCapacity = Math.Max(DrainBatchSize * 4, Environment.ProcessorCount * 64);
         private const int SqliteBatchDeleteParamLimit = 500;
         private const int SqliteErrorNotADb = 26;
         private const string DatabaseFileName = "thumbnails.db";
@@ -199,12 +198,11 @@ namespace AssetStudio.Indexing
             _maxDiskBytes = maxDiskBytes;
             _maintenanceWriteInterval = maintenanceWriteInterval;
 
-            _writeChannel = Channel.CreateBounded<QueueCommand>(new BoundedChannelOptions(WriteQueueCapacity)
+            _writeChannel = Channel.CreateUnbounded<QueueCommand>(new UnboundedChannelOptions
             {
                 SingleReader = true,
                 SingleWriter = false,
-                AllowSynchronousContinuations = false,
-                FullMode = BoundedChannelFullMode.Wait
+                AllowSynchronousContinuations = false
             });
 
             _writerTask = Task.Run(RunWriterLoopAsync);
@@ -234,11 +232,17 @@ namespace AssetStudio.Indexing
                 throw new ArgumentException("Project folder path must not be empty.", nameof(projectFolderPath));
             }
 
+            string folderKey = SQLiteProjectIndexCache.GetFolderCacheKey(projectFolderPath);
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrWhiteSpace(localAppData)
+                && string.IsNullOrWhiteSpace(AssetStudio.Storage.TempStorageRouter.Default.GetCurrentOptions().PrimaryCacheRoot))
+            {
+                return Path.Combine(localAppData, "AssetStudio", "ThumbnailCache", folderKey);
+            }
+
             return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "AssetStudio",
-                "ThumbnailCache",
-                SQLiteProjectIndexCache.GetFolderCacheKey(projectFolderPath));
+                AssetStudio.Storage.TempStorageRouter.Default.ResolveCacheRoot("ThumbnailCache"),
+                folderKey);
         }
 
         public void EnqueueWrite(ThumbnailCacheKey key, ThumbnailMetadataEntry metadata, byte[] compressedBytes)
@@ -250,29 +254,18 @@ namespace AssetStudio.Indexing
             }
 
             var keyHash = key.ComputeKeyHashHex();
-            int attempt = 0;
-            Task<bool>? pendingWait = null;
-            while (Volatile.Read(ref _disposed) == 0)
+            lock (_enqueueLock)
             {
-                lock (_enqueueLock)
-                {
-                    if (Volatile.Read(ref _disposed) != 0)
-                    {
-                        return;
-                    }
-
-                    var nextSeq = _nextSeq + 1;
-                    var pending = new PendingWrite(nextSeq, key, keyHash, metadata, compressedBytes);
-                    if (_writeChannel.Writer.TryWrite(new QueueCommand(pending)))
-                    {
-                        _nextSeq = nextSeq;
-                        return;
-                    }
-                }
-
-                if (!WaitForQueueSpace(attempt++, ref pendingWait))
+                if (Volatile.Read(ref _disposed) != 0)
                 {
                     return;
+                }
+
+                var nextSeq = _nextSeq + 1;
+                var pending = new PendingWrite(nextSeq, key, keyHash, metadata, compressedBytes);
+                if (_writeChannel.Writer.TryWrite(new QueueCommand(pending)))
+                {
+                    _nextSeq = nextSeq;
                 }
             }
         }
@@ -349,6 +342,7 @@ namespace AssetStudio.Indexing
             if (Volatile.Read(ref _disposed) != 0)
             {
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return false;
             }
 
@@ -356,6 +350,7 @@ namespace AssetStudio.Indexing
             if (!TryQueryRow(keyHash, includeBlobColumns: true, out var metadataJson, out var payloadHash, out _, out var updatedUtcTicks))
             {
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return false;
             }
 
@@ -364,11 +359,13 @@ namespace AssetStudio.Indexing
             {
                 DeleteCorruptMetadataRow(keyHash, payloadHash, updatedUtcTicks);
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return false;
             }
 
             RecordTouch(keyHash);
             Interlocked.Increment(ref _hitCount);
+            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Thumbnail);
             return true;
         }
 
@@ -378,6 +375,7 @@ namespace AssetStudio.Indexing
             if (Volatile.Read(ref _disposed) != 0)
             {
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return false;
             }
 
@@ -385,6 +383,7 @@ namespace AssetStudio.Indexing
             if (!TryQueryRow(keyHash, includeBlobColumns: true, out var metadataJson, out var payloadHash, out var blobRelPath, out var updatedUtcTicks))
             {
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return false;
             }
 
@@ -392,6 +391,7 @@ namespace AssetStudio.Indexing
             {
                 DeleteCorruptOrMissingRow(keyHash, payloadHash);
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return false;
             }
 
@@ -404,6 +404,7 @@ namespace AssetStudio.Indexing
             {
                 DeleteCorruptOrMissingRow(keyHash, payloadHash);
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return false;
             }
 
@@ -411,6 +412,7 @@ namespace AssetStudio.Indexing
             {
                 DeleteCorruptOrMissingRow(keyHash, payloadHash);
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return false;
             }
 
@@ -419,11 +421,13 @@ namespace AssetStudio.Indexing
             {
                 DeleteCorruptMetadataRow(keyHash, payloadHash, updatedUtcTicks);
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return false;
             }
 
             RecordTouch(keyHash);
             Interlocked.Increment(ref _hitCount);
+            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Thumbnail);
             record = new PersistentThumbnailRecord(
                 metadata,
                 bytes,
@@ -440,6 +444,7 @@ namespace AssetStudio.Indexing
             if (Volatile.Read(ref _disposed) != 0)
             {
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return null;
             }
 
@@ -447,6 +452,7 @@ namespace AssetStudio.Indexing
             if (!TryQueryRow(keyHash, includeBlobColumns: true, out var metadataJson, out var payloadHash, out var blobRelPath, out var updatedUtcTicks))
             {
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return null;
             }
 
@@ -454,6 +460,7 @@ namespace AssetStudio.Indexing
             {
                 DeleteCorruptOrMissingRow(keyHash, payloadHash);
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return null;
             }
 
@@ -470,6 +477,7 @@ namespace AssetStudio.Indexing
             {
                 DeleteCorruptOrMissingRow(keyHash, payloadHash);
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return null;
             }
 
@@ -478,6 +486,7 @@ namespace AssetStudio.Indexing
             {
                 DeleteCorruptOrMissingRow(keyHash, payloadHash);
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return null;
             }
 
@@ -486,11 +495,13 @@ namespace AssetStudio.Indexing
             {
                 DeleteCorruptMetadataRow(keyHash, payloadHash, updatedUtcTicks);
                 Interlocked.Increment(ref _missCount);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail);
                 return null;
             }
 
             RecordTouch(keyHash);
             Interlocked.Increment(ref _hitCount);
+            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Thumbnail);
             return new PersistentThumbnailRecord(
                 metadata,
                 bytes,
@@ -611,10 +622,21 @@ namespace AssetStudio.Indexing
                         tx.Commit();
                     }
 
+                    long prevBytes = Interlocked.Exchange(ref _trackedTotalBytes, 0);
                     Interlocked.Exchange(ref _trackedEntryCount, 0);
-                    Interlocked.Exchange(ref _trackedTotalBytes, 0);
                     Interlocked.Exchange(ref _commitsSinceMaintenance, 0);
                     DeleteBlobsDirectoryContents();
+                    if (prevBytes > 0)
+                    {
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(
+                            AssetStudio.Caching.CacheCategory.Thumbnail,
+                            null,
+                            -prevBytes);
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordReclaimedBytes(
+                            AssetStudio.Caching.CacheCategory.Thumbnail,
+                            null,
+                            prevBytes);
+                    }
                 }
                 catch (SqliteException ex) when (IsCorruptionException(ex))
                 {
@@ -1038,6 +1060,13 @@ namespace AssetStudio.Indexing
                     Interlocked.Exchange(ref _trackedEntryCount, nextEntryCount);
                     Interlocked.Exchange(ref _trackedTotalBytes, nextTotalBytes);
                     Interlocked.Exchange(ref _commitsSinceMaintenance, commitsSinceMaintenance);
+                    if (bytesDelta != 0)
+                    {
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(
+                            AssetStudio.Caching.CacheCategory.Thumbnail,
+                            null,
+                            bytesDelta);
+                    }
                     if (appliedWrites > 0)
                     {
                         Interlocked.Add(ref _writeCount, appliedWrites);
@@ -1046,6 +1075,10 @@ namespace AssetStudio.Indexing
                     if (evictedNow > 0)
                     {
                         Interlocked.Add(ref _evictionCount, evictedNow);
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordEviction(
+                            AssetStudio.Caching.CacheCategory.Thumbnail,
+                            null,
+                            0);
                     }
                 }
                 catch (SqliteException ex) when (IsCorruptionException(ex))
@@ -1327,6 +1360,17 @@ namespace AssetStudio.Indexing
 
                     Interlocked.Exchange(ref _trackedEntryCount, Math.Max(0L, _trackedEntryCount - deletedCount));
                     Interlocked.Exchange(ref _trackedTotalBytes, Math.Max(0L, _trackedTotalBytes - deletedBytes));
+                    if (deletedBytes > 0)
+                    {
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(
+                            AssetStudio.Caching.CacheCategory.Thumbnail,
+                            null,
+                            -deletedBytes);
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordReclaimedBytes(
+                            AssetStudio.Caching.CacheCategory.Thumbnail,
+                            null,
+                            deletedBytes);
+                    }
                 }
                 catch (SqliteException ex) when (IsCorruptionException(ex))
                 {
@@ -1433,6 +1477,17 @@ namespace AssetStudio.Indexing
 
                     Interlocked.Exchange(ref _trackedEntryCount, Math.Max(0L, _trackedEntryCount - totalDeleted));
                     Interlocked.Exchange(ref _trackedTotalBytes, Math.Max(0L, _trackedTotalBytes - deletedBytes));
+                    if (deletedBytes > 0)
+                    {
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(
+                            AssetStudio.Caching.CacheCategory.Thumbnail,
+                            null,
+                            -deletedBytes);
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordReclaimedBytes(
+                            AssetStudio.Caching.CacheCategory.Thumbnail,
+                            null,
+                            deletedBytes);
+                    }
                 }
                 catch (SqliteException ex) when (IsCorruptionException(ex))
                 {
@@ -1503,88 +1558,30 @@ namespace AssetStudio.Indexing
             HashSet<string>? targetSet = null,
             int decoderVersion = 0)
         {
-            int attempt = 0;
-            Task<bool>? pendingWait = null;
-            while (Volatile.Read(ref _disposed) == 0)
+            lock (_enqueueLock)
             {
-                lock (_enqueueLock)
-                {
-                    if (Volatile.Read(ref _disposed) != 0)
-                    {
-                        return;
-                    }
-
-                    var cutoffSeq = _nextSeq + 1;
-                    var fence = new InvalidationFence(kind, cutoffSeq, target, targetSet, decoderVersion);
-                    lock (_fenceLock)
-                    {
-                        _activeFences.Add(fence);
-                    }
-
-                    if (_writeChannel.Writer.TryWrite(new QueueCommand(fence)))
-                    {
-                        _nextSeq = cutoffSeq;
-                        return;
-                    }
-
-                    lock (_fenceLock)
-                    {
-                        _activeFences.Remove(fence);
-                    }
-                }
-
-                if (!WaitForQueueSpace(attempt++, ref pendingWait))
+                if (Volatile.Read(ref _disposed) != 0)
                 {
                     return;
                 }
-            }
-        }
 
-        private bool WaitForQueueSpace(int attempt, ref Task<bool>? pendingWait)
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-            {
-                return false;
-            }
-
-            if (attempt < 8)
-            {
-                Thread.Yield();
-                return Volatile.Read(ref _disposed) == 0;
-            }
-
-            try
-            {
-                var token = _disposeCts.Token;
-                if (token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+                var cutoffSeq = _nextSeq + 1;
+                var fence = new InvalidationFence(kind, cutoffSeq, target, targetSet, decoderVersion);
+                lock (_fenceLock)
                 {
-                    return false;
+                    _activeFences.Add(fence);
                 }
 
-                if (pendingWait == null)
+                if (_writeChannel.Writer.TryWrite(new QueueCommand(fence)))
                 {
-                    var waitTask = _writeChannel.Writer.WaitToWriteAsync(token);
-                    if (waitTask.IsCompletedSuccessfully)
-                    {
-                        return waitTask.Result;
-                    }
-
-                    pendingWait = waitTask.AsTask();
+                    _nextSeq = cutoffSeq;
+                    return;
                 }
 
-                pendingWait.Wait(5, token);
-                if (pendingWait.IsCompleted)
+                lock (_fenceLock)
                 {
-                    var completed = pendingWait;
-                    pendingWait = null;
-                    return completed.IsCompletedSuccessfully && completed.Result;
+                    _activeFences.Remove(fence);
                 }
-
-                return Volatile.Read(ref _disposed) == 0;
-            }
-            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or ChannelClosedException)
-            {
-                return false;
             }
         }
 
@@ -1835,6 +1832,7 @@ namespace AssetStudio.Indexing
                 }
 
                 _initialized = true;
+                SweepStaleOrphanTempBlobsSafe();
                 return true;
             }
             catch (SqliteException ex) when (IsCorruptionException(ex))
@@ -1906,12 +1904,60 @@ namespace AssetStudio.Indexing
                     CREATE INDEX IF NOT EXISTS idx_thumb_payload ON ThumbnailEntries(PayloadHash);";
                 cmd.ExecuteNonQuery();
                 _initialized = true;
+                SweepStaleOrphanTempBlobsSafe();
                 return true;
             }
             catch (Exception ex)
             {
                 Logger.Warning($"Failed to recreate persistent thumbnail cache after corruption: {ex.Message}");
                 return false;
+            }
+        }
+
+        private void SweepStaleOrphanTempBlobsSafe()
+        {
+            try
+            {
+                if (!Directory.Exists(CacheRoot)
+                    || AssetStudio.Storage.StoragePathProtection.IsProtectedPath(CacheRoot)
+                    || AssetStudio.Storage.StoragePathProtection.HasReparsePointInChain(CacheRoot, CacheRoot))
+                {
+                    return;
+                }
+
+                AssetStudio.Storage.StoragePathProtection.WriteOwnershipMarker(CacheRoot, "cache");
+                var policy = new AssetStudio.Storage.StorageCleanupPolicy
+                {
+                    StaleTempMinAge = AssetStudio.Storage.TempStorageRouter.Default.GetCurrentOptions().StaleTempMinAge,
+                    CleanOrphanTempFiles = true,
+                    CleanAbandonedWorkspaces = false,
+                    CleanExpiredCheckpoints = false,
+                    CleanCorruptSidecars = false
+                };
+                AssetStudio.Storage.SafeStorageCleaner.CleanOwnedDirectory(
+                    CacheRoot,
+                    policy,
+                    onReclaimedAndInvalid: static (reclaimed, invalid) =>
+                    {
+                        if (reclaimed > 0)
+                        {
+                            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordReclaimedBytes(
+                                AssetStudio.Caching.CacheCategory.Thumbnail,
+                                null,
+                                reclaimed);
+                        }
+                        if (invalid > 0)
+                        {
+                            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordInvalidEntry(
+                                AssetStudio.Caching.CacheCategory.Thumbnail,
+                                null,
+                                invalid);
+                        }
+                    });
+            }
+            catch
+            {
+                // Best-effort stale temp blob sweep on startup.
             }
         }
 

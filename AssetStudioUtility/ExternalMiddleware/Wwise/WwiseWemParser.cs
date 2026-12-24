@@ -2899,7 +2899,10 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         {
             pcmStream = null;
             error = null;
-            string tempPath = MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_wwise_", extension);
+            string tempPath = MediaTempFiles.CreateUniquePath(
+                AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false),
+                "assetstudio_wwise_",
+                extension);
             try
             {
                 bool ok;

@@ -88,6 +88,7 @@ public sealed class SceneDependencyDiskPathCache
 
         if (TryGetCachedPath(trimmed, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount, out var cachedPath))
         {
+            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Reference);
             return cachedPath;
         }
 
@@ -97,9 +98,11 @@ public sealed class SceneDependencyDiskPathCache
             && TryGetCachedPath(leaf, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount, out cachedPath))
         {
             StoreCachedPath(trimmed, cachedPath, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
+            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Reference);
             return cachedPath;
         }
 
+        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Reference);
         var resolved = ResolveUncached(assetsManager, trimmed, leaf, candidates, currentRoot, currentScanFileCount);
         StoreCachedPath(trimmed, resolved, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
         if (!string.IsNullOrEmpty(leaf) && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase))
@@ -108,6 +111,59 @@ public sealed class SceneDependencyDiskPathCache
         }
 
         return resolved;
+    }
+
+    public int InvalidatePath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return 0;
+        }
+
+        string trimmed = path.Trim();
+        int removed = 0;
+        var candidates = BuildLookupCandidates(trimmed, out _);
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            if (_cache.TryRemove(candidates[i], out _))
+            {
+                removed++;
+            }
+        }
+
+        string normalizedTarget = NormalizeForInvalidation(trimmed);
+        foreach (var kv in _cache)
+        {
+            if (!string.IsNullOrEmpty(kv.Value.DiskPath)
+                && string.Equals(NormalizeForInvalidation(kv.Value.DiskPath), normalizedTarget, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            {
+                if (_cache.TryRemove(kv.Key, out _))
+                {
+                    removed++;
+                }
+            }
+        }
+
+        if (removed > 0)
+        {
+            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordInvalidEntry(AssetStudio.Caching.CacheCategory.Reference, null, removed);
+        }
+
+        return removed;
+    }
+
+    public int InvalidateSource(string sourceKey) => InvalidatePath(sourceKey);
+
+    private static string NormalizeForInvalidation(string path)
+    {
+        try
+        {
+            return AssetStudio.Storage.StoragePathProtection.NormalizeFullPath(path);
+        }
+        catch
+        {
+            return path.Replace('\\', '/').TrimEnd('/');
+        }
     }
 
     public static List<string> BuildLookupCandidates(string trimmed, out string leaf)

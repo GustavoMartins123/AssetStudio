@@ -150,10 +150,13 @@ namespace AssetStudio.Multimedia
             {
                 Interlocked.Add(ref _cachedBytes, -pooled.Length);
                 Interlocked.Increment(ref _poolHits);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Video);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.Video, null, -pooled.Length);
                 buffer = pooled;
             }
             else
             {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Video);
                 buffer = ArrayPool<byte>.Shared.Rent(byteLength);
             }
 
@@ -183,6 +186,7 @@ namespace AssetStudio.Multimedia
                     {
                         ConcurrentStack<byte[]> stack = _buckets.GetOrAdd(byteLength, static _ => new ConcurrentStack<byte[]>());
                         stack.Push(buffer);
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.Video, null, buffer.Length);
                         returnedToPool = true;
                     }
                     else
@@ -200,6 +204,7 @@ namespace AssetStudio.Multimedia
 
         public void Clear()
         {
+            long reclaimed = 0;
             lock (_poolLock)
             {
                 foreach (var pair in _buckets)
@@ -209,15 +214,22 @@ namespace AssetStudio.Multimedia
                         while (stack.TryPop(out byte[]? buffer))
                         {
                             Interlocked.Add(ref _cachedBytes, -buffer.Length);
+                            reclaimed += buffer.Length;
                             ArrayPool<byte>.Shared.Return(buffer);
                         }
                     }
                 }
             }
+
+            if (reclaimed > 0)
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.Video, null, -reclaimed);
+            }
         }
 
         public void Dispose()
         {
+            long reclaimed = 0;
             lock (_poolLock)
             {
                 if (_disposed != 0)
@@ -233,10 +245,16 @@ namespace AssetStudio.Multimedia
                         while (stack.TryPop(out byte[]? buffer))
                         {
                             Interlocked.Add(ref _cachedBytes, -buffer.Length);
+                            reclaimed += buffer.Length;
                             ArrayPool<byte>.Shared.Return(buffer);
                         }
                     }
                 }
+            }
+
+            if (reclaimed > 0)
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.Video, null, -reclaimed);
             }
         }
     }

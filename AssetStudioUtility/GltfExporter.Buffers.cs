@@ -539,7 +539,9 @@ namespace AssetStudio
                 BufferViews.Clear();
                 Accessors.Clear();
 
-                string dir = !string.IsNullOrWhiteSpace(tempDirectory) ? tempDirectory : Path.GetTempPath();
+                string dir = !string.IsNullOrWhiteSpace(tempDirectory)
+                    ? tempDirectory
+                    : AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false);
                 Directory.CreateDirectory(dir);
                 string path = Path.Combine(dir, $"as_gltf_bin_{Guid.NewGuid():N}.tmp");
                 TempFilePath = path;

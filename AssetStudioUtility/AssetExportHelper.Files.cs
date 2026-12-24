@@ -341,7 +341,10 @@ namespace AssetStudio
             EnsureParentDirectory(targetPath);
 
             bool vorbis = codec == UnityAudioCodec.Vorbis;
-            string sourceTemp = Modding.MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_audio_", vorbis ? ".ogg" : ".fsb");
+            string sourceTemp = Modding.MediaTempFiles.CreateUniquePath(
+                AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false),
+                "assetstudio_audio_",
+                vorbis ? ".ogg" : ".fsb");
             try
             {
                 if (vorbis)

@@ -15,7 +15,7 @@ internal sealed class FbxDocumentOutput(string exportPath, Func<string, string>?
 
     internal FbxStreamWriter OpenAsciiObjects(int version)
     {
-        string tempDir = Path.GetTempPath();
+        string tempDir = AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false);
         Directory.CreateDirectory(tempDir);
         TempObjectsPath = Path.Combine(tempDir, $"as_fbx_objects_{Guid.NewGuid():N}.tmp");
         tempObjects = new FileStream(TempObjectsPath, FileMode.CreateNew, FileAccess.ReadWrite,

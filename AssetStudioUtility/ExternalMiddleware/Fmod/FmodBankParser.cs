@@ -4401,7 +4401,10 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     ? maxDurationSeconds.Value
                     : null;
 
-                string tempOggPath = MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_fmodvorb_", ".ogg");
+                string tempOggPath = MediaTempFiles.CreateUniquePath(
+                    AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false),
+                    "assetstudio_fmodvorb_",
+                    ".ogg");
                 byte[] payloadBuf = ArrayPool<byte>.Shared.Rent((int)payloadSize);
                 try
                 {

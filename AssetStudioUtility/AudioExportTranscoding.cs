@@ -117,7 +117,7 @@ public static class AudioExportTranscoding
         resource.ReadSegment(0, header, 0, headerLen);
         bool vorbis = UnityAudioDecoder.DetectFsb5Codec(header) == UnityAudioCodec.Vorbis;
 
-        string directory = tempDirectory ?? Path.GetTempPath();
+        string directory = tempDirectory ?? AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false);
         string source = MediaTempFiles.CreateUniquePath(directory, "assetstudio_audio_", vorbis ? ".ogg" : ".fsb");
         try
         {
@@ -155,7 +155,7 @@ public static class AudioExportTranscoding
     {
         token.ThrowIfCancellationRequested();
         bool vorbis = UnityAudioDecoder.DetectFsb5Codec(data) == UnityAudioCodec.Vorbis;
-        string directory = tempDirectory ?? Path.GetTempPath();
+        string directory = tempDirectory ?? AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false);
         string source = MediaTempFiles.CreateUniquePath(directory, "assetstudio_audio_", vorbis ? ".ogg" : ".fsb");
         string destination = MediaTempFiles.CreateUniquePath(directory, "assetstudio_audio_", ".wav");
         try

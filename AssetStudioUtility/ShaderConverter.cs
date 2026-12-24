@@ -487,8 +487,11 @@ namespace AssetStudio
                 {
                     _segmentLru.Remove(existingNode);
                     _segmentLru.AddFirst(existingNode);
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Shader);
                     return existingNode.Value.Bytes;
                 }
+
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Shader);
 
                 if (_shader.compressedBlob == null
                     || platformIndex < 0
@@ -532,21 +535,30 @@ namespace AssetStudio
                     var last = _segmentLru.Last;
                     _segmentLru.RemoveLast();
                     _segmentMap.Remove(last.Value.Key);
-                    _cachedSegmentBytes -= last.Value.Bytes.LongLength;
+                    long evictedBytes = last.Value.Bytes.LongLength;
+                    _cachedSegmentBytes -= evictedBytes;
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordEviction(AssetStudio.Caching.CacheCategory.Shader, null, evictedBytes);
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.Shader, null, -evictedBytes);
                 }
 
                 var node = new LinkedListNode<CachedSegment>(new CachedSegment(key, decompressedBytes));
                 _segmentLru.AddFirst(node);
                 _segmentMap[key] = node;
                 _cachedSegmentBytes += decompressedBytes.LongLength;
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.Shader, null, decompressedBytes.LongLength);
                 return decompressedBytes;
             }
 
             public void Dispose()
             {
+                long freed = _cachedSegmentBytes;
                 _segmentLru.Clear();
                 _segmentMap.Clear();
                 _cachedSegmentBytes = 0;
+                if (freed > 0)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.Shader, null, -freed);
+                }
             }
         }
 

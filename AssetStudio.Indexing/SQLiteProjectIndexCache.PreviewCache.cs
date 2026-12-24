@@ -347,6 +347,11 @@ namespace AssetStudio.Indexing
                 if (hitEntryId.HasValue)
                 {
                     TryTouchPreviewCacheEntryLastAccessed(folderPath, hitEntryId.Value);
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Thumbnail, folderPath);
+                }
+                else
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Thumbnail, folderPath);
                 }
 
                 return entry;
@@ -2012,6 +2017,21 @@ namespace AssetStudio.Indexing
 
             DeleteEvictedPreviewFiles(filesToDelete, out var deletedFiles, out var failedDeletes);
             SweepOrphanedPreviewSpillFiles();
+
+            if (evictedEntries > 0 || evictedBytes > 0)
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordEviction(
+                    AssetStudio.Caching.CacheCategory.Thumbnail,
+                    null,
+                    evictedBytes);
+                if (evictedBytes > 0)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(
+                        AssetStudio.Caching.CacheCategory.Thumbnail,
+                        null,
+                        -evictedBytes);
+                }
+            }
 
             return new PreviewCacheEvictionResult(
                 evictedEntries,

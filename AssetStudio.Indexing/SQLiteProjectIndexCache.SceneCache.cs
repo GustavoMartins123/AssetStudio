@@ -249,6 +249,10 @@ namespace AssetStudio.Indexing
                         cmd.Parameters.AddWithValue("@updatedUtc", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
                         cmd.ExecuteNonQuery();
                         NotifyDatabaseMutated(dbPath);
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(
+                            AssetStudio.Caching.CacheCategory.Scene3D,
+                            folderPath,
+                            compressedBlob.LongLength);
                         return true;
                     }
                     catch
@@ -339,6 +343,7 @@ namespace AssetStudio.Indexing
                     CompanionAttachmentCount = companionCount >= 0 ? companionCount : deserialized.CompanionAttachmentCount,
                     RootChildren = deserialized.RootChildren
                 };
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Scene3D, folderPath);
                 return true;
             }
             catch (Exception ex)
@@ -431,6 +436,10 @@ namespace AssetStudio.Indexing
                         cmd.ExecuteNonQuery();
                         tx.Commit();
                         NotifyDatabaseMutated(dbPath);
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(
+                            AssetStudio.Caching.CacheCategory.Scene3D,
+                            folderPath,
+                            compressedBlob.LongLength);
                         return true;
                     }
                     catch
@@ -493,13 +502,21 @@ namespace AssetStudio.Indexing
             if (payload == null || payload.Length == 0
                 || (formatVersion != Scene3DLayoutCacheFormatVersion && formatVersion != LegacyScene3DLayoutCacheFormatVersion))
             {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Scene3D, folderPath);
                 return false;
             }
 
             try
             {
                 layout = DeserializeScene3DLayoutBlob(payload, sceneKey);
-                return layout != null;
+                if (layout != null)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Scene3D, folderPath);
+                    return true;
+                }
+
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Scene3D, folderPath);
+                return false;
             }
             catch (Exception ex)
             {

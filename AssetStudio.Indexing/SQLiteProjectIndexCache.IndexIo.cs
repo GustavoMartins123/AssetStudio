@@ -1483,52 +1483,139 @@ namespace AssetStudio.Indexing
                         WHERE ProjectId = @projectId";
                     cmd.Parameters.AddWithValue("@projectId", plan.ProjectId);
 
-                    var loaded = 0;
+                    const int batchSize = 4096;
+                    var arena = targetIndex.Arena;
+                    var arenaOrigins = new Dictionary<long, SourceOriginRecord>(unchangedOrigins.Count);
+                    var loopFlags = new int[] { 0, 1 };
                     using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
+                    while (loopFlags[1] != 0)
                     {
-                        if (reader.IsDBNull(4))
-                        {
-                            continue;
-                        }
+                        arena.ExecuteWriteLocked(
+                            (Reader: reader, Origins: unchangedOrigins, ArenaOrigins: arenaOrigins, Flags: loopFlags, BatchSize: batchSize),
+                            static (writer, ctx) =>
+                            {
+                                var r = ctx.Reader;
+                                var origins = ctx.Origins;
+                                var cachedOrigins = ctx.ArenaOrigins;
+                                var flags = ctx.Flags;
+                                Span<byte> nameStack = stackalloc byte[256];
+                                Span<byte> contStack = stackalloc byte[512];
+                                byte[]? rentedName = null;
+                                byte[]? rentedCont = null;
+                                try
+                                {
+                                    for (var b = 0; b < ctx.BatchSize; b++)
+                                    {
+                                        if (!r.Read())
+                                        {
+                                            flags[1] = 0;
+                                            break;
+                                        }
 
-                        var srcId = reader.GetInt64(4);
-                        if (!unchangedOrigins.TryGetValue(srcId, out var origin))
-                        {
-                            continue;
-                        }
+                                        if (r.IsDBNull(4))
+                                        {
+                                            continue;
+                                        }
 
-                        var uniqueId = reader.GetString(0);
-                        var name = reader.GetString(1);
-                        var type = (ClassIDType)reader.GetInt32(2);
-                        var container = reader.IsDBNull(3) ? string.Empty : reader.GetString(3);
-                        var pathId = reader.GetInt64(5);
-                        var byteStart = reader.GetInt64(6);
-                        var byteSize = reader.GetInt64(7);
+                                        var srcId = r.GetInt64(4);
+                                        if (!origins.TryGetValue(srcId, out var origin))
+                                        {
+                                            continue;
+                                        }
 
-                        string? customUniqueId = uniqueId;
-                        if (!ReferenceEquals(origin, AssetHandleOrigin.Empty)
-                            && !string.IsNullOrEmpty(uniqueId)
-                            && IsCanonicalUniqueIdForOrigin(uniqueId.AsSpan(), origin.UniqueIdPrefix.AsSpan(), pathId))
-                        {
-                            customUniqueId = null;
-                        }
+                                        if (!cachedOrigins.TryGetValue(srcId, out var arenaOrigin))
+                                        {
+                                            arenaOrigin = writer.GetOrAddOrigin(origin);
+                                            cachedOrigins[srcId] = arenaOrigin;
+                                        }
 
-                        targetIndex.AddRecord(
-                            serializedFileName: origin.SerializedFileName,
-                            originalPath: origin.OriginalPath,
-                            pathId: pathId,
-                            name: name,
-                            type: type,
-                            container: container,
-                            byteStart: byteStart,
-                            byteSize: byteSize,
-                            sourceHash: origin.SourceHash,
-                            unityVersion: origin.UnityVersion,
-                            customUniqueId: customUniqueId);
-                        loaded++;
+                                        var uniqueId = r.GetString(0);
+                                        var name = r.GetString(1);
+                                        var type = (ClassIDType)r.GetInt32(2);
+                                        var container = r.IsDBNull(3) ? string.Empty : r.GetString(3);
+                                        var pathId = r.GetInt64(5);
+                                        var byteStart = r.GetInt64(6);
+                                        var byteSize = r.GetInt64(7);
+
+                                        string? customUniqueId = uniqueId;
+                                        if (!ReferenceEquals(origin, AssetHandleOrigin.Empty)
+                                            && !string.IsNullOrEmpty(uniqueId)
+                                            && IsCanonicalUniqueIdForOrigin(uniqueId.AsSpan(), origin.UniqueIdPrefix.AsSpan(), pathId))
+                                        {
+                                            customUniqueId = null;
+                                        }
+
+                                        ReadOnlySpan<byte> nameUtf8 = nameStack.Slice(0, 0);
+                                        if (name.Length > 0)
+                                        {
+                                            var maxNameBytes = System.Text.Encoding.UTF8.GetMaxByteCount(name.Length);
+                                            if (maxNameBytes <= nameStack.Length)
+                                            {
+                                                nameUtf8 = nameStack.Slice(0, System.Text.Encoding.UTF8.GetBytes(name.AsSpan(), nameStack));
+                                            }
+                                            else
+                                            {
+                                                if (rentedName == null || rentedName.Length < maxNameBytes)
+                                                {
+                                                    if (rentedName != null)
+                                                    {
+                                                        System.Buffers.ArrayPool<byte>.Shared.Return(rentedName);
+                                                        rentedName = null;
+                                                    }
+
+                                                    rentedName = System.Buffers.ArrayPool<byte>.Shared.Rent(maxNameBytes);
+                                                }
+
+                                                nameUtf8 = rentedName.AsSpan(0, System.Text.Encoding.UTF8.GetBytes(name.AsSpan(), rentedName));
+                                            }
+                                        }
+
+                                        ReadOnlySpan<byte> contUtf8 = contStack.Slice(0, 0);
+                                        if (container.Length > 0)
+                                        {
+                                            var maxContBytes = System.Text.Encoding.UTF8.GetMaxByteCount(container.Length);
+                                            if (maxContBytes <= contStack.Length)
+                                            {
+                                                contUtf8 = contStack.Slice(0, System.Text.Encoding.UTF8.GetBytes(container.AsSpan(), contStack));
+                                            }
+                                            else
+                                            {
+                                                if (rentedCont == null || rentedCont.Length < maxContBytes)
+                                                {
+                                                    if (rentedCont != null)
+                                                    {
+                                                        System.Buffers.ArrayPool<byte>.Shared.Return(rentedCont);
+                                                        rentedCont = null;
+                                                    }
+
+                                                    rentedCont = System.Buffers.ArrayPool<byte>.Shared.Rent(maxContBytes);
+                                                }
+
+                                                contUtf8 = rentedCont.AsSpan(0, System.Text.Encoding.UTF8.GetBytes(container.AsSpan(), rentedCont));
+                                            }
+                                        }
+
+                                        writer.AddCanonicalRecordUtf8(
+                                            arenaOrigin,
+                                            pathId,
+                                            type,
+                                            byteStart,
+                                            byteSize,
+                                            nameUtf8,
+                                            contUtf8,
+                                            customUniqueId: customUniqueId);
+                                        flags[0]++;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (rentedName != null) System.Buffers.ArrayPool<byte>.Shared.Return(rentedName);
+                                    if (rentedCont != null) System.Buffers.ArrayPool<byte>.Shared.Return(rentedCont);
+                                }
+                            });
                     }
 
+                    var loaded = loopFlags[0];
                     unchangedSourceFiles = filteredSources;
                     return loaded > 0;
                 }

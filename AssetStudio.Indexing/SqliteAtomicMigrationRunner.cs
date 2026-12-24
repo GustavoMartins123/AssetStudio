@@ -671,8 +671,24 @@ public static class SqliteAtomicMigrationRunner
         int maxRetainedBackups,
         int restoreBusyTimeoutSeconds)
     {
-        Directory.CreateDirectory(backupDirectory);
-        EnsureSufficientDiskSpaceForBackup(sourceDbPath, backupDirectory);
+        string targetBackupDir = backupDirectory;
+        try
+        {
+            Directory.CreateDirectory(targetBackupDir);
+            EnsureSufficientDiskSpaceForBackup(sourceDbPath, targetBackupDir);
+        }
+        catch (IOException)
+        {
+            long requiredBytes = EstimateRequiredBackupBytes(sourceDbPath);
+            string alternateDir = AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(
+                requiredBytes: requiredBytes,
+                subFolder: "MigrationBackups",
+                requireFreeSpace: true);
+            Directory.CreateDirectory(alternateDir);
+            EnsureSufficientDiskSpaceForBackup(sourceDbPath, alternateDir);
+            targetBackupDir = alternateDir;
+        }
+
         TryCheckpointWalTruncateWithPassiveFallback(sourceConn, Math.Max(5, restoreBusyTimeoutSeconds));
 
         var safeDbName = Path.GetFileNameWithoutExtension(sourceDbPath);
@@ -684,7 +700,7 @@ public static class SqliteAtomicMigrationRunner
         var safeLabel = SanitizeFileToken(label);
         var timestamp = DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffZ", CultureInfo.InvariantCulture);
         var uniqueSuffix = Guid.NewGuid().ToString("N")[..8];
-        var finalBackupPath = Path.Combine(backupDirectory, $"{safeDbName}.{safeLabel}.{timestamp}.{uniqueSuffix}.bak.db");
+        var finalBackupPath = Path.Combine(targetBackupDir, $"{safeDbName}.{safeLabel}.{timestamp}.{uniqueSuffix}.bak.db");
         var tempBackupPath = finalBackupPath + ".tmp";
 
         try
@@ -717,7 +733,7 @@ public static class SqliteAtomicMigrationRunner
             }
 
             File.Move(tempBackupPath, finalBackupPath, overwrite: true);
-            PruneOldBackups(backupDirectory, $"{safeDbName}.", Math.Max(1, maxRetainedBackups));
+            PruneOldBackups(targetBackupDir, $"{safeDbName}.", Math.Max(1, maxRetainedBackups));
             return finalBackupPath;
         }
         catch
@@ -728,6 +744,30 @@ public static class SqliteAtomicMigrationRunner
             TryDeleteFileQuietly(tempBackupPath + "-journal");
             throw;
         }
+    }
+
+    private static long EstimateRequiredBackupBytes(string sourceDbPath)
+    {
+        long sourceBytes = 0;
+        try
+        {
+            if (File.Exists(sourceDbPath))
+            {
+                sourceBytes += new FileInfo(sourceDbPath).Length;
+            }
+
+            var walPath = sourceDbPath + "-wal";
+            if (File.Exists(walPath))
+            {
+                sourceBytes += new FileInfo(walPath).Length;
+            }
+        }
+        catch
+        {
+        }
+
+        long marginBytes = Math.Max(4L * 1024 * 1024, sourceBytes / 10);
+        return sourceBytes > long.MaxValue - marginBytes ? long.MaxValue : sourceBytes + marginBytes;
     }
 
     private static bool TryRestoreBackupAtomically(string backupPath, string targetDbPath)

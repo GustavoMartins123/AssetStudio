@@ -244,8 +244,27 @@ namespace AssetStudio.Indexing
         private CacheDiagnosticEvent? _lastDiagnostic;
 
         public SQLiteProjectIndexCache()
-            : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AssetStudio", "IndexCache"))
+            : this(ResolveDefaultCacheDirectory())
         {
+        }
+
+        private static string ResolveDefaultCacheDirectory()
+        {
+            var primaryRoot = AssetStudio.Storage.TempStorageRouter.Default.GetCurrentOptions().PrimaryCacheRoot;
+            if (!string.IsNullOrWhiteSpace(primaryRoot))
+            {
+                return AssetStudio.Storage.TempStorageRouter.Default.ResolveCacheRoot("IndexCache");
+            }
+
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrWhiteSpace(localAppData))
+            {
+                return Path.Combine(localAppData, "AssetStudio", "IndexCache");
+            }
+
+            return Path.Combine(
+                AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false),
+                "IndexCache");
         }
 
         internal SQLiteProjectIndexCache(string cacheDirectory, bool? caseSensitivePaths = null)
@@ -2383,6 +2402,7 @@ namespace AssetStudio.Indexing
                     && idleConn.State == ConnectionState.Open)
                 {
                     Interlocked.Increment(ref _readPoolHits);
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Sqlite);
                     return new PooledReadConnectionLease(this, bucket, idleConn, generation, isPoolHit: true);
                 }
 
@@ -2399,6 +2419,7 @@ namespace AssetStudio.Indexing
             }
 
             Interlocked.Increment(ref _physicalReadConnectionsOpened);
+            AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Sqlite);
             return new PooledReadConnectionLease(this, bucket, freshConn, openGeneration, isPoolHit: false);
         }
 

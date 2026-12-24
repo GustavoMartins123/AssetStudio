@@ -7,6 +7,8 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using AssetStudio;
+using AssetStudio.Caching;
+using AssetStudio.Storage;
 using Microsoft.Data.Sqlite;
 
 namespace AssetStudio.Indexing
@@ -81,6 +83,9 @@ namespace AssetStudio.Indexing
         public CacheCategoryUsage PreviewPayloadUsage { get; init; } = new("PreviewPayloads", string.Empty, 0, 0);
         public CacheCategoryUsage DecompressedBundleUsage { get; init; } = new("DecompressedBundles", string.Empty, 0, 0);
         public CacheCategoryUsage OrphanTempUsage { get; init; } = new("OrphanTempFiles", string.Empty, 0, 0);
+        public CacheCategoryUsage ThumbnailCacheUsage { get; init; } = new("ThumbnailCache", string.Empty, 0, 0);
+        public CacheCategoryUsage QuarantineUsage { get; init; } = new("Quarantine", string.Empty, 0, 0);
+        public GlobalCacheTelemetrySnapshot? GlobalCacheTelemetry { get; init; }
         public int PreviewDatabaseEntryCount { get; init; }
         public long PreviewDatabaseInlineBytes { get; init; }
         public int CorruptDecompressedBundleCount { get; init; }
@@ -170,24 +175,78 @@ namespace AssetStudio.Indexing
 
         public static string GetDefaultIndexCacheRoot()
         {
+            var primaryRoot = TempStorageRouter.Default.GetCurrentOptions().PrimaryCacheRoot;
+            if (!string.IsNullOrWhiteSpace(primaryRoot))
+            {
+                return TempStorageRouter.Default.ResolveCacheRoot("IndexCache");
+            }
+
             var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (!string.IsNullOrWhiteSpace(localAppData))
             {
                 return Path.Combine(localAppData, "AssetStudio", "IndexCache");
             }
 
-            return Path.Combine(Path.GetTempPath(), "AssetStudio", "IndexCache");
+            return Path.Combine(TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false), "IndexCache");
         }
 
         public static string GetDefaultPreviewCacheRoot()
         {
+            var primaryRoot = TempStorageRouter.Default.GetCurrentOptions().PrimaryCacheRoot;
+            if (!string.IsNullOrWhiteSpace(primaryRoot))
+            {
+                return TempStorageRouter.Default.ResolveCacheRoot("PreviewCache");
+            }
+
             var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (!string.IsNullOrWhiteSpace(localAppData))
             {
                 return Path.Combine(localAppData, "AssetStudio", "PreviewCache");
             }
 
-            return Path.Combine(Path.GetTempPath(), "AssetStudio", "PreviewCache");
+            return Path.Combine(TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false), "PreviewCache");
+        }
+
+        private string? ResolveThumbnailCacheRoot(string effectiveIndexRoot)
+        {
+            string? parent = Path.GetDirectoryName(effectiveIndexRoot);
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                string sibling = Path.Combine(parent, "ThumbnailCache");
+                if (Directory.Exists(sibling))
+                {
+                    return NormalizeRootPath(sibling);
+                }
+            }
+
+            string defaultIndexRoot = NormalizeRootPath(GetDefaultIndexCacheRoot());
+            if (string.Equals(effectiveIndexRoot, defaultIndexRoot, _pathComparison))
+            {
+                return NormalizeRootPath(TempStorageRouter.Default.ResolveCacheRoot("ThumbnailCache"));
+            }
+
+            return null;
+        }
+
+        private static string ResolveQuarantineRoot(string effectiveIndexRoot)
+        {
+            string insideIndex = Path.Combine(effectiveIndexRoot, "Quarantine");
+            if (Directory.Exists(insideIndex))
+            {
+                return NormalizeRootPath(insideIndex);
+            }
+
+            string? parent = Path.GetDirectoryName(effectiveIndexRoot);
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                string sibling = Path.Combine(parent, "Quarantine");
+                if (Directory.Exists(sibling))
+                {
+                    return NormalizeRootPath(sibling);
+                }
+            }
+
+            return NormalizeRootPath(insideIndex);
         }
 
         public static CacheFailureDiagnostic ClassifyException(Exception exception)
@@ -501,9 +560,15 @@ namespace AssetStudio.Indexing
             long decompressedTotalBytes = 0;
             var orphanTempFileCount = 0;
             long orphanTempTotalBytes = 0;
+            var thumbnailFileCount = 0;
+            long thumbnailTotalBytes = 0;
+            var quarantineFileCount = 0;
+            long quarantineTotalBytes = 0;
             var previewDbEntryCount = 0;
             long previewDbInlineBytes = 0;
             var corruptDecompressedCount = 0;
+            var thumbnailCacheRoot = ResolveThumbnailCacheRoot(effectiveIndexRoot);
+            var quarantineRoot = ResolveQuarantineRoot(effectiveIndexRoot);
 
             var databaseEntries = new List<CacheDatabaseHealthEntry>();
             var issues = new List<string>();
@@ -511,7 +576,6 @@ namespace AssetStudio.Indexing
             var anyInterrupted = false;
             var anyInaccessible = false;
 
-            // 1. Inspect IndexCacheRoot (SQLite databases, WAL/SHM/journal files, .idx sidecars, inline preview payload folder, orphan .tmp files)
             if (Directory.Exists(effectiveIndexRoot))
             {
                 try
@@ -521,6 +585,11 @@ namespace AssetStudio.Indexing
                     foreach (var file in EnumerateFilesSafely(effectiveIndexRoot))
                     {
                         var fileName = Path.GetFileName(file);
+                        if (string.Equals(fileName, StoragePathProtection.OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
                         var fileLen = TryGetFileLength(file);
 
                         if (fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
@@ -539,7 +608,16 @@ namespace AssetStudio.Indexing
                             continue;
                         }
 
+                        if (relativeToIndex.StartsWith("Quarantine" + Path.DirectorySeparatorChar, _pathComparison)
+                            || relativeToIndex.StartsWith("Quarantine" + Path.AltDirectorySeparatorChar, _pathComparison))
+                        {
+                            quarantineFileCount++;
+                            quarantineTotalBytes += fileLen;
+                            continue;
+                        }
+
                         if (fileName.EndsWith(".idx", StringComparison.OrdinalIgnoreCase)
+                            || fileName.EndsWith(".graph.ascg", StringComparison.OrdinalIgnoreCase)
                             || fileName.EndsWith(".unreadable.json", StringComparison.OrdinalIgnoreCase))
                         {
                             sidecarFileCount++;
@@ -610,8 +688,14 @@ namespace AssetStudio.Indexing
                 {
                     foreach (var file in EnumerateFilesSafely(PreviewCacheRoot))
                     {
+                        var fileName = Path.GetFileName(file);
+                        if (string.Equals(fileName, StoragePathProtection.OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
                         var fileLen = TryGetFileLength(file);
-                        if (Path.GetFileName(file).EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                        if (fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
                         {
                             orphanTempFileCount++;
                             orphanTempTotalBytes += fileLen;
@@ -656,13 +740,73 @@ namespace AssetStudio.Indexing
                 }
             }
 
+            if (!string.IsNullOrEmpty(thumbnailCacheRoot) && Directory.Exists(thumbnailCacheRoot))
+            {
+                try
+                {
+                    foreach (var file in EnumerateFilesSafely(thumbnailCacheRoot))
+                    {
+                        var fileName = Path.GetFileName(file);
+                        if (string.Equals(fileName, StoragePathProtection.OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        var fileLen = TryGetFileLength(file);
+                        if (fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                        {
+                            orphanTempFileCount++;
+                            orphanTempTotalBytes += fileLen;
+                        }
+                        else
+                        {
+                            thumbnailFileCount++;
+                            thumbnailTotalBytes += fileLen;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    anyInaccessible = true;
+                    issues.Add($"Unable to inspect thumbnail cache directory '{thumbnailCacheRoot}': {ClassifyException(ex).Summary}");
+                }
+            }
+
+            if (Directory.Exists(quarantineRoot) && !StoragePathProtection.IsSameOrChildPath(quarantineRoot, effectiveIndexRoot))
+            {
+                try
+                {
+                    foreach (var file in EnumerateFilesSafely(quarantineRoot))
+                    {
+                        var fileName = Path.GetFileName(file);
+                        if (string.Equals(fileName, StoragePathProtection.OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        quarantineFileCount++;
+                        quarantineTotalBytes += TryGetFileLength(file);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    issues.Add($"Unable to inspect quarantine directory '{quarantineRoot}': {ClassifyException(ex).Summary}");
+                }
+            }
+
             if (orphanTempFileCount > 0)
             {
                 issues.Add($"Found {orphanTempFileCount:N0} orphaned temporary cache file(s) ({FormatBytes(orphanTempTotalBytes)}).");
             }
 
-            var totalFiles = sqliteFileCount + sidecarFileCount + previewPayloadFileCount + decompressedFileCount + orphanTempFileCount;
-            var totalBytes = sqliteTotalBytes + sidecarTotalBytes + previewPayloadTotalBytes + decompressedTotalBytes + orphanTempTotalBytes;
+            var totalFiles = sqliteFileCount + sidecarFileCount + previewPayloadFileCount + decompressedFileCount + thumbnailFileCount + quarantineFileCount + orphanTempFileCount;
+            var totalBytes = sqliteTotalBytes + sidecarTotalBytes + previewPayloadTotalBytes + decompressedTotalBytes + thumbnailTotalBytes + quarantineTotalBytes + orphanTempTotalBytes;
+
+            CacheCoordinatorRegistry.Default.SetCategoryBytes(CacheCategory.Sqlite, CacheStorageTier.Disk, 0, sqliteTotalBytes);
+            CacheCoordinatorRegistry.Default.SetCategoryBytes(CacheCategory.Sidecar, CacheStorageTier.Disk, 0, sidecarTotalBytes);
+            CacheCoordinatorRegistry.Default.SetCategoryBytes(CacheCategory.DecompressedBundle, CacheStorageTier.Disk, 0, decompressedTotalBytes);
+            CacheCoordinatorRegistry.Default.SetCategoryBytes(CacheCategory.Thumbnail, CacheStorageTier.Disk, 0, previewPayloadTotalBytes + thumbnailTotalBytes);
+            var globalTelemetry = CacheCoordinatorRegistry.Default.CaptureGlobalSnapshot();
 
             var overallHealth = anyInaccessible
                 ? CacheHealthStatus.Inaccessible
@@ -699,6 +843,9 @@ namespace AssetStudio.Indexing
                 PreviewPayloadUsage = new CacheCategoryUsage("PreviewPayloads", PreviewCacheRoot, previewPayloadFileCount, previewPayloadTotalBytes),
                 DecompressedBundleUsage = new CacheCategoryUsage("DecompressedBundles", DecompressedCacheRoot, decompressedFileCount, decompressedTotalBytes),
                 OrphanTempUsage = new CacheCategoryUsage("OrphanTempFiles", effectiveIndexRoot, orphanTempFileCount, orphanTempTotalBytes),
+                ThumbnailCacheUsage = new CacheCategoryUsage("ThumbnailCache", thumbnailCacheRoot ?? string.Empty, thumbnailFileCount, thumbnailTotalBytes),
+                QuarantineUsage = new CacheCategoryUsage("Quarantine", quarantineRoot, quarantineFileCount, quarantineTotalBytes),
+                GlobalCacheTelemetry = globalTelemetry,
                 PreviewDatabaseEntryCount = previewDbEntryCount,
                 PreviewDatabaseInlineBytes = previewDbInlineBytes,
                 CorruptDecompressedBundleCount = corruptDecompressedCount,
@@ -714,6 +861,9 @@ namespace AssetStudio.Indexing
         }
 
         public CacheRecoveryReport InspectAndRecoverCache(SQLiteProjectIndexCache? sqliteCache = null)
+            => InspectAndRecoverCache(sqliteCache, staleTempMinAge: null);
+
+        public CacheRecoveryReport InspectAndRecoverCache(SQLiteProjectIndexCache? sqliteCache, TimeSpan? staleTempMinAge)
         {
             var effectiveIndexRoot = sqliteCache != null
                 ? NormalizeRootPath(sqliteCache.CacheDirectory)
@@ -985,27 +1135,72 @@ namespace AssetStudio.Indexing
                 }
             }
 
-            // 3. Remove orphaned *.tmp files across all configured cache roots
-            foreach (var root in new[] { effectiveIndexRoot, PreviewCacheRoot, DecompressedCacheRoot }.Distinct(_caseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase))
+            TimeSpan effectiveStaleTempMinAge = staleTempMinAge ?? TempStorageRouter.Default.GetCurrentOptions().StaleTempMinAge;
+            var cleanupPolicy = new StorageCleanupPolicy
             {
-                if (!Directory.Exists(root))
+                StaleTempMinAge = effectiveStaleTempMinAge,
+                CleanOrphanTempFiles = true,
+                CleanAbandonedWorkspaces = true,
+                CleanExpiredCheckpoints = false,
+                CleanCorruptSidecars = true
+            };
+            var protectedRoots = TempStorageRouter.Default.GetProtectedRoots();
+            var recoverRoots = new List<string> { effectiveIndexRoot, PreviewCacheRoot, DecompressedCacheRoot };
+            var resolvedThumbnailRoot = ResolveThumbnailCacheRoot(effectiveIndexRoot);
+            if (!string.IsNullOrEmpty(resolvedThumbnailRoot))
+            {
+                recoverRoots.Add(resolvedThumbnailRoot);
+            }
+
+            foreach (var root in recoverRoots.Distinct(_caseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase))
+            {
+                if (!Directory.Exists(root)
+                    || StoragePathProtection.IsProtectedPath(root, protectedRoots)
+                    || StoragePathProtection.HasReparsePointInChain(root, root))
                 {
                     continue;
                 }
 
-                foreach (var file in EnumerateFilesSafely(root))
+                try
                 {
-                    if (!Path.GetFileName(file).EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                    if (!StoragePathProtection.HasValidOwnershipMarker(root))
                     {
-                        continue;
+                        StoragePathProtection.WriteOwnershipMarker(root, "cache");
                     }
 
-                    var bytes = TryDeleteSingleFileConfined(root, file, _caseSensitivePaths, out var deleted);
-                    if (deleted)
-                    {
-                        removedOrphanTemps++;
-                        reclaimedBytes += bytes;
-                    }
+                    var report = SafeStorageCleaner.CleanOwnedDirectory(
+                        root,
+                        cleanupPolicy,
+                        additionalProtectedRoots: protectedRoots,
+                        onReclaimedAndInvalid: static (reclaimed, invalid) =>
+                        {
+                            if (reclaimed > 0)
+                            {
+                                CacheCoordinatorRegistry.Default.RecordReclaimedBytes(CacheCategory.Sqlite, null, reclaimed);
+                            }
+
+                            if (invalid > 0)
+                            {
+                                CacheCoordinatorRegistry.Default.RecordInvalidEntry(CacheCategory.Sidecar, null, invalid);
+                            }
+                        });
+
+                    removedOrphanTemps += Math.Max(0, report.DeletedFiles - report.InvalidEntriesRemoved);
+                    removedCorruptSidecars += report.InvalidEntriesRemoved;
+                    reclaimedBytes += report.ReclaimedBytes;
+                }
+                catch (Exception ex)
+                {
+                    var diag = ClassifyException(ex);
+                    events.Add(new CacheDiagnosticEvent(
+                        DateTime.UtcNow,
+                        diag.Kind,
+                        "OrphanTempFiles",
+                        root,
+                        diag.Summary,
+                        RecoveredAutomatically: false,
+                        ExceptionType: diag.ExceptionType,
+                        ErrorCode: diag.ErrorCode));
                 }
             }
 
@@ -1184,6 +1379,18 @@ namespace AssetStudio.Indexing
                         "CacheCleanup",
                         rawTarget,
                         $"Refused to delete path outside configured cache root '{normalizedRoot}'.",
+                        RecoveredAutomatically: false));
+                    continue;
+                }
+
+                if (StoragePathProtection.IsProtectedPath(rawTarget, TempStorageRouter.Default.GetProtectedRoots()))
+                {
+                    diagnostics.Add(new CacheDiagnosticEvent(
+                        DateTime.UtcNow,
+                        CacheFailureKind.BoundaryViolation,
+                        "CacheCleanup",
+                        rawTarget,
+                        $"Preserved protected path '{rawTarget}'.",
                         RecoveredAutomatically: false));
                     continue;
                 }
@@ -1737,8 +1944,14 @@ namespace AssetStudio.Indexing
                     var dirFiles = EnumerateFilesSafely(bundleDir).ToList();
                     foreach (var f in dirFiles)
                     {
+                        var fileName = Path.GetFileName(f);
+                        if (string.Equals(fileName, StoragePathProtection.OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
                         var len = TryGetFileLength(f);
-                        if (Path.GetFileName(f).EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                        if (fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
                         {
                             orphanTempFileCount++;
                             orphanTempTotalBytes += len;
@@ -1776,8 +1989,14 @@ namespace AssetStudio.Indexing
 
             foreach (var rootLooseFile in EnumerateTopLevelFilesSafely(decompressedRoot))
             {
+                var fileName = Path.GetFileName(rootLooseFile);
+                if (string.Equals(fileName, StoragePathProtection.OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 var len = TryGetFileLength(rootLooseFile);
-                if (Path.GetFileName(rootLooseFile).EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                if (fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
                 {
                     orphanTempFileCount++;
                     orphanTempTotalBytes += len;
@@ -1907,8 +2126,16 @@ namespace AssetStudio.Indexing
                 return;
             }
 
+            var protectedRoots = TempStorageRouter.Default.GetProtectedRoots();
             foreach (var file in files)
             {
+                var fileName = Path.GetFileName(file);
+                if (string.Equals(fileName, StoragePathProtection.OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase)
+                    || StoragePathProtection.IsProtectedPath(file, protectedRoots))
+                {
+                    continue;
+                }
+
                 if (!IsPathStrictlyInsideCacheRoot(allowedRoot, file, allowEqualRoot: false, _caseSensitivePaths))
                 {
                     rejected++;
@@ -1946,6 +2173,11 @@ namespace AssetStudio.Indexing
 
             foreach (var subDir in subDirs)
             {
+                if (StoragePathProtection.IsProtectedPath(subDir, protectedRoots))
+                {
+                    continue;
+                }
+
                 if (!IsPathStrictlyInsideCacheRoot(allowedRoot, subDir, allowEqualRoot: false, _caseSensitivePaths))
                 {
                     rejected++;
