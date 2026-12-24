@@ -156,6 +156,101 @@ public sealed class SessionRecoveryService : IDisposable
         return snapshot;
     }
 
+    public Task BeginSessionAsync(string projectRoot, string projectName, CancellationToken cancellationToken = default)
+        => BeginSessionAsyncCore(
+            projectKey: projectRoot,
+            projectId: null,
+            projectName: projectName,
+            projectRootPath: projectRoot,
+            activity: WorkspaceActivityKind.Inspection,
+            leftTab: WorkspaceLeftTab.SceneHierarchy,
+            rightTab: WorkspaceRightTab.Preview,
+            cancellationToken: cancellationToken);
+
+    public Task BeginSessionAsync(
+        string? projectKey,
+        string? projectId,
+        string? projectName,
+        string? projectRootPath,
+        WorkspaceActivityKind activity = WorkspaceActivityKind.Inspection,
+        WorkspaceLeftTab leftTab = WorkspaceLeftTab.SceneHierarchy,
+        WorkspaceRightTab rightTab = WorkspaceRightTab.Preview,
+        CancellationToken cancellationToken = default)
+        => BeginSessionAsyncCore(
+            projectKey: projectKey,
+            projectId: projectId,
+            projectName: projectName,
+            projectRootPath: projectRootPath,
+            activity: activity,
+            leftTab: leftTab,
+            rightTab: rightTab,
+            cancellationToken: cancellationToken);
+
+    private Task BeginSessionAsyncCore(
+        string? projectKey,
+        string? projectId,
+        string? projectName,
+        string? projectRootPath,
+        WorkspaceActivityKind activity,
+        WorkspaceLeftTab leftTab,
+        WorkspaceRightTab rightTab,
+        CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled(cancellationToken);
+        }
+
+        var now = DateTime.UtcNow;
+        SessionRecoveryState toWrite;
+        CancellationTokenSource? debounceToCancel;
+        long version;
+        lock (_syncRoot)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            _activeSession = new SessionRecoveryState
+            {
+                SchemaVersion = CurrentSchemaVersion,
+                SessionId = Guid.NewGuid().ToString("N"),
+                ProcessId = Environment.ProcessId,
+                ProjectKey = WorkspaceProductivityStore.NormalizeProjectKey(projectKey),
+                ProjectId = (projectId ?? string.Empty).Trim(),
+                ProjectName = (projectName ?? string.Empty).Trim(),
+                ProjectRootPath = (projectRootPath ?? string.Empty).Trim(),
+                OpenLoadPaths = new List<string>(),
+                IsLazyMode = true,
+                ActiveActivity = Enum.IsDefined(activity) ? activity : WorkspaceActivityKind.Inspection,
+                SelectedLeftTab = Enum.IsDefined(leftTab) ? leftTab : WorkspaceLeftTab.SceneHierarchy,
+                SelectedRightTab = Enum.IsDefined(rightTab) ? rightTab : WorkspaceRightTab.Preview,
+                StartedUtc = now,
+                LastCheckpointUtc = now,
+                IsCleanShutdown = false,
+                UncommittedEdits = new UncommittedEditsSummary()
+            };
+
+            debounceToCancel = _debounceCts;
+            _debounceCts = null;
+            _hasPendingScheduledWrite = false;
+            version = Interlocked.Increment(ref _scheduledWriteVersion);
+            toWrite = _activeSession.Clone();
+        }
+
+        CancelDebounceCts(debounceToCancel);
+        var writeTask = Task.Run(() => WriteStateAtomicallySerialized(toWrite, version), CancellationToken.None);
+        TrackActiveFlushTask(writeTask);
+        AsyncTaskObserver.Observe(writeTask, "session-recovery-begin-session");
+        return cancellationToken.CanBeCanceled ? writeTask.WaitAsync(cancellationToken) : writeTask;
+    }
+
     public SessionRecoveryState ScheduleCheckpoint(Action<SessionRecoveryState> updateAction, int debounceMilliseconds = 150)
     {
         ArgumentNullException.ThrowIfNull(updateAction);
@@ -285,11 +380,13 @@ public sealed class SessionRecoveryService : IDisposable
     {
         SessionRecoveryState? toWrite = null;
         CancellationTokenSource? debounceToCancel;
+        Task? pendingFlush;
         long version = 0;
         lock (_syncRoot)
         {
             debounceToCancel = _debounceCts;
             _debounceCts = null;
+            pendingFlush = _activeFlushTask;
             if (!_hasPendingScheduledWrite || _activeSession == null)
             {
                 toWrite = null;
@@ -303,6 +400,18 @@ public sealed class SessionRecoveryService : IDisposable
         }
 
         CancelDebounceCts(debounceToCancel);
+        if (pendingFlush != null && !pendingFlush.IsCompleted)
+        {
+            try
+            {
+                pendingFlush.GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed awaiting active session recovery write during flush: {ex.Message}");
+            }
+        }
+
         if (toWrite != null)
         {
             WriteStateAtomicallySerialized(toWrite, version);
@@ -312,6 +421,61 @@ public sealed class SessionRecoveryService : IDisposable
             lock (_ioLock)
             {
             }
+        }
+    }
+
+    public async Task FlushPendingCheckpointAsync(CancellationToken cancellationToken = default)
+    {
+        SessionRecoveryState? toWrite = null;
+        CancellationTokenSource? debounceToCancel;
+        Task? pendingFlush;
+        long version = 0;
+        lock (_syncRoot)
+        {
+            debounceToCancel = _debounceCts;
+            _debounceCts = null;
+            pendingFlush = _activeFlushTask;
+            if (!_hasPendingScheduledWrite || _activeSession == null)
+            {
+                toWrite = null;
+            }
+            else
+            {
+                _hasPendingScheduledWrite = false;
+                version = Interlocked.Increment(ref _scheduledWriteVersion);
+                toWrite = _activeSession.Clone();
+            }
+        }
+
+        CancelDebounceCts(debounceToCancel);
+        if (pendingFlush != null && !pendingFlush.IsCompleted)
+        {
+            try
+            {
+                await pendingFlush.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed awaiting active session recovery write during async flush: {ex.Message}");
+            }
+        }
+
+        if (toWrite != null)
+        {
+            await Task.Run(() => WriteStateAtomicallySerialized(toWrite, version), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await Task.Run(() =>
+            {
+                lock (_ioLock)
+                {
+                }
+            }, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -676,13 +840,25 @@ public sealed class SessionRecoveryService : IDisposable
             return;
         }
 
+        SessionRecoveryState? pendingWrite = null;
+        long pendingVersion = 0;
         CancellationTokenSource? debounceToCancel;
         Task? pendingFlush;
         lock (_syncRoot)
         {
             debounceToCancel = _debounceCts;
             _debounceCts = null;
-            _hasPendingScheduledWrite = false;
+            if (_hasPendingScheduledWrite && _activeSession != null)
+            {
+                _hasPendingScheduledWrite = false;
+                pendingVersion = Interlocked.Increment(ref _scheduledWriteVersion);
+                pendingWrite = _activeSession.Clone();
+            }
+            else
+            {
+                _hasPendingScheduledWrite = false;
+            }
+
             pendingFlush = _activeFlushTask;
             _activeFlushTask = null;
         }
@@ -698,6 +874,11 @@ public sealed class SessionRecoveryService : IDisposable
             {
                 Logger.Warning($"Failed awaiting active session recovery write during dispose: {ex.Message}");
             }
+        }
+
+        if (pendingWrite != null)
+        {
+            WriteStateAtomicallySerialized(pendingWrite, pendingVersion);
         }
 
         lock (_ioLock)

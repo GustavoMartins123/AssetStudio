@@ -292,7 +292,7 @@ namespace AssetStudio.Avalonia.Controls
         private Border? _videoBorder;
         private string? _currentMediaPath;
         private volatile bool _hasMediaLoaded;
-        private bool _isInitialized;
+        private volatile bool _isInitialized;
         private bool _isPropertyChangedSubscribed;
         private int _previousVolume = 100;
         private int _volumeCached = 100;
@@ -517,7 +517,11 @@ namespace AssetStudio.Avalonia.Controls
                 PropertyChanged += OnPropertyChanged;
                 _isPropertyChangedSubscribed = true;
             }
-            InitializePlayer();
+
+            if (!string.IsNullOrEmpty(Source))
+            {
+                InitializePlayer();
+            }
         }
 
         private void OnDetachedFromVisualTree(object? sender, VisualTreeAttachmentEventArgs e)
@@ -634,6 +638,23 @@ namespace AssetStudio.Avalonia.Controls
                 onTeardownCompleted);
         }
 
+        private void EnsureInitializedForMedia()
+        {
+            if (_isInitialized)
+            {
+                return;
+            }
+
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                InitializePlayer();
+            }
+            else
+            {
+                Dispatcher.UIThread.Post(InitializePlayer);
+            }
+        }
+
         private void InitializePlayer()
         {
             if (_isInitialized)
@@ -648,6 +669,7 @@ namespace AssetStudio.Avalonia.Controls
                 _volumeCached = Math.Clamp(Volume, 0, 100);
 
                 _isInitialized = true;
+                IsVisible = true;
                 SetupVideoRenderer();
 
                 if (_videoBorder != null)
@@ -906,9 +928,16 @@ namespace AssetStudio.Avalonia.Controls
             if (e.Property == SourceProperty)
             {
                 string? text = e.NewValue as string;
-                if (!string.IsNullOrEmpty(text) && _isInitialized)
+                if (!string.IsNullOrEmpty(text))
                 {
-                    AsyncTaskObserver.Observe(OpenAsync(text), "VideoPlayerControl.SourceChangedOpen");
+                    if (!_isInitialized)
+                    {
+                        InitializePlayer();
+                    }
+                    else
+                    {
+                        AsyncTaskObserver.Observe(OpenAsync(text), "VideoPlayerControl.SourceChangedOpen");
+                    }
                 }
             }
             else if (e.Property == VideoBackgroundProperty)
@@ -939,7 +968,10 @@ namespace AssetStudio.Avalonia.Controls
             }
             else if (e.Property == RenderingModeProperty)
             {
-                SetupVideoRenderer();
+                if (_isInitialized)
+                {
+                    SetupVideoRenderer();
+                }
             }
             else if (e.Property == AutoPlayProperty)
             {
@@ -1357,6 +1389,18 @@ namespace AssetStudio.Avalonia.Controls
                 return Task.FromResult(false);
             }
 
+            if (!IsVisible)
+            {
+                if (Dispatcher.UIThread.CheckAccess())
+                {
+                    IsVisible = true;
+                }
+                else
+                {
+                    Dispatcher.UIThread.Post(() => IsVisible = true);
+                }
+            }
+
             CaptureDisplayPixelBounds();
             int maxWidth = Volatile.Read(ref _cachedDisplayMaxWidth);
             int maxHeight = Volatile.Read(ref _cachedDisplayMaxHeight);
@@ -1383,6 +1427,18 @@ namespace AssetStudio.Avalonia.Controls
                 || cancellationToken.IsCancellationRequested)
             {
                 return Task.FromResult(false);
+            }
+
+            if (!IsVisible)
+            {
+                if (Dispatcher.UIThread.CheckAccess())
+                {
+                    IsVisible = true;
+                }
+                else
+                {
+                    Dispatcher.UIThread.Post(() => IsVisible = true);
+                }
             }
 
             CaptureDisplayPixelBounds();
@@ -1613,6 +1669,18 @@ namespace AssetStudio.Avalonia.Controls
                 return false;
             }
 
+            if (!_isInitialized)
+            {
+                if (Dispatcher.UIThread.CheckAccess())
+                {
+                    InitializePlayer();
+                }
+                else
+                {
+                    await Dispatcher.UIThread.InvokeAsync(InitializePlayer);
+                }
+            }
+
             CaptureDisplayPixelBounds();
             var expectedGeneration = BeginOpenGeneration(cancellationToken, out var openCts);
             try
@@ -1633,19 +1701,71 @@ namespace AssetStudio.Avalonia.Controls
                 return;
             }
 
-            CaptureDisplayPixelBounds();
-            var expectedGeneration = BeginOpenGeneration(CancellationToken.None, out var openCts);
-            var openToken = openCts.Token;
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                if (!_isInitialized)
+                {
+                    InitializePlayer();
+                }
+
+                CaptureDisplayPixelBounds();
+                var expectedGeneration = BeginOpenGeneration(CancellationToken.None, out var openCts);
+                var openToken = openCts.Token;
+                AsyncTaskObserver.Observe(
+                    Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await OpenCoreAsync(path, expectedGeneration, openToken).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            ReleaseOpenCts(openCts);
+                        }
+                    }),
+                    "VideoPlayerControl.Open");
+                return;
+            }
+
+            DispatcherOperation? initOperation = !_isInitialized
+                ? Dispatcher.UIThread.InvokeAsync(InitializePlayer)
+                : null;
+            var bgGeneration = BeginOpenGeneration(CancellationToken.None, out var bgOpenCts);
+            var bgOpenToken = bgOpenCts.Token;
             AsyncTaskObserver.Observe(
                 Task.Run(async () =>
                 {
                     try
                     {
-                        await OpenCoreAsync(path, expectedGeneration, openToken).ConfigureAwait(false);
+                        if (initOperation != null)
+                        {
+                            await initOperation;
+                        }
+
+                        if (bgOpenToken.IsCancellationRequested || _handleSlot.CurrentGeneration != bgGeneration)
+                        {
+                            return;
+                        }
+
+                        if (!Dispatcher.UIThread.CheckAccess())
+                        {
+                            await Dispatcher.UIThread.InvokeAsync(CaptureDisplayPixelBounds);
+                        }
+                        else
+                        {
+                            CaptureDisplayPixelBounds();
+                        }
+
+                        if (bgOpenToken.IsCancellationRequested || _handleSlot.CurrentGeneration != bgGeneration)
+                        {
+                            return;
+                        }
+
+                        await OpenCoreAsync(path, bgGeneration, bgOpenToken).ConfigureAwait(false);
                     }
                     finally
                     {
-                        ReleaseOpenCts(openCts);
+                        ReleaseOpenCts(bgOpenCts);
                     }
                 }),
                 "VideoPlayerControl.Open");
@@ -1660,6 +1780,7 @@ namespace AssetStudio.Avalonia.Controls
                 return false;
             }
 
+            FFmpegRuntime.Initialize();
             var player = CreateMediaPlayerInstance();
             var handle = new PlayerHandle(player, expectedGeneration);
 
@@ -1782,6 +1903,7 @@ namespace AssetStudio.Avalonia.Controls
 
         public void Play()
         {
+            EnsureInitializedForMedia();
             var handle = _handleSlot.ActiveHandle;
             if (handle == null || Volatile.Read(ref handle.State) != 1)
             {

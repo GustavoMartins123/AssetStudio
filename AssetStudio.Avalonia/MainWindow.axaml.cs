@@ -570,19 +570,11 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         InitializeAssetGallery();
         _editingCoordinator.InvalidateAssetThumbnail = uid => _assetSelectionCoordinator?.InvalidateAssetThumbnail(uid);
         _editingCoordinator.InvalidateSourceFileThumbnails = key => _assetSelectionCoordinator?.InvalidateSourceFileThumbnails(key);
-        var initialCacheFolder = GetCurrentCacheFolderPath();
-        if (!string.IsNullOrWhiteSpace(initialCacheFolder))
-        {
-            _assetSelectionCoordinator?.AttachPersistentThumbnailCache(initialCacheFolder);
-        }
         _uiVirtualizationState.ProjectSessionPropertyChangedHandler = (_, e) =>
         {
-            if (e.PropertyName is nameof(ProjectSessionViewModel.ProjectFolderPath)
-                or nameof(ProjectSessionViewModel.HasLoadedProject)
-                or nameof(ProjectSessionViewModel.CacheStatusSummary))
-            {
+            if (ViewModel.AssetList.IsGalleryViewMode && e.PropertyName is nameof(ProjectSessionViewModel.ProjectFolderPath)
+                or nameof(ProjectSessionViewModel.HasLoadedProject) or nameof(ProjectSessionViewModel.CacheStatusSummary))
                 _assetSelectionCoordinator?.AttachPersistentThumbnailCache(GetCurrentCacheFolderPath());
-            }
         };
         ViewModel.ProjectSession.PropertyChanged += _uiVirtualizationState.ProjectSessionPropertyChangedHandler;
         AssetClassesDataGrid.ItemsSource = visibleAssetClassItems;
@@ -619,10 +611,9 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         WireUnreadableFiles();
         OperationCoordinator.ProjectSessionScope = projectSessionScope;
         OperationCoordinator.ExecutionContextProvider = () => CaptureCurrentExecutionToken();
-        EnsureLocalDecryptionLoaded(projectContext?.Project.ProjectRoot);
-        EnsurePluginRuntimeInitialized(EnsureExternalMiddlewareRegistry());
+        OperationCoordinator.ScheduleLocalDecryptionLoad(projectContext?.Project.ProjectRoot);
         InitializePreviewPipeline();
-        SyncPluginPreviewersWithRegistry();
+        OperationCoordinator.SchedulePluginRuntimeInitialization(EnsureExternalMiddlewareRegistry(), _compositionRoot?.PreviewProviderRegistry);
         assetsManager.ProjectRoot = appSettings.ProjectRoot;
         assetsManager.InstanceCacheDirectory = string.Empty;
         _shouldYieldForUserInteractionDelegate = ShouldPauseBackgroundWork;
@@ -663,7 +654,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         InitializeVideoPlayer();
         FfmpegVideoPlayer.MediaEnded += FfmpegVideoPlayer_MediaEnded;
         FfmpegVideoPlayer.PositionUpdated += FfmpegVideoPlayer_PositionUpdated;
-        FfmpegVideoPlayer.IsVisible = true;
+        FfmpegVideoPlayer.IsVisible = false;
 
         try
         {
@@ -1554,29 +1545,28 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             }
         });
 
-        var combinedDrainTask = Task.WhenAll(drainTask, galleryFlushTask);
-        if (combinedDrainTask.IsCompleted)
+        if (!drainTask.IsCompleted)
         {
-            await combinedDrainTask.ConfigureAwait(false);
-            return;
+            if (timeout <= TimeSpan.Zero)
+            {
+                AsyncTaskObserver.Observe(drainTask, "MainWindow.DrainProjectPreviewCache");
+                Logger.Warning("No remaining budget to wait for project preview cache drain during teardown.");
+            }
+            else
+            {
+                try { await drainTask.WaitAsync(timeout).ConfigureAwait(false); }
+                catch (TimeoutException)
+                {
+                    AsyncTaskObserver.Observe(drainTask, "MainWindow.DrainProjectPreviewCache");
+                    Logger.Warning($"Timed out waiting {timeout.TotalSeconds:0.#}s for project preview cache drain during teardown.");
+                }
+            }
         }
-
-        if (timeout <= TimeSpan.Zero)
+        else
         {
-            AsyncTaskObserver.Observe(combinedDrainTask, "MainWindow.DrainProjectPreviewCache");
-            Logger.Warning("No remaining budget to wait for project preview cache drain during teardown.");
-            return;
+            await drainTask.ConfigureAwait(false);
         }
-
-        try
-        {
-            await combinedDrainTask.WaitAsync(timeout).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            AsyncTaskObserver.Observe(combinedDrainTask, "MainWindow.DrainProjectPreviewCache");
-            Logger.Warning($"Timed out waiting {timeout.TotalSeconds:0.#}s for project preview cache drain during teardown.");
-        }
+        await galleryFlushTask.ConfigureAwait(false);
     }
 
     void IResourceLifetimeTeardownHost.SuspendRenderingForTeardown()

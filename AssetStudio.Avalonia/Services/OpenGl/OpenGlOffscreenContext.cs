@@ -347,6 +347,14 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         }
     }
 
+    public static void ShutdownHiddenWindowThread()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            WindowsWglContext.ShutdownHiddenWindowThread();
+        }
+    }
+
     public void Dispose()
     {
         lock (_sync)
@@ -1967,11 +1975,40 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             public bool TryCancel() => Interlocked.CompareExchange(ref _state, 2, 0) == 0;
         }
 
+        private const uint WM_QUIT = 0x0012;
         private const uint WM_APP_EXEC_WORK = 0x8001;
         private static readonly object s_windowHostLock = new();
         private static readonly System.Collections.Concurrent.ConcurrentQueue<WindowWorkItem> s_windowWork = new();
+        private static Thread? s_windowThread;
         private static uint s_windowThreadId;
         private static bool s_windowThreadStarted;
+
+        public static void ShutdownHiddenWindowThread()
+        {
+            Thread? threadToJoin;
+            uint threadId;
+            lock (s_windowHostLock)
+            {
+                if (!s_windowThreadStarted || s_windowThreadId == 0)
+                {
+                    return;
+                }
+
+                threadId = s_windowThreadId;
+                threadToJoin = s_windowThread;
+            }
+
+            if (!PostThreadMessageW(threadId, WM_QUIT, 0, 0))
+            {
+                AssetStudio.Logger.Warning($"PostThreadMessageW(WM_QUIT) failed for hidden WGL window thread (win32={Marshal.GetLastWin32Error()}).");
+                return;
+            }
+
+            if (threadToJoin != null && threadToJoin.IsAlive && Thread.CurrentThread != threadToJoin)
+            {
+                threadToJoin.Join();
+            }
+        }
 
         private static uint EnsureWindowHostThread()
         {
@@ -2031,6 +2068,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                             {
                                 s_windowThreadId = 0;
                                 s_windowThreadStarted = false;
+                                s_windowThread = null;
                             }
                         }
                         ready.Set();
@@ -2048,6 +2086,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                     IsBackground = true,
                     Name = "WGL hidden window owner"
                 };
+                s_windowThread = thread;
                 s_windowThreadStarted = true;
                 thread.Start();
                 ready.Wait();

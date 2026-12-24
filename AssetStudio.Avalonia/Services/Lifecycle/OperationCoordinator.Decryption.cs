@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Analysis;
@@ -23,8 +24,11 @@ public sealed partial class OperationCoordinator
     private string _lastLoadStatusPrefix = "Indexing folder";
     private int _lastReadableAssetFileCount;
     private int _lastEncryptedFileCount;
+    private readonly object _decryptionInitLock = new();
+    private readonly HashSet<string> _inFlightDecryptionRoots = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private List<StreamEncryptionBarrier> _lastDetectedBarriers = new();
-    private bool _localDecryptionInitialized;
+    private Task? _localDecryptionLoadTask;
 
     public string[]? LastLoadedPaths
     {
@@ -56,26 +60,123 @@ public sealed partial class OperationCoordinator
         set => _lastDetectedBarriers = value ?? new List<StreamEncryptionBarrier>();
     }
 
+    public void ScheduleLocalDecryptionLoad(string? projectRoot = null)
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        AsyncTaskObserver.Observe(
+            EnsureLocalDecryptionLoadedAsync(projectRoot),
+            "OperationCoordinator.EnsureLocalDecryptionLoaded");
+    }
+
+    public Task EnsureLocalDecryptionLoadedAsync(string? projectRoot = null, CancellationToken cancellationToken = default)
+    {
+        if (IsDisposed)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled(cancellationToken);
+        }
+
+        string? normalizedRoot = NormalizeDecryptionProjectRoot(projectRoot);
+        Task task;
+        lock (_decryptionInitLock)
+        {
+            if (_localDecryptionLoadTask is { IsCompleted: false } inFlight)
+            {
+                if (normalizedRoot == null || _inFlightDecryptionRoots.Contains(normalizedRoot))
+                {
+                    task = inFlight;
+                }
+                else
+                {
+                    _inFlightDecryptionRoots.Add(normalizedRoot);
+                    string? capturedProjectRoot = projectRoot;
+                    string capturedNormalizedRoot = normalizedRoot;
+                    task = RunChainedDecryptionLoadAsync(inFlight, capturedProjectRoot, capturedNormalizedRoot);
+                    _localDecryptionLoadTask = task;
+                }
+            }
+            else
+            {
+                if (normalizedRoot != null)
+                {
+                    _inFlightDecryptionRoots.Add(normalizedRoot);
+                }
+
+                string? capturedProjectRoot = projectRoot;
+                string? capturedNormalizedRoot = normalizedRoot;
+                task = Task.Run(() => RunDecryptionLoadCore(capturedProjectRoot, capturedNormalizedRoot), CancellationToken.None);
+                _localDecryptionLoadTask = task;
+            }
+        }
+
+        return cancellationToken.CanBeCanceled ? task.WaitAsync(cancellationToken) : task;
+    }
+
+    private async Task RunChainedDecryptionLoadAsync(Task priorTask, string? projectRoot, string normalizedRoot)
+    {
+        try
+        {
+            await priorTask.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Prior local decryption load failed before loading '{normalizedRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
+
+        RunDecryptionLoadCore(projectRoot, normalizedRoot);
+    }
+
+    private void RunDecryptionLoadCore(string? projectRoot, string? normalizedRoot)
+    {
+        try
+        {
+            EnsureLocalDecryptionLoaded(projectRoot);
+        }
+        finally
+        {
+            if (normalizedRoot != null)
+            {
+                lock (_decryptionInitLock)
+                {
+                    _inFlightDecryptionRoots.Remove(normalizedRoot);
+                }
+            }
+        }
+    }
+
+    private static string? NormalizeDecryptionProjectRoot(string? projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(projectRoot))
+        {
+            return null;
+        }
+
+        string trimmed = projectRoot.Trim();
+        try
+        {
+            return Path.GetFullPath(trimmed);
+        }
+        catch
+        {
+            return trimmed;
+        }
+    }
+
     public void EnsureLocalDecryptionLoaded(string? projectRoot = null)
     {
         try
         {
-            if (!_localDecryptionInitialized)
+            lock (_decryptionInitLock)
             {
-                _localDecryptionInitialized = true;
-                var (profiles, plugins) = DecryptionHelper.LoadLocalProfilesAndPlugins(projectRoot);
-                if (profiles > 0 || plugins > 0)
-                {
-                    Logger.Info($"Loaded {profiles} local decryption profile(s) and {plugins} decryption plugin provider(s).");
-                }
-            }
-            else if (!string.IsNullOrWhiteSpace(projectRoot) && _fileSystem.DirectoryExists(projectRoot))
-            {
-                string projectProfiles = Path.Combine(projectRoot, "decryption_profiles.json");
-                if (_fileSystem.FileExists(projectProfiles))
-                {
-                    DecryptionHelper.LoadProfilesFromFile(projectProfiles);
-                }
+                DecryptionHelper.EnsureLocalProfilesAndPluginsLoaded(projectRoot);
             }
         }
         catch (Exception ex)

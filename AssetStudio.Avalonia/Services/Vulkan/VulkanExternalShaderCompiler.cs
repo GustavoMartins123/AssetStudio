@@ -5,8 +5,10 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.SpirV;
+using AssetStudio.Processes;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
@@ -169,7 +171,8 @@ internal static class VulkanExternalShaderCompiler
         PreviewShaderIrFormat format,
         ShaderPreviewProgramKind stage,
         VulkanShaderTargetProfile profile,
-        string compilerExecutable)
+        string compilerExecutable,
+        CancellationToken cancellationToken = default)
     {
         string suffix = stage switch
         {
@@ -203,17 +206,19 @@ internal static class VulkanExternalShaderCompiler
             start.ArgumentList.Add("-o");
             start.ArgumentList.Add(output);
             start.ArgumentList.Add(input);
+            cancellationToken.ThrowIfCancellationRequested();
             using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {compilerExecutable}.");
-            var errors = process.StandardError.ReadToEndAsync();
-            var messages = process.StandardOutput.ReadToEndAsync();
-            bool outputsAwaited = false;
-            try
-            {
-                if (!process.WaitForExit(30000))
+            using var processRegistration = ManagedChildProcessRegistry.Register(process);
+            using var cancelRegistration = cancellationToken.CanBeCanceled
+                ? cancellationToken.Register(static state =>
                 {
+                    var proc = (Process)state!;
                     try
                     {
-                        process.Kill(entireProcessTree: true);
+                        if (!proc.HasExited)
+                        {
+                            proc.Kill(entireProcessTree: true);
+                        }
                     }
                     catch (InvalidOperationException)
                     {
@@ -221,9 +226,37 @@ internal static class VulkanExternalShaderCompiler
                     catch (Win32Exception)
                     {
                     }
-                    process.WaitForExit();
-                    throw new TimeoutException($"{Path.GetFileName(compilerExecutable)} exceeded 30 seconds.");
+                }, process)
+                : default;
+            var errors = process.StandardError.ReadToEndAsync(CancellationToken.None);
+            var messages = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            bool outputsAwaited = false;
+            try
+            {
+                try
+                {
+                    process.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
                 }
+                catch (OperationCanceledException)
+                {
+                    try
+                    {
+                        if (!process.HasExited)
+                        {
+                            process.Kill(entireProcessTree: true);
+                        }
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                    catch (Win32Exception)
+                    {
+                    }
+
+                    process.WaitForExit();
+                    throw;
+                }
+
                 process.WaitForExit();
                 string stderr = errors.GetAwaiter().GetResult();
                 string stdout = messages.GetAwaiter().GetResult();

@@ -445,17 +445,12 @@ internal sealed class PersistentShaderDiskCache : IDisposable
             return;
         }
 
-        try
-        {
-            _disposeCts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-
         if (_writeChannel != null)
         {
-            _writeChannel.Writer.TryComplete();
+            lock (_pendingSeqLock)
+            {
+                _writeChannel.Writer.TryComplete();
+            }
         }
 
         if (_writerTask != null)
@@ -472,6 +467,14 @@ internal sealed class PersistentShaderDiskCache : IDisposable
             {
                 Logger.Warning($"Shader disk cache background writer exited with error: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
+        }
+
+        try
+        {
+            _disposeCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
         }
 
         if (_maintenanceTask != null)

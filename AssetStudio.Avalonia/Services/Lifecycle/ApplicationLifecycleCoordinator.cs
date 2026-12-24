@@ -51,7 +51,16 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
 
     public bool DetectGpuTexturePreviewSupport(Action<LoggerEvent, string>? log = null)
     {
-        if (_platformCapabilities.IsShaderPreviewAvailable)
+        if (_platformCapabilities is DefaultPlatformCapabilitiesService)
+        {
+            var startupBackendName = ShaderPreviewRendererFactory.Default.ResolveStartupPreferredBackendName();
+            if (!string.IsNullOrWhiteSpace(startupBackendName))
+            {
+                log?.Invoke(LoggerEvent.Info, $"GPU acceleration detected ({startupBackendName}).");
+                return true;
+            }
+        }
+        else if (_platformCapabilities.IsShaderPreviewAvailable)
         {
             var backendName = string.IsNullOrWhiteSpace(_platformCapabilities.PreferredShaderBackendName)
                 ? "GPU"

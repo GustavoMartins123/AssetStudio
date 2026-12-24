@@ -320,5 +320,7 @@ internal sealed unsafe partial class VulkanContext : IDisposable
         {
             _pipelineDiskHub?.FlushDiskCache();
         }
+
+        VulkanPipelineCacheStorage.FlushPendingWrites();
     }
 }

@@ -83,7 +83,10 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
                 getRetainedPoolBytes: () => tracker.GetSnapshot().PooledBufferRetainedBytes,
                 trimReadBufferPool: target => tracker.TrimReadBufferPool(target))));
         _registrations.Add(_coordinator.RegisterRecoveryParticipant(
-            CreateShaderSceneCacheParticipant("ShaderPreviewSceneCache.Shared", ShaderPreviewSceneCache.Shared, clearSharedSegmentCacheOnFullClear: true)));
+            CreateLazyShaderSceneCacheParticipant(
+                "ShaderPreviewSceneCache.Shared",
+                static () => ShaderPreviewSceneCache.Shared,
+                clearSharedSegmentCacheOnFullClear: true)));
 
         if (activeManagersProvider != null)
         {
@@ -338,7 +341,17 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(cache);
-        return new ShaderPreviewSceneCacheRecoveryParticipant(name, cache, clearSharedSegmentCacheOnFullClear);
+        return new ShaderPreviewSceneCacheRecoveryParticipant(name, () => cache, clearSharedSegmentCacheOnFullClear);
+    }
+
+    internal static IMemoryRecoveryParticipant CreateLazyShaderSceneCacheParticipant(
+        string name,
+        Func<ShaderPreviewSceneCache> cacheProvider,
+        bool clearSharedSegmentCacheOnFullClear = false)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(cacheProvider);
+        return new ShaderPreviewSceneCacheRecoveryParticipant(name, cacheProvider, clearSharedSegmentCacheOnFullClear);
     }
 
     public void Dispose()
@@ -439,16 +452,16 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
 
     private sealed class ShaderPreviewSceneCacheRecoveryParticipant : IMemoryRecoveryParticipant
     {
-        private readonly ShaderPreviewSceneCache _cache;
+        private readonly Func<ShaderPreviewSceneCache> _cacheProvider;
         private readonly bool _clearSharedSegmentCacheOnFullClear;
 
         public ShaderPreviewSceneCacheRecoveryParticipant(
             string name,
-            ShaderPreviewSceneCache cache,
+            Func<ShaderPreviewSceneCache> cacheProvider,
             bool clearSharedSegmentCacheOnFullClear)
         {
             Name = name;
-            _cache = cache;
+            _cacheProvider = cacheProvider;
             _clearSharedSegmentCacheOnFullClear = clearSharedSegmentCacheOnFullClear;
         }
 
@@ -467,7 +480,7 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
                 ? Math.Clamp(context.CacheRetentionFactor, 0.0, 1.0)
                 : 1.0;
 
-            long reclaimedBytes = _cache.TrimToFraction(retentionFactor, out int itemsEvicted);
+            long reclaimedBytes = _cacheProvider().TrimToFraction(retentionFactor, out int itemsEvicted);
             if (_clearSharedSegmentCacheOnFullClear
                 && context.PressureLevel == MemoryPressureLevel.Critical
                 && retentionFactor <= 0.0)

@@ -325,6 +325,13 @@ public abstract class CompositionScopeBase : ICompositionScope
 
 public sealed class ApplicationScope : CompositionScopeBase
 {
+    private readonly Lazy<ProjectManagerStore> _projectManagerStoreLazy;
+    private readonly Lazy<WorkspaceProductivityStore> _productivityStoreLazy;
+    private readonly Lazy<SessionRecoveryService> _sessionRecoveryLazy;
+    private readonly Lazy<ExternalMiddlewareRegistry> _externalMiddlewareLazy;
+    private readonly Lazy<ProjectAnalysisService> _projectAnalysisLazy;
+    private readonly Lazy<ModHistoryStore> _modHistoryLazy;
+    private readonly Lazy<SettingsService> _settingsLazy;
     private readonly object _childScopesLock = new();
     private readonly object _sharedRenderDeviceLock = new();
     private readonly List<ICompositionScope> _childScopes = new();
@@ -398,6 +405,53 @@ public sealed class ApplicationScope : CompositionScopeBase
         Action<Exception>? onDisposalError,
         MemoryBudgetTracker? memoryBudget,
         ResourceAccessCoordinator? resourceAccess)
+        : this(
+            clock,
+            fileSystem,
+            processLauncher,
+            uiDispatcher,
+            platformCapabilities,
+            taskCenter,
+            taskCenterService,
+            localization,
+            keyboardShortcuts,
+            WrapRequiredLazy(projectManagerStore, nameof(projectManagerStore)),
+            WrapRequiredLazy(productivityStore, nameof(productivityStore)),
+            WrapRequiredLazy(sessionRecovery, nameof(sessionRecovery)),
+            WrapRequiredLazy(externalMiddleware, nameof(externalMiddleware)),
+            WrapRequiredLazy(projectAnalysis, nameof(projectAnalysis)),
+            WrapRequiredLazy(modHistory, nameof(modHistory)),
+            WrapRequiredLazy(settings, nameof(settings)),
+            unexpectedErrors,
+            notifications,
+            onDisposalError,
+            memoryBudget,
+            resourceAccess)
+    {
+    }
+
+    internal ApplicationScope(
+        IClock clock,
+        IFileSystemService fileSystem,
+        IProcessLauncher processLauncher,
+        IUiDispatcher uiDispatcher,
+        IPlatformCapabilitiesService platformCapabilities,
+        ITaskCenterService taskCenter,
+        TaskCenterService taskCenterService,
+        LocalizationService localization,
+        KeyboardShortcutRegistry keyboardShortcuts,
+        Lazy<ProjectManagerStore> projectManagerStoreLazy,
+        Lazy<WorkspaceProductivityStore> productivityStoreLazy,
+        Lazy<SessionRecoveryService> sessionRecoveryLazy,
+        Lazy<ExternalMiddlewareRegistry> externalMiddlewareLazy,
+        Lazy<ProjectAnalysisService> projectAnalysisLazy,
+        Lazy<ModHistoryStore> modHistoryLazy,
+        Lazy<SettingsService> settingsLazy,
+        IUnexpectedErrorPresenter unexpectedErrors,
+        INotificationService notifications,
+        Action<Exception>? onDisposalError,
+        MemoryBudgetTracker? memoryBudget,
+        ResourceAccessCoordinator? resourceAccess)
         : base("app-scope", generationId: 1, CancellationToken.None, onDisposalError)
     {
         Clock = clock ?? throw new ArgumentNullException(nameof(clock));
@@ -409,13 +463,13 @@ public sealed class ApplicationScope : CompositionScopeBase
         TaskCenterService = taskCenterService ?? throw new ArgumentNullException(nameof(taskCenterService));
         Localization = localization ?? throw new ArgumentNullException(nameof(localization));
         KeyboardShortcuts = keyboardShortcuts ?? throw new ArgumentNullException(nameof(keyboardShortcuts));
-        ProjectManagerStore = projectManagerStore ?? throw new ArgumentNullException(nameof(projectManagerStore));
-        ProductivityStore = productivityStore ?? throw new ArgumentNullException(nameof(productivityStore));
-        SessionRecovery = sessionRecovery ?? throw new ArgumentNullException(nameof(sessionRecovery));
-        ExternalMiddleware = externalMiddleware ?? throw new ArgumentNullException(nameof(externalMiddleware));
-        ProjectAnalysis = projectAnalysis ?? throw new ArgumentNullException(nameof(projectAnalysis));
-        ModHistory = modHistory ?? throw new ArgumentNullException(nameof(modHistory));
-        Settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _projectManagerStoreLazy = projectManagerStoreLazy ?? throw new ArgumentNullException(nameof(projectManagerStoreLazy));
+        _productivityStoreLazy = productivityStoreLazy ?? throw new ArgumentNullException(nameof(productivityStoreLazy));
+        _sessionRecoveryLazy = sessionRecoveryLazy ?? throw new ArgumentNullException(nameof(sessionRecoveryLazy));
+        _externalMiddlewareLazy = externalMiddlewareLazy ?? throw new ArgumentNullException(nameof(externalMiddlewareLazy));
+        _projectAnalysisLazy = projectAnalysisLazy ?? throw new ArgumentNullException(nameof(projectAnalysisLazy));
+        _modHistoryLazy = modHistoryLazy ?? throw new ArgumentNullException(nameof(modHistoryLazy));
+        _settingsLazy = settingsLazy ?? throw new ArgumentNullException(nameof(settingsLazy));
         UnexpectedErrors = unexpectedErrors ?? throw new ArgumentNullException(nameof(unexpectedErrors));
         Notifications = notifications ?? throw new ArgumentNullException(nameof(notifications));
         ActiveSessionRegistry = new ActiveSessionRegistry();
@@ -462,13 +516,24 @@ public sealed class ApplicationScope : CompositionScopeBase
     public TaskCenterService TaskCenterService { get; }
     public LocalizationService Localization { get; }
     public KeyboardShortcutRegistry KeyboardShortcuts { get; }
-    public ProjectManagerStore ProjectManagerStore { get; }
-    public WorkspaceProductivityStore ProductivityStore { get; }
-    public SessionRecoveryService SessionRecovery { get; }
-    public ExternalMiddlewareRegistry ExternalMiddleware { get; }
-    public ProjectAnalysisService ProjectAnalysis { get; }
-    public ModHistoryStore ModHistory { get; }
-    public SettingsService Settings { get; }
+    public ProjectManagerStore ProjectManagerStore => _projectManagerStoreLazy.Value;
+    public WorkspaceProductivityStore ProductivityStore => _productivityStoreLazy.Value;
+    public SessionRecoveryService SessionRecovery => _sessionRecoveryLazy.Value;
+    public ExternalMiddlewareRegistry ExternalMiddleware => _externalMiddlewareLazy.Value;
+    public ProjectAnalysisService ProjectAnalysis => _projectAnalysisLazy.Value;
+    public ModHistoryStore ModHistory => _modHistoryLazy.Value;
+    public SettingsService Settings => _settingsLazy.Value;
+
+    internal bool IsProjectManagerStoreCreated => _projectManagerStoreLazy.IsValueCreated;
+    internal bool IsProductivityStoreCreated => _productivityStoreLazy.IsValueCreated;
+    internal bool IsSessionRecoveryCreated => _sessionRecoveryLazy.IsValueCreated;
+    internal bool IsSettingsCreated => _settingsLazy.IsValueCreated;
+
+    private static Lazy<T> WrapRequiredLazy<T>(T value, string paramName) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(value, paramName);
+        return new Lazy<T>(() => value);
+    }
     public IUnexpectedErrorPresenter UnexpectedErrors { get; }
     public INotificationService Notifications { get; }
     public ActiveSessionRegistry ActiveSessionRegistry { get; }
@@ -799,7 +864,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
     private readonly ConcurrentDictionary<string, object> _perProjectCaches = new(StringComparer.Ordinal);
     private readonly Action<string>? _onTeardownStage;
     private readonly Action? _onAfterTeardown;
-    private readonly TimeSpan _teardownAwaitTimeout;
+    private readonly TimeSpan? _teardownAwaitTimeout;
     private long _sessionGeneration;
     private long _previewGenerationCounter;
     private long _operationGenerationCounter;
@@ -872,7 +937,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         _sessionGeneration = sessionGenerationId;
         _onTeardownStage = onTeardownStage;
         _onAfterTeardown = onAfterTeardown;
-        _teardownAwaitTimeout = teardownAwaitTimeout ?? TimeSpan.FromSeconds(5);
+        _teardownAwaitTimeout = teardownAwaitTimeout;
 
         var childScopeRegistered = false;
         var sessionRegistered = false;
@@ -1253,28 +1318,31 @@ public sealed class ProjectSessionScope : CompositionScopeBase
 
         var effectiveTimeout = awaitTimeoutOverride ?? _teardownAwaitTimeout;
         var allTasks = Task.WhenAll(tasksToAwait);
-        if (awaitTimeoutOverride.HasValue && effectiveTimeout <= TimeSpan.Zero)
+        if (effectiveTimeout.HasValue)
         {
-            AsyncTaskObserver.Observe(allTasks, "ProjectSessionScope.TeardownTasks");
-        }
-        else if (effectiveTimeout > TimeSpan.Zero)
-        {
-            using var delayCts = new CancellationTokenSource();
-            try
+            if (effectiveTimeout.Value <= TimeSpan.Zero)
             {
-                var delayTask = Task.Delay(effectiveTimeout, delayCts.Token);
-                var completed = await Task.WhenAny(allTasks, delayTask).ConfigureAwait(false);
-                if (!ReferenceEquals(completed, allTasks))
+                AsyncTaskObserver.Observe(allTasks, "ProjectSessionScope.TeardownTasks");
+            }
+            else
+            {
+                using var delayCts = new CancellationTokenSource();
+                try
                 {
-                    AsyncTaskObserver.Observe(allTasks, "ProjectSessionScope.TeardownTasks");
+                    var delayTask = Task.Delay(effectiveTimeout.Value, delayCts.Token);
+                    var completed = await Task.WhenAny(allTasks, delayTask).ConfigureAwait(false);
+                    if (!ReferenceEquals(completed, allTasks))
+                    {
+                        AsyncTaskObserver.Observe(allTasks, "ProjectSessionScope.TeardownTasks");
+                    }
                 }
-            }
-            catch
-            {
-            }
-            finally
-            {
-                try { delayCts.Cancel(); } catch (ObjectDisposedException) { }
+                catch
+                {
+                }
+                finally
+                {
+                    try { delayCts.Cancel(); } catch (ObjectDisposedException) { }
+                }
             }
         }
         else

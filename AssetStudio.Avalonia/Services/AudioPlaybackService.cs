@@ -12,6 +12,7 @@ using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services.Audio;
 using AssetStudio.Caching;
 using AssetStudio.Multimedia;
+using AssetStudio.Processes;
 using AssetStudio.Storage;
 using FFmpegVideoPlayer.Core;
 
@@ -2928,6 +2929,7 @@ namespace AssetStudio.Avalonia.Services
         private readonly AudioPreviewClock _clock = new();
         private readonly Action<string>? _log;
         private Process? _process;
+        private IDisposable? _processRegistryLease;
         private bool _isPaused;
         private string? _path;
         private long _durationMs;
@@ -3116,6 +3118,10 @@ namespace AssetStudio.Avalonia.Services
                 }
 
                 _process = Process.Start(startInfo);
+                if (_process != null)
+                {
+                    _processRegistryLease = ManagedChildProcessRegistry.Register(_process);
+                }
                 _isPaused = false;
                 return _process != null;
             }
@@ -3131,9 +3137,11 @@ namespace AssetStudio.Avalonia.Services
         {
             var process = _process;
             _process = null;
+            var registryLease = Interlocked.Exchange(ref _processRegistryLease, null);
             _isPaused = false;
             if (process == null)
             {
+                registryLease?.Dispose();
                 return;
             }
 
@@ -3157,6 +3165,10 @@ namespace AssetStudio.Avalonia.Services
             catch (Exception ex)
             {
                 Logger.Warning($"Failed to dispose audio helper process: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+            finally
+            {
+                registryLease?.Dispose();
             }
         }
 

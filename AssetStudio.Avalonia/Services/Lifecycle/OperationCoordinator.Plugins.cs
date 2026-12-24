@@ -57,6 +57,8 @@ public sealed partial class OperationCoordinator
     private PluginRuntimeManager? _previewRegistrySynchronizerManager;
     private IPreviewProviderRegistry? _previewRegistrySynchronizerRegistry;
     private ExtensionResourceBudget? _previewRegistrySynchronizerBudget;
+    private Task<PluginRuntimeManager>? _pluginInitTask;
+    private int _pluginRuntimeGeneration;
     private bool _pluginRuntimeDisposed;
 
     public ProjectSessionScope? ProjectSessionScope { get; set; }
@@ -64,18 +66,134 @@ public sealed partial class OperationCoordinator
     public ExternalMiddlewareRegistry PluginMiddlewareRegistry
         => EnsurePluginRuntimeInitialized().MiddlewareRegistry;
 
-    public PluginRuntimeManager EnsurePluginRuntimeInitialized(ExternalMiddlewareRegistry? sharedMiddlewareRegistry = null)
+    public void SchedulePluginRuntimeInitialization(
+        ExternalMiddlewareRegistry? sharedMiddlewareRegistry = null,
+        IPreviewProviderRegistry? previewRegistry = null,
+        ExtensionResourceBudget? resourceBudget = null)
     {
+        Task<PluginRuntimeManager>? taskToObserve;
         lock (_pluginRuntimeLock)
         {
-            if (_pluginRuntimeManager is not null && !_pluginRuntimeDisposed)
+            if (IsDisposed || _pluginRuntimeDisposed)
+            {
+                return;
+            }
+
+            if (sharedMiddlewareRegistry != null)
+            {
+                _pluginMiddlewareRegistry = sharedMiddlewareRegistry;
+            }
+
+            if (previewRegistry != null)
+            {
+                _previewProviderRegistry = previewRegistry;
+            }
+
+            if (resourceBudget != null)
+            {
+                _previewerResourceBudget = resourceBudget;
+            }
+
+            if (_pluginRuntimeManager is not null || _pluginInitTask is { IsCompleted: false })
+            {
+                return;
+            }
+
+            var capturedRegistry = _pluginMiddlewareRegistry;
+            var expectedGeneration = _pluginRuntimeGeneration;
+            taskToObserve = Task.Run(
+                () => InitializePluginRuntimeCore(capturedRegistry, expectedGeneration),
+                CancellationToken.None);
+            _pluginInitTask = taskToObserve;
+        }
+
+        AsyncTaskObserver.Observe(taskToObserve, "OperationCoordinator.InitializePluginRuntime");
+    }
+
+    public Task<PluginRuntimeManager> EnsurePluginRuntimeInitializedAsync(
+        ExternalMiddlewareRegistry? sharedMiddlewareRegistry = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<PluginRuntimeManager>(cancellationToken);
+        }
+
+        Task<PluginRuntimeManager> task;
+        lock (_pluginRuntimeLock)
+        {
+            if (IsDisposed || _pluginRuntimeDisposed)
+            {
+                return Task.FromException<PluginRuntimeManager>(new ObjectDisposedException(nameof(OperationCoordinator)));
+            }
+
+            if (_pluginRuntimeManager is not null)
+            {
+                return Task.FromResult(_pluginRuntimeManager);
+            }
+
+            if (sharedMiddlewareRegistry != null)
+            {
+                _pluginMiddlewareRegistry = sharedMiddlewareRegistry;
+            }
+
+            if (_pluginInitTask is { IsCompleted: false } existing)
+            {
+                task = existing;
+            }
+            else
+            {
+                var capturedRegistry = _pluginMiddlewareRegistry;
+                var expectedGeneration = _pluginRuntimeGeneration;
+                task = Task.Run(
+                    () => InitializePluginRuntimeCore(capturedRegistry, expectedGeneration),
+                    CancellationToken.None);
+                _pluginInitTask = task;
+            }
+        }
+
+        return cancellationToken.CanBeCanceled ? task.WaitAsync(cancellationToken) : task;
+    }
+
+    public PluginRuntimeManager EnsurePluginRuntimeInitialized(ExternalMiddlewareRegistry? sharedMiddlewareRegistry = null)
+    {
+        Task<PluginRuntimeManager>? pendingTask;
+        lock (_pluginRuntimeLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed || _pluginRuntimeDisposed, this);
+
+            if (_pluginRuntimeManager is not null)
             {
                 return _pluginRuntimeManager;
             }
 
-            if (_pluginRuntimeDisposed)
+            pendingTask = _pluginInitTask is { IsCompleted: false } inFlight ? inFlight : null;
+        }
+
+        if (pendingTask != null)
+        {
+            return pendingTask.GetAwaiter().GetResult();
+        }
+
+        return InitializePluginRuntimeCore(sharedMiddlewareRegistry, expectedGeneration: null);
+    }
+
+    private PluginRuntimeManager InitializePluginRuntimeCore(
+        ExternalMiddlewareRegistry? sharedMiddlewareRegistry,
+        int? expectedGeneration)
+    {
+        lock (_pluginRuntimeLock)
+        {
+            if (IsDisposed
+                || _pluginRuntimeDisposed
+                || (expectedGeneration.HasValue && expectedGeneration.Value != _pluginRuntimeGeneration))
             {
-                _pluginRuntimeDisposed = false;
+                throw new ObjectDisposedException(nameof(OperationCoordinator));
+            }
+
+            if (_pluginRuntimeManager is not null)
+            {
+                return _pluginRuntimeManager;
             }
 
             ExternalMiddlewareRegistry middlewareRegistry = sharedMiddlewareRegistry
@@ -108,6 +226,7 @@ public sealed partial class OperationCoordinator
             }
 
             _pluginRuntimeManager = manager;
+            _pluginInitTask = null;
 
             if (_previewProviderRegistry is { } boundRegistry)
             {
@@ -205,6 +324,7 @@ public sealed partial class OperationCoordinator
             }
 
             _pluginRuntimeDisposed = true;
+            _pluginRuntimeGeneration++;
             managerToDispose = _pluginRuntimeManager;
             _pluginRuntimeManager = null;
             registryToClear = _previewProviderRegistry;
@@ -215,6 +335,7 @@ public sealed partial class OperationCoordinator
             _previewRegistrySynchronizerManager = null;
             _previewRegistrySynchronizerRegistry = null;
             _previewRegistrySynchronizerBudget = null;
+            _pluginInitTask = null;
         }
 
         if (hasOtherActiveSessions)

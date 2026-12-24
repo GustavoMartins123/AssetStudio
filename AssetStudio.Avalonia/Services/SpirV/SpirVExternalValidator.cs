@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Processes;
 
 namespace AssetStudio.Avalonia.Services.SpirV;
 
@@ -69,16 +70,20 @@ internal static class SpirVExternalValidator
         ReadOnlySpan<byte> spirv,
         string targetEnv,
         out string? diagnostics,
-        out bool toolAvailable) =>
-        TryValidateWithSpirVVal(spirv, targetEnv, DefaultTimeoutMilliseconds, out diagnostics, out toolAvailable);
+        out bool toolAvailable,
+        CancellationToken cancellationToken = default) =>
+        TryValidateWithSpirVVal(spirv, targetEnv, DefaultTimeoutMilliseconds, out diagnostics, out toolAvailable, cancellationToken);
 
     internal static bool TryValidateWithSpirVVal(
         ReadOnlySpan<byte> spirv,
         string targetEnv,
         int timeoutMilliseconds,
         out string? diagnostics,
-        out bool toolAvailable)
+        out bool toolAvailable,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (!TryFindSpirVVal(out string? spirvValPath) || string.IsNullOrEmpty(spirvValPath))
         {
             toolAvailable = false;
@@ -87,7 +92,9 @@ internal static class SpirVExternalValidator
         }
 
         toolAvailable = true;
-        int effectiveTimeoutMs = timeoutMilliseconds > 0 ? timeoutMilliseconds : DefaultTimeoutMilliseconds;
+        int effectiveTimeoutMs = timeoutMilliseconds == Timeout.Infinite
+            ? Timeout.Infinite
+            : (timeoutMilliseconds > 0 ? timeoutMilliseconds : DefaultTimeoutMilliseconds);
         DirectoryInfo? tempDir = null;
 
         try
@@ -123,15 +130,33 @@ internal static class SpirVExternalValidator
                 return false;
             }
 
+            using var processLease = ManagedChildProcessRegistry.Register(process);
+            using var cancelRegistration = cancellationToken.CanBeCanceled
+                ? cancellationToken.Register(static state =>
+                {
+                    try { ((Process)state!).Kill(entireProcessTree: true); } catch { }
+                }, process)
+                : default;
+
             var stderrTask = process.StandardError.ReadToEndAsync();
             var stdoutTask = process.StandardOutput.ReadToEndAsync();
             bool outputsAwaited = false;
             try
             {
-                if (!process.WaitForExit(effectiveTimeoutMs))
+                bool exited = effectiveTimeoutMs == Timeout.Infinite
+                    ? WaitForExitUnbounded(process)
+                    : process.WaitForExit(effectiveTimeoutMs);
+
+                if (cancellationToken.IsCancellationRequested)
                 {
                     try { process.Kill(entireProcessTree: true); } catch { }
-                    try { process.WaitForExit(2000); } catch { }
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                if (!exited)
+                {
+                    try { process.Kill(entireProcessTree: true); } catch { }
+                    try { process.WaitForExit(); } catch { }
                     diagnostics = $"spirv-val timed out after {effectiveTimeoutMs} ms.";
                     return false;
                 }
@@ -164,6 +189,12 @@ internal static class SpirVExternalValidator
                 try { tempDir.Delete(recursive: true); } catch { }
             }
         }
+    }
+
+    private static bool WaitForExitUnbounded(Process process)
+    {
+        process.WaitForExit();
+        return true;
     }
 
     private static void ObserveOutputTask(Task<string> task)

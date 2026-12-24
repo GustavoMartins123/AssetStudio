@@ -42,15 +42,6 @@ class Program
 
         try
         {
-            FFmpegRuntime.Initialize();
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"Failed to initialize FFmpeg: {ex.Message}");
-        }
-
-        try
-        {
             return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
         catch (Exception ex)
@@ -108,27 +99,29 @@ class Program
             .WithInterFont()
             .LogToTrace();
 
-        var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
-        if (OperatingSystem.IsWindows() && preferredBackend != ShaderPreviewBackendKind.OpenGL)
+        if (OperatingSystem.IsWindows())
         {
-            builder = builder.With(new Win32PlatformOptions
+            var preferredBackend = ShaderPreviewRendererFactory.Default.ResolveStartupPreferredBackend();
+            if (preferredBackend == ShaderPreviewBackendKind.OpenGL)
             {
-                RenderingMode = preferredBackend == ShaderPreviewBackendKind.Vulkan
-                    ? [Win32RenderingMode.Vulkan]
-                    : [Win32RenderingMode.AngleEgl]
-            });
-        }
-        else if (OperatingSystem.IsWindows()
-            && ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL)
-        {
-            builder = builder.With(new Win32PlatformOptions
+                builder = builder.With(new Win32PlatformOptions
+                {
+                    RenderingMode = [Win32RenderingMode.Wgl],
+                    WglProfiles = [new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 6),
+                        new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 5),
+                        new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 3),
+                        new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 1)]
+                });
+            }
+            else
             {
-                RenderingMode = [Win32RenderingMode.Wgl],
-                WglProfiles = [new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 6),
-                    new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 5),
-                    new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 3),
-                    new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 1)]
-            });
+                builder = builder.With(new Win32PlatformOptions
+                {
+                    RenderingMode = preferredBackend == ShaderPreviewBackendKind.Vulkan
+                        ? [Win32RenderingMode.Vulkan]
+                        : [Win32RenderingMode.AngleEgl]
+                });
+            }
         }
 
         return builder;

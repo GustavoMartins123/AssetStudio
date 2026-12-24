@@ -7,8 +7,10 @@ using AssetStudio.Analysis;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Audio;
 using AssetStudio.Avalonia.Services.Lifecycle;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Preview.Pipeline;
 using AssetStudio.Avalonia.Services.Preview.Providers;
+using AssetStudio.Avalonia.Services.Vulkan;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
 using AssetStudio.ExternalMiddleware;
@@ -210,6 +212,7 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
     private readonly object _updateLock = new();
     private readonly Func<Window?, IDialogService> _dialogServiceFactory;
     private readonly Func<Window?, IClipboardService> _clipboardServiceFactory;
+    private readonly Lazy<IPreviewProviderRegistry> _previewProviderRegistryLazy;
     private readonly bool _ownsSharedPreviewDevicePool;
     private long _workspaceGenerationCounter;
     private long _appOperationGenerationCounter;
@@ -233,15 +236,15 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
         var concreteTaskCenter = opt.TaskCenterService ?? new TaskCenterService();
         ITaskCenterService taskCenter = new TaskCenterServiceAdapter(concreteTaskCenter, ownsInner: ownsTaskCenter);
 
-        var projectManagerStore = opt.ProjectManagerStore ?? ProjectManagerStore.Shared;
-        var settings = new SettingsService(projectManagerStore);
+        var projectManagerStoreLazy = new Lazy<ProjectManagerStore>(() => opt.ProjectManagerStore ?? ProjectManagerStore.Shared);
+        var settingsLazy = new Lazy<SettingsService>(() => new SettingsService(projectManagerStoreLazy.Value));
         var localization = opt.Localization ?? LocalizationService.Default;
         var keyboardShortcuts = opt.KeyboardShortcuts ?? new KeyboardShortcutRegistry();
-        var productivityStore = opt.ProductivityStore ?? WorkspaceProductivityStore.Shared;
-        var sessionRecovery = opt.SessionRecovery ?? SessionRecoveryService.Shared;
-        var externalMiddleware = opt.ExternalMiddleware ?? ExternalMiddlewareRegistry.CreateDefault();
-        var projectAnalysis = opt.ProjectAnalysis ?? ProjectAnalysisService.Shared;
-        var modHistory = opt.ModHistory ?? ModHistoryStore.Default;
+        var productivityStoreLazy = new Lazy<WorkspaceProductivityStore>(() => opt.ProductivityStore ?? WorkspaceProductivityStore.Shared);
+        var sessionRecoveryLazy = new Lazy<SessionRecoveryService>(() => opt.SessionRecovery ?? SessionRecoveryService.Shared);
+        var externalMiddlewareLazy = new Lazy<ExternalMiddlewareRegistry>(() => opt.ExternalMiddleware ?? ExternalMiddlewareRegistry.CreateDefault());
+        var projectAnalysisLazy = new Lazy<ProjectAnalysisService>(() => opt.ProjectAnalysis ?? ProjectAnalysisService.Shared);
+        var modHistoryLazy = new Lazy<ModHistoryStore>(() => opt.ModHistory ?? ModHistoryStore.Default);
 
         WindowHost = opt.WindowHost;
         _dialogServiceFactory = opt.DialogServiceFactory
@@ -269,13 +272,13 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             taskCenterService: concreteTaskCenter,
             localization: localization,
             keyboardShortcuts: keyboardShortcuts,
-            projectManagerStore: projectManagerStore,
-            productivityStore: productivityStore,
-            sessionRecovery: sessionRecovery,
-            externalMiddleware: externalMiddleware,
-            projectAnalysis: projectAnalysis,
-            modHistory: modHistory,
-            settings: settings,
+            projectManagerStoreLazy: projectManagerStoreLazy,
+            productivityStoreLazy: productivityStoreLazy,
+            sessionRecoveryLazy: sessionRecoveryLazy,
+            externalMiddlewareLazy: externalMiddlewareLazy,
+            projectAnalysisLazy: projectAnalysisLazy,
+            modHistoryLazy: modHistoryLazy,
+            settingsLazy: settingsLazy,
             unexpectedErrors: unexpectedErrors,
             notifications: notifications,
             onDisposalError: opt.OnDisposalError,
@@ -284,8 +287,8 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
 
         ProjectSessionFactory = new ProjectSessionScopeFactory(Scope);
         RenderDeviceScopeFactory = new RenderDeviceScopeFactory(Scope, ShaderPreviewRendererFactory.Default);
-        PreviewProviderRegistry = opt.PreviewProviderRegistry
-            ?? BuiltInPreviewProviderRegistration.CreateDefaultRegistry(externalMiddleware);
+        _previewProviderRegistryLazy = new Lazy<IPreviewProviderRegistry>(
+            () => opt.PreviewProviderRegistry ?? BuiltInPreviewProviderRegistration.CreateDefaultRegistry(externalMiddlewareLazy.Value));
         _ownsSharedPreviewDevicePool = opt.SharedPreviewDevicePool == null;
         SharedPreviewDevicePool = opt.SharedPreviewDevicePool ?? new SharedPreviewDevicePool();
         SharedPreviewDevicePool.AttachMemoryLedger(Scope.AdaptiveMemory.Ledger);
@@ -322,7 +325,7 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
 
     public ProjectSessionScopeFactory ProjectSessionFactory { get; }
     public RenderDeviceScopeFactory RenderDeviceScopeFactory { get; }
-    public IPreviewProviderRegistry PreviewProviderRegistry { get; }
+    public IPreviewProviderRegistry PreviewProviderRegistry => _previewProviderRegistryLazy.Value;
     public SharedPreviewDevicePool SharedPreviewDevicePool { get; }
     public ActiveSessionRegistry ActiveSessionRegistry => Scope.ActiveSessionRegistry;
     public MemoryBudgetTracker MemoryBudget => Scope.MemoryBudget;
@@ -712,6 +715,16 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             unreadableFiles: null);
     }
 
+    internal void ShutdownForApplicationExit()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        DisposeCore(forApplicationExit: true);
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -719,15 +732,110 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             return;
         }
 
+        DisposeCore(forApplicationExit: false);
+    }
+
+    private void DisposeCore(bool forApplicationExit)
+    {
+        bool allTeardownSucceeded = true;
         try
         {
             DisposeUpdateServices();
             ProjectSessionRegistry.Dispose();
             Scope.Dispose();
         }
+        catch (Exception ex)
+        {
+            allTeardownSucceeded = false;
+            Logger.Warning($"Error during composition root teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
         finally
         {
             DisposePreviewServices();
+        }
+
+        try
+        {
+            VulkanPipelineCacheStorage.FlushPendingWrites();
+        }
+        catch (Exception ex)
+        {
+            allTeardownSucceeded = false;
+            Logger.Warning($"Failed to flush Vulkan pipeline cache writes during shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
+
+        try
+        {
+            OperationCoordinator.DrainDeferredPluginManagersIfNoActiveSessions();
+        }
+        catch (Exception ex)
+        {
+            allTeardownSucceeded = false;
+            Logger.Warning($"Failed to drain deferred plugin managers during shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
+
+        if (Scope.IsProductivityStoreCreated)
+        {
+            try
+            {
+                Scope.ProductivityStore.Flush();
+            }
+            catch (Exception ex)
+            {
+                allTeardownSucceeded = false;
+                Logger.Warning($"Failed to flush workspace productivity store during shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+
+        if (Scope.IsProjectManagerStoreCreated)
+        {
+            try
+            {
+                Scope.ProjectManagerStore.PrepareForApplicationShutdown();
+                if (forApplicationExit)
+                {
+                    Scope.ProjectManagerStore.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                allTeardownSucceeded = false;
+                Logger.Warning($"Failed to finalize project manager store during shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+
+        if (forApplicationExit && !ActiveSessionRegistry.HasActiveSessions)
+        {
+            try
+            {
+                OpenGlOffscreenContext.ShutdownHiddenWindowThread();
+            }
+            catch (Exception ex)
+            {
+                allTeardownSucceeded = false;
+                Logger.Warning($"Failed to shut down hidden OpenGL window thread: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+
+        if (Scope.IsSessionRecoveryCreated)
+        {
+            try
+            {
+                Scope.SessionRecovery.FlushPendingCheckpoint();
+                if (forApplicationExit && allTeardownSucceeded)
+                {
+                    Scope.SessionRecovery.MarkCleanShutdown();
+                }
+
+                if (forApplicationExit)
+                {
+                    Scope.SessionRecovery.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to finalize session recovery during shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
         }
     }
 
@@ -744,9 +852,67 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             await ProjectSessionRegistry.DisposeAsync().ConfigureAwait(false);
             await Scope.DisposeAsync().ConfigureAwait(false);
         }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Error during async composition root teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
         finally
         {
             DisposePreviewServices();
+        }
+
+        try
+        {
+            await VulkanPipelineCacheStorage.FlushPendingWritesAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to flush Vulkan pipeline cache writes during async shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
+
+        try
+        {
+            OperationCoordinator.DrainDeferredPluginManagersIfNoActiveSessions();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to drain deferred plugin managers during async shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
+
+        if (Scope.IsProductivityStoreCreated)
+        {
+            try
+            {
+                Scope.ProductivityStore.Flush();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to flush workspace productivity store during async shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+
+        if (Scope.IsProjectManagerStoreCreated)
+        {
+            try
+            {
+                Scope.ProjectManagerStore.PrepareForApplicationShutdown();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to finalize project manager store during async shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+
+        if (Scope.IsSessionRecoveryCreated)
+        {
+            try
+            {
+                await Scope.SessionRecovery.FlushPendingCheckpointAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to finalize session recovery during async shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
         }
     }
 

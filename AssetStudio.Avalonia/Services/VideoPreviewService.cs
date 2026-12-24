@@ -1757,6 +1757,21 @@ namespace AssetStudio.Avalonia.Services
             }
         }
 
+        private static bool EnsureFFmpegInitialized(out string? error)
+        {
+            try
+            {
+                FFmpegRuntime.Initialize();
+                error = null;
+                return true;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
         public static FFmpegHardwareAccelCapabilities GetHardwareAccelCapabilities()
             => FFmpegRuntime.GetHardwareAccelCapabilities();
 
@@ -1854,6 +1869,11 @@ namespace AssetStudio.Avalonia.Services
                 return true;
             }
 
+            if (!EnsureFFmpegInitialized(out error))
+            {
+                return false;
+            }
+
             if (!FFmpegVideoStreamDecoder.TryExtractThumbnail(
                 normalizedPath,
                 targetPosition,
@@ -1914,6 +1934,11 @@ namespace AssetStudio.Avalonia.Services
             metadata = null;
             error = null;
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (!EnsureFFmpegInitialized(out error))
+            {
+                return false;
+            }
 
             return FFmpegVideoStreamDecoder.TryExtractThumbnail(
                 seekableStream,

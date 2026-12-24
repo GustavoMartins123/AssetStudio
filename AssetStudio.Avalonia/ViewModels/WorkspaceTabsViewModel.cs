@@ -60,6 +60,7 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
     private string _searchQuery;
     private bool _isPinned;
     private bool _isActive;
+    private bool _isMaterialized;
     private DateTime _lastActivatedUtc;
 
     private List<WorkspaceTabHistoryEntry>? _backHistory;
@@ -98,6 +99,7 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         _searchQuery = normalized.SearchQuery;
         _isPinned = normalized.IsPinned;
         _isActive = normalized.IsActive;
+        _isMaterialized = normalized.IsActive;
         OpenedUtc = normalized.OpenedUtc;
         _lastActivatedUtc = normalized.LastActivatedUtc;
 
@@ -394,6 +396,12 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
     {
         get => _isActive;
         internal set => SetProperty(ref _isActive, value);
+    }
+
+    public bool IsMaterialized
+    {
+        get => _isMaterialized;
+        internal set => SetProperty(ref _isMaterialized, value);
     }
 
     public bool CanClose => !_isPinned && _owner.TabCount > 1;
@@ -2260,6 +2268,7 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         _activeTab = target;
         _activeTabIndex = knownTargetIndex >= 0 ? knownTargetIndex : _tabs.IndexOf(target);
         target.IsActive = true;
+        target.IsMaterialized = true;
         target.LastActivatedUtc = DateTime.UtcNow;
 
         NotifyCollectionAndCommandState();
@@ -2301,7 +2310,10 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         var plan = WorkspaceTabPersistenceService.BuildRestorePlan(rawContexts, activeTabId);
         for (var i = 0; i < plan.OrderedContexts.Count; i++)
         {
-            var vm = new WorkspaceTabItemViewModel(this, plan.OrderedContexts[i]);
+            var vm = new WorkspaceTabItemViewModel(this, plan.OrderedContexts[i])
+            {
+                IsMaterialized = false
+            };
             InsertTabInternal(vm, _tabs.Count);
         }
 
@@ -2313,6 +2325,7 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
             _activeTab = desiredActive;
             _activeTabIndex = plan.ActiveTabIndex >= 0 ? plan.ActiveTabIndex : 0;
             desiredActive.IsActive = true;
+            desiredActive.IsMaterialized = true;
             desiredActive.LastActivatedUtc = DateTime.UtcNow;
         }
 

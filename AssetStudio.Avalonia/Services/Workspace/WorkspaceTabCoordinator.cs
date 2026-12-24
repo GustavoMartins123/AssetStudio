@@ -933,6 +933,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         var existing = scope.GetTabScope(tab.TabId);
         if (existing != null && !existing.IsDisposed)
         {
+            tab.IsMaterialized = true;
             if (activate)
             {
                 scope.ActivateTabScope(tab.TabId);
@@ -941,7 +942,9 @@ public sealed class WorkspaceTabCoordinator : IDisposable
             return existing;
         }
 
-        return scope.CreateTabScope(tab.TabId, tab.ToContext(), activate);
+        var created = scope.CreateTabScope(tab.TabId, tab.ToContext(), activate);
+        tab.IsMaterialized = true;
+        return created;
     }
 
     private WorkspaceTabScope? TryGetTabScope(string tabId)
@@ -1023,18 +1026,24 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         }
 
         var activeTab = tabsVm.ActiveTab;
-        for (var i = 0; i < tabsVm.Tabs.Count; i++)
-        {
-            var tab = tabsVm.Tabs[i];
-            if (scope.GetTabScope(tab.TabId) is not { IsDisposed: false })
-            {
-                scope.CreateTabScope(tab.TabId, tab.ToContext(), activate: ReferenceEquals(tab, activeTab));
-            }
-        }
-
         if (activeTab != null)
         {
-            scope.ActivateTabScope(activeTab.TabId);
+            var tabScope = scope.GetTabScope(activeTab.TabId);
+            if (tabScope is not { IsDisposed: false })
+            {
+                tabScope = scope.CreateTabScope(activeTab.TabId, activeTab.ToContext(), activate: true);
+            }
+            else
+            {
+                scope.ActivateTabScope(activeTab.TabId);
+            }
+
+            activeTab.IsMaterialized = true;
+            var extendedState = ResolveExtendedStateForTab(activeTab);
+            if (extendedState != null && !tabScope.IsDisposed)
+            {
+                _stateCapturer.SyncExtendedStateToTabScope(tabScope, activeTab, extendedState);
+            }
         }
     }
 
@@ -1166,7 +1175,9 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
         SynchronizeWorkspaceTabScopes();
         var activationVersion = Interlocked.Increment(ref _activationVersion);
-        _ = ApplyWorkspaceTabContextAsync(e.CurrentTab, activationVersion);
+        AsyncTaskObserver.Observe(
+            ApplyWorkspaceTabContextAsync(e.CurrentTab, activationVersion),
+            "WorkspaceTabCoordinator.ActivateTab");
     }
 
     private void OnWorkspaceTabsStateChanged()

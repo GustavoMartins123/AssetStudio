@@ -147,6 +147,8 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
     private long _videoSessionCounter;
     private bool _isVideoDragging;
     private bool _videoHasExplicitSeekPosition;
+    private bool _hasStartedVideoPreview;
+    private bool _staleTempCleanupDeferred;
     private bool _staleTempCleanupStarted;
     private long _videoLengthMs;
 
@@ -881,9 +883,21 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
 
     public void EnsureStaleVideoTempCleanupStarted()
     {
+        if (!_hasStartedVideoPreview)
+        {
+            _staleTempCleanupDeferred = true;
+            return;
+        }
+
+        StartStaleVideoTempCleanupCore();
+    }
+
+    private void StartStaleVideoTempCleanupCore()
+    {
         if (!_staleTempCleanupStarted)
         {
             _staleTempCleanupStarted = true;
+            _staleTempCleanupDeferred = false;
             AsyncTaskObserver.Observe(
                 VideoPreviewService.CleanupStaleTempVideoFilesInBackground(),
                 "AudioVideoPreviewCoordinator.CleanupStaleTempVideoFiles");
@@ -897,6 +911,15 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
 
     private long BeginNextVideoSession(string? assetIdKey = null)
     {
+        if (!_hasStartedVideoPreview)
+        {
+            _hasStartedVideoPreview = true;
+            if (_staleTempCleanupDeferred)
+            {
+                StartStaleVideoTempCleanupCore();
+            }
+        }
+
         SessionCtsHolder? prevSessionHolder;
         CancellationTokenSource? prevThumbCts;
         CancellationTokenSource? prevLoopCts;

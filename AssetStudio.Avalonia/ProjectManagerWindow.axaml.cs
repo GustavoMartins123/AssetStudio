@@ -22,6 +22,7 @@ public partial class ProjectManagerWindow : Window
 {
     private readonly IDialogService _dialogService;
     private readonly ApplicationCompositionRoot? _compositionRoot;
+    private readonly ProjectManagerStore? _ownedFallbackStore;
     private readonly Action? _onOpenedStartupUpdateCheck;
     private readonly Func<ProjectManagerWindow, ProjectLaunchContext?, bool>? _navigateToMainWindow;
     private readonly HashSet<Control> _realizedProjectContainers = new();
@@ -37,13 +38,14 @@ public partial class ProjectManagerWindow : Window
 
     public ProjectManagerWindow(string? initialSelectedProjectId, bool autoRefresh = true)
         : this(
-            CreateDefaultViewModel(out var resolvedRoot),
+            CreateDefaultViewModel(out var resolvedRoot, out var ownedFallbackStore),
             initialSelectedProjectId,
             autoRefresh,
             dialogService: null,
             compositionRoot: resolvedRoot,
             onOpenedStartupUpdateCheck: null,
-            navigateToMainWindow: null)
+            navigateToMainWindow: null,
+            ownedFallbackStore: ownedFallbackStore)
     {
     }
 
@@ -74,10 +76,12 @@ public partial class ProjectManagerWindow : Window
         IDialogService? dialogService,
         ApplicationCompositionRoot? compositionRoot,
         Action? onOpenedStartupUpdateCheck,
-        Func<ProjectManagerWindow, ProjectLaunchContext?, bool>? navigateToMainWindow)
+        Func<ProjectManagerWindow, ProjectLaunchContext?, bool>? navigateToMainWindow,
+        ProjectManagerStore? ownedFallbackStore = null)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
         _compositionRoot = compositionRoot ?? App.TryGetCompositionRoot();
+        _ownedFallbackStore = ownedFallbackStore;
         _dialogService = dialogService ?? _compositionRoot?.CreateDialogService(this) ?? new AvaloniaDialogService(this);
         _onOpenedStartupUpdateCheck = onOpenedStartupUpdateCheck;
         _navigateToMainWindow = navigateToMainWindow;
@@ -173,16 +177,20 @@ public partial class ProjectManagerWindow : Window
         }
     }
 
-    private static ProjectManagerViewModel CreateDefaultViewModel(out ApplicationCompositionRoot? compositionRoot)
+    private static ProjectManagerViewModel CreateDefaultViewModel(
+        out ApplicationCompositionRoot? compositionRoot,
+        out ProjectManagerStore? ownedFallbackStore)
     {
         compositionRoot = App.TryGetCompositionRoot();
         if (compositionRoot != null)
         {
+            ownedFallbackStore = null;
             return compositionRoot.CreateProjectManagerViewModel();
         }
 
+        ownedFallbackStore = new ProjectManagerStore();
         return new ProjectManagerViewModel(
-            store: new ProjectManagerStore(),
+            store: ownedFallbackStore,
             dispatchToUi: action => AvaloniaUiDispatcher.Instance.Post(action, UiDispatchPriority.Background),
             updateState: null,
             unexpectedErrors: UnexpectedErrorDialog.Errors);
@@ -218,6 +226,7 @@ public partial class ProjectManagerWindow : Window
         ViewModel.ShowError = null;
         ViewModel.LaunchProject = null;
         ViewModel.Dispose();
+        _ownedFallbackStore?.Dispose();
         DataContext = null;
         Icon = null;
         _windowIconBitmap?.Dispose();

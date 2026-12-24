@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Processes;
 using AssetStudio.Updates;
 using Avalonia;
 using Avalonia.Controls;
@@ -59,7 +60,9 @@ public partial class App : Application
     private readonly object _compositionLock = new();
     private int _windowTransitionGate;
     private int _startupUpdateCheckScheduled;
+    private int _processExitHooked;
     private int _isExiting;
+    private int _isPumpingDesktopExit;
     private DispatcherUnhandledExceptionEventHandler? _dispatcherUnhandledExceptionHandler;
     private IClassicDesktopStyleApplicationLifetime? _subscribedDesktopLifetime;
     private ApplicationCompositionRoot? _compositionRoot;
@@ -112,16 +115,10 @@ public partial class App : Application
         _dispatcherUnhandledExceptionHandler = OnDispatcherUnhandledException;
         Dispatcher.UIThread.UnhandledException += _dispatcherUnhandledExceptionHandler;
 
-        try
+        if (Interlocked.CompareExchange(ref _processExitHooked, 1, 0) == 0)
         {
-            DecryptionHelper.LoadLocalProfilesAndPlugins();
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
         }
-        catch (Exception ex)
-        {
-            Logger.Warning($"Failed to load local decryption profiles/plugins at startup: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
-        }
-
-        EnsureUpdateViewModel();
 
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
@@ -132,6 +129,11 @@ public partial class App : Application
         }
 
         base.OnFrameworkInitializationCompleted();
+    }
+
+    private void OnProcessExit(object? sender, EventArgs e)
+    {
+        ManagedChildProcessRegistry.KillAll();
     }
 
     private void OnDispatcherUnhandledException(object? sender, DispatcherUnhandledExceptionEventArgs e)
@@ -154,18 +156,19 @@ public partial class App : Application
             return;
         }
 
-        EnsureUpdateViewModel();
-        var coordinator = CompositionRoot.UpdateCoordinator;
-        if (coordinator == null)
-        {
-            return;
-        }
-
-        var appToken = CompositionRoot.Scope.CancellationToken;
+        var root = EnsureCompositionRoot();
+        var appToken = root.Scope.CancellationToken;
         var startupTask = Task.Run(async () =>
         {
             try
             {
+                _ = EnsureUpdateViewModel();
+                var coordinator = root.UpdateCoordinator;
+                if (coordinator == null)
+                {
+                    return;
+                }
+
                 await Task.Delay(TimeSpan.FromMilliseconds(900), appToken).ConfigureAwait(false);
                 if (!appToken.IsCancellationRequested)
                 {
@@ -316,8 +319,7 @@ public partial class App : Application
     {
         Interlocked.Exchange(ref _isExiting, 1);
         var root = EnsureCompositionRoot();
-        var teardownTasks = new List<Task>();
-        var gpuShutdownTasks = new List<Task>();
+        var pendingShutdownTasks = new List<Task>();
         await root.UiDispatcher.InvokeAsync(() =>
         {
             if (_activeUpdateDialog != null)
@@ -338,69 +340,45 @@ public partial class App : Application
                     if (window is MainWindow mainWindow)
                     {
                         mainWindow.TeardownProjectSession();
-                        teardownTasks.Add(mainWindow.ProjectSessionTeardown);
-                        gpuShutdownTasks.Add(mainWindow.GpuPresentationShutdownCompletion);
+                        if (!mainWindow.ProjectSessionTeardown.IsCompleted)
+                        {
+                            pendingShutdownTasks.Add(mainWindow.ProjectSessionTeardown);
+                        }
+
+                        if (!mainWindow.GpuPresentationShutdownCompletion.IsCompleted)
+                        {
+                            pendingShutdownTasks.Add(mainWindow.GpuPresentationShutdownCompletion);
+                        }
                     }
                 }
             }
         }).ConfigureAwait(false);
 
-        if (teardownTasks.Count > 0)
+        if (pendingShutdownTasks.Count > 0)
         {
-            var allTeardowns = Task.WhenAll(teardownTasks);
             try
             {
-                await allTeardowns.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                AsyncTaskObserver.Observe(allTeardowns, "update-shutdown-teardown-drain");
-                Logger.Warning($"Timed out waiting {MainWindow.GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for project session teardown before update exit.");
+                await Task.WhenAll(pendingShutdownTasks).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Error while waiting for project session teardown before update exit: {ex.Message}");
-            }
-        }
-
-        var pendingGpuShutdowns = new List<Task>(gpuShutdownTasks.Count);
-        for (var i = 0; i < gpuShutdownTasks.Count; i++)
-        {
-            if (!gpuShutdownTasks[i].IsCompleted)
-            {
-                pendingGpuShutdowns.Add(gpuShutdownTasks[i]);
-            }
-        }
-
-        if (pendingGpuShutdowns.Count > 0)
-        {
-            var allGpuShutdowns = Task.WhenAll(pendingGpuShutdowns);
-            try
-            {
-                await allGpuShutdowns.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                AsyncTaskObserver.Observe(allGpuShutdowns, "update-shutdown-gpu-drain");
-                Logger.Warning($"Timed out waiting {MainWindow.GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU presentation shutdown before update exit.");
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Error while waiting for GPU presentation shutdown before update exit: {ex.Message}");
+                Logger.Warning($"Error while waiting for window teardown and GPU shutdown before update exit: {ex.Message}");
             }
         }
 
         try
         {
-            using var videoDrainCts = new CancellationTokenSource(MainWindow.GpuPresentationShutdownTimeout);
-            await Controls.VideoPlayerControl.ShutdownSharedTeardownQueueAsync(videoDrainCts.Token).ConfigureAwait(false);
+            await Controls.VideoPlayerControl.ShutdownSharedTeardownQueueAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             Logger.Warning($"Error draining shared video teardown queue before update exit: {ex.Message}");
         }
 
-        await Task.Run(root.Settings.PrepareForApplicationShutdown).ConfigureAwait(false);
+        if (root.Scope.IsProjectManagerStoreCreated)
+        {
+            await Task.Run(root.Settings.PrepareForApplicationShutdown).ConfigureAwait(false);
+        }
     }
 
     private void ShutdownForUpdate()
@@ -457,10 +435,58 @@ public partial class App : Application
             _dispatcherUnhandledExceptionHandler = null;
         }
 
+        var exitingDesktop = _subscribedDesktopLifetime;
         if (_subscribedDesktopLifetime != null)
         {
             _subscribedDesktopLifetime.Exit -= OnDesktopExit;
             _subscribedDesktopLifetime = null;
+        }
+
+        if (Interlocked.Exchange(ref _processExitHooked, 0) != 0)
+        {
+            AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+        }
+
+        if (_activeUpdateDialog != null)
+        {
+            try
+            {
+                _activeUpdateDialog.Close();
+            }
+            catch
+            {
+            }
+            _activeUpdateDialog = null;
+        }
+
+        var pendingWindowShutdowns = new List<Task>();
+        if (exitingDesktop != null)
+        {
+            var windowsSnapshot = new List<Window>(exitingDesktop.Windows);
+            foreach (var window in windowsSnapshot)
+            {
+                if (window is MainWindow mainWindow)
+                {
+                    mainWindow.TeardownProjectSession();
+                    if (!mainWindow.ProjectSessionTeardown.IsCompleted)
+                    {
+                        pendingWindowShutdowns.Add(mainWindow.ProjectSessionTeardown);
+                    }
+
+                    if (!mainWindow.GpuPresentationShutdownCompletion.IsCompleted)
+                    {
+                        pendingWindowShutdowns.Add(mainWindow.GpuPresentationShutdownCompletion);
+                    }
+                }
+            }
+        }
+
+        if (pendingWindowShutdowns.Count > 0)
+        {
+            bool canPumpUiLoop = exitingDesktop != null
+                && ApplicationLifetime is IClassicDesktopStyleApplicationLifetime
+                && SynchronizationContext.Current != null;
+            AwaitTasksPumpingUiThread(Task.WhenAll(pendingWindowShutdowns), "desktop-exit-window-teardown", canPumpUiLoop);
         }
 
         ApplicationCompositionRoot? rootToDispose;
@@ -475,47 +501,118 @@ public partial class App : Application
             rootToDispose.UpdateCoordinator.StartupUpdatePromptRequested -= OnStartupUpdatePromptRequested;
         }
 
-        var videoDrainCts = new CancellationTokenSource(MainWindow.GpuPresentationShutdownTimeout);
-        Task? drainTask = null;
         try
         {
-            var token = videoDrainCts.Token;
-            drainTask = Task.Run(() => Controls.VideoPlayerControl.ShutdownSharedTeardownQueueAsync(token));
-            if (drainTask.Wait(MainWindow.GpuPresentationShutdownTimeout))
+            var videoDrainTask = Controls.VideoPlayerControl.ShutdownSharedTeardownQueueAsync();
+            if (!videoDrainTask.IsCompleted)
             {
-                videoDrainCts.Dispose();
-            }
-            else
-            {
-                AsyncTaskObserver.Observe(drainTask, "desktop-exit-video-teardown-drain");
-                _ = drainTask.ContinueWith(
-                    static (_, state) => ((CancellationTokenSource)state!).Dispose(),
-                    videoDrainCts,
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
+                videoDrainTask.GetAwaiter().GetResult();
             }
         }
         catch (Exception ex)
         {
             Logger.Warning($"Error draining shared video teardown queue on exit: {ex.Message}");
-            if (drainTask == null || drainTask.IsCompleted)
-            {
-                videoDrainCts.Dispose();
-            }
-            else
-            {
-                _ = drainTask.ContinueWith(
-                    static (_, state) => ((CancellationTokenSource)state!).Dispose(),
-                    videoDrainCts,
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-            }
         }
 
         UnexpectedErrorDialog.AttachPresenter(null);
-        rootToDispose?.Dispose();
+        rootToDispose?.ShutdownForApplicationExit();
+        ManagedChildProcessRegistry.KillAll();
+    }
+
+    private void AwaitTasksPumpingUiThread(Task task, string operationName, bool canPumpUiLoop)
+    {
+        if (task.IsCompleted)
+        {
+            AsyncTaskObserver.Observe(task, operationName);
+            return;
+        }
+
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            try
+            {
+                task.GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Error during '{operationName}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+            return;
+        }
+
+        if (!canPumpUiLoop || Interlocked.CompareExchange(ref _isPumpingDesktopExit, 1, 0) != 0)
+        {
+            try
+            {
+                Dispatcher.UIThread.RunJobs(null);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed draining UI jobs before '{operationName}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+
+            try
+            {
+                task.GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Error during '{operationName}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+            return;
+        }
+
+        using var pumpCts = new CancellationTokenSource();
+        try
+        {
+            _ = task.ContinueWith(
+                static (_, state) =>
+                {
+                    try
+                    {
+                        ((CancellationTokenSource)state!).Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                },
+                pumpCts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            try
+            {
+                Dispatcher.UIThread.MainLoop(pumpCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Dispatcher pump faulted during '{operationName}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _isPumpingDesktopExit, 0);
+        }
+
+        if (!task.IsCompleted)
+        {
+            try
+            {
+                task.GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Error during '{operationName}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+        else
+        {
+            AsyncTaskObserver.Observe(task, operationName);
+        }
     }
 
     internal bool NavigateToMainWindow(ProjectManagerWindow currentWindow, ProjectLaunchContext? context)
@@ -570,35 +667,26 @@ public partial class App : Application
 
     private static async Task ReclaimAfterWindowTeardownAsync(Task teardown, Task gpuShutdown)
     {
+        var pending = new List<Task>(2);
         if (!teardown.IsCompleted)
         {
-            try
-            {
-                await teardown.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                AsyncTaskObserver.Observe(teardown, "navigate-pm-teardown-drain");
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Window teardown faulted before memory reclaim: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
-            }
+            pending.Add(teardown);
         }
 
         if (!gpuShutdown.IsCompleted)
         {
+            pending.Add(gpuShutdown);
+        }
+
+        if (pending.Count > 0)
+        {
             try
             {
-                await gpuShutdown.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                AsyncTaskObserver.Observe(gpuShutdown, "navigate-pm-gpu-drain");
+                await Task.WhenAll(pending).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                Logger.Warning($"GPU shutdown faulted before memory reclaim: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                Logger.Warning($"Window teardown or GPU shutdown faulted before memory reclaim: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -616,10 +704,19 @@ public partial class App : Application
 
     private ProjectManagerWindow CreateProjectManagerWindow(string? initialSelectedProjectId, bool autoRefresh)
     {
-        EnsureUpdateViewModel();
-        return EnsureCompositionRoot().CreateProjectManagerWindow(
+        var root = EnsureCompositionRoot();
+        var viewModel = new ProjectManagerViewModel(
+            store: root.ProjectManagerStore,
+            dispatchToUi: action => root.UiDispatcher.Post(action, UiDispatchPriority.Background),
+            updateState: null,
+            unexpectedErrors: root.UnexpectedErrors.Errors);
+        viewModel.UpdateState.ShowUpdateDialogAsync = () => ShowUpdateDialogAsync(owner: null, checkIfIdle: true);
+        return new ProjectManagerWindow(
+            viewModel: viewModel,
             initialSelectedProjectId: initialSelectedProjectId,
             autoRefresh: autoRefresh,
+            dialogService: null,
+            compositionRoot: root,
             onOpenedStartupUpdateCheck: EnsureStartupUpdateCheckStarted,
             navigateToMainWindow: NavigateToMainWindow);
     }

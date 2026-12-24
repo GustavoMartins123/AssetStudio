@@ -1,18 +1,87 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal static class VulkanPipelineCacheStorage
 {
     private static readonly object WriteLock = new();
+    private static readonly ConcurrentDictionary<long, Task> InFlightWrites = new();
+    private static long s_nextWriteId;
 
     // Only detached byte snapshots cross the worker boundary. Do not capture a disposed
     // context, GPU handles, compositor callbacks, or the caller's execution context.
-    internal static void QueueWrite(byte[] snapshot, string path) =>
-        ThreadPool.UnsafeQueueUserWorkItem(static state => WriteAtomically(state.Snapshot, state.Path),
-            (Snapshot: snapshot, Path: path), preferLocal: false);
+    internal static void QueueWrite(byte[] snapshot, string path)
+    {
+        long id = Interlocked.Increment(ref s_nextWriteId);
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        InFlightWrites[id] = completion.Task;
+        ThreadPool.UnsafeQueueUserWorkItem(
+            static state =>
+            {
+                try
+                {
+                    WriteAtomically(state.Snapshot, state.Path);
+                }
+                finally
+                {
+                    InFlightWrites.TryRemove(state.Id, out _);
+                    state.Completion.TrySetResult();
+                }
+            },
+            (Id: id, Snapshot: snapshot, Path: path, Completion: completion),
+            preferLocal: false);
+    }
+
+    internal static void FlushPendingWrites()
+    {
+        while (!InFlightWrites.IsEmpty)
+        {
+            Task[] pending = [.. InFlightWrites.Values];
+            if (pending.Length == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                Task.WhenAll(pending).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed awaiting pending Vulkan pipeline cache write(s): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+    }
+
+    internal static async Task FlushPendingWritesAsync(CancellationToken cancellationToken = default)
+    {
+        while (!InFlightWrites.IsEmpty)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Task[] pending = [.. InFlightWrites.Values];
+            if (pending.Length == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                await Task.WhenAll(pending).WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed awaiting pending Vulkan pipeline cache write(s): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+    }
 
     internal static bool WriteAtomically(byte[] data, string targetPath)
     {
@@ -33,7 +102,7 @@ internal static class VulkanPipelineCacheStorage
                     {
                         stream.Write(data);
                     }
-                    stream.Flush(flushToDisk: false);
+                    stream.Flush(flushToDisk: true);
                 }
                 File.Move(tempPath, targetPath, overwrite: true);
                 tempPath = null;

@@ -89,8 +89,10 @@ public sealed class WorkspaceCoordinator : IDisposable
     private readonly IWorkspaceHost _host;
     private readonly Func<SessionRestorePlan, Task> _restoreWorkspaceHandler;
     private readonly ScopedAsyncGate _advancedFilterGate = new("advanced-filter");
-    private bool _initialized;
-    private bool _disposed;
+    private readonly CancellationTokenSource _lifetimeCts = new();
+    private Task? _initRecoveryTask;
+    private volatile bool _initialized;
+    private volatile bool _disposed;
     private int _currentLandmarkIndex;
 
     public WorkspaceCoordinator(IWorkspaceHost host)
@@ -134,8 +136,110 @@ public sealed class WorkspaceCoordinator : IDisposable
 
         SyncWindowKeyBindings();
 
-        viewModel.SessionRecovery.CheckForPendingRecovery();
-        BeginActiveSessionRecoveryCheckpoint();
+        var projectId = _host.ProjectContext?.Project?.Id ?? string.Empty;
+        var projectName = _host.ProjectContext?.Project?.DisplayName ?? viewModel.ProjectSession.ProjectDisplayName ?? string.Empty;
+        var projectRoot = _host.ProjectContext?.Project?.ProjectRoot ?? viewModel.ProjectSession.ProjectFolderPath ?? string.Empty;
+        var activeActivity = viewModel.WorkspaceLayout.ActiveActivity;
+        var selectedLeftTab = viewModel.WorkspaceLayout.SelectedLeftTab;
+        var selectedRightTab = viewModel.WorkspaceLayout.SelectedRightTab;
+        var uiContext = SynchronizationContext.Current;
+        var ct = _lifetimeCts.Token;
+
+        var initTask = Task.Run(
+            () => InitializeRecoveryAsync(
+                projectKey,
+                projectId,
+                projectName,
+                projectRoot,
+                activeActivity,
+                selectedLeftTab,
+                selectedRightTab,
+                uiContext,
+                ct),
+            ct);
+        _initRecoveryTask = initTask;
+        AsyncTaskObserver.Observe(initTask, "WorkspaceCoordinator.InitializeRecovery");
+    }
+
+    private async Task InitializeRecoveryAsync(
+        string projectKey,
+        string projectId,
+        string projectName,
+        string projectRoot,
+        WorkspaceActivityKind activity,
+        WorkspaceLeftTab leftTab,
+        WorkspaceRightTab rightTab,
+        SynchronizationContext? uiContext,
+        CancellationToken cancellationToken)
+    {
+        if (!_initialized || _disposed || _host.IsClosingOrClosed || cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var viewModel = _host.ViewModel;
+        var recoveryService = viewModel.SessionRecoveryService;
+        var pending = recoveryService.DetectPendingRecovery();
+        if (pending != null && !cancellationToken.IsCancellationRequested && !_host.IsClosingOrClosed)
+        {
+            if (uiContext != null)
+            {
+                var appliedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                uiContext.Post(_ =>
+                {
+                    try
+                    {
+                        if (_initialized && !_disposed && !_host.IsClosingOrClosed && !cancellationToken.IsCancellationRequested)
+                        {
+                            viewModel.SessionRecovery.CheckForPendingRecovery();
+                        }
+                    }
+                    finally
+                    {
+                        appliedTcs.TrySetResult();
+                    }
+                }, null);
+                CancellationTokenRegistration reg = default;
+                try
+                {
+                    reg = cancellationToken.Register(static s => ((TaskCompletionSource)s!).TrySetResult(), appliedTcs);
+                    await appliedTcs.Task.ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+                finally
+                {
+                    reg.Dispose();
+                }
+            }
+            else
+            {
+                viewModel.SessionRecovery.CheckForPendingRecovery();
+            }
+        }
+
+        if (!_initialized || _disposed || _host.IsClosingOrClosed || cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        try
+        {
+            await recoveryService.BeginSessionAsync(
+                projectKey: projectKey,
+                projectId: projectId,
+                projectName: projectName,
+                projectRootPath: projectRoot,
+                activity: activity,
+                leftTab: leftTab,
+                rightTab: rightTab,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
     }
 
     public void Teardown()
@@ -147,6 +251,13 @@ public sealed class WorkspaceCoordinator : IDisposable
 
         _initialized = false;
         _advancedFilterGate.CancelCurrent();
+        try
+        {
+            _lifetimeCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
 
         var viewModel = _host.ViewModel;
         viewModel.WorkspaceLayout.LayoutApplied -= OnWorkspaceLayoutApplied;
@@ -154,14 +265,6 @@ public sealed class WorkspaceCoordinator : IDisposable
         viewModel.Options.PreferredCultureChanged -= OnPreferredCultureOptionChanged;
         viewModel.KeyboardShortcuts.ShortcutsChanged -= OnKeyboardShortcutsRegistryChanged;
         viewModel.SessionRecovery.RestoreWorkspaceHandlerAsync = null;
-
-        try
-        {
-            viewModel.SessionRecoveryService.MarkCleanShutdown();
-        }
-        catch
-        {
-        }
     }
 
     public void Dispose()
@@ -171,9 +274,32 @@ public sealed class WorkspaceCoordinator : IDisposable
             return;
         }
 
+        _disposed = true;
         Teardown();
         _advancedFilterGate.Dispose();
-        _disposed = true;
+        var initTask = Interlocked.Exchange(ref _initRecoveryTask, null);
+        if (initTask == null || initTask.IsCompleted)
+        {
+            _lifetimeCts.Dispose();
+        }
+        else
+        {
+            _ = initTask.ContinueWith(
+                static (_, state) =>
+                {
+                    try
+                    {
+                        ((CancellationTokenSource)state!).Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                },
+                _lifetimeCts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 
     public void BeginActiveSessionRecoveryCheckpoint()

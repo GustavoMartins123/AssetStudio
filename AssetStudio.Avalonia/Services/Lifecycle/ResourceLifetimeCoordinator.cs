@@ -195,7 +195,12 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         }
     }
 
-    public async Task StopActiveBackgroundWorkForNavigationAsync(IResourceLifetimeNavigationHost host)
+    public Task StopActiveBackgroundWorkForNavigationAsync(IResourceLifetimeNavigationHost host)
+        => StopActiveBackgroundWorkForNavigationAsync(host, CancellationToken.None);
+
+    public async Task StopActiveBackgroundWorkForNavigationAsync(
+        IResourceLifetimeNavigationHost host,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(host);
 
@@ -218,7 +223,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         {
             try
             {
-                await AwaitTaskBoundedAsync(activeIndexingTask, TimeSpan.FromMilliseconds(1500), "navigation-indexing-drain")
+                await AwaitTaskBoundedAsync(activeIndexingTask, timeout: null, "navigation-indexing-drain", cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -243,7 +248,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
 
         var task = ExecuteUnifiedTeardownCoreAsync(
             host,
-            indexingAwaitTimeout ?? TimeSpan.FromSeconds(5),
+            indexingAwaitTimeout,
             cancellationToken);
         Volatile.Write(ref _activeTeardownTask, task);
         return task;
@@ -251,7 +256,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
 
     private async Task<bool> ExecuteUnifiedTeardownCoreAsync(
         IResourceLifetimeTeardownHost host,
-        TimeSpan indexingAwaitTimeout,
+        TimeSpan? indexingAwaitTimeout,
         CancellationToken cancellationToken)
     {
         if (host.UsesExplicitTeardownStages)
@@ -262,7 +267,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         BeginTeardownCancellationStages(host);
 
         RecordTeardownStage(TeardownStage.AwaitInFlightOperations, "await");
-        var awaitStopwatch = Stopwatch.StartNew();
+        var awaitStopwatch = indexingAwaitTimeout.HasValue ? Stopwatch.StartNew() : null;
         var activeIndexingTask = host.LoadingService.ActiveIndexingTask;
         if (activeIndexingTask != null && !activeIndexingTask.IsCompleted)
         {
@@ -273,7 +278,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         var extraInFlight = host.GetInFlightTasks();
         if (extraInFlight.Count > 0)
         {
-            var remaining = ComputeRemainingTimeout(indexingAwaitTimeout, awaitStopwatch.Elapsed);
+            var remaining = ComputeRemainingTimeout(indexingAwaitTimeout, awaitStopwatch?.Elapsed ?? TimeSpan.Zero);
             await AwaitTaskBoundedAsync(Task.WhenAll(extraInFlight), remaining, "teardown-inflight-drain", cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -295,7 +300,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
 
         if (deferFinalDispose && host.ProjectSessionScope != null)
         {
-            var remainingTimeout = ComputeRemainingTimeout(indexingAwaitTimeout, awaitStopwatch.Elapsed);
+            var remainingTimeout = ComputeRemainingTimeout(indexingAwaitTimeout, awaitStopwatch?.Elapsed ?? TimeSpan.Zero);
             await host.ProjectSessionScope.TeardownAsync(remainingTimeout).ConfigureAwait(false);
             await host.ProjectSessionScope.DisposeAsync().ConfigureAwait(false);
             host.OwnedCompositionRoot?.Dispose();
@@ -310,10 +315,11 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
 
     private async Task<bool> ExecuteOrderedTeardownAsync(
         IResourceLifetimeTeardownHost host,
-        TimeSpan awaitTimeout,
+        TimeSpan? awaitTimeout,
         CancellationToken cancellationToken)
     {
-        var awaitStopwatch = Stopwatch.StartNew();
+        var awaitStopwatch = awaitTimeout.HasValue ? Stopwatch.StartNew() : null;
+        TimeSpan HostTimeout(TimeSpan? remaining) => remaining ?? MaxCooperativeTimerWait;
 
         CancelPendingPrompts();
         RecordTeardownStage(TeardownStage.BlockNewOperations, "block-new-ops");
@@ -343,20 +349,21 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         var inFlightTasks = host.GetInFlightTasks();
         if (inFlightTasks.Count > 0)
         {
-            var remaining = ComputeRemainingTimeout(awaitTimeout, awaitStopwatch.Elapsed);
+            var remaining = ComputeRemainingTimeout(awaitTimeout, awaitStopwatch?.Elapsed ?? TimeSpan.Zero);
             await AwaitTaskBoundedAsync(Task.WhenAll(inFlightTasks), remaining, "teardown-inflight-drain", cancellationToken)
                 .ConfigureAwait(false);
         }
 
         if (host.ProjectSessionScope != null)
         {
-            var remaining = ComputeRemainingTimeout(awaitTimeout, awaitStopwatch.Elapsed);
+            var remaining = ComputeRemainingTimeout(awaitTimeout, awaitStopwatch?.Elapsed ?? TimeSpan.Zero);
             await host.ProjectSessionScope.AwaitInFlightTasksForTeardownAsync(remaining).ConfigureAwait(false);
         }
 
         RecordTeardownStage(TeardownStage.StopStreaming);
         await RunOnUiThreadAsync(host.StopStreamingForTeardown).ConfigureAwait(false);
-        await host.DrainStreamingForTeardownAsync(ComputeRemainingTimeout(awaitTimeout, awaitStopwatch.Elapsed)).ConfigureAwait(false);
+        await host.DrainStreamingForTeardownAsync(
+            HostTimeout(ComputeRemainingTimeout(awaitTimeout, awaitStopwatch?.Elapsed ?? TimeSpan.Zero))).ConfigureAwait(false);
 
         RecordTeardownStage(TeardownStage.SuspendRendering);
         await RunOnUiThreadAsync(() =>
@@ -366,7 +373,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         }).ConfigureAwait(false);
 
         RecordTeardownStage(TeardownStage.SynchronizeGraphics);
-        bool graphicsSynchronized = await host.SynchronizeGraphicsAsync(awaitTimeout).ConfigureAwait(false);
+        bool graphicsSynchronized = await host.SynchronizeGraphicsAsync(HostTimeout(awaitTimeout)).ConfigureAwait(false);
 
         RecordTeardownStage(TeardownStage.ReleasePreviews, "dispose-previews");
         await RunOnUiThreadAsync(() => host.ClearPreviewAndAnimationCaches()).ConfigureAwait(false);
@@ -492,10 +499,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
             {
                 try
                 {
-                    if (!activeIndexingTask.Wait(TimeSpan.FromSeconds(5)))
-                    {
-                        AsyncTaskObserver.Observe(activeIndexingTask, "teardown-indexing-drain");
-                    }
+                    activeIndexingTask.GetAwaiter().GetResult();
                 }
                 catch (Exception ex)
                 {
@@ -622,9 +626,17 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         return _uiDispatcher.InvokeAsync(action);
     }
 
-    private static TimeSpan ComputeRemainingTimeout(TimeSpan totalTimeout, TimeSpan elapsed)
+    // Maximum non-infinite TimeSpan accepted by Task.WaitAsync/Task.Delay (.NET Timer physical limit).
+    private static readonly TimeSpan MaxCooperativeTimerWait = TimeSpan.FromMilliseconds(int.MaxValue);
+
+    private static TimeSpan? ComputeRemainingTimeout(TimeSpan? totalTimeout, TimeSpan elapsed)
     {
-        var remaining = totalTimeout - elapsed;
+        if (!totalTimeout.HasValue)
+        {
+            return null;
+        }
+
+        var remaining = totalTimeout.Value - elapsed;
         return remaining < TimeSpan.Zero ? TimeSpan.Zero : remaining;
     }
 
@@ -637,7 +649,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
 
     private static async Task AwaitTaskBoundedAsync(
         Task task,
-        TimeSpan timeout,
+        TimeSpan? timeout,
         string operationName,
         CancellationToken cancellationToken = default)
     {
@@ -649,7 +661,14 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
 
         try
         {
-            await task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            if (timeout.HasValue)
+            {
+                await task.WaitAsync(timeout.Value, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
         catch (TimeoutException)
         {
