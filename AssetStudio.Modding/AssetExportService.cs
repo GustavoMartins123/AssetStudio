@@ -1,4 +1,5 @@
 using AssetStudio;
+using AssetStudio.BatchExport;
 using AssetStudio.Security;
 using System;
 using System.Buffers;
@@ -7,6 +8,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -1859,8 +1861,19 @@ namespace AssetStudio.Modding
             {
                 initiallyLoadedFileNames = options.SnapshotInitiallyLoadedFileNames?.Invoke();
                 var resolver = options.LazySourceKeyResolver ?? GetAssetSourcePath;
+                IReadOnlyList<AssetItem> orderedLazyItems = mode == ExportMode.Convert
+                    ? toExport
+                        .OrderBy(resolver, StringComparer.Ordinal)
+                        .ThenBy(static item => item.Handle?.ByteStart ?? 0L)
+                        .ToArray()
+                    : AdaptivePipelineConcurrency.OrderBySourceLocality(
+                        toExport,
+                        static item => item.Handle?.SourceFile ?? item.SourceFile,
+                        static item => item.Handle?.ByteStart ?? 0L)
+                        .Select(static entry => entry.Item)
+                        .ToArray();
                 batches = BuildLazyExportBatches(
-                    mode == ExportMode.Convert ? toExport.OrderBy(resolver, StringComparer.Ordinal).ToArray() : toExport,
+                    orderedLazyItems,
                     resolver,
                     options.MaxSourceFilesPerBatch,
                     options.MaxAssetBytesPerBatch);
@@ -1874,6 +1887,13 @@ namespace AssetStudio.Modding
             }
 
             int workerCount = GetExportThreadCount(options.MaxDegreeOfParallelism);
+            string? inputAnchor = toExport.Select(GetAssetSourcePath).FirstOrDefault(static p => !string.IsNullOrWhiteSpace(p));
+            PipelineStageConcurrency baseStagePlan = AdaptivePipelineConcurrency.Calculate(
+                inputAnchor,
+                savePath,
+                estimatedBytesPerItem: 4L * 1024 * 1024,
+                maxDegreeOfParallelism: workerCount,
+                memoryBudget: options.AssetsManager?.MemoryBudget);
 
             try
             {
@@ -1920,12 +1940,6 @@ namespace AssetStudio.Modding
                         {
                             continue;
                         }
-
-                        var parallelOptions = new ParallelOptions
-                        {
-                            MaxDegreeOfParallelism = Math.Min(workerCount, phaseItems.Count),
-                            CancellationToken = cancellationToken
-                        };
 
                         void ExportItem(AssetItem asset)
                         {
@@ -2057,45 +2071,88 @@ namespace AssetStudio.Modding
                             var groups = GroupConvertedAssetsForParallelExport(
                                 ordered, savePath, options.ExportOptions.AssetGrouping, conversionContext, useEagerModelGroups: !options.IsLazyLoading);
 
-                            var heavyGroups = new List<IEnumerable<AssetItem>>();
-                            var imageGroups = new List<IEnumerable<AssetItem>>();
-                            var lightGroups = new List<IEnumerable<AssetItem>>();
+                            var heavyGroups = new List<AssetItem[]>();
+                            var imageGroups = new List<AssetItem[]>();
+                            var lightGroups = new List<AssetItem[]>();
                             foreach (var group in groups)
                             {
-                                var gateKind = ClassifyGroupDecodeGate(group, options.ExportOptions);
+                                var groupArray = group as AssetItem[] ?? group.ToArray();
+                                if (groupArray.Length == 0)
+                                {
+                                    continue;
+                                }
+
+                                var gateKind = ClassifyGroupDecodeGate(groupArray, options.ExportOptions);
                                 if (gateKind == 1)
                                 {
-                                    heavyGroups.Add(group);
+                                    heavyGroups.Add(groupArray);
                                 }
                                 else if (gateKind == 2)
                                 {
-                                    imageGroups.Add(group);
+                                    imageGroups.Add(groupArray);
                                 }
                                 else
                                 {
-                                    lightGroups.Add(group);
+                                    lightGroups.Add(groupArray);
                                 }
                             }
 
-                            void RunBucket(List<IEnumerable<AssetItem>> bucket, int maxGateConcurrency)
+                            void RunBucket(List<AssetItem[]> bucket, int maxGateConcurrency)
                             {
                                 if (bucket.Count == 0)
                                 {
                                     return;
                                 }
 
-                                var bucketOptions = new ParallelOptions
+                                var localityOrdered = AdaptivePipelineConcurrency.OrderBySourceLocality(
+                                    bucket,
+                                    static g => g[0].Handle?.SourceFile ?? g[0].SourceFile,
+                                    static g => g[0].Handle?.ByteStart ?? 0L);
+
+                                int maxDecode = Math.Max(1, Math.Min(Math.Min(baseStagePlan.DecodeAndConvert, maxGateConcurrency), localityOrdered.Count));
+                                int maxWrite = Math.Max(1, Math.Min(baseStagePlan.Write, maxDecode));
+                                var bucketPlan = baseStagePlan with
                                 {
-                                    MaxDegreeOfParallelism = Math.Max(1, Math.Min(Math.Min(workerCount, maxGateConcurrency), bucket.Count)),
-                                    CancellationToken = cancellationToken
+                                    DecodeAndConvert = maxDecode,
+                                    Write = maxWrite,
+                                    BoundedQueueCapacity = Math.Max(2, maxWrite * 2)
                                 };
-                                Parallel.ForEach(bucket, bucketOptions, group =>
-                                {
-                                    foreach (var asset in group)
+
+                                BoundedStagedPipeline.RunAsync<LocalityOrderedItem<AssetItem[]>, AssetItem[], bool>(
+                                    localityOrdered,
+                                    bucketPlan,
+                                    prepareStage: static (entry, _, ct) =>
                                     {
-                                        ExportItem(asset);
-                                    }
-                                });
+                                        ct.ThrowIfCancellationRequested();
+                                        return ValueTask.FromResult(entry.Item);
+                                    },
+                                    estimatePendingBytes: static g =>
+                                    {
+                                        long bytes = 0;
+                                        for (int i = 0; i < g.Length; i++)
+                                        {
+                                            bytes += Math.Max(1024L, g[i].FullSize > 0 ? g[i].FullSize : g[i].Size);
+                                        }
+                                        return bytes;
+                                    },
+                                    writeStage: (group, ct) =>
+                                    {
+                                        for (int i = 0; i < group.Length; i++)
+                                        {
+                                            ct.ThrowIfCancellationRequested();
+                                            ExportItem(group[i]);
+                                        }
+                                        return ValueTask.FromResult(true);
+                                    },
+                                    onError: (_, _, ex) =>
+                                    {
+                                        if (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                                        {
+                                            ExceptionDispatchInfo.Capture(ex).Throw();
+                                        }
+                                    },
+                                    cancellationToken: cancellationToken,
+                                    preserveFinalizationOrder: false).GetAwaiter().GetResult();
                             }
 
                             RunBucket(lightGroups, workerCount);
@@ -2104,7 +2161,44 @@ namespace AssetStudio.Modding
                         }
                         else
                         {
-                            Parallel.ForEach(phaseItems, parallelOptions, ExportItem);
+                            var localityOrdered = AdaptivePipelineConcurrency.OrderBySourceLocality(
+                                phaseItems,
+                                static item => item.Handle?.SourceFile ?? item.SourceFile,
+                                static item => item.Handle?.ByteStart ?? 0L);
+
+                            int maxDecode = Math.Max(1, Math.Min(baseStagePlan.DecodeAndConvert, localityOrdered.Count));
+                            int maxWrite = Math.Max(1, Math.Min(baseStagePlan.Write, maxDecode));
+                            var phasePlan = baseStagePlan with
+                            {
+                                DecodeAndConvert = maxDecode,
+                                Write = maxWrite,
+                                BoundedQueueCapacity = Math.Max(2, maxWrite * 2)
+                            };
+
+                            BoundedStagedPipeline.RunAsync<LocalityOrderedItem<AssetItem>, AssetItem, bool>(
+                                localityOrdered,
+                                phasePlan,
+                                prepareStage: static (entry, _, ct) =>
+                                {
+                                    ct.ThrowIfCancellationRequested();
+                                    return ValueTask.FromResult(entry.Item);
+                                },
+                                estimatePendingBytes: static item => Math.Max(1024L, item.FullSize > 0 ? item.FullSize : item.Size),
+                                writeStage: (asset, ct) =>
+                                {
+                                    ct.ThrowIfCancellationRequested();
+                                    ExportItem(asset);
+                                    return ValueTask.FromResult(true);
+                                },
+                                onError: (_, _, ex) =>
+                                {
+                                    if (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                                    {
+                                        ExceptionDispatchInfo.Capture(ex).Throw();
+                                    }
+                                },
+                                cancellationToken: cancellationToken,
+                                preserveFinalizationOrder: false).GetAwaiter().GetResult();
                         }
                     }
 
@@ -2784,95 +2878,140 @@ namespace AssetStudio.Modding
             int splitConcurrency = maxDegreeOfParallelism > 0
                 ? Math.Min(GetExportThreadCount(maxDegreeOfParallelism), totalNodes)
                 : Math.Min(Math.Min(GetExportThreadCount(0), 4), totalNodes);
-            var parallelOptions = new ParallelOptions
+
+            var firstGo = exportNodes[0].GameObject;
+            string? inputAnchor = firstGo?.assetsFile?.originalPath ?? firstGo?.assetsFile?.fullName;
+            var stagePlan = AdaptivePipelineConcurrency.Calculate(
+                inputAnchor,
+                exportRoot,
+                estimatedBytesPerItem: 16L * 1024 * 1024,
+                maxDegreeOfParallelism: Math.Max(1, splitConcurrency),
+                memoryBudget: firstGo?.assetsFile?.assetsManager?.MemoryBudget);
+
+            var orderedNodes = AdaptivePipelineConcurrency.OrderBySourceLocality(
+                exportNodes,
+                static node => node.GameObject?.assetsFile,
+                static node => node.GameObject?.reader?.byteStart ?? 0L);
+
+            int maxDecode = Math.Max(1, Math.Min(stagePlan.DecodeAndConvert, orderedNodes.Count));
+            int maxWrite = Math.Max(1, Math.Min(stagePlan.Write, maxDecode));
+            var splitPlan = stagePlan with
             {
-                MaxDegreeOfParallelism = Math.Max(1, splitConcurrency),
-                CancellationToken = cancellationToken
+                DecodeAndConvert = maxDecode,
+                Write = maxWrite,
+                BoundedQueueCapacity = Math.Max(2, maxWrite * 2)
             };
+
+            var splitMemoryBudget = firstGo?.assetsFile?.assetsManager?.MemoryBudget;
+            long fallbackCacheBytes = Math.Max(1L, (GC.GetGCMemoryInfo().TotalAvailableMemoryBytes > 0
+                ? GC.GetGCMemoryInfo().TotalAvailableMemoryBytes
+                : 256L * 1024 * 1024) / 8);
+            using var sharedCache = splitMemoryBudget != null
+                ? new SharedExportAssetCache(splitMemoryBudget, fractionOfExportBudget: 0.25)
+                : new SharedExportAssetCache(fallbackCacheBytes);
 
             try
             {
-                Parallel.For(0, totalNodes, parallelOptions, i =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var node = exportNodes[i];
-                    var gameObject = node.GameObject!;
-                    var targetFolder = createObjectFolders
-                        ? ReserveUniqueDirectoryPath(
-                            SafePathGuard.ResolveSafePath(exportRoot, FixFileName(gameObject.m_Name)),
-                            reservedPaths)
-                        : exportRoot;
-                    SafePathGuard.EnsureSafeDirectory(exportRoot, targetFolder, allowEqualToRoot: true);
+                BoundedStagedPipeline.RunAsync<LocalityOrderedItem<GameObjectNode>, GameObjectNode, bool>(
+                    orderedNodes,
+                    splitPlan,
+                    prepareStage: static (entry, _, ct) =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        return ValueTask.FromResult(entry.Item);
+                    },
+                    estimatePendingBytes: static _ => 16L * 1024 * 1024,
+                    writeStage: (node, ct) =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var gameObject = node.GameObject!;
+                        var targetFolder = createObjectFolders
+                            ? ReserveUniqueDirectoryPath(
+                                SafePathGuard.ResolveSafePath(exportRoot, FixFileName(gameObject.m_Name)),
+                                reservedPaths)
+                            : exportRoot;
+                        SafePathGuard.EnsureSafeDirectory(exportRoot, targetFolder, allowEqualToRoot: true);
 
-                    var modelExt = GetModelFileExtension(exportOptions);
-                    var exportFile = ReserveUniqueFilePath(
-                        SafePathGuard.ResolveSafePath(targetFolder, FixFileName(gameObject.m_Name) + modelExt),
-                        reservedPaths);
-                    SafePathGuard.ValidateWritableOutputPath(exportFile, exportRoot);
-                    statusUpdate?.Invoke($"Exporting {Path.GetFileName(exportFile)}");
+                        var modelExt = GetModelFileExtension(exportOptions);
+                        var exportFile = ReserveUniqueFilePath(
+                            SafePathGuard.ResolveSafePath(targetFolder, FixFileName(gameObject.m_Name) + modelExt),
+                            reservedPaths);
+                        SafePathGuard.ValidateWritableOutputPath(exportFile, exportRoot);
+                        statusUpdate?.Invoke($"Exporting {Path.GetFileName(exportFile)}");
 
-                    bool forceFlushCurrent = false;
-                    IImported? convert = null;
-                    try
-                    {
-                        convert = modelConverterFactory != null
-                            ? modelConverterFactory(gameObject, clips, cancellationToken)
-                            : (clips == null
-                                ? new ModelConverter(gameObject, exportOptions.ConvertTextureFormat)
-                                : new ModelConverter(gameObject, exportOptions.ConvertTextureFormat, clips));
-                        ExportModel(convert, exportFile, exportOptions, reservedPaths);
-                        Interlocked.Increment(ref exported);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        forceFlushCurrent = true;
-                        Interlocked.Increment(ref failed);
-                        var classified = DiagnosticExceptionClassifier.Classify(
-                            ex,
-                            AssetOperationStage.Export,
-                            filePath: gameObject.assetsFile?.originalPath ?? gameObject.assetsFile?.fullName,
-                            pathId: gameObject.m_PathID,
-                            assetType: nameof(ClassIDType.GameObject));
-                        var error = $"Export GameObject:{gameObject.m_Name} error [{classified.Code}]";
-                        errorQueue.Enqueue($"{error}{Environment.NewLine}{ex}");
-                        Logger.Error(error, ex);
-                        statusUpdate?.Invoke($"Error exporting {gameObject.m_Name}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
-                    }
-                    finally
-                    {
-                        if (convert is IDisposable disposableConvert)
+                        bool forceFlushCurrent = false;
+                        IImported? convert = null;
+                        try
                         {
-                            disposableConvert.Dispose();
+                            using var sharedCacheScope = ModelConverter.PushSharedCache(sharedCache);
+                            convert = modelConverterFactory != null
+                                ? modelConverterFactory(gameObject, clips, ct)
+                                : (clips == null
+                                    ? new ModelConverter(gameObject, exportOptions.ConvertTextureFormat)
+                                    : new ModelConverter(gameObject, exportOptions.ConvertTextureFormat, clips));
+                            ExportModel(convert, exportFile, exportOptions, reservedPaths);
+                            Interlocked.Increment(ref exported);
                         }
-                    }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            forceFlushCurrent = true;
+                            Interlocked.Increment(ref failed);
+                            var classified = DiagnosticExceptionClassifier.Classify(
+                                ex,
+                                AssetOperationStage.Export,
+                                filePath: gameObject.assetsFile?.originalPath ?? gameObject.assetsFile?.fullName,
+                                pathId: gameObject.m_PathID,
+                                assetType: nameof(ClassIDType.GameObject));
+                            var error = $"Export GameObject:{gameObject.m_Name} error [{classified.Code}]";
+                            errorQueue.Enqueue($"{error}{Environment.NewLine}{ex}");
+                            Logger.Error(error, ex);
+                            statusUpdate?.Invoke($"Error exporting {gameObject.m_Name}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                        }
+                        finally
+                        {
+                            if (convert is IDisposable disposableConvert)
+                            {
+                                disposableConvert.Dispose();
+                            }
+                        }
 
-                    var currentCompleted = Interlocked.Increment(ref completedNodes);
-                    if ((currentCompleted & 3) == 0)
+                        var currentCompleted = Interlocked.Increment(ref completedNodes);
+                        if ((currentCompleted & 3) == 0)
+                        {
+                            SkiaSharp.SKGraphics.PurgeAllCaches();
+                        }
+                        var source = gameObject.assetsFile?.originalPath ?? gameObject.assetsFile?.fullName ?? gameObject.assetsFile?.fileName;
+                        progressTracker.ReportCustomProgress(
+                            typeString: "GameObject",
+                            name: gameObject.m_Name,
+                            pathId: gameObject.m_PathID,
+                            source: source,
+                            completedCount: currentCompleted,
+                            forceFlush: forceFlushCurrent || currentCompleted == 1 || currentCompleted == totalNodes);
+
+                        viewModel?.ReportProgress(
+                            currentCompleted,
+                            totalNodes,
+                            gameObject.m_Name,
+                            Volatile.Read(ref exported),
+                            0,
+                            Volatile.Read(ref failed),
+                            force: forceFlushCurrent || currentCompleted == totalNodes);
+                        return ValueTask.FromResult(true);
+                    },
+                    onError: (_, _, ex) =>
                     {
-                        SkiaSharp.SKGraphics.PurgeAllCaches();
-                    }
-                    var source = gameObject.assetsFile?.originalPath ?? gameObject.assetsFile?.fullName ?? gameObject.assetsFile?.fileName;
-                    progressTracker.ReportCustomProgress(
-                        typeString: "GameObject",
-                        name: gameObject.m_Name,
-                        pathId: gameObject.m_PathID,
-                        source: source,
-                        completedCount: currentCompleted,
-                        forceFlush: forceFlushCurrent || currentCompleted == 1 || currentCompleted == totalNodes);
-
-                    viewModel?.ReportProgress(
-                        currentCompleted,
-                        totalNodes,
-                        gameObject.m_Name,
-                        Volatile.Read(ref exported),
-                        0,
-                        Volatile.Read(ref failed),
-                        force: forceFlushCurrent || currentCompleted == totalNodes);
-                });
+                        if (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                        {
+                            ExceptionDispatchInfo.Capture(ex).Throw();
+                        }
+                    },
+                    cancellationToken: cancellationToken,
+                    preserveFinalizationOrder: false).GetAwaiter().GetResult();
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -3162,65 +3301,101 @@ TextureImporter:
             var lastReportedPercent = -1;
             var lastProgressTicks = 0L;
             var reservedOutputPaths = new ConcurrentDictionary<string, byte>(pathComparer);
-            var parallelOptions = new ParallelOptions
+            var stagePlan = AdaptivePipelineConcurrency.Calculate(
+                sourceRoot,
+                saveRoot,
+                estimatedBytesPerItem: 8L * 1024 * 1024,
+                maxDegreeOfParallelism: Math.Max(1, Math.Min(GetExtractionThreadCount(maxDegreeOfParallelism), total)));
+            int extractDecode = Math.Max(1, Math.Min(Math.Min(stagePlan.ReadAndLoad, stagePlan.DecodeAndConvert), total));
+            int extractWrite = Math.Max(1, Math.Min(stagePlan.Write, extractDecode));
+            var extractPlan = stagePlan with
             {
-                MaxDegreeOfParallelism = Math.Min(GetExtractionThreadCount(maxDegreeOfParallelism), total),
-                CancellationToken = cancellationToken
+                DecodeAndConvert = extractDecode,
+                Write = extractWrite,
+                BoundedQueueCapacity = Math.Max(2, extractWrite * 2)
             };
 
-            Parallel.For(0, total, parallelOptions, i =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var file = files[i];
-                var fileDirectory = Path.GetDirectoryName(file) ?? sourceRoot;
-                var relativeDirectory = Path.GetRelativePath(sourceRoot, fileDirectory);
-                var fileSavePath = string.IsNullOrEmpty(relativeDirectory) || relativeDirectory == "."
-                    ? saveRoot
-                    : Path.GetFullPath(Path.Combine(saveRoot, relativeDirectory));
-
-                if (!IsPathWithinRoot(fileSavePath, saveRoot))
+            BoundedStagedPipeline.RunAsync<string, string, bool>(
+                files,
+                extractPlan,
+                prepareStage: static (file, _, ct) =>
                 {
-                    Logger.Warning($"Blocked folder extraction target outside destination root: '{file}'");
-                    var blockedCompleted = Interlocked.Increment(ref completedCount);
+                    ct.ThrowIfCancellationRequested();
+                    return ValueTask.FromResult(file);
+                },
+                estimatePendingBytes: static file =>
+                {
+                    try
+                    {
+                        return Math.Max(1024L, new FileInfo(file).Length);
+                    }
+                    catch
+                    {
+                        return 8L * 1024 * 1024;
+                    }
+                },
+                writeStage: (file, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var fileDirectory = Path.GetDirectoryName(file) ?? sourceRoot;
+                    var relativeDirectory = Path.GetRelativePath(sourceRoot, fileDirectory);
+                    var fileSavePath = string.IsNullOrEmpty(relativeDirectory) || relativeDirectory == "."
+                        ? saveRoot
+                        : Path.GetFullPath(Path.Combine(saveRoot, relativeDirectory));
+
+                    if (!IsPathWithinRoot(fileSavePath, saveRoot))
+                    {
+                        Logger.Warning($"Blocked folder extraction target outside destination root: '{file}'");
+                        var blockedCompleted = Interlocked.Increment(ref completedCount);
+                        ReportThrottledExtractionProgress(
+                            blockedCompleted,
+                            total,
+                            ref lastReportedPercent,
+                            ref lastProgressTicks,
+                            progressReport);
+                        viewModel?.ReportProgress(
+                            blockedCompleted,
+                            total,
+                            Path.GetFileName(file),
+                            Volatile.Read(ref extractedCount),
+                            0,
+                            0,
+                            force: blockedCompleted == total);
+                        return ValueTask.FromResult(true);
+                    }
+
+                    var count = ExtractSingleFile(file, fileSavePath, statusUpdate, reservedOutputPaths);
+                    if (count > 0)
+                    {
+                        Interlocked.Add(ref extractedCount, count);
+                    }
+
+                    var completed = Interlocked.Increment(ref completedCount);
                     ReportThrottledExtractionProgress(
-                        blockedCompleted,
+                        completed,
                         total,
                         ref lastReportedPercent,
                         ref lastProgressTicks,
                         progressReport);
                     viewModel?.ReportProgress(
-                        blockedCompleted,
+                        completed,
                         total,
                         Path.GetFileName(file),
                         Volatile.Read(ref extractedCount),
                         0,
                         0,
-                        force: blockedCompleted == total);
-                    return;
-                }
-
-                var count = ExtractSingleFile(file, fileSavePath, statusUpdate, reservedOutputPaths);
-                if (count > 0)
+                        force: completed == total);
+                    return ValueTask.FromResult(true);
+                },
+                onError: (_, _, ex) =>
                 {
-                    Interlocked.Add(ref extractedCount, count);
-                }
-
-                var completed = Interlocked.Increment(ref completedCount);
-                ReportThrottledExtractionProgress(
-                    completed,
-                    total,
-                    ref lastReportedPercent,
-                    ref lastProgressTicks,
-                    progressReport);
-                viewModel?.ReportProgress(
-                    completed,
-                    total,
-                    Path.GetFileName(file),
-                    Volatile.Read(ref extractedCount),
-                    0,
-                    0,
-                    force: completed == total);
-            });
+                    if (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                    {
+                        ExceptionDispatchInfo.Capture(ex).Throw();
+                    }
+                },
+                cancellationToken: cancellationToken,
+                preserveFinalizationOrder: false).GetAwaiter().GetResult();
 
             return extractedCount;
         }
@@ -3249,38 +3424,75 @@ TextureImporter:
             var completedCount = 0;
             var lastReportedPercent = -1;
             var lastProgressTicks = 0L;
-            var parallelOptions = new ParallelOptions
+            string? inputAnchor = fileNames.Length > 0 ? Path.GetDirectoryName(fileNames[0]) : null;
+            var stagePlan = AdaptivePipelineConcurrency.Calculate(
+                inputAnchor,
+                savePath,
+                estimatedBytesPerItem: 8L * 1024 * 1024,
+                maxDegreeOfParallelism: Math.Max(1, Math.Min(GetExtractionThreadCount(maxDegreeOfParallelism), total)));
+            int extractDecode = Math.Max(1, Math.Min(Math.Min(stagePlan.ReadAndLoad, stagePlan.DecodeAndConvert), total));
+            int extractWrite = Math.Max(1, Math.Min(stagePlan.Write, extractDecode));
+            var extractPlan = stagePlan with
             {
-                MaxDegreeOfParallelism = Math.Min(GetExtractionThreadCount(maxDegreeOfParallelism), total),
-                CancellationToken = cancellationToken
+                DecodeAndConvert = extractDecode,
+                Write = extractWrite,
+                BoundedQueueCapacity = Math.Max(2, extractWrite * 2)
             };
 
-            Parallel.For(0, total, parallelOptions, i =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var inputFile = fileNames[i];
-                var count = ExtractSingleFile(inputFile, savePath, statusUpdate, reservedOutputPaths);
-                if (count > 0)
+            BoundedStagedPipeline.RunAsync<string, string, bool>(
+                fileNames,
+                extractPlan,
+                prepareStage: static (inputFile, _, ct) =>
                 {
-                    Interlocked.Add(ref extractedCount, count);
-                }
+                    ct.ThrowIfCancellationRequested();
+                    return ValueTask.FromResult(inputFile);
+                },
+                estimatePendingBytes: static inputFile =>
+                {
+                    try
+                    {
+                        return Math.Max(1024L, new FileInfo(inputFile).Length);
+                    }
+                    catch
+                    {
+                        return 8L * 1024 * 1024;
+                    }
+                },
+                writeStage: (inputFile, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var count = ExtractSingleFile(inputFile, savePath, statusUpdate, reservedOutputPaths);
+                    if (count > 0)
+                    {
+                        Interlocked.Add(ref extractedCount, count);
+                    }
 
-                var completed = Interlocked.Increment(ref completedCount);
-                ReportThrottledExtractionProgress(
-                    completed,
-                    total,
-                    ref lastReportedPercent,
-                    ref lastProgressTicks,
-                    progressReport);
-                viewModel?.ReportProgress(
-                    completed,
-                    total,
-                    Path.GetFileName(inputFile),
-                    Volatile.Read(ref extractedCount),
-                    0,
-                    0,
-                    force: completed == total);
-            });
+                    var completed = Interlocked.Increment(ref completedCount);
+                    ReportThrottledExtractionProgress(
+                        completed,
+                        total,
+                        ref lastReportedPercent,
+                        ref lastProgressTicks,
+                        progressReport);
+                    viewModel?.ReportProgress(
+                        completed,
+                        total,
+                        Path.GetFileName(inputFile),
+                        Volatile.Read(ref extractedCount),
+                        0,
+                        0,
+                        force: completed == total);
+                    return ValueTask.FromResult(true);
+                },
+                onError: (_, _, ex) =>
+                {
+                    if (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                    {
+                        ExceptionDispatchInfo.Capture(ex).Throw();
+                    }
+                },
+                cancellationToken: cancellationToken,
+                preserveFinalizationOrder: false).GetAwaiter().GetResult();
 
             return extractedCount;
         }

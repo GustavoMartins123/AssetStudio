@@ -1,15 +1,18 @@
 #nullable enable
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio.Interchange;
 using AssetStudio.Security;
 using AssetStudio.SpecializedExport;
@@ -78,17 +81,134 @@ namespace AssetStudio.BatchExport
 
         private readonly AssetsManager _assetsManager;
         private readonly ExportPreset _preset;
-        private readonly Dictionary<string, string> _sourceFileSha256Cache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, string> _sourceFileSha256Cache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _engineInitLock = new();
         private AssemblyLoader? _assemblyLoader;
         private Dictionary<uint, string>? _bonePathHash;
         private Dictionary<uint, string>? _morphChannelNames;
-        private HashSet<Texture2D>? _knownNormalMaps;
 
         public BatchExportEngine(AssetsManager assetsManager, ExportPreset preset)
         {
             _assetsManager = assetsManager ?? throw new ArgumentNullException(nameof(assetsManager));
             _preset = (preset ?? throw new ArgumentNullException(nameof(preset))).Clone();
             _preset.EnsureValid();
+        }
+
+        private sealed class BatchRunContext : IDisposable
+        {
+            public readonly SharedExportAssetCache SharedCache;
+            public readonly ConcurrentDictionary<SerializedFile, object> SourceFileLocks = new(ReferenceEqualityComparer.Instance);
+            public readonly object NormalMapLock = new();
+            public bool NormalMapsLoaded;
+
+            public BatchRunContext(SharedExportAssetCache sharedCache)
+            {
+                SharedCache = sharedCache;
+            }
+
+            public object GetSourceFileLock(SerializedFile file) =>
+                SourceFileLocks.GetOrAdd(file, static _ => new object());
+
+            public void Dispose()
+            {
+                SharedCache.Dispose();
+            }
+        }
+
+        private sealed class CanonicalItemPlan
+        {
+            public required AssetHandle Handle { get; init; }
+            public required string SourceKey { get; init; }
+            public string BaseName { get; init; } = string.Empty;
+            public string Extension { get; init; } = string.Empty;
+            public bool IsSkipped { get; init; }
+            public string? SkipCode { get; init; }
+            public string? SkipMessage { get; init; }
+            public Exception? PlanError { get; init; }
+            public ResolvedExportPath? ResolvedPath { get; set; }
+            public string[]? SliceNames { get; init; }
+            public ResolvedExportPath[]? SlicePaths { get; set; }
+            public bool AudioCanStreamDirect { get; init; }
+            public bool WasResolvedForPlan { get; init; }
+            public bool DeferMissingAssemblyCheck { get; init; }
+            public string SourceSha256 { get; set; } = string.Empty;
+        }
+
+        private sealed class StagedFileCommit : IDisposable
+        {
+            public string? TempPath;
+            public string FinalPath = string.Empty;
+            public string? StagingDir;
+            public List<string>? UncommittedSideFiles;
+            public Action<string, string, List<BatchCompanionArtifact>>? WriteCompanionsAfterCommit;
+            public required BatchExportManifestEntry Entry { get; init; }
+            public bool Committed;
+
+            public void Dispose()
+            {
+                if (Committed)
+                {
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(TempPath))
+                {
+                    TryDeleteFile(TempPath);
+                    TempPath = null;
+                }
+
+                if (!string.IsNullOrEmpty(StagingDir))
+                {
+                    TryDeleteDirectory(StagingDir);
+                    StagingDir = null;
+                }
+
+                if (UncommittedSideFiles != null)
+                {
+                    for (int i = 0; i < UncommittedSideFiles.Count; i++)
+                    {
+                        TryDeleteFile(UncommittedSideFiles[i]);
+                    }
+                    UncommittedSideFiles = null;
+                }
+            }
+        }
+
+        private sealed class StagedAssetResult : IDisposable
+        {
+            public required int CanonicalIndex { get; init; }
+            public required string AssetName { get; init; }
+            public required string AssetType { get; init; }
+            public required List<StagedFileCommit> Items { get; init; }
+            public bool Disposed;
+
+            public void Dispose()
+            {
+                if (Disposed)
+                {
+                    return;
+                }
+
+                Disposed = true;
+                for (int i = 0; i < Items.Count; i++)
+                {
+                    Items[i].Dispose();
+                }
+            }
+        }
+
+        private SharedExportAssetCache CreateRunAssetCache()
+        {
+            if (_assetsManager.MemoryBudget != null)
+            {
+                return new SharedExportAssetCache(_assetsManager.MemoryBudget, fractionOfExportBudget: 0.25);
+            }
+
+            GCMemoryInfo gcInfo = GC.GetGCMemoryInfo();
+            long available = gcInfo.TotalAvailableMemoryBytes > 0
+                ? gcInfo.TotalAvailableMemoryBytes
+                : 256L * 1024 * 1024;
+            return new SharedExportAssetCache(Math.Max(1L, available / 8));
         }
 
         public BatchExportResult Execute(BatchExportRequest request)
@@ -144,17 +264,36 @@ namespace AssetStudio.BatchExport
             int companionArtifactCount = 0;
             int checkpointCount = 0;
             int completedSinceCheckpoint = 0;
+            int processedCount = 0;
             bool wasCancelled = false;
+            bool stopEarly = false;
 
             var identity = ExportBuildIdentity.Resolve(typeof(BatchExportEngine).Assembly);
             string createdUtc = previousManifest?.CreatedUtc ?? DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
             string normalizedInputPath = string.IsNullOrWhiteSpace(request.InputPath) ? string.Empty : Path.GetFullPath(request.InputPath);
             int checkpointInterval = _preset.Execution.ManifestCheckpointInterval;
 
-            byte[] hashBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            using var runContext = new BatchRunContext(CreateRunAssetCache());
+            using BatchExportManifestJournal? journal = !dryRun
+                ? new BatchExportManifestJournal(
+                    manifestPath,
+                    optionsFingerprint,
+                    BatchExportManifest.CurrentSchemaVersion,
+                    resetExistingJournal: !canReusePreviousManifest)
+                : null;
+
+            var plans = new CanonicalItemPlan[matchedHandles.Count];
+            var localityPreplan = AdaptivePipelineConcurrency.OrderBySourceLocality(
+                matchedHandles,
+                static h => h.SourceFile,
+                static h => h.ByteStart);
+
+            var hashBuffer = _preset.Execution.ComputeSourceChecksums
+                ? ArrayPool<byte>.Shared.Rent(64 * 1024)
+                : null;
             try
             {
-                for (int i = 0; i < matchedHandles.Count; i++)
+                for (int p = 0; p < localityPreplan.Count; p++)
                 {
                     if (request.CancellationToken.IsCancellationRequested)
                     {
@@ -162,185 +301,296 @@ namespace AssetStudio.BatchExport
                         break;
                     }
 
-                    var handle = matchedHandles[i];
-                    string sourceKey = GetSourceKey(handle, request.DependencyResolver);
+                    var ordered = localityPreplan[p];
+                    plans[ordered.CanonicalIndex] = BuildItemPlan(
+                        ordered.Item,
+                        request.DependencyResolver,
+                        dryRun,
+                        hashBuffer,
+                        runContext,
+                        request.CancellationToken);
+                }
+            }
+            finally
+            {
+                if (hashBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(hashBuffer);
+                }
+            }
 
-                    if (!SupportedTypeSet.Contains(handle.Type))
+            if (!wasCancelled)
+            {
+                for (int i = 0; i < plans.Length; i++)
+                {
+                    var plan = plans[i];
+                    if (plan.IsSkipped || plan.PlanError != null || plan.DeferMissingAssemblyCheck)
                     {
-                        skippedCount++;
-                        var skippedEntry = CreateSimpleEntry(
-                            handle,
-                            sourceKey,
-                            string.Empty,
-                            handle.Name ?? string.Empty,
-                            string.Empty,
-                            BatchEntryStatus.Skipped,
-                            failureCode: "UnsupportedType",
-                            failureMessage: $"Asset type '{handle.Type}' is not supported by batch export.");
-                        entries.Add(skippedEntry);
-                        ReportProgress(request, i + 1, matchedHandles.Count, handle.Name ?? string.Empty, handle.Type.ToString(), skippedEntry.Status);
                         continue;
                     }
 
-                    try
+                    if (plan.SliceNames != null)
                     {
-                        var obj = handle.RealObject ?? _assetsManager.ResolveHandle(handle);
-                        if (obj == null)
+                        var slicePaths = new ResolvedExportPath[plan.SliceNames.Length];
+                        for (int s = 0; s < plan.SliceNames.Length; s++)
                         {
-                            skippedCount++;
-                            var missingEntry = CreateSimpleEntry(
-                                handle,
-                                sourceKey,
-                                string.Empty,
-                                handle.Name ?? string.Empty,
-                                string.Empty,
-                                BatchEntryStatus.Skipped,
-                                failureCode: "ResolveFailed",
-                                failureMessage: "Asset handle could not be resolved from its serialized file.");
-                            entries.Add(missingEntry);
-                            ReportProgress(request, i + 1, matchedHandles.Count, handle.Name ?? string.Empty, handle.Type.ToString(), missingEntry.Status);
+                            slicePaths[s] = resolver.Resolve(plan.Handle, plan.SliceNames[s], plan.Extension);
+                        }
+                        plan.SlicePaths = slicePaths;
+                    }
+                    else
+                    {
+                        plan.ResolvedPath = resolver.Resolve(plan.Handle, plan.BaseName, plan.Extension);
+                    }
+                }
+            }
+
+            var canonicalSlots = new StagedAssetResult?[matchedHandles.Count];
+            var commitLock = new object();
+            int nextCanonicalToCommit = 0;
+
+            using var runCts = CancellationTokenSource.CreateLinkedTokenSource(request.CancellationToken);
+
+            void RecordSlotAndDrain(StagedAssetResult result)
+            {
+                bool shouldCancelPipeline = false;
+                lock (commitLock)
+                {
+                    if (wasCancelled || stopEarly || result.CanonicalIndex < nextCanonicalToCommit)
+                    {
+                        result.Dispose();
+                        return;
+                    }
+
+                    canonicalSlots[result.CanonicalIndex] = result;
+
+                    while (nextCanonicalToCommit < canonicalSlots.Length)
+                    {
+                        var ready = canonicalSlots[nextCanonicalToCommit];
+                        if (ready == null)
+                        {
+                            break;
+                        }
+
+                        canonicalSlots[nextCanonicalToCommit] = null;
+                        nextCanonicalToCommit++;
+
+                        if (wasCancelled || stopEarly)
+                        {
+                            ready.Dispose();
                             continue;
                         }
 
-                        string baseName = GetExportBaseName(handle, obj);
-                        string sourceSha256 = _preset.Execution.ComputeSourceChecksums
-                            ? ComputeSourceSha256(handle, obj, sourceKey, hashBuffer, request.CancellationToken)
-                            : string.Empty;
-
-                        var itemEntries = ProcessAsset(
-                            handle,
-                            obj,
-                            sourceKey,
-                            sourceSha256,
-                            baseName,
-                            resolver,
-                            fullOutputRoot,
-                            previousByKey,
-                            dryRun,
-                            request);
-
-                        BatchEntryStatus? lastStatus = null;
-                        for (int e = 0; e < itemEntries.Count; e++)
+                        bool commitSucceeded = false;
+                        try
                         {
-                            var entry = itemEntries[e];
-                            entries.Add(entry);
-                            lastStatus = entry.Status;
-
-                            if (!string.IsNullOrEmpty(entry.CollisionResolvedFrom))
-                            {
-                                collisionCount++;
-                            }
-                            formatLossCount += entry.FormatLosses.Count;
-
-                            if (entry.ModelValidation != null)
-                            {
-                                modelsValidatedCount++;
-                                if (entry.ModelValidation.IsValid)
-                                {
-                                    modelsValidCount++;
-                                }
-                                else
-                                {
-                                    modelsInvalidCount++;
-                                }
-                            }
-
-                            if (entry.CompanionArtifacts != null)
-                            {
-                                companionArtifactCount += entry.CompanionArtifacts.Count;
-                            }
-
-                            switch (entry.Status)
-                            {
-                                case BatchEntryStatus.Exported:
-                                    exportedCount++;
-                                    completedSinceCheckpoint++;
-                                    break;
-                                case BatchEntryStatus.ResumedSkipped:
-                                    resumedSkippedCount++;
-                                    break;
-                                case BatchEntryStatus.Skipped:
-                                    skippedCount++;
-                                    break;
-                                case BatchEntryStatus.Failed:
-                                    failedCount++;
-                                    break;
-                                case BatchEntryStatus.Planned:
-                                    plannedCount++;
-                                    break;
-                            }
-                        }
-
-                        ReportProgress(request, i + 1, matchedHandles.Count, baseName, handle.Type.ToString(), lastStatus);
-
-                        // Incremental atomic checkpoint during long batch runs so a crash or mid-run cancel retains all completed entries.
-                        if (!dryRun
-                            && checkpointInterval > 0
-                            && completedSinceCheckpoint >= checkpointInterval
-                            && i + 1 < matchedHandles.Count)
-                        {
-                            checkpointCount++;
-                            completedSinceCheckpoint = 0;
-                            var checkpointManifest = BuildManifestSnapshot(
-                                identity,
-                                optionsFingerprint,
-                                normalizedInputPath,
+                            CommitSingleAssetResult(
+                                ready,
+                                entries,
                                 fullOutputRoot,
                                 dryRun,
-                                ExportOutcomeStatus.Cancelled,
-                                createdUtc,
-                                matchedHandles.Count,
-                                exportedCount,
-                                resumedSkippedCount,
-                                skippedCount,
-                                failedCount,
-                                plannedCount,
-                                collisionCount,
-                                formatLossCount,
-                                modelsValidatedCount,
-                                modelsValidCount,
-                                modelsInvalidCount,
-                                companionArtifactCount,
-                                checkpointCount,
-                                entries);
-                            checkpointManifest.WriteJson(manifestPath);
+                                request,
+                                journal,
+                                ref exportedCount,
+                                ref resumedSkippedCount,
+                                ref skippedCount,
+                                ref failedCount,
+                                ref plannedCount,
+                                ref collisionCount,
+                                ref formatLossCount,
+                                ref modelsValidatedCount,
+                                ref modelsValidCount,
+                                ref modelsInvalidCount,
+                                ref companionArtifactCount,
+                                ref completedSinceCheckpoint,
+                                ref processedCount,
+                                matchedHandles.Count);
+                            commitSucceeded = true;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            ready.Dispose();
+                            wasCancelled = true;
+                            shouldCancelPipeline = true;
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            ready.Dispose();
+                            failedCount++;
+                            processedCount++;
+                            var handle = plans[ready.CanonicalIndex].Handle;
+                            string srcKey = plans[ready.CanonicalIndex].SourceKey;
+                            request.ErrorWriter?.WriteLine($"Failed: {handle.Type} {handle.PathID} ({ready.AssetName}): {ex.Message}");
+                            var failEntry = CreateSimpleEntry(
+                                handle,
+                                srcKey,
+                                string.Empty,
+                                ready.AssetName,
+                                string.Empty,
+                                BatchEntryStatus.Failed,
+                                failureCode: "ExportError",
+                                failureMessage: ex.Message);
+                            entries.Add(failEntry);
+                            journal?.Append(failEntry);
+                            ReportProgress(request, processedCount, matchedHandles.Count, ready.AssetName, ready.AssetType, BatchEntryStatus.Failed);
+                        }
+                        finally
+                        {
+                            ready.Dispose();
+                        }
+
+                        if (commitSucceeded
+                            && !dryRun
+                            && journal != null
+                            && checkpointInterval > 0
+                            && completedSinceCheckpoint >= checkpointInterval
+                            && processedCount < matchedHandles.Count)
+                        {
+                            journal.FlushDelta();
+                            checkpointCount++;
+                            completedSinceCheckpoint = 0;
+                        }
+
+                        if (request.CancellationToken.IsCancellationRequested)
+                        {
+                            wasCancelled = true;
+                            shouldCancelPipeline = true;
+                            break;
                         }
 
                         if (!_preset.Execution.ContinueOnError && failedCount > 0)
                         {
+                            stopEarly = true;
+                            shouldCancelPipeline = true;
                             break;
                         }
                     }
-                    catch (OperationCanceledException)
-                    {
-                        wasCancelled = true;
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        failedCount++;
-                        request.ErrorWriter?.WriteLine($"Failed: {handle.Type} {handle.PathID} ({handle.Name}): {ex.Message}");
-                        entries.Add(CreateSimpleEntry(
-                            handle,
-                            sourceKey,
-                            string.Empty,
-                            handle.Name ?? string.Empty,
-                            string.Empty,
-                            BatchEntryStatus.Failed,
-                            failureCode: "ExportError",
-                            failureMessage: ex.Message));
-                        ReportProgress(request, i + 1, matchedHandles.Count, handle.Name ?? string.Empty, handle.Type.ToString(), BatchEntryStatus.Failed);
+                }
 
-                        if (!_preset.Execution.ContinueOnError)
+                if (shouldCancelPipeline)
+                {
+                    try
+                    {
+                        runCts.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
+
+            try
+            {
+                if (!wasCancelled && plans.Length > 0)
+                {
+                    var workItems = new LocalityOrderedItem<CanonicalItemPlan>[localityPreplan.Count];
+                    for (int w = 0; w < localityPreplan.Count; w++)
+                    {
+                        var entry = localityPreplan[w];
+                        workItems[w] = new LocalityOrderedItem<CanonicalItemPlan>(
+                            plans[entry.CanonicalIndex],
+                            entry.CanonicalIndex,
+                            entry.Key);
+                    }
+
+                    string? inputAnchor = !string.IsNullOrWhiteSpace(normalizedInputPath)
+                        ? normalizedInputPath
+                        : matchedHandles.Select(static h => h.OriginalPath).FirstOrDefault(static p => !string.IsNullOrWhiteSpace(p));
+
+                    var stagePlan = AdaptivePipelineConcurrency.Calculate(
+                        inputAnchor,
+                        fullOutputRoot,
+                        estimatedBytesPerItem: 4L * 1024 * 1024,
+                        maxDegreeOfParallelism: null,
+                        memoryBudget: _assetsManager.MemoryBudget);
+
+                    int effectiveDecode = Math.Max(1, Math.Min(stagePlan.DecodeAndConvert, workItems.Length));
+                    int effectiveWrite = Math.Max(1, Math.Min(Math.Min(stagePlan.Write, effectiveDecode), workItems.Length));
+                    var effectivePlan = stagePlan with
+                    {
+                        DecodeAndConvert = effectiveDecode,
+                        Write = effectiveWrite,
+                        BoundedQueueCapacity = Math.Max(2, effectiveWrite * 2)
+                    };
+
+                    try
+                    {
+                        BoundedStagedPipeline.RunAsync<LocalityOrderedItem<CanonicalItemPlan>, LocalityOrderedItem<CanonicalItemPlan>, StagedAssetResult>(
+                            workItems,
+                            effectivePlan,
+                            prepareStage: static (item, _, ct) =>
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                return ValueTask.FromResult(item);
+                            },
+                            estimatePendingBytes: static item => Math.Max(1024L, item.Item.Handle.ByteSize),
+                            writeStage: (item, ct) =>
+                            {
+                                var staged = ExecuteSingleItem(
+                                    item.CanonicalIndex,
+                                    item.Item,
+                                    resolver,
+                                    fullOutputRoot,
+                                    previousByKey,
+                                    dryRun,
+                                    runContext,
+                                    ct);
+                                return ValueTask.FromResult(staged);
+                            },
+                            finalizeInOrder: (staged, _) => RecordSlotAndDrain(staged),
+                            onError: (item, _, ex) =>
+                            {
+                                if (ex is OperationCanceledException && runCts.IsCancellationRequested)
+                                {
+                                    return;
+                                }
+
+                                var handle = item.Item.Handle;
+                                request.ErrorWriter?.WriteLine($"Failed: {handle.Type} {handle.PathID} ({handle.Name}): {ex.Message}");
+                                var failEntry = CreateSimpleEntry(
+                                    handle,
+                                    item.Item.SourceKey,
+                                    string.Empty,
+                                    handle.Name ?? string.Empty,
+                                    string.Empty,
+                                    BatchEntryStatus.Failed,
+                                    failureCode: "ExportError",
+                                    failureMessage: ex.Message);
+                                RecordSlotAndDrain(new StagedAssetResult
+                                {
+                                    CanonicalIndex = item.CanonicalIndex,
+                                    AssetName = handle.Name ?? string.Empty,
+                                    AssetType = handle.Type.ToString(),
+                                    Items = new List<StagedFileCommit> { new() { Entry = failEntry } }
+                                });
+                            },
+                            cancellationToken: runCts.Token,
+                            preserveFinalizationOrder: false).GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException) when (runCts.IsCancellationRequested || request.CancellationToken.IsCancellationRequested)
+                    {
+                        if (!stopEarly && request.CancellationToken.IsCancellationRequested)
                         {
-                            break;
+                            wasCancelled = true;
                         }
                     }
                 }
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(hashBuffer);
+                lock (commitLock)
+                {
+                    for (int i = 0; i < canonicalSlots.Length; i++)
+                    {
+                        var leftover = canonicalSlots[i];
+                        if (leftover != null)
+                        {
+                            canonicalSlots[i] = null;
+                            leftover.Dispose();
+                        }
+                    }
+                }
             }
 
             sw.Stop();
@@ -377,9 +627,9 @@ namespace AssetStudio.BatchExport
                 entries);
 
             string? writtenManifestPath = null;
-            if (!dryRun)
+            if (!dryRun && journal != null)
             {
-                manifest.WriteJson(manifestPath);
+                journal.CompactToManifest(manifest);
                 writtenManifestPath = manifestPath;
             }
 
@@ -390,6 +640,659 @@ namespace AssetStudio.BatchExport
                 OutcomeStatus = outcomeStatus,
                 ElapsedMs = sw.ElapsedMilliseconds,
                 WasCancelled = wasCancelled
+            };
+        }
+
+        private void CommitSingleAssetResult(
+            StagedAssetResult ready,
+            List<BatchExportManifestEntry> targetEntries,
+            string fullOutputRoot,
+            bool dryRun,
+            BatchExportRequest request,
+            BatchExportManifestJournal? journal,
+            ref int exportedCount,
+            ref int resumedSkippedCount,
+            ref int skippedCount,
+            ref int failedCount,
+            ref int plannedCount,
+            ref int collisionCount,
+            ref int formatLossCount,
+            ref int modelsValidatedCount,
+            ref int modelsValidCount,
+            ref int modelsInvalidCount,
+            ref int companionArtifactCount,
+            ref int completedSinceCheckpoint,
+            ref int processedCount,
+            int totalMatchedCount)
+        {
+            var entries = new List<BatchExportManifestEntry>(ready.Items.Count);
+            BatchEntryStatus? lastStatus = null;
+
+            for (int e = 0; e < ready.Items.Count; e++)
+            {
+                var commit = ready.Items[e];
+                var entry = commit.Entry;
+                var companions = entry.CompanionArtifacts;
+
+                if (!dryRun && !string.IsNullOrEmpty(commit.TempPath))
+                {
+                    EnsureParentDirectory(commit.FinalPath);
+                    File.Move(commit.TempPath, commit.FinalPath, overwrite: true);
+                    commit.TempPath = null;
+                    commit.Committed = true;
+
+                    if (commit.UncommittedSideFiles != null)
+                    {
+                        commit.UncommittedSideFiles = null;
+                    }
+
+                    if (!string.IsNullOrEmpty(commit.StagingDir))
+                    {
+                        string stagingDir = commit.StagingDir;
+                        commit.StagingDir = null;
+                        string targetDir = Path.GetDirectoryName(commit.FinalPath)!;
+                        try
+                        {
+                            companions ??= new List<BatchCompanionArtifact>();
+                            foreach (var stagedSidecar in Directory.EnumerateFiles(stagingDir, "*", SearchOption.AllDirectories))
+                            {
+                                string relFromStage = Path.GetRelativePath(stagingDir, stagedSidecar);
+                                string destPath = SafePathGuard.ResolveSafePath(targetDir, relFromStage, allowMixedSeparators: false, validateNoReparsePointEscape: true);
+                                SafePathGuard.ValidateWritableOutputPath(destPath, fullOutputRoot);
+                                EnsureParentDirectory(destPath, fullOutputRoot);
+                                File.Move(stagedSidecar, destPath, overwrite: true);
+                                companions.Add(BuildCompanionArtifact(fullOutputRoot, destPath, "ModelCompanion", request.CancellationToken));
+                            }
+                        }
+                        finally
+                        {
+                            TryDeleteDirectory(stagingDir);
+                        }
+                    }
+
+                    if (commit.WriteCompanionsAfterCommit != null)
+                    {
+                        companions ??= new List<BatchCompanionArtifact>();
+                        commit.WriteCompanionsAfterCommit(commit.FinalPath, entry.Sha256, companions);
+                    }
+
+                    if (companions != null && companions.Count > 0 && !ReferenceEquals(companions, entry.CompanionArtifacts))
+                    {
+                        entry = new BatchExportManifestEntry
+                        {
+                            SourceKey = entry.SourceKey,
+                            SerializedFileName = entry.SerializedFileName,
+                            OriginalPath = entry.OriginalPath,
+                            PathId = entry.PathId,
+                            SliceIndex = entry.SliceIndex,
+                            AssetType = entry.AssetType,
+                            AssetName = entry.AssetName,
+                            Container = entry.Container,
+                            UnityVersion = entry.UnityVersion,
+                            SourceByteSize = entry.SourceByteSize,
+                            SourceSha256 = entry.SourceSha256,
+                            OutputRelativePath = entry.OutputRelativePath,
+                            Status = entry.Status,
+                            Sha256 = entry.Sha256,
+                            OutputByteSize = entry.OutputByteSize,
+                            AppliedConversions = entry.AppliedConversions,
+                            FormatLosses = entry.FormatLosses,
+                            ModelValidation = entry.ModelValidation,
+                            CompanionArtifacts = companions,
+                            CollisionResolvedFrom = entry.CollisionResolvedFrom,
+                            FailureCode = entry.FailureCode,
+                            FailureMessage = entry.FailureMessage
+                        };
+                    }
+
+                    request.ProgressWriter?.WriteLine($"Exported: {entry.OutputRelativePath}");
+                }
+                else if (entry.Status == BatchEntryStatus.ResumedSkipped)
+                {
+                    request.ProgressWriter?.WriteLine($"[resume-skip] {entry.AssetType} {entry.PathId} -> {entry.OutputRelativePath}");
+                }
+                else if (entry.Status == BatchEntryStatus.Planned)
+                {
+                    request.ProgressWriter?.WriteLine($"[dry-run] {entry.AssetType} {entry.PathId} -> {entry.OutputRelativePath}");
+                }
+                else if (entry.Status == BatchEntryStatus.Failed && !string.IsNullOrEmpty(entry.FailureMessage))
+                {
+                    request.ErrorWriter?.WriteLine($"Failed: {entry.AssetType} {entry.PathId} ({entry.AssetName}): {entry.FailureMessage}");
+                }
+
+                entries.Add(entry);
+                lastStatus = entry.Status;
+
+                if (!string.IsNullOrEmpty(entry.CollisionResolvedFrom))
+                {
+                    collisionCount++;
+                }
+                formatLossCount += entry.FormatLosses.Count;
+
+                if (entry.ModelValidation != null)
+                {
+                    modelsValidatedCount++;
+                    if (entry.ModelValidation.IsValid)
+                    {
+                        modelsValidCount++;
+                    }
+                    else
+                    {
+                        modelsInvalidCount++;
+                    }
+                }
+
+                if (entry.CompanionArtifacts != null)
+                {
+                    companionArtifactCount += entry.CompanionArtifacts.Count;
+                }
+
+                switch (entry.Status)
+                {
+                    case BatchEntryStatus.Exported:
+                        exportedCount++;
+                        completedSinceCheckpoint++;
+                        break;
+                    case BatchEntryStatus.ResumedSkipped:
+                        resumedSkippedCount++;
+                        break;
+                    case BatchEntryStatus.Skipped:
+                        skippedCount++;
+                        break;
+                    case BatchEntryStatus.Failed:
+                        failedCount++;
+                        break;
+                    case BatchEntryStatus.Planned:
+                        plannedCount++;
+                        break;
+                }
+
+                journal?.Append(entry);
+            }
+
+            targetEntries.AddRange(entries);
+            processedCount++;
+            ReportProgress(request, processedCount, totalMatchedCount, ready.AssetName, ready.AssetType, lastStatus);
+        }
+
+        private CanonicalItemPlan BuildItemPlan(
+            AssetHandle handle,
+            IBatchDependencyResolver? depResolver,
+            bool dryRun,
+            byte[]? hashBuffer,
+            BatchRunContext runContext,
+            CancellationToken cancellationToken)
+        {
+            string sourceKey = GetSourceKey(handle, depResolver);
+            if (!SupportedTypeSet.Contains(handle.Type))
+            {
+                return new CanonicalItemPlan
+                {
+                    Handle = handle,
+                    SourceKey = sourceKey,
+                    BaseName = handle.Name ?? string.Empty,
+                    IsSkipped = true,
+                    SkipCode = "UnsupportedType",
+                    SkipMessage = $"Asset type '{handle.Type}' is not supported by batch export."
+                };
+            }
+
+            try
+            {
+                Object? obj = ResolveHandleThreadSafe(handle, runContext);
+                if (obj == null)
+                {
+                    return new CanonicalItemPlan
+                    {
+                        Handle = handle,
+                        SourceKey = sourceKey,
+                        BaseName = handle.Name ?? string.Empty,
+                        IsSkipped = true,
+                        SkipCode = "ResolveFailed",
+                        SkipMessage = "Asset handle could not be resolved from its serialized file."
+                    };
+                }
+
+                string baseName = GetExportBaseName(handle, obj);
+                string sourceSha256 = hashBuffer != null
+                    ? ComputeSourceSha256(handle, obj, sourceKey, hashBuffer, runContext, cancellationToken)
+                    : string.Empty;
+                CanonicalItemPlan plan = BuildItemPlanForObject(handle, obj, sourceKey, baseName, dryRun);
+                if (!plan.IsSkipped)
+                {
+                    plan.SourceSha256 = sourceSha256;
+                }
+                return plan;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new CanonicalItemPlan
+                {
+                    Handle = handle,
+                    SourceKey = sourceKey,
+                    BaseName = handle.Name ?? string.Empty,
+                    PlanError = ex
+                };
+            }
+        }
+
+        private CanonicalItemPlan BuildItemPlanForObject(
+            AssetHandle handle,
+            Object obj,
+            string sourceKey,
+            string baseName,
+            bool dryRun)
+        {
+            switch (obj)
+                {
+                    case Texture2D:
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = _preset.Format.ImageFormat.GetFileExtension(), WasResolvedForPlan = true };
+
+                    case Cubemap cube:
+                    {
+                        var converter = Texture2DArrayConverter.FromCubemap(cube);
+                        if (converter.IsTruncated || !converter.IsFormatSupported || converter.SliceCount <= 0)
+                        {
+                            return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, IsSkipped = true, SkipCode = "DecodeFailed", SkipMessage = $"Cannot decode {handle.TypeString} '{baseName}' ({converter.Format})." };
+                        }
+                        var names = new string[converter.SliceCount];
+                        for (int s = 0; s < converter.SliceCount; s++)
+                        {
+                            names[s] = converter.GetSliceName(baseName, s);
+                        }
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = _preset.Format.ImageFormat.GetFileExtension(), SliceNames = names, WasResolvedForPlan = true };
+                    }
+
+                    case Texture2DArray texArray:
+                    {
+                        var converter = new Texture2DArrayConverter(texArray);
+                        if (converter.IsTruncated || !converter.IsFormatSupported || converter.SliceCount <= 0)
+                        {
+                            return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, IsSkipped = true, SkipCode = "DecodeFailed", SkipMessage = $"Cannot decode {handle.TypeString} '{baseName}' ({converter.Format})." };
+                        }
+                        var names = new string[converter.SliceCount];
+                        for (int s = 0; s < converter.SliceCount; s++)
+                        {
+                            names[s] = converter.GetSliceName(baseName, s);
+                        }
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = _preset.Format.ImageFormat.GetFileExtension(), SliceNames = names, WasResolvedForPlan = true };
+                    }
+
+                    case Sprite:
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = _preset.Format.ImageFormat.GetFileExtension(), WasResolvedForPlan = true };
+
+                    case SpriteAtlas:
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = ".atlas.json", WasResolvedForPlan = true };
+
+                    case TextAsset textAsset:
+                    {
+                        string ext = AssetExportHelper.GetTextAssetExtension(
+                            baseName,
+                            handle.Container,
+                            () => textAsset.m_Script,
+                            _preset.Format.RestoreTextAssetExtension);
+                        return new CanonicalItemPlan
+                        {
+                            Handle = handle,
+                            SourceKey = sourceKey,
+                            BaseName = AssetExportHelper.GetTextAssetBaseName(baseName, ext),
+                            Extension = ext,
+                            WasResolvedForPlan = true
+                        };
+                    }
+
+                    case Mesh mesh:
+                    {
+                        mesh.EnsureProcessed();
+                        if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
+                        {
+                            return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, IsSkipped = true, SkipCode = "EmptyGeometry", SkipMessage = $"Mesh '{baseName}' has no vertex data." };
+                        }
+                        bool useInterchangeModel = !string.IsNullOrWhiteSpace(_preset.Format.ModelProfileName)
+                            || _preset.Format.ModelFormat is ModelExportFormat.Usda or ModelExportFormat.Usdz;
+                        string ext = useInterchangeModel ? ModelExporter.GetModelFileExtension(ResolveEffectiveModelProfile().Format) : ".obj";
+                        if (handle.SourceFile?.assetsManager?.LazyLoading == true)
+                        {
+                            mesh.ReleaseProcessedData();
+                        }
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = ext, WasResolvedForPlan = true };
+                    }
+
+                    case AudioClip clip:
+                    {
+                        byte[] header;
+                        try
+                        {
+                            long totalSize = clip.m_AudioData.LongSize;
+                            if (totalSize <= 0)
+                            {
+                                string resSrc = clip.m_Source ?? string.Empty;
+                                return new CanonicalItemPlan
+                                {
+                                    Handle = handle,
+                                    SourceKey = sourceKey,
+                                    BaseName = baseName,
+                                    IsSkipped = true,
+                                    SkipCode = string.IsNullOrEmpty(resSrc) ? "EmptyAsset" : "MissingStreamedResource",
+                                    SkipMessage = string.IsNullOrEmpty(resSrc)
+                                        ? "AudioClip contains no audio payload."
+                                        : $"AudioClip external resource could not be loaded: {resSrc}"
+                                };
+                            }
+
+                            int headerLen = (int)Math.Min(64L, totalSize);
+                            header = new byte[headerLen];
+                            int totalRead = 0;
+                            using (var session = clip.m_AudioData.OpenReadSession())
+                            {
+                                while (totalRead < headerLen)
+                                {
+                                    int read = session.ReadSegment(totalRead, header, totalRead, headerLen - totalRead);
+                                    if (read <= 0)
+                                    {
+                                        break;
+                                    }
+                                    totalRead += read;
+                                }
+                            }
+                            if (totalRead < headerLen)
+                            {
+                                Array.Resize(ref header, totalRead);
+                            }
+                        }
+                        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or EndOfStreamException)
+                        {
+                            string resSrc = clip.m_Source ?? string.Empty;
+                            return new CanonicalItemPlan
+                            {
+                                Handle = handle,
+                                SourceKey = sourceKey,
+                                BaseName = baseName,
+                                IsSkipped = true,
+                                SkipCode = string.IsNullOrEmpty(resSrc) ? "EmptyAsset" : "MissingStreamedResource",
+                                SkipMessage = string.IsNullOrEmpty(resSrc)
+                                    ? $"AudioClip payload could not be read: {ex.Message}"
+                                    : $"AudioClip external resource could not be loaded ({resSrc}): {ex.Message}"
+                            };
+                        }
+
+                        if (header.Length == 0)
+                        {
+                            string resSrc = clip.m_Source ?? string.Empty;
+                            return new CanonicalItemPlan
+                            {
+                                Handle = handle,
+                                SourceKey = sourceKey,
+                                BaseName = baseName,
+                                IsSkipped = true,
+                                SkipCode = string.IsNullOrEmpty(resSrc) ? "EmptyAsset" : "MissingStreamedResource",
+                                SkipMessage = string.IsNullOrEmpty(resSrc)
+                                    ? "AudioClip contains no audio payload."
+                                    : $"AudioClip external resource could not be loaded: {resSrc}"
+                            };
+                        }
+
+                        string ext = AssetExportHelper.GetAudioExportExtension(clip, header, _preset.Format.AudioExportMode);
+                        bool isFsb5 = header.AsSpan().StartsWith("FSB5"u8);
+                        bool canStreamDirect = !isFsb5 || string.Equals(ext, ".fsb", StringComparison.OrdinalIgnoreCase);
+                        return new CanonicalItemPlan
+                        {
+                            Handle = handle,
+                            SourceKey = sourceKey,
+                            BaseName = baseName,
+                            Extension = ext,
+                            AudioCanStreamDirect = canStreamDirect,
+                            WasResolvedForPlan = true
+                        };
+                    }
+
+                    case Font font:
+                    {
+                        if (font.m_FontData == null || font.m_FontData.Length == 0)
+                        {
+                            return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, IsSkipped = true, SkipCode = "EmptyAsset", SkipMessage = "Font has no embedded font data." };
+                        }
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = AssetExportHelper.GetFontExtension(font), WasResolvedForPlan = true };
+                    }
+
+                    case Shader:
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = ".shader", WasResolvedForPlan = true };
+
+                    case ComputeShader:
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = ".compute", WasResolvedForPlan = true };
+
+                    case MonoBehaviour behaviour:
+                    {
+                        if (!dryRun && behaviour.serializedType?.m_Type == null && GetAssemblyLoader() == null)
+                        {
+                            return new CanonicalItemPlan
+                            {
+                                Handle = handle,
+                                SourceKey = sourceKey,
+                                BaseName = baseName,
+                                Extension = ".json",
+                                DeferMissingAssemblyCheck = true,
+                                WasResolvedForPlan = true
+                            };
+                        }
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = ".json", WasResolvedForPlan = true };
+                    }
+
+                    case VideoClip video:
+                    {
+                        if (video.m_ExternalResources.m_Size <= 0)
+                        {
+                            string extSrc = video.m_ExternalResources?.m_Source ?? string.Empty;
+                            return new CanonicalItemPlan
+                            {
+                                Handle = handle,
+                                SourceKey = sourceKey,
+                                BaseName = baseName,
+                                IsSkipped = true,
+                                SkipCode = "MissingStreamedResource",
+                                SkipMessage = string.IsNullOrEmpty(extSrc)
+                                    ? "VideoClip has no embedded or streamed media data."
+                                    : $"VideoClip external resource is empty or missing: {extSrc}"
+                            };
+                        }
+                        return new CanonicalItemPlan
+                        {
+                            Handle = handle,
+                            SourceKey = sourceKey,
+                            BaseName = baseName,
+                            Extension = AssetExportHelper.SanitizeExtension(Path.GetExtension(video.m_OriginalPath), ".mp4"),
+                            WasResolvedForPlan = true
+                        };
+                    }
+
+                    case AnimationClip:
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = ".anim", WasResolvedForPlan = true };
+
+                    case Animator:
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = ModelExporter.GetModelFileExtension(ResolveEffectiveModelProfile().Format), WasResolvedForPlan = true };
+
+                    case Material:
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = ".mat", WasResolvedForPlan = true };
+
+                    case Avatar:
+                        return new CanonicalItemPlan { Handle = handle, SourceKey = sourceKey, BaseName = baseName, Extension = ".asset", WasResolvedForPlan = true };
+
+                    case RuntimeAnimatorController controller:
+                        return new CanonicalItemPlan
+                        {
+                            Handle = handle,
+                            SourceKey = sourceKey,
+                            BaseName = baseName,
+                            Extension = controller is AnimatorOverrideController ? ".overrideController" : ".controller",
+                            WasResolvedForPlan = true
+                        };
+
+                    default:
+                        return new CanonicalItemPlan
+                        {
+                            Handle = handle,
+                            SourceKey = sourceKey,
+                            BaseName = baseName,
+                            IsSkipped = true,
+                            SkipCode = "UnsupportedType",
+                            SkipMessage = $"Unsupported object runtime type '{obj.GetType().Name}'."
+                        };
+                }
+        }
+
+        private Object? ResolveHandleThreadSafe(AssetHandle handle, BatchRunContext runContext)
+        {
+            if (handle.RealObject != null)
+            {
+                return handle.RealObject;
+            }
+
+            if (handle.SourceFile != null)
+            {
+                lock (runContext.GetSourceFileLock(handle.SourceFile))
+                {
+                    return handle.RealObject ?? _assetsManager.ResolveHandle(handle);
+                }
+            }
+
+            return _assetsManager.ResolveHandle(handle);
+        }
+
+        private StagedAssetResult ExecuteSingleItem(
+            int canonicalIndex,
+            CanonicalItemPlan plan,
+            ExportPathResolver resolver,
+            string fullOutputRoot,
+            Dictionary<(string SourceKey, string OutputRelativePath, int? SliceIndex), BatchExportManifestEntry> previousByKey,
+            bool dryRun,
+            BatchRunContext runContext,
+            CancellationToken cancellationToken)
+        {
+            var handle = plan.Handle;
+            if (plan.PlanError != null)
+            {
+                return new StagedAssetResult
+                {
+                    CanonicalIndex = canonicalIndex,
+                    AssetName = plan.BaseName,
+                    AssetType = handle.Type.ToString(),
+                    Items = new List<StagedFileCommit>
+                    {
+                        new()
+                        {
+                            Entry = CreateSimpleEntry(
+                                handle,
+                                plan.SourceKey,
+                                string.Empty,
+                                plan.BaseName,
+                                string.Empty,
+                                BatchEntryStatus.Failed,
+                                failureCode: "ExportError",
+                                failureMessage: plan.PlanError.Message)
+                        }
+                    }
+                };
+            }
+
+            if (plan.IsSkipped)
+            {
+                return new StagedAssetResult
+                {
+                    CanonicalIndex = canonicalIndex,
+                    AssetName = plan.BaseName,
+                    AssetType = handle.Type.ToString(),
+                    Items = new List<StagedFileCommit>
+                    {
+                        new()
+                        {
+                            Entry = CreateSimpleEntry(
+                                handle,
+                                plan.SourceKey,
+                                string.Empty,
+                                plan.BaseName,
+                                string.Empty,
+                                BatchEntryStatus.Skipped,
+                                failureCode: plan.SkipCode,
+                                failureMessage: plan.SkipMessage)
+                        }
+                    }
+                };
+            }
+
+            if (plan.DeferMissingAssemblyCheck)
+            {
+                return new StagedAssetResult
+                {
+                    CanonicalIndex = canonicalIndex,
+                    AssetName = plan.BaseName,
+                    AssetType = handle.Type.ToString(),
+                    Items = new List<StagedFileCommit>
+                    {
+                        new()
+                        {
+                            Entry = CreateSimpleEntry(
+                                handle,
+                                plan.SourceKey,
+                                string.Empty,
+                                plan.BaseName,
+                                string.Empty,
+                                BatchEntryStatus.Skipped,
+                                failureCode: "MissingAssembly",
+                                failureMessage: "MonoBehaviour has no TypeTree and no assemblies directory was configured.")
+                        }
+                    }
+                };
+            }
+
+            var obj = ResolveHandleThreadSafe(handle, runContext);
+            if (obj == null)
+            {
+                return new StagedAssetResult
+                {
+                    CanonicalIndex = canonicalIndex,
+                    AssetName = plan.BaseName,
+                    AssetType = handle.Type.ToString(),
+                    Items = new List<StagedFileCommit>
+                    {
+                        new()
+                        {
+                            Entry = CreateSimpleEntry(
+                                handle,
+                                plan.SourceKey,
+                                string.Empty,
+                                plan.BaseName,
+                                string.Empty,
+                                BatchEntryStatus.Skipped,
+                                failureCode: "ResolveFailed",
+                                failureMessage: "Asset handle could not be resolved from its serialized file.")
+                        }
+                    }
+                };
+            }
+
+            string sourceSha256 = plan.SourceSha256;
+
+            var stagedItems = StageAsset(
+                plan,
+                obj,
+                sourceSha256,
+                resolver,
+                fullOutputRoot,
+                previousByKey,
+                dryRun,
+                runContext,
+                cancellationToken);
+
+            return new StagedAssetResult
+            {
+                CanonicalIndex = canonicalIndex,
+                AssetName = plan.BaseName,
+                AssetType = handle.Type.ToString(),
+                Items = stagedItems
             };
         }
 
@@ -530,40 +1433,45 @@ namespace AssetStudio.BatchExport
             Object obj,
             string sourceKey,
             byte[] reusableBuffer,
+            BatchRunContext runContext,
             CancellationToken cancellationToken)
         {
             try
             {
-                // 1. Exact serialized object byte slice from its open SerializedFile reader (zero allocation, per-asset accuracy).
-                var stream = handle.SourceFile?.reader?.BaseStream;
-                if (stream != null
+                var sourceFile = handle.SourceFile;
+                var stream = sourceFile?.reader?.BaseStream;
+                if (sourceFile != null
+                    && stream != null
                     && stream.CanRead
                     && stream.CanSeek
                     && handle.ByteStart >= 0
-                    && handle.ByteSize > 0
-                    && handle.ByteStart + handle.ByteSize <= stream.Length)
+                    && handle.ByteSize > 0)
                 {
-                    return BatchExportManifest.ComputeStreamSliceSha256(
-                        stream,
-                        handle.ByteStart,
-                        handle.ByteSize,
-                        reusableBuffer,
-                        cancellationToken);
+                    lock (runContext.GetSourceFileLock(sourceFile))
+                    {
+                        if (stream.CanRead && stream.CanSeek && handle.ByteStart + handle.ByteSize <= stream.Length)
+                        {
+                            return BatchExportManifest.ComputeStreamSliceSha256(
+                                stream,
+                                handle.ByteStart,
+                                handle.ByteSize,
+                                reusableBuffer,
+                                cancellationToken);
+                        }
+                    }
                 }
 
-                // 2. Cached per-physical-file SHA-256 so we never re-hash the same huge container file repeatedly.
                 if (!string.IsNullOrWhiteSpace(handle.OriginalPath) && File.Exists(handle.OriginalPath))
                 {
                     string fullOriginal = Path.GetFullPath(handle.OriginalPath);
                     if (!_sourceFileSha256Cache.TryGetValue(fullOriginal, out string? fileHash))
                     {
                         fileHash = BatchExportManifest.ComputeFileSha256(fullOriginal, cancellationToken);
-                        _sourceFileSha256Cache[fullOriginal] = fileHash;
+                        _sourceFileSha256Cache.TryAdd(fullOriginal, fileHash);
                     }
                     return fileHash;
                 }
 
-                // 3. Purely in-memory synthetic object fallback.
                 using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 string meta = string.Create(
                     CultureInfo.InvariantCulture,
@@ -585,120 +1493,230 @@ namespace AssetStudio.BatchExport
             }
         }
 
-        private List<BatchExportManifestEntry> ProcessAsset(
-            AssetHandle handle,
+        private List<StagedFileCommit> StageAsset(
+            CanonicalItemPlan plan,
             Object obj,
-            string sourceKey,
             string sourceSha256,
-            string baseName,
             ExportPathResolver resolver,
             string fullOutputRoot,
             Dictionary<(string SourceKey, string OutputRelativePath, int? SliceIndex), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            BatchExportRequest request)
+            BatchRunContext runContext,
+            CancellationToken cancellationToken)
         {
-            TextWriter? progressWriter = request.ProgressWriter;
+            var handle = plan.Handle;
+            string sourceKey = plan.SourceKey;
+            string baseName = plan.BaseName;
+            var resolved = plan.ResolvedPath ?? resolver.Resolve(handle, baseName, plan.Extension);
+
             switch (obj)
             {
                 case Texture2D tex2d:
-                    return new List<BatchExportManifestEntry>
+                {
+                    var fmt = _preset.Format.ImageFormat;
+                    var conversions = new List<string> { $"Texture2D:{tex2d.m_TextureFormat}->{fmt}" };
+                    var losses = CollectTextureFormatLosses(tex2d.m_TextureFormat, fmt, _preset.Format.WebpLossless);
+                    return new List<StagedFileCommit>
                     {
-                        ExportTexture2D(handle, tex2d, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageSingleFile(
+                            handle, sourceKey, sourceSha256, baseName, sliceIndex: null, resolved,
+                            fullOutputRoot, previousByKey, dryRun, conversions, losses,
+                            writeToStream: stream =>
+                            {
+                                bool isNormal = _preset.Format.UnpackNormalMaps && IsKnownNormalMap(tex2d, runContext);
+                                using var image = tex2d.ConvertToImage(
+                                    flip: true,
+                                    unpackNormalMap: _preset.Format.UnpackNormalMaps,
+                                    forceNormalMapUnpack: isNormal);
+                                if (image == null)
+                                {
+                                    string streamPath = tex2d.m_StreamData?.path ?? string.Empty;
+                                    string msg = string.IsNullOrEmpty(streamPath)
+                                        ? $"Texture2D '{baseName}' ({tex2d.m_TextureFormat}) could not be decoded."
+                                        : $"Texture2D '{baseName}' could not be decoded (streamed resource: {streamPath}).";
+                                    throw new SkipExportException(string.IsNullOrEmpty(streamPath) ? "DecodeFailed" : "MissingStreamedResource", msg);
+                                }
+                                image.WriteToStream(stream, fmt, _preset.Format.WebpQuality, _preset.Format.WebpLossless);
+                            },
+                            cancellationToken: cancellationToken)
                     };
+                }
 
                 case Cubemap cube:
-                    return ExportTextureSlices(handle, Texture2DArrayConverter.FromCubemap(cube), sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken);
+                    return StageTextureSlices(plan, Texture2DArrayConverter.FromCubemap(cube), sourceSha256, resolver, fullOutputRoot, previousByKey, dryRun, cancellationToken);
 
                 case Texture2DArray texArray:
-                    return ExportTextureSlices(handle, new Texture2DArrayConverter(texArray), sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken);
+                    return StageTextureSlices(plan, new Texture2DArrayConverter(texArray), sourceSha256, resolver, fullOutputRoot, previousByKey, dryRun, cancellationToken);
 
                 case Sprite sprite:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportSprite(handle, sprite, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageSprite(plan, sprite, sourceSha256, resolved, fullOutputRoot, previousByKey, dryRun, cancellationToken)
                     };
 
                 case SpriteAtlas spriteAtlas:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportSpriteAtlas(handle, spriteAtlas, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageSpriteAtlas(plan, spriteAtlas, sourceSha256, resolved, resolver, fullOutputRoot, previousByKey, dryRun, cancellationToken)
                     };
 
                 case TextAsset textAsset:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportTextAsset(handle, textAsset, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageSingleFile(
+                            handle, sourceKey, sourceSha256, baseName, sliceIndex: null, resolved,
+                            fullOutputRoot, previousByKey, dryRun,
+                            conversions: new List<string> { $"TextAsset->Raw({plan.Extension})" },
+                            losses: new List<BatchFormatLoss>(),
+                            writeToStream: stream =>
+                            {
+                                byte[] data = textAsset.m_Script ?? Array.Empty<byte>();
+                                if (data.Length > 0)
+                                {
+                                    stream.Write(data, 0, data.Length);
+                                }
+                            },
+                            cancellationToken: cancellationToken)
                     };
 
                 case Mesh mesh:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportMesh(handle, mesh, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageMesh(plan, mesh, sourceSha256, resolved, fullOutputRoot, previousByKey, dryRun, runContext, cancellationToken)
                     };
 
                 case AudioClip clip:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportAudioClip(handle, clip, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageAudioClip(plan, clip, sourceSha256, resolved, fullOutputRoot, previousByKey, dryRun, cancellationToken)
                     };
 
                 case Font font:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportFont(handle, font, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageSingleFile(
+                            handle, sourceKey, sourceSha256, baseName, sliceIndex: null, resolved,
+                            fullOutputRoot, previousByKey, dryRun,
+                            conversions: new List<string> { $"Font->Raw({plan.Extension})" },
+                            losses: new List<BatchFormatLoss>(),
+                            writeToStream: stream =>
+                            {
+                                if (font.m_FontData == null || font.m_FontData.Length == 0)
+                                {
+                                    throw new SkipExportException("EmptyAsset", "Font has no embedded font data.");
+                                }
+                                stream.Write(font.m_FontData, 0, font.m_FontData.Length);
+                            },
+                            cancellationToken: cancellationToken)
                     };
 
                 case Shader shader:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportShader(handle, shader, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageSingleFile(
+                            handle, sourceKey, sourceSha256, baseName, sliceIndex: null, resolved,
+                            fullOutputRoot, previousByKey, dryRun,
+                            conversions: new List<string> { "Shader->ShaderLab(.shader)" },
+                            losses: new List<BatchFormatLoss>(),
+                            writeToPath: path =>
+                            {
+                                EnsureParentDirectory(path);
+                                if (handle.SourceFile != null)
+                                {
+                                    lock (runContext.GetSourceFileLock(handle.SourceFile))
+                                    {
+                                        AssetExportHelper.ExportShaderToFile(shader, path, cancellationToken);
+                                    }
+                                }
+                                else
+                                {
+                                    AssetExportHelper.ExportShaderToFile(shader, path, cancellationToken);
+                                }
+                            },
+                            cancellationToken: cancellationToken)
                     };
 
                 case ComputeShader computeShader:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportComputeShader(handle, computeShader, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageComputeShader(plan, computeShader, sourceSha256, resolved, fullOutputRoot, previousByKey, dryRun, cancellationToken)
                     };
 
                 case MonoBehaviour behaviour:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportMonoBehaviour(handle, behaviour, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, request)
+                        StageMonoBehaviour(plan, behaviour, sourceSha256, resolved, fullOutputRoot, previousByKey, dryRun, runContext, cancellationToken)
                     };
 
                 case VideoClip video:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportVideoClip(handle, video, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageSingleFile(
+                            handle, sourceKey, sourceSha256, baseName, sliceIndex: null, resolved,
+                            fullOutputRoot, previousByKey, dryRun,
+                            conversions: new List<string> { $"VideoClip->Raw({plan.Extension})" },
+                            losses: new List<BatchFormatLoss>(),
+                            writeToStream: stream => CopyResourceToStream(video.m_VideoData, stream, _assetsManager.MemoryBudget, cancellationToken),
+                            cancellationToken: cancellationToken)
                     };
 
                 case AnimationClip animClip:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportAnimationClip(handle, animClip, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
+                        StageSingleFile(
+                            handle, sourceKey, sourceSha256, baseName, sliceIndex: null, resolved,
+                            fullOutputRoot, previousByKey, dryRun,
+                            conversions: new List<string> { "AnimationClip->UnityYaml(.anim)" },
+                            losses: new List<BatchFormatLoss>(),
+                            writeToPath: path =>
+                            {
+                                EnsureAnimationMaps(runContext);
+                                EnsureParentDirectory(path);
+                                bool ok;
+                                if (handle.SourceFile != null)
+                                {
+                                    lock (runContext.GetSourceFileLock(handle.SourceFile))
+                                    {
+                                        ok = AssetExportHelper.ExportAnimationClipToFile(animClip, path, _bonePathHash!, _morphChannelNames!);
+                                    }
+                                }
+                                else
+                                {
+                                    ok = AssetExportHelper.ExportAnimationClipToFile(animClip, path, _bonePathHash!, _morphChannelNames!);
+                                }
+                                if (!ok)
+                                {
+                                    throw new InvalidDataException($"Could not export AnimationClip '{baseName}'.");
+                                }
+                            },
+                            cancellationToken: cancellationToken)
                     };
 
                 case Animator animator:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportAnimator(handle, animator, sourceKey, sourceSha256, baseName, resolver, fullOutputRoot, previousByKey, dryRun, progressWriter, request.CancellationToken)
-                    };
-
-                case Material material:
-                    return new List<BatchExportManifestEntry>
-                    {
-                        ExportSingleFile(
+                        StageInterchangeModel(
                             handle,
+                            () => new ModelConverter(animator, _preset.Format.ImageFormat),
+                            ResolveEffectiveModelProfile(),
                             sourceKey,
                             sourceSha256,
                             baseName,
-                            ".mat",
-                            sliceIndex: null,
-                            resolver,
+                            sourceKindLabel: "Animator",
+                            resolved,
                             fullOutputRoot,
                             previousByKey,
                             dryRun,
-                            progressWriter,
+                            runContext,
+                            cancellationToken)
+                    };
+
+                case Material material:
+                    return new List<StagedFileCommit>
+                    {
+                        StageSingleFile(
+                            handle, sourceKey, sourceSha256, baseName, sliceIndex: null, resolved,
+                            fullOutputRoot, previousByKey, dryRun,
                             conversions: new List<string> { "Material->UnityYaml(.mat)" },
                             losses: new List<BatchFormatLoss>(),
                             writeToPath: path =>
@@ -708,24 +1726,15 @@ namespace AssetStudio.BatchExport
                                     throw new InvalidDataException($"Could not export Material '{baseName}'.");
                                 }
                             },
-                            cancellationToken: request.CancellationToken)
+                            cancellationToken: cancellationToken)
                     };
 
                 case Avatar avatar:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportSingleFile(
-                            handle,
-                            sourceKey,
-                            sourceSha256,
-                            baseName,
-                            ".asset",
-                            sliceIndex: null,
-                            resolver,
-                            fullOutputRoot,
-                            previousByKey,
-                            dryRun,
-                            progressWriter,
+                        StageSingleFile(
+                            handle, sourceKey, sourceSha256, baseName, sliceIndex: null, resolved,
+                            fullOutputRoot, previousByKey, dryRun,
                             conversions: new List<string> { "Avatar->UnityYaml(.asset)" },
                             losses: new List<BatchFormatLoss>(),
                             writeToPath: path =>
@@ -735,182 +1744,332 @@ namespace AssetStudio.BatchExport
                                     throw new InvalidDataException($"Could not export Avatar '{baseName}'.");
                                 }
                             },
-                            cancellationToken: request.CancellationToken)
+                            cancellationToken: cancellationToken)
                     };
 
                 case RuntimeAnimatorController controller:
                 {
-                    bool isOverride = controller is AnimatorOverrideController;
-                    string extension = isOverride ? ".overrideController" : ".controller";
                     var bundle = new Lazy<(string Yaml, Action<string, Action<string>> WriteCompanions)>(
                         () => UnityProjectExporterService.PrepareStandaloneAnimator(controller));
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        ExportSingleFile(
-                            handle, sourceKey, sourceSha256, baseName, extension, sliceIndex: null,
-                            resolver, fullOutputRoot, previousByKey, dryRun, progressWriter,
-                            conversions: new List<string> { $"{controller.GetType().Name}->UnityYaml({extension})" },
+                        StageSingleFile(
+                            handle, sourceKey, sourceSha256, baseName, sliceIndex: null, resolved,
+                            fullOutputRoot, previousByKey, dryRun,
+                            conversions: new List<string> { $"{controller.GetType().Name}->UnityYaml({plan.Extension})" },
                             losses: new List<BatchFormatLoss>(),
-                            writeToPath: path => File.WriteAllText(path, bundle.Value.Yaml),
+                            writeToStream: stream =>
+                            {
+                                using var sw = new StreamWriter(stream, Utf8NoBom, 64 * 1024, leaveOpen: true);
+                                sw.Write(bundle.Value.Yaml);
+                                sw.Flush();
+                            },
                             writeCompanionsAfterCommit: (finalPath, _, companions) =>
                                 bundle.Value.WriteCompanions(finalPath, path => companions.Add(
-                                    BuildCompanionArtifact(fullOutputRoot, path, "AnimatorDependency", request.CancellationToken))),
-                            cancellationToken: request.CancellationToken)
+                                    BuildCompanionArtifact(fullOutputRoot, path, "AnimatorDependency", cancellationToken))),
+                            cancellationToken: cancellationToken)
                     };
                 }
 
                 default:
-                    return new List<BatchExportManifestEntry>
+                    return new List<StagedFileCommit>
                     {
-                        CreateSimpleEntry(handle, sourceKey, sourceSha256, baseName, string.Empty, BatchEntryStatus.Skipped, "UnsupportedType", $"Unsupported object runtime type '{obj.GetType().Name}'.")
+                        new()
+                        {
+                            Entry = CreateSimpleEntry(handle, sourceKey, sourceSha256, baseName, string.Empty, BatchEntryStatus.Skipped, "UnsupportedType", $"Unsupported object runtime type '{obj.GetType().Name}'.")
+                        }
                     };
             }
         }
 
-        private BatchExportManifestEntry ExportTexture2D(
-            AssetHandle handle,
-            Texture2D tex2d,
-            string sourceKey,
-            string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
-            string fullOutputRoot,
-            Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
-            bool dryRun,
-            TextWriter? progressWriter,
-            CancellationToken cancellationToken)
+        private bool IsKnownNormalMap(Texture2D tex2d, BatchRunContext runContext)
         {
-            var fmt = _preset.Format.ImageFormat;
-            var conversions = new List<string> { $"Texture2D:{tex2d.m_TextureFormat}->{fmt}" };
-            var losses = CollectTextureFormatLosses(tex2d.m_TextureFormat, fmt, _preset.Format.WebpLossless);
+            if (tex2d.assetsFile == null)
+            {
+                return false;
+            }
 
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                fmt.GetFileExtension(),
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                conversions,
-                losses,
-                writeToPath: path =>
+            if (!runContext.NormalMapsLoaded)
+            {
+                lock (runContext.NormalMapLock)
                 {
-                    bool isNormal = false;
-                    if (_preset.Format.UnpackNormalMaps)
+                    if (!runContext.NormalMapsLoaded)
                     {
-                        _knownNormalMaps ??= AssetExportHelper.BuildKnownNormalMapLookup(_assetsManager.SnapshotAssetsFiles());
-                        isNormal = _knownNormalMaps.Contains(tex2d);
+                        var keys = AssetExportHelper.BuildKnownNormalMapKeys(_assetsManager.SnapshotAssetsFiles());
+                        foreach (var (file, pathId) in keys)
+                        {
+                            runContext.SharedCache.MarkNormalMap(file, pathId);
+                        }
+                        runContext.NormalMapsLoaded = true;
                     }
+                }
+            }
 
-                    using var image = tex2d.ConvertToImage(
-                        flip: true,
-                        unpackNormalMap: _preset.Format.UnpackNormalMaps,
-                        forceNormalMapUnpack: isNormal);
-                    if (image == null)
-                    {
-                        string streamPath = tex2d.m_StreamData?.path ?? string.Empty;
-                        string msg = string.IsNullOrEmpty(streamPath)
-                            ? $"Texture2D '{baseName}' ({tex2d.m_TextureFormat}) could not be decoded."
-                            : $"Texture2D '{baseName}' could not be decoded (streamed resource: {streamPath}).";
-                        throw new SkipExportException(string.IsNullOrEmpty(streamPath) ? "DecodeFailed" : "MissingStreamedResource", msg);
-                    }
-
-                    EnsureParentDirectory(path);
-                    using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
-                    image.WriteToStream(stream, fmt, _preset.Format.WebpQuality, _preset.Format.WebpLossless);
-                },
-                cancellationToken: cancellationToken);
+            return runContext.SharedCache.IsKnownNormalMap(tex2d.assetsFile, tex2d.m_PathID);
         }
 
-        private List<BatchExportManifestEntry> ExportTextureSlices(
-            AssetHandle handle,
+        private static void CopyResourceToStream(
+            ResourceReader resource,
+            Stream destination,
+            MemoryBudgetTracker? memoryBudget,
+            CancellationToken cancellationToken)
+        {
+            long totalSize = resource.LongSize;
+            if (totalSize <= 0)
+            {
+                return;
+            }
+
+            using var readSession = resource.OpenReadSession();
+            int chunkSize = (int)Math.Min(totalSize, 128L * 1024L);
+            if (memoryBudget != null)
+            {
+                long cap = memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export);
+                int budgetedSize = (int)Math.Min(chunkSize, cap);
+                if (budgetedSize > 0)
+                {
+                    using var lease = memoryBudget.RentBuffer(budgetedSize, MemoryBudgetCategory.Export, WorkPriority.Batch, cancellationToken: cancellationToken);
+                    long offset = 0;
+                    while (offset < totalSize)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int toRead = (int)Math.Min(lease.Length, totalSize - offset);
+                        int read = readSession.ReadSegment(offset, lease.Array, 0, toRead);
+                        if (read <= 0)
+                        {
+                            throw new EndOfStreamException($"Reached EOF while streaming resource at offset {offset} of {totalSize}.");
+                        }
+                        destination.Write(lease.Array, 0, read);
+                        offset += read;
+                    }
+                    return;
+                }
+            }
+
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+            try
+            {
+                long offset = 0;
+                while (offset < totalSize)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int toRead = (int)Math.Min(buffer.Length, totalSize - offset);
+                    int read = readSession.ReadSegment(offset, buffer, 0, toRead);
+                    if (read <= 0)
+                    {
+                        throw new EndOfStreamException($"Reached EOF while streaming resource at offset {offset} of {totalSize}.");
+                    }
+                    destination.Write(buffer, 0, read);
+                    offset += read;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        private List<StagedFileCommit> StageTextureSlices(
+            CanonicalItemPlan plan,
             Texture2DArrayConverter converter,
-            string sourceKey,
             string sourceSha256,
-            string baseName,
             ExportPathResolver resolver,
             string fullOutputRoot,
             Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter,
             CancellationToken cancellationToken)
         {
+            var handle = plan.Handle;
             if (converter.IsTruncated || !converter.IsFormatSupported || converter.SliceCount <= 0)
             {
-                return new List<BatchExportManifestEntry>
+                return new List<StagedFileCommit>
                 {
-                    CreateSimpleEntry(
-                        handle,
-                        sourceKey,
-                        sourceSha256,
-                        baseName,
-                        string.Empty,
-                        BatchEntryStatus.Skipped,
-                        failureCode: "DecodeFailed",
-                        failureMessage: $"Cannot decode {handle.TypeString} '{baseName}' ({converter.Format}).")
+                    new()
+                    {
+                        Entry = CreateSimpleEntry(
+                            handle,
+                            plan.SourceKey,
+                            sourceSha256,
+                            plan.BaseName,
+                            string.Empty,
+                            BatchEntryStatus.Skipped,
+                            failureCode: "DecodeFailed",
+                            failureMessage: $"Cannot decode {handle.TypeString} '{plan.BaseName}' ({converter.Format}).")
+                    }
                 };
             }
 
             var fmt = _preset.Format.ImageFormat;
-            var results = new List<BatchExportManifestEntry>(converter.SliceCount);
-            for (int slice = 0; slice < converter.SliceCount; slice++)
+            int sliceCount = converter.SliceCount;
+            var results = new List<StagedFileCommit>(sliceCount);
+            var sliceNames = new string[sliceCount];
+            var slicePaths = new ResolvedExportPath[sliceCount];
+            var sliceConversions = new List<string>[sliceCount];
+            var sliceLosses = new List<BatchFormatLoss>[sliceCount];
+            var pendingSlices = new HashSet<int>();
+
+            for (int slice = 0; slice < sliceCount; slice++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                int sliceIndex = slice;
-                string sliceName = converter.GetSliceName(baseName, sliceIndex);
-                var conversions = new List<string> { $"{handle.TypeString}:{converter.Format}[slice {sliceIndex}]->{fmt}" };
+                string sliceName = plan.SliceNames != null && slice < plan.SliceNames.Length
+                    ? plan.SliceNames[slice]
+                    : converter.GetSliceName(plan.BaseName, slice);
+                var resolved = plan.SlicePaths != null && slice < plan.SlicePaths.Length
+                    ? plan.SlicePaths[slice]
+                    : resolver.Resolve(handle, sliceName, fmt.GetFileExtension());
+                var conversions = new List<string> { $"{handle.TypeString}:{converter.Format}[slice {slice}]->{fmt}" };
                 var losses = CollectTextureFormatLosses(converter.Format, fmt, _preset.Format.WebpLossless);
 
-                var entry = ExportSingleFile(
-                    handle,
-                    sourceKey,
+                sliceNames[slice] = sliceName;
+                slicePaths[slice] = resolved;
+                sliceConversions[slice] = conversions;
+                sliceLosses[slice] = losses;
+
+                if (resolved.SkippedDueToCollision || resolved.FailedDueToCollision)
+                {
+                    results.Add(new StagedFileCommit { Entry = BuildCollisionEntry(handle, plan.SourceKey, sourceSha256, sliceName, slice, resolved) });
+                }
+                else if (TryVerifyResumableEntry(
+                    plan.SourceKey,
                     sourceSha256,
-                    sliceName,
-                    fmt.GetFileExtension(),
-                    sliceIndex: sliceIndex,
-                    resolver,
+                    resolved.RelativePosixPath,
+                    resolved.FullPath,
                     fullOutputRoot,
+                    slice,
                     previousByKey,
-                    dryRun,
-                    progressWriter,
-                    conversions,
-                    losses,
-                    writeToPath: path =>
+                    out var validPrevious,
+                    cancellationToken))
+                {
+                    results.Add(new StagedFileCommit { Entry = BuildResumedEntry(handle, plan.SourceKey, sourceSha256, sliceName, slice, resolved, validPrevious) });
+                }
+                else if (dryRun)
+                {
+                    results.Add(new StagedFileCommit { Entry = BuildPlannedEntry(handle, plan.SourceKey, sourceSha256, sliceName, slice, resolved, conversions, losses) });
+                }
+                else if (TryHandleExistingOverwritePolicy(handle, plan.SourceKey, sourceSha256, sliceName, slice, resolved, out var existingEntry, cancellationToken))
+                {
+                    results.Add(new StagedFileCommit { Entry = existingEntry! });
+                }
+                else
+                {
+                    pendingSlices.Add(slice);
+                    results.Add(new StagedFileCommit
                     {
-                        using var image = converter.ConvertSliceToImage(sliceIndex, flip: true);
-                        if (image == null)
+                        Entry = CreateSimpleEntry(
+                            handle,
+                            plan.SourceKey,
+                            sourceSha256,
+                            sliceName,
+                            resolved.RelativePosixPath,
+                            BatchEntryStatus.Skipped,
+                            failureCode: "DecodeFailed",
+                            failureMessage: $"Could not decode '{plan.BaseName}' slice {slice}.")
+                    });
+                }
+            }
+
+            if (pendingSlices.Count == 0)
+            {
+                return results;
+            }
+
+            try
+            {
+                converter.ForEachDecodedSlice(
+                    flip: true,
+                    (sliceIndex, bitmap) =>
+                    {
+                        using var image = bitmap;
+                        if (!pendingSlices.Contains(sliceIndex))
                         {
-                            throw new SkipExportException("DecodeFailed", $"Could not decode '{baseName}' slice {sliceIndex}.");
+                            return;
                         }
 
-                        EnsureParentDirectory(path);
-                        using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
-                        image.WriteToStream(stream, fmt, _preset.Format.WebpQuality, _preset.Format.WebpLossless);
-                    },
-                    cancellationToken: cancellationToken);
+                        if (image == null)
+                        {
+                            return;
+                        }
 
-                results.Add(entry);
+                        var resolved = slicePaths[sliceIndex];
+                        string tempPath = resolved.FullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                        try
+                        {
+                            EnsureParentDirectory(resolved.FullPath);
+                            long byteLength;
+                            string sha256;
+                            using (var fs = new FileStream(
+                                tempPath,
+                                FileMode.CreateNew,
+                                FileAccess.Write,
+                                FileShare.None,
+                                64 * 1024,
+                                FileOptions.SequentialScan))
+                            {
+                                using var hashing = new HashingWriteStream(fs, leaveOpen: true);
+                                image.WriteToStream(hashing, fmt, _preset.Format.WebpQuality, _preset.Format.WebpLossless);
+                                cancellationToken.ThrowIfCancellationRequested();
+                                hashing.Flush();
+                                fs.Flush();
+                                byteLength = hashing.BytesWritten;
+                                sha256 = hashing.CompleteHashHex();
+                            }
+
+                            cancellationToken.ThrowIfCancellationRequested();
+                            results[sliceIndex] = new StagedFileCommit
+                            {
+                                TempPath = tempPath,
+                                FinalPath = resolved.FullPath,
+                                Entry = new BatchExportManifestEntry
+                                {
+                                    SourceKey = plan.SourceKey,
+                                    SerializedFileName = handle.SerializedFileName ?? string.Empty,
+                                    OriginalPath = handle.OriginalPath ?? string.Empty,
+                                    PathId = handle.PathID,
+                                    SliceIndex = sliceIndex,
+                                    AssetType = handle.Type.ToString(),
+                                    AssetName = sliceNames[sliceIndex],
+                                    Container = handle.Container ?? string.Empty,
+                                    UnityVersion = handle.UnityVersion ?? string.Empty,
+                                    SourceByteSize = handle.ByteSize,
+                                    SourceSha256 = sourceSha256,
+                                    OutputRelativePath = resolved.RelativePosixPath,
+                                    Status = BatchEntryStatus.Exported,
+                                    Sha256 = sha256,
+                                    OutputByteSize = byteLength,
+                                    AppliedConversions = sliceConversions[sliceIndex],
+                                    FormatLosses = sliceLosses[sliceIndex],
+                                    CollisionResolvedFrom = resolved.HadCollision ? resolved.CollisionOriginalRelativePath : null
+                                }
+                            };
+                        }
+                        catch
+                        {
+                            TryDeleteFile(tempPath);
+                            throw;
+                        }
+                    },
+                    cancellationToken);
+            }
+            catch
+            {
+                for (int i = 0; i < results.Count; i++)
+                {
+                    results[i].Dispose();
+                }
+                throw;
             }
 
             return results;
         }
 
-        private BatchExportManifestEntry ExportSprite(
-            AssetHandle handle,
+        private StagedFileCommit StageSprite(
+            CanonicalItemPlan plan,
             Sprite sprite,
-            string sourceKey,
             string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
+            ResolvedExportPath resolved,
             string fullOutputRoot,
             Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter,
             CancellationToken cancellationToken)
         {
             var fmt = _preset.Format.ImageFormat;
@@ -941,30 +2100,16 @@ namespace AssetStudio.BatchExport
                 });
             }
 
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                fmt.GetFileExtension(),
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                conversions,
-                losses,
-                writeToPath: path =>
+            return StageSingleFile(
+                plan.Handle, plan.SourceKey, sourceSha256, plan.BaseName, sliceIndex: null, resolved,
+                fullOutputRoot, previousByKey, dryRun, conversions, losses,
+                writeToStream: stream =>
                 {
                     using var image = sprite.GetImage();
                     if (image == null)
                     {
                         throw new SkipExportException("UnreadableSprite", "Sprite texture could not be decoded or resolved.");
                     }
-
-                    EnsureParentDirectory(path);
-                    using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
                     image.WriteToStream(stream, fmt, _preset.Format.WebpQuality, _preset.Format.WebpLossless);
                 },
                 writeCompanionsAfterCommit: emitMetadata
@@ -1018,17 +2163,15 @@ namespace AssetStudio.BatchExport
                 cancellationToken: cancellationToken);
         }
 
-        private BatchExportManifestEntry ExportSpriteAtlas(
-            AssetHandle handle,
+        private StagedFileCommit StageSpriteAtlas(
+            CanonicalItemPlan plan,
             SpriteAtlas atlas,
-            string sourceKey,
             string sourceSha256,
-            string baseName,
+            ResolvedExportPath resolved,
             ExportPathResolver resolver,
             string fullOutputRoot,
             Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter,
             CancellationToken cancellationToken)
         {
             var formats = GetEffectiveSpriteMetadataFormats();
@@ -1050,79 +2193,82 @@ namespace AssetStudio.BatchExport
             SpriteAtlasStructuredDocument? builtDoc = null;
             var exportedImagePaths = new List<string>();
 
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                ".atlas.json",
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                conversions,
-                losses,
-                writeToPath: tempManifestPath =>
+            var commit = StageSingleFile(
+                plan.Handle, plan.SourceKey, sourceSha256, plan.BaseName, sliceIndex: null, resolved,
+                fullOutputRoot, previousByKey, dryRun, conversions, losses,
+                writeToStream: stream =>
                 {
                     builtDoc = SpriteAtlasStructuredExporter.ExtractAtlas(atlas);
-                    EnsureParentDirectory(tempManifestPath);
 
-                    if (_preset.Format.ExportSpriteAtlasImages && atlas.m_PackedSprites != null && atlas.m_PackedSprites.Length > 0)
+                    try
                     {
-                        string parentDir = Path.GetDirectoryName(tempManifestPath)!;
-                        string spritesSubDir = SafePathGuard.ResolveSafePath(
-                            parentDir,
-                            resolver.SanitizeSegment(baseName + "_sprites", "atlas_sprites"));
-                        SafePathGuard.EnsureSafeDirectory(fullOutputRoot, spritesSubDir, allowEqualToRoot: false);
-
-                        var batchOpts = new SpriteAtlasExportOptions
+                        if (_preset.Format.ExportSpriteAtlasImages && atlas.m_PackedSprites != null && atlas.m_PackedSprites.Length > 0)
                         {
-                            ImageFormat = _preset.Format.ImageFormat,
-                            WebpQuality = _preset.Format.WebpQuality,
-                            WebpLossless = _preset.Format.WebpLossless,
-                            ExportImages = true,
-                            ExportManifestJson = false,
-                            ExportCsv = false,
-                            ExportTexturePackerJson = false,
-                            ComputeImageChecksums = true
-                        };
-
-                        var batchResult = SpriteAtlasMetadataExporter.ExportSpriteAtlasBatch(atlas, spritesSubDir, batchOpts, ct: cancellationToken);
-                        exportedImagePaths.AddRange(batchResult.ExportedFilePaths);
-
-                        var byPathId = new Dictionary<long, SpriteMetadataRecord>(batchResult.Manifest.Sprites.Count);
-                        for (int i = 0; i < batchResult.Manifest.Sprites.Count; i++)
-                        {
-                            byPathId.TryAdd(batchResult.Manifest.Sprites[i].PathId, batchResult.Manifest.Sprites[i]);
-                        }
-
-                        string subDirName = Path.GetFileName(spritesSubDir);
-                        for (int i = 0; i < builtDoc.Sprites.Count; i++)
-                        {
-                            var desc = builtDoc.Sprites[i];
-                            if (byPathId.TryGetValue(desc.PathId, out var rec) && !string.IsNullOrEmpty(rec.ExportedImageFile))
+                            string parentDir = Path.GetDirectoryName(resolved.FullPath)!;
+                            string resolvedStem = Path.GetFileNameWithoutExtension(resolved.FullPath);
+                            if (resolvedStem.EndsWith(".atlas", StringComparison.OrdinalIgnoreCase))
                             {
-                                desc.ExportedImageFile = $"{subDirName}/{rec.ExportedImageFile}";
-                                desc.ExportedImageSha256 = rec.ExportedImageSha256;
+                                resolvedStem = resolvedStem[..^6];
+                            }
+                            string spritesSubDir = SafePathGuard.ResolveSafePath(
+                                parentDir,
+                                resolver.SanitizeSegment(resolvedStem + "_sprites", "atlas_sprites"));
+                            SafePathGuard.EnsureSafeDirectory(fullOutputRoot, spritesSubDir, allowEqualToRoot: false);
+
+                            var batchOpts = new SpriteAtlasExportOptions
+                            {
+                                ImageFormat = _preset.Format.ImageFormat,
+                                WebpQuality = _preset.Format.WebpQuality,
+                                WebpLossless = _preset.Format.WebpLossless,
+                                ExportImages = true,
+                                ExportManifestJson = false,
+                                ExportCsv = false,
+                                ExportTexturePackerJson = false,
+                                ComputeImageChecksums = true
+                            };
+
+                            var batchResult = SpriteAtlasMetadataExporter.ExportSpriteAtlasBatch(atlas, spritesSubDir, batchOpts, ct: cancellationToken);
+                            exportedImagePaths.AddRange(batchResult.ExportedFilePaths);
+
+                            var byPathId = new Dictionary<long, SpriteMetadataRecord>(batchResult.Manifest.Sprites.Count);
+                            for (int i = 0; i < batchResult.Manifest.Sprites.Count; i++)
+                            {
+                                byPathId.TryAdd(batchResult.Manifest.Sprites[i].PathId, batchResult.Manifest.Sprites[i]);
+                            }
+
+                            string subDirName = Path.GetFileName(spritesSubDir);
+                            for (int i = 0; i < builtDoc.Sprites.Count; i++)
+                            {
+                                var desc = builtDoc.Sprites[i];
+                                if (byPathId.TryGetValue(desc.PathId, out var rec) && !string.IsNullOrEmpty(rec.ExportedImageFile))
+                                {
+                                    desc.ExportedImageFile = $"{subDirName}/{rec.ExportedImageFile}";
+                                    desc.ExportedImageSha256 = rec.ExportedImageSha256;
+                                }
+                            }
+
+                            for (int w = 0; w < batchResult.Warnings.Count; w++)
+                            {
+                                losses.Add(new BatchFormatLoss
+                                {
+                                    Code = "SpriteAtlasSpriteWarning",
+                                    Message = batchResult.Warnings[w],
+                                    Severity = ExportDiagnosticSeverity.Warning
+                                });
                             }
                         }
 
-                        for (int w = 0; w < batchResult.Warnings.Count; w++)
-                        {
-                            losses.Add(new BatchFormatLoss
-                            {
-                                Code = "SpriteAtlasSpriteWarning",
-                                Message = batchResult.Warnings[w],
-                                Severity = ExportDiagnosticSeverity.Warning
-                            });
-                        }
+                        SpriteAtlasStructuredExporter.WriteAtlasJson(stream, builtDoc, indented: true);
                     }
-
-                    using var fs = new FileStream(tempManifestPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024);
-                    SpriteAtlasStructuredExporter.WriteAtlasJson(fs, builtDoc, indented: true);
-                    fs.Flush();
+                    catch
+                    {
+                        for (int i = 0; i < exportedImagePaths.Count; i++)
+                        {
+                            TryDeleteFile(exportedImagePaths[i]);
+                        }
+                        exportedImagePaths.Clear();
+                        throw;
+                    }
                 },
                 writeCompanionsAfterCommit: (finalManifestPath, _, companions) =>
                 {
@@ -1159,40 +2305,32 @@ namespace AssetStudio.BatchExport
                     }
                 },
                 cancellationToken: cancellationToken);
+
+            if (exportedImagePaths.Count > 0 && !string.IsNullOrEmpty(commit.TempPath))
+            {
+                commit.UncommittedSideFiles = exportedImagePaths;
+            }
+            return commit;
         }
 
-        private BatchExportManifestEntry ExportComputeShader(
-            AssetHandle handle,
+        private StagedFileCommit StageComputeShader(
+            CanonicalItemPlan plan,
             ComputeShader computeShader,
-            string sourceKey,
             string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
+            ResolvedExportPath resolved,
             string fullOutputRoot,
             Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter,
             CancellationToken cancellationToken)
         {
             var conversions = new List<string> { "ComputeShader->ReconstructedHlsl(.compute)", "ComputeShader->MetadataJson" };
             var losses = new List<BatchFormatLoss>();
             ComputeShaderInspectionReport? report = null;
 
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                ".compute",
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                conversions,
-                losses,
-                writeToPath: tempPath =>
+            return StageSingleFile(
+                plan.Handle, plan.SourceKey, sourceSha256, plan.BaseName, sliceIndex: null, resolved,
+                fullOutputRoot, previousByKey, dryRun, conversions, losses,
+                writeToStream: stream =>
                 {
                     report = ComputeShaderInspector.TryInspect(computeShader);
                     if (!report.Success)
@@ -1203,7 +2341,7 @@ namespace AssetStudio.BatchExport
                         losses.Add(new BatchFormatLoss
                         {
                             Code = "ComputeShaderParsePartial",
-                            Message = $"ComputeShader '{baseName}' could not be fully parsed ({diagSummary}).",
+                            Message = $"ComputeShader '{plan.BaseName}' could not be fully parsed ({diagSummary}).",
                             Severity = ExportDiagnosticSeverity.Warning
                         });
                     }
@@ -1212,7 +2350,7 @@ namespace AssetStudio.BatchExport
                         losses.Add(new BatchFormatLoss
                         {
                             Code = "ComputeShaderIncludeOnly",
-                            Message = $"ComputeShader '{baseName}' contains zero compiled variants.",
+                            Message = $"ComputeShader '{plan.BaseName}' contains zero compiled variants.",
                             Severity = ExportDiagnosticSeverity.Info
                         });
                     }
@@ -1226,9 +2364,7 @@ namespace AssetStudio.BatchExport
                         });
                     }
 
-                    EnsureParentDirectory(tempPath);
-                    using var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024);
-                    using var sw = new StreamWriter(fs, Utf8NoBom, 64 * 1024) { NewLine = "\n" };
+                    using var sw = new StreamWriter(stream, Utf8NoBom, 64 * 1024, leaveOpen: true) { NewLine = "\n" };
                     ComputeShaderExporter.WriteReconstructedComputeShader(sw, report, ComputeShaderExportOptions.Default, cancellationToken);
                     sw.Flush();
                 },
@@ -1240,8 +2376,8 @@ namespace AssetStudio.BatchExport
                     {
                         schemaVersion = 1,
                         name = effectiveReport.Name,
-                        pathId = handle.PathID,
-                        sourceFile = handle.SerializedFileName ?? string.Empty,
+                        pathId = plan.Handle.PathID,
+                        sourceFile = plan.Handle.SerializedFileName ?? string.Empty,
                         success = effectiveReport.Success,
                         isIncludeOnly = effectiveReport.IsIncludeOnly,
                         variantCount = effectiveReport.Variants.Count,
@@ -1262,73 +2398,42 @@ namespace AssetStudio.BatchExport
                 cancellationToken: cancellationToken);
         }
 
-        private BatchExportManifestEntry ExportTextAsset(
-            AssetHandle handle,
-            TextAsset textAsset,
-            string sourceKey,
-            string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
-            string fullOutputRoot,
-            Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
-            bool dryRun,
-            TextWriter? progressWriter,
-            CancellationToken cancellationToken)
-        {
-            string ext = AssetExportHelper.GetTextAssetExtension(
-                baseName,
-                handle.Container,
-                () => textAsset.m_Script,
-                _preset.Format.RestoreTextAssetExtension);
-            string normalizedBaseName = AssetExportHelper.GetTextAssetBaseName(baseName, ext);
-
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                normalizedBaseName,
-                ext,
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                conversions: new List<string> { $"TextAsset->Raw({ext})" },
-                losses: new List<BatchFormatLoss>(),
-                writeToPath: path =>
-                {
-                    EnsureParentDirectory(path);
-                    AssetExportHelper.WriteBytesExport(path, textAsset.m_Script ?? Array.Empty<byte>());
-                },
-                cancellationToken: cancellationToken);
-        }
-
-        private BatchExportManifestEntry ExportMesh(
-            AssetHandle handle,
+        private StagedFileCommit StageMesh(
+            CanonicalItemPlan plan,
             Mesh mesh,
-            string sourceKey,
             string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
+            ResolvedExportPath resolved,
             string fullOutputRoot,
             Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter,
+            BatchRunContext runContext,
             CancellationToken cancellationToken)
         {
-            mesh.EnsureProcessed();
+            if (plan.Handle.SourceFile != null)
+            {
+                lock (runContext.GetSourceFileLock(plan.Handle.SourceFile))
+                {
+                    mesh.EnsureProcessed();
+                }
+            }
+            else
+            {
+                mesh.EnsureProcessed();
+            }
             if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
             {
-                return CreateSimpleEntry(
-                    handle,
-                    sourceKey,
-                    sourceSha256,
-                    baseName,
-                    string.Empty,
-                    BatchEntryStatus.Skipped,
-                    failureCode: "EmptyGeometry",
-                    failureMessage: $"Mesh '{baseName}' has no vertex data.");
+                return new StagedFileCommit
+                {
+                    Entry = CreateSimpleEntry(
+                        plan.Handle,
+                        plan.SourceKey,
+                        sourceSha256,
+                        plan.BaseName,
+                        string.Empty,
+                        BatchEntryStatus.Skipped,
+                        failureCode: "EmptyGeometry",
+                        failureMessage: $"Mesh '{plan.BaseName}' has no vertex data.")
+                };
             }
 
             bool useInterchangeModel = !string.IsNullOrWhiteSpace(_preset.Format.ModelProfileName)
@@ -1337,19 +2442,19 @@ namespace AssetStudio.BatchExport
             if (useInterchangeModel)
             {
                 var profile = ResolveEffectiveModelProfile();
-                return ExportInterchangeModel(
-                    handle,
-                    () => BuildImportedFromSingleMesh(mesh, baseName),
+                return StageInterchangeModel(
+                    plan.Handle,
+                    () => BuildImportedFromSingleMesh(mesh, plan.BaseName),
                     profile,
-                    sourceKey,
+                    plan.SourceKey,
                     sourceSha256,
-                    baseName,
+                    plan.BaseName,
                     "Mesh",
-                    resolver,
+                    resolved,
                     fullOutputRoot,
                     previousByKey,
                     dryRun,
-                    progressWriter,
+                    runContext,
                     cancellationToken);
             }
 
@@ -1374,18 +2479,9 @@ namespace AssetStudio.BatchExport
                 });
             }
 
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                ".obj",
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
+            return StageSingleFile(
+                plan.Handle, plan.SourceKey, sourceSha256, plan.BaseName, sliceIndex: null, resolved,
+                fullOutputRoot, previousByKey, dryRun,
                 conversions: new List<string> { "Mesh->Obj" },
                 losses: losses,
                 writeToPath: path =>
@@ -1393,72 +2489,23 @@ namespace AssetStudio.BatchExport
                     EnsureParentDirectory(path);
                     if (!AssetExportHelper.ExportMeshToObj(mesh, path))
                     {
-                        throw new SkipExportException("EmptyGeometry", $"Mesh '{baseName}' produced no writable OBJ geometry.");
+                        throw new SkipExportException("EmptyGeometry", $"Mesh '{plan.BaseName}' produced no writable OBJ geometry.");
                     }
                 },
                 cancellationToken: cancellationToken);
         }
 
-        private BatchExportManifestEntry ExportAudioClip(
-            AssetHandle handle,
+        private StagedFileCommit StageAudioClip(
+            CanonicalItemPlan plan,
             AudioClip clip,
-            string sourceKey,
             string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
+            ResolvedExportPath resolved,
             string fullOutputRoot,
             Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter,
             CancellationToken cancellationToken)
         {
-            byte[]? headerOrData;
-            try
-            {
-                if (dryRun)
-                {
-                    var header = new byte[checked((int)Math.Min(28, clip.m_AudioData.Size))];
-                    clip.m_AudioData.ReadSegment(0, header, 0, header.Length);
-                    headerOrData = header;
-                }
-                else
-                {
-                    headerOrData = clip.m_AudioData.GetData();
-                }
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or EndOfStreamException)
-            {
-                string resSrc = clip.m_Source ?? string.Empty;
-                return CreateSimpleEntry(
-                    handle,
-                    sourceKey,
-                    sourceSha256,
-                    baseName,
-                    string.Empty,
-                    BatchEntryStatus.Skipped,
-                    failureCode: string.IsNullOrEmpty(resSrc) ? "EmptyAsset" : "MissingStreamedResource",
-                    failureMessage: string.IsNullOrEmpty(resSrc)
-                        ? $"AudioClip payload could not be read: {ex.Message}"
-                        : $"AudioClip external resource could not be loaded ({resSrc}): {ex.Message}");
-            }
-
-            if (headerOrData == null || headerOrData.Length == 0)
-            {
-                string resSrc = clip.m_Source ?? string.Empty;
-                return CreateSimpleEntry(
-                    handle,
-                    sourceKey,
-                    sourceSha256,
-                    baseName,
-                    string.Empty,
-                    BatchEntryStatus.Skipped,
-                    failureCode: string.IsNullOrEmpty(resSrc) ? "EmptyAsset" : "MissingStreamedResource",
-                    failureMessage: string.IsNullOrEmpty(resSrc)
-                        ? "AudioClip contains no audio payload."
-                        : $"AudioClip external resource could not be loaded: {resSrc}");
-            }
-
-            string ext = AssetExportHelper.GetAudioExportExtension(clip, headerOrData, _preset.Format.AudioExportMode);
+            string ext = plan.Extension;
             var conversions = new List<string> { $"AudioClip({_preset.Format.AudioExportMode})->{ext}" };
             var losses = new List<BatchFormatLoss>();
             if (string.Equals(ext, ".fsb", StringComparison.OrdinalIgnoreCase))
@@ -1471,154 +2518,106 @@ namespace AssetStudio.BatchExport
                 });
             }
 
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                ext,
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                conversions,
-                losses,
-                writeToPath: path =>
-                {
-                    var prepared = AssetExportHelper.PrepareAudioExport(clip, headerOrData, _preset.Format.AudioExportMode,
-                        cancellationToken: cancellationToken);
-                    EnsureParentDirectory(path);
-                    AssetExportHelper.WriteBytesExport(path, prepared.Data);
-                },
-                cancellationToken: cancellationToken);
-        }
-
-        private BatchExportManifestEntry ExportFont(
-            AssetHandle handle,
-            Font font,
-            string sourceKey,
-            string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
-            string fullOutputRoot,
-            Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
-            bool dryRun,
-            TextWriter? progressWriter,
-            CancellationToken cancellationToken)
-        {
-            if (font.m_FontData == null || font.m_FontData.Length == 0)
+            if (plan.AudioCanStreamDirect)
             {
-                return CreateSimpleEntry(
-                    handle,
-                    sourceKey,
-                    sourceSha256,
-                    baseName,
-                    string.Empty,
-                    BatchEntryStatus.Skipped,
-                    failureCode: "EmptyAsset",
-                    failureMessage: "Font has no embedded font data.");
+                return StageSingleFile(
+                    plan.Handle, plan.SourceKey, sourceSha256, plan.BaseName, sliceIndex: null, resolved,
+                    fullOutputRoot, previousByKey, dryRun, conversions, losses,
+                    writeToStream: stream => CopyResourceToStream(clip.m_AudioData, stream, _assetsManager.MemoryBudget, cancellationToken),
+                    cancellationToken: cancellationToken);
             }
 
-            string ext = AssetExportHelper.GetFontExtension(font);
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                ext,
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                conversions: new List<string> { $"Font->Raw({ext})" },
-                losses: new List<BatchFormatLoss>(),
+            return StageSingleFile(
+                plan.Handle, plan.SourceKey, sourceSha256, plan.BaseName, sliceIndex: null, resolved,
+                fullOutputRoot, previousByKey, dryRun, conversions, losses,
                 writeToPath: path =>
                 {
-                    EnsureParentDirectory(path);
-                    AssetExportHelper.WriteBytesExport(path, font.m_FontData);
+                    bool exported;
+                    try
+                    {
+                        exported = AssetExportHelper.ExportAudioClipToFile(
+                            clip,
+                            _ => path,
+                            _preset.Format.AudioExportMode,
+                            dryRun: false,
+                            fileExported: null,
+                            cancellationToken: cancellationToken);
+                    }
+                    catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or EndOfStreamException)
+                    {
+                        string resSrc = clip.m_Source ?? string.Empty;
+                        throw new SkipExportException(
+                            string.IsNullOrEmpty(resSrc) ? "EmptyAsset" : "MissingStreamedResource",
+                            string.IsNullOrEmpty(resSrc)
+                                ? $"AudioClip payload could not be read: {ex.Message}"
+                                : $"AudioClip external resource could not be loaded ({resSrc}): {ex.Message}");
+                    }
+
+                    if (!exported)
+                    {
+                        string resSrc = clip.m_Source ?? string.Empty;
+                        throw new SkipExportException(
+                            string.IsNullOrEmpty(resSrc) ? "EmptyAsset" : "MissingStreamedResource",
+                            string.IsNullOrEmpty(resSrc)
+                                ? "AudioClip contains no audio payload."
+                                : $"AudioClip external resource could not be loaded: {resSrc}");
+                    }
                 },
                 cancellationToken: cancellationToken);
         }
 
-        private BatchExportManifestEntry ExportShader(
-            AssetHandle handle,
-            Shader shader,
-            string sourceKey,
+        private static System.Collections.Specialized.OrderedDictionary? ReadMonoBehaviourData(
+            MonoBehaviour behaviour,
+            AssemblyLoader? loader)
+        {
+            var data = behaviour.ToType();
+            if (data == null && loader != null)
+            {
+                TypeTree? tree;
+                lock (loader)
+                {
+                    tree = behaviour.ConvertToTypeTree(loader);
+                }
+                data = behaviour.ToType(tree);
+            }
+            return data;
+        }
+
+        private StagedFileCommit StageMonoBehaviour(
+            CanonicalItemPlan plan,
+            MonoBehaviour behaviour,
             string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
+            ResolvedExportPath resolved,
             string fullOutputRoot,
             Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter,
+            BatchRunContext runContext,
             CancellationToken cancellationToken)
         {
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                ".shader",
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                conversions: new List<string> { "Shader->ShaderLab(.shader)" },
-                losses: new List<BatchFormatLoss>(),
-                writeToPath: path =>
-                {
-                    EnsureParentDirectory(path);
-                    AssetExportHelper.ExportShaderToFile(shader, path);
-                },
-                cancellationToken: cancellationToken);
-        }
-
-        private BatchExportManifestEntry ExportMonoBehaviour(
-            AssetHandle handle,
-            MonoBehaviour behaviour,
-            string sourceKey,
-            string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
-            string fullOutputRoot,
-            Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
-            bool dryRun,
-            BatchExportRequest request)
-        {
-            CancellationToken cancellationToken = request.CancellationToken;
             cancellationToken.ThrowIfCancellationRequested();
-            TextWriter? progressWriter = request.ProgressWriter;
             if (dryRun)
             {
-                return ExportSingleFile(
-                    handle,
-                    sourceKey,
-                    sourceSha256,
-                    baseName,
-                    ".json",
-                    sliceIndex: null,
-                    resolver,
-                    fullOutputRoot,
-                    previousByKey,
-                    dryRun: true,
-                    progressWriter,
+                return StageSingleFile(
+                    plan.Handle, plan.SourceKey, sourceSha256, plan.BaseName, sliceIndex: null, resolved,
+                    fullOutputRoot, previousByKey, dryRun: true,
                     conversions: new List<string> { "MonoBehaviour->Json" },
                     losses: new List<BatchFormatLoss>(),
-                    writeToPath: _ => { },
+                    writeToStream: static _ => { },
                     cancellationToken: cancellationToken);
             }
 
             var loader = GetAssemblyLoader();
-            var data = behaviour.ToType();
-            if (data == null && loader != null)
+            System.Collections.Specialized.OrderedDictionary? data;
+            if (plan.Handle.SourceFile != null)
             {
-                data = behaviour.ToType(behaviour.ConvertToTypeTree(loader));
+                lock (runContext.GetSourceFileLock(plan.Handle.SourceFile))
+                {
+                    data = ReadMonoBehaviourData(behaviour, loader);
+                }
+            }
+            else
+            {
+                data = ReadMonoBehaviourData(behaviour, loader);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -1626,163 +2625,32 @@ namespace AssetStudio.BatchExport
             {
                 var policy = _assetsManager.MemoryBudget?.Policy ?? MemoryBudgetPolicy.Default;
                 long maxExpansionBytes = policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export);
-                return ExportSingleFile(
-                    handle,
-                    sourceKey,
-                    sourceSha256,
-                    baseName,
-                    ".json",
-                    sliceIndex: null,
-                    resolver,
-                    fullOutputRoot,
-                    previousByKey,
-                    dryRun: false,
-                    progressWriter,
+                return StageSingleFile(
+                    plan.Handle, plan.SourceKey, sourceSha256, plan.BaseName, sliceIndex: null, resolved,
+                    fullOutputRoot, previousByKey, dryRun: false,
                     conversions: new List<string> { "MonoBehaviour->Json" },
                     losses: new List<BatchFormatLoss>(),
-                    writeToPath: path =>
-                    {
-                        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024);
-                        TypeTreeJsonWriter.Write(stream, data, cancellationToken, maxExpansionBytes);
-                    },
+                    writeToStream: stream => TypeTreeJsonWriter.Write(stream, data, cancellationToken, maxExpansionBytes),
                     cancellationToken: cancellationToken);
             }
 
-            return CreateSimpleEntry(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                string.Empty,
-                BatchEntryStatus.Skipped,
-                failureCode: loader == null ? "MissingAssembly" : "MissingTypeTree",
-                failureMessage: loader == null
-                    ? "MonoBehaviour has no TypeTree and no assemblies directory was configured."
-                    : "MonoBehaviour has no TypeTree and its script was not found in the configured assemblies.");
-        }
-
-        private BatchExportManifestEntry ExportVideoClip(
-            AssetHandle handle,
-            VideoClip video,
-            string sourceKey,
-            string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
-            string fullOutputRoot,
-            Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
-            bool dryRun,
-            TextWriter? progressWriter,
-            CancellationToken cancellationToken)
-        {
-            if (video.m_ExternalResources.m_Size <= 0)
+            return new StagedFileCommit
             {
-                string extSrc = video.m_ExternalResources?.m_Source ?? string.Empty;
-                return CreateSimpleEntry(
-                    handle,
-                    sourceKey,
+                Entry = CreateSimpleEntry(
+                    plan.Handle,
+                    plan.SourceKey,
                     sourceSha256,
-                    baseName,
+                    plan.BaseName,
                     string.Empty,
                     BatchEntryStatus.Skipped,
-                    failureCode: "MissingStreamedResource",
-                    failureMessage: string.IsNullOrEmpty(extSrc)
-                        ? "VideoClip has no embedded or streamed media data."
-                        : $"VideoClip external resource is empty or missing: {extSrc}");
-            }
-
-            string ext = AssetExportHelper.SanitizeExtension(Path.GetExtension(video.m_OriginalPath), ".mp4");
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                ext,
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                conversions: new List<string> { $"VideoClip->Raw({ext})" },
-                losses: new List<BatchFormatLoss>(),
-                writeToPath: path =>
-                {
-                    EnsureParentDirectory(path);
-                    video.m_VideoData.WriteData(path);
-                },
-                cancellationToken: cancellationToken);
+                    failureCode: loader == null ? "MissingAssembly" : "MissingTypeTree",
+                    failureMessage: loader == null
+                        ? "MonoBehaviour has no TypeTree and no assemblies directory was configured."
+                        : "MonoBehaviour has no TypeTree and its script was not found in the configured assemblies.")
+            };
         }
 
-        private BatchExportManifestEntry ExportAnimationClip(
-            AssetHandle handle,
-            AnimationClip animationClip,
-            string sourceKey,
-            string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
-            string fullOutputRoot,
-            Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
-            bool dryRun,
-            TextWriter? progressWriter,
-            CancellationToken cancellationToken)
-        {
-            return ExportSingleFile(
-                handle,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                ".anim",
-                sliceIndex: null,
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                conversions: new List<string> { "AnimationClip->UnityYaml(.anim)" },
-                losses: new List<BatchFormatLoss>(),
-                writeToPath: path =>
-                {
-                    EnsureAnimationMaps();
-                    EnsureParentDirectory(path);
-                    if (!AssetExportHelper.ExportAnimationClipToFile(animationClip, path, _bonePathHash!, _morphChannelNames!))
-                    {
-                        throw new InvalidDataException($"Could not export AnimationClip '{baseName}'.");
-                    }
-                },
-                cancellationToken: cancellationToken);
-        }
-
-        private BatchExportManifestEntry ExportAnimator(
-            AssetHandle handle,
-            Animator animator,
-            string sourceKey,
-            string sourceSha256,
-            string baseName,
-            ExportPathResolver resolver,
-            string fullOutputRoot,
-            Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
-            bool dryRun,
-            TextWriter? progressWriter,
-            CancellationToken cancellationToken)
-        {
-            var profile = ResolveEffectiveModelProfile();
-            return ExportInterchangeModel(
-                handle,
-                () => new ModelConverter(animator, _preset.Format.ImageFormat),
-                profile,
-                sourceKey,
-                sourceSha256,
-                baseName,
-                "Animator",
-                resolver,
-                fullOutputRoot,
-                previousByKey,
-                dryRun,
-                progressWriter,
-                cancellationToken);
-        }
-
-        private BatchExportManifestEntry ExportInterchangeModel(
+        private StagedFileCommit StageInterchangeModel(
             AssetHandle handle,
             Func<IImported> buildImported,
             ModelExportProfile profile,
@@ -1790,21 +2658,19 @@ namespace AssetStudio.BatchExport
             string sourceSha256,
             string baseName,
             string sourceKindLabel,
-            ExportPathResolver resolver,
+            ResolvedExportPath resolved,
             string fullOutputRoot,
             Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter,
+            BatchRunContext runContext,
             CancellationToken cancellationToken)
         {
-            string ext = ModelExporter.GetModelFileExtension(profile.Format);
             var conversions = new List<string> { $"{sourceKindLabel}->{profile.Format}({profile.Name})" };
             var losses = new List<BatchFormatLoss>();
 
-            var resolved = resolver.Resolve(handle, baseName, ext);
             if (resolved.SkippedDueToCollision || resolved.FailedDueToCollision)
             {
-                return BuildCollisionEntry(handle, sourceKey, sourceSha256, baseName, null, resolved);
+                return new StagedFileCommit { Entry = BuildCollisionEntry(handle, sourceKey, sourceSha256, baseName, null, resolved) };
             }
 
             if (TryVerifyResumableEntry(
@@ -1818,19 +2684,17 @@ namespace AssetStudio.BatchExport
                     out var validPrevious,
                     cancellationToken))
             {
-                progressWriter?.WriteLine($"[resume-skip] {handle.Type} {handle.PathID} -> {resolved.RelativePosixPath}");
-                return BuildResumedEntry(handle, sourceKey, sourceSha256, baseName, null, resolved, validPrevious);
+                return new StagedFileCommit { Entry = BuildResumedEntry(handle, sourceKey, sourceSha256, baseName, null, resolved, validPrevious) };
             }
 
             if (dryRun)
             {
-                progressWriter?.WriteLine($"[dry-run] {handle.Type} {handle.PathID} -> {resolved.RelativePosixPath}");
-                return BuildPlannedEntry(handle, sourceKey, sourceSha256, baseName, null, resolved, conversions, losses);
+                return new StagedFileCommit { Entry = BuildPlannedEntry(handle, sourceKey, sourceSha256, baseName, null, resolved, conversions, losses) };
             }
 
             if (TryHandleExistingOverwritePolicy(handle, sourceKey, sourceSha256, baseName, null, resolved, out var existingEntry, cancellationToken))
             {
-                return existingEntry!;
+                return new StagedFileCommit { Entry = existingEntry! };
             }
 
             EnsureParentDirectory(resolved.FullPath);
@@ -1842,7 +2706,11 @@ namespace AssetStudio.BatchExport
             try
             {
                 string stagedModelPath = Path.Combine(stagingDir, finalFileName);
-                var imported = buildImported();
+                IImported imported;
+                using (ModelConverter.PushSharedCache(runContext.SharedCache))
+                {
+                    imported = buildImported();
+                }
                 cancellationToken.ThrowIfCancellationRequested();
 
                 var report = ModelInterchangeExporter.Export(imported, stagedModelPath, profile);
@@ -1868,27 +2736,59 @@ namespace AssetStudio.BatchExport
                     ? BuildModelValidationInfo(report)
                     : null;
 
-                string primarySha256 = BatchExportManifest.ComputeFileSha256(stagedModelPath, cancellationToken);
-                long primaryBytes = new FileInfo(stagedModelPath).Length;
-
-                // Commit primary file and any sibling files (e.g. .bin or textures/ for split .gltf / .usda) atomically.
-                var companions = new List<BatchCompanionArtifact>();
-                File.Move(stagedModelPath, resolved.FullPath, overwrite: true);
-
-                foreach (var stagedSidecar in Directory.EnumerateFiles(stagingDir, "*", SearchOption.AllDirectories))
+                string primarySha256;
+                long primaryBytes;
+                if (!string.IsNullOrEmpty(report.Sha256Hex) && report.OutputBytes >= 0)
                 {
-                    string relFromStage = Path.GetRelativePath(stagingDir, stagedSidecar);
-                    string destPath = SafePathGuard.ResolveSafePath(targetDir, relFromStage, allowMixedSeparators: false, validateNoReparsePointEscape: true);
-                    SafePathGuard.ValidateWritableOutputPath(destPath, fullOutputRoot);
-                    EnsureParentDirectory(destPath, fullOutputRoot);
-                    File.Move(stagedSidecar, destPath, overwrite: true);
-                    companions.Add(BuildCompanionArtifact(fullOutputRoot, destPath, "ModelCompanion", cancellationToken));
+                    primarySha256 = report.Sha256Hex.ToLowerInvariant();
+                    primaryBytes = report.OutputBytes;
+                }
+                else
+                {
+                    primarySha256 = BatchExportManifest.ComputeFileSha256(stagedModelPath, cancellationToken);
+                    primaryBytes = new FileInfo(stagedModelPath).Length;
                 }
 
                 bool validationFailed = validationInfo != null && !validationInfo.IsValid;
                 if (validationFailed && _preset.Execution.FailOnModelValidationError)
                 {
-                    return new BatchExportManifestEntry
+                    return new StagedFileCommit
+                    {
+                        TempPath = stagedModelPath,
+                        FinalPath = resolved.FullPath,
+                        StagingDir = stagingDir,
+                        Entry = new BatchExportManifestEntry
+                        {
+                            SourceKey = sourceKey,
+                            SerializedFileName = handle.SerializedFileName ?? string.Empty,
+                            OriginalPath = handle.OriginalPath ?? string.Empty,
+                            PathId = handle.PathID,
+                            AssetType = handle.Type.ToString(),
+                            AssetName = baseName,
+                            Container = handle.Container ?? string.Empty,
+                            UnityVersion = handle.UnityVersion ?? string.Empty,
+                            SourceByteSize = handle.ByteSize,
+                            SourceSha256 = sourceSha256,
+                            OutputRelativePath = resolved.RelativePosixPath,
+                            Status = BatchEntryStatus.Failed,
+                            Sha256 = primarySha256,
+                            OutputByteSize = primaryBytes,
+                            AppliedConversions = conversions,
+                            FormatLosses = losses,
+                            ModelValidation = validationInfo,
+                            CollisionResolvedFrom = resolved.HadCollision ? resolved.CollisionOriginalRelativePath : null,
+                            FailureCode = "ModelValidationFailed",
+                            FailureMessage = string.Join("; ", validationInfo!.Errors)
+                        }
+                    };
+                }
+
+                return new StagedFileCommit
+                {
+                    TempPath = stagedModelPath,
+                    FinalPath = resolved.FullPath,
+                    StagingDir = stagingDir,
+                    Entry = new BatchExportManifestEntry
                     {
                         SourceKey = sourceKey,
                         SerializedFileName = handle.SerializedFileName ?? string.Empty,
@@ -1901,47 +2801,159 @@ namespace AssetStudio.BatchExport
                         SourceByteSize = handle.ByteSize,
                         SourceSha256 = sourceSha256,
                         OutputRelativePath = resolved.RelativePosixPath,
-                        Status = BatchEntryStatus.Failed,
+                        Status = BatchEntryStatus.Exported,
                         Sha256 = primarySha256,
                         OutputByteSize = primaryBytes,
                         AppliedConversions = conversions,
                         FormatLosses = losses,
                         ModelValidation = validationInfo,
-                        CompanionArtifacts = companions.Count > 0 ? companions : null,
-                        CollisionResolvedFrom = resolved.HadCollision ? resolved.CollisionOriginalRelativePath : null,
-                        FailureCode = "ModelValidationFailed",
-                        FailureMessage = string.Join("; ", validationInfo!.Errors)
-                    };
-                }
-
-                progressWriter?.WriteLine($"Exported: {resolved.RelativePosixPath}");
-
-                return new BatchExportManifestEntry
-                {
-                    SourceKey = sourceKey,
-                    SerializedFileName = handle.SerializedFileName ?? string.Empty,
-                    OriginalPath = handle.OriginalPath ?? string.Empty,
-                    PathId = handle.PathID,
-                    AssetType = handle.Type.ToString(),
-                    AssetName = baseName,
-                    Container = handle.Container ?? string.Empty,
-                    UnityVersion = handle.UnityVersion ?? string.Empty,
-                    SourceByteSize = handle.ByteSize,
-                    SourceSha256 = sourceSha256,
-                    OutputRelativePath = resolved.RelativePosixPath,
-                    Status = BatchEntryStatus.Exported,
-                    Sha256 = primarySha256,
-                    OutputByteSize = primaryBytes,
-                    AppliedConversions = conversions,
-                    FormatLosses = losses,
-                    ModelValidation = validationInfo,
-                    CompanionArtifacts = companions.Count > 0 ? companions : null,
-                    CollisionResolvedFrom = resolved.HadCollision ? resolved.CollisionOriginalRelativePath : null
+                        CollisionResolvedFrom = resolved.HadCollision ? resolved.CollisionOriginalRelativePath : null
+                    }
                 };
             }
-            finally
+            catch
             {
                 TryDeleteDirectory(stagingDir);
+                throw;
+            }
+        }
+
+        private StagedFileCommit StageSingleFile(
+            AssetHandle handle,
+            string sourceKey,
+            string sourceSha256,
+            string baseName,
+            int? sliceIndex,
+            ResolvedExportPath resolved,
+            string fullOutputRoot,
+            Dictionary<(string SourceKey, string OutputRelativePath, int? SliceIndex), BatchExportManifestEntry> previousByKey,
+            bool dryRun,
+            List<string> conversions,
+            List<BatchFormatLoss> losses,
+            Action<Stream>? writeToStream = null,
+            Action<string>? writeToPath = null,
+            Action<string, string, List<BatchCompanionArtifact>>? writeCompanionsAfterCommit = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (resolved.SkippedDueToCollision || resolved.FailedDueToCollision)
+            {
+                return new StagedFileCommit { Entry = BuildCollisionEntry(handle, sourceKey, sourceSha256, baseName, sliceIndex, resolved) };
+            }
+
+            if (TryVerifyResumableEntry(
+                    sourceKey,
+                    sourceSha256,
+                    resolved.RelativePosixPath,
+                    resolved.FullPath,
+                    fullOutputRoot,
+                    sliceIndex,
+                    previousByKey,
+                    out var validPrevious,
+                    cancellationToken))
+            {
+                return new StagedFileCommit { Entry = BuildResumedEntry(handle, sourceKey, sourceSha256, baseName, sliceIndex, resolved, validPrevious) };
+            }
+
+            if (dryRun)
+            {
+                return new StagedFileCommit { Entry = BuildPlannedEntry(handle, sourceKey, sourceSha256, baseName, sliceIndex, resolved, conversions, losses) };
+            }
+
+            if (TryHandleExistingOverwritePolicy(handle, sourceKey, sourceSha256, baseName, sliceIndex, resolved, out var existingEntry, cancellationToken))
+            {
+                return new StagedFileCommit { Entry = existingEntry! };
+            }
+
+            string tempPath = resolved.FullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            string sha256;
+            long byteLength;
+            try
+            {
+                EnsureParentDirectory(resolved.FullPath);
+                if (writeToStream != null)
+                {
+                    using var fs = new FileStream(
+                        tempPath,
+                        FileMode.CreateNew,
+                        FileAccess.Write,
+                        FileShare.None,
+                        64 * 1024,
+                        FileOptions.SequentialScan);
+                    using var hashing = new HashingWriteStream(fs, leaveOpen: true);
+                    writeToStream(hashing);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    hashing.Flush();
+                    fs.Flush();
+                    byteLength = hashing.BytesWritten;
+                    sha256 = hashing.CompleteHashHex();
+                }
+                else
+                {
+                    writeToPath!(tempPath);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    sha256 = BatchExportManifest.ComputeFileSha256(tempPath, cancellationToken);
+                    byteLength = new FileInfo(tempPath).Length;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                return new StagedFileCommit
+                {
+                    TempPath = tempPath,
+                    FinalPath = resolved.FullPath,
+                    WriteCompanionsAfterCommit = writeCompanionsAfterCommit,
+                    Entry = new BatchExportManifestEntry
+                    {
+                        SourceKey = sourceKey,
+                        SerializedFileName = handle.SerializedFileName ?? string.Empty,
+                        OriginalPath = handle.OriginalPath ?? string.Empty,
+                        PathId = handle.PathID,
+                        SliceIndex = sliceIndex,
+                        AssetType = handle.Type.ToString(),
+                        AssetName = baseName,
+                        Container = handle.Container ?? string.Empty,
+                        UnityVersion = handle.UnityVersion ?? string.Empty,
+                        SourceByteSize = handle.ByteSize,
+                        SourceSha256 = sourceSha256,
+                        OutputRelativePath = resolved.RelativePosixPath,
+                        Status = BatchEntryStatus.Exported,
+                        Sha256 = sha256,
+                        OutputByteSize = byteLength,
+                        AppliedConversions = conversions,
+                        FormatLosses = losses,
+                        CollisionResolvedFrom = resolved.HadCollision ? resolved.CollisionOriginalRelativePath : null
+                    }
+                };
+            }
+            catch (SkipExportException skipEx)
+            {
+                TryDeleteFile(tempPath);
+                return new StagedFileCommit
+                {
+                    Entry = new BatchExportManifestEntry
+                    {
+                        SourceKey = sourceKey,
+                        SerializedFileName = handle.SerializedFileName ?? string.Empty,
+                        OriginalPath = handle.OriginalPath ?? string.Empty,
+                        PathId = handle.PathID,
+                        SliceIndex = sliceIndex,
+                        AssetType = handle.Type.ToString(),
+                        AssetName = baseName,
+                        Container = handle.Container ?? string.Empty,
+                        UnityVersion = handle.UnityVersion ?? string.Empty,
+                        SourceByteSize = handle.ByteSize,
+                        SourceSha256 = sourceSha256,
+                        OutputRelativePath = resolved.RelativePosixPath,
+                        Status = BatchEntryStatus.Skipped,
+                        CollisionResolvedFrom = resolved.HadCollision ? resolved.CollisionOriginalRelativePath : null,
+                        FailureCode = skipEx.Code,
+                        FailureMessage = skipEx.Message
+                    }
+                };
+            }
+            catch
+            {
+                TryDeleteFile(tempPath);
+                throw;
             }
         }
 
@@ -2249,128 +3261,6 @@ namespace AssetStudio.BatchExport
             public List<ImportedMorph> MorphList { get; set; } = new();
             public List<ImportedCamera> CameraList { get; set; } = new();
             public List<ImportedLight> LightList { get; set; } = new();
-        }
-
-        private BatchExportManifestEntry ExportSingleFile(
-            AssetHandle handle,
-            string sourceKey,
-            string sourceSha256,
-            string baseName,
-            string extension,
-            int? sliceIndex,
-            ExportPathResolver resolver,
-            string fullOutputRoot,
-            Dictionary<(string SourceKey, string OutputRelativePath, int? SliceIndex), BatchExportManifestEntry> previousByKey,
-            bool dryRun,
-            TextWriter? progressWriter,
-            List<string> conversions,
-            List<BatchFormatLoss> losses,
-            Action<string> writeToPath,
-            Action<string, string, List<BatchCompanionArtifact>>? writeCompanionsAfterCommit = null,
-            CancellationToken cancellationToken = default)
-        {
-            var resolved = resolver.Resolve(handle, baseName, extension);
-
-            if (resolved.SkippedDueToCollision || resolved.FailedDueToCollision)
-            {
-                return BuildCollisionEntry(handle, sourceKey, sourceSha256, baseName, sliceIndex, resolved);
-            }
-
-            // Check resume eligibility BEFORE touching disk.
-            if (TryVerifyResumableEntry(
-                    sourceKey,
-                    sourceSha256,
-                    resolved.RelativePosixPath,
-                    resolved.FullPath,
-                    fullOutputRoot,
-                    sliceIndex,
-                    previousByKey,
-                    out var validPrevious,
-                    cancellationToken))
-            {
-                progressWriter?.WriteLine($"[resume-skip] {handle.Type} {handle.PathID} -> {resolved.RelativePosixPath}");
-                return BuildResumedEntry(handle, sourceKey, sourceSha256, baseName, sliceIndex, resolved, validPrevious);
-            }
-
-            if (dryRun)
-            {
-                progressWriter?.WriteLine($"[dry-run] {handle.Type} {handle.PathID} -> {resolved.RelativePosixPath}");
-                return BuildPlannedEntry(handle, sourceKey, sourceSha256, baseName, sliceIndex, resolved, conversions, losses);
-            }
-
-            if (TryHandleExistingOverwritePolicy(handle, sourceKey, sourceSha256, baseName, sliceIndex, resolved, out var existingEntry, cancellationToken))
-            {
-                return existingEntry!;
-            }
-
-            string tempPath = resolved.FullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            string sha256;
-            long byteLength;
-            var companions = new List<BatchCompanionArtifact>();
-            try
-            {
-                EnsureParentDirectory(resolved.FullPath);
-                writeToPath(tempPath);
-                cancellationToken.ThrowIfCancellationRequested();
-                sha256 = BatchExportManifest.ComputeFileSha256(tempPath, cancellationToken);
-                byteLength = new FileInfo(tempPath).Length;
-                cancellationToken.ThrowIfCancellationRequested();
-                File.Move(tempPath, resolved.FullPath, overwrite: true);
-                writeCompanionsAfterCommit?.Invoke(resolved.FullPath, sha256, companions);
-            }
-            catch (SkipExportException skipEx)
-            {
-                TryDeleteFile(tempPath);
-                return new BatchExportManifestEntry
-                {
-                    SourceKey = sourceKey,
-                    SerializedFileName = handle.SerializedFileName ?? string.Empty,
-                    OriginalPath = handle.OriginalPath ?? string.Empty,
-                    PathId = handle.PathID,
-                    SliceIndex = sliceIndex,
-                    AssetType = handle.Type.ToString(),
-                    AssetName = baseName,
-                    Container = handle.Container ?? string.Empty,
-                    UnityVersion = handle.UnityVersion ?? string.Empty,
-                    SourceByteSize = handle.ByteSize,
-                    SourceSha256 = sourceSha256,
-                    OutputRelativePath = resolved.RelativePosixPath,
-                    Status = BatchEntryStatus.Skipped,
-                    CollisionResolvedFrom = resolved.HadCollision ? resolved.CollisionOriginalRelativePath : null,
-                    FailureCode = skipEx.Code,
-                    FailureMessage = skipEx.Message
-                };
-            }
-            catch
-            {
-                TryDeleteFile(tempPath);
-                throw;
-            }
-
-            progressWriter?.WriteLine($"Exported: {resolved.RelativePosixPath}");
-
-            return new BatchExportManifestEntry
-            {
-                SourceKey = sourceKey,
-                SerializedFileName = handle.SerializedFileName ?? string.Empty,
-                OriginalPath = handle.OriginalPath ?? string.Empty,
-                PathId = handle.PathID,
-                SliceIndex = sliceIndex,
-                AssetType = handle.Type.ToString(),
-                AssetName = baseName,
-                Container = handle.Container ?? string.Empty,
-                UnityVersion = handle.UnityVersion ?? string.Empty,
-                SourceByteSize = handle.ByteSize,
-                SourceSha256 = sourceSha256,
-                OutputRelativePath = resolved.RelativePosixPath,
-                Status = BatchEntryStatus.Exported,
-                Sha256 = sha256,
-                OutputByteSize = byteLength,
-                AppliedConversions = conversions,
-                FormatLosses = losses,
-                CompanionArtifacts = companions.Count > 0 ? companions : null,
-                CollisionResolvedFrom = resolved.HadCollision ? resolved.CollisionOriginalRelativePath : null
-            };
         }
 
         private bool TryHandleExistingOverwritePolicy(
@@ -2859,41 +3749,55 @@ namespace AssetStudio.BatchExport
         {
             if (_assemblyLoader == null && !string.IsNullOrWhiteSpace(_preset.Format.AssembliesDirectory))
             {
-                var loader = new AssemblyLoader();
-                loader.Load(_preset.Format.AssembliesDirectory);
-                _assemblyLoader = loader;
+                lock (_engineInitLock)
+                {
+                    if (_assemblyLoader == null)
+                    {
+                        var loader = new AssemblyLoader();
+                        loader.Load(_preset.Format.AssembliesDirectory);
+                        _assemblyLoader = loader;
+                    }
+                }
             }
 
             return _assemblyLoader;
         }
 
-        private void EnsureAnimationMaps()
+        private void EnsureAnimationMaps(BatchRunContext runContext)
         {
-            if (_bonePathHash != null)
+            if (Volatile.Read(ref _bonePathHash) != null)
             {
                 return;
             }
 
-            var bonePathHash = new Dictionary<uint, string>();
-            var morphChannelNames = new Dictionary<uint, string>();
-
-            var handles = ExportFilterEvaluator.GetAllHandles(_assetsManager)
-                .Where(h => h.Type is ClassIDType.Transform or ClassIDType.RectTransform or ClassIDType.Avatar or ClassIDType.Mesh)
-                .ToList();
-            for (int i = 0; i < handles.Count; i++)
+            lock (_engineInitLock)
             {
-                var obj = handles[i].RealObject ?? _assetsManager.ResolveHandle(handles[i]);
-                if (obj == null)
+                if (_bonePathHash != null)
                 {
-                    continue;
+                    return;
                 }
 
-                AssetExportHelper.CollectBonePathHash(obj, bonePathHash);
-                AssetExportHelper.CollectMorphChannelNames(obj, morphChannelNames);
-            }
+                var bonePathHash = new Dictionary<uint, string>();
+                var morphChannelNames = new Dictionary<uint, string>();
 
-            _bonePathHash = bonePathHash;
-            _morphChannelNames = morphChannelNames;
+                var handles = ExportFilterEvaluator.GetAllHandles(_assetsManager)
+                    .Where(h => h.Type is ClassIDType.Transform or ClassIDType.RectTransform or ClassIDType.Avatar or ClassIDType.Mesh)
+                    .ToList();
+                for (int i = 0; i < handles.Count; i++)
+                {
+                    var obj = ResolveHandleThreadSafe(handles[i], runContext);
+                    if (obj == null)
+                    {
+                        continue;
+                    }
+
+                    AssetExportHelper.CollectBonePathHash(obj, bonePathHash);
+                    AssetExportHelper.CollectMorphChannelNames(obj, morphChannelNames);
+                }
+
+                _morphChannelNames = morphChannelNames;
+                Volatile.Write(ref _bonePathHash, bonePathHash);
+            }
         }
 
         private static BatchExportManifestEntry CreateSimpleEntry(

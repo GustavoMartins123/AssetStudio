@@ -610,7 +610,7 @@ namespace AssetStudio.CLI
                 stderr.WriteLine($"Error: {msg}");
                 if (outputJson)
                 {
-                    stdout.WriteLine(JsonSerializer.Serialize(BuildErrorJsonPayload(preset, missingReport, sw.ElapsedMilliseconds), BatchExportManifest.JsonOptions));
+                    CliStructuredJson.WriteJsonLine(stdout, BuildErrorJsonPayload(preset, missingReport, sw.ElapsedMilliseconds), BatchExportManifest.JsonOptions);
                 }
                 return CliRunner.ExitRuntimeError;
             }
@@ -686,7 +686,7 @@ namespace AssetStudio.CLI
                         summary = result.Manifest.Summary,
                         entries = result.Manifest.Entries
                     };
-                    stdout.WriteLine(JsonSerializer.Serialize(payload, BatchExportManifest.JsonOptions));
+                    CliStructuredJson.WriteJsonLine(stdout, payload, BatchExportManifest.JsonOptions);
                 }
                 else
                 {
@@ -717,7 +717,7 @@ namespace AssetStudio.CLI
                 stderr.WriteLine("Batch export cancelled.");
                 if (outputJson)
                 {
-                    stdout.WriteLine(JsonSerializer.Serialize(BuildErrorJsonPayload(preset, cancelledReport, sw.ElapsedMilliseconds), BatchExportManifest.JsonOptions));
+                    CliStructuredJson.WriteJsonLine(stdout, BuildErrorJsonPayload(preset, cancelledReport, sw.ElapsedMilliseconds), BatchExportManifest.JsonOptions);
                 }
                 return CliRunner.ExitCancelled;
             }
@@ -736,7 +736,7 @@ namespace AssetStudio.CLI
                 stderr.WriteLine($"Error running batch-export on '{targetPath}': {ex.Message}");
                 if (outputJson)
                 {
-                    stdout.WriteLine(JsonSerializer.Serialize(BuildErrorJsonPayload(preset, failReport, sw.ElapsedMilliseconds), BatchExportManifest.JsonOptions));
+                    CliStructuredJson.WriteJsonLine(stdout, BuildErrorJsonPayload(preset, failReport, sw.ElapsedMilliseconds), BatchExportManifest.JsonOptions);
                 }
                 return CliRunner.ExitRuntimeError;
             }
@@ -912,7 +912,7 @@ namespace AssetStudio.CLI
                         filePath = p.FilePath
                     }).ToArray()
                 };
-                stdout.WriteLine(JsonSerializer.Serialize(payload, BatchExportManifest.JsonOptions));
+                CliStructuredJson.WriteJsonLine(stdout, payload, BatchExportManifest.JsonOptions);
             }
             else
             {

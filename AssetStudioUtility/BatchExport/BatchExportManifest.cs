@@ -177,6 +177,18 @@ namespace AssetStudio.BatchExport
             string fullPath = Path.GetFullPath(filePath);
             if (!File.Exists(fullPath))
             {
+                if (BatchExportManifestJournal.TryReadHeader(fullPath, out int schemaVersion, out string optionsFingerprint))
+                {
+                    var recovered = new BatchExportManifest
+                    {
+                        SchemaVersion = schemaVersion,
+                        OptionsFingerprint = optionsFingerprint
+                    };
+                    return BatchExportManifestJournal.TryReplayInto(fullPath, recovered) > 0
+                        ? recovered
+                        : null;
+                }
+
                 return null;
             }
 
@@ -188,6 +200,7 @@ namespace AssetStudio.BatchExport
                 {
                     return null;
                 }
+                BatchExportManifestJournal.TryReplayInto(fullPath, manifest);
                 return manifest;
             }
             catch

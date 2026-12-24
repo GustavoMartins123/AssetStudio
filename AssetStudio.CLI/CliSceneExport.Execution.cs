@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using AssetStudio.BatchExport;
 
 namespace AssetStudio.CLI
 {
@@ -415,9 +416,27 @@ namespace AssetStudio.CLI
                     TextureResolver = resolverContext.ResolveTexture,
                     ObjectResolver = resolverContext.ResolveObject,
                     MaxTextureExportParallelism = useFullSceneTextureStreaming
-                        ? ComputeFullSceneTextureExportParallelism(Environment.ProcessorCount)
+                        ? ComputeAdaptiveTextureExportParallelism(
+                            request.InputPath,
+                            projectDir,
+                            scene.Roots[0].assetsFile?.assetsManager?.MemoryBudget)
                         : null,
                 };
+            }
+
+            private static int ComputeAdaptiveTextureExportParallelism(
+                string inputPath,
+                string outputDirectory,
+                MemoryBudgetTracker? memoryBudget)
+            {
+                int cpuCap = ComputeFullSceneTextureExportParallelism(Environment.ProcessorCount);
+                PipelineStageConcurrency plan = AdaptivePipelineConcurrency.Calculate(
+                    inputPath,
+                    outputDirectory,
+                    estimatedBytesPerItem: 4L * 1024 * 1024,
+                    maxDegreeOfParallelism: cpuCap,
+                    memoryBudget: memoryBudget);
+                return plan.OutputStorageKind == StorageMediaKind.Hdd ? plan.Write : plan.DecodeAndConvert;
             }
 
             private UnityProjectExportResult ExportUnityHierarchy(PreparedScene scene,

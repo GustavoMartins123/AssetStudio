@@ -220,8 +220,6 @@ namespace AssetStudio
     /// </summary>
     public sealed class ExportReport : IExportReportSummary
     {
-        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-
         public static readonly JsonSerializerOptions JsonOptions = new()
         {
             WriteIndented = true,
@@ -298,7 +296,11 @@ namespace AssetStudio
             var tmpPath = fullPath + ".tmp." + Guid.NewGuid().ToString("N");
             try
             {
-                File.WriteAllText(tmpPath, ToJson(), Utf8NoBom);
+                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
+                {
+                    JsonSerializer.Serialize(fs, this, JsonOptions);
+                    fs.Flush();
+                }
                 File.Move(tmpPath, fullPath, overwrite: true);
             }
             catch

@@ -1,3 +1,4 @@
+using AssetStudio.BatchExport;
 using AssetStudio.Editing;
 using AssetStudio.Models;
 using SkiaSharp;
@@ -6,9 +7,12 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace AssetStudio.CLI
 {
@@ -373,7 +377,7 @@ namespace AssetStudio.CLI
                             coveragePercent = scanResult.CoveragePercent,
                             files = rows
                         };
-                        stdout.WriteLine(JsonSerializer.Serialize(payload, JsonIndentedOptions));
+                        CliStructuredJson.WriteJsonLine(stdout, payload, JsonIndentedOptions);
                         break;
                     case OutputFormat.Jsonl:
                         using (var jsonlWriter = new CliNdjsonWriter(stdout, JsonCompactOptions, leaveOpen: true))
@@ -683,7 +687,7 @@ namespace AssetStudio.CLI
                         }
                         break;
                     case OutputFormat.Json:
-                        stdout.WriteLine(JsonSerializer.Serialize(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, count = rows.Count, assets = rows }, JsonIndentedOptions));
+                        CliStructuredJson.WriteJsonLine(stdout, new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, count = rows.Count, assets = rows }, JsonIndentedOptions);
                         break;
                     case OutputFormat.Csv:
                         stdout.WriteLine("pathId,type,classId,name,container,sourceFile,byteSize,unityVersion,originalPath,fullSize");
@@ -851,7 +855,7 @@ namespace AssetStudio.CLI
                         hasTypeTree,
                         typeTreeDump
                     };
-                    stdout.WriteLine(JsonSerializer.Serialize(payload, JsonIndentedOptions));
+                    CliStructuredJson.WriteJsonLine(stdout, payload, JsonIndentedOptions);
                 }
                 else
                 {
@@ -1089,7 +1093,7 @@ namespace AssetStudio.CLI
                     }
                     if (structuredJsonStdout)
                     {
-                        stdout.WriteLine(missingReport.ToJson());
+                        CliStructuredJson.WriteJsonLine(stdout, missingReport, ExportReport.JsonOptions);
                     }
                 }
                 return ExitRuntimeError;
@@ -1104,6 +1108,7 @@ namespace AssetStudio.CLI
             int partialCount = 0;
             int failedCount = 0;
             int remainingCount = 1;
+            var sync = new object();
 
             try
             {
@@ -1129,6 +1134,7 @@ namespace AssetStudio.CLI
                 var modelHierarchy = modelHandles.Length == 0
                     ? null
                     : ContextualModelExport.PrepareHierarchy(assetsManager, modelHandles, cancellationToken);
+                var currentItemExported = new AsyncLocal<StrongBox<bool>?>();
                 using var context = new ExportConversionContext(assetsManager)
                 {
                     CancellationToken = cancellationToken,
@@ -1137,71 +1143,119 @@ namespace AssetStudio.CLI
                     OverwriteExistingFiles = true,
                     FileExported = (item, path) =>
                     {
-                        exportedCount++;
+                        Interlocked.Increment(ref exportedCount);
+                        if (currentItemExported.Value != null)
+                        {
+                            currentItemExported.Value.Value = true;
+                        }
                         if (!structuredJsonStdout)
                         {
-                            stdout.WriteLine(dryRun
-                                ? $"[dry-run] {item.TypeString} {item.PathID} -> {path}"
-                                : $"Exported: {path}");
+                            lock (sync)
+                            {
+                                stdout.WriteLine(dryRun
+                                    ? $"[dry-run] {item.TypeString} {item.PathID} -> {path}"
+                                    : $"Exported: {path}");
+                            }
                         }
                     }
                 };
                 using var exporter = new CliAssetExporter(assembliesDir, stderr, diagnostics, missingDependencies);
 
                 int processedItems = 0;
-                foreach (var item in items)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    int exportedBefore = exportedCount;
-                    var handle = item.Handle!;
-                    Object? asset = null;
-                    try
+                ExportCliItemsWithBoundedPipeline(
+                    targetPath,
+                    fullOutputRoot,
+                    assetsManager,
+                    items,
+                    options,
+                    context,
+                    modelHierarchy,
+                    exporter,
+                    dryRun,
+                    sync,
+                    cancellationToken,
+                    item =>
                     {
-                        asset = AssetExportService.ShouldSkipConvertedAsset(item) ? null : item.Asset;
-                        var exportPath = AssetExportService.GetExportDirectory(fullOutputRoot, item, options.AssetGrouping);
-                        bool converted = asset != null && (ContextualModelExport.CanExport(item.Type)
-                            ? ContextualModelExport.Export(item, exportPath, context, options, hierarchy: modelHierarchy,
-                                gltfStats: stats =>
-                                {
-                                    foreach (var diagnostic in stats.MaterialDiagnostics.Where(diagnostic => diagnostic.HasApproximations))
+                        var exportedFlag = new StrongBox<bool>(false);
+                        currentItemExported.Value = exportedFlag;
+                        var handle = item.Handle!;
+                        Object? asset = null;
+                        try
+                        {
+                            asset = AssetExportService.ShouldSkipConvertedAsset(item) ? null : item.Asset;
+                            var exportPath = AssetExportService.GetExportDirectory(fullOutputRoot, item, options.AssetGrouping);
+                            bool converted;
+                            if (asset != null && ContextualModelExport.CanExport(item.Type))
+                            {
+                                converted = ContextualModelExport.Export(
+                                    item,
+                                    exportPath,
+                                    context,
+                                    options,
+                                    hierarchy: modelHierarchy,
+                                    gltfStats: stats =>
                                     {
-                                        diagnostics.Add(diagnostic.ToExportDiagnostic(handle.SerializedFileName, item.PathID));
-                                    }
-                                })
-                            : AssetExportService.ExportStandardConvertedAsset(
-                                item, exportPath, context, options, exporter.GetAssemblyLoader(item, dryRun)));
-                        if (!converted)
-                        {
-                            exporter.RecordSkipped(item, asset);
-                            skippedCount++;
+                                        lock (sync)
+                                        {
+                                            foreach (var diagnostic in stats.MaterialDiagnostics.Where(diagnostic => diagnostic.HasApproximations))
+                                            {
+                                                diagnostics.Add(diagnostic.ToExportDiagnostic(handle.SerializedFileName, item.PathID));
+                                            }
+                                        }
+                                    });
+                            }
+                            else if (asset != null)
+                            {
+                                AssemblyLoader? loader;
+                                lock (sync)
+                                {
+                                    loader = exporter.GetAssemblyLoader(item, dryRun);
+                                }
+                                converted = AssetExportService.ExportStandardConvertedAsset(item, exportPath, context, options, loader);
+                            }
+                            else
+                            {
+                                converted = false;
+                            }
+
+                            if (!converted)
+                            {
+                                lock (sync)
+                                {
+                                    exporter.RecordSkipped(item, asset);
+                                }
+                                Interlocked.Increment(ref skippedCount);
+                            }
                         }
-                    }
-                    catch (Exception ex) when (asset is AudioClip && ex is (FileNotFoundException or DirectoryNotFoundException or EndOfStreamException))
-                    {
-                        exporter.RecordSkipped(item, asset, ex);
-                        skippedCount++;
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        RecordFailure(handle, item.Name, ex, exportedCount > exportedBefore);
-                    }
-                    finally
-                    {
-                        if (asset is Mesh exportedMesh)
+                        catch (Exception ex) when (asset is AudioClip && ex is (FileNotFoundException or DirectoryNotFoundException or EndOfStreamException))
                         {
-                            exportedMesh.ReleaseProcessedData();
+                            lock (sync)
+                            {
+                                exporter.RecordSkipped(item, asset, ex);
+                            }
+                            Interlocked.Increment(ref skippedCount);
                         }
-                        LazyAssetResolutionService.UnloadAsset(handle);
-                        item.ClearAsset();
-                        processedItems++;
-                        if ((processedItems & 7) == 0)
+                        catch (Exception ex) when (ex is not OperationCanceledException)
                         {
-                            SkiaSharp.SKGraphics.PurgeAllCaches();
-                            assetsManager.LruCache.EvictToBudget();
+                            RecordFailure(handle, item.Name, ex, exportedFlag.Value);
                         }
-                    }
-                    remainingCount--;
-                }
+                        finally
+                        {
+                            currentItemExported.Value = null;
+                            if (asset is Mesh exportedMesh)
+                            {
+                                exportedMesh.ReleaseProcessedData();
+                            }
+                            LazyAssetResolutionService.UnloadAsset(handle);
+                            item.ClearAsset();
+                            Interlocked.Decrement(ref remainingCount);
+                            if ((Interlocked.Increment(ref processedItems) & 7) == 0)
+                            {
+                                SkiaSharp.SKGraphics.PurgeAllCaches();
+                                assetsManager.LruCache.EvictToBudget();
+                            }
+                        }
+                    });
                 SkiaSharp.SKGraphics.PurgeAllCaches();
 
                 sw.Stop();
@@ -1219,7 +1273,7 @@ namespace AssetStudio.CLI
                     }
                     if (structuredJsonStdout)
                     {
-                        stdout.WriteLine(report.ToJson());
+                        CliStructuredJson.WriteJsonLine(stdout, report, ExportReport.JsonOptions);
                     }
                 }
 
@@ -1239,7 +1293,7 @@ namespace AssetStudio.CLI
                 return FinalizeCancelledExport(
                     sw, targetPath, fullOutputRoot, dryRun, requestedTypes, options,
                     assembliesDir, reportPath, structuredJsonStdout, exportedCount, skippedCount, partialCount,
-                    failedCount, Math.Max(1, remainingCount),
+                    failedCount, Math.Max(1, Volatile.Read(ref remainingCount)),
                     missingDependencies.OrderBy(s => s, StringComparer.Ordinal).ToList(), diagnostics, stdout, stderr);
             }
             catch (Exception ex)
@@ -1267,7 +1321,7 @@ namespace AssetStudio.CLI
                     }
                     if (structuredJsonStdout)
                     {
-                        stdout.WriteLine(failReport.ToJson());
+                        CliStructuredJson.WriteJsonLine(stdout, failReport, ExportReport.JsonOptions);
                     }
                 }
                 return ExitRuntimeError;
@@ -1275,28 +1329,266 @@ namespace AssetStudio.CLI
 
             void RecordFailure(AssetHandle handle, string assetName, Exception error, bool partial, string code = "ExportError")
             {
-                if (partial)
+                lock (sync)
                 {
-                    partialCount++;
+                    if (partial)
+                    {
+                        partialCount++;
+                    }
+                    else
+                    {
+                        failedCount++;
+                    }
+
+                    stderr.WriteLine($"Failed: {handle.TypeString} {handle.PathID} ({assetName}): {error.Message}");
+                    diagnostics.Add(new ExportDiagnostic
+                    {
+                        Severity = ExportDiagnosticSeverity.Error,
+                        Outcome = partial ? ExportItemOutcome.Partial : ExportItemOutcome.Failed,
+                        Code = code,
+                        AssetName = assetName,
+                        AssetType = handle.TypeString,
+                        SourceFile = handle.SerializedFileName,
+                        PathId = handle.PathID,
+                        Message = error.Message
+                    });
                 }
-                else
+            }
+        }
+
+        private static void ExportCliItemsWithBoundedPipeline(
+            string targetPath,
+            string fullOutputRoot,
+            AssetsManager assetsManager,
+            List<AssetItem> items,
+            ExportOptionsState options,
+            ExportConversionContext context,
+            ContextualModelExport.Hierarchy? modelHierarchy,
+            CliAssetExporter exporter,
+            bool dryRun,
+            object sync,
+            CancellationToken cancellationToken,
+            Action<AssetItem> exportSingle)
+        {
+            _ = exporter;
+            _ = dryRun;
+            if (items.Count <= 1)
+            {
+                for (int i = 0; i < items.Count; i++)
                 {
-                    failedCount++;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    exportSingle(items[i]);
+                }
+                return;
+            }
+
+            var phases = AssetExportService.BuildBatchExecutionPhases(items, ExportMode.Convert);
+            var basePlan = AdaptivePipelineConcurrency.Calculate(
+                targetPath,
+                fullOutputRoot,
+                estimatedBytesPerItem: 4L * 1024 * 1024,
+                maxDegreeOfParallelism: AssetExportService.GetExportThreadCount(0),
+                memoryBudget: assetsManager.MemoryBudget);
+
+            for (int phaseIndex = 0; phaseIndex < phases.Count; phaseIndex++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var phaseItems = phases[phaseIndex];
+                if (phaseItems.Count == 0)
+                {
+                    continue;
                 }
 
-                stderr.WriteLine($"Failed: {handle.TypeString} {handle.PathID} ({assetName}): {error.Message}");
-                diagnostics.Add(new ExportDiagnostic
+                var groups = BuildCliCollisionSafeGroups(phaseItems, fullOutputRoot, options.AssetGrouping, modelHierarchy);
+                var lightGroups = new List<List<AssetItem>>();
+                var imageGroups = new List<List<AssetItem>>();
+                var heavyGroups = new List<List<AssetItem>>();
+                for (int g = 0; g < groups.Count; g++)
                 {
-                    Severity = ExportDiagnosticSeverity.Error,
-                    Outcome = partial ? ExportItemOutcome.Partial : ExportItemOutcome.Failed,
-                    Code = code,
-                    AssetName = assetName,
-                    AssetType = handle.TypeString,
-                    SourceFile = handle.SerializedFileName,
-                    PathId = handle.PathID,
-                    Message = error.Message
-                });
+                    int kind = ClassifyCliGroup(groups[g], options);
+                    if (kind == 1)
+                    {
+                        heavyGroups.Add(groups[g]);
+                    }
+                    else if (kind == 2)
+                    {
+                        imageGroups.Add(groups[g]);
+                    }
+                    else
+                    {
+                        lightGroups.Add(groups[g]);
+                    }
+                }
+
+                RunCliBucket(lightGroups, basePlan, basePlan.DecodeAndConvert);
+                RunCliBucket(imageGroups, basePlan, Math.Min(basePlan.DecodeAndConvert, ExportConversionContext.ImageDecodeConcurrency));
+                RunCliBucket(heavyGroups, basePlan, Math.Min(basePlan.DecodeAndConvert, ExportConversionContext.HeavyDecodeConcurrency));
             }
+
+            void RunCliBucket(List<List<AssetItem>> bucket, PipelineStageConcurrency plan, int maxDecode)
+            {
+                if (bucket.Count == 0)
+                {
+                    return;
+                }
+
+                var ordered = AdaptivePipelineConcurrency.OrderBySourceLocality(
+                    bucket,
+                    static group => group[0].Handle?.SourceFile ?? group[0].SourceFile,
+                    static group => group[0].Handle?.ByteStart ?? 0L);
+
+                int clampedDecode = Math.Max(1, Math.Min(maxDecode, ordered.Count));
+                int clampedWrite = Math.Max(1, Math.Min(plan.Write, clampedDecode));
+                var bucketPlan = plan with
+                {
+                    DecodeAndConvert = clampedDecode,
+                    Write = clampedWrite,
+                    BoundedQueueCapacity = Math.Max(2, clampedWrite * 2)
+                };
+
+                BoundedStagedPipeline.RunAsync<LocalityOrderedItem<List<AssetItem>>, List<AssetItem>, bool>(
+                    ordered,
+                    bucketPlan,
+                    prepareStage: static (entry, _, ct) =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        return ValueTask.FromResult(entry.Item);
+                    },
+                    estimatePendingBytes: static group =>
+                    {
+                        long total = 0;
+                        for (int i = 0; i < group.Count; i++)
+                        {
+                            total += Math.Max(1024L, group[i].Handle?.ByteSize ?? group[i].Size);
+                        }
+                        return total;
+                    },
+                    writeStage: (group, ct) =>
+                    {
+                        for (int i = 0; i < group.Count; i++)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            exportSingle(group[i]);
+                        }
+                        return ValueTask.FromResult(true);
+                    },
+                    onError: (_, _, ex) =>
+                    {
+                        if (ex is OperationCanceledException && cancellationToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        ExceptionDispatchInfo.Capture(ex).Throw();
+                    },
+                    cancellationToken: cancellationToken,
+                    preserveFinalizationOrder: false).GetAwaiter().GetResult();
+            }
+        }
+
+        private static List<List<AssetItem>> BuildCliCollisionSafeGroups(
+            IReadOnlyList<AssetItem> items,
+            string outputRoot,
+            AssetGroupOption grouping,
+            ContextualModelExport.Hierarchy? modelHierarchy)
+        {
+            _ = modelHierarchy;
+            var result = new List<List<AssetItem>>();
+            var byDirectory = items.GroupBy(
+                item => Path.GetFullPath(AssetExportService.GetExportDirectory(outputRoot, item, grouping)),
+                ExportConversionContext.OutputPathComparer);
+
+            foreach (var dirGroup in byDirectory)
+            {
+                var dirItems = dirGroup.ToList();
+                if (dirItems.Count == 1)
+                {
+                    result.Add(dirItems);
+                    continue;
+                }
+
+                bool hasTextAssets = dirItems.Any(static i => i.Type == ClassIDType.TextAsset);
+                var parents = Enumerable.Range(0, dirItems.Count).ToArray();
+                var owners = new Dictionary<string, int>(ExportConversionContext.OutputPathComparer);
+                int firstModelIndex = -1;
+
+                for (int i = 0; i < dirItems.Count; i++)
+                {
+                    var item = dirItems[i];
+                    if (ContextualModelExport.CanExport(item.Type))
+                    {
+                        if (firstModelIndex < 0)
+                        {
+                            firstModelIndex = i;
+                        }
+                        else
+                        {
+                            parents[Find(i)] = Find(firstModelIndex);
+                        }
+                        continue;
+                    }
+
+                    var name = AssetExportService.FixFileName(item.Name);
+                    int dotIdx = name.IndexOf('.', 1);
+                    string stem = hasTextAssets && dotIdx > 0 ? AssetExportService.FixFileName(name[..dotIdx]) : name;
+                    Link(owners, $"{item.TypeString}\0{stem}", i);
+                }
+
+                var buckets = new Dictionary<int, List<AssetItem>>();
+                for (int i = 0; i < dirItems.Count; i++)
+                {
+                    int root = Find(i);
+                    if (!buckets.TryGetValue(root, out var list))
+                    {
+                        list = new List<AssetItem>();
+                        buckets[root] = list;
+                        result.Add(list);
+                    }
+                    list.Add(dirItems[i]);
+                }
+
+                void Link(Dictionary<string, int> map, string key, int idx)
+                {
+                    if (map.TryGetValue(key, out int existing))
+                    {
+                        parents[Find(idx)] = Find(existing);
+                    }
+                    else
+                    {
+                        map[key] = idx;
+                    }
+                }
+
+                int Find(int idx)
+                {
+                    while (parents[idx] != idx)
+                    {
+                        parents[idx] = parents[parents[idx]];
+                        idx = parents[idx];
+                    }
+                    return idx;
+                }
+            }
+
+            return result;
+        }
+
+        private static int ClassifyCliGroup(List<AssetItem> group, ExportOptionsState exportOptions)
+        {
+            int result = 0;
+            for (int i = 0; i < group.Count; i++)
+            {
+                var type = group[i].Type;
+                if (type is ClassIDType.Mesh or ClassIDType.Animator or ClassIDType.Avatar)
+                {
+                    return 1;
+                }
+                if ((type == ClassIDType.AudioClip && exportOptions.ConvertAudio)
+                    || (type is ClassIDType.Texture2D or ClassIDType.Sprite or ClassIDType.Texture2DArray or ClassIDType.Cubemap && exportOptions.ConvertTexture))
+                {
+                    result = 2;
+                }
+            }
+            return result;
         }
 
         private static int MapOutcomeToExitCode(ExportOutcomeStatus status) => status switch
@@ -1352,7 +1644,7 @@ namespace AssetStudio.CLI
 
             if (structuredJsonStdout)
             {
-                stdout.WriteLine(report.ToJson());
+                CliStructuredJson.WriteJsonLine(stdout, report, ExportReport.JsonOptions);
             }
 
             stderr.WriteLine(report.FormatSummaryLine());

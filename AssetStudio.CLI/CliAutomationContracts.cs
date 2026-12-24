@@ -55,6 +55,140 @@ namespace AssetStudio.CLI
         public static string SerializeIndented<T>(T value) => JsonSerializer.Serialize(value, Indented);
 
         public static string SerializeCompact<T>(T value) => JsonSerializer.Serialize(value, Compact);
+
+        public static void WriteJsonLine<T>(TextWriter writer, T value, JsonSerializerOptions options)
+        {
+            ArgumentNullException.ThrowIfNull(writer);
+            ArgumentNullException.ThrowIfNull(options);
+
+            if (writer is StreamWriter streamWriter
+                && streamWriter.Encoding.CodePage == Encoding.UTF8.CodePage
+                && streamWriter.BaseStream.CanWrite)
+            {
+                streamWriter.Flush();
+                JsonSerializer.Serialize(streamWriter.BaseStream, value, options);
+                streamWriter.BaseStream.WriteByte((byte)'\n');
+                streamWriter.BaseStream.Flush();
+                return;
+            }
+
+            using var buffer = new PooledJsonBufferStream();
+            JsonSerializer.Serialize(buffer, value, options);
+            buffer.WriteTo(writer);
+            writer.WriteLine();
+        }
+
+        private sealed class PooledJsonBufferStream : Stream
+        {
+            private readonly List<byte[]> _chunks = new();
+            private byte[]? _current;
+            private int _currentPos;
+            private long _length;
+            private bool _disposed;
+            private const int ChunkSize = 64 * 1024;
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => _length;
+            public override long Position { get => _length; set => throw new NotSupportedException(); }
+
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                ValidateBufferArguments(buffer, offset, count);
+                Write(buffer.AsSpan(offset, count));
+            }
+
+            public override void Write(ReadOnlySpan<byte> buffer)
+            {
+                while (!buffer.IsEmpty)
+                {
+                    if (_current == null || _currentPos == _current.Length)
+                    {
+                        _current = ArrayPool<byte>.Shared.Rent(Math.Max(ChunkSize, Math.Min(buffer.Length, 1024 * 1024)));
+                        _chunks.Add(_current);
+                        _currentPos = 0;
+                    }
+
+                    int copy = Math.Min(buffer.Length, _current.Length - _currentPos);
+                    buffer[..copy].CopyTo(_current.AsSpan(_currentPos, copy));
+                    _currentPos += copy;
+                    _length += copy;
+                    buffer = buffer[copy..];
+                }
+            }
+
+            public void WriteTo(TextWriter writer)
+            {
+                if (_chunks.Count == 0)
+                {
+                    return;
+                }
+
+                Decoder decoder = Encoding.UTF8.GetDecoder();
+                char[] charBuf = ArrayPool<char>.Shared.Rent(ChunkSize);
+                try
+                {
+                    for (int i = 0; i < _chunks.Count; i++)
+                    {
+                        byte[] chunk = _chunks[i];
+                        int byteCount = i == _chunks.Count - 1 ? _currentPos : chunk.Length;
+                        bool flush = i == _chunks.Count - 1;
+                        int offset = 0;
+                        while (offset < byteCount || flush)
+                        {
+                            decoder.Convert(
+                                chunk,
+                                offset,
+                                byteCount - offset,
+                                charBuf,
+                                0,
+                                charBuf.Length,
+                                flush,
+                                out int bytesUsed,
+                                out int charsUsed,
+                                out bool completed);
+                            if (charsUsed > 0)
+                            {
+                                writer.Write(charBuf, 0, charsUsed);
+                            }
+                            offset += bytesUsed;
+                            if (completed)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    ArrayPool<char>.Shared.Return(charBuf);
+                }
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    if (disposing)
+                    {
+                        for (int i = 0; i < _chunks.Count; i++)
+                        {
+                            ArrayPool<byte>.Shared.Return(_chunks[i]);
+                        }
+                        _chunks.Clear();
+                        _current = null;
+                    }
+                }
+                base.Dispose(disposing);
+            }
+        }
     }
 
     public sealed class CliToolMetadata
@@ -459,7 +593,11 @@ namespace AssetStudio.CLI
 
             try
             {
-                WriteTextFile(manifestPath, manifest.ToJson(), role: "manifest", format: "json");
+                WriteStreamingFile(
+                    manifestPath,
+                    stream => JsonSerializer.Serialize(stream, manifest, CliStructuredJson.Indented),
+                    role: "manifest",
+                    format: "json");
             }
             catch (Exception ex)
             {
@@ -1304,7 +1442,7 @@ namespace AssetStudio.CLI
 
             if (jsonStdout)
             {
-                stdout.WriteLine(normalized.ToJson());
+                CliStructuredJson.WriteJsonLine(stdout, normalized, ExportReport.JsonOptions);
             }
             else
             {
