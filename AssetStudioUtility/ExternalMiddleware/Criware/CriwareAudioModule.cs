@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
+using AssetStudio.Multimedia;
 using AssetStudio.SpecializedExport;
 
 namespace AssetStudio.ExternalMiddleware.Criware
@@ -1111,7 +1112,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
         }
     }
 
-    internal sealed class CriwareAudioDecoder : IExternalAudioDecoder
+    internal sealed class CriwareAudioDecoder : IExternalAudioDecoder, IExternalStreamingAudioDecoder
     {
         private readonly CriwareAudioModule _module;
 
@@ -1126,6 +1127,227 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 || codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
                 || codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase)
                 || codec.Equals("WAV", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public bool TryOpenPcmStream(
+            ExternalDiscoveryInput input,
+            ExternalStreamDescriptor stream,
+            ExternalDecodeOptions? options,
+            out IAudioPcmStream? pcmStream,
+            out IReadOnlyList<ExternalDiagnostic> diagnostics,
+            out string? errorMessage,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(input);
+            ArgumentNullException.ThrowIfNull(stream);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            pcmStream = null;
+            diagnostics = Array.Empty<ExternalDiagnostic>();
+            errorMessage = null;
+
+            var limits = options?.Limits ?? ExternalResourceLimits.Default;
+            bool isHcaCodec = stream.Codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
+                || stream.Codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase);
+            bool hasHcaKeySource = isHcaCodec && HasKeySourceForHca(input, options?.DecryptionKey, options?.KeyProfiles);
+
+            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !hasHcaKeySource)
+            {
+                errorMessage = $"CRIWARE stream '{stream.Name}' is encrypted/protected ({stream.ProtectionStatus}); Encrypted HCA requires matching 64-bit key profile.";
+                diagnostics = new[]
+                {
+                    new ExternalDiagnostic("CRI_DECODE_PROTECTED", ExternalDiagnosticSeverity.Warning, errorMessage, stream.Id)
+                };
+                return false;
+            }
+
+            if (!CanDecodeCodec(stream.Codec))
+            {
+                errorMessage = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
+                    ? stream.UnsupportedReason
+                    : $"CRIWARE codec '{stream.Codec}' is not decodable by the pure-managed CRIWARE module.";
+                diagnostics = new[]
+                {
+                    new ExternalDiagnostic("CRI_DECODE_UNSUPPORTED_CODEC", ExternalDiagnosticSeverity.Loss, errorMessage, stream.Id)
+                };
+                return false;
+            }
+
+            if (!CriwareStreamHelpers.TryOpenStreamSlice(input, stream, limits, out Stream? sliceStream, out IDisposable? owner, out string? loadError)
+                || sliceStream == null)
+            {
+                errorMessage = loadError ?? $"Failed to locate audio payload for stream '{stream.Name}'.";
+                return false;
+            }
+
+            double? maxDuration = options?.MaxDurationSeconds;
+            if (limits.MaxMediaDurationSeconds > 0d && limits.MaxMediaDurationSeconds < double.MaxValue)
+            {
+                maxDuration = maxDuration.HasValue
+                    ? Math.Min(maxDuration.Value, limits.MaxMediaDurationSeconds)
+                    : limits.MaxMediaDurationSeconds;
+            }
+
+            bool transferredSlice = false;
+            bool transferredOwner = false;
+            try
+            {
+                IAudioPcmStream? innerStream = null;
+                if (stream.Codec.Equals("ADX", StringComparison.OrdinalIgnoreCase))
+                {
+                    transferredSlice = true;
+                    if (!CriAdxPcmStream.TryOpen(sliceStream, leaveOpen: false, out CriAdxPcmStream? adxStream, out string? adxErr, maxDuration, downmixToStereo: false)
+                        || adxStream == null)
+                    {
+                        errorMessage = adxErr ?? "CRI ADX streaming open failed.";
+                        bool isProtected = errorMessage.Contains("encrypted", StringComparison.OrdinalIgnoreCase);
+                        diagnostics = new[]
+                        {
+                            new ExternalDiagnostic(
+                                isProtected ? "CRI_DECODE_PROTECTED" : "CRI_ADX_DECODE_ERROR",
+                                isProtected ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Error,
+                                errorMessage,
+                                stream.Id)
+                        };
+                        return false;
+                    }
+
+                    innerStream = adxStream;
+                }
+                else if (isHcaCodec)
+                {
+                    ushort awbSubkey = CriwareStreamHelpers.ParseAwbSubkey(stream);
+                    ResolveHcaKeyForStream(
+                        input,
+                        sliceStream,
+                        awbSubkey,
+                        options?.DecryptionKey,
+                        options?.DecryptionSubkey,
+                        options?.KeyProfiles,
+                        out ulong? resolvedKey,
+                        out ushort resolvedSubkey);
+
+                    transferredSlice = true;
+                    if (!CriHcaPcmStream.TryOpen(
+                        sliceStream,
+                        leaveOpen: false,
+                        out CriHcaPcmStream? hcaStream,
+                        out bool isProtected,
+                        out string? hcaErr,
+                        awbSubkey: resolvedSubkey,
+                        decryptionKey: resolvedKey,
+                        maxDurationSeconds: maxDuration,
+                        downmixToStereo: false)
+                        || hcaStream == null)
+                    {
+                        errorMessage = hcaErr ?? "CRI HCA streaming open failed.";
+                        diagnostics = new[]
+                        {
+                            new ExternalDiagnostic(
+                                isProtected ? "CRI_DECODE_PROTECTED" : "CRI_HCA_DECODE_ERROR",
+                                isProtected ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Error,
+                                errorMessage,
+                                stream.Id)
+                        };
+                        return false;
+                    }
+
+                    innerStream = hcaStream;
+                }
+                else if (stream.Codec.Equals("WAV", StringComparison.OrdinalIgnoreCase))
+                {
+                    transferredSlice = true;
+                    if (!WavPcmStream.TryOpen(sliceStream, leaveOpen: false, out WavPcmStream? wavStream, out string? wavErr, downmixToStereo: false)
+                        || wavStream == null)
+                    {
+                        errorMessage = wavErr ?? $"Payload for stream '{stream.Name}' could not be opened as WAV.";
+                        return false;
+                    }
+
+                    innerStream = wavStream;
+                }
+                else
+                {
+                    errorMessage = $"Payload for stream '{stream.Name}' could not be decoded as '{stream.Codec}'.";
+                    return false;
+                }
+
+                if (owner != null)
+                {
+                    pcmStream = new CriwareOwnedPcmStream(innerStream, owner);
+                    transferredOwner = true;
+                }
+                else
+                {
+                    pcmStream = innerStream;
+                }
+
+                return true;
+            }
+            finally
+            {
+                if (!transferredSlice)
+                {
+                    sliceStream.Dispose();
+                }
+
+                if (!transferredOwner)
+                {
+                    owner?.Dispose();
+                }
+            }
+        }
+
+        private sealed class CriwareOwnedPcmStream : IAudioPcmStream
+        {
+            private IAudioPcmStream? _inner;
+            private IDisposable? _owner;
+            private bool _disposed;
+
+            public CriwareOwnedPcmStream(IAudioPcmStream inner, IDisposable owner)
+            {
+                _inner = inner;
+                _owner = owner;
+            }
+
+            public int SampleRate => _inner?.SampleRate ?? 0;
+            public int Channels => _inner?.Channels ?? 0;
+            public long TotalFrames => _inner?.TotalFrames ?? 0;
+            public long PositionFrames => _inner?.PositionFrames ?? 0;
+            public bool CanSeek => !_disposed && (_inner?.CanSeek ?? false);
+            public bool HasLoop => _inner?.HasLoop ?? false;
+            public long LoopStartFrame => _inner?.LoopStartFrame ?? 0;
+            public long LoopEndFrame => _inner?.LoopEndFrame ?? 0;
+
+            public int ReadFrames(Span<short> interleavedPcm16)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return _inner!.ReadFrames(interleavedPcm16);
+            }
+
+            public bool TrySeekFrame(long frameIndex) => !_disposed && _inner!.TrySeekFrame(frameIndex);
+
+            public void Dispose()
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                var inner = _inner;
+                _inner = null;
+                var owner = _owner;
+                _owner = null;
+                try
+                {
+                    inner?.Dispose();
+                }
+                finally
+                {
+                    owner?.Dispose();
+                }
+            }
         }
 
         internal bool HasKeySourceForHca(ExternalDiscoveryInput input, ulong? explicitKey, ExternalMiddlewareKeyProfileSet? optionsProfiles)
@@ -1714,7 +1936,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                                 {
                                     wroteFile = true;
                                     outputBytes = dec.BytesWritten;
-                                    loopWritten = options.InjectWavSmplLoopChunk && dec.Header?.HasLoop == true;
+                                    loopWritten = dec.SmplChunkWritten;
                                 }
                                 else
                                 {
@@ -1748,7 +1970,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                                 {
                                     wroteFile = true;
                                     outputBytes = dec.BytesWritten;
-                                    loopWritten = options.InjectWavSmplLoopChunk && dec.Header?.HasLoop == true;
+                                    loopWritten = dec.SmplChunkWritten;
                                 }
                                 else
                                 {

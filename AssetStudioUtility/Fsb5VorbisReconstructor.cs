@@ -2,10 +2,10 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
-using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace AssetStudio
 {
@@ -41,42 +41,71 @@ namespace AssetStudio
                 return null;
             }
 
+            int estimatedSize = (int)Math.Min(int.MaxValue / 2L, (long)sampleBytes.Length + 4096L);
+            using var output = new MemoryStream(Math.Max(4096, estimatedSize));
+            return ReconstructOggToStream(sample, sampleBytes, serialNumber, output)
+                ? output.ToArray()
+                : null;
+        }
+
+        /// <summary>
+        /// Streams a reconstructed standard Ogg Vorbis (.ogg) byte stream directly to <paramref name="output"/>
+        /// without buffering the entire output in memory. Returns <c>false</c> without writing when metadata or payload is invalid.
+        /// </summary>
+        public static bool ReconstructOggToStream(
+            UnityAudioSampleMetadata sample,
+            ReadOnlySpan<byte> sampleBytes,
+            Stream output,
+            double? maxDurationSeconds = null,
+            CancellationToken cancellationToken = default)
+        {
+            return ReconstructOggToStream(sample, sampleBytes, 1u, output, maxDurationSeconds, cancellationToken);
+        }
+
+        /// <summary>
+        /// Streams a reconstructed standard Ogg Vorbis (.ogg) byte stream directly to <paramref name="output"/>
+        /// using the specified Ogg bitstream <paramref name="serialNumber"/>. Stops early with an EOS page when
+        /// <paramref name="maxDurationSeconds"/> is reached. Returns <c>false</c> without writing when metadata or payload is invalid.
+        /// </summary>
+        public static bool ReconstructOggToStream(
+            UnityAudioSampleMetadata sample,
+            ReadOnlySpan<byte> sampleBytes,
+            uint serialNumber,
+            Stream output,
+            double? maxDurationSeconds = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(output);
+            if (!output.CanWrite)
+            {
+                throw new ArgumentException("Ogg Vorbis output stream must be writable.", nameof(output));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (sample == null
+                || sample.NumChannels <= 0
+                || sample.NumChannels > 255
+                || sample.Frequency <= 0
+                || sampleBytes.Length < 4)
+            {
+                return false;
+            }
+
             if (!TryGetVorbisSetupCrc32(sample, out uint setupCrc32))
             {
-                return null;
+                return false;
             }
 
             if (!Fsb5VorbisCodebookTable.TryGetSetupHeader(setupCrc32, out var setup))
             {
-                return null;
+                return false;
             }
 
-            // Collect (offset, length) spans of length-prefixed FSB5 Vorbis packets.
-            var packets = new List<(int Offset, int Length)>(Math.Max(16, sampleBytes.Length / 128));
             int pos = 0;
-            while (pos + 2 <= sampleBytes.Length)
+            if (!TryReadNextPacket(sampleBytes, ref pos, out int curOffset, out int curLength))
             {
-                ushort packetSize = BinaryPrimitives.ReadUInt16LittleEndian(sampleBytes.Slice(pos, 2));
-                pos += 2;
-
-                // FSB5 pads sample data to 32-byte alignment with zeros; 0xFFFF is also an EOS sentinel.
-                if (packetSize == 0 || packetSize == 0xFFFF)
-                {
-                    break;
-                }
-
-                if (packetSize > sampleBytes.Length - pos)
-                {
-                    break;
-                }
-
-                packets.Add((pos, packetSize));
-                pos += packetSize;
-            }
-
-            if (packets.Count == 0)
-            {
-                return null;
+                return false;
             }
 
             bool hasLoop = TryGetLoopPoints(sample, out uint loopStart, out uint loopEnd);
@@ -84,8 +113,7 @@ namespace AssetStudio
             var identPacket = BuildIdentificationPacket((byte)sample.NumChannels, sample.Frequency);
             var commentPacket = BuildCommentPacket(VendorName, hasLoop, loopStart, loopEnd);
 
-            int estimatedSize = sampleBytes.Length + setup.SetupPacket.Length + 4096;
-            var writer = new OggStreamWriter(serialNumber, estimatedSize);
+            using var writer = new OggStreamWriter(output, serialNumber);
 
             // Vorbis I Appendix A.2:
             //   Page 0: BOS containing ONLY the Identification header (granulePos = 0).
@@ -97,11 +125,21 @@ namespace AssetStudio
             long granulePos = 0;
             int previousBlockSize = 0;
             long targetSampleCount = sample.SampleCount;
-
-            for (int i = 0; i < packets.Count; i++)
+            long maxSamples = 0L;
+            if (maxDurationSeconds.HasValue && double.IsFinite(maxDurationSeconds.Value) && maxDurationSeconds.Value > 0.0)
             {
-                var (pktOffset, pktLength) = packets[i];
-                var packetSpan = sampleBytes.Slice(pktOffset, pktLength);
+                double scaled = Math.Ceiling(maxDurationSeconds.Value * sample.Frequency);
+                if (scaled > 0.0 && scaled < long.MaxValue)
+                {
+                    maxSamples = (long)scaled;
+                }
+            }
+
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var packetSpan = sampleBytes.Slice(curOffset, curLength);
                 int blockSize = GetPacketBlockSize(packetSpan, setup.ModeCount, setup.BlockFlagsMask);
 
                 if (previousBlockSize == 0)
@@ -118,8 +156,10 @@ namespace AssetStudio
                     previousBlockSize = blockSize;
                 }
 
+                bool hasNext = TryReadNextPacket(sampleBytes, ref pos, out int nextOffset, out int nextLength);
                 bool reachedTarget = targetSampleCount > 0 && granulePos >= targetSampleCount;
-                bool isLast = (i == packets.Count - 1) || reachedTarget;
+                bool reachedDurationCap = maxSamples > 0 && granulePos >= maxSamples;
+                bool isLast = !hasNext || reachedTarget || reachedDurationCap;
                 if (reachedTarget)
                 {
                     granulePos = targetSampleCount;
@@ -131,9 +171,38 @@ namespace AssetStudio
                 {
                     break;
                 }
+
+                curOffset = nextOffset;
+                curLength = nextLength;
             }
 
-            return writer.ToArray();
+            writer.Flush();
+            return true;
+        }
+
+        private static bool TryReadNextPacket(ReadOnlySpan<byte> sampleBytes, ref int pos, out int pktOffset, out int pktLength)
+        {
+            pktOffset = 0;
+            pktLength = 0;
+            if (pos + 2 > sampleBytes.Length)
+            {
+                return false;
+            }
+
+            ushort packetSize = BinaryPrimitives.ReadUInt16LittleEndian(sampleBytes.Slice(pos, 2));
+            pos += 2;
+
+            // FSB5 pads sample data to 32-byte alignment with zeros; 0xFFFF is also an EOS sentinel.
+            if (packetSize == 0 || packetSize == 0xFFFF || packetSize > sampleBytes.Length - pos)
+            {
+                pos = sampleBytes.Length;
+                return false;
+            }
+
+            pktOffset = pos;
+            pktLength = packetSize;
+            pos += packetSize;
+            return true;
         }
 
         public static bool TryGetVorbisSetupCrc32(UnityAudioSampleMetadata sample, out uint setupCrc32)
@@ -316,7 +385,7 @@ namespace AssetStudio
             return table;
         }
 
-        private sealed class OggStreamWriter
+        private sealed class OggStreamWriter : IDisposable
         {
             private const byte FlagContinued = 0x01;
             private const byte FlagBos = 0x02;
@@ -324,7 +393,7 @@ namespace AssetStudio
             private const int MaxSegmentsPerPage = 255;
             private const int TargetPageBodyBytes = 4096;
 
-            private readonly MemoryStream _output;
+            private readonly Stream _output;
             private readonly MemoryStream _body = new MemoryStream(8192);
             private readonly byte[] _segments = new byte[MaxSegmentsPerPage];
             private readonly uint _serialNumber;
@@ -336,10 +405,10 @@ namespace AssetStudio
             private bool _hasFinishedPacketOnPage;
             private long _pageGranulePos = -1L;
 
-            public OggStreamWriter(uint serialNumber, int initialCapacity)
+            public OggStreamWriter(Stream output, uint serialNumber)
             {
+                _output = output;
                 _serialNumber = serialNumber;
-                _output = new MemoryStream(Math.Max(4096, initialCapacity));
             }
 
             public void WritePacket(ReadOnlySpan<byte> packet, long granulePos, bool isBos, bool isEos, bool forceFlush)
@@ -388,14 +457,17 @@ namespace AssetStudio
                 }
             }
 
-            public byte[] ToArray()
+            public void Flush()
             {
                 if (_segmentCount > 0)
                 {
                     FlushPage(isEos: false);
                 }
+            }
 
-                return _output.ToArray();
+            public void Dispose()
+            {
+                _body.Dispose();
             }
 
             private void FlushPage(bool isEos)

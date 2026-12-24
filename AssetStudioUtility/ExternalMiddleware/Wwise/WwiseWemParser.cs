@@ -6,6 +6,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading;
+using AssetStudio.Modding;
+using AssetStudio.Multimedia;
 using AssetStudio.SpecializedExport;
 
 namespace AssetStudio.ExternalMiddleware.Wwise
@@ -251,7 +253,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 long payloadLen = chunkSize;
                 chunkIds.Add(fourCc);
 
-                if (fourCc == "fmt " && payloadLen >= 16 && payloadLen <= 4096)
+                if (fourCc == "fmt " && payloadLen >= 16 && payloadLen <= int.MaxValue)
                 {
                     byte[] buf = new byte[(int)payloadLen];
                     if (ReadExactOrEof(stream, buf) == buf.Length)
@@ -277,7 +279,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     dataLength = payloadLen;
                     hasData = true;
                 }
-                else if (fourCc == "smpl" && payloadLen >= 36 && payloadLen <= 4096)
+                else if (fourCc == "smpl" && payloadLen >= 36 && payloadLen <= int.MaxValue)
                 {
                     byte[] buf = new byte[(int)payloadLen];
                     if (ReadExactOrEof(stream, buf) == buf.Length)
@@ -295,7 +297,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 else if (fourCc == "vorb")
                 {
                     hasVorb = true;
-                    if (payloadLen >= 4 && payloadLen <= 4096)
+                    if (payloadLen >= 4 && payloadLen <= int.MaxValue)
                     {
                         byte[] buf = new byte[(int)payloadLen];
                         if (ReadExactOrEof(stream, buf) == buf.Length)
@@ -541,11 +543,22 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             }
 
             int probeDataLen = (int)dataPrefixLen;
-            int totalBody = 4
-                + 8 + fmtPayload.Length
-                + (vorbPayload != null ? 8 + vorbPayload.Length : 0)
-                + (smplPayload != null ? 8 + smplPayload.Length : 0)
-                + 8 + probeDataLen;
+            long totalBodyLong = 4L
+                + 8L + fmtPayload.Length
+                + (vorbPayload != null ? 8L + vorbPayload.Length : 0L)
+                + (smplPayload != null ? 8L + smplPayload.Length : 0L)
+                + 8L + probeDataLen;
+            if (totalBodyLong + 8L > int.MaxValue)
+            {
+                return new WwiseVorbisInspectionResult
+                {
+                    IsValid = false,
+                    IsDecodable = false,
+                    Diagnostic = "WWISE_VORBIS header chunks exceed single inspection buffer bounds."
+                };
+            }
+
+            int totalBody = (int)totalBodyLong;
 
             byte[] probeWem = ArrayPool<byte>.Shared.Rent(8 + totalBody);
             try
@@ -865,47 +878,42 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
             if (info.Codec == WwiseWemCodec.Vorbis)
             {
-                if (wemStream.Length > int.MaxValue)
+                double? maxDur = maxDurationSeconds > 0.0 && double.IsFinite(maxDurationSeconds) ? maxDurationSeconds : null;
+                WwiseVorbisDecodeResult vorbisOut;
+                long bytesWritten;
+                if (outputStream.CanSeek)
+                {
+                    long startPos = outputStream.Position;
+                    vorbisOut = WwiseVorbisDecoder.ReconstructOggToStream(wemStream, outputStream, maxDur, cancellationToken);
+                    bytesWritten = outputStream.Position - startPos;
+                }
+                else
+                {
+                    using var counting = new CountingWriteStream(outputStream);
+                    vorbisOut = WwiseVorbisDecoder.ReconstructOggToStream(wemStream, counting, maxDur, cancellationToken);
+                    bytesWritten = counting.BytesWritten;
+                }
+
+                if (!vorbisOut.Success)
                 {
                     return new WwiseStreamDecodeResult
                     {
                         Success = false,
-                        Diagnostic = "WWISE_VORBIS stream exceeds single-stream buffer size."
+                        Diagnostic = vorbisOut.Diagnostic ?? "Failed to reconstruct WWISE_VORBIS stream to Ogg Vorbis."
                     };
                 }
 
-                byte[] wemBuf = ArrayPool<byte>.Shared.Rent((int)wemStream.Length);
-                try
+                return new WwiseStreamDecodeResult
                 {
-                    wemStream.Position = 0;
-                    int got = ReadExactOrEof(wemStream, wemBuf.AsSpan(0, (int)wemStream.Length));
-                    var vorbisOut = WwiseVorbisDecoder.ReconstructOgg(wemBuf.AsSpan(0, got), maxDurationSeconds);
-                    if (!vorbisOut.Success)
-                    {
-                        return new WwiseStreamDecodeResult
-                        {
-                            Success = false,
-                            Diagnostic = vorbisOut.Diagnostic ?? "Failed to reconstruct WWISE_VORBIS stream to Ogg Vorbis."
-                        };
-                    }
-
-                    outputStream.Write(vorbisOut.OggBytes, 0, vorbisOut.OggBytes.Length);
-                    return new WwiseStreamDecodeResult
-                    {
-                        Success = true,
-                        OutputExtension = ".ogg",
-                        OutputFormat = "OGG",
-                        BytesWritten = vorbisOut.OggBytes.Length,
-                        DecodedSamplesPerChannel = vorbisOut.SampleCount,
-                        SmplChunkWritten = false,
-                        IsTruncated = vorbisOut.IsTruncated,
-                        DurationSeconds = vorbisOut.DurationSeconds
-                    };
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(wemBuf);
-                }
+                    Success = true,
+                    OutputExtension = ".ogg",
+                    OutputFormat = "OGG",
+                    BytesWritten = bytesWritten,
+                    DecodedSamplesPerChannel = vorbisOut.SampleCount,
+                    SmplChunkWritten = false,
+                    IsTruncated = vorbisOut.IsTruncated,
+                    DurationSeconds = vorbisOut.DurationSeconds
+                };
             }
 
             long dataOffset = info.DataOffsetLong > 0 || info.DataOffset == 0 ? info.DataOffsetLong : info.DataOffset;
@@ -2059,6 +2067,952 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 WwiseWemCodec.Extensible => "WAVE_EXTENSIBLE",
                 _ => $"Unknown(0x{formatTag:X4})"
             };
+        }
+        internal static int ReadExactOrEofInternal(Stream stream, Span<byte> destination) =>
+            ReadExactOrEof(stream, destination);
+
+        internal static short DecodeImaNibbleInternal(int nibble, ref int predictor, ref int stepIndex) =>
+            DecodeImaNibble(nibble, ref predictor, ref stepIndex);
+
+        private sealed class CountingWriteStream : Stream
+        {
+            private readonly Stream _inner;
+            public long BytesWritten { get; private set; }
+
+            public CountingWriteStream(Stream inner)
+            {
+                _inner = inner;
+            }
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => _inner.CanWrite;
+            public override long Length => BytesWritten;
+            public override long Position
+            {
+                get => BytesWritten;
+                set => throw new NotSupportedException();
+            }
+
+            public override void Flush() => _inner.Flush();
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                _inner.Write(buffer, offset, count);
+                BytesWritten += count;
+            }
+
+            public override void Write(ReadOnlySpan<byte> buffer)
+            {
+                _inner.Write(buffer);
+                BytesWritten += buffer.Length;
+            }
+        }
+    }
+
+    public sealed class WwiseWemPcmStream : IAudioPcmStream
+    {
+        private enum StreamMode
+        {
+            Pcm,
+            IeeeFloat,
+            StandardImaAdpcm,
+            WwiseImaAdpcm
+        }
+
+        private const int PcmScratchBytes = 65520;
+
+        private readonly Stream _stream;
+        private readonly bool _leaveOpen;
+        private readonly StreamMode _mode;
+        private readonly long _dataOffset;
+        private readonly long _dataLength;
+        private readonly int _sourceChannels;
+        private readonly int _outputChannels;
+        private readonly int _sampleRate;
+        private readonly int _bitsPerSample;
+        private readonly int _bytesPerSample;
+        private readonly int _blockAlign;
+        private readonly int _framesPerBlock;
+        private readonly long _totalFrames;
+        private readonly bool _downmixToStereo;
+        private readonly bool _hasLoop;
+        private readonly long _loopStartFrame;
+        private readonly long _loopEndFrame;
+
+        private byte[]? _inputScratch;
+        private short[]? _blockPcm;
+        private int _blockFrameOffset;
+        private int _blockFrameCount;
+        private long _nextBlockIndex;
+        private long _positionFrames;
+        private bool _disposed;
+
+        private WwiseWemPcmStream(
+            Stream stream,
+            bool leaveOpen,
+            StreamMode mode,
+            long dataOffset,
+            long dataLength,
+            int sourceChannels,
+            int outputChannels,
+            int sampleRate,
+            int bitsPerSample,
+            int bytesPerSample,
+            int blockAlign,
+            int framesPerBlock,
+            long totalFrames,
+            bool downmixToStereo,
+            bool hasLoop,
+            long loopStartFrame,
+            long loopEndFrame)
+        {
+            _stream = stream;
+            _leaveOpen = leaveOpen;
+            _mode = mode;
+            _dataOffset = dataOffset;
+            _dataLength = dataLength;
+            _sourceChannels = sourceChannels;
+            _outputChannels = outputChannels;
+            _sampleRate = sampleRate;
+            _bitsPerSample = bitsPerSample;
+            _bytesPerSample = bytesPerSample;
+            _blockAlign = blockAlign;
+            _framesPerBlock = framesPerBlock;
+            _totalFrames = totalFrames;
+            _downmixToStereo = downmixToStereo;
+            _hasLoop = hasLoop;
+            _loopStartFrame = loopStartFrame;
+            _loopEndFrame = loopEndFrame;
+
+            int inRent = framesPerBlock > 0 ? Math.Max(blockAlign, 64) : Math.Max(PcmScratchBytes, sourceChannels * Math.Max(1, bytesPerSample));
+            _inputScratch = ArrayPool<byte>.Shared.Rent(inRent);
+            if (framesPerBlock > 0)
+            {
+                _blockPcm = ArrayPool<short>.Shared.Rent(framesPerBlock * sourceChannels);
+            }
+
+            if (_stream.CanSeek)
+            {
+                _stream.Position = _dataOffset;
+            }
+        }
+
+        public int SampleRate => _sampleRate;
+        public int Channels => _outputChannels;
+        public long TotalFrames => _totalFrames;
+        public long PositionFrames => _positionFrames;
+        public bool CanSeek => !_disposed && _stream.CanSeek;
+        public bool HasLoop => _hasLoop;
+        public long LoopStartFrame => _loopStartFrame;
+        public long LoopEndFrame => _loopEndFrame;
+
+        public static bool TryOpen(
+            Stream wemStream,
+            bool leaveOpen,
+            out IAudioPcmStream? pcmStream,
+            out string? error,
+            WwiseWemInfo? parsedInfo = null,
+            double? maxDurationSeconds = null,
+            bool downmixToStereo = false,
+            CancellationToken cancellationToken = default)
+        {
+            pcmStream = null;
+            error = null;
+
+            if (wemStream == null)
+            {
+                error = "Wwise WEM stream cannot be null.";
+                return false;
+            }
+
+            if (!wemStream.CanRead || !wemStream.CanSeek)
+            {
+                error = "Wwise WEM streaming requires a readable and seekable stream.";
+                return FailOpen(wemStream, leaveOpen);
+            }
+
+            var info = parsedInfo ?? WwiseWemParser.Parse(wemStream, ExternalResourceLimits.Default, cancellationToken);
+            if (!info.IsValid)
+            {
+                error = info.Diagnostic ?? "Invalid Wwise WEM stream.";
+                return FailOpen(wemStream, leaveOpen);
+            }
+
+            if (info.IsEncrypted)
+            {
+                error = "WEM stream is encrypted; protection bypass is not performed.";
+                return FailOpen(wemStream, leaveOpen);
+            }
+
+            double? effectiveMaxDuration = maxDurationSeconds.HasValue
+                && double.IsFinite(maxDurationSeconds.Value)
+                && maxDurationSeconds.Value > 0d
+                && maxDurationSeconds.Value < double.MaxValue
+                ? maxDurationSeconds.Value
+                : null;
+
+            bool hasLoop = info.HasLoop
+                && info.LoopStartSample.HasValue
+                && info.LoopEndSample.HasValue
+                && info.LoopEndSample.Value >= info.LoopStartSample.Value;
+            long loopStart = hasLoop ? info.LoopStartSample!.Value : 0L;
+            long loopEnd = hasLoop ? info.LoopEndSample!.Value : 0L;
+
+            if (info.Codec == WwiseWemCodec.Vorbis)
+            {
+                if (!info.IsDecodable)
+                {
+                    error = info.Diagnostic ?? "WWISE_VORBIS stream cannot be decoded.";
+                    return FailOpen(wemStream, leaveOpen);
+                }
+
+                return TryOpenTempTranscoded(
+                    wemStream,
+                    leaveOpen,
+                    ".ogg",
+                    tempOut =>
+                    {
+                        var vorbisRes = WwiseVorbisDecoder.ReconstructOggToStream(wemStream, tempOut, effectiveMaxDuration, cancellationToken);
+                        return (vorbisRes.Success, vorbisRes.Diagnostic);
+                    },
+                    hasLoop,
+                    loopStart,
+                    loopEnd,
+                    downmixToStereo,
+                    out pcmStream,
+                    out error);
+            }
+
+            if (WwiseOpusExtractor.IsOpusFormatTag(info.FormatTag))
+            {
+                if (!info.IsDecodable)
+                {
+                    error = info.Diagnostic ?? "Wwise Opus stream cannot be repacked for streaming playback.";
+                    return FailOpen(wemStream, leaveOpen);
+                }
+
+                return TryOpenTempTranscoded(
+                    wemStream,
+                    leaveOpen,
+                    ".opus",
+                    tempOut =>
+                    {
+                        var opusRes = WwiseOpusExtractor.RepackToOggOpusStream(wemStream, tempOut, writeLoopComments: true, cancellationToken);
+                        return (opusRes.Success, opusRes.Diagnostic);
+                    },
+                    hasLoop,
+                    loopStart,
+                    loopEnd,
+                    downmixToStereo,
+                    out pcmStream,
+                    out error);
+            }
+
+            if (WwiseXma2Extractor.IsXmaFormatTag(info.FormatTag) || info.HasXma2Chunk)
+            {
+                if (!info.IsDecodable)
+                {
+                    error = info.Diagnostic ?? $"WEM codec '{info.CodecName}' does not contain a decodable XMA2 bitstream.";
+                    return FailOpen(wemStream, leaveOpen);
+                }
+
+                return TryOpenTempTranscoded(
+                    wemStream,
+                    leaveOpen,
+                    ".xma",
+                    tempOut =>
+                    {
+                        var xmaRes = WwiseXma2Extractor.ExtractToRiffXma2Stream(wemStream, tempOut, cancellationToken);
+                        return (xmaRes.Success, xmaRes.Diagnostic);
+                    },
+                    hasLoop,
+                    loopStart,
+                    loopEnd,
+                    downmixToStereo,
+                    out pcmStream,
+                    out error);
+            }
+
+            if (!info.IsDecodable)
+            {
+                error = info.Diagnostic ?? $"WEM codec '{info.CodecName}' is not decodable.";
+                return FailOpen(wemStream, leaveOpen);
+            }
+
+            long dataOffset = info.DataOffsetLong > 0 || info.DataOffset == 0 ? info.DataOffsetLong : info.DataOffset;
+            long dataLength = info.DataLengthLong > 0 ? info.DataLengthLong : info.DataLength;
+            if (dataOffset < 0 || dataLength <= 0 || dataOffset + dataLength > wemStream.Length || info.Channels <= 0 || info.SampleRate <= 0)
+            {
+                error = "WEM 'data' chunk bounds or format are invalid.";
+                return FailOpen(wemStream, leaveOpen);
+            }
+
+            StreamMode mode;
+            int bytesPerSample = 0;
+            int effectiveBlockAlign = info.BlockAlign;
+            int framesPerBlock = 0;
+            long totalFrames;
+
+            switch (info.Codec)
+            {
+                case WwiseWemCodec.Pcm:
+                    bytesPerSample = info.BitsPerSample switch
+                    {
+                        8 => 1,
+                        16 => 2,
+                        24 => 3,
+                        32 => 4,
+                        _ => 0
+                    };
+                    if (bytesPerSample == 0)
+                    {
+                        error = $"Unsupported PCM bit depth {info.BitsPerSample}.";
+                        return FailOpen(wemStream, leaveOpen);
+                    }
+                    mode = StreamMode.Pcm;
+                    effectiveBlockAlign = info.Channels * bytesPerSample;
+                    totalFrames = dataLength / effectiveBlockAlign;
+                    break;
+
+                case WwiseWemCodec.IeeeFloat:
+                    if (info.BitsPerSample != 32)
+                    {
+                        error = $"Unsupported IEEE Float bit depth {info.BitsPerSample}.";
+                        return FailOpen(wemStream, leaveOpen);
+                    }
+                    mode = StreamMode.IeeeFloat;
+                    bytesPerSample = 4;
+                    effectiveBlockAlign = info.Channels * 4;
+                    totalFrames = dataLength / effectiveBlockAlign;
+                    break;
+
+                case WwiseWemCodec.ImaAdpcm:
+                    if (info.Channels > 8 || info.BlockAlign < info.Channels * 4)
+                    {
+                        error = "Invalid IMA-ADPCM channel or blockAlign configuration.";
+                        return FailOpen(wemStream, leaveOpen);
+                    }
+                    mode = StreamMode.StandardImaAdpcm;
+                    effectiveBlockAlign = info.BlockAlign;
+                    framesPerBlock = 1 + ((effectiveBlockAlign - 4 * info.Channels) * 2) / info.Channels;
+                    totalFrames = (dataLength / effectiveBlockAlign) * framesPerBlock;
+                    break;
+
+                case WwiseWemCodec.WwiseImaAdpcm:
+                    if (info.Channels > 8)
+                    {
+                        error = "Invalid Wwise IMA-ADPCM channel count.";
+                        return FailOpen(wemStream, leaveOpen);
+                    }
+                    effectiveBlockAlign = info.BlockAlign >= info.Channels * 36 ? info.BlockAlign : info.Channels * 36;
+                    if (effectiveBlockAlign / info.Channels < 8)
+                    {
+                        error = "Invalid Wwise IMA-ADPCM per-channel block size.";
+                        return FailOpen(wemStream, leaveOpen);
+                    }
+                    mode = StreamMode.WwiseImaAdpcm;
+                    framesPerBlock = (effectiveBlockAlign / info.Channels - 4) * 2;
+                    totalFrames = (dataLength / effectiveBlockAlign) * framesPerBlock;
+                    break;
+
+                case WwiseWemCodec.XboxImaAdpcm:
+                case WwiseWemCodec.MsAdpcm:
+                    if (info.Channels > 8)
+                    {
+                        error = $"Invalid {info.CodecName} channel count.";
+                        return FailOpen(wemStream, leaveOpen);
+                    }
+                    if ((info.Codec == WwiseWemCodec.XboxImaAdpcm && (info.BlockAlign == 0 || info.BlockAlign == info.Channels * 36))
+                        || (info.Codec == WwiseWemCodec.MsAdpcm && info.BlockAlign == info.Channels * 36))
+                    {
+                        effectiveBlockAlign = info.BlockAlign >= info.Channels * 36 ? info.BlockAlign : info.Channels * 36;
+                        mode = StreamMode.WwiseImaAdpcm;
+                        framesPerBlock = (effectiveBlockAlign / info.Channels - 4) * 2;
+                    }
+                    else
+                    {
+                        if (info.BlockAlign < info.Channels * 4)
+                        {
+                            error = $"Invalid {info.CodecName} blockAlign.";
+                            return FailOpen(wemStream, leaveOpen);
+                        }
+                        effectiveBlockAlign = info.BlockAlign;
+                        mode = StreamMode.StandardImaAdpcm;
+                        framesPerBlock = 1 + ((effectiveBlockAlign - 4 * info.Channels) * 2) / info.Channels;
+                    }
+                    totalFrames = (dataLength / effectiveBlockAlign) * framesPerBlock;
+                    break;
+
+                default:
+                    error = $"WEM codec '{info.CodecName}' is not supported by WwiseWemPcmStream.";
+                    return FailOpen(wemStream, leaveOpen);
+            }
+
+            if (totalFrames <= 0)
+            {
+                error = $"WEM {info.CodecName} payload contains zero audio frames.";
+                return FailOpen(wemStream, leaveOpen);
+            }
+
+            if (effectiveMaxDuration.HasValue)
+            {
+                long cap = (long)Math.Floor(effectiveMaxDuration.Value * info.SampleRate);
+                if (cap > 0 && cap < totalFrames)
+                {
+                    totalFrames = cap;
+                }
+            }
+
+            if (hasLoop)
+            {
+                if (loopStart >= totalFrames || loopEnd < loopStart)
+                {
+                    hasLoop = false;
+                    loopStart = 0;
+                    loopEnd = 0;
+                }
+                else if (loopEnd >= totalFrames)
+                {
+                    loopEnd = totalFrames - 1;
+                }
+            }
+
+            bool doDownmix = downmixToStereo && info.Channels > 2;
+            int outChannels = doDownmix ? 2 : info.Channels;
+
+            pcmStream = new WwiseWemPcmStream(
+                wemStream,
+                leaveOpen,
+                mode,
+                dataOffset,
+                dataLength,
+                info.Channels,
+                outChannels,
+                info.SampleRate,
+                info.BitsPerSample,
+                bytesPerSample,
+                effectiveBlockAlign,
+                framesPerBlock,
+                totalFrames,
+                doDownmix,
+                hasLoop,
+                loopStart,
+                loopEnd);
+            return true;
+        }
+
+        public int ReadFrames(Span<short> interleavedPcm16)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            int maxFrames = interleavedPcm16.Length / _outputChannels;
+            if (maxFrames <= 0 || _positionFrames >= _totalFrames)
+            {
+                return 0;
+            }
+
+            int remainingCaller = (int)Math.Min(maxFrames, _totalFrames - _positionFrames);
+            if (_framesPerBlock == 0)
+            {
+                return ReadPcmOrFloatFrames(interleavedPcm16, remainingCaller);
+            }
+
+            int framesWritten = 0;
+            short[] blockBuf = _blockPcm!;
+            while (framesWritten < remainingCaller && _positionFrames < _totalFrames)
+            {
+                if (_blockFrameOffset < _blockFrameCount)
+                {
+                    int available = _blockFrameCount - _blockFrameOffset;
+                    int take = Math.Min(available, remainingCaller - framesWritten);
+                    WriteOutputFrames(
+                        blockBuf.AsSpan(_blockFrameOffset * _sourceChannels, take * _sourceChannels),
+                        take,
+                        interleavedPcm16.Slice(framesWritten * _outputChannels, take * _outputChannels));
+                    _blockFrameOffset += take;
+                    framesWritten += take;
+                    _positionFrames += take;
+                    continue;
+                }
+
+                if (!DecodeNextBlock())
+                {
+                    break;
+                }
+            }
+
+            return framesWritten;
+        }
+
+        public bool TrySeekFrame(long frameIndex)
+        {
+            if (_disposed || !_stream.CanSeek || frameIndex < 0)
+            {
+                return false;
+            }
+
+            long target = Math.Min(frameIndex, _totalFrames);
+            if (_framesPerBlock == 0)
+            {
+                _stream.Position = _dataOffset + target * _blockAlign;
+                _positionFrames = target;
+                return true;
+            }
+
+            long targetBlock = target / _framesPerBlock;
+            int offsetInBlock = (int)(target % _framesPerBlock);
+
+            if (target >= _totalFrames)
+            {
+                _blockFrameOffset = 0;
+                _blockFrameCount = 0;
+                _nextBlockIndex = targetBlock;
+                _positionFrames = _totalFrames;
+                return true;
+            }
+
+            _nextBlockIndex = targetBlock;
+            _blockFrameOffset = 0;
+            _blockFrameCount = 0;
+            if (!DecodeNextBlock())
+            {
+                return false;
+            }
+
+            _blockFrameOffset = Math.Min(offsetInBlock, _blockFrameCount);
+            _positionFrames = target;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            byte[]? inScratch = _inputScratch;
+            _inputScratch = null;
+            if (inScratch != null)
+            {
+                ArrayPool<byte>.Shared.Return(inScratch);
+            }
+
+            short[]? blockPcm = _blockPcm;
+            _blockPcm = null;
+            if (blockPcm != null)
+            {
+                ArrayPool<short>.Shared.Return(blockPcm);
+            }
+
+            if (!_leaveOpen)
+            {
+                _stream.Dispose();
+            }
+        }
+
+        private int ReadPcmOrFloatFrames(Span<short> destination, int framesTarget)
+        {
+            byte[] scratch = _inputScratch!;
+            int maxScratchFrames = Math.Max(1, scratch.Length / _blockAlign);
+            int totalRead = 0;
+            short[]? tempMulti = _downmixToStereo ? ArrayPool<short>.Shared.Rent(maxScratchFrames * _sourceChannels) : null;
+            try
+            {
+                while (totalRead < framesTarget)
+                {
+                    int chunkFrames = Math.Min(framesTarget - totalRead, maxScratchFrames);
+                    int bytesToRead = chunkFrames * _blockAlign;
+                    int got = WwiseWemParser.ReadExactOrEofInternal(_stream, scratch.AsSpan(0, bytesToRead));
+                    int actualFrames = got / _blockAlign;
+                    if (actualFrames <= 0)
+                    {
+                        break;
+                    }
+
+                    int samples = actualFrames * _sourceChannels;
+                    ReadOnlySpan<byte> src = scratch.AsSpan(0, actualFrames * _blockAlign);
+                    Span<short> outSlice = _downmixToStereo
+                        ? tempMulti!.AsSpan(0, samples)
+                        : destination.Slice(totalRead * _outputChannels, samples);
+
+                    if (_mode == StreamMode.IeeeFloat)
+                    {
+                        for (int i = 0; i < samples; i++)
+                        {
+                            float sample = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(src.Slice(i * 4, 4)));
+                            short pcm = 0;
+                            if (!float.IsNaN(sample))
+                            {
+                                float clamped = Math.Clamp(sample, -1f, 1f);
+                                float scaled = clamped < 0f ? clamped * 32768f : clamped * 32767f;
+                                pcm = (short)Math.Clamp((int)MathF.Round(scaled), short.MinValue, short.MaxValue);
+                            }
+                            outSlice[i] = pcm;
+                        }
+                    }
+                    else if (_bitsPerSample == 16 && BitConverter.IsLittleEndian)
+                    {
+                        src.CopyTo(System.Runtime.InteropServices.MemoryMarshal.AsBytes(outSlice));
+                    }
+                    else
+                    {
+                        for (int i = 0; i < samples; i++)
+                        {
+                            int off = i * _bytesPerSample;
+                            outSlice[i] = _bitsPerSample switch
+                            {
+                                8 => (short)((src[off] - 128) * 256),
+                                16 => BinaryPrimitives.ReadInt16LittleEndian(src.Slice(off, 2)),
+                                24 => (short)(src[off + 1] | (src[off + 2] << 8)),
+                                32 => (short)(BinaryPrimitives.ReadInt32LittleEndian(src.Slice(off, 4)) >> 16),
+                                _ => 0
+                            };
+                        }
+                    }
+
+                    if (_downmixToStereo)
+                    {
+                        DownmixInterleavedToStereo(outSlice, actualFrames, _sourceChannels, destination.Slice(totalRead * 2, actualFrames * 2));
+                    }
+
+                    totalRead += actualFrames;
+                    _positionFrames += actualFrames;
+                    if (got < bytesToRead)
+                    {
+                        break;
+                    }
+                }
+
+                return totalRead;
+            }
+            finally
+            {
+                if (tempMulti != null)
+                {
+                    ArrayPool<short>.Shared.Return(tempMulti);
+                }
+            }
+        }
+
+        private bool DecodeNextBlock()
+        {
+            long blockBaseFrame = _nextBlockIndex * _framesPerBlock;
+            if (blockBaseFrame >= _totalFrames)
+            {
+                return false;
+            }
+
+            long relOffset = _nextBlockIndex * _blockAlign;
+            if (relOffset + _blockAlign > _dataLength)
+            {
+                return false;
+            }
+
+            _stream.Position = _dataOffset + relOffset;
+            byte[] scratch = _inputScratch!;
+            int got = WwiseWemParser.ReadExactOrEofInternal(_stream, scratch.AsSpan(0, _blockAlign));
+            if (got < _blockAlign)
+            {
+                return false;
+            }
+
+            int framesInBlock = (int)Math.Min(_framesPerBlock, _totalFrames - blockBaseFrame);
+            short[] outBuf = _blockPcm!;
+            ReadOnlySpan<byte> block = scratch.AsSpan(0, _blockAlign);
+
+            if (_mode == StreamMode.StandardImaAdpcm)
+            {
+                DecodeStandardImaBlock(block, framesInBlock, outBuf);
+            }
+            else if (_mode == StreamMode.WwiseImaAdpcm)
+            {
+                DecodeWwiseImaBlock(block, framesInBlock, outBuf);
+            }
+            else
+            {
+                return false;
+            }
+
+            _nextBlockIndex++;
+            _blockFrameOffset = 0;
+            _blockFrameCount = framesInBlock;
+            return true;
+        }
+
+        private void DecodeStandardImaBlock(ReadOnlySpan<byte> block, int framesInBlock, short[] outBuf)
+        {
+            Span<int> predictors = stackalloc int[_sourceChannels];
+            Span<int> stepIndices = stackalloc int[_sourceChannels];
+            int pos = 0;
+
+            for (int ch = 0; ch < _sourceChannels; ch++)
+            {
+                predictors[ch] = BinaryPrimitives.ReadInt16LittleEndian(block.Slice(pos, 2));
+                stepIndices[ch] = Math.Clamp((int)block[pos + 2], 0, 88);
+                pos += 4;
+                outBuf[ch] = (short)predictors[ch];
+            }
+
+            int frameIdx = 1;
+            while (pos + (4 * _sourceChannels) <= block.Length && frameIdx < framesInBlock)
+            {
+                int groupBase = frameIdx;
+                for (int ch = 0; ch < _sourceChannels; ch++)
+                {
+                    int pred = predictors[ch];
+                    int si = stepIndices[ch];
+                    for (int byteIdx = 0; byteIdx < 4; byteIdx++)
+                    {
+                        byte packed = block[pos++];
+                        short s0 = WwiseWemParser.DecodeImaNibbleInternal(packed & 0x0F, ref pred, ref si);
+                        short s1 = WwiseWemParser.DecodeImaNibbleInternal((packed >> 4) & 0x0F, ref pred, ref si);
+                        int f0 = groupBase + byteIdx * 2;
+                        int f1 = f0 + 1;
+                        if (f0 < framesInBlock)
+                        {
+                            outBuf[f0 * _sourceChannels + ch] = s0;
+                        }
+                        if (f1 < framesInBlock)
+                        {
+                            outBuf[f1 * _sourceChannels + ch] = s1;
+                        }
+                    }
+
+                    predictors[ch] = pred;
+                    stepIndices[ch] = si;
+                }
+
+                frameIdx += 8;
+            }
+        }
+
+        private void DecodeWwiseImaBlock(ReadOnlySpan<byte> block, int framesInBlock, short[] outBuf)
+        {
+            int perChannelBlockBytes = _blockAlign / _sourceChannels;
+            for (int ch = 0; ch < _sourceChannels; ch++)
+            {
+                int chOffset = ch * perChannelBlockBytes;
+                int predictor = BinaryPrimitives.ReadInt16LittleEndian(block.Slice(chOffset, 2));
+                int stepIndex = Math.Clamp((int)block[chOffset + 2], 0, 88);
+                int nibblePos = chOffset + 4;
+                int sampleIdx = 0;
+
+                for (int i = 0; i < perChannelBlockBytes - 4 && sampleIdx < framesInBlock; i++)
+                {
+                    byte packed = block[nibblePos + i];
+                    short s0 = WwiseWemParser.DecodeImaNibbleInternal(packed & 0x0F, ref predictor, ref stepIndex);
+                    outBuf[sampleIdx * _sourceChannels + ch] = s0;
+                    sampleIdx++;
+                    if (sampleIdx < framesInBlock)
+                    {
+                        short s1 = WwiseWemParser.DecodeImaNibbleInternal((packed >> 4) & 0x0F, ref predictor, ref stepIndex);
+                        outBuf[sampleIdx * _sourceChannels + ch] = s1;
+                        sampleIdx++;
+                    }
+                }
+            }
+        }
+
+        private void WriteOutputFrames(ReadOnlySpan<short> source, int frameCount, Span<short> destination)
+        {
+            if (!_downmixToStereo)
+            {
+                source.Slice(0, frameCount * _sourceChannels).CopyTo(destination.Slice(0, frameCount * _sourceChannels));
+                return;
+            }
+
+            DownmixInterleavedToStereo(source, frameCount, _sourceChannels, destination);
+        }
+
+        private static void DownmixInterleavedToStereo(ReadOnlySpan<short> source, int frameCount, int sourceChannels, Span<short> destination)
+        {
+            float leftNorm = ComputeDownmixNorm(sourceChannels, isLeft: true);
+            float rightNorm = ComputeDownmixNorm(sourceChannels, isLeft: false);
+            for (int f = 0; f < frameCount; f++)
+            {
+                int baseIdx = f * sourceChannels;
+                float left = 0f;
+                float right = 0f;
+                for (int ch = 0; ch < sourceChannels; ch++)
+                {
+                    float s = source[baseIdx + ch] / 32768f;
+                    if (ch == 0) left += s;
+                    else if (ch == 1) right += s;
+                    else if (ch == 2 && sourceChannels != 4)
+                    {
+                        left += s * 0.70710677f;
+                        right += s * 0.70710677f;
+                    }
+                    else if (ch == 3 && sourceChannels >= 5) continue;
+                    else if ((ch & 1) == 0) left += s * 0.70710677f;
+                    else right += s * 0.70710677f;
+                }
+
+                destination[f * 2] = FloatToInt16(left * leftNorm);
+                destination[f * 2 + 1] = FloatToInt16(right * rightNorm);
+            }
+        }
+
+        private static float ComputeDownmixNorm(int channels, bool isLeft)
+        {
+            float weight = 1f;
+            for (int ch = 2; ch < channels; ch++)
+            {
+                if (ch == 2 && channels != 4) weight += 0.70710677f;
+                else if (ch == 3 && channels >= 5) continue;
+                else if (isLeft && (ch & 1) == 0) weight += 0.70710677f;
+                else if (!isLeft && (ch & 1) == 1) weight += 0.70710677f;
+            }
+
+            return weight > 1f ? 1f / weight : 1f;
+        }
+
+        private static short FloatToInt16(float value)
+        {
+            if (float.IsNaN(value))
+            {
+                return 0;
+            }
+
+            float clamped = Math.Clamp(value, -1f, 1f);
+            float scaled = clamped < 0f ? clamped * 32768f : clamped * 32767f;
+            return (short)Math.Clamp((int)MathF.Round(scaled), short.MinValue, short.MaxValue);
+        }
+
+        private static bool TryOpenTempTranscoded(
+            Stream wemStream,
+            bool leaveOpen,
+            string extension,
+            Func<Stream, (bool Success, string? Diagnostic)> writer,
+            bool hasLoop,
+            long loopStart,
+            long loopEnd,
+            bool downmixToStereo,
+            out IAudioPcmStream? pcmStream,
+            out string? error)
+        {
+            pcmStream = null;
+            error = null;
+            string tempPath = MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_wwise_", extension);
+            try
+            {
+                bool ok;
+                string? diag;
+                using (var tempFs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
+                {
+                    wemStream.Position = 0;
+                    (ok, diag) = writer(tempFs);
+                }
+
+                if (!ok)
+                {
+                    MediaTempFiles.TryDeleteNow(tempPath);
+                    error = diag ?? $"Failed to repack Wwise stream to {extension}.";
+                    return FailOpen(wemStream, leaveOpen);
+                }
+
+                if (!FFmpegAudioPcmStream.TryOpen(tempPath, out FFmpegAudioPcmStream? ffStream, out string? ffError, downmixToStereo, audioStreamIndex: 0)
+                    || ffStream == null)
+                {
+                    MediaTempFiles.TryDeleteNow(tempPath);
+                    error = ffError ?? $"Failed to open repacked Wwise {extension} stream with FFmpeg.";
+                    return FailOpen(wemStream, leaveOpen);
+                }
+
+                if (!leaveOpen)
+                {
+                    wemStream.Dispose();
+                }
+
+                pcmStream = new WwiseTempFilePcmStream(ffStream, tempPath, hasLoop, loopStart, loopEnd);
+                return true;
+            }
+            catch
+            {
+                MediaTempFiles.TryDeleteNow(tempPath);
+                if (!leaveOpen)
+                {
+                    wemStream.Dispose();
+                }
+                throw;
+            }
+        }
+
+        private static bool FailOpen(Stream stream, bool leaveOpen)
+        {
+            if (!leaveOpen)
+            {
+                stream.Dispose();
+            }
+
+            return false;
+        }
+    }
+
+    internal sealed class WwiseTempFilePcmStream : IAudioPcmStream
+    {
+        private IAudioPcmStream? _inner;
+        private readonly string _tempPath;
+        private readonly bool _hasLoop;
+        private readonly long _loopStartFrame;
+        private readonly long _loopEndFrame;
+        private bool _disposed;
+
+        public WwiseTempFilePcmStream(
+            IAudioPcmStream inner,
+            string tempPath,
+            bool hasLoop,
+            long loopStartFrame,
+            long loopEndFrame)
+        {
+            _inner = inner;
+            _tempPath = tempPath;
+            _hasLoop = hasLoop && loopEndFrame >= loopStartFrame;
+            _loopStartFrame = _hasLoop ? loopStartFrame : 0L;
+            _loopEndFrame = _hasLoop ? loopEndFrame : 0L;
+        }
+
+        public int SampleRate => _inner?.SampleRate ?? 0;
+        public int Channels => _inner?.Channels ?? 0;
+        public long TotalFrames => _inner?.TotalFrames ?? 0;
+        public long PositionFrames => _inner?.PositionFrames ?? 0;
+        public bool CanSeek => !_disposed && (_inner?.CanSeek ?? false);
+        public bool HasLoop => _hasLoop;
+        public long LoopStartFrame => _loopStartFrame;
+        public long LoopEndFrame => _loopEndFrame;
+
+        public int ReadFrames(Span<short> interleavedPcm16)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _inner!.ReadFrames(interleavedPcm16);
+        }
+
+        public bool TrySeekFrame(long frameIndex) => !_disposed && _inner!.TrySeekFrame(frameIndex);
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            var inner = _inner;
+            _inner = null;
+            try
+            {
+                inner?.Dispose();
+            }
+            finally
+            {
+                MediaTempFiles.TryDeleteNow(_tempPath);
+            }
         }
     }
 }

@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using AssetStudio.Multimedia;
 
 namespace AssetStudio
 {
@@ -186,11 +187,26 @@ namespace AssetStudio
             }
 
             var codec = UnityAudioDecoder.DetectFsb5Codec(header);
-            if (string.Equals(extension, ".wav", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(extension, ".ogg", StringComparison.OrdinalIgnoreCase)
+                && codec == UnityAudioCodec.Vorbis
+                && !ResourceReader.EnableXorInversionHeuristic)
             {
-                if (IsStreamablePcmCodec(codec))
+                if (TryStreamFsb5VorbisToOggFile(clip, resource, path, fileExported, cancellationToken))
                 {
-                    if (TryStreamFsb5PcmToWavFile(clip, resource, codec, path, fileExported, cancellationToken))
+                    return true;
+                }
+            }
+            else if (string.Equals(extension, ".wav", StringComparison.OrdinalIgnoreCase))
+            {
+                if (IsManagedAudioCodec(codec) && !ResourceReader.EnableXorInversionHeuristic)
+                {
+                    if (TryStreamFsb5ManagedToWavFile(clip, path, fileExported, cancellationToken))
+                    {
+                        return true;
+                    }
+
+                    if (IsStreamablePcmCodec(codec)
+                        && TryStreamFsb5PcmToWavFile(clip, resource, codec, path, fileExported, cancellationToken))
                     {
                         return true;
                     }
@@ -232,24 +248,26 @@ namespace AssetStudio
             {
                 if (vorbis)
                 {
-                    byte[]? rawData = resource.GetData();
-                    if (rawData == null || rawData.Length == 0)
+                    bool reconstructed;
+                    using (var tempFs = new FileStream(sourceTemp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
                     {
-                        return false;
+                        reconstructed = UnityAudioDecoder.TryReconstructFsb5VorbisToStream(
+                            resource,
+                            clip.m_SubsoundIndex,
+                            tempFs,
+                            out string? vorbisError,
+                            maxDurationSeconds: null,
+                            cancellationToken);
+                        if (!reconstructed && !string.IsNullOrEmpty(vorbisError))
+                        {
+                            throw new InvalidDataException(vorbisError);
+                        }
                     }
 
-                    byte[]? ogg = UnityAudioDecoder.ConvertToOgg(rawData, clip.m_SubsoundIndex);
-                    rawData = null;
-                    if (ogg == null || ogg.Length == 0)
+                    if (!reconstructed)
                     {
                         throw new InvalidDataException($"Could not reconstruct Vorbis subsound {clip.m_SubsoundIndex}.");
                     }
-
-                    using (var tempFs = new FileStream(sourceTemp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
-                    {
-                        tempFs.Write(ogg, 0, ogg.Length);
-                    }
-                    ogg = null;
                 }
                 else
                 {
@@ -259,26 +277,17 @@ namespace AssetStudio
 
                 cancellationToken.ThrowIfCancellationRequested();
 
-                var selectedTranscoder = Modding.AudioExportTranscoding.DefaultTranscoder;
-                if (selectedTranscoder == null)
+                if (!Modding.AudioExportTranscoding.TryTranscodeToWavFile(
+                    sourceTemp,
+                    targetPath,
+                    cancellationToken,
+                    out string? transcodeError,
+                    audioStreamIndex: vorbis ? 0 : clip.m_SubsoundIndex))
                 {
-                    var result = FFmpegAudioTranscoder.TryTranscodeToPcmWav(
-                        sourceTemp,
-                        targetPath,
-                        cancellationToken,
-                        audioStreamIndex: vorbis ? 0 : clip.m_SubsoundIndex);
-                    if (!result.Success)
-                    {
-                        throw new InvalidDataException($"Audio conversion failed: {result.Error}");
-                    }
-                }
-                else if (!selectedTranscoder(sourceTemp, targetPath, cancellationToken) || !File.Exists(targetPath))
-                {
-                    throw new InvalidDataException("The audio transcoder did not produce a WAV file.");
+                    throw new InvalidDataException(transcodeError ?? "Audio conversion failed.");
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
-                ValidateWavFileOnDisk(targetPath);
                 fileExported?.Invoke(targetPath);
                 return true;
             }
@@ -293,31 +302,78 @@ namespace AssetStudio
             }
         }
 
-        private static void ValidateWavFileOnDisk(string wavPath)
+        private static bool TryStreamFsb5VorbisToOggFile(
+            AudioClip clip,
+            ResourceReader resource,
+            string targetPath,
+            Action<string>? fileExported,
+            CancellationToken cancellationToken)
         {
-            using var fs = new FileStream(wavPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan);
-            if (fs.Length <= 44)
-            {
-                throw new InvalidDataException("The audio transcoder produced an invalid WAV file.");
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            SafePathValidator.ValidateWritableOutputFilePath(targetPath);
+            EnsureParentDirectory(targetPath);
 
-            Span<byte> riffHeader = stackalloc byte[12];
-            int totalRead = 0;
-            while (totalRead < riffHeader.Length)
+            try
             {
-                int read = fs.Read(riffHeader.Slice(totalRead));
-                if (read <= 0)
+                bool ok;
+                using (var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
                 {
-                    break;
+                    ok = UnityAudioDecoder.TryReconstructFsb5VorbisToStream(
+                        resource,
+                        clip.m_SubsoundIndex,
+                        outFs,
+                        out _,
+                        maxDurationSeconds: null,
+                        cancellationToken);
                 }
-                totalRead += read;
+
+                if (!ok)
+                {
+                    TryDeletePartialExport(targetPath);
+                    return false;
+                }
+
+                fileExported?.Invoke(targetPath);
+                return true;
+            }
+            catch
+            {
+                TryDeletePartialExport(targetPath);
+                throw;
+            }
+        }
+
+        private static bool TryStreamFsb5ManagedToWavFile(
+            AudioClip clip,
+            string targetPath,
+            Action<string>? fileExported,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!UnityAudioDecoder.TryOpenPcmStream(clip, out IAudioPcmStream? pcmStream, out _, downmixToStereo: false)
+                || pcmStream == null)
+            {
+                return false;
             }
 
-            if (totalRead < 12
-                || !riffHeader.Slice(0, 4).SequenceEqual("RIFF"u8)
-                || !riffHeader.Slice(8, 4).SequenceEqual("WAVE"u8))
+            SafePathValidator.ValidateWritableOutputFilePath(targetPath);
+            EnsureParentDirectory(targetPath);
+
+            try
             {
-                throw new InvalidDataException("The audio transcoder produced an invalid WAV file.");
+                using (pcmStream)
+                using (var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
+                {
+                    pcmStream.WriteToWavStream(outFs, loopInfo: null, cancellationToken);
+                }
+
+                fileExported?.Invoke(targetPath);
+                return true;
+            }
+            catch
+            {
+                TryDeletePartialExport(targetPath);
+                throw;
             }
         }
 
@@ -389,7 +445,7 @@ namespace AssetStudio
                 || numSamples == 0
                 || subsoundIndex >= numSamples
                 || (long)numSamples * 8 > sizeOfSampleHeaders
-                || sizeOfSampleHeaders > 16L * 1024L * 1024L
+                || sizeOfSampleHeaders > int.MaxValue
                 || sampleHeadersEnd > resourceSize
                 || audioDataStart > resourceSize)
             {
@@ -488,20 +544,18 @@ namespace AssetStudio
                 return false;
             }
 
-            const long MaxPcmSamples = 256L * 1024L * 1024L;
             long sampleLength64 = (long)activeSample.SampleCount * activeSample.NumChannels;
             long maxSamplesFromPayload = sampleSize64 / bytesPerSample + 1024;
             long wavDataBytes64 = sampleLength64 * 2;
             if (sampleLength64 <= 0
-                || sampleLength64 > MaxPcmSamples
                 || sampleLength64 > maxSamplesFromPayload
                 || wavDataBytes64 <= 0
-                || wavDataBytes64 > int.MaxValue - 44)
+                || (ulong)wavDataBytes64 + 36UL > uint.MaxValue)
             {
                 return false;
             }
 
-            int wavDataBytes = (int)wavDataBytes64;
+            uint wavDataBytes = (uint)wavDataBytes64;
             int channels = activeSample.NumChannels;
             int sampleRate = activeSample.Frequency;
             long readableSamples = Math.Min(sampleLength64, sampleSize64 / bytesPerSample);
@@ -534,7 +588,7 @@ namespace AssetStudio
                     BinaryPrimitives.WriteInt16LittleEndian(wavHeader.Slice(32, 2), (short)(channels * 2));
                     BinaryPrimitives.WriteInt16LittleEndian(wavHeader.Slice(34, 2), 16);
                     "data"u8.CopyTo(wavHeader.Slice(36, 4));
-                    BinaryPrimitives.WriteInt32LittleEndian(wavHeader.Slice(40, 4), wavDataBytes);
+                    BinaryPrimitives.WriteUInt32LittleEndian(wavHeader.Slice(40, 4), wavDataBytes);
                     outFs.Write(wavHeader);
 
                     long samplesWritten = 0;

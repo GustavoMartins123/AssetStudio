@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
+using AssetStudio.Multimedia;
 using AssetStudio.SpecializedExport;
 
 namespace AssetStudio.ExternalMiddleware.Fmod
@@ -16,7 +17,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
         IExternalMiddlewareModule,
         IExternalResourceDetector,
         IExternalContainerReader,
-        IExternalAudioDecoder
+        IExternalAudioDecoder,
+        IExternalStreamingAudioDecoder
     {
         public const string DefaultModuleId = "fmod-audio";
         public const string BankFormatId = "fmod-bank";
@@ -306,6 +308,147 @@ namespace AssetStudio.ExternalMiddleware.Fmod
         public bool CanDecodeCodec(string codec)
         {
             return !string.IsNullOrWhiteSpace(codec) && DecodableCodecs.Contains(codec.Trim());
+        }
+
+        public bool TryOpenPcmStream(
+            ExternalDiscoveryInput input,
+            ExternalStreamDescriptor stream,
+            ExternalDecodeOptions? options,
+            out IAudioPcmStream? pcmStream,
+            out IReadOnlyList<ExternalDiagnostic> diagnostics,
+            out string? errorMessage,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(input);
+            ArgumentNullException.ThrowIfNull(stream);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            pcmStream = null;
+            diagnostics = Array.Empty<ExternalDiagnostic>();
+            errorMessage = null;
+
+            var limits = options?.Limits ?? ExternalResourceLimits.Default;
+            bool isProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
+            bool hasKeySource = HasFmodKeySource(input, options?.FsbDecryptionKey, options?.KeyProfiles, options?.FsbCipherMode);
+
+            if (isProtected && !hasKeySource)
+            {
+                errorMessage = $"FMOD stream '{stream.Name}' is encrypted; supply a matching FMOD key profile to decrypt.";
+                diagnostics = new[]
+                {
+                    new ExternalDiagnostic("FMOD_DECODE_PROTECTED", ExternalDiagnosticSeverity.Warning, errorMessage, stream.Id)
+                };
+                return false;
+            }
+
+            if (!isProtected && !CanDecodeCodec(stream.Codec))
+            {
+                errorMessage = $"FMOD codec '{stream.Codec}' is not decodable by the managed decoder.";
+                diagnostics = new[]
+                {
+                    new ExternalDiagnostic("FMOD_DECODE_UNSUPPORTED_CODEC", ExternalDiagnosticSeverity.Loss, errorMessage, stream.Id)
+                };
+                return false;
+            }
+
+            Stream? containerStream = OpenInputStream(input, limits, out _, out string? loadError);
+            if (containerStream == null)
+            {
+                errorMessage = loadError ?? "Unable to load FMOD container for streaming decode.";
+                return false;
+            }
+
+            bool transferredOwnership = false;
+            try
+            {
+                var effectiveProfiles = ResolveEffectiveKeyProfiles(options?.FsbDecryptionKey, options?.KeyProfiles, options?.FsbCipherMode);
+                FmodSubsoundInfo? subsound = isProtected ? null : TryBuildSubsoundFromMetadata(stream);
+                if (subsound == null)
+                {
+                    string? matchPath = input.FilePath ?? input.RelativePath ?? input.FileName;
+                    var parsed = FmodBankParser.Parse(containerStream, limits, matchPath, explicitCompanionPaths: null, effectiveProfiles, cancellationToken);
+                    for (int i = 0; i < parsed.Subsounds.Count; i++)
+                    {
+                        if (string.Equals(parsed.Subsounds[i].Id, stream.Id, StringComparison.Ordinal))
+                        {
+                            subsound = parsed.Subsounds[i];
+                            break;
+                        }
+                    }
+
+                    if (subsound == null && isProtected && parsed.Subsounds.Count > 0 && !parsed.Subsounds[0].IsEncrypted)
+                    {
+                        subsound = parsed.Subsounds[0];
+                    }
+                }
+
+                if (subsound == null)
+                {
+                    errorMessage = isProtected
+                        ? $"FMOD FSB5 decryption failed for stream '{stream.Name}' with supplied key profile."
+                        : $"FMOD stream '{stream.Id}' was not found in container.";
+                    return false;
+                }
+
+                if (subsound.IsEncrypted)
+                {
+                    errorMessage = subsound.Diagnostic ?? $"FMOD FSB5 decryption failed for stream '{stream.Name}' with supplied key profile.";
+                    diagnostics = new[]
+                    {
+                        new ExternalDiagnostic("FMOD_DECODE_PROTECTED", ExternalDiagnosticSeverity.Warning, errorMessage, stream.Id)
+                    };
+                    return false;
+                }
+
+                if (!TryResolveDecryptionKeyForSubsound(
+                    input,
+                    containerStream,
+                    subsound,
+                    options?.FsbDecryptionKey,
+                    options?.KeyProfiles,
+                    out byte[]? keyBytes,
+                    out var cipherMode,
+                    out string? keyErr,
+                    options?.FsbCipherMode))
+                {
+                    errorMessage = keyErr ?? "FMOD FSB5 decryption key resolution failed.";
+                    diagnostics = new[]
+                    {
+                        new ExternalDiagnostic("FMOD_DECODE_PROTECTED", ExternalDiagnosticSeverity.Warning, errorMessage, stream.Id)
+                    };
+                    return false;
+                }
+
+                transferredOwnership = true;
+                if (!FmodSubsoundPcmStream.TryOpen(
+                    containerStream,
+                    subsound,
+                    leaveOpen: false,
+                    out pcmStream,
+                    out string? openErr,
+                    fsbDecryptionKey: keyBytes,
+                    cipherMode: cipherMode,
+                    maxDurationSeconds: options?.MaxDurationSeconds,
+                    downmixToStereo: false,
+                    cancellationToken: cancellationToken))
+                {
+                    errorMessage = openErr ?? $"Failed to open FMOD stream '{stream.Name}'.";
+                    diagnostics = new[]
+                    {
+                        new ExternalDiagnostic("FMOD_DECODE_FAILED", ExternalDiagnosticSeverity.Warning, errorMessage, stream.Id)
+                    };
+                    return false;
+                }
+
+                return true;
+            }
+            finally
+            {
+                if (!transferredOwnership)
+                {
+                    containerStream.Dispose();
+                }
+            }
         }
 
         internal ExternalMiddlewareKeyProfileSet? ResolveEffectiveKeyProfiles(

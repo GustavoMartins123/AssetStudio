@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace AssetStudio.ExternalMiddleware.Wwise
 {
@@ -89,12 +90,12 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             public bool HasLoop;
             public uint LoopStart;
             public uint LoopEnd;
-            public int FmtOffset;
+            public long FmtOffset;
             public int FmtSize;
-            public int VorbOffset;
+            public long VorbOffset;
             public int VorbSize; // -1 when embedded in fmt(0x42)
-            public int DataOffset;
-            public int DataSize;
+            public long DataOffset;
+            public long DataSize;
             public uint SetupPacketOffset;
             public uint FirstAudioPacketOffset;
             public uint Uid;
@@ -149,8 +150,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     CodebookUid = layout.Uid,
                     ModifiedPackets = layout.ModPackets,
                     PacketHeaderType = layout.HeaderType,
-                    DataOffset = layout.DataOffset,
-                    DataLength = layout.DataSize,
+                    DataOffset = (int)layout.DataOffset,
+                    DataLength = (int)layout.DataSize,
                     SetupPacketOffset = layout.SetupPacketOffset,
                     FirstAudioPacketOffset = layout.FirstAudioPacketOffset,
                     Diagnostic = $"WWISE_VORBIS stream cannot be decoded: {setupError}"
@@ -177,8 +178,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     ModifiedPackets = layout.ModPackets,
                     PacketHeaderType = layout.HeaderType,
                     SetupMode = headers.SetupMode,
-                    DataOffset = layout.DataOffset,
-                    DataLength = layout.DataSize,
+                    DataOffset = (int)layout.DataOffset,
+                    DataLength = (int)layout.DataSize,
                     SetupPacketOffset = layout.SetupPacketOffset,
                     FirstAudioPacketOffset = layout.FirstAudioPacketOffset,
                     Diagnostic = "WWISE_VORBIS stream cannot be decoded: audio packet stream is empty or truncated."
@@ -203,8 +204,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 ModifiedPackets = layout.ModPackets,
                 PacketHeaderType = layout.HeaderType,
                 SetupMode = headers.SetupMode,
-                DataOffset = layout.DataOffset,
-                DataLength = layout.DataSize,
+                DataOffset = (int)layout.DataOffset,
+                DataLength = (int)layout.DataSize,
                 SetupPacketOffset = layout.SetupPacketOffset,
                 FirstAudioPacketOffset = layout.FirstAudioPacketOffset
             };
@@ -215,6 +216,51 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             double maxDurationSeconds = 0.0,
             uint serialNumber = 1u)
         {
+            using var oggOutput = new MemoryStream();
+            var result = ReconstructOggToStream(
+                wemData,
+                oggOutput,
+                maxDurationSeconds > 0.0 ? maxDurationSeconds : null,
+                CancellationToken.None,
+                serialNumber);
+            if (!result.Success)
+            {
+                return result;
+            }
+
+            return new WwiseVorbisDecodeResult
+            {
+                Success = true,
+                OggBytes = oggOutput.ToArray(),
+                Channels = result.Channels,
+                SampleRate = result.SampleRate,
+                SampleCount = result.SampleCount,
+                DurationSeconds = result.DurationSeconds,
+                IsTruncated = result.IsTruncated,
+                SetupMode = result.SetupMode,
+                Diagnostic = result.Diagnostic
+            };
+        }
+
+        /// <summary>
+        /// Streams a reconstructed RFC 3533 Ogg Vorbis (.ogg) byte stream from a Wwise Vorbis WEM span
+        /// directly into <paramref name="oggOutput"/>, flushing each finalized Ogg page incrementally.
+        /// </summary>
+        public static WwiseVorbisDecodeResult ReconstructOggToStream(
+            ReadOnlySpan<byte> wemData,
+            Stream oggOutput,
+            double? maxDurationSeconds = null,
+            CancellationToken cancellationToken = default,
+            uint serialNumber = 1u)
+        {
+            ArgumentNullException.ThrowIfNull(oggOutput);
+            if (!oggOutput.CanWrite)
+            {
+                throw new ArgumentException("Ogg Vorbis output stream must be writable.", nameof(oggOutput));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (!TryParseLayout(wemData, out var layout, out string? error))
             {
                 return new WwiseVorbisDecodeResult
@@ -233,9 +279,10 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 };
             }
 
-            int dataEnd = layout!.DataOffset + layout.DataSize;
-            int offset = layout.DataOffset + (int)layout.FirstAudioPacketOffset;
-            if (offset < layout.DataOffset || offset >= dataEnd)
+            int dataOffset = (int)layout!.DataOffset;
+            int dataEnd = dataOffset + (int)layout.DataSize;
+            int offset = dataOffset + (int)layout.FirstAudioPacketOffset;
+            if (offset < dataOffset || offset >= dataEnd)
             {
                 return new WwiseVorbisDecodeResult
                 {
@@ -244,21 +291,19 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 };
             }
 
-            int estimatedSize = Math.Min(int.MaxValue / 2, layout.DataSize + headers!.SetupPacket.Length + 4096);
-            using var writer = new OggStreamWriter(serialNumber, estimatedSize);
+            using var writer = new OggStreamWriter(oggOutput, serialNumber);
 
             // Vorbis I Appendix A.2 header pages:
             //   Page 0: BOS with Identification packet only (granulePos = 0)
             //   Page 1+: Comment + Setup packets, flushed before first audio packet (granulePos = 0)
-            writer.WritePacket(headers.IdentPacket, granulePos: 0, isBos: true, isEos: false, forceFlush: true);
+            writer.WritePacket(headers!.IdentPacket, granulePos: 0, isBos: true, isEos: false, forceFlush: true);
             writer.WritePacket(headers.CommentPacket, granulePos: 0, isBos: false, isEos: false, forceFlush: false);
             writer.WritePacket(headers.SetupPacket, granulePos: 0, isBos: false, isEos: false, forceFlush: true);
 
             int blockSize0 = headers.BlockSize0Pow is >= 6 and <= 13 ? (1 << headers.BlockSize0Pow) : 0;
             int blockSize1 = headers.BlockSize1Pow is >= 6 and <= 13 ? (1 << headers.BlockSize1Pow) : 0;
-            long maxSamples = maxDurationSeconds > 0.0 && layout.SampleRate > 0
-                ? (long)Math.Ceiling(maxDurationSeconds * layout.SampleRate)
-                : 0L;
+            long maxSamples = ComputeMaxSamples(maxDurationSeconds, layout.SampleRate);
+            int modeBits = headers.ModeBits;
 
             bool prevBlockFlag = false;
             int prevBlockSize = 0;
@@ -270,6 +315,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
             while (offset < dataEnd)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 if (!TryReadPacketHeader(wemData, offset, dataEnd, layout.HeaderType, layout.LittleEndian,
                     out int pktHeaderSize, out int pktSize, out uint pktGranule))
                 {
@@ -301,122 +348,50 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 }
 
                 ReadOnlySpan<byte> rawPacket = wemData.Slice(payloadOffset, pktSize);
-                ReadOnlySpan<byte> outPacket;
-                int curBlockSize = 0;
-
-                if (layout.ModPackets)
+                bool hasNextFirstByte = false;
+                byte nextFirstByte = 0;
+                if (layout.ModPackets && headers.ModeBlockFlag != null && nextOffset < dataEnd)
                 {
-                    if (headers.ModeBlockFlag == null)
-                    {
-                        return new WwiseVorbisDecodeResult
-                        {
-                            Success = false,
-                            Diagnostic = "WWISE_VORBIS reconstruction failed: missing mode block flags for modified packets."
-                        };
-                    }
-
-                    int modeBits = headers.ModeBits;
                     int modeNumber = modeBits == 0 ? 0 : (rawPacket[0] & ((1 << modeBits) - 1));
-                    if ((uint)modeNumber >= (uint)headers.ModeBlockFlag.Length)
+                    if ((uint)modeNumber < (uint)headers.ModeBlockFlag.Length
+                        && headers.ModeBlockFlag[modeNumber]
+                        && TryReadPacketHeader(wemData, nextOffset, dataEnd, layout.HeaderType, layout.LittleEndian,
+                            out int nextHdrSize, out int nextPktSize, out _)
+                        && nextPktSize > 0
+                        && nextOffset + nextHdrSize < dataEnd)
                     {
-                        return new WwiseVorbisDecodeResult
-                        {
-                            Success = false,
-                            Diagnostic = $"WWISE_VORBIS reconstruction failed: modified packet mode {modeNumber} out of range (modes={headers.ModeBlockFlag.Length})."
-                        };
+                        nextFirstByte = wemData[nextOffset + nextHdrSize];
+                        hasNextFirstByte = true;
                     }
-
-                    bool curLong = headers.ModeBlockFlag[modeNumber];
-                    curBlockSize = curLong ? blockSize1 : blockSize0;
-
-                    pktBitWriter!.Reset();
-                    pktBitWriter.WriteBits(0u, 1); // Vorbis audio packet type = 0
-                    pktBitWriter.WriteBits((uint)modeNumber, modeBits);
-
-                    if (curLong)
-                    {
-                        bool nextBlockFlag = false;
-                        if (nextOffset < dataEnd
-                            && TryReadPacketHeader(wemData, nextOffset, dataEnd, layout.HeaderType, layout.LittleEndian,
-                                out int nextHdrSize, out int nextPktSize, out _)
-                            && nextPktSize > 0
-                            && nextOffset + nextHdrSize < dataEnd)
-                        {
-                            byte nextFirst = wemData[nextOffset + nextHdrSize];
-                            int nextMode = modeBits == 0 ? 0 : (nextFirst & ((1 << modeBits) - 1));
-                            if ((uint)nextMode < (uint)headers.ModeBlockFlag.Length)
-                            {
-                                nextBlockFlag = headers.ModeBlockFlag[nextMode];
-                            }
-                        }
-
-                        pktBitWriter.WriteBits(prevBlockFlag ? 1u : 0u, 1);
-                        pktBitWriter.WriteBits(nextBlockFlag ? 1u : 0u, 1);
-                    }
-
-                    prevBlockFlag = curLong;
-
-                    int remBits = 8 - modeBits;
-                    if (remBits > 0)
-                    {
-                        uint remainder = (uint)(rawPacket[0] >> modeBits);
-                        pktBitWriter.WriteBits(remainder, remBits);
-                    }
-
-                    for (int i = 1; i < rawPacket.Length; i++)
-                    {
-                        pktBitWriter.WriteBits(rawPacket[i], 8);
-                    }
-
-                    pktBitWriter.PadToByte();
-                    outPacket = pktBitWriter.WrittenSpan;
                 }
-                else
+
+                if (!WriteTransformedPacket(
+                    writer,
+                    layout,
+                    headers,
+                    rawPacket,
+                    pktGranule,
+                    nextFirstByte,
+                    hasNextFirstByte,
+                    blockSize0,
+                    blockSize1,
+                    maxSamples,
+                    reachedEof: nextOffset >= dataEnd,
+                    pktBitWriter,
+                    ref prevBlockFlag,
+                    ref prevBlockSize,
+                    ref granulePos,
+                    ref truncated,
+                    out bool isLast,
+                    out string? packetError))
                 {
-                    outPacket = rawPacket;
-                    if (headers.ModeBlockFlag != null && (rawPacket[0] & 1) == 0)
+                    return new WwiseVorbisDecodeResult
                     {
-                        int modeBits = headers.ModeBits;
-                        int modeNumber = modeBits == 0 ? 0 : ((rawPacket[0] >> 1) & ((1 << modeBits) - 1));
-                        if ((uint)modeNumber < (uint)headers.ModeBlockFlag.Length)
-                        {
-                            curBlockSize = headers.ModeBlockFlag[modeNumber] ? blockSize1 : blockSize0;
-                        }
-                    }
+                        Success = false,
+                        Diagnostic = packetError
+                    };
                 }
 
-                if (curBlockSize > 0)
-                {
-                    if (prevBlockSize == 0)
-                    {
-                        granulePos = 0;
-                    }
-                    else
-                    {
-                        granulePos += (prevBlockSize + curBlockSize) / 4;
-                    }
-                    prevBlockSize = curBlockSize;
-                }
-                else if (!layout.NoGranule && pktGranule != 0xFFFFFFFFu)
-                {
-                    granulePos = pktGranule;
-                }
-
-                bool reachedEof = nextOffset >= dataEnd;
-                bool reachedDurationCap = maxSamples > 0 && granulePos >= maxSamples && !reachedEof;
-                bool isLast = reachedEof || reachedDurationCap;
-
-                long packetGranuleOut = granulePos;
-                if (reachedEof && layout.SampleCount > 0 && packetGranuleOut > layout.SampleCount)
-                {
-                    packetGranuleOut = layout.SampleCount;
-                }
-                else if (reachedDurationCap)
-                {
-                    truncated = true;
-                }
-
-                writer.WritePacket(outPacket, packetGranuleOut, isBos: false, isEos: isLast, forceFlush: isLast);
                 packetCount++;
                 offset = nextOffset;
 
@@ -435,6 +410,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 };
             }
 
+            writer.Flush();
+
             long finalSamples = truncated
                 ? granulePos
                 : (layout.SampleCount > 0 ? layout.SampleCount : granulePos);
@@ -443,7 +420,6 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             return new WwiseVorbisDecodeResult
             {
                 Success = true,
-                OggBytes = writer.ToArray(),
                 Channels = layout.Channels,
                 SampleRate = layout.SampleRate,
                 SampleCount = finalSamples,
@@ -451,6 +427,382 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 IsTruncated = truncated,
                 SetupMode = headers.SetupMode
             };
+        }
+
+        /// <summary>
+        /// Streams a reconstructed RFC 3533 Ogg Vorbis (.ogg) byte stream from a seekable Wwise Vorbis WEM stream
+        /// directly into <paramref name="oggOutput"/> with O(packet) memory usage and incremental page flushing.
+        /// </summary>
+        public static WwiseVorbisDecodeResult ReconstructOggToStream(
+            Stream wemStream,
+            Stream oggOutput,
+            double? maxDurationSeconds = null,
+            CancellationToken cancellationToken = default,
+            uint serialNumber = 1u)
+        {
+            ArgumentNullException.ThrowIfNull(wemStream);
+            ArgumentNullException.ThrowIfNull(oggOutput);
+            if (!oggOutput.CanWrite)
+            {
+                throw new ArgumentException("Ogg Vorbis output stream must be writable.", nameof(oggOutput));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!wemStream.CanRead || !wemStream.CanSeek)
+            {
+                return new WwiseVorbisDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = "WWISE_VORBIS reconstruction failed: input stream must be readable and seekable."
+                };
+            }
+
+            if (wemStream is MemoryStream ms && ms.TryGetBuffer(out ArraySegment<byte> buffer))
+            {
+                return ReconstructOggToStream(
+                    buffer.AsSpan(),
+                    oggOutput,
+                    maxDurationSeconds,
+                    cancellationToken,
+                    serialNumber);
+            }
+
+            if (!TryParseLayoutFromStream(wemStream, out var layout, out string? error, cancellationToken))
+            {
+                return new WwiseVorbisDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = $"WWISE_VORBIS reconstruction failed: {error}"
+                };
+            }
+
+            if (!TryReconstructHeadersFromStream(wemStream, layout!, out var headers, out string? setupError))
+            {
+                return new WwiseVorbisDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = $"WWISE_VORBIS reconstruction failed: {setupError}"
+                };
+            }
+
+            long dataEnd = layout!.DataOffset + layout.DataSize;
+            long offset = layout.DataOffset + layout.FirstAudioPacketOffset;
+            if (offset < layout.DataOffset || offset >= dataEnd)
+            {
+                return new WwiseVorbisDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = "WWISE_VORBIS reconstruction failed: first audio packet offset is out of range."
+                };
+            }
+
+            using var writer = new OggStreamWriter(oggOutput, serialNumber);
+
+            writer.WritePacket(headers!.IdentPacket, granulePos: 0, isBos: true, isEos: false, forceFlush: true);
+            writer.WritePacket(headers.CommentPacket, granulePos: 0, isBos: false, isEos: false, forceFlush: false);
+            writer.WritePacket(headers.SetupPacket, granulePos: 0, isBos: false, isEos: false, forceFlush: true);
+
+            int blockSize0 = headers.BlockSize0Pow is >= 6 and <= 13 ? (1 << headers.BlockSize0Pow) : 0;
+            int blockSize1 = headers.BlockSize1Pow is >= 6 and <= 13 ? (1 << headers.BlockSize1Pow) : 0;
+            long maxSamples = ComputeMaxSamples(maxDurationSeconds, layout.SampleRate);
+            int modeBits = headers.ModeBits;
+
+            bool prevBlockFlag = false;
+            int prevBlockSize = 0;
+            long granulePos = 0;
+            long packetCount = 0;
+            bool truncated = false;
+
+            var pktBitWriter = layout.ModPackets ? new LsbBitWriter(4096) : null;
+            byte[] packetScratch = ArrayPool<byte>.Shared.Rent(4096);
+            try
+            {
+                while (offset < dataEnd)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (!TryReadPacketHeaderFromStream(wemStream, offset, dataEnd, layout.HeaderType, layout.LittleEndian,
+                        out int pktHeaderSize, out int pktSize, out uint pktGranule))
+                    {
+                        return new WwiseVorbisDecodeResult
+                        {
+                            Success = false,
+                            Diagnostic = "WWISE_VORBIS reconstruction failed: audio packet header is truncated."
+                        };
+                    }
+
+                    if (pktSize <= 0)
+                    {
+                        return new WwiseVorbisDecodeResult
+                        {
+                            Success = false,
+                            Diagnostic = "WWISE_VORBIS reconstruction failed: encountered zero-length audio packet."
+                        };
+                    }
+
+                    long payloadOffset = offset + pktHeaderSize;
+                    long nextOffset = payloadOffset + pktSize;
+                    if (nextOffset > dataEnd || nextOffset <= offset)
+                    {
+                        return new WwiseVorbisDecodeResult
+                        {
+                            Success = false,
+                            Diagnostic = "WWISE_VORBIS reconstruction failed: audio packet payload exceeds data chunk."
+                        };
+                    }
+
+                    if (packetScratch.Length < pktSize)
+                    {
+                        byte[] old = packetScratch;
+                        packetScratch = Array.Empty<byte>();
+                        ArrayPool<byte>.Shared.Return(old);
+                        packetScratch = ArrayPool<byte>.Shared.Rent(pktSize);
+                    }
+
+                    wemStream.Position = payloadOffset;
+                    if (!TryReadExact(wemStream, packetScratch.AsSpan(0, pktSize)))
+                    {
+                        return new WwiseVorbisDecodeResult
+                        {
+                            Success = false,
+                            Diagnostic = "WWISE_VORBIS reconstruction failed: audio packet payload is truncated."
+                        };
+                    }
+
+                    ReadOnlySpan<byte> rawPacket = packetScratch.AsSpan(0, pktSize);
+                    bool hasNextFirstByte = false;
+                    byte nextFirstByte = 0;
+                    if (layout.ModPackets && headers.ModeBlockFlag != null && nextOffset < dataEnd)
+                    {
+                        int modeNumber = modeBits == 0 ? 0 : (rawPacket[0] & ((1 << modeBits) - 1));
+                        if ((uint)modeNumber < (uint)headers.ModeBlockFlag.Length
+                            && headers.ModeBlockFlag[modeNumber]
+                            && TryReadPacketHeaderFromStream(wemStream, nextOffset, dataEnd, layout.HeaderType, layout.LittleEndian,
+                                out int nextHdrSize, out int nextPktSize, out _)
+                            && nextPktSize > 0
+                            && nextOffset + nextHdrSize < dataEnd)
+                        {
+                            int nextByte = wemStream.ReadByte();
+                            if (nextByte >= 0)
+                            {
+                                nextFirstByte = (byte)nextByte;
+                                hasNextFirstByte = true;
+                            }
+                        }
+                    }
+
+                    if (!WriteTransformedPacket(
+                        writer,
+                        layout,
+                        headers,
+                        rawPacket,
+                        pktGranule,
+                        nextFirstByte,
+                        hasNextFirstByte,
+                        blockSize0,
+                        blockSize1,
+                        maxSamples,
+                        reachedEof: nextOffset >= dataEnd,
+                        pktBitWriter,
+                        ref prevBlockFlag,
+                        ref prevBlockSize,
+                        ref granulePos,
+                        ref truncated,
+                        out bool isLast,
+                        out string? packetError))
+                    {
+                        return new WwiseVorbisDecodeResult
+                        {
+                            Success = false,
+                            Diagnostic = packetError
+                        };
+                    }
+
+                    packetCount++;
+                    offset = nextOffset;
+
+                    if (isLast)
+                    {
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                if (packetScratch.Length > 0)
+                {
+                    ArrayPool<byte>.Shared.Return(packetScratch);
+                }
+            }
+
+            if (packetCount == 0)
+            {
+                return new WwiseVorbisDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = "WWISE_VORBIS reconstruction failed: no audio packets found."
+                };
+            }
+
+            writer.Flush();
+
+            long finalSamples = truncated
+                ? granulePos
+                : (layout.SampleCount > 0 ? layout.SampleCount : granulePos);
+            double duration = layout.SampleRate > 0 ? (double)finalSamples / layout.SampleRate : 0.0;
+
+            return new WwiseVorbisDecodeResult
+            {
+                Success = true,
+                Channels = layout.Channels,
+                SampleRate = layout.SampleRate,
+                SampleCount = finalSamples,
+                DurationSeconds = Math.Round(duration, 6),
+                IsTruncated = truncated,
+                SetupMode = headers.SetupMode
+            };
+        }
+
+        private static long ComputeMaxSamples(double? maxDurationSeconds, int sampleRate)
+        {
+            if (!maxDurationSeconds.HasValue || !double.IsFinite(maxDurationSeconds.Value) || maxDurationSeconds.Value <= 0.0 || sampleRate <= 0)
+            {
+                return 0L;
+            }
+
+            double scaled = Math.Ceiling(maxDurationSeconds.Value * sampleRate);
+            return scaled > 0.0 && scaled < long.MaxValue ? (long)scaled : 0L;
+        }
+
+        private static bool WriteTransformedPacket(
+            OggStreamWriter writer,
+            ParsedWemLayout layout,
+            ReconstructedHeaders headers,
+            ReadOnlySpan<byte> rawPacket,
+            uint pktGranule,
+            byte nextFirstByte,
+            bool hasNextFirstByte,
+            int blockSize0,
+            int blockSize1,
+            long maxSamples,
+            bool reachedEof,
+            LsbBitWriter? pktBitWriter,
+            ref bool prevBlockFlag,
+            ref int prevBlockSize,
+            ref long granulePos,
+            ref bool truncated,
+            out bool isLast,
+            out string? error)
+        {
+            isLast = false;
+            error = null;
+
+            ReadOnlySpan<byte> outPacket;
+            int curBlockSize = 0;
+
+            if (layout.ModPackets)
+            {
+                if (headers.ModeBlockFlag == null)
+                {
+                    error = "WWISE_VORBIS reconstruction failed: missing mode block flags for modified packets.";
+                    return false;
+                }
+
+                int modeBits = headers.ModeBits;
+                int modeNumber = modeBits == 0 ? 0 : (rawPacket[0] & ((1 << modeBits) - 1));
+                if ((uint)modeNumber >= (uint)headers.ModeBlockFlag.Length)
+                {
+                    error = $"WWISE_VORBIS reconstruction failed: modified packet mode {modeNumber} out of range (modes={headers.ModeBlockFlag.Length}).";
+                    return false;
+                }
+
+                bool curLong = headers.ModeBlockFlag[modeNumber];
+                curBlockSize = curLong ? blockSize1 : blockSize0;
+
+                pktBitWriter!.Reset();
+                pktBitWriter.WriteBits(0u, 1); // Vorbis audio packet type = 0
+                pktBitWriter.WriteBits((uint)modeNumber, modeBits);
+
+                if (curLong)
+                {
+                    bool nextBlockFlag = false;
+                    if (hasNextFirstByte)
+                    {
+                        int nextMode = modeBits == 0 ? 0 : (nextFirstByte & ((1 << modeBits) - 1));
+                        if ((uint)nextMode < (uint)headers.ModeBlockFlag.Length)
+                        {
+                            nextBlockFlag = headers.ModeBlockFlag[nextMode];
+                        }
+                    }
+
+                    pktBitWriter.WriteBits(prevBlockFlag ? 1u : 0u, 1);
+                    pktBitWriter.WriteBits(nextBlockFlag ? 1u : 0u, 1);
+                }
+
+                prevBlockFlag = curLong;
+
+                int remBits = 8 - modeBits;
+                if (remBits > 0)
+                {
+                    uint remainder = (uint)(rawPacket[0] >> modeBits);
+                    pktBitWriter.WriteBits(remainder, remBits);
+                }
+
+                for (int i = 1; i < rawPacket.Length; i++)
+                {
+                    pktBitWriter.WriteBits(rawPacket[i], 8);
+                }
+
+                pktBitWriter.PadToByte();
+                outPacket = pktBitWriter.WrittenSpan;
+            }
+            else
+            {
+                outPacket = rawPacket;
+                if (headers.ModeBlockFlag != null && (rawPacket[0] & 1) == 0)
+                {
+                    int modeBits = headers.ModeBits;
+                    int modeNumber = modeBits == 0 ? 0 : ((rawPacket[0] >> 1) & ((1 << modeBits) - 1));
+                    if ((uint)modeNumber < (uint)headers.ModeBlockFlag.Length)
+                    {
+                        curBlockSize = headers.ModeBlockFlag[modeNumber] ? blockSize1 : blockSize0;
+                    }
+                }
+            }
+
+            if (curBlockSize > 0)
+            {
+                if (prevBlockSize == 0)
+                {
+                    granulePos = 0;
+                }
+                else
+                {
+                    granulePos += (prevBlockSize + curBlockSize) / 4;
+                }
+                prevBlockSize = curBlockSize;
+            }
+            else if (!layout.NoGranule && pktGranule != 0xFFFFFFFFu)
+            {
+                granulePos = pktGranule;
+            }
+
+            bool reachedDurationCap = maxSamples > 0 && granulePos >= maxSamples && !reachedEof;
+            isLast = reachedEof || reachedDurationCap;
+
+            long packetGranuleOut = granulePos;
+            if (reachedEof && layout.SampleCount > 0 && packetGranuleOut > layout.SampleCount)
+            {
+                packetGranuleOut = layout.SampleCount;
+            }
+            else if (reachedDurationCap)
+            {
+                truncated = true;
+            }
+
+            writer.WritePacket(outPacket, packetGranuleOut, isBos: false, isEos: isLast, forceFlush: isLast);
+            return true;
         }
 
         private static bool TryParseLayout(ReadOnlySpan<byte> data, out ParsedWemLayout? layout, out string? error)
@@ -553,6 +905,242 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 pos = (int)nextUnpadded;
             }
 
+            return TryBuildLayoutFromChunks(
+                littleEndian,
+                fmtOffset >= 0 ? data.Slice(fmtOffset, fmtSize) : ReadOnlySpan<byte>.Empty,
+                fmtOffset,
+                fmtSize,
+                vorbOffset >= 0 ? data.Slice(vorbOffset, vorbSize) : ReadOnlySpan<byte>.Empty,
+                vorbOffset,
+                vorbSize,
+                smplOffset >= 0 ? data.Slice(smplOffset, smplSize) : ReadOnlySpan<byte>.Empty,
+                smplSize,
+                metaOffset >= 0 ? data.Slice(metaOffset, metaSize) : ReadOnlySpan<byte>.Empty,
+                metaSize,
+                dataOffset,
+                dataSize,
+                out layout,
+                out error);
+        }
+
+        private static bool TryParseLayoutFromStream(
+            Stream stream,
+            out ParsedWemLayout? layout,
+            out string? error,
+            CancellationToken cancellationToken)
+        {
+            layout = null;
+            error = null;
+
+            long streamLength = stream.Length;
+            if (streamLength < 12)
+            {
+                error = "input is smaller than a RIFF/RIFX header.";
+                return false;
+            }
+
+            stream.Position = 0;
+            Span<byte> riff = stackalloc byte[12];
+            if (!TryReadExact(stream, riff))
+            {
+                error = "input is smaller than a RIFF/RIFX header.";
+                return false;
+            }
+
+            bool littleEndian;
+            if (riff[0] == (byte)'R' && riff[1] == (byte)'I' && riff[2] == (byte)'F' && riff[3] == (byte)'F')
+            {
+                littleEndian = true;
+            }
+            else if (riff[0] == (byte)'R' && riff[1] == (byte)'I' && riff[2] == (byte)'F' && riff[3] == (byte)'X')
+            {
+                littleEndian = false;
+            }
+            else
+            {
+                error = "missing RIFF/RIFX signature.";
+                return false;
+            }
+
+            if (riff[8] != (byte)'W' || riff[9] != (byte)'A' || riff[10] != (byte)'V' || riff[11] != (byte)'E')
+            {
+                error = "missing WAVE form identifier.";
+                return false;
+            }
+
+            uint riffBody = ReadU32(riff.Slice(4, 4), littleEndian);
+            long riffEnd = Math.Max(12L, Math.Min(streamLength, (long)riffBody + 8L));
+
+            Span<byte> fmtBuf = stackalloc byte[0x42];
+            Span<byte> vorbBuf = stackalloc byte[0x34];
+            Span<byte> smplBuf = stackalloc byte[60];
+            Span<byte> metaBuf = stackalloc byte[8];
+            Span<byte> chunkHeader = stackalloc byte[8];
+            Span<byte> padProbe = stackalloc byte[5];
+
+            long fmtOffset = -1;
+            int fmtSize = -1;
+            int fmtLoaded = 0;
+            long vorbOffset = -1;
+            int vorbSize = -1;
+            int vorbLoaded = 0;
+            int smplSize = -1;
+            int smplLoaded = 0;
+            int metaSize = -1;
+            int metaLoaded = 0;
+            long dataOffset = -1;
+            long dataSize = -1;
+
+            long pos = 12;
+            while (pos + 8 <= riffEnd)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                stream.Position = pos;
+                if (!TryReadExact(stream, chunkHeader))
+                {
+                    break;
+                }
+
+                uint chunkSizeU = ReadU32(chunkHeader.Slice(4, 4), littleEndian);
+                long payloadStart = pos + 8;
+                if (chunkSizeU > (ulong)(riffEnd - payloadStart))
+                {
+                    error = $"RIFF chunk at offset 0x{pos:X} is truncated.";
+                    return false;
+                }
+
+                ReadOnlySpan<byte> tag = chunkHeader.Slice(0, 4);
+                if (TagEquals(tag, "fmt "))
+                {
+                    fmtOffset = payloadStart;
+                    fmtSize = chunkSizeU <= int.MaxValue ? (int)chunkSizeU : int.MaxValue;
+                    fmtLoaded = 0;
+                    if (chunkSizeU <= (uint)fmtBuf.Length)
+                    {
+                        int toRead = (int)chunkSizeU;
+                        if (toRead > 0 && !TryReadExact(stream, fmtBuf.Slice(0, toRead)))
+                        {
+                            error = $"RIFF chunk at offset 0x{pos:X} is truncated.";
+                            return false;
+                        }
+                        fmtLoaded = toRead;
+                    }
+                }
+                else if (TagEquals(tag, "vorb"))
+                {
+                    vorbOffset = payloadStart;
+                    vorbSize = chunkSizeU <= int.MaxValue ? (int)chunkSizeU : int.MaxValue;
+                    vorbLoaded = 0;
+                    if (chunkSizeU <= (uint)vorbBuf.Length)
+                    {
+                        int toRead = (int)chunkSizeU;
+                        if (toRead > 0 && !TryReadExact(stream, vorbBuf.Slice(0, toRead)))
+                        {
+                            error = $"RIFF chunk at offset 0x{pos:X} is truncated.";
+                            return false;
+                        }
+                        vorbLoaded = toRead;
+                    }
+                }
+                else if (TagEquals(tag, "smpl"))
+                {
+                    smplSize = chunkSizeU <= int.MaxValue ? (int)chunkSizeU : int.MaxValue;
+                    smplLoaded = 0;
+                    if (chunkSizeU >= 60u)
+                    {
+                        if (!TryReadExact(stream, smplBuf))
+                        {
+                            error = $"RIFF chunk at offset 0x{pos:X} is truncated.";
+                            return false;
+                        }
+                        smplLoaded = 60;
+                    }
+                }
+                else if (TagEquals(tag, "data"))
+                {
+                    dataOffset = payloadStart;
+                    dataSize = chunkSizeU;
+                }
+                else if (TagEquals(tag, "meta"))
+                {
+                    metaSize = chunkSizeU <= int.MaxValue ? (int)chunkSizeU : int.MaxValue;
+                    metaLoaded = 0;
+                    if (chunkSizeU >= 8u)
+                    {
+                        if (!TryReadExact(stream, metaBuf))
+                        {
+                            error = $"RIFF chunk at offset 0x{pos:X} is truncated.";
+                            return false;
+                        }
+                        metaLoaded = 8;
+                    }
+                }
+
+                long nextUnpadded = payloadStart + (long)chunkSizeU;
+                if ((chunkSizeU & 1u) == 1u && nextUnpadded < riffEnd)
+                {
+                    int probeLen = (int)Math.Min(5L, riffEnd - nextUnpadded);
+                    if (probeLen >= 4)
+                    {
+                        stream.Position = nextUnpadded;
+                        if (TryReadExact(stream, padProbe.Slice(0, probeLen)))
+                        {
+                            bool unpaddedLooksLikeTag = nextUnpadded + 8 <= riffEnd && LooksLikeAsciiFourCc(padProbe.Slice(0, 4));
+                            bool paddedLooksLikeTag = nextUnpadded + 9 <= riffEnd && padProbe[0] == 0 && LooksLikeAsciiFourCc(padProbe.Slice(1, 4));
+                            if (!unpaddedLooksLikeTag && paddedLooksLikeTag)
+                            {
+                                nextUnpadded++;
+                            }
+                        }
+                    }
+                }
+
+                if (nextUnpadded <= pos || nextUnpadded > riffEnd)
+                {
+                    break;
+                }
+                pos = nextUnpadded;
+            }
+
+            return TryBuildLayoutFromChunks(
+                littleEndian,
+                fmtBuf.Slice(0, fmtLoaded),
+                fmtOffset,
+                fmtSize,
+                vorbBuf.Slice(0, vorbLoaded),
+                vorbOffset,
+                vorbSize,
+                smplBuf.Slice(0, smplLoaded),
+                smplSize,
+                metaBuf.Slice(0, metaLoaded),
+                metaSize,
+                dataOffset,
+                dataSize,
+                out layout,
+                out error);
+        }
+
+        private static bool TryBuildLayoutFromChunks(
+            bool littleEndian,
+            ReadOnlySpan<byte> fmt,
+            long fmtOffset,
+            int fmtSize,
+            ReadOnlySpan<byte> vorbChunk,
+            long vorbOffset,
+            int vorbSize,
+            ReadOnlySpan<byte> smpl,
+            int smplSize,
+            ReadOnlySpan<byte> meta,
+            int metaSize,
+            long dataOffset,
+            long dataSize,
+            out ParsedWemLayout? layout,
+            out string? error)
+        {
+            layout = null;
+            error = null;
+
             if (fmtOffset < 0 || dataOffset < 0 || dataSize <= 0)
             {
                 error = "missing required 'fmt ' or 'data' chunk.";
@@ -571,13 +1159,12 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 return false;
             }
 
-            if (fmtSize < 0x12)
+            if (fmtSize < 0x12 || fmt.Length < fmtSize)
             {
                 error = "'fmt ' chunk is too short for Wwise Vorbis.";
                 return false;
             }
 
-            var fmt = data.Slice(fmtOffset, fmtSize);
             ushort codecId = ReadU16(fmt.Slice(0, 2), littleEndian);
             if (codecId != (ushort)WwiseWemCodec.Vorbis)
             {
@@ -610,26 +1197,30 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 return false;
             }
 
+            ReadOnlySpan<byte> vorb;
             if (vorbOffset < 0)
             {
                 vorbOffset = fmtOffset + 0x18;
                 vorbSize = -1;
+                vorb = fmt.Slice(0x18, 0x2A);
             }
-
-            if (vorbSize is not (-1 or 0x28 or 0x2A or 0x2C or 0x32 or 0x34))
+            else
             {
-                error = $"unsupported 'vorb' header size 0x{vorbSize:X} (expected 0x28, 0x2A, 0x2C, 0x32, or 0x34).";
-                return false;
+                if (vorbSize is not (0x28 or 0x2A or 0x2C or 0x32 or 0x34))
+                {
+                    error = $"unsupported 'vorb' header size 0x{vorbSize:X} (expected 0x28, 0x2A, 0x2C, 0x32, or 0x34).";
+                    return false;
+                }
+
+                if (vorbChunk.Length < vorbSize)
+                {
+                    error = "Vorbis header chunk exceeds buffer bounds.";
+                    return false;
+                }
+
+                vorb = vorbChunk.Slice(0, vorbSize);
             }
 
-            int effectiveVorbBytes = vorbSize == -1 ? 0x2A : vorbSize;
-            if (vorbOffset < 0 || vorbOffset + effectiveVorbBytes > data.Length)
-            {
-                error = "Vorbis header chunk exceeds buffer bounds.";
-                return false;
-            }
-
-            var vorb = data.Slice(vorbOffset, effectiveVorbBytes);
             uint sampleCount = ReadU32(vorb.Slice(0, 4), littleEndian);
 
             bool noGranule = false;
@@ -658,10 +1249,10 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     modPackets = true;
                 }
 
-                if (metaOffset >= 0 && metaSize >= 8 && vorbSize == -1)
+                if (metaSize >= 8 && meta.Length >= 8 && vorbSize == -1)
                 {
-                    uint metaSetupBase = ReadU32(data.Slice(metaOffset, 4), littleEndian);
-                    uint metaExtraSize = ReadU32(data.Slice(metaOffset + 4, 4), littleEndian);
+                    uint metaSetupBase = ReadU32(meta.Slice(0, 4), littleEndian);
+                    uint metaExtraSize = ReadU32(meta.Slice(4, 4), littleEndian);
                     if (metaSetupBase == setupOffset && (long)setupOffset + metaExtraSize < firstAudioOffset)
                     {
                         setupOffset += metaExtraSize;
@@ -694,7 +1285,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 }
             }
 
-            if (setupOffset >= (uint)dataSize || firstAudioOffset <= setupOffset || firstAudioOffset > (uint)dataSize)
+            if ((long)setupOffset >= dataSize || firstAudioOffset <= setupOffset || (long)firstAudioOffset > dataSize)
             {
                 error = $"invalid packet offsets (setup=0x{setupOffset:X}, firstAudio=0x{firstAudioOffset:X}, dataSize=0x{dataSize:X}).";
                 return false;
@@ -703,13 +1294,13 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             bool hasLoop = false;
             uint loopStart = 0;
             uint loopEnd = 0;
-            if (smplOffset >= 0 && smplSize >= 60)
+            if (smplSize >= 60 && smpl.Length >= 60)
             {
-                uint loopCount = ReadU32(data.Slice(smplOffset + 0x1C, 4), littleEndian);
+                uint loopCount = ReadU32(smpl.Slice(0x1C, 4), littleEndian);
                 if (loopCount > 0)
                 {
-                    uint rawStart = ReadU32(data.Slice(smplOffset + 0x2C, 4), littleEndian);
-                    uint rawEnd = ReadU32(data.Slice(smplOffset + 0x30, 4), littleEndian);
+                    uint rawStart = ReadU32(smpl.Slice(0x2C, 4), littleEndian);
+                    uint rawEnd = ReadU32(smpl.Slice(0x30, 4), littleEndian);
                     uint normalizedEnd = rawEnd == 0 ? sampleCount : (rawEnd < sampleCount ? rawEnd + 1 : rawEnd);
                     if (normalizedEnd > rawStart && (sampleCount == 0 || normalizedEnd <= sampleCount))
                     {
@@ -749,6 +1340,67 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             return true;
         }
 
+        private static bool TryReconstructHeadersFromStream(
+            Stream wemStream,
+            ParsedWemLayout layout,
+            out ReconstructedHeaders? headers,
+            out string? error)
+        {
+            headers = null;
+            long setupStart = layout.DataOffset + layout.SetupPacketOffset;
+            long headerSpanLength = (long)layout.FirstAudioPacketOffset - layout.SetupPacketOffset;
+            if (headerSpanLength <= 0 || headerSpanLength > int.MaxValue || setupStart + headerSpanLength > layout.DataOffset + layout.DataSize)
+            {
+                error = "setup packet payload bounds are invalid.";
+                return false;
+            }
+
+            int len = (int)headerSpanLength;
+            byte[] rented = ArrayPool<byte>.Shared.Rent(len);
+            try
+            {
+                wemStream.Position = setupStart;
+                if (!TryReadExact(wemStream, rented.AsSpan(0, len)))
+                {
+                    error = "setup packet payload is truncated.";
+                    return false;
+                }
+
+                var headerLayout = new ParsedWemLayout
+                {
+                    LittleEndian = layout.LittleEndian,
+                    Channels = layout.Channels,
+                    SampleRate = layout.SampleRate,
+                    AvgBytesPerSec = layout.AvgBytesPerSec,
+                    SampleCount = layout.SampleCount,
+                    HasLoop = layout.HasLoop,
+                    LoopStart = layout.LoopStart,
+                    LoopEnd = layout.LoopEnd,
+                    FmtOffset = layout.FmtOffset,
+                    FmtSize = layout.FmtSize,
+                    VorbOffset = layout.VorbOffset,
+                    VorbSize = layout.VorbSize,
+                    DataOffset = 0,
+                    DataSize = len,
+                    SetupPacketOffset = 0,
+                    FirstAudioPacketOffset = (uint)len,
+                    Uid = layout.Uid,
+                    BlockSize0Pow = layout.BlockSize0Pow,
+                    BlockSize1Pow = layout.BlockSize1Pow,
+                    HeaderTriadPresent = layout.HeaderTriadPresent,
+                    NoGranule = layout.NoGranule,
+                    ModPackets = layout.ModPackets,
+                    HeaderType = layout.HeaderType
+                };
+
+                return TryReconstructHeaders(rented.AsSpan(0, len), headerLayout, out headers, out error);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+
         private static bool TryReconstructHeaders(
             ReadOnlySpan<byte> wemData,
             ParsedWemLayout layout,
@@ -763,8 +1415,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 return TryReadHeaderTriad(wemData, layout, out headers, out error);
             }
 
-            int dataEnd = layout.DataOffset + layout.DataSize;
-            int setupPos = layout.DataOffset + (int)layout.SetupPacketOffset;
+            int dataEnd = (int)layout.DataOffset + (int)layout.DataSize;
+            int setupPos = (int)layout.DataOffset + (int)layout.SetupPacketOffset;
             if (!TryReadPacketHeader(wemData, setupPos, dataEnd, layout.HeaderType, layout.LittleEndian,
                 out int hdrSize, out int setupSize, out uint setupGranule))
             {
@@ -786,9 +1438,9 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 return false;
             }
 
-            if (setupNextOffset != layout.DataOffset + (int)layout.FirstAudioPacketOffset)
+            if (setupNextOffset != (int)layout.DataOffset + (int)layout.FirstAudioPacketOffset)
             {
-                error = $"first audio packet offset (0x{layout.FirstAudioPacketOffset:X}) does not immediately follow setup packet (0x{setupNextOffset - layout.DataOffset:X}).";
+                error = $"first audio packet offset (0x{layout.FirstAudioPacketOffset:X}) does not immediately follow setup packet (0x{setupNextOffset - (int)layout.DataOffset:X}).";
                 return false;
             }
 
@@ -884,8 +1536,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         {
             headers = null;
             error = null;
-            int dataEnd = layout.DataOffset + layout.DataSize;
-            int pos = layout.DataOffset + (int)layout.SetupPacketOffset;
+            int dataEnd = (int)layout.DataOffset + (int)layout.DataSize;
+            int pos = (int)layout.DataOffset + (int)layout.SetupPacketOffset;
 
             // 1. Identification packet
             if (!TryReadPacketHeader(wemData, pos, dataEnd, WwiseVorbisPacketHeaderType.EightByte, layout.LittleEndian,
@@ -956,7 +1608,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             }
 
             int afterSetup = pos + spHdr + spSize;
-            if (afterSetup != layout.DataOffset + (int)layout.FirstAudioPacketOffset)
+            if (afterSetup != (int)layout.DataOffset + (int)layout.FirstAudioPacketOffset)
             {
                 error = "first audio packet does not immediately follow header triad.";
                 return false;
@@ -1760,9 +2412,10 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             ParsedWemLayout layout,
             ReconstructedHeaders headers)
         {
-            int dataEnd = layout.DataOffset + layout.DataSize;
-            int offset = layout.DataOffset + (int)layout.FirstAudioPacketOffset;
-            if (offset < layout.DataOffset || offset >= dataEnd)
+            int dataOffset = (int)layout.DataOffset;
+            int dataEnd = dataOffset + (int)layout.DataSize;
+            int offset = dataOffset + (int)layout.FirstAudioPacketOffset;
+            if (offset < dataOffset || offset >= dataEnd)
             {
                 return false;
             }
@@ -1834,6 +2487,74 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 default:
                     return false;
             }
+        }
+
+        private static bool TryReadPacketHeaderFromStream(
+            Stream stream,
+            long offset,
+            long limit,
+            WwiseVorbisPacketHeaderType headerType,
+            bool littleEndian,
+            out int headerSize,
+            out int packetSize,
+            out uint granule)
+        {
+            headerSize = 0;
+            packetSize = 0;
+            granule = 0;
+
+            Span<byte> hdr = stackalloc byte[8];
+            switch (headerType)
+            {
+                case WwiseVorbisPacketHeaderType.TwoByte:
+                    if (offset < 0 || offset + 2 > limit) return false;
+                    stream.Position = offset;
+                    if (!TryReadExact(stream, hdr.Slice(0, 2))) return false;
+                    headerSize = 2;
+                    packetSize = ReadU16(hdr.Slice(0, 2), littleEndian);
+                    granule = 0;
+                    return true;
+
+                case WwiseVorbisPacketHeaderType.SixByte:
+                    if (offset < 0 || offset + 6 > limit) return false;
+                    stream.Position = offset;
+                    if (!TryReadExact(stream, hdr.Slice(0, 6))) return false;
+                    headerSize = 6;
+                    packetSize = ReadU16(hdr.Slice(0, 2), littleEndian);
+                    granule = ReadU32(hdr.Slice(2, 4), littleEndian);
+                    return true;
+
+                case WwiseVorbisPacketHeaderType.EightByte:
+                    if (offset < 0 || offset + 8 > limit) return false;
+                    stream.Position = offset;
+                    if (!TryReadExact(stream, hdr.Slice(0, 8))) return false;
+                    headerSize = 8;
+                    uint sizeU = ReadU32(hdr.Slice(0, 4), littleEndian);
+                    if (sizeU > (ulong)(limit - (offset + 8)) || sizeU > int.MaxValue) return false;
+                    packetSize = (int)sizeU;
+                    granule = ReadU32(hdr.Slice(4, 4), littleEndian);
+                    return true;
+
+                default:
+                    return false;
+            }
+        }
+
+        private static bool TryReadExact(Stream stream, Span<byte> destination)
+        {
+            int total = 0;
+            while (total < destination.Length)
+            {
+                int n = stream.Read(destination.Slice(total));
+                if (n <= 0)
+                {
+                    return false;
+                }
+
+                total += n;
+            }
+
+            return true;
         }
 
         private static byte[] BuildIdentificationPacket(
@@ -2140,7 +2861,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             private const int MaxSegmentsPerPage = 255;
             private const int TargetPageBodyBytes = 4096;
 
-            private readonly MemoryStream _output;
+            private readonly Stream _output;
             private readonly MemoryStream _body = new(8192);
             private readonly byte[] _segments = new byte[MaxSegmentsPerPage];
             private readonly uint _serialNumber;
@@ -2152,10 +2873,10 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             private bool _hasFinishedPacketOnPage;
             private long _pageGranulePos = -1L;
 
-            public OggStreamWriter(uint serialNumber, int initialCapacity)
+            public OggStreamWriter(Stream output, uint serialNumber)
             {
+                _output = output;
                 _serialNumber = serialNumber;
-                _output = new MemoryStream(Math.Max(4096, initialCapacity));
             }
 
             public void WritePacket(ReadOnlySpan<byte> packet, long granulePos, bool isBos, bool isEos, bool forceFlush)
@@ -2204,20 +2925,17 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 }
             }
 
-            public byte[] ToArray()
+            public void Flush()
             {
                 if (_segmentCount > 0)
                 {
                     FlushPage(isEos: false);
                 }
-
-                return _output.ToArray();
             }
 
             public void Dispose()
             {
                 _body.Dispose();
-                _output.Dispose();
             }
 
             private void FlushPage(bool isEos)

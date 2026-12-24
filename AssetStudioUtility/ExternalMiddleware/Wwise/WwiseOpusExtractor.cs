@@ -251,215 +251,262 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             int packetsWritten = 0;
             int pagesWritten = 0;
 
-            // 1) Page 0 (BOS): OpusHead
+            // Page 0 (BOS): OpusHead
             byte[] opusHead = BuildOpusHeadPacket(header.Channels, header.PreSkip, (uint)header.SampleRate);
             totalBytesWritten += WriteSinglePacketOggPage(opusOutputStream, opusHead, headerType: 0x02, granulePos: 0, serialNo, pageSeq++);
             pagesWritten++;
 
-            // 2) Page 1: OpusTags (+ optional LOOPSTART/LOOPEND comments)
+            // Page 1: OpusTags (+ optional LOOPSTART/LOOPEND comments)
             byte[] opusTags = BuildOpusTagsPacket(writeLoopComments && header.HasLoop ? header.LoopStartSample : null, writeLoopComments && header.HasLoop ? header.LoopEndSample : null);
             totalBytesWritten += WriteSinglePacketOggPage(opusOutputStream, opusTags, headerType: 0x00, granulePos: 0, serialNo, pageSeq++);
             pagesWritten++;
 
-            // 3) Stream audio packets into OggS pages with pooled buffers (bounded O(page) memory)
+            // Stream audio packets into OggS pages with pooled buffers (bounded O(page) memory)
             long dataStart = header.PacketDataOffset;
             long dataEnd = dataStart + header.PacketDataLength;
             long cursor = dataStart;
             int seekEntryIndex = 0;
             int seekEntryCount = seekBytes != null ? seekBytes.Length / 2 : 0;
 
-            var pagePacketBuf = new List<byte[]>(24);
+            var pagePacketLengths = new List<int>(24);
             var pagePacketDurations = new List<int>(24);
             int currentPageSegments = 0;
+            int pageBodyLength = 0;
             long cumulativeSamples = 0;
             long lastWrittenGranule = 0;
+            byte[] packetScratch = ArrayPool<byte>.Shared.Rent(4096);
+            byte[] pageBodyBuffer = ArrayPool<byte>.Shared.Rent(8192);
 
-            bool TryReadNextPacket(out byte[] packet, out int packetSamples, out string? error)
+            try
             {
-                packet = Array.Empty<byte>();
-                packetSamples = 0;
-                error = null;
-
-                if (cursor >= dataEnd)
+                bool TryReadNextPacket(out int packetLength, out int packetSamples, out string? error)
                 {
-                    return false;
-                }
+                    packetLength = 0;
+                    packetSamples = 0;
+                    error = null;
 
-                int pktLen;
-                switch (header.Framing)
-                {
-                    case WwiseOpusPacketFraming.SeekTableUInt16LE:
-                    case WwiseOpusPacketFraming.SeekTableUInt16BE:
-                        if (seekBytes == null || seekEntryIndex >= seekEntryCount)
-                        {
-                            return false;
-                        }
-                        pktLen = header.Framing == WwiseOpusPacketFraming.SeekTableUInt16LE
-                            ? BinaryPrimitives.ReadUInt16LittleEndian(seekBytes.AsSpan(seekEntryIndex * 2, 2))
-                            : BinaryPrimitives.ReadUInt16BigEndian(seekBytes.AsSpan(seekEntryIndex * 2, 2));
-                        seekEntryIndex++;
-                        break;
-
-                    case WwiseOpusPacketFraming.LengthPrefixedUInt16BE:
-                    case WwiseOpusPacketFraming.LengthPrefixedUInt16LE:
+                    if (cursor >= dataEnd)
                     {
-                        if (cursor + 2 > dataEnd)
-                        {
-                            error = "Truncated 16-bit Opus packet length prefix.";
-                            return false;
-                        }
-                        Span<byte> lenBuf = stackalloc byte[2];
-                        wemStream.Position = cursor;
-                        if (!TryReadExact(wemStream, lenBuf))
-                        {
-                            error = "Unexpected EOF reading 16-bit Opus packet length.";
-                            return false;
-                        }
-                        cursor += 2;
-                        pktLen = header.Framing == WwiseOpusPacketFraming.LengthPrefixedUInt16BE
-                            ? BinaryPrimitives.ReadUInt16BigEndian(lenBuf)
-                            : BinaryPrimitives.ReadUInt16LittleEndian(lenBuf);
-                        break;
-                    }
-
-                    case WwiseOpusPacketFraming.SwitchOpusNxUInt32BE:
-                    {
-                        if (cursor + 8 > dataEnd)
-                        {
-                            error = "Truncated Switch Opus NX 8-byte packet header.";
-                            return false;
-                        }
-                        Span<byte> nxHdr = stackalloc byte[8];
-                        wemStream.Position = cursor;
-                        if (!TryReadExact(wemStream, nxHdr))
-                        {
-                            error = "Unexpected EOF reading Switch Opus NX packet header.";
-                            return false;
-                        }
-                        cursor += 8;
-                        uint uLen = BinaryPrimitives.ReadUInt32BigEndian(nxHdr.Slice(0, 4));
-                        if (uLen > int.MaxValue || cursor + uLen > dataEnd)
-                        {
-                            error = $"Switch Opus NX packet length ({uLen}) exceeds remaining data chunk.";
-                            return false;
-                        }
-                        pktLen = (int)uLen;
-                        break;
-                    }
-
-                    case WwiseOpusPacketFraming.FixedBlockAlign:
-                        pktLen = Math.Min((int)header.BlockAlign, (int)(dataEnd - cursor));
-                        break;
-
-                    default:
-                        error = "Unsupported Wwise Opus packet framing.";
                         return false;
-                }
-
-                if (pktLen <= 0 || cursor + pktLen > dataEnd)
-                {
-                    error = $"Invalid Opus packet length ({pktLen} bytes at offset 0x{cursor:X}).";
-                    return false;
-                }
-
-                packet = new byte[pktLen];
-                wemStream.Position = cursor;
-                if (!TryReadExact(wemStream, packet))
-                {
-                    error = "Unexpected EOF reading Opus packet payload.";
-                    return false;
-                }
-                cursor += pktLen;
-
-                packetSamples = GetOpusPacketSamples48k(packet);
-                if (packetSamples <= 0)
-                {
-                    error = $"Opus packet #{packetsWritten} has invalid RFC 6716 TOC byte 0x{packet[0]:X2}.";
-                    return false;
-                }
-
-                return true;
-            }
-
-            void FlushAudioPage(bool isEos)
-            {
-                if (pagePacketBuf.Count == 0)
-                {
-                    return;
-                }
-
-                for (int i = 0; i < pagePacketDurations.Count; i++)
-                {
-                    cumulativeSamples += pagePacketDurations[i];
-                }
-
-                long granule = cumulativeSamples;
-                if (isEos && header.SampleCount > 0)
-                {
-                    long expectedEndGranule = (long)header.SampleCount + header.PreSkip;
-                    if (expectedEndGranule <= granule && expectedEndGranule > lastWrittenGranule)
-                    {
-                        granule = expectedEndGranule;
                     }
-                }
 
-                totalBytesWritten += WriteAudioPacketsOggPages(
-                    opusOutputStream,
-                    pagePacketBuf,
-                    isEos,
-                    granule,
-                    serialNo,
-                    ref pageSeq,
-                    ref pagesWritten);
-                lastWrittenGranule = granule;
-                packetsWritten += pagePacketBuf.Count;
-                pagePacketBuf.Clear();
-                pagePacketDurations.Clear();
-                currentPageSegments = 0;
-            }
-
-            const int MaxPacketsPerPage = 24;
-            while (cursor < dataEnd)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!TryReadNextPacket(out byte[] pkt, out int pktSamples, out string? pktError))
-                {
-                    if (pktError != null)
+                    int pktLen;
+                    switch (header.Framing)
                     {
-                        return new WwiseOpusRepackResult
+                        case WwiseOpusPacketFraming.SeekTableUInt16LE:
+                        case WwiseOpusPacketFraming.SeekTableUInt16BE:
+                            if (seekBytes == null || seekEntryIndex >= seekEntryCount)
+                            {
+                                return false;
+                            }
+                            pktLen = header.Framing == WwiseOpusPacketFraming.SeekTableUInt16LE
+                                ? BinaryPrimitives.ReadUInt16LittleEndian(seekBytes.AsSpan(seekEntryIndex * 2, 2))
+                                : BinaryPrimitives.ReadUInt16BigEndian(seekBytes.AsSpan(seekEntryIndex * 2, 2));
+                            seekEntryIndex++;
+                            break;
+
+                        case WwiseOpusPacketFraming.LengthPrefixedUInt16BE:
+                        case WwiseOpusPacketFraming.LengthPrefixedUInt16LE:
                         {
-                            Success = false,
-                            BytesWritten = totalBytesWritten,
-                            PacketsWritten = packetsWritten,
-                            PagesWritten = pagesWritten,
-                            Diagnostic = pktError
-                        };
+                            if (cursor + 2 > dataEnd)
+                            {
+                                error = "Truncated 16-bit Opus packet length prefix.";
+                                return false;
+                            }
+                            Span<byte> lenBuf = stackalloc byte[2];
+                            wemStream.Position = cursor;
+                            if (!TryReadExact(wemStream, lenBuf))
+                            {
+                                error = "Unexpected EOF reading 16-bit Opus packet length.";
+                                return false;
+                            }
+                            cursor += 2;
+                            pktLen = header.Framing == WwiseOpusPacketFraming.LengthPrefixedUInt16BE
+                                ? BinaryPrimitives.ReadUInt16BigEndian(lenBuf)
+                                : BinaryPrimitives.ReadUInt16LittleEndian(lenBuf);
+                            break;
+                        }
+
+                        case WwiseOpusPacketFraming.SwitchOpusNxUInt32BE:
+                        {
+                            if (cursor + 8 > dataEnd)
+                            {
+                                error = "Truncated Switch Opus NX 8-byte packet header.";
+                                return false;
+                            }
+                            Span<byte> nxHdr = stackalloc byte[8];
+                            wemStream.Position = cursor;
+                            if (!TryReadExact(wemStream, nxHdr))
+                            {
+                                error = "Unexpected EOF reading Switch Opus NX packet header.";
+                                return false;
+                            }
+                            cursor += 8;
+                            uint uLen = BinaryPrimitives.ReadUInt32BigEndian(nxHdr.Slice(0, 4));
+                            if (uLen > int.MaxValue || cursor + uLen > dataEnd)
+                            {
+                                error = $"Switch Opus NX packet length ({uLen}) exceeds remaining data chunk.";
+                                return false;
+                            }
+                            pktLen = (int)uLen;
+                            break;
+                        }
+
+                        case WwiseOpusPacketFraming.FixedBlockAlign:
+                            pktLen = Math.Min((int)header.BlockAlign, (int)(dataEnd - cursor));
+                            break;
+
+                        default:
+                            error = "Unsupported Wwise Opus packet framing.";
+                            return false;
                     }
-                    break;
+
+                    if (pktLen <= 0 || cursor + pktLen > dataEnd)
+                    {
+                        error = $"Invalid Opus packet length ({pktLen} bytes at offset 0x{cursor:X}).";
+                        return false;
+                    }
+
+                    if (packetScratch.Length < pktLen)
+                    {
+                        byte[] old = packetScratch;
+                        packetScratch = Array.Empty<byte>();
+                        ArrayPool<byte>.Shared.Return(old);
+                        packetScratch = ArrayPool<byte>.Shared.Rent(pktLen);
+                    }
+
+                    Span<byte> pktSpan = packetScratch.AsSpan(0, pktLen);
+                    wemStream.Position = cursor;
+                    if (!TryReadExact(wemStream, pktSpan))
+                    {
+                        error = "Unexpected EOF reading Opus packet payload.";
+                        return false;
+                    }
+                    cursor += pktLen;
+
+                    packetSamples = GetOpusPacketSamples48k(pktSpan);
+                    if (packetSamples <= 0)
+                    {
+                        error = $"Opus packet #{packetsWritten} has invalid RFC 6716 TOC byte 0x{pktSpan[0]:X2}.";
+                        return false;
+                    }
+
+                    packetLength = pktLen;
+                    return true;
                 }
 
-                int pktSegs = (pkt.Length / 255) + 1;
-                if (pagePacketBuf.Count > 0 && (pagePacketBuf.Count >= MaxPacketsPerPage || currentPageSegments + pktSegs > 255))
+                void FlushAudioPage(bool isEos)
                 {
-                    FlushAudioPage(isEos: false);
+                    if (pagePacketLengths.Count == 0)
+                    {
+                        return;
+                    }
+
+                    for (int i = 0; i < pagePacketDurations.Count; i++)
+                    {
+                        cumulativeSamples += pagePacketDurations[i];
+                    }
+
+                    long granule = cumulativeSamples;
+                    if (isEos && header.SampleCount > 0)
+                    {
+                        long expectedEndGranule = (long)header.SampleCount + header.PreSkip;
+                        if (expectedEndGranule <= granule && expectedEndGranule > lastWrittenGranule)
+                        {
+                            granule = expectedEndGranule;
+                        }
+                    }
+
+                    totalBytesWritten += WriteAudioPacketsOggPages(
+                        opusOutputStream,
+                        pageBodyBuffer.AsSpan(0, pageBodyLength),
+                        pagePacketLengths,
+                        isEos,
+                        granule,
+                        serialNo,
+                        ref pageSeq,
+                        ref pagesWritten);
+                    lastWrittenGranule = granule;
+                    packetsWritten += pagePacketLengths.Count;
+                    pagePacketLengths.Clear();
+                    pagePacketDurations.Clear();
+                    pageBodyLength = 0;
+                    currentPageSegments = 0;
                 }
 
-                pagePacketBuf.Add(pkt);
-                pagePacketDurations.Add(pktSamples);
-                currentPageSegments += pktSegs;
-            }
-
-            if (pagePacketBuf.Count > 0)
-            {
-                FlushAudioPage(isEos: true);
-            }
-            else if (packetsWritten == 0)
-            {
-                return new WwiseOpusRepackResult
+                const int MaxPacketsPerPage = 24;
+                while (cursor < dataEnd)
                 {
-                    Success = false,
-                    Diagnostic = "Wwise Opus WEM contains zero audio packets."
-                };
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!TryReadNextPacket(out int pktLen, out int pktSamples, out string? pktError))
+                    {
+                        if (pktError != null)
+                        {
+                            return new WwiseOpusRepackResult
+                            {
+                                Success = false,
+                                BytesWritten = totalBytesWritten,
+                                PacketsWritten = packetsWritten,
+                                PagesWritten = pagesWritten,
+                                Diagnostic = pktError
+                            };
+                        }
+                        break;
+                    }
+
+                    int pktSegs = (pktLen / 255) + 1;
+                    if (pagePacketLengths.Count > 0 && (pagePacketLengths.Count >= MaxPacketsPerPage || currentPageSegments + pktSegs > 255))
+                    {
+                        FlushAudioPage(isEos: false);
+                    }
+
+                    int requiredBody = pageBodyLength + pktLen;
+                    if (pageBodyBuffer.Length < requiredBody)
+                    {
+                        int nextSize = pageBodyBuffer.Length <= int.MaxValue / 2
+                            ? Math.Max(requiredBody, pageBodyBuffer.Length * 2)
+                            : requiredBody;
+                        byte[] expanded = ArrayPool<byte>.Shared.Rent(nextSize);
+                        if (pageBodyLength > 0)
+                        {
+                            pageBodyBuffer.AsSpan(0, pageBodyLength).CopyTo(expanded.AsSpan(0, pageBodyLength));
+                        }
+                        byte[] old = pageBodyBuffer;
+                        pageBodyBuffer = expanded;
+                        ArrayPool<byte>.Shared.Return(old);
+                    }
+
+                    packetScratch.AsSpan(0, pktLen).CopyTo(pageBodyBuffer.AsSpan(pageBodyLength, pktLen));
+                    pageBodyLength += pktLen;
+                    pagePacketLengths.Add(pktLen);
+                    pagePacketDurations.Add(pktSamples);
+                    currentPageSegments += pktSegs;
+                }
+
+                if (pagePacketLengths.Count > 0)
+                {
+                    FlushAudioPage(isEos: true);
+                }
+                else if (packetsWritten == 0)
+                {
+                    return new WwiseOpusRepackResult
+                    {
+                        Success = false,
+                        Diagnostic = "Wwise Opus WEM contains zero audio packets."
+                    };
+                }
+            }
+            finally
+            {
+                if (packetScratch.Length > 0)
+                {
+                    ArrayPool<byte>.Shared.Return(packetScratch);
+                }
+
+                if (pageBodyBuffer.Length > 0)
+                {
+                    ArrayPool<byte>.Shared.Return(pageBodyBuffer);
+                }
             }
 
             long audibleSamples = Math.Max(0L, lastWrittenGranule - header.PreSkip);
@@ -1170,7 +1217,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
         private static long WriteAudioPacketsOggPages(
             Stream output,
-            List<byte[]> packets,
+            ReadOnlySpan<byte> pageBody,
+            List<int> packetLengths,
             bool isEos,
             long granulePos,
             uint serialNo,
@@ -1179,16 +1227,14 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         {
             // Fast path: all packets fit into a single OggS page (<= 255 segments)
             int totalSegs = 0;
-            int totalBody = 0;
-            for (int i = 0; i < packets.Count; i++)
+            for (int i = 0; i < packetLengths.Count; i++)
             {
-                totalSegs += (packets[i].Length / 255) + 1;
-                totalBody += packets[i].Length;
+                totalSegs += (packetLengths[i] / 255) + 1;
             }
 
             if (totalSegs <= 255)
             {
-                int pageSize = 27 + totalSegs + totalBody;
+                int pageSize = 27 + totalSegs + pageBody.Length;
                 byte[] page = ArrayPool<byte>.Shared.Rent(pageSize);
                 try
                 {
@@ -1196,9 +1242,9 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     WriteOggPageHeader(span, isEos ? (byte)0x04 : (byte)0x00, granulePos, serialNo, pageSeq++, (byte)totalSegs);
 
                     int segPos = 27;
-                    for (int i = 0; i < packets.Count; i++)
+                    for (int i = 0; i < packetLengths.Count; i++)
                     {
-                        int rem = packets[i].Length;
+                        int rem = packetLengths[i];
                         while (rem >= 255)
                         {
                             span[segPos++] = 255;
@@ -1207,12 +1253,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         span[segPos++] = (byte)rem;
                     }
 
-                    int bodyPos = 27 + totalSegs;
-                    for (int i = 0; i < packets.Count; i++)
-                    {
-                        packets[i].CopyTo(span.Slice(bodyPos));
-                        bodyPos += packets[i].Length;
-                    }
+                    pageBody.CopyTo(span.Slice(27 + totalSegs));
 
                     uint crc = ComputeOggCrc32(span);
                     BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(22, 4), crc);
@@ -1228,10 +1269,13 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
             // Multi-page continuation path for oversized packet (> 65025 bytes)
             long written = 0;
-            for (int p = 0; p < packets.Count; p++)
+            int pktOffset = 0;
+            for (int p = 0; p < packetLengths.Count; p++)
             {
-                byte[] pkt = packets[p];
-                bool isLastPkt = p == packets.Count - 1;
+                int pktLen = packetLengths[p];
+                ReadOnlySpan<byte> pkt = pageBody.Slice(pktOffset, pktLen);
+                pktOffset += pktLen;
+                bool isLastPkt = p == packetLengths.Count - 1;
                 int offset = 0;
                 bool continued = false;
                 while (true)
@@ -1266,7 +1310,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                             for (int s = 0; s < 255; s++) span[segPos++] = 255;
                         }
 
-                        pkt.AsSpan(offset, bytesThisPage).CopyTo(span.Slice(27 + segsThisPage));
+                        pkt.Slice(offset, bytesThisPage).CopyTo(span.Slice(27 + segsThisPage));
                         uint crc = ComputeOggCrc32(span);
                         BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(22, 4), crc);
                         output.Write(page, 0, pageSize);

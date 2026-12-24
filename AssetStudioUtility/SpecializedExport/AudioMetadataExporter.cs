@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using AssetStudio.Multimedia;
 
 namespace AssetStudio.SpecializedExport
 {
@@ -75,8 +76,13 @@ namespace AssetStudio.SpecializedExport
         {
             ArgumentNullException.ThrowIfNull(clip);
 
-            byte[]? rawData = clip.m_AudioData?.GetData();
-            return ExtractMetadataFromRaw(clip, rawData, options);
+            var resource = clip.m_AudioData;
+            if (resource == null || resource.LongSize <= 0)
+            {
+                return ExtractMetadataFromRaw(clip, null, options);
+            }
+
+            return ExtractMetadataFromResource(clip, resource, options, out _, out _);
         }
 
         public static AudioExportResult Export(
@@ -103,8 +109,8 @@ namespace AssetStudio.SpecializedExport
                 ? (string.IsNullOrWhiteSpace(clip.m_Name) ? $"AudioClip_{clip.m_PathID}" : clip.m_Name)
                 : fileNameBase);
 
-            byte[]? rawData = clip.m_AudioData?.GetData();
-            if (rawData == null || rawData.Length == 0)
+            var resource = clip.m_AudioData;
+            if (resource == null || resource.LongSize <= 0)
             {
                 return new AudioExportResult
                 {
@@ -113,39 +119,51 @@ namespace AssetStudio.SpecializedExport
                 };
             }
 
-            var metadata = ExtractMetadataFromRaw(clip, rawData, options);
+            var metadata = ExtractMetadataFromResource(clip, resource, options, out var fsbCodec, out bool isRiffWave);
             var losses = new List<ExportLossEntry>();
-            var fsbCodec = UnityAudioDecoder.DetectFsb5Codec(rawData);
+            var budget = clip.assetsFile?.assetsManager?.MemoryBudget;
 
-            byte[] outputBytes;
             string extension;
             string outputFormat;
             bool smplWritten = false;
+            string primaryPath;
+            long outputSizeBytes;
 
             if (options.PreserveRawPayloadOnly)
             {
                 var converter = new AudioClipConverter(clip);
-                outputBytes = rawData;
                 extension = converter.GetExtensionName();
                 outputFormat = "RawPayload";
+                primaryPath = Path.Combine(fullDir, safeBase + extension);
+                AssetExportHelper.WriteResourceExport(primaryPath, resource, budget, WorkPriority.Batch);
+                outputSizeBytes = new FileInfo(primaryPath).Length;
             }
-            else if (IsRiffWave(rawData))
+            else if (isRiffWave)
             {
-                outputBytes = rawData;
                 extension = ".wav";
                 outputFormat = "WAV";
+                primaryPath = Path.Combine(fullDir, safeBase + extension);
+                AssetExportHelper.WriteResourceExport(primaryPath, resource, budget, WorkPriority.Batch);
                 if (options.InjectWavSmplLoopChunk && metadata.IsLooping && metadata.LoopStartSample.HasValue && metadata.LoopEndSample.HasValue)
                 {
-                    if (!TryInspectWav(outputBytes, out var wavInfo) || !wavInfo.HasSmplChunk)
+                    using var wavFs = new FileStream(primaryPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 64 * 1024);
+                    if (TryInspectWavFromStream(wavFs, out var wavInfo))
                     {
-                        outputBytes = InjectWavSmplChunk(
-                            outputBytes,
-                            metadata.LoopStartSample.Value,
-                            metadata.LoopEndSample.Value,
-                            metadata.SampleRate > 0 ? metadata.SampleRate : 44100);
+                        if (wavInfo.HasSmplChunk)
+                        {
+                            smplWritten = true;
+                        }
+                        else
+                        {
+                            smplWritten = AppendWavSmplChunkInPlace(
+                                wavFs,
+                                metadata.LoopStartSample.Value,
+                                metadata.LoopEndSample.Value,
+                                metadata.SampleRate > 0 ? metadata.SampleRate : 44100);
+                        }
                     }
-                    smplWritten = true;
                 }
+                outputSizeBytes = new FileInfo(primaryPath).Length;
             }
             else if (fsbCodec != UnityAudioCodec.None)
             {
@@ -159,18 +177,40 @@ namespace AssetStudio.SpecializedExport
                         SourceDetail: "FSB5/Vorbis",
                         TargetDetail: "OGG"));
 
-                    byte[]? ogg = UnityAudioDecoder.ConvertToOgg(rawData, clip.m_SubsoundIndex);
-                    if (ogg != null && ogg.Length > 0)
+                    string oggPath = Path.Combine(fullDir, safeBase + ".ogg");
+                    bool reconstructed = false;
+                    try
                     {
-                        outputBytes = ogg;
+                        using (var oggFs = new FileStream(oggPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
+                        {
+                            reconstructed = UnityAudioDecoder.TryReconstructFsb5VorbisToStream(
+                                resource,
+                                clip.m_SubsoundIndex,
+                                oggFs,
+                                out _);
+                        }
+                    }
+                    catch
+                    {
+                        AssetExportHelper.TryDeletePartialExport(oggPath);
+                        throw;
+                    }
+
+                    if (reconstructed)
+                    {
                         extension = ".ogg";
                         outputFormat = "OGG";
+                        primaryPath = oggPath;
+                        outputSizeBytes = new FileInfo(primaryPath).Length;
                     }
                     else
                     {
-                        outputBytes = rawData;
+                        AssetExportHelper.TryDeletePartialExport(oggPath);
                         extension = ".fsb";
                         outputFormat = "RawFSB5";
+                        primaryPath = Path.Combine(fullDir, safeBase + extension);
+                        AssetExportHelper.WriteResourceExport(primaryPath, resource, budget, WorkPriority.Batch);
+                        outputSizeBytes = new FileInfo(primaryPath).Length;
                         losses.Add(new ExportLossEntry(
                             Code: "UNSUPPORTED_DECODE_CODEC",
                             Category: "Audio",
@@ -180,9 +220,72 @@ namespace AssetStudio.SpecializedExport
                             TargetDetail: "RawFSB5"));
                     }
                 }
+                else if (UnityAudioDecoder.TryOpenPcmStream(clip, out IAudioPcmStream? pcmStream, out _, downmixToStereo: false)
+                    && pcmStream != null)
+                {
+                    using (pcmStream)
+                    {
+                        extension = ".wav";
+                        outputFormat = "WAV";
+                        primaryPath = Path.Combine(fullDir, safeBase + extension);
+
+                        AudioSmplLoopInfo? loopInfo = null;
+                        if (options.InjectWavSmplLoopChunk && metadata.IsLooping && metadata.LoopStartSample.HasValue && metadata.LoopEndSample.HasValue)
+                        {
+                            loopInfo = new AudioSmplLoopInfo(metadata.LoopStartSample.Value, metadata.LoopEndSample.Value);
+                            smplWritten = true;
+                        }
+
+                        long framesWritten;
+                        try
+                        {
+                            using var outFs = new FileStream(primaryPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 64 * 1024, FileOptions.SequentialScan);
+                            framesWritten = pcmStream.WriteToWavStream(outFs, loopInfo);
+                            outputSizeBytes = outFs.Length;
+                        }
+                        catch
+                        {
+                            AssetExportHelper.TryDeletePartialExport(primaryPath);
+                            throw;
+                        }
+
+                        if (fsbCodec is UnityAudioCodec.Pcm24 or UnityAudioCodec.Pcm32 or UnityAudioCodec.PcmFloat)
+                        {
+                            losses.Add(new ExportLossEntry(
+                                Code: "PCM_BIT_DEPTH_DOWNCONVERTED",
+                                Category: "Audio",
+                                Severity: ExportLossSeverity.Loss,
+                                Message: $"FSB5 codec '{fsbCodec}' decoded to 16-bit signed PCM WAV.",
+                                SourceDetail: fsbCodec.ToString(),
+                                TargetDetail: "PCM16/WAV"));
+                        }
+                        else if (fsbCodec is UnityAudioCodec.ImaAdpcm or UnityAudioCodec.Fadpcm or UnityAudioCodec.Gcadpcm)
+                        {
+                            losses.Add(new ExportLossEntry(
+                                Code: "LOSSY_SOURCE_CODEC",
+                                Category: "Audio",
+                                Severity: ExportLossSeverity.Info,
+                                Message: $"Source audio uses ADPCM codec '{fsbCodec}'; decoded to lossless 16-bit PCM WAV.",
+                                SourceDetail: fsbCodec.ToString(),
+                                TargetDetail: "PCM16/WAV"));
+                        }
+
+                        metadata.Channels = pcmStream.Channels;
+                        metadata.SampleRate = pcmStream.SampleRate;
+                        metadata.BitsPerSample = 16;
+                        metadata.SampleCount = framesWritten;
+                        if (framesWritten > 0 && pcmStream.SampleRate > 0)
+                        {
+                            metadata.DurationSeconds = (double)framesWritten / pcmStream.SampleRate;
+                        }
+                    }
+                }
                 else
                 {
-                    byte[]? wav = UnityAudioDecoder.ConvertToWav(rawData, clip.m_SubsoundIndex);
+                    byte[]? rawData = resource.GetData();
+                    byte[]? wav = rawData != null && rawData.Length > 0
+                        ? UnityAudioDecoder.ConvertToWav(rawData, clip.m_SubsoundIndex)
+                        : null;
                     if (wav != null && wav.Length > 0)
                     {
                         if (fsbCodec is UnityAudioCodec.Pcm24 or UnityAudioCodec.Pcm32 or UnityAudioCodec.PcmFloat)
@@ -228,15 +331,19 @@ namespace AssetStudio.SpecializedExport
                             }
                         }
 
-                        outputBytes = wav;
                         extension = ".wav";
                         outputFormat = "WAV";
+                        primaryPath = Path.Combine(fullDir, safeBase + extension);
+                        File.WriteAllBytes(primaryPath, wav);
+                        outputSizeBytes = wav.Length;
                     }
                     else
                     {
-                        outputBytes = rawData;
                         extension = ".fsb";
                         outputFormat = "RawFSB5";
+                        primaryPath = Path.Combine(fullDir, safeBase + extension);
+                        AssetExportHelper.WriteResourceExport(primaryPath, resource, budget, WorkPriority.Batch);
+                        outputSizeBytes = new FileInfo(primaryPath).Length;
                         losses.Add(new ExportLossEntry(
                             Code: "UNSUPPORTED_DECODE_CODEC",
                             Category: "Audio",
@@ -250,9 +357,11 @@ namespace AssetStudio.SpecializedExport
             else
             {
                 var converter = new AudioClipConverter(clip);
-                outputBytes = rawData;
                 extension = converter.GetExtensionName();
                 outputFormat = "RawPayload";
+                primaryPath = Path.Combine(fullDir, safeBase + extension);
+                AssetExportHelper.WriteResourceExport(primaryPath, resource, budget, WorkPriority.Batch);
+                outputSizeBytes = new FileInfo(primaryPath).Length;
                 losses.Add(new ExportLossEntry(
                     Code: "UNSUPPORTED_DECODE_CODEC",
                     Category: "Audio",
@@ -275,11 +384,8 @@ namespace AssetStudio.SpecializedExport
 
             metadata.WavSmplChunkWritten = smplWritten;
             metadata.OutputFormat = outputFormat;
-            metadata.OutputSizeBytes = outputBytes.Length;
+            metadata.OutputSizeBytes = outputSizeBytes;
             metadata.LossEntries = losses;
-
-            string primaryPath = Path.Combine(fullDir, safeBase + extension);
-            File.WriteAllBytes(primaryPath, outputBytes);
 
             string? metadataPath = null;
             if (options.WriteMetadataSidecar)
@@ -437,6 +543,389 @@ namespace AssetStudio.SpecializedExport
                 hasSmpl,
                 loopStart,
                 loopEnd);
+            return true;
+        }
+
+        private static AudioMetadataDescriptor ExtractMetadataFromResource(
+            AudioClip clip,
+            ResourceReader resource,
+            AudioExportOptions? options,
+            out UnityAudioCodec fsbCodec,
+            out bool isRiffWave)
+        {
+            int channels = clip.m_Channels;
+            int sampleRate = clip.m_Frequency;
+            int bitsPerSample = clip.m_BitsPerSample;
+            double duration = clip.m_Length;
+            long sampleCount = sampleRate > 0 && duration > 0d
+                ? (long)Math.Round(sampleRate * duration)
+                : 0L;
+            bool isLooping = false;
+            uint? loopStart = null;
+            uint? loopEnd = null;
+            fsbCodec = UnityAudioCodec.None;
+            isRiffWave = false;
+
+            int headerLen = (int)Math.Min(64L, resource.LongSize);
+            byte[] header = new byte[headerLen];
+            resource.ReadSegment(0, header, 0, headerLen);
+
+            if (headerLen >= 28
+                && header[0] == (byte)'F'
+                && header[1] == (byte)'S'
+                && header[2] == (byte)'B'
+                && header[3] == (byte)'5')
+            {
+                fsbCodec = UnityAudioDecoder.DetectFsb5Codec(header);
+                if (UnityAudioDecoder.TryInspectFsb5SampleFromResource(resource, clip.m_SubsoundIndex, out var inspectedCodec, out var sample, out _))
+                {
+                    fsbCodec = inspectedCodec;
+                    if (sample.NumChannels > 0)
+                    {
+                        channels = sample.NumChannels;
+                    }
+                    if (sample.Frequency > 0)
+                    {
+                        sampleRate = sample.Frequency;
+                    }
+                    if (sample.SampleCount > 0)
+                    {
+                        sampleCount = sample.SampleCount;
+                        if (sampleRate > 0)
+                        {
+                            duration = (double)sampleCount / sampleRate;
+                        }
+                    }
+
+                    for (int i = 0; i < sample.Chunks.Count; i++)
+                    {
+                        var chunk = sample.Chunks[i];
+                        if (chunk.ChunkType == Fsb5ChunkLoop && chunk.Data != null && chunk.Data.Length >= 8)
+                        {
+                            isLooping = true;
+                            loopStart = BinaryPrimitives.ReadUInt32LittleEndian(chunk.Data.AsSpan(0, 4));
+                            loopEnd = BinaryPrimitives.ReadUInt32LittleEndian(chunk.Data.AsSpan(4, 4));
+                            break;
+                        }
+                    }
+                }
+            }
+            else if (IsRiffWave(header))
+            {
+                isRiffWave = true;
+                if (TryInspectWavFromResource(resource, out var wavInfo))
+                {
+                    channels = wavInfo.Channels;
+                    sampleRate = wavInfo.SampleRate;
+                    bitsPerSample = wavInfo.BitsPerSample;
+                    sampleCount = wavInfo.SampleCount;
+                    duration = wavInfo.DurationSeconds;
+                    if (wavInfo.HasSmplChunk && wavInfo.LoopStartSample.HasValue && wavInfo.LoopEndSample.HasValue)
+                    {
+                        isLooping = true;
+                        loopStart = wavInfo.LoopStartSample;
+                        loopEnd = wavInfo.LoopEndSample;
+                    }
+                }
+            }
+
+            if (options?.LoopOverride != null)
+            {
+                isLooping = options.LoopOverride.IsLooping;
+                loopStart = isLooping ? options.LoopOverride.LoopStartSample : null;
+                loopEnd = isLooping ? options.LoopOverride.LoopEndSample : null;
+            }
+
+            string compressionFormat = (clip.version != null && clip.version.Length > 0 && clip.version[0] < 5)
+                ? clip.m_Type.ToString()
+                : clip.m_CompressionFormat.ToString();
+
+            return new AudioMetadataDescriptor
+            {
+                SchemaVersion = 1,
+                Name = clip.m_Name ?? string.Empty,
+                PathId = clip.m_PathID,
+                SourceFile = clip.assetsFile?.fileName ?? string.Empty,
+                Channels = channels,
+                SampleRate = sampleRate,
+                BitsPerSample = bitsPerSample,
+                DurationSeconds = Math.Round(duration, 6),
+                SampleCount = sampleCount,
+                CompressionFormat = compressionFormat,
+                Fsb5Codec = fsbCodec.ToString(),
+                LoadType = clip.m_LoadType,
+                SubsoundIndex = clip.m_SubsoundIndex,
+                IsLooping = isLooping,
+                LoopStartSample = loopStart,
+                LoopEndSample = loopEnd
+            };
+        }
+
+        private static bool TryInspectWavFromResource(ResourceReader resource, out WavInspectionInfo info)
+        {
+            info = default!;
+            long totalSize = resource.LongSize;
+            if (totalSize < 12)
+            {
+                return false;
+            }
+
+            using var session = resource.OpenReadSession();
+            byte[] riff = new byte[12];
+            session.ReadSegment(0, riff, 0, 12);
+            if (!IsRiffWave(riff))
+            {
+                return false;
+            }
+
+            ushort audioFormat = 0;
+            int channels = 0;
+            int sampleRate = 0;
+            int bitsPerSample = 0;
+            long dataBytes = 0;
+            bool hasFmt = false;
+            bool hasSmpl = false;
+            uint? loopStart = null;
+            uint? loopEnd = null;
+
+            byte[] chunkHeader = new byte[8];
+            byte[] metaBuf = new byte[60];
+            long pos = 12;
+            while (pos + 8 <= totalSize)
+            {
+                session.ReadSegment(pos, chunkHeader, 0, 8);
+                uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.AsSpan(4, 4));
+                long payloadStart = pos + 8;
+                if (chunkSize > (ulong)(totalSize - payloadStart))
+                {
+                    break;
+                }
+
+                if (chunkHeader[0] == (byte)'f' && chunkHeader[1] == (byte)'m' && chunkHeader[2] == (byte)'t' && chunkHeader[3] == (byte)' ' && chunkSize >= 16)
+                {
+                    session.ReadSegment(payloadStart, metaBuf, 0, 16);
+                    audioFormat = BinaryPrimitives.ReadUInt16LittleEndian(metaBuf.AsSpan(0, 2));
+                    channels = BinaryPrimitives.ReadUInt16LittleEndian(metaBuf.AsSpan(2, 2));
+                    sampleRate = BinaryPrimitives.ReadInt32LittleEndian(metaBuf.AsSpan(4, 4));
+                    bitsPerSample = BinaryPrimitives.ReadUInt16LittleEndian(metaBuf.AsSpan(14, 2));
+                    hasFmt = true;
+                }
+                else if (chunkHeader[0] == (byte)'d' && chunkHeader[1] == (byte)'a' && chunkHeader[2] == (byte)'t' && chunkHeader[3] == (byte)'a')
+                {
+                    dataBytes = chunkSize;
+                }
+                else if (chunkHeader[0] == (byte)'s' && chunkHeader[1] == (byte)'m' && chunkHeader[2] == (byte)'p' && chunkHeader[3] == (byte)'l' && chunkSize >= 36)
+                {
+                    hasSmpl = true;
+                    int readLen = chunkSize >= 60 ? 60 : 36;
+                    session.ReadSegment(payloadStart, metaBuf, 0, readLen);
+                    uint numLoops = BinaryPrimitives.ReadUInt32LittleEndian(metaBuf.AsSpan(28, 4));
+                    if (numLoops > 0 && readLen >= 60)
+                    {
+                        loopStart = BinaryPrimitives.ReadUInt32LittleEndian(metaBuf.AsSpan(44, 4));
+                        loopEnd = BinaryPrimitives.ReadUInt32LittleEndian(metaBuf.AsSpan(48, 4));
+                    }
+                }
+
+                long nextPos = payloadStart + chunkSize + (chunkSize & 1u);
+                if (nextPos <= pos || nextPos > totalSize)
+                {
+                    break;
+                }
+
+                pos = nextPos;
+            }
+
+            if (!hasFmt || channels <= 0 || sampleRate <= 0 || bitsPerSample <= 0)
+            {
+                return false;
+            }
+
+            int frameBytes = channels * Math.Max(1, bitsPerSample / 8);
+            long sampleCount = frameBytes > 0 ? dataBytes / frameBytes : 0L;
+            double duration = sampleRate > 0 ? (double)sampleCount / sampleRate : 0d;
+
+            info = new WavInspectionInfo(
+                audioFormat,
+                channels,
+                sampleRate,
+                bitsPerSample,
+                sampleCount,
+                duration,
+                hasSmpl,
+                loopStart,
+                loopEnd);
+            return true;
+        }
+
+        private static bool TryInspectWavFromStream(Stream stream, out WavInspectionInfo info)
+        {
+            info = default!;
+            long totalSize = stream.Length;
+            if (totalSize < 12)
+            {
+                return false;
+            }
+
+            stream.Position = 0;
+            Span<byte> riff = stackalloc byte[12];
+            if (!ReadExact(stream, riff) || !IsRiffWave(riff))
+            {
+                return false;
+            }
+
+            ushort audioFormat = 0;
+            int channels = 0;
+            int sampleRate = 0;
+            int bitsPerSample = 0;
+            long dataBytes = 0;
+            bool hasFmt = false;
+            bool hasSmpl = false;
+            uint? loopStart = null;
+            uint? loopEnd = null;
+
+            Span<byte> chunkHeader = stackalloc byte[8];
+            Span<byte> metaBuf = stackalloc byte[60];
+            long pos = 12;
+            while (pos + 8 <= totalSize)
+            {
+                stream.Position = pos;
+                if (!ReadExact(stream, chunkHeader))
+                {
+                    break;
+                }
+
+                uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.Slice(4, 4));
+                long payloadStart = pos + 8;
+                if (chunkSize > (ulong)(totalSize - payloadStart))
+                {
+                    break;
+                }
+
+                if (chunkHeader[0] == (byte)'f' && chunkHeader[1] == (byte)'m' && chunkHeader[2] == (byte)'t' && chunkHeader[3] == (byte)' ' && chunkSize >= 16)
+                {
+                    if (ReadExact(stream, metaBuf.Slice(0, 16)))
+                    {
+                        audioFormat = BinaryPrimitives.ReadUInt16LittleEndian(metaBuf.Slice(0, 2));
+                        channels = BinaryPrimitives.ReadUInt16LittleEndian(metaBuf.Slice(2, 2));
+                        sampleRate = BinaryPrimitives.ReadInt32LittleEndian(metaBuf.Slice(4, 4));
+                        bitsPerSample = BinaryPrimitives.ReadUInt16LittleEndian(metaBuf.Slice(14, 2));
+                        hasFmt = true;
+                    }
+                }
+                else if (chunkHeader[0] == (byte)'d' && chunkHeader[1] == (byte)'a' && chunkHeader[2] == (byte)'t' && chunkHeader[3] == (byte)'a')
+                {
+                    dataBytes = chunkSize;
+                }
+                else if (chunkHeader[0] == (byte)'s' && chunkHeader[1] == (byte)'m' && chunkHeader[2] == (byte)'p' && chunkHeader[3] == (byte)'l' && chunkSize >= 36)
+                {
+                    hasSmpl = true;
+                    int readLen = chunkSize >= 60 ? 60 : 36;
+                    if (ReadExact(stream, metaBuf.Slice(0, readLen)))
+                    {
+                        uint numLoops = BinaryPrimitives.ReadUInt32LittleEndian(metaBuf.Slice(28, 4));
+                        if (numLoops > 0 && readLen >= 60)
+                        {
+                            loopStart = BinaryPrimitives.ReadUInt32LittleEndian(metaBuf.Slice(44, 4));
+                            loopEnd = BinaryPrimitives.ReadUInt32LittleEndian(metaBuf.Slice(48, 4));
+                        }
+                    }
+                }
+
+                long nextPos = payloadStart + chunkSize + (chunkSize & 1u);
+                if (nextPos <= pos || nextPos > totalSize)
+                {
+                    break;
+                }
+
+                pos = nextPos;
+            }
+
+            if (!hasFmt || channels <= 0 || sampleRate <= 0 || bitsPerSample <= 0)
+            {
+                return false;
+            }
+
+            int frameBytes = channels * Math.Max(1, bitsPerSample / 8);
+            long sampleCount = frameBytes > 0 ? dataBytes / frameBytes : 0L;
+            double duration = sampleRate > 0 ? (double)sampleCount / sampleRate : 0d;
+
+            info = new WavInspectionInfo(
+                audioFormat,
+                channels,
+                sampleRate,
+                bitsPerSample,
+                sampleCount,
+                duration,
+                hasSmpl,
+                loopStart,
+                loopEnd);
+            return true;
+        }
+
+        private static bool AppendWavSmplChunkInPlace(
+            Stream wavStream,
+            uint loopStartSample,
+            uint loopEndSample,
+            int sampleRate)
+        {
+            const int smplPayloadSize = 60;
+            const int smplChunkTotalSize = 8 + smplPayloadSize;
+
+            long baseLen = wavStream.Length;
+            long needsPad = baseLen & 1L;
+            long projectedRiffPayload = baseLen + needsPad + smplChunkTotalSize - 8L;
+            if (projectedRiffPayload < 0 || (ulong)projectedRiffPayload > uint.MaxValue)
+            {
+                return false;
+            }
+
+            wavStream.Seek(0, SeekOrigin.End);
+            if (needsPad != 0)
+            {
+                wavStream.WriteByte(0);
+            }
+
+            Span<byte> span = stackalloc byte[smplChunkTotalSize];
+            span.Clear();
+            span[0] = (byte)'s';
+            span[1] = (byte)'m';
+            span[2] = (byte)'p';
+            span[3] = (byte)'l';
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(4, 4), smplPayloadSize);
+
+            uint samplePeriodNs = sampleRate > 0
+                ? (uint)Math.Clamp((long)Math.Round(1_000_000_000.0 / sampleRate), 1L, uint.MaxValue)
+                : 22676u;
+
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(16, 4), samplePeriodNs);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(20, 4), 60u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(36, 4), 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(52, 4), loopStartSample);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(56, 4), loopEndSample);
+            wavStream.Write(span);
+
+            Span<byte> riffSize = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(riffSize, (uint)projectedRiffPayload);
+            wavStream.Seek(4, SeekOrigin.Begin);
+            wavStream.Write(riffSize);
+            return true;
+        }
+
+        private static bool ReadExact(Stream stream, Span<byte> buffer)
+        {
+            int total = 0;
+            while (total < buffer.Length)
+            {
+                int read = stream.Read(buffer.Slice(total));
+                if (read <= 0)
+                {
+                    return false;
+                }
+
+                total += read;
+            }
+
             return true;
         }
 

@@ -10,6 +10,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
+using AssetStudio.Multimedia;
 
 namespace AssetStudio.ExternalMiddleware.Criware
 {
@@ -52,14 +53,14 @@ namespace AssetStudio.ExternalMiddleware.Criware
         private static readonly int[] DctShuffleTable = BuildShuffleTable(MdctBits);
         private static readonly double ImcdtScale = Math.Sqrt(2.0 / SamplesPerSubframe);
 
-        private enum HcaChannelType : byte
+        internal enum HcaChannelType : byte
         {
             Discrete = 0,
             StereoPrimary = 1,
             StereoSecondary = 2
         }
 
-        private sealed class ChannelState
+        internal sealed class ChannelState
         {
             public HcaChannelType Type;
             public int CodedScaleFactorCount;
@@ -736,6 +737,68 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 ArrayPool<byte>.Shared.Return(pcmFrameBuf);
             }
         }
+
+        internal static int ReadExactOrEofInternal(Stream stream, Span<byte> destination) =>
+            ReadExactOrEof(stream, destination);
+
+        internal static ChannelState[] CreateChannelStates(CriHcaHeader header)
+        {
+            int trackCount = Math.Max(1, (int)header.TrackCount);
+            var channelTypes = BuildChannelTypes(header.Channels, trackCount, header.ChannelConfig, header.StereoBandCount);
+            var channelStates = new ChannelState[header.Channels];
+            for (int c = 0; c < header.Channels; c++)
+            {
+                channelStates[c] = new ChannelState
+                {
+                    Type = channelTypes[c],
+                    CodedScaleFactorCount = channelTypes[c] == HcaChannelType.StereoSecondary
+                        ? header.BaseBandCount
+                        : header.BaseBandCount + header.StereoBandCount
+                };
+            }
+
+            return channelStates;
+        }
+
+        internal static byte[] BuildAthCurveForHeader(CriHcaHeader header) =>
+            header.UseAthCurve ? BuildScaledAthCurve(header.SampleRate) : new byte[SamplesPerSubframe];
+
+        internal static int ComputeHfrGroupCount(CriHcaHeader header)
+        {
+            int hfrBandCount = Math.Max(0, header.TotalBandCount - header.BaseBandCount - header.StereoBandCount);
+            return header.BandsPerHfrGroup > 0 && hfrBandCount > 0
+                ? (hfrBandCount + header.BandsPerHfrGroup - 1) / header.BandsPerHfrGroup
+                : 0;
+        }
+
+        internal static bool UnpackFrameInternal(
+            ReadOnlySpan<byte> frameSpan,
+            ChannelState[] channels,
+            byte[] athCurve,
+            int hfrGroupCount,
+            int version,
+            int minResolution,
+            int maxResolution,
+            bool strictZeroPadding,
+            out string? error) =>
+            UnpackFrame(frameSpan, channels, athCurve, hfrGroupCount, version, minResolution, maxResolution, strictZeroPadding, out error);
+
+        internal static void TransformFrameInternal(
+            ChannelState[] channels,
+            int minResolution,
+            int msStereo,
+            int hfrChannelLimit,
+            int hfrGroupCount,
+            int bandsPerHfrGroup,
+            int baseBandCount,
+            int stereoBandCount,
+            int totalBandCount,
+            int version,
+            ref uint lcgState) =>
+            TransformFrame(channels, minResolution, msStereo, hfrChannelLimit, hfrGroupCount, bandsPerHfrGroup, baseBandCount, stereoBandCount, totalBandCount, version, ref lcgState);
+
+        internal static byte AmbisonicsFlagValue => AmbisonicsFlag;
+        internal static int MdctBitsValue => MdctBits;
 
         private static int ReadExactOrEof(Stream stream, Span<byte> destination)
         {
@@ -1665,6 +1728,518 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
                 return value;
             }
+        }
+    }
+
+    public sealed class CriHcaPcmStream : IAudioPcmStream
+    {
+        private readonly Stream _stream;
+        private readonly bool _leaveOpen;
+        private readonly CriHcaHeader _header;
+        private readonly int _sourceChannels;
+        private readonly int _outputChannels;
+        private readonly bool _downmixToStereo;
+        private readonly long _framesToDecodeMax;
+        private readonly long _totalFrames;
+        private readonly bool _hasLoop;
+        private readonly long _loopStartFrame;
+        private readonly long _loopEndFrame;
+        private readonly int _hcaVersion;
+        private readonly int _hfrGroupCount;
+        private readonly int _hfrChannelLimit;
+        private readonly byte[]? _cipherTable;
+        private readonly byte[] _athCurve;
+        private readonly CriHcaDecoder.ChannelState[] _channelStates;
+
+        private byte[]? _frameBuf;
+        private short[]? _pcmFrame;
+        private int _frameOffset;
+        private int _frameCount;
+        private long _nextHcaFrame;
+        private uint _lcgState = 1u;
+        private long _positionFrames;
+        private bool _disposed;
+
+        private CriHcaPcmStream(
+            Stream stream,
+            bool leaveOpen,
+            CriHcaHeader header,
+            int sourceChannels,
+            int outputChannels,
+            bool downmixToStereo,
+            long framesToDecodeMax,
+            long totalFrames,
+            bool hasLoop,
+            long loopStartFrame,
+            long loopEndFrame,
+            int hcaVersion,
+            int hfrGroupCount,
+            int hfrChannelLimit,
+            byte[]? cipherTable,
+            byte[] athCurve,
+            CriHcaDecoder.ChannelState[] channelStates)
+        {
+            _stream = stream;
+            _leaveOpen = leaveOpen;
+            _header = header;
+            _sourceChannels = sourceChannels;
+            _outputChannels = outputChannels;
+            _downmixToStereo = downmixToStereo;
+            _framesToDecodeMax = framesToDecodeMax;
+            _totalFrames = totalFrames;
+            _hasLoop = hasLoop;
+            _loopStartFrame = loopStartFrame;
+            _loopEndFrame = loopEndFrame;
+            _hcaVersion = hcaVersion;
+            _hfrGroupCount = hfrGroupCount;
+            _hfrChannelLimit = hfrChannelLimit;
+            _cipherTable = cipherTable;
+            _athCurve = athCurve;
+            _channelStates = channelStates;
+
+            _frameBuf = ArrayPool<byte>.Shared.Rent(header.FrameSize);
+            _pcmFrame = ArrayPool<short>.Shared.Rent(CriHcaDecoder.SamplesPerFrame * sourceChannels);
+
+            if (_stream.CanSeek)
+            {
+                _stream.Position = header.HeaderSize;
+            }
+        }
+
+        public CriHcaHeader Header => _header;
+        public int SampleRate => _header.SampleRate;
+        public int Channels => _outputChannels;
+        public long TotalFrames => _totalFrames;
+        public long PositionFrames => _positionFrames;
+        public bool CanSeek => !_disposed && _stream.CanSeek;
+        public bool HasLoop => _hasLoop;
+        public long LoopStartFrame => _loopStartFrame;
+        public long LoopEndFrame => _loopEndFrame;
+
+        public static bool TryOpen(
+            Stream hcaStream,
+            bool leaveOpen,
+            out CriHcaPcmStream? pcmStream,
+            out bool isProtected,
+            out string? error,
+            ushort awbSubkey = 0,
+            ulong? decryptionKey = null,
+            double? maxDurationSeconds = null,
+            bool downmixToStereo = false)
+        {
+            pcmStream = null;
+            isProtected = false;
+            error = null;
+
+            if (hcaStream == null)
+            {
+                error = "CRI HCA stream cannot be null.";
+                return false;
+            }
+
+            if (!CriHcaInspector.TryInspect(hcaStream, awbSubkey, out var header, out string? inspectDiag) || header == null)
+            {
+                error = inspectDiag ?? "Failed to inspect CRI HCA header.";
+                return FailOpen(hcaStream, leaveOpen);
+            }
+
+            if (header.IsEncrypted && !decryptionKey.HasValue)
+            {
+                isProtected = true;
+                error = $"Encrypted HCA requires matching 64-bit key profile (cipher={header.CipherType}, subkey=0x{awbSubkey:X4}, masked={header.HasMaskedHeader}); decryption/protection bypass is not performed.";
+                return FailOpen(hcaStream, leaveOpen);
+            }
+
+            if (!CriHcaDecoder.CanDecode(header, hcaStream, out string? canDiag, decryptionKey, awbSubkey))
+            {
+                isProtected = header.IsEncrypted;
+                error = canDiag ?? "CRI HCA stream is not decodable.";
+                return FailOpen(hcaStream, leaveOpen);
+            }
+
+            long availableFrames = (hcaStream.Length - header.HeaderSize) / header.FrameSize;
+            long framesToDecodeMax = Math.Min((long)header.FrameCount, availableFrames);
+            if (framesToDecodeMax <= 0)
+            {
+                error = "CRI HCA stream contains no complete frames.";
+                return FailOpen(hcaStream, leaveOpen);
+            }
+
+            long totalDeclaredSamples = header.SampleCount > 0
+                ? header.SampleCount
+                : Math.Max(0L, framesToDecodeMax * CriHcaDecoder.SamplesPerFrame - header.EncoderDelay - header.EncoderPadding);
+            long maxAvailableSamples = Math.Max(0L, framesToDecodeMax * CriHcaDecoder.SamplesPerFrame - header.EncoderDelay);
+            long totalFrames = Math.Min(totalDeclaredSamples, maxAvailableSamples);
+
+            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d && double.IsFinite(maxDurationSeconds.Value))
+            {
+                double rawCap = maxDurationSeconds.Value * header.SampleRate;
+                if (double.IsFinite(rawCap) && rawCap < totalFrames)
+                {
+                    long durCap = (long)Math.Floor(rawCap);
+                    if (durCap > 0 && durCap < totalFrames)
+                    {
+                        totalFrames = durCap;
+                    }
+                }
+            }
+
+            if (totalFrames <= 0)
+            {
+                error = "CRI HCA stream contains zero decodable samples.";
+                return FailOpen(hcaStream, leaveOpen);
+            }
+
+            bool hasLoop = header.HasLoop
+                && header.LoopEndSample > header.LoopStartSample
+                && header.LoopStartSample < totalFrames;
+            long loopStart = hasLoop ? header.LoopStartSample : 0L;
+            long loopEnd = hasLoop ? Math.Min(header.LoopEndSample, totalFrames - 1L) : 0L;
+
+            int hcaVersion = (header.VersionMajor << 8) | header.VersionMinor;
+            int hfrGroupCount = CriHcaDecoder.ComputeHfrGroupCount(header);
+            int hfrChannelLimit = (header.ChannelConfig & CriHcaDecoder.AmbisonicsFlagValue) != 0 ? 1 : header.Channels;
+            byte[] athCurve = CriHcaDecoder.BuildAthCurveForHeader(header);
+            CriHcaDecoder.ChannelState[] channelStates = CriHcaDecoder.CreateChannelStates(header);
+            byte[]? cipherTable = CriHcaCipher.BuildTableForHeader(header, decryptionKey, awbSubkey);
+
+            bool doDownmix = downmixToStereo && header.Channels > 2;
+            int outChannels = doDownmix ? 2 : header.Channels;
+
+            pcmStream = new CriHcaPcmStream(
+                hcaStream,
+                leaveOpen,
+                header,
+                header.Channels,
+                outChannels,
+                doDownmix,
+                framesToDecodeMax,
+                totalFrames,
+                hasLoop,
+                loopStart,
+                loopEnd,
+                hcaVersion,
+                hfrGroupCount,
+                hfrChannelLimit,
+                cipherTable,
+                athCurve,
+                channelStates);
+            return true;
+        }
+
+        public int ReadFrames(Span<short> interleavedPcm16)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            int maxFrames = interleavedPcm16.Length / _outputChannels;
+            if (maxFrames <= 0 || _positionFrames >= _totalFrames)
+            {
+                return 0;
+            }
+
+            int remainingCaller = (int)Math.Min(maxFrames, _totalFrames - _positionFrames);
+            int framesWritten = 0;
+            short[] pcmBuf = _pcmFrame!;
+
+            while (framesWritten < remainingCaller && _positionFrames < _totalFrames)
+            {
+                if (_frameOffset < _frameCount)
+                {
+                    int available = _frameCount - _frameOffset;
+                    int take = Math.Min(available, remainingCaller - framesWritten);
+                    WriteOutputFrames(
+                        pcmBuf.AsSpan(_frameOffset * _sourceChannels, take * _sourceChannels),
+                        take,
+                        interleavedPcm16.Slice(framesWritten * _outputChannels, take * _outputChannels));
+                    _frameOffset += take;
+                    framesWritten += take;
+                    _positionFrames += take;
+                    continue;
+                }
+
+                if (_nextHcaFrame >= _framesToDecodeMax)
+                {
+                    break;
+                }
+
+                if (!DecodeHcaFrame(_nextHcaFrame, writeOutput: true))
+                {
+                    break;
+                }
+            }
+
+            return framesWritten;
+        }
+
+        public bool TrySeekFrame(long frameIndex)
+        {
+            if (_disposed || !_stream.CanSeek || frameIndex < 0)
+            {
+                return false;
+            }
+
+            long target = Math.Min(frameIndex, _totalFrames);
+            if (target >= _totalFrames)
+            {
+                _frameOffset = 0;
+                _frameCount = 0;
+                _nextHcaFrame = _framesToDecodeMax;
+                _positionFrames = _totalFrames;
+                return true;
+            }
+
+            long hcaSample = target + _header.EncoderDelay;
+            long targetHcaFrame = hcaSample / CriHcaDecoder.SamplesPerFrame;
+            if (targetHcaFrame >= _framesToDecodeMax)
+            {
+                return false;
+            }
+
+            for (int c = 0; c < _channelStates.Length; c++)
+            {
+                Array.Clear(_channelStates[c].ImdctPrevious, 0, _channelStates[c].ImdctPrevious.Length);
+            }
+
+            _lcgState = 1u;
+            _frameOffset = 0;
+            _frameCount = 0;
+
+            if (targetHcaFrame > 0)
+            {
+                if (!DecodeHcaFrame(targetHcaFrame - 1, writeOutput: false))
+                {
+                    return false;
+                }
+            }
+
+            if (!DecodeHcaFrame(targetHcaFrame, writeOutput: true))
+            {
+                return false;
+            }
+
+            long destStart = Math.Max(0L, targetHcaFrame * CriHcaDecoder.SamplesPerFrame - _header.EncoderDelay);
+            _frameOffset = (int)Math.Clamp(target - destStart, 0L, _frameCount);
+            _positionFrames = target;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            byte[]? frameBuf = _frameBuf;
+            _frameBuf = null;
+            if (frameBuf != null)
+            {
+                ArrayPool<byte>.Shared.Return(frameBuf);
+            }
+
+            short[]? pcmFrame = _pcmFrame;
+            _pcmFrame = null;
+            if (pcmFrame != null)
+            {
+                ArrayPool<short>.Shared.Return(pcmFrame);
+            }
+
+            if (!_leaveOpen)
+            {
+                _stream.Dispose();
+            }
+        }
+
+        private bool DecodeHcaFrame(long hcaFrameIndex, bool writeOutput)
+        {
+            int frameSize = _header.FrameSize;
+            long fileOffset = _header.HeaderSize + hcaFrameIndex * frameSize;
+            if (fileOffset < 0 || fileOffset + frameSize > _stream.Length)
+            {
+                return false;
+            }
+
+            if (_stream.Position != fileOffset)
+            {
+                _stream.Position = fileOffset;
+            }
+
+            byte[] frameBuf = _frameBuf!;
+            int read = CriHcaDecoder.ReadExactOrEofInternal(_stream, frameBuf.AsSpan(0, frameSize));
+            if (read < frameSize)
+            {
+                return false;
+            }
+
+            Span<byte> frameSpan = frameBuf.AsSpan(0, frameSize);
+            if (_cipherTable != null)
+            {
+                if (!CriHcaCipher.TryDecryptFrameInPlace(frameSpan, _cipherTable, out _))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                if (frameSpan[0] != 0xFF || frameSpan[1] != 0xFF)
+                {
+                    return false;
+                }
+
+                if (CriHcaDecoder.ComputeCrc16(frameSpan) != 0)
+                {
+                    return false;
+                }
+            }
+
+            if (!CriHcaDecoder.UnpackFrameInternal(
+                frameSpan,
+                _channelStates,
+                _athCurve,
+                _hfrGroupCount,
+                _hcaVersion,
+                _header.MinResolution,
+                _header.MaxResolution,
+                strictZeroPadding: _cipherTable != null,
+                out _))
+            {
+                return false;
+            }
+
+            CriHcaDecoder.TransformFrameInternal(
+                _channelStates,
+                _header.MinResolution,
+                _header.MsStereo,
+                _hfrChannelLimit,
+                _hfrGroupCount,
+                _header.BandsPerHfrGroup,
+                _header.BaseBandCount,
+                _header.StereoBandCount,
+                _header.TotalBandCount,
+                _hcaVersion,
+                ref _lcgState);
+
+            _nextHcaFrame = hcaFrameIndex + 1;
+            if (!writeOutput)
+            {
+                return true;
+            }
+
+            long frameStartSample = hcaFrameIndex * CriHcaDecoder.SamplesPerFrame - _header.EncoderDelay;
+            int srcStart = frameStartSample < 0 ? (int)Math.Min(CriHcaDecoder.SamplesPerFrame, -frameStartSample) : 0;
+            long destStart = Math.Max(0L, frameStartSample);
+            long remaining = _totalFrames - destStart;
+            int copyLen = (int)Math.Min(CriHcaDecoder.SamplesPerFrame - srcStart, Math.Max(0L, remaining));
+
+            short[] outBuf = _pcmFrame!;
+            int outIndex = 0;
+            int mdctBits = CriHcaDecoder.MdctBitsValue;
+            int subframeMask = CriHcaDecoder.SamplesPerSubframe - 1;
+
+            for (int s = srcStart; s < srcStart + copyLen; s++)
+            {
+                int sf = s >> mdctBits;
+                int idx = s & subframeMask;
+                for (int c = 0; c < _sourceChannels; c++)
+                {
+                    double val = _channelStates[c].Wave[sf][idx] * 32768.0;
+                    int pcm;
+                    if (double.IsNaN(val))
+                    {
+                        pcm = 0;
+                    }
+                    else if (val >= 32767.0)
+                    {
+                        pcm = 32767;
+                    }
+                    else if (val <= -32768.0)
+                    {
+                        pcm = -32768;
+                    }
+                    else
+                    {
+                        pcm = (int)val;
+                    }
+
+                    outBuf[outIndex++] = (short)pcm;
+                }
+            }
+
+            _frameOffset = 0;
+            _frameCount = copyLen;
+            return true;
+        }
+
+        private void WriteOutputFrames(ReadOnlySpan<short> source, int frameCount, Span<short> destination)
+        {
+            if (!_downmixToStereo)
+            {
+                source.Slice(0, frameCount * _sourceChannels).CopyTo(destination.Slice(0, frameCount * _sourceChannels));
+                return;
+            }
+
+            float leftNorm = 1f;
+            float rightNorm = 1f;
+            for (int ch = 2; ch < _sourceChannels; ch++)
+            {
+                if (ch == 2 && _sourceChannels != 4)
+                {
+                    leftNorm += 0.70710677f;
+                    rightNorm += 0.70710677f;
+                }
+                else if (ch == 3 && _sourceChannels >= 5) continue;
+                else if ((ch & 1) == 0) leftNorm += 0.70710677f;
+                else rightNorm += 0.70710677f;
+            }
+            leftNorm = leftNorm > 1f ? 1f / leftNorm : 1f;
+            rightNorm = rightNorm > 1f ? 1f / rightNorm : 1f;
+
+            for (int f = 0; f < frameCount; f++)
+            {
+                int baseIdx = f * _sourceChannels;
+                float left = 0f;
+                float right = 0f;
+                for (int ch = 0; ch < _sourceChannels; ch++)
+                {
+                    float s = source[baseIdx + ch] / 32768f;
+                    if (ch == 0) left += s;
+                    else if (ch == 1) right += s;
+                    else if (ch == 2 && _sourceChannels != 4)
+                    {
+                        left += s * 0.70710677f;
+                        right += s * 0.70710677f;
+                    }
+                    else if (ch == 3 && _sourceChannels >= 5) continue;
+                    else if ((ch & 1) == 0) left += s * 0.70710677f;
+                    else right += s * 0.70710677f;
+                }
+
+                destination[f * 2] = FloatToInt16(left * leftNorm);
+                destination[f * 2 + 1] = FloatToInt16(right * rightNorm);
+            }
+        }
+
+        private static short FloatToInt16(float value)
+        {
+            if (float.IsNaN(value))
+            {
+                return 0;
+            }
+
+            float clamped = Math.Clamp(value, -1f, 1f);
+            float scaled = clamped < 0f ? clamped * 32768f : clamped * 32767f;
+            return (short)Math.Clamp((int)MathF.Round(scaled), short.MinValue, short.MaxValue);
+        }
+
+        private static bool FailOpen(Stream stream, bool leaveOpen)
+        {
+            if (!leaveOpen)
+            {
+                stream.Dispose();
+            }
+
+            return false;
         }
     }
 }

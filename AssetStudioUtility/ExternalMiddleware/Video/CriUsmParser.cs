@@ -10,6 +10,8 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using AssetStudio.ExternalMiddleware.Criware;
+using AssetStudio.Modding;
+using AssetStudio.Multimedia;
 
 namespace AssetStudio.ExternalMiddleware.Video
 {
@@ -1334,6 +1336,195 @@ namespace AssetStudio.ExternalMiddleware.Video
             };
         }
 
+        public static bool TryOpenAudioPcmStream(
+            string filePath,
+            out IAudioPcmStream? pcmStream,
+            out VideoTrackDescriptor? track,
+            out IReadOnlyList<ExternalDiagnostic> diagnostics,
+            out string? errorMessage,
+            string? trackId = null,
+            ExternalPreviewOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            pcmStream = null;
+            track = null;
+            diagnostics = Array.Empty<ExternalDiagnostic>();
+            errorMessage = null;
+
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            {
+                errorMessage = $"CRI USM file not found: '{filePath}'.";
+                return false;
+            }
+
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, CopyBufferSize, FileOptions.RandomAccess);
+            return TryOpenAudioPcmStream(
+                fs,
+                Path.GetFileName(filePath),
+                out pcmStream,
+                out track,
+                out diagnostics,
+                out errorMessage,
+                trackId,
+                options,
+                cancellationToken);
+        }
+
+        public static bool TryOpenAudioPcmStream(
+            Stream sourceStream,
+            string sourceName,
+            out IAudioPcmStream? pcmStream,
+            out VideoTrackDescriptor? track,
+            out IReadOnlyList<ExternalDiagnostic> diagnostics,
+            out string? errorMessage,
+            string? trackId = null,
+            ExternalPreviewOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(sourceStream);
+            pcmStream = null;
+            track = null;
+            diagnostics = Array.Empty<ExternalDiagnostic>();
+            errorMessage = null;
+            options ??= new ExternalPreviewOptions();
+            var limits = options.Limits ?? ExternalResourceLimits.Default;
+
+            if (!sourceStream.CanSeek)
+            {
+                errorMessage = "CRI USM audio streaming requires a seekable stream.";
+                return false;
+            }
+
+            CriUsmDocument doc;
+            try
+            {
+                sourceStream.Position = 0;
+                doc = Inspect(sourceStream, sourceName, limits, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+
+            VideoTrackDescriptor? audioTrack = SelectAudioTrack(doc, trackId, out string? selectError);
+            if (audioTrack == null)
+            {
+                errorMessage = selectError;
+                return false;
+            }
+
+            track = audioTrack;
+            bool isProtected = audioTrack.IsEncrypted || audioTrack.ProtectionStatus != ExternalProtectionStatus.None;
+            bool hasKeyProfile = options.KeyProfiles != null && options.KeyProfiles.ResolveCriwareHcaKeys(sourceName).Count > 0;
+            if (isProtected && !options.DecryptionKey.HasValue && !hasKeyProfile)
+            {
+                errorMessage = $"Protected CRI USM audio track '{audioTrack.TrackId}' ({audioTrack.ProtectionStatus}) cannot be opened without an explicit decryption key.";
+                diagnostics = new[]
+                {
+                    new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, errorMessage, audioTrack.TrackId)
+                };
+                return false;
+            }
+
+            double? effectiveMaxDuration = options.MaxDurationSeconds > 0
+                && double.IsFinite(options.MaxDurationSeconds)
+                && options.MaxDurationSeconds < double.MaxValue
+                ? options.MaxDurationSeconds
+                : null;
+
+            string tempPath = MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_usm_audio_", ".sfa");
+            try
+            {
+                long written;
+                using (var tempFs = new FileStream(tempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, CopyBufferSize, FileOptions.SequentialScan))
+                {
+                    var demux = DemuxTrackPrefixToStream(
+                        sourceStream,
+                        sourceName,
+                        doc,
+                        audioTrack,
+                        tempFs,
+                        options.DecryptionKey,
+                        options.KeyProfiles,
+                        effectiveMaxDuration,
+                        cancellationToken);
+                    if (!demux.Success || demux.BytesWritten <= 0)
+                    {
+                        MediaTempFiles.TryDeleteNow(tempPath);
+                        errorMessage = demux.ErrorMessage ?? $"Failed to demux CRI USM audio track '{audioTrack.TrackId}'.";
+                        if (demux.IsProtectedOrEncrypted)
+                        {
+                            diagnostics = new[]
+                            {
+                                new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, errorMessage, audioTrack.TrackId)
+                            };
+                        }
+                        return false;
+                    }
+
+                    written = demux.BytesWritten;
+                }
+
+                if (written <= 0)
+                {
+                    MediaTempFiles.TryDeleteNow(tempPath);
+                    errorMessage = $"CRI USM audio track '{audioTrack.TrackId}' had no elementary data.";
+                    return false;
+                }
+
+                var elemFs = new FileStream(tempPath, FileMode.Open, FileAccess.Read, FileShare.Read, CopyBufferSize, FileOptions.RandomAccess);
+                bool transferredFs = false;
+                try
+                {
+                    if (!TryOpenElementaryAudioPcmStream(
+                        elemFs,
+                        leaveOpen: false,
+                        audioTrack,
+                        options.DecryptionKey,
+                        options.DecryptionSubkey,
+                        options.KeyProfiles,
+                        sourceName,
+                        effectiveMaxDuration,
+                        out IAudioPcmStream? innerPcm,
+                        out bool protectedFailure,
+                        out string? openErr,
+                        cancellationToken)
+                        || innerPcm == null)
+                    {
+                        transferredFs = true;
+                        MediaTempFiles.TryDeleteNow(tempPath);
+                        errorMessage = openErr ?? $"CRI USM audio track '{audioTrack.TrackId}' ({audioTrack.Codec}) cannot be opened for streaming PCM decode.";
+                        if (protectedFailure)
+                        {
+                            diagnostics = new[]
+                            {
+                                new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, errorMessage, audioTrack.TrackId)
+                            };
+                        }
+                        return false;
+                    }
+
+                    transferredFs = true;
+                    pcmStream = new UsmTempFilePcmStream(innerPcm, tempPath);
+                    return true;
+                }
+                finally
+                {
+                    if (!transferredFs)
+                    {
+                        elemFs.Dispose();
+                        MediaTempFiles.TryDeleteNow(tempPath);
+                    }
+                }
+            }
+            catch
+            {
+                MediaTempFiles.TryDeleteNow(tempPath);
+                throw;
+            }
+        }
+
         public static ExternalPreviewResult CreateAudioPreview(
             string filePath,
             string? trackId = null,
@@ -1391,42 +1582,14 @@ namespace AssetStudio.ExternalMiddleware.Video
                 };
             }
 
-            VideoTrackDescriptor? audioTrack = null;
-            if (!string.IsNullOrWhiteSpace(trackId))
-            {
-                audioTrack = FindTrackById(doc.Tracks, trackId);
-            }
-            else
-            {
-                for (int i = 0; i < doc.Tracks.Count; i++)
-                {
-                    if (doc.Tracks[i].Kind == VideoTrackKind.Audio)
-                    {
-                        audioTrack = doc.Tracks[i];
-                        break;
-                    }
-                }
-            }
-
+            VideoTrackDescriptor? audioTrack = SelectAudioTrack(doc, trackId, out string? selectError);
             if (audioTrack == null)
             {
                 return new ExternalPreviewResult
                 {
                     Success = false,
                     StreamId = trackId ?? string.Empty,
-                    ErrorMessage = string.IsNullOrWhiteSpace(trackId)
-                        ? $"CRI USM container '{sourceName}' does not contain an '@SFA' audio track."
-                        : $"CRI USM audio track '{trackId}' was not found in '{sourceName}'."
-                };
-            }
-
-            if (audioTrack.Kind != VideoTrackKind.Audio)
-            {
-                return new ExternalPreviewResult
-                {
-                    Success = false,
-                    StreamId = audioTrack.TrackId,
-                    ErrorMessage = $"CRI USM track '{audioTrack.TrackId}' is a {audioTrack.Kind} track, not an audio track."
+                    ErrorMessage = selectError
                 };
             }
 
@@ -1457,113 +1620,968 @@ namespace AssetStudio.ExternalMiddleware.Video
             int maxBytes = options.MaxPreviewBytes > 0
                 ? options.MaxPreviewBytes
                 : ExternalPreviewOptions.DefaultMaxPreviewBytes;
+            long? effectiveMaxBytes = maxBytes == int.MaxValue ? null : maxBytes;
 
-            // Stream demuxed @SFA bytes into a temp stream only up to what's needed for the preview budget.
-            string? tempFilePath = null;
-            Stream demuxBuffer;
-            if (audioTrack.PayloadSizeBytes > 0 && audioTrack.PayloadSizeBytes <= maxBytes)
-            {
-                demuxBuffer = new MemoryStream((int)audioTrack.PayloadSizeBytes);
-            }
-            else
-            {
-                tempFilePath = Path.Combine(Path.GetTempPath(), $"assetstudio_usm_preview_{Guid.NewGuid():N}.sfa");
-                demuxBuffer = new FileStream(tempFilePath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, CopyBufferSize, FileOptions.DeleteOnClose);
-            }
-
+            string tempFilePath = MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_usm_preview_", ".sfa");
             try
             {
-                var demux = DemuxTrackToStream(
-                    sourceStream,
-                    sourceName,
-                    audioTrack.TrackId,
-                    demuxBuffer,
-                    options.DecryptionKey,
-                    options.DecryptionSubkey,
-                    options.KeyProfiles,
-                    limits,
-                    cancellationToken);
-
-                if (!demux.Success || demux.BytesWritten <= 0)
+                using (var demuxBuffer = new FileStream(tempFilePath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, CopyBufferSize, FileOptions.DeleteOnClose))
                 {
-                    string demuxErr = demux.ErrorMessage ?? $"Failed to demux CRI USM audio track '{audioTrack.TrackId}'.";
+                    var demux = DemuxTrackPrefixToStream(
+                        sourceStream,
+                        sourceName,
+                        doc,
+                        audioTrack,
+                        demuxBuffer,
+                        options.DecryptionKey,
+                        options.KeyProfiles,
+                        effectiveMaxDuration,
+                        cancellationToken);
+
+                    if (!demux.Success || demux.BytesWritten <= 0)
+                    {
+                        string demuxErr = demux.ErrorMessage ?? $"Failed to demux CRI USM audio track '{audioTrack.TrackId}'.";
+                        return new ExternalPreviewResult
+                        {
+                            Success = false,
+                            StreamId = audioTrack.TrackId,
+                            OriginalDurationSeconds = audioTrack.DurationSeconds,
+                            ErrorMessage = demuxErr,
+                            Diagnostics = demux.IsProtectedOrEncrypted
+                                ? new[] { new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, demuxErr, audioTrack.TrackId) }
+                                : Array.Empty<ExternalDiagnostic>()
+                        };
+                    }
+
+                    demuxBuffer.Position = 0;
+                    if (TryOpenElementaryAudioPcmStream(
+                        demuxBuffer,
+                        leaveOpen: true,
+                        audioTrack,
+                        options.DecryptionKey,
+                        options.DecryptionSubkey,
+                        options.KeyProfiles,
+                        sourceName,
+                        effectiveMaxDuration,
+                        out IAudioPcmStream? pcmStream,
+                        out bool protectedFail,
+                        out string? openError,
+                        cancellationToken)
+                        && pcmStream != null)
+                    {
+                        using (pcmStream)
+                        {
+                            byte[] wavBytes = WriteBoundedWavToArray(
+                                pcmStream,
+                                effectiveMaxDuration,
+                                effectiveMaxBytes,
+                                out long framesWritten,
+                                out bool truncated,
+                                cancellationToken);
+                            if (wavBytes.Length <= 44)
+                            {
+                                return new ExternalPreviewResult
+                                {
+                                    Success = false,
+                                    StreamId = audioTrack.TrackId,
+                                    OriginalDurationSeconds = audioTrack.DurationSeconds,
+                                    ErrorMessage = $"CRI USM audio track '{audioTrack.TrackId}' produced zero preview samples."
+                                };
+                            }
+
+                            int sr = pcmStream.SampleRate > 0 ? pcmStream.SampleRate : audioTrack.SampleRate;
+                            int ch = pcmStream.Channels > 0 ? pcmStream.Channels : audioTrack.Channels;
+                            double previewDuration = sr > 0 ? (double)framesWritten / sr : 0d;
+                            bool wasLengthTruncated = pcmStream.TotalFrames > 0 && framesWritten < pcmStream.TotalFrames;
+
+                            return new ExternalPreviewResult
+                            {
+                                Success = true,
+                                StreamId = audioTrack.TrackId,
+                                WavBytes = wavBytes,
+                                SampleRate = sr,
+                                Channels = ch,
+                                BitsPerSample = 16,
+                                PreviewDurationSeconds = Math.Round(previewDuration, 6),
+                                OriginalDurationSeconds = audioTrack.DurationSeconds > 0 ? audioTrack.DurationSeconds : Math.Round(previewDuration, 6),
+                                IsTruncated = truncated || wasLengthTruncated
+                            };
+                        }
+                    }
+
+                    demuxBuffer.Position = 0;
+                    using var wavOut = new MemoryStream();
+                    bool ok = TryDecodeAudioStreamToWavStream(
+                        demuxBuffer,
+                        wavOut,
+                        audioTrack,
+                        limits,
+                        options.DecryptionKey,
+                        options.DecryptionSubkey,
+                        options.KeyProfiles,
+                        sourceName,
+                        effectiveMaxDuration,
+                        effectiveMaxBytes,
+                        out int outSampleRate,
+                        out int outChannels,
+                        out int outBitsPerSample,
+                        out double outDuration,
+                        out bool fallbackTruncated,
+                        out bool fallbackProtectedFail,
+                        out string? decodeError,
+                        cancellationToken);
+
+                    if (!ok)
+                    {
+                        bool anyProtected = protectedFail || fallbackProtectedFail;
+                        string err = decodeError ?? openError ?? $"CRI USM audio track '{audioTrack.TrackId}' ({audioTrack.Codec}) cannot be decoded for preview.";
+                        return new ExternalPreviewResult
+                        {
+                            Success = false,
+                            StreamId = audioTrack.TrackId,
+                            OriginalDurationSeconds = audioTrack.DurationSeconds,
+                            ErrorMessage = err,
+                            Diagnostics = anyProtected
+                                ? new[] { new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, err, audioTrack.TrackId) }
+                                : Array.Empty<ExternalDiagnostic>()
+                        };
+                    }
+
+                    byte[] fallbackBytes = wavOut.ToArray();
                     return new ExternalPreviewResult
                     {
-                        Success = false,
+                        Success = true,
                         StreamId = audioTrack.TrackId,
-                        OriginalDurationSeconds = audioTrack.DurationSeconds,
-                        ErrorMessage = demuxErr,
-                        Diagnostics = demux.IsProtectedOrEncrypted
-                            ? new[] { new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, demuxErr, audioTrack.TrackId) }
-                            : Array.Empty<ExternalDiagnostic>()
+                        WavBytes = fallbackBytes,
+                        SampleRate = outSampleRate > 0 ? outSampleRate : audioTrack.SampleRate,
+                        Channels = outChannels > 0 ? outChannels : audioTrack.Channels,
+                        BitsPerSample = outBitsPerSample > 0 ? outBitsPerSample : 16,
+                        PreviewDurationSeconds = Math.Round(outDuration, 6),
+                        OriginalDurationSeconds = audioTrack.DurationSeconds > 0 ? audioTrack.DurationSeconds : Math.Round(outDuration, 6),
+                        IsTruncated = fallbackTruncated
                     };
                 }
-
-                demuxBuffer.Position = 0;
-                using var wavOut = new MemoryStream();
-                long? effectiveMaxBytes = maxBytes == int.MaxValue ? null : maxBytes;
-                bool ok = TryDecodeAudioStreamToWavStream(
-                    demuxBuffer,
-                    wavOut,
-                    audioTrack,
-                    limits,
-                    options.DecryptionKey,
-                    options.DecryptionSubkey,
-                    options.KeyProfiles,
-                    sourceName,
-                    effectiveMaxDuration,
-                    effectiveMaxBytes,
-                    out int outSampleRate,
-                    out int outChannels,
-                    out int outBitsPerSample,
-                    out double outDuration,
-                    out bool truncated,
-                    out bool protectedFail,
-                    out string? decodeError,
-                    cancellationToken);
-
-                if (!ok)
-                {
-                    string err = decodeError ?? $"CRI USM audio track '{audioTrack.TrackId}' ({audioTrack.Codec}) cannot be decoded for preview.";
-                    return new ExternalPreviewResult
-                    {
-                        Success = false,
-                        StreamId = audioTrack.TrackId,
-                        OriginalDurationSeconds = audioTrack.DurationSeconds,
-                        ErrorMessage = err,
-                        Diagnostics = protectedFail
-                            ? new[] { new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, err, audioTrack.TrackId) }
-                            : Array.Empty<ExternalDiagnostic>()
-                    };
-                }
-
-                byte[] wavBytes = wavOut.ToArray();
-                if (DefaultExternalResourcePreviewer.TryTrimPcmWav(wavBytes, maxDuration, maxBytes, out byte[] trimmed, out double trimmedDuration, out bool wasTrimmed))
-                {
-                    wavBytes = trimmed;
-                    outDuration = trimmedDuration;
-                    truncated |= wasTrimmed;
-                }
-
-                return new ExternalPreviewResult
-                {
-                    Success = true,
-                    StreamId = audioTrack.TrackId,
-                    WavBytes = wavBytes,
-                    SampleRate = outSampleRate > 0 ? outSampleRate : audioTrack.SampleRate,
-                    Channels = outChannels > 0 ? outChannels : audioTrack.Channels,
-                    BitsPerSample = outBitsPerSample > 0 ? outBitsPerSample : 16,
-                    PreviewDurationSeconds = Math.Round(outDuration, 6),
-                    OriginalDurationSeconds = audioTrack.DurationSeconds > 0 ? audioTrack.DurationSeconds : Math.Round(outDuration, 6),
-                    IsTruncated = truncated
-                };
             }
             finally
             {
-                demuxBuffer.Dispose();
-                if (tempFilePath != null && File.Exists(tempFilePath))
+                MediaTempFiles.TryDeleteNow(tempFilePath);
+            }
+        }
+
+        private static VideoTrackDescriptor? SelectAudioTrack(CriUsmDocument doc, string? trackId, out string? error)
+        {
+            error = null;
+            VideoTrackDescriptor? audioTrack = null;
+            if (!string.IsNullOrWhiteSpace(trackId))
+            {
+                audioTrack = FindTrackById(doc.Tracks, trackId);
+            }
+            else
+            {
+                for (int i = 0; i < doc.Tracks.Count; i++)
                 {
-                    try { File.Delete(tempFilePath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                    if (doc.Tracks[i].Kind == VideoTrackKind.Audio)
+                    {
+                        audioTrack = doc.Tracks[i];
+                        break;
+                    }
+                }
+            }
+
+            if (audioTrack == null)
+            {
+                error = string.IsNullOrWhiteSpace(trackId)
+                    ? $"CRI USM container '{doc.SourceName}' does not contain an '@SFA' audio track."
+                    : $"CRI USM audio track '{trackId}' was not found in '{doc.SourceName}'.";
+                return null;
+            }
+
+            if (audioTrack.Kind != VideoTrackKind.Audio)
+            {
+                error = $"CRI USM track '{audioTrack.TrackId}' is a {audioTrack.Kind} track, not an audio track.";
+                return null;
+            }
+
+            return audioTrack;
+        }
+
+        private static CriUsmTrackDemuxResult DemuxTrackPrefixToStream(
+            Stream sourceStream,
+            string sourceName,
+            CriUsmDocument doc,
+            VideoTrackDescriptor track,
+            Stream destination,
+            ulong? decryptionKey,
+            ExternalMiddlewareKeyProfileSet? keyProfiles,
+            double? maxDurationSeconds,
+            CancellationToken cancellationToken)
+        {
+            var profileHcaKeys = keyProfiles?.ResolveCriwareHcaKeys(sourceName);
+            bool hasKeyProfile = profileHcaKeys != null && profileHcaKeys.Count > 0;
+            ulong? effectiveUsmKey = decryptionKey ?? (hasKeyProfile ? profileHcaKeys![0].KeyCode : null);
+
+            bool isProtected = track.IsEncrypted || track.ProtectionStatus != ExternalProtectionStatus.None;
+            if (isProtected && !effectiveUsmKey.HasValue && !hasKeyProfile)
+            {
+                return new CriUsmTrackDemuxResult
+                {
+                    Success = false,
+                    TrackId = track.TrackId,
+                    Track = track,
+                    IsProtectedOrEncrypted = true,
+                    ErrorMessage = $"CRI USM track '{track.TrackId}' is encrypted or obfuscated ({track.ProtectionStatus}); streaming extraction is skipped without an explicit decryption key."
+                };
+            }
+
+            uint targetStmId = ResolveFourCCFromTrack(track);
+            int targetChNo = track.ChannelNumber;
+            bool applyUsmXor = isProtected && effectiveUsmKey.HasValue && ShouldApplyUsmXorCipher(track);
+
+            long? targetElementaryBytes = null;
+            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d && track.Codec.Equals("PCM", StringComparison.OrdinalIgnoreCase) && track.SampleRate > 0 && track.Channels > 0)
+            {
+                long pcmBytes = (long)Math.Ceiling(maxDurationSeconds.Value * track.SampleRate) * track.Channels * 2L;
+                targetElementaryBytes = pcmBytes + 4096L;
+            }
+
+            byte[]? headerProbe = maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d && !targetElementaryBytes.HasValue
+                ? new byte[512]
+                : null;
+            int headerProbeFilled = 0;
+
+            sourceStream.Position = 0;
+            long streamLength = sourceStream.Length;
+            byte[] headerBuf = new byte[ChunkHeaderSize];
+            byte[] copyBuf = ArrayPool<byte>.Shared.Rent(CopyBufferSize);
+            long position = 0;
+            long bytesWritten = 0;
+            int chunkCount = 0;
+
+            try
+            {
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int headerRead = ReadExactOrEof(sourceStream, headerBuf, 0, ChunkHeaderSize);
+                    if (headerRead < ChunkHeaderSize)
+                    {
+                        break;
+                    }
+
+                    if (!TryParseChunkHeader(headerBuf, position, streamLength, out var chunk, out _))
+                    {
+                        break;
+                    }
+
+                    long extraHeaderBytes = chunk.DataOffset - MinimumDataOffset;
+                    if (extraHeaderBytes > 0)
+                    {
+                        SkipBytes(sourceStream, extraHeaderBytes);
+                    }
+
+                    if (chunk.DataType == CriUsmDataType.StreamData
+                        && chunk.PayloadLength > 0
+                        && chunk.FourCCValue == targetStmId
+                        && chunk.ChannelNumber == targetChNo)
+                    {
+                        long writeStart = destination.CanSeek ? destination.Position : -1L;
+                        if (applyUsmXor && effectiveUsmKey.HasValue)
+                        {
+                            CriUsmCipher.DecryptAudioChunkToStream(sourceStream, chunk.PayloadLength, destination, effectiveUsmKey.Value, copyBuf, cancellationToken);
+                        }
+                        else
+                        {
+                            CopyChunkBytes(sourceStream, chunk.PayloadLength, destination, copyBuf, track.TrackId, cancellationToken);
+                        }
+
+                        if (headerProbe != null && headerProbeFilled < headerProbe.Length && writeStart >= 0 && destination.CanSeek && destination.CanRead)
+                        {
+                            long endPos = destination.Position;
+                            int want = (int)Math.Min(headerProbe.Length - headerProbeFilled, endPos - writeStart);
+                            if (want > 0)
+                            {
+                                destination.Position = writeStart;
+                                int readProbe = ReadExactOrEof(destination, headerProbe, headerProbeFilled, want);
+                                headerProbeFilled += readProbe;
+                                destination.Position = endPos;
+
+                                if (TryEstimateElementaryBytesForDuration(
+                                    headerProbe.AsSpan(0, headerProbeFilled),
+                                    maxDurationSeconds!.Value,
+                                    out long estimated))
+                                {
+                                    targetElementaryBytes = estimated;
+                                    headerProbe = null;
+                                }
+                            }
+                        }
+
+                        bytesWritten += chunk.PayloadLength;
+                        chunkCount++;
+
+                        if (targetElementaryBytes.HasValue && bytesWritten >= targetElementaryBytes.Value)
+                        {
+                            break;
+                        }
+                    }
+                    else if (chunk.PayloadLength > 0)
+                    {
+                        SkipBytes(sourceStream, chunk.PayloadLength);
+                    }
+
+                    if (chunk.PaddingSize > 0)
+                    {
+                        SkipBytes(sourceStream, chunk.PaddingSize);
+                    }
+
+                    position += 8L + chunk.ChunkSize;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(copyBuf);
+            }
+
+            return new CriUsmTrackDemuxResult
+            {
+                Success = bytesWritten > 0,
+                TrackId = track.TrackId,
+                Track = track,
+                BytesWritten = bytesWritten,
+                ChunkCount = chunkCount,
+                ErrorMessage = bytesWritten > 0 ? null : $"CRI USM track '{track.TrackId}' had no elementary data chunks."
+            };
+        }
+
+        private static bool TryEstimateElementaryBytesForDuration(
+            ReadOnlySpan<byte> probe,
+            double maxDurationSeconds,
+            out long estimatedBytes)
+        {
+            estimatedBytes = 0;
+            if (maxDurationSeconds <= 0d || !double.IsFinite(maxDurationSeconds))
+            {
+                return false;
+            }
+
+            if (probe.Length >= CriAdxDecoder.MinimumHeaderSize && CriAdxDecoder.IsAdxStream(probe))
+            {
+                ushort copyrightOffset = BinaryPrimitives.ReadUInt16BigEndian(probe.Slice(2, 2));
+                int dataOffset = copyrightOffset + 4;
+                int blockSize = probe[5];
+                int channels = probe[7];
+                uint sampleRate = BinaryPrimitives.ReadUInt32BigEndian(probe.Slice(8, 4));
+                if (blockSize >= 3 && channels > 0 && channels <= 8 && sampleRate > 0)
+                {
+                    int samplesPerBlock = (blockSize - 2) * 2;
+                    long groupsNeeded = (long)Math.Ceiling(maxDurationSeconds * sampleRate / samplesPerBlock) + 2L;
+                    estimatedBytes = dataOffset + groupsNeeded * blockSize * channels;
+                    return true;
+                }
+            }
+
+            if (probe.Length >= 16 && CriHcaInspector.IsHcaStream(probe))
+            {
+                ushort headerSize = BinaryPrimitives.ReadUInt16BigEndian(probe.Slice(6, 2));
+                if (probe.Length >= headerSize
+                    && CriHcaInspector.TryInspect(probe.Slice(0, headerSize), awbSubkey: 0, out var hcaHeader, out _)
+                    && hcaHeader != null
+                    && hcaHeader.FrameSize > 0
+                    && hcaHeader.SampleRate > 0)
+                {
+                    long framesNeeded = (long)Math.Ceiling((maxDurationSeconds * hcaHeader.SampleRate + hcaHeader.EncoderDelay) / CriHcaDecoder.SamplesPerFrame) + 2L;
+                    estimatedBytes = hcaHeader.HeaderSize + framesNeeded * hcaHeader.FrameSize;
+                    return true;
+                }
+            }
+
+            if (probe.Length >= 44
+                && probe[0] == (byte)'R' && probe[1] == (byte)'I' && probe[2] == (byte)'F' && probe[3] == (byte)'F'
+                && probe[8] == (byte)'W' && probe[9] == (byte)'A' && probe[10] == (byte)'V' && probe[11] == (byte)'E')
+            {
+                int pos = 12;
+                uint byteRate = 0;
+                int dataStart = -1;
+                while (pos + 8 <= probe.Length)
+                {
+                    uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(probe.Slice(pos + 4, 4));
+                    int payload = pos + 8;
+                    if (probe[pos] == (byte)'f' && probe[pos + 1] == (byte)'m' && probe[pos + 2] == (byte)'t' && probe[pos + 3] == (byte)' ' && payload + 12 <= probe.Length)
+                    {
+                        byteRate = BinaryPrimitives.ReadUInt32LittleEndian(probe.Slice(payload + 8, 4));
+                    }
+                    else if (probe[pos] == (byte)'d' && probe[pos + 1] == (byte)'a' && probe[pos + 2] == (byte)'t' && probe[pos + 3] == (byte)'a')
+                    {
+                        dataStart = payload;
+                        break;
+                    }
+
+                    long next = (long)payload + chunkSize + (chunkSize & 1u);
+                    if (next <= pos || next > probe.Length)
+                    {
+                        break;
+                    }
+                    pos = (int)next;
+                }
+
+                if (byteRate > 0 && dataStart >= 0)
+                {
+                    estimatedBytes = dataStart + (long)Math.Ceiling(maxDurationSeconds * byteRate) + 4096L;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryOpenElementaryAudioPcmStream(
+            Stream source,
+            bool leaveOpen,
+            VideoTrackDescriptor? track,
+            ulong? decryptionKey,
+            ushort? decryptionSubkey,
+            ExternalMiddlewareKeyProfileSet? keyProfiles,
+            string? sourceName,
+            double? maxDurationSeconds,
+            out IAudioPcmStream? pcmStream,
+            out bool protectedFailure,
+            out string? diagnostic,
+            CancellationToken cancellationToken)
+        {
+            pcmStream = null;
+            protectedFailure = false;
+            diagnostic = null;
+            cancellationToken.ThrowIfCancellationRequested();
+
+            source.Seek(0, SeekOrigin.Begin);
+            Span<byte> probe = stackalloc byte[32];
+            int probeRead = source.Read(probe);
+            ReadOnlySpan<byte> probeSpan = probe.Slice(0, probeRead);
+            source.Seek(0, SeekOrigin.Begin);
+
+            if (CriAdxDecoder.IsAdxStream(probeSpan))
+            {
+                if (CriAdxPcmStream.TryOpen(source, leaveOpen, out CriAdxPcmStream? adxStream, out string? adxErr, maxDurationSeconds, downmixToStereo: false)
+                    && adxStream != null)
+                {
+                    pcmStream = adxStream;
+                    return true;
+                }
+
+                diagnostic = adxErr ?? "CRI USM ADX audio stream open failed.";
+                protectedFailure = diagnostic.Contains("encrypted", StringComparison.OrdinalIgnoreCase);
+                return false;
+            }
+
+            if (CriHcaInspector.IsHcaStream(probeSpan))
+            {
+                ushort requestedSubkey = decryptionSubkey ?? 0;
+                ulong? resolvedKey = decryptionKey;
+                ushort resolvedSubkey = requestedSubkey;
+
+                if (CriHcaInspector.TryInspect(source, requestedSubkey, out var inspectedHca, out string? inspectErr)
+                    && inspectedHca != null
+                    && inspectedHca.IsEncrypted)
+                {
+                    if (!resolvedKey.HasValue)
+                    {
+                        var candidates = keyProfiles?.ResolveCriwareHcaKeys(sourceName);
+                        if (CriHcaDecoder.TryResolveMatchingKeyProfile(
+                                inspectedHca,
+                                source,
+                                requestedSubkey,
+                                candidates,
+                                out _,
+                                out ulong matchedKey,
+                                out ushort matchedSubkey,
+                                out string? matchErr))
+                        {
+                            resolvedKey = matchedKey;
+                            resolvedSubkey = matchedSubkey;
+                        }
+                        else
+                        {
+                            protectedFailure = true;
+                            diagnostic = matchErr ?? $"Encrypted HCA requires matching key profile (cipher={inspectedHca.CipherType}, subkey=0x{requestedSubkey:X4}).";
+                            if (!leaveOpen) source.Dispose();
+                            return false;
+                        }
+                    }
+                    else if (requestedSubkey == 0 && keyProfiles != null)
+                    {
+                        var candidates = keyProfiles.ResolveCriwareHcaKeys(sourceName);
+                        if (CriHcaDecoder.TryResolveMatchingKeyProfile(
+                                inspectedHca,
+                                source,
+                                requestedSubkey,
+                                candidates,
+                                out _,
+                                out ulong matchedKey,
+                                out ushort matchedSubkey,
+                                out _))
+                        {
+                            resolvedKey = matchedKey;
+                            resolvedSubkey = matchedSubkey;
+                        }
+                    }
+                }
+                else if (inspectedHca == null && !string.IsNullOrWhiteSpace(inspectErr))
+                {
+                    protectedFailure = track?.IsEncrypted == true;
+                    diagnostic = inspectErr;
+                    if (!leaveOpen) source.Dispose();
+                    return false;
+                }
+
+                source.Seek(0, SeekOrigin.Begin);
+                if (CriHcaPcmStream.TryOpen(
+                    source,
+                    leaveOpen,
+                    out CriHcaPcmStream? hcaStream,
+                    out bool isProtected,
+                    out string? hcaErr,
+                    awbSubkey: resolvedSubkey,
+                    decryptionKey: resolvedKey,
+                    maxDurationSeconds: maxDurationSeconds,
+                    downmixToStereo: false)
+                    && hcaStream != null)
+                {
+                    pcmStream = hcaStream;
+                    return true;
+                }
+
+                protectedFailure = isProtected;
+                diagnostic = hcaErr ?? "CRI USM HCA audio stream open failed.";
+                return false;
+            }
+
+            if (probeRead >= 12
+                && probeSpan[0] == (byte)'R' && probeSpan[1] == (byte)'I' && probeSpan[2] == (byte)'F' && probeSpan[3] == (byte)'F'
+                && probeSpan[8] == (byte)'W' && probeSpan[9] == (byte)'A' && probeSpan[10] == (byte)'V' && probeSpan[11] == (byte)'E')
+            {
+                if (WavPcmStream.TryOpen(source, leaveOpen: true, out WavPcmStream? wavStream, out string? wavErr, downmixToStereo: false)
+                    && wavStream != null)
+                {
+                    pcmStream = leaveOpen ? wavStream : new OwnedUsmPcmStream(wavStream, source);
+                    return true;
+                }
+
+                source.Seek(0, SeekOrigin.Begin);
+                if (FFmpegAudioPcmStream.TryOpen(source, leaveOpen: true, out FFmpegAudioPcmStream? ffWav, out string? ffWavErr, downmixToStereo: false, audioStreamIndex: 0)
+                    && ffWav != null)
+                {
+                    pcmStream = leaveOpen ? ffWav : new OwnedUsmPcmStream(ffWav, source);
+                    return true;
+                }
+
+                if (!leaveOpen) source.Dispose();
+                diagnostic = ffWavErr ?? wavErr ?? "CRI USM WAV audio stream open failed.";
+                return false;
+            }
+
+            if (track != null
+                && track.Codec.Equals("PCM", StringComparison.OrdinalIgnoreCase)
+                && track.SampleRate > 0
+                && track.Channels > 0)
+            {
+                if (RawPcm16Stream.TryOpen(source, leaveOpen, track.SampleRate, track.Channels, maxDurationSeconds, out RawPcm16Stream? rawPcm, out string? rawErr)
+                    && rawPcm != null)
+                {
+                    pcmStream = rawPcm;
+                    return true;
+                }
+
+                diagnostic = rawErr ?? "CRI USM raw PCM audio stream open failed.";
+                return false;
+            }
+
+            if (FFmpegAudioPcmStream.TryOpen(source, leaveOpen: true, out FFmpegAudioPcmStream? ffStream, out string? ffErr, downmixToStereo: false, audioStreamIndex: 0)
+                && ffStream != null)
+            {
+                pcmStream = leaveOpen ? ffStream : new OwnedUsmPcmStream(ffStream, source);
+                return true;
+            }
+
+            if (!leaveOpen) source.Dispose();
+            diagnostic = ffErr ?? $"CRI USM audio track '{track?.TrackId ?? "audio"}' codec '{track?.Codec ?? "unknown"}' is not decodable to PCM.";
+            return false;
+        }
+
+        private static byte[] WriteBoundedWavToArray(
+            IAudioPcmStream pcmStream,
+            double? maxDurationSeconds,
+            long? maxOutputBytes,
+            out long framesWritten,
+            out bool truncated,
+            CancellationToken cancellationToken)
+        {
+            const int WavHeaderSize = 44;
+            int channels = pcmStream.Channels;
+            int sampleRate = pcmStream.SampleRate;
+            int frameBytes = channels * sizeof(short);
+            framesWritten = 0;
+            truncated = false;
+
+            long maxFrames = long.MaxValue;
+            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d && double.IsFinite(maxDurationSeconds.Value) && sampleRate > 0)
+            {
+                double byDur = Math.Floor(maxDurationSeconds.Value * sampleRate);
+                if (double.IsFinite(byDur) && byDur > 0d && byDur < maxFrames)
+                {
+                    maxFrames = (long)byDur;
+                }
+            }
+
+            if (maxOutputBytes.HasValue && maxOutputBytes.Value > WavHeaderSize)
+            {
+                long byBytes = (maxOutputBytes.Value - WavHeaderSize) / frameBytes;
+                if (byBytes > 0 && byBytes < maxFrames)
+                {
+                    maxFrames = byBytes;
+                }
+            }
+
+            long estimatedBytes = WavHeaderSize;
+            if (pcmStream.TotalFrames > 0)
+            {
+                long target = Math.Min(pcmStream.TotalFrames, maxFrames);
+                estimatedBytes = Math.Min(int.MaxValue / 2L, WavHeaderSize + target * frameBytes);
+            }
+
+            using var outMs = new MemoryStream((int)Math.Max(WavHeaderSize, Math.Min(estimatedBytes, 16L * 1024L * 1024L)));
+            Span<byte> header = stackalloc byte[WavHeaderSize];
+            outMs.Write(header);
+
+            int chunkFrames = 8192;
+            short[] sampleBuf = ArrayPool<short>.Shared.Rent(chunkFrames * channels);
+            byte[] byteBuf = ArrayPool<byte>.Shared.Rent(chunkFrames * frameBytes);
+            try
+            {
+                while (framesWritten < maxFrames)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int toRead = (int)Math.Min(chunkFrames, maxFrames - framesWritten);
+                    int got = pcmStream.ReadFrames(sampleBuf.AsSpan(0, toRead * channels));
+                    if (got <= 0)
+                    {
+                        break;
+                    }
+
+                    int samples = got * channels;
+                    int bytes = samples * sizeof(short);
+                    if (BitConverter.IsLittleEndian)
+                    {
+                        System.Runtime.InteropServices.MemoryMarshal.AsBytes(sampleBuf.AsSpan(0, samples)).CopyTo(byteBuf.AsSpan(0, bytes));
+                    }
+                    else
+                    {
+                        for (int i = 0; i < samples; i++)
+                        {
+                            BinaryPrimitives.WriteInt16LittleEndian(byteBuf.AsSpan(i * 2, 2), sampleBuf[i]);
+                        }
+                    }
+
+                    outMs.Write(byteBuf, 0, bytes);
+                    framesWritten += got;
+                }
+
+                if (framesWritten == maxFrames && maxFrames < long.MaxValue)
+                {
+                    int extra = pcmStream.ReadFrames(sampleBuf.AsSpan(0, channels));
+                    if (extra > 0)
+                    {
+                        truncated = true;
+                    }
+                }
+
+                long dataBytes = framesWritten * frameBytes;
+                header[0] = (byte)'R'; header[1] = (byte)'I'; header[2] = (byte)'F'; header[3] = (byte)'F';
+                BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), (uint)(36L + dataBytes));
+                header[8] = (byte)'W'; header[9] = (byte)'A'; header[10] = (byte)'V'; header[11] = (byte)'E';
+                header[12] = (byte)'f'; header[13] = (byte)'m'; header[14] = (byte)'t'; header[15] = (byte)' ';
+                BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(16, 4), 16u);
+                BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(20, 2), 1);
+                BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(22, 2), (ushort)channels);
+                BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(24, 4), (uint)sampleRate);
+                BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(28, 4), (uint)(sampleRate * frameBytes));
+                BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(32, 2), (ushort)frameBytes);
+                BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(34, 2), 16);
+                header[36] = (byte)'d'; header[37] = (byte)'a'; header[38] = (byte)'t'; header[39] = (byte)'a';
+                BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(40, 4), (uint)dataBytes);
+                outMs.Position = 0;
+                outMs.Write(header);
+
+                return outMs.ToArray();
+            }
+            finally
+            {
+                ArrayPool<short>.Shared.Return(sampleBuf);
+                ArrayPool<byte>.Shared.Return(byteBuf);
+            }
+        }
+
+        private sealed class OwnedUsmPcmStream : IAudioPcmStream
+        {
+            private IAudioPcmStream? _inner;
+            private IDisposable? _owner;
+            private bool _disposed;
+
+            public OwnedUsmPcmStream(IAudioPcmStream inner, IDisposable owner)
+            {
+                _inner = inner;
+                _owner = owner;
+            }
+
+            public int SampleRate => _inner?.SampleRate ?? 0;
+            public int Channels => _inner?.Channels ?? 0;
+            public long TotalFrames => _inner?.TotalFrames ?? 0;
+            public long PositionFrames => _inner?.PositionFrames ?? 0;
+            public bool CanSeek => !_disposed && (_inner?.CanSeek ?? false);
+            public bool HasLoop => _inner?.HasLoop ?? false;
+            public long LoopStartFrame => _inner?.LoopStartFrame ?? 0;
+            public long LoopEndFrame => _inner?.LoopEndFrame ?? 0;
+
+            public int ReadFrames(Span<short> interleavedPcm16)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return _inner!.ReadFrames(interleavedPcm16);
+            }
+
+            public bool TrySeekFrame(long frameIndex) => !_disposed && _inner!.TrySeekFrame(frameIndex);
+
+            public void Dispose()
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                var inner = _inner;
+                _inner = null;
+                var owner = _owner;
+                _owner = null;
+                try
+                {
+                    inner?.Dispose();
+                }
+                finally
+                {
+                    owner?.Dispose();
+                }
+            }
+        }
+
+        private sealed class UsmTempFilePcmStream : IAudioPcmStream
+        {
+            private IAudioPcmStream? _inner;
+            private readonly string _tempPath;
+            private bool _disposed;
+
+            public UsmTempFilePcmStream(IAudioPcmStream inner, string tempPath)
+            {
+                _inner = inner;
+                _tempPath = tempPath;
+            }
+
+            public int SampleRate => _inner?.SampleRate ?? 0;
+            public int Channels => _inner?.Channels ?? 0;
+            public long TotalFrames => _inner?.TotalFrames ?? 0;
+            public long PositionFrames => _inner?.PositionFrames ?? 0;
+            public bool CanSeek => !_disposed && (_inner?.CanSeek ?? false);
+            public bool HasLoop => _inner?.HasLoop ?? false;
+            public long LoopStartFrame => _inner?.LoopStartFrame ?? 0;
+            public long LoopEndFrame => _inner?.LoopEndFrame ?? 0;
+
+            public int ReadFrames(Span<short> interleavedPcm16)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return _inner!.ReadFrames(interleavedPcm16);
+            }
+
+            public bool TrySeekFrame(long frameIndex) => !_disposed && _inner!.TrySeekFrame(frameIndex);
+
+            public void Dispose()
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                var inner = _inner;
+                _inner = null;
+                try
+                {
+                    inner?.Dispose();
+                }
+                finally
+                {
+                    MediaTempFiles.TryDeleteNow(_tempPath);
+                }
+            }
+        }
+
+        private sealed class RawPcm16Stream : IAudioPcmStream
+        {
+            private const int ScratchBytes = 65536;
+
+            private readonly Stream _stream;
+            private readonly bool _leaveOpen;
+            private readonly int _sampleRate;
+            private readonly int _channels;
+            private readonly int _frameBytes;
+            private readonly long _totalFrames;
+            private byte[]? _scratch;
+            private long _positionFrames;
+            private bool _disposed;
+
+            private RawPcm16Stream(Stream stream, bool leaveOpen, int sampleRate, int channels, long totalFrames)
+            {
+                _stream = stream;
+                _leaveOpen = leaveOpen;
+                _sampleRate = sampleRate;
+                _channels = channels;
+                _frameBytes = channels * sizeof(short);
+                _totalFrames = totalFrames;
+                _scratch = ArrayPool<byte>.Shared.Rent(Math.Max(ScratchBytes, _frameBytes));
+                if (_stream.CanSeek)
+                {
+                    _stream.Position = 0;
+                }
+            }
+
+            public int SampleRate => _sampleRate;
+            public int Channels => _channels;
+            public long TotalFrames => _totalFrames;
+            public long PositionFrames => _positionFrames;
+            public bool CanSeek => !_disposed && _stream.CanSeek;
+            public bool HasLoop => false;
+            public long LoopStartFrame => 0;
+            public long LoopEndFrame => 0;
+
+            public static bool TryOpen(
+                Stream stream,
+                bool leaveOpen,
+                int sampleRate,
+                int channels,
+                double? maxDurationSeconds,
+                out RawPcm16Stream? pcmStream,
+                out string? error)
+            {
+                pcmStream = null;
+                error = null;
+                if (sampleRate <= 0 || channels <= 0)
+                {
+                    error = "Invalid raw PCM format.";
+                    if (!leaveOpen) stream.Dispose();
+                    return false;
+                }
+
+                long frameBytes = channels * 2L;
+                long totalFrames = stream.Length / frameBytes;
+                if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d && double.IsFinite(maxDurationSeconds.Value))
+                {
+                    long cap = (long)Math.Floor(maxDurationSeconds.Value * sampleRate);
+                    if (cap > 0 && cap < totalFrames)
+                    {
+                        totalFrames = cap;
+                    }
+                }
+
+                if (totalFrames <= 0)
+                {
+                    error = "Raw PCM stream contains zero frames.";
+                    if (!leaveOpen) stream.Dispose();
+                    return false;
+                }
+
+                pcmStream = new RawPcm16Stream(stream, leaveOpen, sampleRate, channels, totalFrames);
+                return true;
+            }
+
+            public int ReadFrames(Span<short> interleavedPcm16)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                int maxFrames = interleavedPcm16.Length / _channels;
+                if (maxFrames <= 0 || _positionFrames >= _totalFrames)
+                {
+                    return 0;
+                }
+
+                int target = (int)Math.Min(maxFrames, _totalFrames - _positionFrames);
+                byte[] scratch = _scratch!;
+                int maxScratchFrames = Math.Max(1, scratch.Length / _frameBytes);
+                int totalRead = 0;
+
+                while (totalRead < target)
+                {
+                    int batchFrames = Math.Min(target - totalRead, maxScratchFrames);
+                    int toRead = batchFrames * _frameBytes;
+                    int got = ReadExactOrEof(_stream, scratch, 0, toRead);
+                    int actualFrames = got / _frameBytes;
+                    if (actualFrames <= 0)
+                    {
+                        break;
+                    }
+
+                    int samples = actualFrames * _channels;
+                    ReadOnlySpan<byte> src = scratch.AsSpan(0, actualFrames * _frameBytes);
+                    Span<short> dst = interleavedPcm16.Slice(totalRead * _channels, samples);
+                    if (BitConverter.IsLittleEndian)
+                    {
+                        src.CopyTo(System.Runtime.InteropServices.MemoryMarshal.AsBytes(dst));
+                    }
+                    else
+                    {
+                        for (int i = 0; i < samples; i++)
+                        {
+                            dst[i] = BinaryPrimitives.ReadInt16LittleEndian(src.Slice(i * 2, 2));
+                        }
+                    }
+
+                    totalRead += actualFrames;
+                    _positionFrames += actualFrames;
+                    if (got < toRead)
+                    {
+                        break;
+                    }
+                }
+
+                return totalRead;
+            }
+
+            public bool TrySeekFrame(long frameIndex)
+            {
+                if (_disposed || !_stream.CanSeek || frameIndex < 0)
+                {
+                    return false;
+                }
+
+                long target = Math.Min(frameIndex, _totalFrames);
+                _stream.Position = target * _frameBytes;
+                _positionFrames = target;
+                return true;
+            }
+
+            public void Dispose()
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                byte[]? scratch = _scratch;
+                _scratch = null;
+                if (scratch != null)
+                {
+                    ArrayPool<byte>.Shared.Return(scratch);
+                }
+
+                if (!_leaveOpen)
+                {
+                    _stream.Dispose();
                 }
             }
         }

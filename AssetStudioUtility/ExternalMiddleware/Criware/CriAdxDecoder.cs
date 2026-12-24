@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.IO;
 using System.Text;
 using System.Threading;
+using AssetStudio.Multimedia;
 
 namespace AssetStudio.ExternalMiddleware.Criware
 {
@@ -739,6 +740,12 @@ namespace AssetStudio.ExternalMiddleware.Criware
             BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(40, 4), dataSize);
         }
 
+        internal static int ReadExactOrEofInternal(Stream stream, Span<byte> destination) =>
+            ReadExactOrEof(stream, destination);
+
+        internal static void ComputeCoefficientsInternal(ushort highpassFrequency, int sampleRate, out int coef1, out int coef2) =>
+            ComputeCoefficients(highpassFrequency, sampleRate, out coef1, out coef2);
+
         private static void WriteWavSmplChunk(Span<byte> span, uint loopStartSample, uint loopEndSample, int sampleRate)
         {
             const uint smplPayloadSize = 60u;
@@ -768,6 +775,495 @@ namespace AssetStudio.ExternalMiddleware.Criware
             BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(56, 4), loopEndSample);
             BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(60, 4), 0u);
             BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(64, 4), 0u);
+        }
+    }
+
+    public sealed class CriAdxPcmStream : IAudioPcmStream
+    {
+        private readonly Stream _stream;
+        private readonly bool _leaveOpen;
+        private readonly CriAdxHeader _header;
+        private readonly int _sourceChannels;
+        private readonly int _outputChannels;
+        private readonly int _coef1;
+        private readonly int _coef2;
+        private readonly int _samplesPerBlock;
+        private readonly int _frameGroupBytes;
+        private readonly long _totalFrames;
+        private readonly bool _downmixToStereo;
+        private readonly bool _hasLoop;
+        private readonly long _loopStartFrame;
+        private readonly long _loopEndFrame;
+
+        private readonly int[] _hist1;
+        private readonly int[] _hist2;
+        private byte[]? _inputScratch;
+        private short[]? _blockPcm;
+        private int _blockFrameOffset;
+        private int _blockFrameCount;
+        private long _nextBlockIndex;
+        private long _positionFrames;
+        private bool _disposed;
+
+        private CriAdxPcmStream(
+            Stream stream,
+            bool leaveOpen,
+            CriAdxHeader header,
+            int sourceChannels,
+            int outputChannels,
+            int coef1,
+            int coef2,
+            int samplesPerBlock,
+            int frameGroupBytes,
+            long totalFrames,
+            bool downmixToStereo,
+            bool hasLoop,
+            long loopStartFrame,
+            long loopEndFrame)
+        {
+            _stream = stream;
+            _leaveOpen = leaveOpen;
+            _header = header;
+            _sourceChannels = sourceChannels;
+            _outputChannels = outputChannels;
+            _coef1 = coef1;
+            _coef2 = coef2;
+            _samplesPerBlock = samplesPerBlock;
+            _frameGroupBytes = frameGroupBytes;
+            _totalFrames = totalFrames;
+            _downmixToStereo = downmixToStereo;
+            _hasLoop = hasLoop;
+            _loopStartFrame = loopStartFrame;
+            _loopEndFrame = loopEndFrame;
+
+            _hist1 = new int[sourceChannels];
+            _hist2 = new int[sourceChannels];
+            _inputScratch = ArrayPool<byte>.Shared.Rent(frameGroupBytes);
+            _blockPcm = ArrayPool<short>.Shared.Rent(samplesPerBlock * sourceChannels);
+
+            if (_stream.CanSeek)
+            {
+                _stream.Position = _header.DataOffset;
+            }
+        }
+
+        public CriAdxHeader Header => _header;
+        public int SampleRate => _header.SampleRate;
+        public int Channels => _outputChannels;
+        public long TotalFrames => _totalFrames;
+        public long PositionFrames => _positionFrames;
+        public bool CanSeek => !_disposed && _stream.CanSeek;
+        public bool HasLoop => _hasLoop;
+        public long LoopStartFrame => _loopStartFrame;
+        public long LoopEndFrame => _loopEndFrame;
+
+        public static bool TryOpen(
+            Stream adxStream,
+            bool leaveOpen,
+            out CriAdxPcmStream? pcmStream,
+            out string? error,
+            double? maxDurationSeconds = null,
+            bool downmixToStereo = false)
+        {
+            pcmStream = null;
+            error = null;
+
+            if (adxStream == null)
+            {
+                error = "CRI ADX stream cannot be null.";
+                return false;
+            }
+
+            if (!CriAdxDecoder.TryParseHeader(adxStream, out var header, out var diagnostic) || header == null)
+            {
+                error = diagnostic ?? "Invalid CRI ADX header.";
+                return FailOpen(adxStream, leaveOpen);
+            }
+
+            if (header.IsEncrypted)
+            {
+                error = $"CRI ADX stream is encrypted (flags=0x{header.Flags:X2}); decoding is skipped to respect content protection.";
+                return FailOpen(adxStream, leaveOpen);
+            }
+
+            if (header.EncodingType != 3 && header.EncodingType != 4)
+            {
+                error = $"CRI ADX encoding type {header.EncodingType} is not supported for PCM decoding.";
+                return FailOpen(adxStream, leaveOpen);
+            }
+
+            if (header.Version != 3 && header.Version != 4 && header.Version != 5)
+            {
+                error = $"Unsupported CRI ADX version {header.Version}.";
+                return FailOpen(adxStream, leaveOpen);
+            }
+
+            if (header.BlockSize < 3 || header.SampleBitDepth != 4)
+            {
+                error = $"Unsupported CRI ADX block layout (blockSize={header.BlockSize}, bitDepth={header.SampleBitDepth}).";
+                return FailOpen(adxStream, leaveOpen);
+            }
+
+            int channels = header.ChannelCount;
+            int samplesPerBlock = (header.BlockSize - 2) * 2;
+            int frameGroupBytes = header.BlockSize * channels;
+            long availableDataBytes = Math.Max(0L, adxStream.Length - header.DataOffset);
+            long availableFrameGroups = availableDataBytes / frameGroupBytes;
+            long physicallyDecodableSamples = availableFrameGroups * samplesPerBlock;
+            long totalFrames = Math.Min(header.TotalSamples, physicallyDecodableSamples);
+
+            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d && double.IsFinite(maxDurationSeconds.Value))
+            {
+                double rawCap = maxDurationSeconds.Value * header.SampleRate;
+                if (double.IsFinite(rawCap) && rawCap < totalFrames)
+                {
+                    totalFrames = Math.Max(0L, (long)Math.Ceiling(rawCap));
+                }
+            }
+
+            if (totalFrames <= 0)
+            {
+                error = "CRI ADX stream contains zero decodable frames.";
+                return FailOpen(adxStream, leaveOpen);
+            }
+
+            bool hasLoop = header.HasLoop
+                && header.LoopEndSample > header.LoopStartSample
+                && header.LoopStartSample < totalFrames;
+            long loopStart = hasLoop ? header.LoopStartSample : 0L;
+            long loopEnd = hasLoop ? Math.Min(header.LoopEndSample, totalFrames - 1L) : 0L;
+
+            CriAdxDecoder.ComputeCoefficientsInternal(header.HighpassFrequency, header.SampleRate, out int coef1, out int coef2);
+            bool doDownmix = downmixToStereo && channels > 2;
+            int outChannels = doDownmix ? 2 : channels;
+
+            pcmStream = new CriAdxPcmStream(
+                adxStream,
+                leaveOpen,
+                header,
+                channels,
+                outChannels,
+                coef1,
+                coef2,
+                samplesPerBlock,
+                frameGroupBytes,
+                totalFrames,
+                doDownmix,
+                hasLoop,
+                loopStart,
+                loopEnd);
+            return true;
+        }
+
+        public int ReadFrames(Span<short> interleavedPcm16)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            int maxFrames = interleavedPcm16.Length / _outputChannels;
+            if (maxFrames <= 0 || _positionFrames >= _totalFrames)
+            {
+                return 0;
+            }
+
+            int remainingCaller = (int)Math.Min(maxFrames, _totalFrames - _positionFrames);
+            int framesWritten = 0;
+            short[] blockBuf = _blockPcm!;
+
+            while (framesWritten < remainingCaller && _positionFrames < _totalFrames)
+            {
+                if (_blockFrameOffset < _blockFrameCount)
+                {
+                    int available = _blockFrameCount - _blockFrameOffset;
+                    int take = Math.Min(available, remainingCaller - framesWritten);
+                    WriteOutputFrames(
+                        blockBuf.AsSpan(_blockFrameOffset * _sourceChannels, take * _sourceChannels),
+                        take,
+                        interleavedPcm16.Slice(framesWritten * _outputChannels, take * _outputChannels));
+                    _blockFrameOffset += take;
+                    framesWritten += take;
+                    _positionFrames += take;
+                    continue;
+                }
+
+                if (!DecodeBlock(_nextBlockIndex, writeOutput: true))
+                {
+                    break;
+                }
+            }
+
+            return framesWritten;
+        }
+
+        public bool TrySeekFrame(long frameIndex)
+        {
+            if (_disposed || !_stream.CanSeek || frameIndex < 0)
+            {
+                return false;
+            }
+
+            long target = Math.Min(frameIndex, _totalFrames);
+            if (target >= _totalFrames)
+            {
+                _blockFrameOffset = 0;
+                _blockFrameCount = 0;
+                _nextBlockIndex = target / _samplesPerBlock;
+                _positionFrames = _totalFrames;
+                return true;
+            }
+
+            long targetBlock = target / _samplesPerBlock;
+            int offsetInBlock = (int)(target % _samplesPerBlock);
+
+            if (_blockFrameCount > 0 && targetBlock == _nextBlockIndex - 1)
+            {
+                _blockFrameOffset = Math.Min(offsetInBlock, _blockFrameCount);
+                _positionFrames = target;
+                return true;
+            }
+
+            long warmupBlocks = ComputeSeekWarmupBlocks(targetBlock);
+            long startBlock;
+            if (targetBlock >= _nextBlockIndex && (targetBlock - _nextBlockIndex) <= warmupBlocks)
+            {
+                startBlock = _nextBlockIndex;
+            }
+            else
+            {
+                Array.Clear(_hist1, 0, _hist1.Length);
+                Array.Clear(_hist2, 0, _hist2.Length);
+                startBlock = Math.Max(0L, targetBlock - warmupBlocks);
+            }
+
+            _blockFrameOffset = 0;
+            _blockFrameCount = 0;
+
+            for (long blockIdx = startBlock; blockIdx < targetBlock; blockIdx++)
+            {
+                if (!DecodeBlock(blockIdx, writeOutput: false))
+                {
+                    _positionFrames = Math.Min(_nextBlockIndex * _samplesPerBlock, _totalFrames);
+                    return false;
+                }
+            }
+
+            if (!DecodeBlock(targetBlock, writeOutput: true))
+            {
+                _positionFrames = Math.Min(_nextBlockIndex * _samplesPerBlock, _totalFrames);
+                return false;
+            }
+
+            _blockFrameOffset = Math.Min(offsetInBlock, _blockFrameCount);
+            _positionFrames = target;
+            return true;
+        }
+
+        private long ComputeSeekWarmupBlocks(long targetBlock)
+        {
+            if (targetBlock <= 0)
+            {
+                return 0L;
+            }
+
+            double poleRadiusSq = Math.Clamp(-_coef2 / 4096.0, 0.0, 1.0);
+            if (poleRadiusSq <= 0.0)
+            {
+                return 1L;
+            }
+
+            double poleRadius = Math.Sqrt(poleRadiusSq);
+            double decay = -Math.Log(poleRadius);
+            if (decay <= 1e-6)
+            {
+                return targetBlock;
+            }
+
+            long warmupSamples = (long)Math.Ceiling(24.0 / decay);
+            long blocks = Math.Max(1L, (warmupSamples + _samplesPerBlock - 1L) / _samplesPerBlock);
+            return Math.Min(targetBlock, blocks);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            byte[]? inScratch = _inputScratch;
+            _inputScratch = null;
+            if (inScratch != null)
+            {
+                ArrayPool<byte>.Shared.Return(inScratch);
+            }
+
+            short[]? blockPcm = _blockPcm;
+            _blockPcm = null;
+            if (blockPcm != null)
+            {
+                ArrayPool<short>.Shared.Return(blockPcm);
+            }
+
+            if (!_leaveOpen)
+            {
+                _stream.Dispose();
+            }
+        }
+
+        private bool DecodeBlock(long blockIndex, bool writeOutput)
+        {
+            long blockBaseFrame = blockIndex * _samplesPerBlock;
+            if (blockBaseFrame >= _totalFrames)
+            {
+                return false;
+            }
+
+            long byteOffset = _header.DataOffset + blockIndex * _frameGroupBytes;
+            if (byteOffset + _frameGroupBytes > _stream.Length)
+            {
+                return false;
+            }
+
+            _stream.Position = byteOffset;
+            byte[] inBuf = _inputScratch!;
+            int got = CriAdxDecoder.ReadExactOrEofInternal(_stream, inBuf.AsSpan(0, _frameGroupBytes));
+            if (got < _frameGroupBytes)
+            {
+                return false;
+            }
+
+            int blockSamples = (int)Math.Min(_samplesPerBlock, _totalFrames - blockBaseFrame);
+            int blockSize = _header.BlockSize;
+            short[] outBuf = _blockPcm!;
+
+            for (int ch = 0; ch < _sourceChannels; ch++)
+            {
+                ReadOnlySpan<byte> block = inBuf.AsSpan(ch * blockSize, blockSize);
+                ushort rawScale = BinaryPrimitives.ReadUInt16BigEndian(block.Slice(0, 2));
+                int scale = _header.EncodingType == 4
+                    ? (int)Math.Clamp(Math.Pow(2.0, rawScale & 0x1FFF), 1.0, 32768.0)
+                    : (rawScale & 0x1FFF) + 1;
+
+                int h1 = _hist1[ch];
+                int h2 = _hist2[ch];
+                int s = 0;
+
+                for (int b = 2; b < blockSize && s < blockSamples; b++)
+                {
+                    byte packed = block[b];
+
+                    int hi = (packed >> 4) & 0x0F;
+                    if (hi >= 8) hi -= 16;
+
+                    int predicted = (_coef1 * h1 + _coef2 * h2) >> 12;
+                    int sample = Math.Clamp(hi * scale + predicted, short.MinValue, short.MaxValue);
+                    h2 = h1;
+                    h1 = sample;
+                    if (writeOutput)
+                    {
+                        outBuf[s * _sourceChannels + ch] = (short)sample;
+                    }
+                    s++;
+
+                    if (s >= blockSamples) break;
+
+                    int lo = packed & 0x0F;
+                    if (lo >= 8) lo -= 16;
+
+                    predicted = (_coef1 * h1 + _coef2 * h2) >> 12;
+                    sample = Math.Clamp(lo * scale + predicted, short.MinValue, short.MaxValue);
+                    h2 = h1;
+                    h1 = sample;
+                    if (writeOutput)
+                    {
+                        outBuf[s * _sourceChannels + ch] = (short)sample;
+                    }
+                    s++;
+                }
+
+                _hist1[ch] = h1;
+                _hist2[ch] = h2;
+            }
+
+            _nextBlockIndex = blockIndex + 1;
+            if (writeOutput)
+            {
+                _blockFrameOffset = 0;
+                _blockFrameCount = blockSamples;
+            }
+
+            return true;
+        }
+
+        private void WriteOutputFrames(ReadOnlySpan<short> source, int frameCount, Span<short> destination)
+        {
+            if (!_downmixToStereo)
+            {
+                source.Slice(0, frameCount * _sourceChannels).CopyTo(destination.Slice(0, frameCount * _sourceChannels));
+                return;
+            }
+
+            float leftNorm = 1f;
+            float rightNorm = 1f;
+            for (int ch = 2; ch < _sourceChannels; ch++)
+            {
+                if (ch == 2 && _sourceChannels != 4)
+                {
+                    leftNorm += 0.70710677f;
+                    rightNorm += 0.70710677f;
+                }
+                else if (ch == 3 && _sourceChannels >= 5) continue;
+                else if ((ch & 1) == 0) leftNorm += 0.70710677f;
+                else rightNorm += 0.70710677f;
+            }
+            leftNorm = leftNorm > 1f ? 1f / leftNorm : 1f;
+            rightNorm = rightNorm > 1f ? 1f / rightNorm : 1f;
+
+            for (int f = 0; f < frameCount; f++)
+            {
+                int baseIdx = f * _sourceChannels;
+                float left = 0f;
+                float right = 0f;
+                for (int ch = 0; ch < _sourceChannels; ch++)
+                {
+                    float s = source[baseIdx + ch] / 32768f;
+                    if (ch == 0) left += s;
+                    else if (ch == 1) right += s;
+                    else if (ch == 2 && _sourceChannels != 4)
+                    {
+                        left += s * 0.70710677f;
+                        right += s * 0.70710677f;
+                    }
+                    else if (ch == 3 && _sourceChannels >= 5) continue;
+                    else if ((ch & 1) == 0) left += s * 0.70710677f;
+                    else right += s * 0.70710677f;
+                }
+
+                destination[f * 2] = FloatToInt16(left * leftNorm);
+                destination[f * 2 + 1] = FloatToInt16(right * rightNorm);
+            }
+        }
+
+        private static short FloatToInt16(float value)
+        {
+            if (float.IsNaN(value))
+            {
+                return 0;
+            }
+
+            float clamped = Math.Clamp(value, -1f, 1f);
+            float scaled = clamped < 0f ? clamped * 32768f : clamped * 32767f;
+            return (short)Math.Clamp((int)MathF.Round(scaled), short.MinValue, short.MaxValue);
+        }
+
+        private static bool FailOpen(Stream stream, bool leaveOpen)
+        {
+            if (!leaveOpen)
+            {
+                stream.Dispose();
+            }
+
+            return false;
         }
     }
 

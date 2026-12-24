@@ -296,6 +296,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             SwrContext* swrContext = null;
             AVPacket* avPacket = null;
             AVFrame* avFrame = null;
+            byte* nativePcmBuffer = null;
+            int nativePcmCapacitySamples = 0;
             byte[]? packetBuffer = null;
             byte[]? pcmOutBuffer = null;
 
@@ -455,6 +457,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         ref writtenSamples,
                         ref writtenPcmBytes,
                         ref capWasHit,
+                        ref nativePcmBuffer,
+                        ref nativePcmCapacitySamples,
                         ref pcmOutBuffer,
                         out string? drainErr,
                         cancellationToken))
@@ -484,6 +488,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                             ref writtenSamples,
                             ref writtenPcmBytes,
                             ref capWasHit,
+                            ref nativePcmBuffer,
+                            ref nativePcmCapacitySamples,
                             ref pcmOutBuffer,
                             out _,
                             cancellationToken);
@@ -553,12 +559,18 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             }
             finally
             {
-                if (pcmOutBuffer != null)
+                if (nativePcmBuffer != null)
+                {
+                    ffmpeg.av_free(nativePcmBuffer);
+                    nativePcmBuffer = null;
+                }
+
+                if (pcmOutBuffer != null && pcmOutBuffer.Length > 0)
                 {
                     ArrayPool<byte>.Shared.Return(pcmOutBuffer);
                 }
 
-                if (packetBuffer != null)
+                if (packetBuffer != null && packetBuffer.Length > 0)
                 {
                     ArrayPool<byte>.Shared.Return(packetBuffer);
                 }
@@ -599,6 +611,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             ref long writtenSamples,
             ref long writtenPcmBytes,
             ref bool capWasHit,
+            ref byte* nativePcmBuffer,
+            ref int nativePcmCapacitySamples,
             ref byte[] pcmOutBuffer,
             out string? error,
             CancellationToken cancellationToken)
@@ -640,24 +654,49 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         }
                     }
 
-                    int neededBytes = nbSamples * bytesPerFrame;
-                    if (pcmOutBuffer.Length < neededBytes)
+                    if (nativePcmBuffer == null || nativePcmCapacitySamples < nbSamples)
                     {
-                        ArrayPool<byte>.Shared.Return(pcmOutBuffer);
-                        pcmOutBuffer = ArrayPool<byte>.Shared.Rent(neededBytes);
+                        int allocSamples = nativePcmCapacitySamples > 0 && nativePcmCapacitySamples <= int.MaxValue / 2
+                            ? Math.Max(nbSamples, nativePcmCapacitySamples * 2)
+                            : nbSamples;
+                        if (nativePcmBuffer != null)
+                        {
+                            ffmpeg.av_free(nativePcmBuffer);
+                            nativePcmBuffer = null;
+                            nativePcmCapacitySamples = 0;
+                        }
+
+                        byte* allocated = null;
+                        int lineSize = 0;
+                        int allocErr = ffmpeg.av_samples_alloc(
+                            &allocated,
+                            &lineSize,
+                            channels,
+                            allocSamples,
+                            AVSampleFormat.AV_SAMPLE_FMT_S16,
+                            0);
+                        if (allocErr < 0 || allocated == null)
+                        {
+                            if (allocated != null)
+                            {
+                                ffmpeg.av_free(allocated);
+                            }
+
+                            error = $"Failed to allocate native PCM scratch buffer: {GetFfmpegError(allocErr)}";
+                            return false;
+                        }
+
+                        nativePcmBuffer = allocated;
+                        nativePcmCapacitySamples = allocSamples;
                     }
 
-                    int convertedSamples;
-                    fixed (byte* dstPtr = pcmOutBuffer)
-                    {
-                        byte* outData = dstPtr;
-                        convertedSamples = ffmpeg.swr_convert(
-                            swrContext,
-                            &outData,
-                            nbSamples,
-                            avFrame->extended_data,
-                            nbSamples);
-                    }
+                    byte* outData = nativePcmBuffer;
+                    int convertedSamples = ffmpeg.swr_convert(
+                        swrContext,
+                        &outData,
+                        nbSamples,
+                        avFrame->extended_data,
+                        nbSamples);
 
                     if (convertedSamples < 0)
                     {
@@ -707,7 +746,16 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
                     int byteOffset = startSample * bytesPerFrame;
                     int byteCount = avail * bytesPerFrame;
-                    outputWavStream.Write(pcmOutBuffer, byteOffset, byteCount);
+                    if (pcmOutBuffer.Length < byteCount)
+                    {
+                        byte[] old = pcmOutBuffer;
+                        pcmOutBuffer = Array.Empty<byte>();
+                        ArrayPool<byte>.Shared.Return(old);
+                        pcmOutBuffer = ArrayPool<byte>.Shared.Rent(byteCount);
+                    }
+
+                    new ReadOnlySpan<byte>(nativePcmBuffer + byteOffset, byteCount).CopyTo(pcmOutBuffer.AsSpan(0, byteCount));
+                    outputWavStream.Write(pcmOutBuffer, 0, byteCount);
                     writtenSamples += avail;
                     writtenPcmBytes += byteCount;
                 }
@@ -832,7 +880,9 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
             if (packetBuffer.Length < pktLen)
             {
-                ArrayPool<byte>.Shared.Return(packetBuffer);
+                byte[] old = packetBuffer;
+                packetBuffer = Array.Empty<byte>();
+                ArrayPool<byte>.Shared.Return(old);
                 packetBuffer = ArrayPool<byte>.Shared.Rent(pktLen);
             }
 
@@ -856,29 +906,48 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             }
 
             AVChannelLayout inLayout = frame->ch_layout;
-            if (inLayout.nb_channels <= 0)
-            {
-                ffmpeg.av_channel_layout_default(&inLayout, outputChannels);
-            }
-
+            bool initializedInputLayout = false;
             AVChannelLayout outLayout = default;
-            ffmpeg.av_channel_layout_default(&outLayout, outputChannels);
-
-            int inRate = frame->sample_rate > 0 ? frame->sample_rate : outputSampleRate;
-            ffmpeg.av_opt_set_chlayout(swr, "in_chlayout", &inLayout, 0);
-            ffmpeg.av_opt_set_int(swr, "in_sample_rate", inRate, 0);
-            ffmpeg.av_opt_set_sample_fmt(swr, "in_sample_fmt", (AVSampleFormat)frame->format, 0);
-            ffmpeg.av_opt_set_chlayout(swr, "out_chlayout", &outLayout, 0);
-            ffmpeg.av_opt_set_int(swr, "out_sample_rate", outputSampleRate, 0);
-            ffmpeg.av_opt_set_sample_fmt(swr, "out_sample_fmt", AVSampleFormat.AV_SAMPLE_FMT_S16, 0);
-
-            if (ffmpeg.swr_init(swr) < 0)
+            bool initializedOutputLayout = false;
+            try
             {
-                ffmpeg.swr_free(&swr);
-                return null;
-            }
+                if (inLayout.nb_channels <= 0)
+                {
+                    ffmpeg.av_channel_layout_default(&inLayout, outputChannels);
+                    initializedInputLayout = true;
+                }
 
-            return swr;
+                ffmpeg.av_channel_layout_default(&outLayout, outputChannels);
+                initializedOutputLayout = true;
+
+                int inRate = frame->sample_rate > 0 ? frame->sample_rate : outputSampleRate;
+                ffmpeg.av_opt_set_chlayout(swr, "in_chlayout", &inLayout, 0);
+                ffmpeg.av_opt_set_int(swr, "in_sample_rate", inRate, 0);
+                ffmpeg.av_opt_set_sample_fmt(swr, "in_sample_fmt", (AVSampleFormat)frame->format, 0);
+                ffmpeg.av_opt_set_chlayout(swr, "out_chlayout", &outLayout, 0);
+                ffmpeg.av_opt_set_int(swr, "out_sample_rate", outputSampleRate, 0);
+                ffmpeg.av_opt_set_sample_fmt(swr, "out_sample_fmt", AVSampleFormat.AV_SAMPLE_FMT_S16, 0);
+
+                if (ffmpeg.swr_init(swr) < 0)
+                {
+                    ffmpeg.swr_free(&swr);
+                    return null;
+                }
+
+                return swr;
+            }
+            finally
+            {
+                if (initializedOutputLayout)
+                {
+                    ffmpeg.av_channel_layout_uninit(&outLayout);
+                }
+
+                if (initializedInputLayout)
+                {
+                    ffmpeg.av_channel_layout_uninit(&inLayout);
+                }
+            }
         }
 
         private static bool TryReadOpusFrameLength(ReadOnlySpan<byte> packet, ref int pos, out int frameLength)

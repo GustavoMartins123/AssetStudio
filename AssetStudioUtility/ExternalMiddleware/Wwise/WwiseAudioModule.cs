@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
+using AssetStudio.Multimedia;
 using AssetStudio.SpecializedExport;
 
 namespace AssetStudio.ExternalMiddleware.Wwise
@@ -15,7 +16,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         IExternalMiddlewareModule,
         IExternalResourceDetector,
         IExternalContainerReader,
-        IExternalAudioDecoder
+        IExternalAudioDecoder,
+        IExternalStreamingAudioDecoder
     {
         public const string DefaultModuleId = "wwise-audio";
         public const string BnkFormatId = "wwise-bnk";
@@ -291,6 +293,213 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         public bool CanDecodeCodec(string codec)
         {
             return !string.IsNullOrWhiteSpace(codec) && DecodableCodecs.Contains(codec.Trim());
+        }
+
+        public bool TryOpenPcmStream(
+            ExternalDiscoveryInput input,
+            ExternalStreamDescriptor stream,
+            ExternalDecodeOptions? options,
+            out IAudioPcmStream? pcmStream,
+            out IReadOnlyList<ExternalDiagnostic> diagnostics,
+            out string? errorMessage,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(input);
+            ArgumentNullException.ThrowIfNull(stream);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            pcmStream = null;
+            diagnostics = Array.Empty<ExternalDiagnostic>();
+            errorMessage = null;
+
+            var limits = options?.Limits ?? ExternalResourceLimits.Default;
+
+            if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
+            {
+                errorMessage = $"Wwise stream '{stream.Name}' is protected ({stream.ProtectionStatus}); protection bypass is not performed.";
+                diagnostics = new[]
+                {
+                    new ExternalDiagnostic("WWISE_DECODE_PROTECTED", ExternalDiagnosticSeverity.Warning, errorMessage, stream.Id)
+                };
+                return false;
+            }
+
+            if (!CanDecodeCodec(stream.Codec))
+            {
+                errorMessage = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
+                    ? stream.UnsupportedReason
+                    : $"Wwise codec '{stream.Codec}' is not decodable by the managed PCM/ADPCM decoder.";
+                diagnostics = new[]
+                {
+                    new ExternalDiagnostic("WWISE_DECODE_UNSUPPORTED_CODEC", ExternalDiagnosticSeverity.Loss, errorMessage, stream.Id)
+                };
+                return false;
+            }
+
+            Stream? containerStream = null;
+            long containerLen = 0;
+            string? loadError = null;
+            string? compWemPath = null;
+            bool isCompanionWem = stream.Metadata != null
+                && stream.Metadata.TryGetValue("companionWemPath", out compWemPath)
+                && !string.IsNullOrWhiteSpace(compWemPath);
+
+            if (isCompanionWem && File.Exists(compWemPath!))
+            {
+                var fi = new FileInfo(compWemPath!);
+                limits.EnsureWithinSizeLimit(fi.Length, Path.GetFileName(compWemPath!));
+                containerStream = new FileStream(compWemPath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 64 * 1024, FileOptions.RandomAccess);
+                containerLen = containerStream.Length;
+            }
+            else
+            {
+                containerStream = OpenInputStream(input, limits, out containerLen, out loadError);
+            }
+
+            if (containerStream == null)
+            {
+                errorMessage = loadError ?? "Unable to load Wwise container for streaming decode.";
+                return false;
+            }
+
+            bool transferredContainer = false;
+            try
+            {
+                string matchPath = !string.IsNullOrWhiteSpace(input.RelativePath) ? input.RelativePath : input.FilePath;
+                if (!TryOpenWemSliceStream(
+                        containerStream,
+                        containerLen,
+                        matchPath,
+                        stream,
+                        options?.KeyProfiles,
+                        KeyProfiles,
+                        out Stream? wemSubStream,
+                        out _,
+                        out string? sliceError,
+                        out bool sliceProtected)
+                    || wemSubStream == null)
+                {
+                    errorMessage = sliceError ?? $"Wwise stream '{stream.Id}' has invalid payload bounds.";
+                    if (sliceProtected)
+                    {
+                        diagnostics = new[]
+                        {
+                            new ExternalDiagnostic(
+                                "WWISE_DECODE_PROTECTED",
+                                ExternalDiagnosticSeverity.Warning,
+                                errorMessage,
+                                stream.Id)
+                        };
+                    }
+                    return false;
+                }
+
+                WwiseWemInfo wemInfo;
+                try
+                {
+                    wemInfo = WwiseWemParser.Parse(wemSubStream, limits, cancellationToken);
+                }
+                catch
+                {
+                    wemSubStream.Dispose();
+                    throw;
+                }
+
+                bool opened = WwiseWemPcmStream.TryOpen(
+                    wemSubStream,
+                    leaveOpen: false,
+                    out IAudioPcmStream? innerStream,
+                    out string? openError,
+                    wemInfo,
+                    options?.MaxDurationSeconds,
+                    downmixToStereo: false,
+                    cancellationToken);
+
+                if (!opened || innerStream == null)
+                {
+                    errorMessage = openError ?? $"Failed to open Wwise stream '{stream.Name}'.";
+                    diagnostics = new[]
+                    {
+                        new ExternalDiagnostic(
+                            wemInfo.IsEncrypted ? "WWISE_DECODE_PROTECTED" : "WWISE_DECODE_FAILED",
+                            ExternalDiagnosticSeverity.Warning,
+                            errorMessage,
+                            stream.Id)
+                    };
+                    return false;
+                }
+
+                if (innerStream is WwiseTempFilePcmStream)
+                {
+                    pcmStream = innerStream;
+                }
+                else
+                {
+                    pcmStream = new WwiseOwnedPcmStream(innerStream, containerStream);
+                    transferredContainer = true;
+                }
+
+                return true;
+            }
+            finally
+            {
+                if (!transferredContainer)
+                {
+                    containerStream.Dispose();
+                }
+            }
+        }
+
+        private sealed class WwiseOwnedPcmStream : IAudioPcmStream
+        {
+            private IAudioPcmStream? _inner;
+            private IDisposable? _owner;
+            private bool _disposed;
+
+            public WwiseOwnedPcmStream(IAudioPcmStream inner, IDisposable owner)
+            {
+                _inner = inner;
+                _owner = owner;
+            }
+
+            public int SampleRate => _inner?.SampleRate ?? 0;
+            public int Channels => _inner?.Channels ?? 0;
+            public long TotalFrames => _inner?.TotalFrames ?? 0;
+            public long PositionFrames => _inner?.PositionFrames ?? 0;
+            public bool CanSeek => !_disposed && (_inner?.CanSeek ?? false);
+            public bool HasLoop => _inner?.HasLoop ?? false;
+            public long LoopStartFrame => _inner?.LoopStartFrame ?? 0;
+            public long LoopEndFrame => _inner?.LoopEndFrame ?? 0;
+
+            public int ReadFrames(Span<short> interleavedPcm16)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return _inner!.ReadFrames(interleavedPcm16);
+            }
+
+            public bool TrySeekFrame(long frameIndex) => !_disposed && _inner!.TrySeekFrame(frameIndex);
+
+            public void Dispose()
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                var inner = _inner;
+                _inner = null;
+                var owner = _owner;
+                _owner = null;
+                try
+                {
+                    inner?.Dispose();
+                }
+                finally
+                {
+                    owner?.Dispose();
+                }
+            }
         }
 
         public ExternalDecodeResult DecodeStream(

@@ -7,6 +7,8 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
+using AssetStudio.Modding;
+using AssetStudio.Multimedia;
 using AssetStudio.SpecializedExport;
 
 namespace AssetStudio.ExternalMiddleware.Fmod
@@ -888,6 +890,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     payloadSize,
                     vorbisSetupCrc,
                     outputStream,
+                    maxDurationSeconds,
                     cancellationToken);
             }
 
@@ -911,12 +914,36 @@ namespace AssetStudio.ExternalMiddleware.Fmod
 
             if (subsound.Codec == UnityAudioCodec.Gcadpcm)
             {
-                return DecodeGcadpcmFallbackToStream(
+                if (dspCoeffData == null || dspCoeffData.Length < 2)
+                {
+                    if (TryResolveSubsoundBoundsFromFsbHeader(
+                        containerStream,
+                        fsbOffset,
+                        fsbLength,
+                        subsound.SubsoundIndex,
+                        out long resolvedOff,
+                        out long resolvedSize,
+                        out _,
+                        out byte[]? resolvedDsp))
+                    {
+                        if (resolvedOff >= 0 && resolvedSize > 0)
+                        {
+                            sampleDataOffset = resolvedOff;
+                            payloadSize = resolvedSize;
+                        }
+
+                        dspCoeffData = resolvedDsp;
+                    }
+                }
+
+                return StreamDecodeGcadpcmToWav(
                     containerStream,
                     subsound,
-                    fsbOffset,
-                    fsbLength,
+                    sampleDataOffset,
+                    payloadSize,
+                    dspCoeffData,
                     outputStream,
+                    maxDurationSeconds,
                     injectSmplLoopChunk,
                     cancellationToken);
             }
@@ -944,6 +971,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             long payloadSize,
             uint? vorbisSetupCrc,
             Stream outputStream,
+            double? maxDurationSeconds,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -977,7 +1005,13 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 meta.Chunks.Add(new UnityAudioChunk(Fsb5ChunkLoop, loopBytes));
             }
 
-            // Read ONLY this single subsound's compressed Vorbis payload from the bank.
+            double? effectiveMaxDuration = maxDurationSeconds.HasValue
+                && double.IsFinite(maxDurationSeconds.Value)
+                && maxDurationSeconds.Value > 0d
+                && maxDurationSeconds.Value < double.MaxValue
+                ? maxDurationSeconds.Value
+                : null;
+
             byte[] payloadBuf = ArrayPool<byte>.Shared.Rent((int)payloadSize);
             try
             {
@@ -992,8 +1026,32 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     };
                 }
 
-                byte[]? oggBytes = Fsb5VorbisReconstructor.ReconstructOgg(meta, payloadBuf.AsSpan(0, got));
-                if (oggBytes == null || oggBytes.Length == 0)
+                long bytesWritten;
+                bool ok;
+                if (outputStream.CanSeek)
+                {
+                    long startPos = outputStream.Position;
+                    ok = Fsb5VorbisReconstructor.ReconstructOggToStream(
+                        meta,
+                        payloadBuf.AsSpan(0, got),
+                        outputStream,
+                        effectiveMaxDuration,
+                        cancellationToken);
+                    bytesWritten = outputStream.Position - startPos;
+                }
+                else
+                {
+                    using var counting = new CountingWriteStream(outputStream);
+                    ok = Fsb5VorbisReconstructor.ReconstructOggToStream(
+                        meta,
+                        payloadBuf.AsSpan(0, got),
+                        counting,
+                        effectiveMaxDuration,
+                        cancellationToken);
+                    bytesWritten = counting.BytesWritten;
+                }
+
+                if (!ok || bytesWritten <= 0)
                 {
                     return new FmodStreamDecodeResult
                     {
@@ -1002,16 +1060,26 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     };
                 }
 
-                outputStream.Write(oggBytes, 0, oggBytes.Length);
+                bool truncated = effectiveMaxDuration.HasValue
+                    && subsound.DurationSeconds > 0d
+                    && effectiveMaxDuration.Value < subsound.DurationSeconds;
+                double outDuration = truncated
+                    ? Math.Min(subsound.DurationSeconds, effectiveMaxDuration!.Value)
+                    : subsound.DurationSeconds;
+                long outSamples = truncated && subsound.SampleRate > 0
+                    ? Math.Min((long)subsound.SampleCount, (long)Math.Ceiling(effectiveMaxDuration!.Value * subsound.SampleRate))
+                    : subsound.SampleCount;
+
                 return new FmodStreamDecodeResult
                 {
                     Success = true,
                     OutputExtension = ".ogg",
                     OutputFormat = "OGG",
-                    BytesWritten = oggBytes.Length,
-                    DecodedSamplesPerChannel = subsound.SampleCount,
+                    BytesWritten = bytesWritten,
+                    DecodedSamplesPerChannel = outSamples,
                     SmplChunkWritten = false,
-                    DurationSeconds = subsound.DurationSeconds,
+                    IsTruncated = truncated,
+                    DurationSeconds = Math.Round(outDuration, 6),
                     Diagnostic = subsound.HasLoop
                         ? "FSB5 Vorbis reconstructed to Ogg Vorbis with LOOPSTART/LOOPEND Vorbis comments."
                         : null
@@ -1023,68 +1091,297 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             }
         }
 
-        private static FmodStreamDecodeResult DecodeGcadpcmFallbackToStream(
+        private static FmodStreamDecodeResult StreamDecodeGcadpcmToWav(
             Stream containerStream,
             FmodSubsoundInfo subsound,
-            long fsbOffset,
-            long fsbLength,
+            long sampleDataOffset,
+            long payloadSize,
+            byte[]? dspCoeffData,
             Stream outputStream,
+            double? maxDurationSeconds,
             bool injectSmplLoopChunk,
             CancellationToken cancellationToken)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (fsbLength > int.MaxValue)
+            if (dspCoeffData == null || dspCoeffData.Length < 2)
             {
                 return new FmodStreamDecodeResult
                 {
                     Success = false,
-                    Diagnostic = $"FMOD GCADPCM block ({fsbLength} bytes) exceeds buffer limit."
+                    Diagnostic = $"FMOD GCADPCM subsound '{subsound.Name}' is missing DSP coefficient data."
                 };
             }
 
-            byte[] fsbSlice = new byte[(int)fsbLength];
-            containerStream.Position = fsbOffset;
-            if (ReadExactOrEof(containerStream, fsbSlice) < fsbSlice.Length)
+            int channels = subsound.Channels;
+            int frameBytes = 8 * channels;
+            long maxFramesByPayload = ((payloadSize + frameBytes - 1L) / frameBytes) * 14L;
+            long declaredSamples = subsound.SampleCount > 0
+                ? Math.Min((long)subsound.SampleCount, maxFramesByPayload)
+                : (payloadSize / frameBytes) * 14L;
+            if (declaredSamples <= 0)
             {
                 return new FmodStreamDecodeResult
                 {
                     Success = false,
-                    Diagnostic = $"FMOD GCADPCM subsound '{subsound.Name}' is truncated."
+                    Diagnostic = $"FMOD GCADPCM subsound '{subsound.Name}' contains zero samples."
                 };
             }
 
-            byte[]? wavBytes = UnityAudioDecoder.ConvertToWav(fsbSlice, subsound.SubsoundIndex);
-            if (wavBytes == null || wavBytes.Length == 0)
+            long targetSamples = declaredSamples;
+            bool truncated = false;
+            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d)
+            {
+                long capSamples = (long)Math.Floor(maxDurationSeconds.Value * subsound.SampleRate);
+                if (capSamples > 0 && capSamples < targetSamples)
+                {
+                    targetSamples = capSamples;
+                    truncated = true;
+                }
+            }
+
+            long pcmOutBytes = targetSamples * channels * 2L;
+            bool writeSmpl = injectSmplLoopChunk
+                && !truncated
+                && subsound.HasLoop
+                && subsound.LoopStartSample.HasValue
+                && subsound.LoopEndSample.HasValue
+                && subsound.LoopEndSample.Value >= subsound.LoopStartSample.Value;
+            long smplBytes = writeSmpl ? 68L : 0L;
+            if (pcmOutBytes + smplBytes + 36L > uint.MaxValue)
             {
                 return new FmodStreamDecodeResult
                 {
                     Success = false,
-                    Diagnostic = $"FMOD subsound '{subsound.Name}' ({subsound.CodecName}) failed to decode to WAV."
+                    Diagnostic = "Decoded GCADPCM WAV exceeds 4 GiB RIFF limit."
                 };
             }
 
-            bool smplWritten = false;
-            if (injectSmplLoopChunk && subsound.HasLoop && subsound.LoopStartSample.HasValue && subsound.LoopEndSample.HasValue)
+            short[] dspCoeffs = ParseDspCoefficientsFlat(dspCoeffData, channels);
+            Span<byte> wavHeader = stackalloc byte[44];
+            WriteWavHeader(wavHeader, channels, subsound.SampleRate, (uint)pcmOutBytes, (uint)(36L + pcmOutBytes + smplBytes));
+            outputStream.Write(wavHeader);
+
+            int framesPerBatch = Math.Max(1, StreamBufferSize / Math.Max(frameBytes, 14 * channels * 2));
+            byte[] inBuf = ArrayPool<byte>.Shared.Rent(framesPerBatch * frameBytes);
+            byte[] outBuf = ArrayPool<byte>.Shared.Rent(framesPerBatch * 14 * channels * 2);
+            Span<short> yn1 = stackalloc short[channels];
+            Span<short> yn2 = stackalloc short[channels];
+            yn1.Clear();
+            yn2.Clear();
+
+            try
             {
-                wavBytes = AudioMetadataExporter.InjectWavSmplChunk(
-                    wavBytes,
-                    subsound.LoopStartSample.Value,
-                    subsound.LoopEndSample.Value,
-                    subsound.SampleRate > 0 ? subsound.SampleRate : 44100);
-                smplWritten = true;
+                containerStream.Position = sampleDataOffset;
+                long remainingPayload = payloadSize;
+                long decodedSamples = 0;
+
+                while (decodedSamples < targetSamples && remainingPayload > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    long framesRemaining = (targetSamples - decodedSamples + 13L) / 14L;
+                    int batchFrames = (int)Math.Min(framesPerBatch, framesRemaining);
+                    int toRead = (int)Math.Min((long)batchFrames * frameBytes, remainingPayload);
+                    int read = ReadExactOrEof(containerStream, inBuf.AsSpan(0, toRead));
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    remainingPayload -= read;
+                    int outBytePos = 0;
+
+                    for (int f = 0; f < batchFrames && decodedSamples < targetSamples; f++)
+                    {
+                        int frameBase = f * frameBytes;
+                        if (frameBase >= read)
+                        {
+                            break;
+                        }
+
+                        int samplesInFrame = (int)Math.Min(14L, targetSamples - decodedSamples);
+                        int frameOutBase = outBytePos;
+                        outBuf.AsSpan(frameOutBase, samplesInFrame * channels * 2).Clear();
+
+                        for (int c = 0; c < channels; c++)
+                        {
+                            int blockStart = frameBase + c * 8;
+                            if (blockStart >= read)
+                            {
+                                break;
+                            }
+
+                            byte header = inBuf[blockStart];
+                            int scale = 1 << (header & 0xF);
+                            int coefIndex = header >> 4;
+                            int coeffBase = c * 16 + coefIndex * 2;
+                            if (coeffBase + 1 >= dspCoeffs.Length)
+                            {
+                                continue;
+                            }
+
+                            short coef1 = dspCoeffs[coeffBase];
+                            short coef2 = dspCoeffs[coeffBase + 1];
+
+                            for (int s = 0; s < samplesInFrame; s++)
+                            {
+                                int byteOff = blockStart + 1 + s / 2;
+                                if (byteOff >= read)
+                                {
+                                    break;
+                                }
+
+                                byte b = inBuf[byteOff];
+                                int nibble = (s & 1) == 0 ? ((b >> 4) & 0xF) : (b & 0xF);
+                                if (nibble >= 8) nibble -= 16;
+
+                                int sampleVal = (nibble * scale) << 11;
+                                int predicted = Math.Clamp((sampleVal + 1024 + coef1 * yn1[c] + coef2 * yn2[c]) >> 11, short.MinValue, short.MaxValue);
+                                short finalSample = (short)predicted;
+                                yn2[c] = yn1[c];
+                                yn1[c] = finalSample;
+
+                                BinaryPrimitives.WriteInt16LittleEndian(
+                                    outBuf.AsSpan(frameOutBase + (s * channels + c) * 2, 2),
+                                    finalSample);
+                            }
+                        }
+
+                        outBytePos += samplesInFrame * channels * 2;
+                        decodedSamples += samplesInFrame;
+                    }
+
+                    if (outBytePos > 0)
+                    {
+                        outputStream.Write(outBuf, 0, outBytePos);
+                    }
+                }
+
+                if (decodedSamples < targetSamples)
+                {
+                    long missingBytes = (targetSamples - decodedSamples) * channels * 2L;
+                    outBuf.AsSpan(0, Math.Min(outBuf.Length, (int)Math.Min(missingBytes, int.MaxValue))).Clear();
+                    while (missingBytes > 0)
+                    {
+                        int chunk = (int)Math.Min(missingBytes, outBuf.Length);
+                        outputStream.Write(outBuf, 0, chunk);
+                        missingBytes -= chunk;
+                    }
+                    decodedSamples = targetSamples;
+                }
+
+                if (writeSmpl)
+                {
+                    Span<byte> smplChunk = stackalloc byte[68];
+                    WriteWavSmplChunk(smplChunk, subsound.LoopStartSample!.Value, subsound.LoopEndSample!.Value, subsound.SampleRate);
+                    outputStream.Write(smplChunk);
+                }
+
+                double duration = subsound.SampleRate > 0 ? (double)decodedSamples / subsound.SampleRate : 0d;
+                return new FmodStreamDecodeResult
+                {
+                    Success = true,
+                    OutputExtension = ".wav",
+                    OutputFormat = "WAV",
+                    BytesWritten = 44L + pcmOutBytes + smplBytes,
+                    DecodedSamplesPerChannel = decodedSamples,
+                    SmplChunkWritten = writeSmpl,
+                    IsTruncated = truncated,
+                    DurationSeconds = Math.Round(duration, 6)
+                };
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(inBuf);
+                ArrayPool<byte>.Shared.Return(outBuf);
+            }
+        }
+
+        internal static short[] ParseDspCoefficientsFlat(byte[] chunkData, int channels)
+        {
+            var coeffs = new short[channels * 16];
+            int offset = 0;
+            for (int c = 0; c < channels; c++)
+            {
+                for (int j = 0; j < 16; j++)
+                {
+                    if (offset + 2 <= chunkData.Length)
+                    {
+                        coeffs[c * 16 + j] = (short)((chunkData[offset] << 8) | chunkData[offset + 1]);
+                        offset += 2;
+                    }
+                }
+
+                offset += 14;
             }
 
-            outputStream.Write(wavBytes, 0, wavBytes.Length);
-            return new FmodStreamDecodeResult
+            return coeffs;
+        }
+
+        internal static bool ResolveSubsoundBoundsInternal(
+            Stream stream,
+            long fsbOffset,
+            long fsbLength,
+            int targetSubsoundIndex,
+            out long sampleDataOffset,
+            out long payloadSize,
+            out uint? vorbisSetupCrc,
+            out byte[]? dspCoeffData) =>
+            TryResolveSubsoundBoundsFromFsbHeader(
+                stream,
+                fsbOffset,
+                fsbLength,
+                targetSubsoundIndex,
+                out sampleDataOffset,
+                out payloadSize,
+                out vorbisSetupCrc,
+                out dspCoeffData);
+
+        internal static int ReadExactOrEofInternal(Stream stream, Span<byte> destination) =>
+            ReadExactOrEof(stream, destination);
+
+        internal static int StepImaAdpcmInternal(int nibble, int hist, ref int stepIndex) =>
+            StepImaAdpcm(nibble, hist, ref stepIndex);
+
+        internal static short GetFadpcmCoef(int index, int slot) => FadpcmCoefs[index, slot];
+
+        internal static uint ChunkTypeLoopId => Fsb5ChunkLoop;
+        internal static uint ChunkTypeVorbisDataId => Fsb5ChunkVorbisData;
+
+        private sealed class CountingWriteStream : Stream
+        {
+            private readonly Stream _inner;
+            public long BytesWritten { get; private set; }
+
+            public CountingWriteStream(Stream inner)
             {
-                Success = true,
-                OutputExtension = ".wav",
-                OutputFormat = "WAV",
-                BytesWritten = wavBytes.Length,
-                DecodedSamplesPerChannel = subsound.SampleCount,
-                SmplChunkWritten = smplWritten,
-                DurationSeconds = subsound.DurationSeconds
-            };
+                _inner = inner;
+            }
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => _inner.CanWrite;
+            public override long Length => BytesWritten;
+            public override long Position
+            {
+                get => BytesWritten;
+                set => throw new NotSupportedException();
+            }
+
+            public override void Flush() => _inner.Flush();
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                _inner.Write(buffer, offset, count);
+                BytesWritten += count;
+            }
+
+            public override void Write(ReadOnlySpan<byte> buffer)
+            {
+                _inner.Write(buffer);
+                BytesWritten += buffer.Length;
+            }
         }
 
         private static FmodStreamDecodeResult StreamDecodePcmToWav(
@@ -1195,6 +1492,20 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     }
                 }
 
+                if (remainingFrames > 0)
+                {
+                    long missingBytes = remainingFrames * channels * 2L;
+                    int zeroChunkMax = Math.Min(inBuf.Length, (int)Math.Min(missingBytes, int.MaxValue));
+                    inBuf.AsSpan(0, zeroChunkMax).Clear();
+                    while (missingBytes > 0)
+                    {
+                        int zeroChunk = (int)Math.Min(missingBytes, zeroChunkMax);
+                        outputStream.Write(inBuf, 0, zeroChunk);
+                        missingBytes -= zeroChunk;
+                    }
+                    remainingFrames = 0;
+                }
+
                 if (writeSmpl)
                 {
                     Span<byte> smplChunk = stackalloc byte[68];
@@ -1202,7 +1513,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     outputStream.Write(smplChunk);
                 }
 
-                long decodedFrames = targetFrames - remainingFrames;
+                long decodedFrames = targetFrames;
                 double duration = subsound.SampleRate > 0 ? (double)decodedFrames / subsound.SampleRate : 0d;
                 return new FmodStreamDecodeResult
                 {
@@ -1617,6 +1928,20 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     {
                         outputStream.Write(outBuf, 0, outBytePos);
                     }
+                }
+
+                if (decodedSamples < targetSamples)
+                {
+                    long missingBytes = (targetSamples - decodedSamples) * channels * 2L;
+                    int zeroChunkMax = Math.Min(outBuf.Length, (int)Math.Min(missingBytes, int.MaxValue));
+                    outBuf.AsSpan(0, zeroChunkMax).Clear();
+                    while (missingBytes > 0)
+                    {
+                        int zeroChunk = (int)Math.Min(missingBytes, zeroChunkMax);
+                        outputStream.Write(outBuf, 0, zeroChunk);
+                        missingBytes -= zeroChunk;
+                    }
+                    decodedSamples = targetSamples;
                 }
 
                 if (writeSmpl)
@@ -3776,6 +4101,1076 @@ namespace AssetStudio.ExternalMiddleware.Fmod
         }
     }
 
+    public sealed class FmodSubsoundPcmStream : IAudioPcmStream
+    {
+        private const int PcmScratchBytes = 65520;
+
+        private readonly Stream _stream;
+        private readonly bool _leaveOpen;
+        private readonly UnityAudioCodec _codec;
+        private readonly long _sampleDataOffset;
+        private readonly long _payloadSize;
+        private readonly int _sourceChannels;
+        private readonly int _outputChannels;
+        private readonly bool _downmixToStereo;
+        private readonly int _sampleRate;
+        private readonly long _totalFrames;
+        private readonly bool _hasLoop;
+        private readonly long _loopStartFrame;
+        private readonly long _loopEndFrame;
+        private readonly int _bytesPerSample;
+        private readonly int _framesPerBlock;
+        private readonly int _encodedBlockBytes;
+        private readonly short[]? _dspCoeffs;
+        private readonly short[]? _gcYn1;
+        private readonly short[]? _gcYn2;
+
+        private byte[]? _inputScratch;
+        private short[]? _blockPcm;
+        private int _blockFrameOffset;
+        private int _blockFrameCount;
+        private long _nextBlockIndex;
+        private long _positionFrames;
+        private bool _disposed;
+
+        private FmodSubsoundPcmStream(
+            Stream stream,
+            bool leaveOpen,
+            UnityAudioCodec codec,
+            long sampleDataOffset,
+            long payloadSize,
+            int sourceChannels,
+            int outputChannels,
+            bool downmixToStereo,
+            int sampleRate,
+            long totalFrames,
+            bool hasLoop,
+            long loopStartFrame,
+            long loopEndFrame,
+            int bytesPerSample,
+            int framesPerBlock,
+            int encodedBlockBytes,
+            short[]? dspCoeffs)
+        {
+            _stream = stream;
+            _leaveOpen = leaveOpen;
+            _codec = codec;
+            _sampleDataOffset = sampleDataOffset;
+            _payloadSize = payloadSize;
+            _sourceChannels = sourceChannels;
+            _outputChannels = outputChannels;
+            _downmixToStereo = downmixToStereo;
+            _sampleRate = sampleRate;
+            _totalFrames = totalFrames;
+            _hasLoop = hasLoop;
+            _loopStartFrame = loopStartFrame;
+            _loopEndFrame = loopEndFrame;
+            _bytesPerSample = bytesPerSample;
+            _framesPerBlock = framesPerBlock;
+            _encodedBlockBytes = encodedBlockBytes;
+            _dspCoeffs = dspCoeffs;
+
+            if (codec == UnityAudioCodec.Gcadpcm)
+            {
+                _gcYn1 = new short[sourceChannels];
+                _gcYn2 = new short[sourceChannels];
+            }
+
+            int inRent = framesPerBlock > 0 ? Math.Max(encodedBlockBytes, 64) : Math.Max(PcmScratchBytes, sourceChannels * Math.Max(1, bytesPerSample));
+            _inputScratch = ArrayPool<byte>.Shared.Rent(inRent);
+            if (framesPerBlock > 0)
+            {
+                _blockPcm = ArrayPool<short>.Shared.Rent(framesPerBlock * sourceChannels);
+            }
+
+            if (_stream.CanSeek)
+            {
+                _stream.Position = _sampleDataOffset;
+            }
+        }
+
+        public int SampleRate => _sampleRate;
+        public int Channels => _outputChannels;
+        public long TotalFrames => _totalFrames;
+        public long PositionFrames => _positionFrames;
+        public bool CanSeek => !_disposed && _stream.CanSeek;
+        public bool HasLoop => _hasLoop;
+        public long LoopStartFrame => _loopStartFrame;
+        public long LoopEndFrame => _loopEndFrame;
+
+        public static bool TryOpen(
+            Stream containerStream,
+            FmodSubsoundInfo subsound,
+            bool leaveOpen,
+            out IAudioPcmStream? pcmStream,
+            out string? error,
+            byte[]? fsbDecryptionKey = null,
+            FmodFsbCipherMode cipherMode = FmodFsbCipherMode.Auto,
+            double? maxDurationSeconds = null,
+            bool downmixToStereo = false,
+            CancellationToken cancellationToken = default)
+        {
+            pcmStream = null;
+            error = null;
+
+            if (containerStream == null)
+            {
+                error = "FMOD container stream cannot be null.";
+                return false;
+            }
+
+            if (subsound == null)
+            {
+                error = "FMOD subsound metadata cannot be null.";
+                return FailOpen(containerStream, leaveOpen);
+            }
+
+            if (!containerStream.CanRead || !containerStream.CanSeek)
+            {
+                error = "FMOD subsound streaming requires a readable and seekable input stream.";
+                return FailOpen(containerStream, leaveOpen);
+            }
+
+            if (subsound.IsEncrypted)
+            {
+                error = $"FMOD subsound '{subsound.Name}' is encrypted; decryption/protection bypass is not performed.";
+                return FailOpen(containerStream, leaveOpen);
+            }
+
+            long fsbOffset = subsound.FsbOffsetInContainerLong > 0 || subsound.FsbOffsetInContainer == 0
+                ? subsound.FsbOffsetInContainerLong
+                : subsound.FsbOffsetInContainer;
+            long fsbLength = subsound.FsbLengthLong > 0
+                ? subsound.FsbLengthLong
+                : subsound.FsbLength;
+
+            if (fsbOffset < 0 || fsbLength < 60 || fsbOffset + fsbLength > containerStream.Length)
+            {
+                error = $"FMOD subsound '{subsound.Name}' has invalid embedded FSB5 bounds.";
+                return FailOpen(containerStream, leaveOpen);
+            }
+
+            if (subsound.WasDecryptedWithKey)
+            {
+                if (fsbDecryptionKey == null || fsbDecryptionKey.Length == 0)
+                {
+                    error = $"FMOD subsound '{subsound.Name}' belongs to an encrypted FSB5 block; supply matching FMOD decryption key.";
+                    return FailOpen(containerStream, leaveOpen);
+                }
+
+                FmodFsbCipherMode activeMode = cipherMode != FmodFsbCipherMode.Auto
+                    ? cipherMode
+                    : (subsound.DecryptedCipherMode != FmodFsbCipherMode.Auto ? subsound.DecryptedCipherMode : FmodFsbCipherMode.BitReversedKeyXor);
+
+                var decryptedStream = new FmodXorDecryptingStream(
+                    containerStream,
+                    fsbOffset,
+                    fsbLength,
+                    fsbDecryptionKey,
+                    activeMode,
+                    leaveOpen);
+
+                Span<byte> checkHdr = stackalloc byte[64];
+                int checkRead = FmodBankParser.ReadExactOrEofInternal(decryptedStream, checkHdr.Slice(0, (int)Math.Min(64L, fsbLength)));
+                if (!FmodFsb5Cipher.TryValidateDecryptedFsb5Header(checkHdr.Slice(0, checkRead), fsbLength, out string? hdrErr))
+                {
+                    decryptedStream.Dispose();
+                    error = $"FMOD FSB5 decryption failed: {hdrErr}";
+                    return false;
+                }
+
+                long relSampleOff = subsound.SampleDataOffsetInContainer >= fsbOffset
+                    ? subsound.SampleDataOffsetInContainer - fsbOffset
+                    : -1L;
+
+                var decryptedSubsound = new FmodSubsoundInfo
+                {
+                    Id = subsound.Id,
+                    Name = subsound.Name,
+                    FsbIndex = subsound.FsbIndex,
+                    SubsoundIndex = subsound.SubsoundIndex,
+                    FsbOffsetInContainer = 0,
+                    FsbLength = (int)Math.Min(fsbLength, int.MaxValue),
+                    FsbOffsetInContainerLong = 0L,
+                    FsbLengthLong = fsbLength,
+                    SampleDataOffsetInContainer = relSampleOff,
+                    Codec = subsound.Codec,
+                    CodecName = subsound.CodecName,
+                    Channels = subsound.Channels,
+                    SampleRate = subsound.SampleRate,
+                    SampleCount = subsound.SampleCount,
+                    DurationSeconds = subsound.DurationSeconds,
+                    HasLoop = subsound.HasLoop,
+                    LoopStartSample = subsound.LoopStartSample,
+                    LoopEndSample = subsound.LoopEndSample,
+                    IsEncrypted = false,
+                    IsDecodable = subsound.IsDecodable,
+                    WasDecryptedWithKey = false,
+                    PayloadSizeBytes = subsound.PayloadSizeBytes,
+                    VorbisSetupCrc = subsound.VorbisSetupCrc,
+                    DspCoeffChunkData = subsound.DspCoeffChunkData,
+                    Diagnostic = subsound.Diagnostic
+                };
+
+                return TryOpen(
+                    decryptedStream,
+                    decryptedSubsound,
+                    leaveOpen: false,
+                    out pcmStream,
+                    out error,
+                    fsbDecryptionKey: null,
+                    cipherMode: FmodFsbCipherMode.Auto,
+                    maxDurationSeconds: maxDurationSeconds,
+                    downmixToStereo: downmixToStereo,
+                    cancellationToken: cancellationToken);
+            }
+
+            long sampleDataOffset = subsound.SampleDataOffsetInContainer;
+            long payloadSize = subsound.PayloadSizeBytes;
+            uint? vorbisSetupCrc = subsound.VorbisSetupCrc;
+            byte[]? dspCoeffData = subsound.DspCoeffChunkData;
+
+            if (sampleDataOffset < 0
+                || payloadSize <= 0
+                || (subsound.Codec == UnityAudioCodec.Vorbis && !vorbisSetupCrc.HasValue)
+                || (subsound.Codec == UnityAudioCodec.Gcadpcm && (dspCoeffData == null || dspCoeffData.Length < 2)))
+            {
+                if (!FmodBankParser.ResolveSubsoundBoundsInternal(
+                    containerStream,
+                    fsbOffset,
+                    fsbLength,
+                    subsound.SubsoundIndex,
+                    out sampleDataOffset,
+                    out payloadSize,
+                    out uint? resolvedVorbisCrc,
+                    out byte[]? resolvedDspCoeff))
+                {
+                    error = $"FMOD subsound '{subsound.Name}' payload offset could not be resolved inside FSB5 block.";
+                    return FailOpen(containerStream, leaveOpen);
+                }
+
+                vorbisSetupCrc ??= resolvedVorbisCrc;
+                dspCoeffData ??= resolvedDspCoeff;
+            }
+
+            if (sampleDataOffset < 0 || payloadSize <= 0 || sampleDataOffset + payloadSize > containerStream.Length)
+            {
+                error = $"FMOD subsound '{subsound.Name}' sample data bounds exceed container length.";
+                return FailOpen(containerStream, leaveOpen);
+            }
+
+            if (subsound.Channels <= 0 || subsound.Channels > 16 || subsound.SampleRate <= 0)
+            {
+                error = $"FMOD subsound '{subsound.Name}' has invalid audio format ({subsound.Channels} ch, {subsound.SampleRate} Hz).";
+                return FailOpen(containerStream, leaveOpen);
+            }
+
+            if (subsound.Codec == UnityAudioCodec.Vorbis)
+            {
+                if (!vorbisSetupCrc.HasValue || payloadSize > int.MaxValue)
+                {
+                    error = $"FMOD Vorbis subsound '{subsound.Name}' is missing setup codebook CRC or exceeds buffer bounds.";
+                    return FailOpen(containerStream, leaveOpen);
+                }
+
+                var meta = new UnityAudioSampleMetadata
+                {
+                    HasAnyChunks = true,
+                    FrequencyId = (uint)subsound.SampleRate,
+                    NumChannels = subsound.Channels,
+                    IsStereo = subsound.Channels == 2,
+                    SampleCount = subsound.SampleCount,
+                    DataOffset = 0u
+                };
+                byte[] crcBytes = new byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(crcBytes, vorbisSetupCrc.Value);
+                meta.Chunks.Add(new UnityAudioChunk(FmodBankParser.ChunkTypeVorbisDataId, crcBytes));
+
+                if (subsound.HasLoop && subsound.LoopStartSample.HasValue && subsound.LoopEndSample.HasValue)
+                {
+                    byte[] loopBytes = new byte[8];
+                    BinaryPrimitives.WriteUInt32LittleEndian(loopBytes.AsSpan(0, 4), subsound.LoopStartSample.Value);
+                    BinaryPrimitives.WriteUInt32LittleEndian(loopBytes.AsSpan(4, 4), subsound.LoopEndSample.Value);
+                    meta.Chunks.Add(new UnityAudioChunk(FmodBankParser.ChunkTypeLoopId, loopBytes));
+                }
+
+                double? effectiveMaxDuration = maxDurationSeconds.HasValue
+                    && double.IsFinite(maxDurationSeconds.Value)
+                    && maxDurationSeconds.Value > 0d
+                    && maxDurationSeconds.Value < double.MaxValue
+                    ? maxDurationSeconds.Value
+                    : null;
+
+                string tempOggPath = MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_fmodvorb_", ".ogg");
+                byte[] payloadBuf = ArrayPool<byte>.Shared.Rent((int)payloadSize);
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    containerStream.Position = sampleDataOffset;
+                    int got = FmodBankParser.ReadExactOrEofInternal(containerStream, payloadBuf.AsSpan(0, (int)payloadSize));
+                    if (got < 4)
+                    {
+                        MediaTempFiles.TryDeleteNow(tempOggPath);
+                        error = $"FMOD Vorbis subsound '{subsound.Name}' payload is truncated.";
+                        return FailOpen(containerStream, leaveOpen);
+                    }
+
+                    bool ok;
+                    using (var tempFs = new FileStream(tempOggPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
+                    {
+                        ok = Fsb5VorbisReconstructor.ReconstructOggToStream(
+                            meta,
+                            payloadBuf.AsSpan(0, got),
+                            tempFs,
+                            effectiveMaxDuration,
+                            cancellationToken);
+                    }
+
+                    if (!ok)
+                    {
+                        MediaTempFiles.TryDeleteNow(tempOggPath);
+                        error = $"FMOD Vorbis subsound '{subsound.Name}' could not be reconstructed to Ogg Vorbis.";
+                        return FailOpen(containerStream, leaveOpen);
+                    }
+
+                    if (!FFmpegAudioPcmStream.TryOpen(tempOggPath, out FFmpegAudioPcmStream? ffmpegStream, out string? ffError, downmixToStereo, audioStreamIndex: 0)
+                        || ffmpegStream == null)
+                    {
+                        MediaTempFiles.TryDeleteNow(tempOggPath);
+                        error = ffError ?? "Failed to open reconstructed FMOD Vorbis stream with FFmpeg.";
+                        return FailOpen(containerStream, leaveOpen);
+                    }
+
+                    if (!leaveOpen)
+                    {
+                        containerStream.Dispose();
+                    }
+
+                    bool hasVorbisLoop = subsound.HasLoop && subsound.LoopStartSample.HasValue && subsound.LoopEndSample.HasValue;
+                    pcmStream = new FmodTempFilePcmStream(
+                        ffmpegStream,
+                        tempOggPath,
+                        hasVorbisLoop,
+                        hasVorbisLoop ? subsound.LoopStartSample!.Value : 0L,
+                        hasVorbisLoop ? subsound.LoopEndSample!.Value : 0L);
+                    return true;
+                }
+                catch
+                {
+                    MediaTempFiles.TryDeleteNow(tempOggPath);
+                    if (!leaveOpen)
+                    {
+                        containerStream.Dispose();
+                    }
+                    throw;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(payloadBuf);
+                }
+            }
+
+            if (!FmodBankParser.IsWavDecodableCodec(subsound.Codec))
+            {
+                error = $"FMOD codec '{subsound.CodecName}' is not decodable by the managed streaming decoder.";
+                return FailOpen(containerStream, leaveOpen);
+            }
+
+            int channels = subsound.Channels;
+            int bytesPerSample = 0;
+            int framesPerBlock = 0;
+            int encodedBlockBytes = 0;
+            long totalFrames;
+            short[]? dspCoeffs = null;
+
+            switch (subsound.Codec)
+            {
+                case UnityAudioCodec.Pcm8:
+                case UnityAudioCodec.Pcm16:
+                case UnityAudioCodec.Pcm24:
+                case UnityAudioCodec.Pcm32:
+                case UnityAudioCodec.PcmFloat:
+                    bytesPerSample = subsound.Codec switch
+                    {
+                        UnityAudioCodec.Pcm8 => 1,
+                        UnityAudioCodec.Pcm16 => 2,
+                        UnityAudioCodec.Pcm24 => 3,
+                        _ => 4
+                    };
+                    long physicalFrames = payloadSize / (channels * bytesPerSample);
+                    totalFrames = subsound.SampleCount > 0 ? Math.Min(subsound.SampleCount, physicalFrames) : physicalFrames;
+                    break;
+
+                case UnityAudioCodec.ImaAdpcm:
+                    framesPerBlock = 64;
+                    encodedBlockBytes = 36 * channels;
+                    long imaBlocks = (payloadSize + encodedBlockBytes - 1L) / encodedBlockBytes;
+                    totalFrames = subsound.SampleCount > 0 ? Math.Min(subsound.SampleCount, imaBlocks * 64L) : (payloadSize / encodedBlockBytes) * 64L;
+                    break;
+
+                case UnityAudioCodec.Fadpcm:
+                    framesPerBlock = 256;
+                    encodedBlockBytes = 140 * channels;
+                    long fadBlocks = payloadSize / encodedBlockBytes;
+                    if (fadBlocks <= 0)
+                    {
+                        error = $"FMOD FADPCM subsound '{subsound.Name}' contains no complete frames.";
+                        return FailOpen(containerStream, leaveOpen);
+                    }
+                    totalFrames = subsound.SampleCount > 0 ? Math.Min(subsound.SampleCount, fadBlocks * 256L) : fadBlocks * 256L;
+                    break;
+
+                case UnityAudioCodec.Gcadpcm:
+                    if (dspCoeffData == null || dspCoeffData.Length < 2)
+                    {
+                        error = $"FMOD GCADPCM subsound '{subsound.Name}' is missing DSP coefficient data.";
+                        return FailOpen(containerStream, leaveOpen);
+                    }
+                    framesPerBlock = 14;
+                    encodedBlockBytes = 8 * channels;
+                    long gcBlocks = (payloadSize + encodedBlockBytes - 1L) / encodedBlockBytes;
+                    totalFrames = subsound.SampleCount > 0 ? Math.Min(subsound.SampleCount, gcBlocks * 14L) : (payloadSize / encodedBlockBytes) * 14L;
+                    dspCoeffs = FmodBankParser.ParseDspCoefficientsFlat(dspCoeffData, channels);
+                    break;
+
+                default:
+                    error = $"FMOD codec '{subsound.CodecName}' is not supported.";
+                    return FailOpen(containerStream, leaveOpen);
+            }
+
+            if (totalFrames <= 0)
+            {
+                error = $"FMOD subsound '{subsound.Name}' contains zero audio frames.";
+                return FailOpen(containerStream, leaveOpen);
+            }
+
+            bool hasLoop = subsound.HasLoop
+                && subsound.LoopStartSample.HasValue
+                && subsound.LoopEndSample.HasValue
+                && subsound.LoopEndSample.Value >= subsound.LoopStartSample.Value
+                && subsound.LoopStartSample.Value < totalFrames;
+            long loopStart = hasLoop ? subsound.LoopStartSample!.Value : 0L;
+            long loopEnd = hasLoop ? Math.Min(subsound.LoopEndSample!.Value, totalFrames - 1L) : 0L;
+
+            bool doDownmix = downmixToStereo && channels > 2;
+            int outputChannels = doDownmix ? 2 : channels;
+
+            pcmStream = new FmodSubsoundPcmStream(
+                containerStream,
+                leaveOpen,
+                subsound.Codec,
+                sampleDataOffset,
+                payloadSize,
+                channels,
+                outputChannels,
+                doDownmix,
+                subsound.SampleRate,
+                totalFrames,
+                hasLoop,
+                loopStart,
+                loopEnd,
+                bytesPerSample,
+                framesPerBlock,
+                encodedBlockBytes,
+                dspCoeffs);
+            return true;
+        }
+
+        public int ReadFrames(Span<short> interleavedPcm16)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            int maxFrames = interleavedPcm16.Length / _outputChannels;
+            if (maxFrames <= 0 || _positionFrames >= _totalFrames)
+            {
+                return 0;
+            }
+
+            int remainingCaller = (int)Math.Min(maxFrames, _totalFrames - _positionFrames);
+            if (_framesPerBlock == 0)
+            {
+                return ReadPcmFrames(interleavedPcm16, remainingCaller);
+            }
+
+            int framesWritten = 0;
+            short[] blockBuf = _blockPcm!;
+            while (framesWritten < remainingCaller && _positionFrames < _totalFrames)
+            {
+                if (_blockFrameOffset < _blockFrameCount)
+                {
+                    int available = _blockFrameCount - _blockFrameOffset;
+                    int take = Math.Min(available, remainingCaller - framesWritten);
+                    WriteOutputFrames(
+                        blockBuf.AsSpan(_blockFrameOffset * _sourceChannels, take * _sourceChannels),
+                        take,
+                        interleavedPcm16.Slice(framesWritten * _outputChannels, take * _outputChannels));
+                    _blockFrameOffset += take;
+                    framesWritten += take;
+                    _positionFrames += take;
+                    continue;
+                }
+
+                if (!DecodeNextBlock())
+                {
+                    break;
+                }
+            }
+
+            return framesWritten;
+        }
+
+        public bool TrySeekFrame(long frameIndex)
+        {
+            if (_disposed || !_stream.CanSeek || frameIndex < 0)
+            {
+                return false;
+            }
+
+            long target = Math.Min(frameIndex, _totalFrames);
+            if (_framesPerBlock == 0)
+            {
+                int srcFrameBytes = _sourceChannels * _bytesPerSample;
+                _stream.Position = _sampleDataOffset + target * srcFrameBytes;
+                _positionFrames = target;
+                return true;
+            }
+
+            long targetBlock = target / _framesPerBlock;
+            int offsetInBlock = (int)(target % _framesPerBlock);
+
+            if (target >= _totalFrames)
+            {
+                _blockFrameOffset = 0;
+                _blockFrameCount = 0;
+                _nextBlockIndex = targetBlock;
+                _positionFrames = _totalFrames;
+                return true;
+            }
+
+            if (_codec == UnityAudioCodec.Gcadpcm)
+            {
+                long currentBlockIndex = _nextBlockIndex > 0 ? _nextBlockIndex - 1 : -1;
+                if (targetBlock == currentBlockIndex && offsetInBlock < _blockFrameCount)
+                {
+                    _blockFrameOffset = offsetInBlock;
+                    _positionFrames = target;
+                    return true;
+                }
+
+                if (targetBlock < _nextBlockIndex)
+                {
+                    Array.Clear(_gcYn1!, 0, _gcYn1!.Length);
+                    Array.Clear(_gcYn2!, 0, _gcYn2!.Length);
+                    _nextBlockIndex = 0;
+                    _positionFrames = 0;
+                }
+
+                _blockFrameOffset = 0;
+                _blockFrameCount = 0;
+                while (_nextBlockIndex <= targetBlock)
+                {
+                    if (!DecodeNextBlock())
+                    {
+                        return false;
+                    }
+                }
+
+                _blockFrameOffset = Math.Min(offsetInBlock, _blockFrameCount);
+                _positionFrames = target;
+                return true;
+            }
+
+            _nextBlockIndex = targetBlock;
+            _blockFrameOffset = 0;
+            _blockFrameCount = 0;
+            if (!DecodeNextBlock())
+            {
+                return false;
+            }
+
+            _blockFrameOffset = Math.Min(offsetInBlock, _blockFrameCount);
+            _positionFrames = target;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            byte[]? inScratch = _inputScratch;
+            _inputScratch = null;
+            if (inScratch != null)
+            {
+                ArrayPool<byte>.Shared.Return(inScratch);
+            }
+
+            short[]? blockPcm = _blockPcm;
+            _blockPcm = null;
+            if (blockPcm != null)
+            {
+                ArrayPool<short>.Shared.Return(blockPcm);
+            }
+
+            if (!_leaveOpen)
+            {
+                _stream.Dispose();
+            }
+        }
+
+        private int ReadPcmFrames(Span<short> destination, int framesTarget)
+        {
+            int srcFrameBytes = _sourceChannels * _bytesPerSample;
+            byte[] scratch = _inputScratch!;
+            int maxScratchFrames = Math.Max(1, scratch.Length / srcFrameBytes);
+            int totalRead = 0;
+            short[]? tempMulti = _downmixToStereo ? ArrayPool<short>.Shared.Rent(maxScratchFrames * _sourceChannels) : null;
+            try
+            {
+                while (totalRead < framesTarget)
+                {
+                    int chunkFrames = Math.Min(framesTarget - totalRead, maxScratchFrames);
+                    int bytesToRead = chunkFrames * srcFrameBytes;
+                    int bytesRead = FmodBankParser.ReadExactOrEofInternal(_stream, scratch.AsSpan(0, bytesToRead));
+                    int actualFrames = bytesRead / srcFrameBytes;
+                    if (actualFrames <= 0)
+                    {
+                        break;
+                    }
+
+                    int samples = actualFrames * _sourceChannels;
+                    ReadOnlySpan<byte> src = scratch.AsSpan(0, actualFrames * srcFrameBytes);
+                    Span<short> dst = _downmixToStereo
+                        ? tempMulti!.AsSpan(0, samples)
+                        : destination.Slice(totalRead * _outputChannels, samples);
+
+                    if (_codec == UnityAudioCodec.Pcm16 && BitConverter.IsLittleEndian)
+                    {
+                        src.CopyTo(System.Runtime.InteropServices.MemoryMarshal.AsBytes(dst));
+                    }
+                    else if (_codec == UnityAudioCodec.Pcm16)
+                    {
+                        for (int i = 0; i < samples; i++)
+                        {
+                            dst[i] = BinaryPrimitives.ReadInt16LittleEndian(src.Slice(i * 2, 2));
+                        }
+                    }
+                    else if (_codec == UnityAudioCodec.Pcm8)
+                    {
+                        for (int i = 0; i < samples; i++)
+                        {
+                            dst[i] = (short)((src[i] - 128) * 256);
+                        }
+                    }
+                    else if (_codec == UnityAudioCodec.Pcm24)
+                    {
+                        for (int i = 0; i < samples; i++)
+                        {
+                            int off = i * 3;
+                            dst[i] = (short)(src[off + 1] | (src[off + 2] << 8));
+                        }
+                    }
+                    else if (_codec == UnityAudioCodec.Pcm32)
+                    {
+                        for (int i = 0; i < samples; i++)
+                        {
+                            dst[i] = (short)(BinaryPrimitives.ReadInt32LittleEndian(src.Slice(i * 4, 4)) >> 16);
+                        }
+                    }
+                    else if (_codec == UnityAudioCodec.PcmFloat)
+                    {
+                        for (int i = 0; i < samples; i++)
+                        {
+                            float f = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(src.Slice(i * 4, 4)));
+                            short pcm = 0;
+                            if (!float.IsNaN(f))
+                            {
+                                float clamped = Math.Clamp(f, -1f, 1f);
+                                float scaled = clamped < 0f ? clamped * 32768f : clamped * 32767f;
+                                pcm = (short)Math.Clamp((int)MathF.Round(scaled), short.MinValue, short.MaxValue);
+                            }
+                            dst[i] = pcm;
+                        }
+                    }
+
+                    if (_downmixToStereo)
+                    {
+                        DownmixInterleavedToStereo(dst, actualFrames, _sourceChannels, destination.Slice(totalRead * 2, actualFrames * 2));
+                    }
+
+                    totalRead += actualFrames;
+                    _positionFrames += actualFrames;
+                    if (bytesRead < bytesToRead)
+                    {
+                        break;
+                    }
+                }
+
+                return totalRead;
+            }
+            finally
+            {
+                if (tempMulti != null)
+                {
+                    ArrayPool<short>.Shared.Return(tempMulti);
+                }
+            }
+        }
+
+        private bool DecodeNextBlock()
+        {
+            long blockBaseFrame = _nextBlockIndex * _framesPerBlock;
+            if (blockBaseFrame >= _totalFrames)
+            {
+                return false;
+            }
+
+            long relOffset = _nextBlockIndex * _encodedBlockBytes;
+            if (relOffset >= _payloadSize)
+            {
+                return false;
+            }
+
+            int toRead = (int)Math.Min(_encodedBlockBytes, _payloadSize - relOffset);
+            _stream.Position = _sampleDataOffset + relOffset;
+            byte[] scratch = _inputScratch!;
+            int got = FmodBankParser.ReadExactOrEofInternal(_stream, scratch.AsSpan(0, toRead));
+            if (got <= 0)
+            {
+                return false;
+            }
+
+            int framesInBlock = (int)Math.Min(_framesPerBlock, _totalFrames - blockBaseFrame);
+            short[] outBuf = _blockPcm!;
+            outBuf.AsSpan(0, framesInBlock * _sourceChannels).Clear();
+            ReadOnlySpan<byte> block = scratch.AsSpan(0, got);
+
+            if (_codec == UnityAudioCodec.ImaAdpcm)
+            {
+                DecodeImaBlock(block, framesInBlock, outBuf);
+            }
+            else if (_codec == UnityAudioCodec.Fadpcm)
+            {
+                if (got < _encodedBlockBytes)
+                {
+                    return false;
+                }
+                DecodeFadpcmGroup(block, framesInBlock, outBuf);
+            }
+            else if (_codec == UnityAudioCodec.Gcadpcm)
+            {
+                DecodeGcadpcmFrame(block, framesInBlock, outBuf);
+            }
+            else
+            {
+                return false;
+            }
+
+            _nextBlockIndex++;
+            _blockFrameOffset = 0;
+            _blockFrameCount = framesInBlock;
+            return true;
+        }
+
+        private void DecodeImaBlock(ReadOnlySpan<byte> block, int framesInBlock, short[] outBuf)
+        {
+            if (_sourceChannels == 1)
+            {
+                if (block.Length < 3)
+                {
+                    return;
+                }
+
+                int h = (short)(block[0] | (block[1] << 8));
+                int si = Math.Clamp((int)block[2], 0, 88);
+                outBuf[0] = (short)h;
+
+                for (int k = 1; k < framesInBlock; k++)
+                {
+                    int byteOff = 4 + (k - 1) / 2;
+                    if (byteOff >= block.Length)
+                    {
+                        break;
+                    }
+
+                    byte packed = block[byteOff];
+                    int nibble = ((k - 1) & 1) == 1 ? ((packed >> 4) & 0x0F) : (packed & 0x0F);
+                    h = FmodBankParser.StepImaAdpcmInternal(nibble, h, ref si);
+                    outBuf[k] = (short)h;
+                }
+
+                return;
+            }
+
+            int headerBytes = 4 * _sourceChannels;
+            Span<int> hist = stackalloc int[_sourceChannels];
+            Span<int> stepIndex = stackalloc int[_sourceChannels];
+            for (int ch = 0; ch < _sourceChannels; ch++)
+            {
+                int hOff = 4 * ch;
+                if (hOff + 2 < block.Length)
+                {
+                    hist[ch] = (short)(block[hOff] | (block[hOff + 1] << 8));
+                    stepIndex[ch] = Math.Clamp((int)block[hOff + 2], 0, 88);
+                }
+                else
+                {
+                    hist[ch] = 0;
+                    stepIndex[ch] = 0;
+                }
+
+                outBuf[ch] = (short)hist[ch];
+            }
+
+            for (int k = 1; k < framesInBlock; k++)
+            {
+                int groupOffset = headerBytes + headerBytes * ((k - 1) / 8);
+                int byteInWord = ((k - 1) % 8) / 2;
+                bool highNibble = ((k - 1) & 1) == 1;
+
+                for (int ch = 0; ch < _sourceChannels; ch++)
+                {
+                    int byteOff = groupOffset + 4 * ch + byteInWord;
+                    if (byteOff < block.Length)
+                    {
+                        byte packed = block[byteOff];
+                        int nibble = highNibble ? ((packed >> 4) & 0x0F) : (packed & 0x0F);
+                        int si = stepIndex[ch];
+                        hist[ch] = FmodBankParser.StepImaAdpcmInternal(nibble, hist[ch], ref si);
+                        stepIndex[ch] = si;
+                        outBuf[k * _sourceChannels + ch] = (short)hist[ch];
+                    }
+                }
+            }
+        }
+
+        private void DecodeFadpcmGroup(ReadOnlySpan<byte> group, int framesInGroup, short[] outBuf)
+        {
+            for (int ch = 0; ch < _sourceChannels; ch++)
+            {
+                int blockStart = ch * 140;
+                uint num3 = BinaryPrimitives.ReadUInt32LittleEndian(group.Slice(blockStart, 4));
+                uint num4 = BinaryPrimitives.ReadUInt32LittleEndian(group.Slice(blockStart + 4, 4));
+                int prev1 = BinaryPrimitives.ReadInt16LittleEndian(group.Slice(blockStart + 8, 2));
+                int prev2 = BinaryPrimitives.ReadInt16LittleEndian(group.Slice(blockStart + 10, 2));
+
+                int sampleInCh = 0;
+                for (int j = 0; j < 8 && sampleInCh < framesInGroup; j++)
+                {
+                    int coefIndex = (int)((num3 >> (j * 4)) & 0xF) % 7;
+                    int scale = (int)((num4 >> (j * 4)) & 0xF);
+                    int coef1 = FmodBankParser.GetFadpcmCoef(coefIndex, 0);
+                    int coef2 = FmodBankParser.GetFadpcmCoef(coefIndex, 1);
+                    int shift = 22 - scale;
+
+                    for (int k = 0; k < 4 && sampleInCh < framesInGroup; k++)
+                    {
+                        uint packedNibbles = BinaryPrimitives.ReadUInt32LittleEndian(group.Slice(blockStart + 12 + 16 * j + 4 * k, 4));
+                        for (int l = 0; l < 8 && sampleInCh < framesInGroup; l++)
+                        {
+                            int nibble = (int)((packedNibbles >> (l * 4)) & 0xF);
+                            int sampleVal = (nibble << 28) >> shift;
+                            int predicted = Math.Clamp((sampleVal - prev2 * coef2 + prev1 * coef1) >> 6, short.MinValue, short.MaxValue);
+                            short finalSample = (short)predicted;
+                            outBuf[sampleInCh * _sourceChannels + ch] = finalSample;
+                            prev2 = prev1;
+                            prev1 = finalSample;
+                            sampleInCh++;
+                        }
+                    }
+                }
+            }
+        }
+
+        private void DecodeGcadpcmFrame(ReadOnlySpan<byte> frame, int framesInGroup, short[] outBuf)
+        {
+            short[] coeffs = _dspCoeffs!;
+            short[] yn1 = _gcYn1!;
+            short[] yn2 = _gcYn2!;
+
+            for (int c = 0; c < _sourceChannels; c++)
+            {
+                int blockStart = c * 8;
+                if (blockStart >= frame.Length)
+                {
+                    break;
+                }
+
+                byte header = frame[blockStart];
+                int scale = 1 << (header & 0xF);
+                int coefIndex = header >> 4;
+                int coeffBase = c * 16 + coefIndex * 2;
+                if (coeffBase + 1 >= coeffs.Length)
+                {
+                    continue;
+                }
+
+                short coef1 = coeffs[coeffBase];
+                short coef2 = coeffs[coeffBase + 1];
+
+                for (int s = 0; s < framesInGroup; s++)
+                {
+                    int byteOff = blockStart + 1 + s / 2;
+                    if (byteOff >= frame.Length)
+                    {
+                        break;
+                    }
+
+                    byte b = frame[byteOff];
+                    int nibble = (s & 1) == 0 ? ((b >> 4) & 0xF) : (b & 0xF);
+                    if (nibble >= 8) nibble -= 16;
+
+                    int sampleVal = (nibble * scale) << 11;
+                    int predicted = Math.Clamp((sampleVal + 1024 + coef1 * yn1[c] + coef2 * yn2[c]) >> 11, short.MinValue, short.MaxValue);
+                    short finalSample = (short)predicted;
+                    yn2[c] = yn1[c];
+                    yn1[c] = finalSample;
+                    outBuf[s * _sourceChannels + c] = finalSample;
+                }
+            }
+        }
+
+        private void WriteOutputFrames(ReadOnlySpan<short> source, int frameCount, Span<short> destination)
+        {
+            if (!_downmixToStereo)
+            {
+                source.Slice(0, frameCount * _sourceChannels).CopyTo(destination.Slice(0, frameCount * _sourceChannels));
+                return;
+            }
+
+            DownmixInterleavedToStereo(source, frameCount, _sourceChannels, destination);
+        }
+
+        private static void DownmixInterleavedToStereo(ReadOnlySpan<short> source, int frameCount, int sourceChannels, Span<short> destination)
+        {
+            float leftNorm = ComputeDownmixNorm(sourceChannels, isLeft: true);
+            float rightNorm = ComputeDownmixNorm(sourceChannels, isLeft: false);
+            for (int f = 0; f < frameCount; f++)
+            {
+                int baseIdx = f * sourceChannels;
+                float left = 0f;
+                float right = 0f;
+                for (int ch = 0; ch < sourceChannels; ch++)
+                {
+                    float s = source[baseIdx + ch] / 32768f;
+                    if (ch == 0) left += s;
+                    else if (ch == 1) right += s;
+                    else if (ch == 2 && sourceChannels != 4)
+                    {
+                        left += s * 0.70710677f;
+                        right += s * 0.70710677f;
+                    }
+                    else if (ch == 3 && sourceChannels >= 5) continue;
+                    else if ((ch & 1) == 0) left += s * 0.70710677f;
+                    else right += s * 0.70710677f;
+                }
+
+                destination[f * 2] = FloatToInt16(left * leftNorm);
+                destination[f * 2 + 1] = FloatToInt16(right * rightNorm);
+            }
+        }
+
+        private static float ComputeDownmixNorm(int channels, bool isLeft)
+        {
+            float weight = 1f;
+            for (int ch = 2; ch < channels; ch++)
+            {
+                if (ch == 2 && channels != 4) weight += 0.70710677f;
+                else if (ch == 3 && channels >= 5) continue;
+                else if (isLeft && (ch & 1) == 0) weight += 0.70710677f;
+                else if (!isLeft && (ch & 1) == 1) weight += 0.70710677f;
+            }
+
+            return weight > 1f ? 1f / weight : 1f;
+        }
+
+        private static short FloatToInt16(float value)
+        {
+            if (float.IsNaN(value))
+            {
+                return 0;
+            }
+
+            float clamped = Math.Clamp(value, -1f, 1f);
+            float scaled = clamped < 0f ? clamped * 32768f : clamped * 32767f;
+            return (short)Math.Clamp((int)MathF.Round(scaled), short.MinValue, short.MaxValue);
+        }
+
+        private static bool FailOpen(Stream stream, bool leaveOpen)
+        {
+            if (!leaveOpen)
+            {
+                stream.Dispose();
+            }
+
+            return false;
+        }
+    }
+
+    internal sealed class FmodTempFilePcmStream : IAudioPcmStream
+    {
+        private IAudioPcmStream? _inner;
+        private readonly string _tempPath;
+        private readonly bool _hasLoop;
+        private readonly long _loopStartFrame;
+        private readonly long _loopEndFrame;
+        private bool _disposed;
+
+        public FmodTempFilePcmStream(
+            IAudioPcmStream inner,
+            string tempPath,
+            bool hasLoop,
+            long loopStartFrame,
+            long loopEndFrame)
+        {
+            _inner = inner;
+            _tempPath = tempPath;
+            _hasLoop = hasLoop && loopEndFrame >= loopStartFrame;
+            _loopStartFrame = _hasLoop ? loopStartFrame : 0L;
+            _loopEndFrame = _hasLoop ? loopEndFrame : 0L;
+        }
+
+        public int SampleRate => _inner?.SampleRate ?? 0;
+        public int Channels => _inner?.Channels ?? 0;
+        public long TotalFrames => _inner?.TotalFrames ?? 0;
+        public long PositionFrames => _inner?.PositionFrames ?? 0;
+        public bool CanSeek => !_disposed && (_inner?.CanSeek ?? false);
+        public bool HasLoop => _hasLoop;
+        public long LoopStartFrame => _loopStartFrame;
+        public long LoopEndFrame => _loopEndFrame;
+
+        public int ReadFrames(Span<short> interleavedPcm16)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _inner!.ReadFrames(interleavedPcm16);
+        }
+
+        public bool TrySeekFrame(long frameIndex) => !_disposed && _inner!.TrySeekFrame(frameIndex);
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            var inner = _inner;
+            _inner = null;
+            try
+            {
+                inner?.Dispose();
+            }
+            finally
+            {
+                MediaTempFiles.TryDeleteNow(_tempPath);
+            }
+        }
+    }
+
     internal sealed class FmodXorDecryptingStream : Stream
     {
         private readonly Stream _inner;
@@ -3783,25 +5178,29 @@ namespace AssetStudio.ExternalMiddleware.Fmod
         private readonly long _length;
         private readonly byte[] _keyBytes;
         private readonly FmodFsbCipherMode _mode;
+        private readonly bool _leaveOpen;
         private long _position;
+        private bool _disposed;
 
         public FmodXorDecryptingStream(
             Stream inner,
             long baseOffset,
             long length,
             byte[] keyBytes,
-            FmodFsbCipherMode mode)
+            FmodFsbCipherMode mode,
+            bool leaveOpen = true)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
             _baseOffset = baseOffset;
             _length = length;
             _keyBytes = keyBytes ?? throw new ArgumentNullException(nameof(keyBytes));
             _mode = mode;
+            _leaveOpen = leaveOpen;
             _position = 0;
         }
 
-        public override bool CanRead => true;
-        public override bool CanSeek => true;
+        public override bool CanRead => !_disposed;
+        public override bool CanSeek => !_disposed;
         public override bool CanWrite => false;
         public override long Length => _length;
 
@@ -3810,6 +5209,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             get => _position;
             set
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 if (value < 0 || value > _length)
                 {
                     throw new ArgumentOutOfRangeException(nameof(value));
@@ -3821,11 +5221,13 @@ namespace AssetStudio.ExternalMiddleware.Fmod
 
         public override int Read(byte[] buffer, int offset, int count)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             return Read(buffer.AsSpan(offset, count));
         }
 
         public override int Read(Span<byte> buffer)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             long remaining = _length - _position;
             if (remaining <= 0 || buffer.Length == 0)
             {
@@ -3847,6 +5249,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
 
         public override long Seek(long offset, SeekOrigin origin)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             long next = origin switch
             {
                 SeekOrigin.Begin => offset,
@@ -3870,5 +5273,19 @@ namespace AssetStudio.ExternalMiddleware.Fmod
 
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                if (disposing && !_leaveOpen)
+                {
+                    _inner.Dispose();
+                }
+            }
+
+            base.Dispose(disposing);
+        }
     }
 }

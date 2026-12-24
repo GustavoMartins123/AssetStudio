@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
@@ -599,31 +600,64 @@ namespace AssetStudio.ExternalMiddleware.Video
                 return;
             }
 
-            byte[] header = new byte[8];
+            Span<byte> header = stackalloc byte[8];
             stream.Position = offset;
-            if (ReadExact(stream, header, 0, 8) < 8)
+            int headerRead = 0;
+            while (headerRead < 8)
             {
-                return;
+                int n = stream.Read(header.Slice(headerRead));
+                if (n <= 0)
+                {
+                    return;
+                }
+
+                headerRead += n;
             }
 
-            uint entryCount = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(4, 4));
+            uint entryCount = BinaryPrimitives.ReadUInt32BigEndian(header.Slice(4, 4));
             state.Limits.EnsureWithinEntryLimit(entryCount, $"ISO BMFF stts entries ({state.SourceName})");
 
             long maxEntries = Math.Min(entryCount, (length - 8) / 8);
-            long totalSamples = 0;
-            byte[] entryBuf = new byte[8];
-            for (long i = 0; i < maxEntries; i++)
+            if (maxEntries <= 0)
             {
-                if (ReadExact(stream, entryBuf, 0, 8) < 8)
-                {
-                    break;
-                }
-
-                uint sampleCount = BinaryPrimitives.ReadUInt32BigEndian(entryBuf.AsSpan(0, 4));
-                totalSamples += sampleCount;
+                track.SampleCount = 0;
+                return;
             }
 
-            track.SampleCount = totalSamples;
+            const int EntriesPerChunk = 1024;
+            int chunkEntries = (int)Math.Min(maxEntries, EntriesPerChunk);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkEntries * 8);
+            try
+            {
+                long totalSamples = 0;
+                long remainingEntries = maxEntries;
+                while (remainingEntries > 0)
+                {
+                    int batchEntries = (int)Math.Min(remainingEntries, chunkEntries);
+                    int bytesToRead = batchEntries * 8;
+                    int bytesRead = ReadExact(stream, buffer, 0, bytesToRead);
+                    int fullEntries = bytesRead / 8;
+                    ReadOnlySpan<byte> span = buffer.AsSpan(0, fullEntries * 8);
+                    for (int i = 0; i < fullEntries; i++)
+                    {
+                        uint sampleCount = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(i * 8, 4));
+                        totalSamples += sampleCount;
+                    }
+
+                    if (bytesRead < bytesToRead)
+                    {
+                        break;
+                    }
+
+                    remainingEntries -= fullEntries;
+                }
+
+                track.SampleCount = totalSamples;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
 
         private static string MapIsoCodecFourCC(string fourCc) => fourCc switch
@@ -645,9 +679,7 @@ namespace AssetStudio.ExternalMiddleware.Video
             _ => fourCc
         };
 
-        // =====================================================================
         // EBML / Matroska (.webm, .mkv)
-        // =====================================================================
 
         public static VideoContainerMetadata InspectEbml(
             Stream stream,
@@ -1299,9 +1331,7 @@ namespace AssetStudio.ExternalMiddleware.Video
             return actual > 0 ? Encoding.UTF8.GetString(buf, 0, actual) : string.Empty;
         }
 
-        // =====================================================================
         // Ogg Video (.ogv)
-        // =====================================================================
 
         public static VideoContainerMetadata InspectOgg(
             Stream stream,
