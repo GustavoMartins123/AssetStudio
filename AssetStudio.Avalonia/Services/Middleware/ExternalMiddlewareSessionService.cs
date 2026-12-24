@@ -16,6 +16,8 @@ using AssetStudio.ExternalMiddleware.Criware;
 using AssetStudio.ExternalMiddleware.Fmod;
 using AssetStudio.ExternalMiddleware.Video;
 using AssetStudio.ExternalMiddleware.Wwise;
+using AssetStudio.Modding;
+using AssetStudio.Multimedia;
 using AssetStudio.SpecializedExport;
 using FFmpegVideoPlayer.Core;
 
@@ -1487,8 +1489,40 @@ namespace AssetStudio.Avalonia.Services.Middleware
             {
                 _audioPlaybackService?.Reset();
             }
-            catch
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                Logger.Debug($"External middleware audio service reset failed: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+
+            if (_pcmWavePreviewPlayer is IStreamingPcmAudioPlayer streamingPlayer)
+            {
+                var gateAcquired = false;
+                try
+                {
+                    gateAcquired = _pcmLoadGate.Wait(0);
+                    if (gateAcquired && _audioPlaybackService is not { HasActiveBackend: true })
+                    {
+                        streamingPlayer.ReleaseMedia();
+                    }
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Logger.Debug($"External middleware PCM player media release failed: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                }
+                finally
+                {
+                    if (gateAcquired)
+                    {
+                        try
+                        {
+                            _pcmLoadGate.Release();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            // Gate may already be disposed during teardown.
+                        }
+                    }
+                }
             }
 
             _playbackHost?.SetAudioSliderPermille(0);
@@ -1658,7 +1692,19 @@ namespace AssetStudio.Avalonia.Services.Middleware
                     return false;
                 }
 
-                bool opened = await host.OpenVideoAsync(prepared.PreviewFilePath, token);
+                bool opened;
+                try
+                {
+                    opened = await host.OpenVideoAsync(prepared.PreviewFilePath, token);
+                }
+                catch
+                {
+                    if (prepared.IsTemporaryFile)
+                    {
+                        host.ResetVideoMedia(() => viewModel.ReleaseTempPreviewPath(prepared.PreviewFilePath));
+                    }
+                    throw;
+                }
                 if (host.IsClosed || token.IsCancellationRequested || gen != Volatile.Read(ref _videoGeneration))
                 {
                     host.ResetVideoMedia(() =>
@@ -1673,6 +1719,13 @@ namespace AssetStudio.Avalonia.Services.Middleware
 
                 if (!opened || !host.VideoPlayerHasMediaLoaded)
                 {
+                    host.ResetVideoMedia(() =>
+                    {
+                        if (prepared.IsTemporaryFile)
+                        {
+                            viewModel.ReleaseTempPreviewPath(prepared.PreviewFilePath);
+                        }
+                    });
                     viewModel.StatusText = prepared.IsTemporaryFile
                         ? $"Demuxed USM track '{prepared.TrackId}' to temp file, but FFmpeg could not decode this raw elementary stream directly."
                         : $"FFmpeg could not open '{Path.GetFileName(prepared.PreviewFilePath)}' for video playback.";
@@ -2127,59 +2180,68 @@ namespace AssetStudio.Avalonia.Services.Middleware
                 var service = EnsureAudioPlaybackService(host, viewModel.AudioVolume);
                 if (!service.IsLoaded(streamKey))
                 {
-                    var prepared = await viewModel.PrepareAudioPreviewAsync(token);
+                    var loadedViaStreaming = await TryLoadStreamingAudioPreviewAsync(viewModel, service, streamKey, token);
                     if (host.IsClosed || token.IsCancellationRequested || gen != Volatile.Read(ref _audioGeneration))
                     {
                         return;
                     }
 
-                    if (!prepared.Success || prepared.WavBytes == null || prepared.WavBytes.Length == 0)
+                    if (!loadedViaStreaming)
                     {
-                        return;
-                    }
-
-                    byte[] payloadBytes = prepared.WavBytes;
-                    string suggestedExt = prepared.SuggestedExtension;
-                    long durationMs = prepared.PreviewDurationSeconds > 0d
-                        ? (long)Math.Round(prepared.PreviewDurationSeconds * 1000.0)
-                        : 0L;
-                    string desc = prepared.SummaryText;
-                    bool isLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
-
-                    var loadResult = await service.LoadAsync(
-                        streamKey,
-                        ct =>
+                        var prepared = await viewModel.PrepareAudioPreviewAsync(token);
+                        if (host.IsClosed || token.IsCancellationRequested || gen != Volatile.Read(ref _audioGeneration))
                         {
-                            if (string.Equals(suggestedExt, ".wav", StringComparison.OrdinalIgnoreCase))
+                            return;
+                        }
+
+                        if (!prepared.Success || prepared.WavBytes == null || prepared.WavBytes.Length == 0)
+                        {
+                            return;
+                        }
+
+                        byte[] payloadBytes = prepared.WavBytes;
+                        string suggestedExt = prepared.SuggestedExtension;
+                        long durationMs = prepared.PreviewDurationSeconds > 0d
+                            ? (long)Math.Round(prepared.PreviewDurationSeconds * 1000.0)
+                            : 0L;
+                        string desc = prepared.SummaryText;
+                        bool isLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
+
+                        var loadResult = await service.LoadAsync(
+                            streamKey,
+                            ct =>
                             {
-                                long wavDur = AudioPreviewPreparer.TryGetWaveDurationMs(payloadBytes);
-                                long finalDur = wavDur > 0 ? wavDur : durationMs;
-                                return new AudioPreviewSource(payloadBytes, ".wav", finalDur, desc);
-                            }
+                                if (string.Equals(suggestedExt, ".wav", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    long wavDur = AudioPreviewPreparer.TryGetWaveDurationMs(payloadBytes);
+                                    long finalDur = wavDur > 0 ? wavDur : durationMs;
+                                    return new AudioPreviewSource(payloadBytes, ".wav", finalDur, desc);
+                                }
 
-                            return AudioPreviewPreparer.PrepareRawAudioDataForPlayback(
-                                payloadBytes,
-                                suggestedExt,
-                                durationMs,
-                                isLinux,
-                                preferTranscode: false,
-                                cancellationToken: ct);
-                        },
-                        Composition.ExecutionContextToken.Empty,
-                        readCurrentContext: null,
-                        externalCancellationToken: token);
+                                return AudioPreviewPreparer.PrepareRawAudioDataForPlayback(
+                                    payloadBytes,
+                                    suggestedExt,
+                                    durationMs,
+                                    isLinux,
+                                    preferTranscode: false,
+                                    cancellationToken: ct);
+                            },
+                            Composition.ExecutionContextToken.Empty,
+                            readCurrentContext: null,
+                            externalCancellationToken: token);
 
-                    if (host.IsClosed || token.IsCancellationRequested || gen != Volatile.Read(ref _audioGeneration) || loadResult.Status == AudioPreviewResultStatus.Cancelled)
-                    {
-                        return;
-                    }
+                        if (host.IsClosed || token.IsCancellationRequested || gen != Volatile.Read(ref _audioGeneration) || loadResult.Status == AudioPreviewResultStatus.Cancelled)
+                        {
+                            return;
+                        }
 
-                    if (!loadResult.IsSuccess)
-                    {
-                        viewModel.StatusText = string.IsNullOrWhiteSpace(loadResult.Message)
-                            ? "Audio preview backend could not load decoded audio."
-                            : loadResult.Message;
-                        return;
+                        if (!loadResult.IsSuccess)
+                        {
+                            viewModel.StatusText = string.IsNullOrWhiteSpace(loadResult.Message)
+                                ? "Audio preview backend could not load decoded audio."
+                                : loadResult.Message;
+                            return;
+                        }
                     }
 
                     _loadedAudioStreamKey = streamKey;
@@ -2243,6 +2305,120 @@ namespace AssetStudio.Avalonia.Services.Middleware
                     }
                 }
             }
+        }
+
+        private async Task<bool> TryLoadStreamingAudioPreviewAsync(
+            ExternalMiddlewareViewModel viewModel,
+            AudioPlaybackService service,
+            string streamKey,
+            CancellationToken cancellationToken)
+        {
+            var resourceItem = viewModel.SelectedResource;
+            var streamItem = viewModel.SelectedStream;
+            if (resourceItem == null || streamItem == null)
+            {
+                return false;
+            }
+
+            var resource = resourceItem.Descriptor;
+            var stream = streamItem.Descriptor;
+            if (IsCriUsmResource(resource)
+                || string.IsNullOrWhiteSpace(resource.FilePath)
+                || !File.Exists(resource.FilePath))
+            {
+                return false;
+            }
+
+            var module = _registry.GetModule(resource.ModuleId);
+            if (module?.AudioDecoder is not IExternalStreamingAudioDecoder streamingDecoder)
+            {
+                return false;
+            }
+
+            var keys = CreateKeySnapshot(
+                viewModel.KeyProfiles,
+                viewModel.UserDecryptionKeyText,
+                viewModel.UserDecryptionSubkeyText,
+                viewModel.FmodDecryptionKeyText);
+            bool hasMatchingKey = HasMatchingKeyForResource(resource, stream, keys);
+            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !hasMatchingKey)
+            {
+                return false;
+            }
+
+            var decodeOptions = new ExternalDecodeOptions
+            {
+                DecryptionKey = keys.UserDecryptionKey,
+                DecryptionSubkey = keys.UserDecryptionSubkey,
+                FsbDecryptionKey = keys.FmodDecryptionKey,
+                KeyProfiles = keys.EffectiveProfiles.HasAnyKeys ? keys.EffectiveProfiles : null
+            };
+
+            var probe = await Task.Run(() =>
+            {
+                var input = ExternalDiscoveryInput.FromFile(resource.FilePath);
+                if (!streamingDecoder.TryOpenPcmStream(
+                        input,
+                        stream,
+                        decodeOptions,
+                        out var pcmStream,
+                        out _,
+                        out _,
+                        cancellationToken)
+                    || pcmStream == null)
+                {
+                    return (Available: false, DurationMs: 0L, SampleRate: 0, Channels: 0);
+                }
+
+                using (pcmStream)
+                {
+                    var sampleRate = pcmStream.SampleRate > 0 ? pcmStream.SampleRate : stream.SampleRate;
+                    var channels = pcmStream.Channels > 0 ? pcmStream.Channels : stream.Channels;
+                    var durationMs = pcmStream.TotalFrames > 0 && pcmStream.SampleRate > 0
+                        ? (long)Math.Round(pcmStream.TotalFrames * 1000.0 / pcmStream.SampleRate)
+                        : (stream.DurationSeconds > 0d ? (long)Math.Round(stream.DurationSeconds * 1000.0) : 0L);
+                    return (Available: true, DurationMs: durationMs, SampleRate: sampleRate, Channels: channels);
+                }
+            }, cancellationToken);
+
+            if (!probe.Available)
+            {
+                return false;
+            }
+
+            string summary = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{stream.Name} | {stream.Codec} -> PCM | {probe.SampleRate} Hz, {probe.Channels} ch | {FormatDuration(probe.DurationMs / 1000.0)}");
+
+            var loadResult = await service.LoadAsync(
+                streamKey,
+                loadToken => new AudioPreviewSource(Array.Empty<byte>(), ".wav", probe.DurationMs, summary)
+                {
+                    OpenPcmStream = () =>
+                    {
+                        if (loadToken.IsCancellationRequested || !File.Exists(resource.FilePath))
+                        {
+                            return null;
+                        }
+
+                        var streamInput = ExternalDiscoveryInput.FromFile(resource.FilePath);
+                        return streamingDecoder.TryOpenPcmStream(
+                            streamInput,
+                            stream,
+                            decodeOptions,
+                            out var opened,
+                            out _,
+                            out _)
+                            ? opened
+                            : null;
+                    },
+                    PreferStreaming = true
+                },
+                Composition.ExecutionContextToken.Empty,
+                readCurrentContext: null,
+                externalCancellationToken: cancellationToken);
+
+            return loadResult.IsSuccess;
         }
 
         private static string? BuildCurrentAudioStreamKey(ExternalMiddlewareViewModel viewModel)
@@ -2544,16 +2720,85 @@ namespace AssetStudio.Avalonia.Services.Middleware
             }
 
             var input = ExternalDiscoveryInput.FromFile(resource.FilePath);
+            var decodeOptions = new ExternalDecodeOptions
+            {
+                DecryptionKey = keys.UserDecryptionKey,
+                DecryptionSubkey = keys.UserDecryptionSubkey,
+                FsbDecryptionKey = keys.FmodDecryptionKey,
+                KeyProfiles = keys.EffectiveProfiles.HasAnyKeys ? keys.EffectiveProfiles : null
+            };
+
+            string rawStem = !string.IsNullOrWhiteSpace(stream.Name) ? stream.Name : stream.Id;
+            if (module.AudioDecoder is IExternalStreamingAudioDecoder streamingDecoder
+                && streamingDecoder.TryOpenPcmStream(
+                    input,
+                    stream,
+                    decodeOptions,
+                    out var pcmStream,
+                    out var streamDiagnostics,
+                    out _,
+                    cancellationToken)
+                && pcmStream != null)
+            {
+                using (pcmStream)
+                {
+                    bool streamLoopWritten = false;
+                    AudioSmplLoopInfo? loopInfo = null;
+                    if (stream.IsLooping
+                        && stream.LoopStart.HasValue
+                        && stream.LoopEnd.HasValue
+                        && stream.LoopStart.Value >= 0
+                        && stream.LoopEnd.Value >= stream.LoopStart.Value
+                        && stream.LoopEnd.Value <= uint.MaxValue)
+                    {
+                        loopInfo = new AudioSmplLoopInfo((uint)stream.LoopStart.Value, (uint)stream.LoopEnd.Value);
+                        streamLoopWritten = true;
+                    }
+
+                    string streamedFileName = DefaultExternalResourceExporter.SanitizeFileNameSegment(rawStem) + ".wav";
+                    var streamedReservedPaths = SafePathValidator.CreateReservedPathSet();
+                    string streamedTargetPath = SafePathValidator.ReserveUniqueSafeOutputPath(
+                        fullRoot,
+                        streamedFileName,
+                        streamedReservedPaths,
+                        checkExistingOnDisk: true);
+
+                    long streamedSize = 0;
+                    try
+                    {
+                        using (var fileStream = new FileStream(
+                            streamedTargetPath,
+                            FileMode.CreateNew,
+                            FileAccess.ReadWrite,
+                            FileShare.None,
+                            bufferSize: 65536))
+                        {
+                            pcmStream.WriteToWavStream(fileStream, loopInfo, cancellationToken);
+                            streamedSize = fileStream.Length;
+                        }
+                    }
+                    catch
+                    {
+                        MediaTempFiles.TryDeleteNow(streamedTargetPath);
+                        throw;
+                    }
+
+                    return new ExternalSingleStreamExportResult
+                    {
+                        Success = true,
+                        StreamId = stream.Id,
+                        OutputPath = streamedTargetPath,
+                        OutputSizeBytes = streamedSize,
+                        LoopChunkWritten = streamLoopWritten,
+                        Diagnostics = streamDiagnostics
+                    };
+                }
+            }
+
             var decoded = module.AudioDecoder.DecodeStream(
                 input,
                 stream,
-                new ExternalDecodeOptions
-                {
-                    DecryptionKey = keys.UserDecryptionKey,
-                    DecryptionSubkey = keys.UserDecryptionSubkey,
-                    FsbDecryptionKey = keys.FmodDecryptionKey,
-                    KeyProfiles = keys.EffectiveProfiles.HasAnyKeys ? keys.EffectiveProfiles : null
-                },
+                decodeOptions,
                 cancellationToken);
             if (!decoded.Success || decoded.WavBytes == null || decoded.WavBytes.Length == 0)
             {
@@ -2589,7 +2834,6 @@ namespace AssetStudio.Avalonia.Services.Middleware
                 loopWritten = true;
             }
 
-            string rawStem = !string.IsNullOrWhiteSpace(stream.Name) ? stream.Name : stream.Id;
             string safeFileName = DefaultExternalResourceExporter.SanitizeFileNameSegment(rawStem) + extension;
             var reservedPaths = SafePathValidator.CreateReservedPathSet();
             string targetPath = SafePathValidator.ReserveUniqueSafeOutputPath(

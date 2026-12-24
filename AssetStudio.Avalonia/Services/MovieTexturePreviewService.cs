@@ -1,8 +1,14 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Multimedia;
 
 namespace AssetStudio.Avalonia.Services
 {
@@ -416,6 +422,136 @@ namespace AssetStudio.Avalonia.Services
             return true;
         }
 
+        internal static bool TryExtractThumbnail(
+            MovieTexture? movieTexture,
+            TimeSpan targetPosition,
+            int maxWidth,
+            int maxHeight,
+            out PooledVideoFrame? frame,
+            out VideoThumbnailMetadata? metadata,
+            out string? error,
+            CancellationToken cancellationToken = default)
+        {
+            frame = null;
+            metadata = null;
+            error = null;
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (movieTexture?.m_MovieData == null || movieTexture.m_MovieData.Length == 0)
+            {
+                error = "MovieTexture contains no embedded video data.";
+                return false;
+            }
+
+            using var stream = new MemoryStream(movieTexture.m_MovieData, writable: false);
+            return VideoPreviewService.TryExtractFastThumbnail(
+                stream,
+                targetPosition,
+                maxWidth,
+                maxHeight,
+                out frame,
+                out metadata,
+                out error,
+                cancellationToken);
+        }
+
+        internal static bool TryExtractThumbnail(
+            MovieTexture? movieTexture,
+            TimeSpan targetPosition,
+            int maxWidth,
+            int maxHeight,
+            VideoFrameBufferPool pool,
+            out PooledVideoFrame? frame,
+            out VideoThumbnailMetadata? metadata,
+            out string? error,
+            CancellationToken cancellationToken = default)
+        {
+            frame = null;
+            metadata = null;
+            error = null;
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (movieTexture?.m_MovieData == null || movieTexture.m_MovieData.Length == 0)
+            {
+                error = "MovieTexture contains no embedded video data.";
+                return false;
+            }
+
+            using var stream = new MemoryStream(movieTexture.m_MovieData, writable: false);
+            return FFmpegVideoStreamDecoder.TryExtractThumbnail(
+                stream,
+                targetPosition,
+                Math.Max(0, maxWidth),
+                Math.Max(0, maxHeight),
+                pool,
+                out frame,
+                out metadata,
+                out error,
+                allowHardwareDecode: true,
+                cancellationToken);
+        }
+
+        internal static bool TryExtractThumbnail(
+            ReadOnlyMemory<byte> movieData,
+            TimeSpan targetPosition,
+            int maxWidth,
+            int maxHeight,
+            VideoFrameBufferPool pool,
+            out PooledVideoFrame? frame,
+            out VideoThumbnailMetadata? metadata,
+            out string? error,
+            CancellationToken cancellationToken = default)
+        {
+            frame = null;
+            metadata = null;
+            error = null;
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (movieData.IsEmpty)
+            {
+                error = "MovieTexture contains no embedded video data.";
+                return false;
+            }
+
+            if (MemoryMarshal.TryGetArray(movieData, out ArraySegment<byte> segment) && segment.Array != null)
+            {
+                using var zeroCopyStream = new MemoryStream(segment.Array, segment.Offset, segment.Count, writable: false);
+                return FFmpegVideoStreamDecoder.TryExtractThumbnail(
+                    zeroCopyStream,
+                    targetPosition,
+                    Math.Max(0, maxWidth),
+                    Math.Max(0, maxHeight),
+                    pool,
+                    out frame,
+                    out metadata,
+                    out error,
+                    allowHardwareDecode: true,
+                    cancellationToken);
+            }
+
+            byte[] rented = ArrayPool<byte>.Shared.Rent(movieData.Length);
+            try
+            {
+                movieData.Span.CopyTo(rented.AsSpan(0, movieData.Length));
+                using var stream = new MemoryStream(rented, 0, movieData.Length, writable: false);
+                return FFmpegVideoStreamDecoder.TryExtractThumbnail(
+                    stream,
+                    targetPosition,
+                    Math.Max(0, maxWidth),
+                    Math.Max(0, maxHeight),
+                    pool,
+                    out frame,
+                    out metadata,
+                    out error,
+                    allowHardwareDecode: true,
+                    cancellationToken);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+
         private static AudioClip? TryResolveLinkedAudioClipFromAssetsFile(PPtr<AudioClip> audioClipPPtr)
         {
             try
@@ -444,8 +580,9 @@ namespace AssetStudio.Avalonia.Services
                     }
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                Logger.Debug($"Failed to resolve linked AudioClip for MovieTexture: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
 
             return null;

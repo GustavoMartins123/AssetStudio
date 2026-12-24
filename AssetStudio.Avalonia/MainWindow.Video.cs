@@ -85,7 +85,7 @@ public partial class MainWindow : IAudioVideoPreviewHost
                 var loopCts = CreateLinkedVideoSessionCts(forLoopReopen: true);
                 if (loopCts == null) return;
                 bool reopened;
-                try { reopened = await FfmpegVideoPlayer.OpenAsync(loopPath, loopCts.Token); }
+                try { reopened = await FfmpegVideoPlayer.TryRestartLoopAsync(loopCts.Token) || (!loopCts.IsCancellationRequested && !IsWindowClosingOrClosed && !_tabSuspensionCoordinator.IsSuspended && await FfmpegVideoPlayer.OpenAsync(loopPath, loopCts.Token)); }
                 catch (OperationCanceledException) { return; }
                 finally { AudioVideoPreview.ReleaseLinkedVideoSessionCts(loopCts, forLoopReopen: true); }
 
@@ -161,9 +161,10 @@ public partial class MainWindow : IAudioVideoPreviewHost
     void IAudioVideoPreviewHost.LogWarning(string message) => logger.Log(LoggerEvent.Warning, message);
     void IAudioVideoPreviewHost.LogError(string message) => logger.Log(LoggerEvent.Error, message);
     void IAudioVideoPreviewHost.StartVideoTimer() => _ffmpegVideoTimer?.Start();
-    void IAudioVideoPreviewHost.StopVideoTimer() { try { _ffmpegVideoTimer?.Stop(); } catch { } }
+    void IAudioVideoPreviewHost.StopVideoTimer() { try { _ffmpegVideoTimer?.Stop(); } catch (InvalidOperationException ex) { Logger.Debug($"Failed to stop video timer: {ex.Message}"); } }
     void IAudioVideoPreviewHost.SetVideoProgressBarPermille(double permille) => SetVideoProgressBarPermilleSafe(permille);
     void IAudioVideoPreviewHost.SetVideoFallbackDuration(long durationMs) => FfmpegVideoPlayer?.SetFallbackDuration(durationMs);
+    Task<bool> IAudioVideoPreviewHost.TryDisplayFastThumbnailAsync(string filePath, TimeSpan position, CancellationToken token) => FfmpegVideoPlayer != null ? FfmpegVideoPlayer.TryDisplayFastThumbnailAsync(filePath, position, token) : Task.FromResult(false);
     Task<bool> IAudioVideoPreviewHost.OpenVideoPlayerAsync(string filePath, CancellationToken token) => FfmpegVideoPlayer != null ? FfmpegVideoPlayer.OpenAsync(filePath, token) : Task.FromResult(false);
     void IAudioVideoPreviewHost.PlayVideoPlayer() => FfmpegVideoPlayer?.Play();
     void IAudioVideoPreviewHost.PauseVideoPlayer() => FfmpegVideoPlayer?.Pause();

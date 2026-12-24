@@ -67,6 +67,8 @@ internal interface IAudioVideoPreviewHost
     void StopVideoTimer();
     void SetVideoProgressBarPermille(double permille);
     void SetVideoFallbackDuration(long durationMs);
+    Task<bool> TryDisplayFastThumbnailAsync(string filePath, TimeSpan position, CancellationToken token)
+        => Task.FromResult(false);
     Task<bool> OpenVideoPlayerAsync(string filePath, CancellationToken token);
     void PlayVideoPlayer();
     void PauseVideoPlayer();
@@ -332,6 +334,24 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         _directAudioTitle = null;
         _host.StopAudioTimer();
         _audioPlaybackService?.Reset();
+        if (_pcmWavePreviewPlayer is IStreamingPcmAudioPlayer streamingPlayer && _pcmWaveLoadGate.Wait(0))
+        {
+            try
+            {
+                if (_audioPlaybackService is not { HasActiveBackend: true })
+                {
+                    streamingPlayer.ReleaseMedia();
+                }
+            }
+            catch (Exception ex)
+            {
+                _host.LogWarning($"Failed to release native PCM audio media: {ex.Message}");
+            }
+            finally
+            {
+                _pcmWaveLoadGate.Release();
+            }
+        }
 
         if (!recreateAudioPlayer)
         {
@@ -538,9 +558,16 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         long durationMs = double.IsFinite(durationSeconds) && durationSeconds > 0.0
             ? (long)Math.Round(durationSeconds * 1000.0)
             : 0L;
+        var isWave = string.Equals(AudioPreviewMedia.NormalizeExtension(extension), ".wav", StringComparison.OrdinalIgnoreCase);
         _directAudioPreviewSource = new AudioPreviewSource(Array.Empty<byte>(), extension, durationMs, metadataSummary)
         {
-            ExistingFilePath = filePath
+            ExistingFilePath = filePath,
+            OpenPcmStream = isWave
+                ? null
+                : () => FFmpegAudioTranscoder.TryOpenPcmStream(filePath, out var pcmStream, out _, downmixToStereo: false)
+                    ? pcmStream
+                    : null,
+            PreferStreaming = true
         };
         _directAudioAssetId = !string.IsNullOrWhiteSpace(assetItem?.UniqueID) ? assetItem.UniqueID : filePath;
         _directAudioTitle = title;
@@ -623,6 +650,25 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                 token => AudioPreviewPreparer.PrepareAudioClipForPlayback(audioClip, isLinux, preferTranscode, token),
                 capturedContext,
                 ExecutionContextReader);
+
+            if (!preferTranscode
+                && result.Status == AudioPreviewResultStatus.Unsupported
+                && ReferenceEquals(_currentAudioClip, audioClip)
+                && IsCapturedContextCurrent(capturedContext))
+            {
+                result = await service.LoadAsync(
+                    assetId,
+                    token => AudioPreviewPreparer.PrepareAudioClipForPlayback(
+                        audioClip,
+                        isLinux,
+                        preferTranscode,
+                        token,
+                        tempDirectory: null,
+                        transcoder: null,
+                        allowStreaming: false),
+                    capturedContext,
+                    ExecutionContextReader);
+            }
         }
         finally
         {
@@ -677,6 +723,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             {
                 service.Pause();
                 _host.MediaPlayback.SetPaused();
+                _host.StopAudioTimer();
             }
             else
             {
@@ -1815,10 +1862,59 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         var delayToken = delayCts.Token;
         try
         {
-            await Task.Delay(80, delayToken);
             if (delayToken.IsCancellationRequested || !IsVideoSourceCurrent(source, sessionId))
             {
                 return;
+            }
+
+            var capturedContext = CaptureExecutionContext();
+            var prepared = await PrepareVideoPreviewFileAsync(source, sessionId, delayToken, capturedContext);
+            if (delayToken.IsCancellationRequested
+                || !IsVideoSourceCurrent(source, sessionId)
+                || !IsCapturedContextCurrent(capturedContext, delayToken))
+            {
+                return;
+            }
+
+            if (prepared != null && !string.IsNullOrEmpty(prepared.FilePath) && File.Exists(prepared.FilePath))
+            {
+                var ownershipTransferred = false;
+                try
+                {
+                    var fastShown = await _host.TryDisplayFastThumbnailAsync(prepared.FilePath, TimeSpan.Zero, delayToken);
+                    if (delayToken.IsCancellationRequested
+                        || !IsVideoSourceCurrent(source, sessionId)
+                        || !IsCapturedContextCurrent(capturedContext, delayToken))
+                    {
+                        return;
+                    }
+
+                    if (fastShown)
+                    {
+                        SwapActiveTempVideoPath(source.AssetIdKey, prepared.FilePath, prepared.IsOwnedTempFile);
+                        ownershipTransferred = true;
+                        var readyDurationSec = (_videoLengthMs > 0 ? _videoLengthMs : Math.Max(0, _host.VideoPlayerDurationMs)) / 1000.0;
+                        _host.MediaPlayback.MarkVideoReady(readyDurationSec, "FFmpeg", "Thumbnail ready. Press Play to start preview.");
+                        if (!_host.MediaPlayback.IsPlaying && !_host.MediaPlayback.IsPaused)
+                        {
+                            _host.SetVideoProgressBarPermille(0);
+                        }
+                        _host.StatusStripUpdate($"Loaded video thumbnail: {source.Title}");
+                        return;
+                    }
+                }
+                finally
+                {
+                    if (!ownershipTransferred
+                        && prepared.IsOwnedTempFile
+                        && !string.Equals(_currentTempVideoPath, prepared.FilePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _videoPreviewCoordinator.NotifyPlayerReleasedFile(
+                            source.AssetIdKey,
+                            prepared.FilePath,
+                            deleteImmediately: false);
+                    }
+                }
             }
 
             await EnsureVideoPreviewLoadedAsync(source, sessionId, isThumbnailLoad: true);

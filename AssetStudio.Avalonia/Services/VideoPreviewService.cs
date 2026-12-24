@@ -6,11 +6,13 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Composition;
+using AssetStudio.Multimedia;
 using FFmpegVideoPlayer.Core;
 
 namespace AssetStudio.Avalonia.Services
@@ -565,6 +567,7 @@ namespace AssetStudio.Avalonia.Services
     public sealed class VideoPreviewSessionCoordinator : IDisposable
     {
         public const int DefaultMaxCachedTempFiles = 2;
+        public const long DefaultMaxCachedTempBytes = 256L * 1024L * 1024L;
         public const int DefaultTempDeleteAttempts = 12;
         public const int DefaultTempDeleteRetryDelayMs = 60;
 
@@ -591,10 +594,12 @@ namespace AssetStudio.Avalonia.Services
         private readonly Dictionary<string, CachedTempEntry> _cachedFiles = new(StringComparer.Ordinal);
         private readonly string _tempDirectory;
         private readonly int _maxCachedTempFiles;
+        private readonly long _maxCachedTempBytes;
         private readonly VideoPlayerTeardownQueue _teardownQueue;
         private readonly bool _ownsTeardownQueue;
 
         private InFlightPreparation? _inFlight;
+        private long _cachedTempBytes;
         private long _sessionId;
         private long _cancelledSessionCount;
         private long _accessCounter;
@@ -604,11 +609,21 @@ namespace AssetStudio.Avalonia.Services
             string? tempDirectory = null,
             int maxCachedTempFiles = DefaultMaxCachedTempFiles,
             VideoPlayerTeardownQueue? teardownQueue = null)
+            : this(tempDirectory, maxCachedTempFiles, teardownQueue, DefaultMaxCachedTempBytes)
+        {
+        }
+
+        public VideoPreviewSessionCoordinator(
+            string? tempDirectory,
+            int maxCachedTempFiles,
+            VideoPlayerTeardownQueue? teardownQueue,
+            long maxCachedTempBytes)
         {
             _tempDirectory = !string.IsNullOrWhiteSpace(tempDirectory)
                 ? tempDirectory
                 : VideoPreviewService.GetDefaultTempDirectory();
             _maxCachedTempFiles = Math.Max(0, maxCachedTempFiles);
+            _maxCachedTempBytes = Math.Max(0L, maxCachedTempBytes);
             _teardownQueue = teardownQueue ?? new VideoPlayerTeardownQueue();
             _ownsTeardownQueue = teardownQueue == null;
         }
@@ -616,6 +631,7 @@ namespace AssetStudio.Avalonia.Services
         public long CurrentSessionId => Interlocked.Read(ref _sessionId);
         public long CancelledSessionCount => Interlocked.Read(ref _cancelledSessionCount);
         public string TempDirectory => _tempDirectory;
+        public long MaxCachedTempBytes => _maxCachedTempBytes;
         public VideoPlayerTeardownQueue TeardownQueue => _teardownQueue;
 
         public int CachedTempFileCount
@@ -625,6 +641,17 @@ namespace AssetStudio.Avalonia.Services
                 lock (_gate)
                 {
                     return _cachedFiles.Count;
+                }
+            }
+        }
+
+        public long CachedTempBytes
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _cachedTempBytes;
                 }
             }
         }
@@ -767,7 +794,10 @@ namespace AssetStudio.Avalonia.Services
                                 fromCache: true);
                         }
 
-                        _cachedFiles.Remove(assetIdKey);
+                        if (_cachedFiles.Remove(assetIdKey, out var removedEntry))
+                        {
+                            _cachedTempBytes = Math.Max(0L, _cachedTempBytes - removedEntry.ByteSize);
+                        }
                     }
                 }
             }
@@ -950,13 +980,18 @@ namespace AssetStudio.Avalonia.Services
                     return null;
                 }
 
+                if (prepared.IsOwnedTempFile)
+                {
+                    MediaTempFiles.TrackTempPath(prepared.FilePath);
+                }
+
                 if (token.IsCancellationRequested
                     || !IsSessionCurrent(sessionId)
                     || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                 {
                     if (prepared.IsOwnedTempFile)
                     {
-                        MediaTempFiles.DeleteInBackground(prepared.FilePath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
+                        MediaTempFiles.TryDeleteImmediatelyOrSchedule(prepared.FilePath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
                     }
                     return null;
                 }
@@ -972,13 +1007,24 @@ namespace AssetStudio.Avalonia.Services
                     {
                         if (prepared.IsOwnedTempFile)
                         {
-                            MediaTempFiles.DeleteInBackground(prepared.FilePath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
+                            MediaTempFiles.TryDeleteImmediatelyOrSchedule(prepared.FilePath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
                         }
                         return null;
                     }
 
                     if (_maxCachedTempFiles > 0)
                     {
+                        if (_cachedFiles.TryGetValue(assetIdKey, out var previousEntry))
+                        {
+                            _cachedTempBytes = Math.Max(0L, _cachedTempBytes - previousEntry.ByteSize);
+                            if (previousEntry.IsOwnedTempFile
+                                && !string.IsNullOrEmpty(previousEntry.FilePath)
+                                && !string.Equals(previousEntry.FilePath, prepared.FilePath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                (evictedPaths ??= new List<string>(2)).Add(previousEntry.FilePath);
+                            }
+                        }
+
                         _cachedFiles[assetIdKey] = new CachedTempEntry
                         {
                             AssetIdKey = assetIdKey,
@@ -988,9 +1034,14 @@ namespace AssetStudio.Avalonia.Services
                             LastAccessOrder = ++_accessCounter,
                             IsInUse = true
                         };
+                        _cachedTempBytes += prepared.ByteSize;
                         committedToCache = true;
 
-                        evictedPaths = CollectEvictedTempFilesLocked(protectedAssetIdKey: assetIdKey);
+                        var overflow = CollectEvictedTempFilesLocked(protectedAssetIdKey: assetIdKey);
+                        if (overflow != null)
+                        {
+                            (evictedPaths ??= new List<string>(overflow.Count)).AddRange(overflow);
+                        }
                     }
                 }
 
@@ -1003,7 +1054,7 @@ namespace AssetStudio.Avalonia.Services
                         {
                             if (!committedToCache || !IsTempPathStillInUse(assetIdKey, ownedPath))
                             {
-                                MediaTempFiles.DeleteInBackground(ownedPath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
+                                MediaTempFiles.TryDeleteImmediatelyOrSchedule(ownedPath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
                             }
                         });
                     }
@@ -1016,7 +1067,7 @@ namespace AssetStudio.Avalonia.Services
                 {
                     for (int i = 0; i < evictedPaths.Count; i++)
                     {
-                        MediaTempFiles.DeleteInBackground(evictedPaths[i], DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
+                        MediaTempFiles.TryDeleteImmediatelyOrSchedule(evictedPaths[i], DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
                     }
                 }
 
@@ -1026,7 +1077,7 @@ namespace AssetStudio.Avalonia.Services
             {
                 if (prepared is { IsOwnedTempFile: true })
                 {
-                    MediaTempFiles.DeleteInBackground(prepared.FilePath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
+                    MediaTempFiles.TryDeleteImmediatelyOrSchedule(prepared.FilePath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
                 }
                 return null;
             }
@@ -1034,7 +1085,7 @@ namespace AssetStudio.Avalonia.Services
             {
                 if (prepared is { IsOwnedTempFile: true })
                 {
-                    MediaTempFiles.DeleteInBackground(prepared.FilePath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
+                    MediaTempFiles.TryDeleteImmediatelyOrSchedule(prepared.FilePath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
                 }
                 throw;
             }
@@ -1086,6 +1137,7 @@ namespace AssetStudio.Avalonia.Services
                     if (deleteImmediately || _maxCachedTempFiles <= 0 || Volatile.Read(ref _disposed) != 0)
                     {
                         _cachedFiles.Remove(assetIdKey);
+                        _cachedTempBytes = Math.Max(0L, _cachedTempBytes - entry.ByteSize);
                         if (entry.IsOwnedTempFile && !string.IsNullOrEmpty(entry.FilePath))
                         {
                             (pathsToDelete ??= new List<string>(2)).Add(entry.FilePath);
@@ -1106,7 +1158,7 @@ namespace AssetStudio.Avalonia.Services
             {
                 for (int i = 0; i < pathsToDelete.Count; i++)
                 {
-                    MediaTempFiles.DeleteInBackground(pathsToDelete[i], DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
+                    MediaTempFiles.TryDeleteImmediatelyOrSchedule(pathsToDelete[i], DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
                 }
             }
         }
@@ -1141,6 +1193,8 @@ namespace AssetStudio.Avalonia.Services
                     }
                     _cachedFiles.Clear();
                 }
+
+                _cachedTempBytes = 0L;
             }
 
             TryCancelQuietly(previousCts);
@@ -1149,14 +1203,18 @@ namespace AssetStudio.Avalonia.Services
             {
                 for (int i = 0; i < pathsToDelete.Count; i++)
                 {
-                    MediaTempFiles.DeleteInBackground(pathsToDelete[i], DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
+                    MediaTempFiles.TryDeleteImmediatelyOrSchedule(pathsToDelete[i], DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
                 }
             }
+
+            VideoPreviewService.ClearThumbnailCache();
         }
 
         private List<string>? CollectEvictedTempFilesLocked(string? protectedAssetIdKey)
         {
-            if (_cachedFiles.Count <= _maxCachedTempFiles)
+            bool overCount = _cachedFiles.Count > _maxCachedTempFiles;
+            bool overBytes = _maxCachedTempBytes >= 0 && _cachedTempBytes > _maxCachedTempBytes;
+            if (!overCount && !overBytes)
             {
                 return null;
             }
@@ -1180,12 +1238,17 @@ namespace AssetStudio.Avalonia.Services
 
             List<string>? evicted = null;
             int index = 0;
-            while (_cachedFiles.Count > _maxCachedTempFiles && index < candidates.Count)
+            while ((_cachedFiles.Count > _maxCachedTempFiles || _cachedTempBytes > _maxCachedTempBytes)
+                   && index < candidates.Count)
             {
                 var victim = candidates[index++];
-                if (_cachedFiles.Remove(victim.AssetIdKey) && victim.IsOwnedTempFile && !string.IsNullOrEmpty(victim.FilePath))
+                if (_cachedFiles.Remove(victim.AssetIdKey))
                 {
-                    (evicted ??= new List<string>()).Add(victim.FilePath);
+                    _cachedTempBytes = Math.Max(0L, _cachedTempBytes - victim.ByteSize);
+                    if (victim.IsOwnedTempFile && !string.IsNullOrEmpty(victim.FilePath))
+                    {
+                        (evicted ??= new List<string>()).Add(victim.FilePath);
+                    }
                 }
             }
 
@@ -1204,7 +1267,7 @@ namespace AssetStudio.Avalonia.Services
                 var info = new FileInfo(filePath);
                 return info.Exists && info.Length > 0 && (expectedSize <= 0 || info.Length == expectedSize);
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
                 return false;
             }
@@ -1224,8 +1287,9 @@ namespace AssetStudio.Avalonia.Services
             catch (ObjectDisposedException)
             {
             }
-            catch
+            catch (AggregateException ex)
             {
+                Logger.Debug($"Video session cancellation callback faulted: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -1251,34 +1315,520 @@ namespace AssetStudio.Avalonia.Services
     public static class VideoPreviewService
     {
         public const int ExtractionChunkBufferSize = 1024 * 1024; // 1 MiB chunks for fast I/O + responsive sub-2ms cancellation
+        public const long DefaultThumbnailCacheMaxBytes = 64L * 1024L * 1024L;
         public const string TempVideoFilePrefix = "temp_video_";
 
-        private static readonly FieldInfo? PlayerCtsField =
-            typeof(FFmpegMediaPlayer).GetField("_cancellationTokenSource", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? PlayerPlaybackThreadField =
-            typeof(FFmpegMediaPlayer).GetField("_playbackThread", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? PlayerLockField =
-            typeof(FFmpegMediaPlayer).GetField("_lock", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? PlayerPositionField =
-            typeof(FFmpegMediaPlayer).GetField("_position", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? PlayerDurationField =
-            typeof(FFmpegMediaPlayer).GetField("_duration", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? PlayerStartTimeField =
-            typeof(FFmpegMediaPlayer).GetField("_startTime", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? PlayerPlaybackStartWallTimeField =
-            typeof(FFmpegMediaPlayer).GetField("_playbackStartWallTime", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? PlayerTotalPauseTimeField =
-            typeof(FFmpegMediaPlayer).GetField("_totalPauseTime", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? PlayerLoggerField =
-            typeof(FFmpegMediaPlayer).GetField("_logger", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? LoggerDisposedField =
-            typeof(PlayerLogger).GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? LoggerEntriesField =
-            typeof(PlayerLogger).GetField("_logEntries", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? LoggerLockField =
-            typeof(PlayerLogger).GetField("_lock", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo? LoggerFilePathField =
-            typeof(PlayerLogger).GetField("_logFilePath", BindingFlags.Instance | BindingFlags.NonPublic);
+        private readonly record struct ThumbnailCacheKey(
+            string FilePath,
+            long FileLength,
+            long LastWriteUtcTicks,
+            long PositionMs,
+            int MaxWidth,
+            int MaxHeight);
+
+        private sealed class ThumbnailCacheKeyComparer : IEqualityComparer<ThumbnailCacheKey>
+        {
+            private static readonly StringComparer PathComparer =
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+            public static readonly ThumbnailCacheKeyComparer Instance = new();
+
+            public bool Equals(ThumbnailCacheKey x, ThumbnailCacheKey y)
+            {
+                return x.FileLength == y.FileLength
+                    && x.LastWriteUtcTicks == y.LastWriteUtcTicks
+                    && x.PositionMs == y.PositionMs
+                    && x.MaxWidth == y.MaxWidth
+                    && x.MaxHeight == y.MaxHeight
+                    && PathComparer.Equals(x.FilePath, y.FilePath);
+            }
+
+            public int GetHashCode(ThumbnailCacheKey obj)
+            {
+                var hash = new HashCode();
+                hash.Add(obj.FilePath, PathComparer);
+                hash.Add(obj.FileLength);
+                hash.Add(obj.LastWriteUtcTicks);
+                hash.Add(obj.PositionMs);
+                hash.Add(obj.MaxWidth);
+                hash.Add(obj.MaxHeight);
+                return hash.ToHashCode();
+            }
+        }
+
+        private sealed class CachedThumbnailEntry
+        {
+            public required byte[] Buffer { get; init; }
+            public required int Width { get; init; }
+            public required int Height { get; init; }
+            public required int Stride { get; init; }
+            public required int ByteLength { get; init; }
+            public required double TimestampSeconds { get; init; }
+            public required VideoThumbnailMetadata Metadata { get; init; }
+            public LinkedListNode<ThumbnailCacheKey>? Node { get; set; }
+        }
+
+        private sealed class VideoThumbnailCache : IDisposable
+        {
+            private readonly object _gate = new();
+            private readonly Dictionary<ThumbnailCacheKey, CachedThumbnailEntry> _entries = new(ThumbnailCacheKeyComparer.Instance);
+            private readonly LinkedList<ThumbnailCacheKey> _lru = new();
+            private readonly long _maxCachedBytes;
+            private long _cachedBytes;
+            private bool _disposed;
+
+            public VideoThumbnailCache(long maxCachedBytes)
+            {
+                _maxCachedBytes = Math.Max(0L, maxCachedBytes);
+            }
+
+            public bool TryGet(
+                ThumbnailCacheKey key,
+                VideoFrameBufferPool pool,
+                out PooledVideoFrame? frame,
+                out VideoThumbnailMetadata? metadata)
+            {
+                frame = null;
+                metadata = null;
+
+                lock (_gate)
+                {
+                    if (_disposed || !_entries.TryGetValue(key, out var entry))
+                    {
+                        return false;
+                    }
+
+                    if (entry.Node != null)
+                    {
+                        _lru.Remove(entry.Node);
+                        _lru.AddFirst(entry.Node);
+                    }
+
+                    var rented = pool.Rent(entry.Width, entry.Height, entry.Stride, entry.TimestampSeconds);
+                    entry.Buffer.AsSpan(0, entry.ByteLength).CopyTo(rented.WritableSpan);
+                    frame = rented;
+                    metadata = entry.Metadata;
+                    return true;
+                }
+            }
+
+            public void Store(ThumbnailCacheKey key, PooledVideoFrame frame, VideoThumbnailMetadata metadata)
+            {
+                if (_maxCachedBytes <= 0 || frame.ByteLength <= 0 || frame.ByteLength > _maxCachedBytes)
+                {
+                    return;
+                }
+
+                byte[] copy = ArrayPool<byte>.Shared.Rent(frame.ByteLength);
+                frame.Span.CopyTo(copy.AsSpan(0, frame.ByteLength));
+                bool stored = false;
+
+                try
+                {
+                    lock (_gate)
+                    {
+                        if (_disposed)
+                        {
+                            return;
+                        }
+
+                        if (_entries.Remove(key, out var existing))
+                        {
+                            if (existing.Node != null)
+                            {
+                                _lru.Remove(existing.Node);
+                            }
+                            _cachedBytes = Math.Max(0L, _cachedBytes - existing.ByteLength);
+                            ArrayPool<byte>.Shared.Return(existing.Buffer);
+                        }
+
+                        while (_cachedBytes + frame.ByteLength > _maxCachedBytes && _lru.Last != null)
+                        {
+                            var oldestKey = _lru.Last.Value;
+                            _lru.RemoveLast();
+                            if (_entries.Remove(oldestKey, out var evicted))
+                            {
+                                _cachedBytes = Math.Max(0L, _cachedBytes - evicted.ByteLength);
+                                ArrayPool<byte>.Shared.Return(evicted.Buffer);
+                            }
+                        }
+
+                        var node = _lru.AddFirst(key);
+                        _entries[key] = new CachedThumbnailEntry
+                        {
+                            Buffer = copy,
+                            Width = frame.Width,
+                            Height = frame.Height,
+                            Stride = frame.Stride,
+                            ByteLength = frame.ByteLength,
+                            TimestampSeconds = frame.TimestampSeconds,
+                            Metadata = metadata,
+                            Node = node
+                        };
+                        _cachedBytes += frame.ByteLength;
+                        stored = true;
+                    }
+                }
+                finally
+                {
+                    if (!stored)
+                    {
+                        ArrayPool<byte>.Shared.Return(copy);
+                    }
+                }
+            }
+
+            public void Clear()
+            {
+                lock (_gate)
+                {
+                    foreach (var entry in _entries.Values)
+                    {
+                        ArrayPool<byte>.Shared.Return(entry.Buffer);
+                    }
+                    _entries.Clear();
+                    _lru.Clear();
+                    _cachedBytes = 0L;
+                }
+            }
+
+            public void Dispose()
+            {
+                lock (_gate)
+                {
+                    _disposed = true;
+                }
+                Clear();
+            }
+        }
+
+        private sealed class PlayerFieldAccessors
+        {
+            public required Func<FFmpegMediaPlayer, CancellationTokenSource?>? GetCts { get; init; }
+            public required Func<FFmpegMediaPlayer, Thread?>? GetPlaybackThread { get; init; }
+            public required Func<FFmpegMediaPlayer, object?>? GetLock { get; init; }
+            public required Func<FFmpegMediaPlayer, double>? GetPosition { get; init; }
+            public required Func<FFmpegMediaPlayer, double>? GetDuration { get; init; }
+            public required Func<FFmpegMediaPlayer, double>? GetStartTime { get; init; }
+            public required Func<FFmpegMediaPlayer, double>? GetPlaybackStartWallTime { get; init; }
+            public required Func<FFmpegMediaPlayer, double>? GetTotalPauseTime { get; init; }
+            public required Action<FFmpegMediaPlayer, double>? SetStartTime { get; init; }
+            public required Action<FFmpegMediaPlayer, double>? SetPlaybackStartWallTime { get; init; }
+            public required Action<FFmpegMediaPlayer, double>? SetTotalPauseTime { get; init; }
+            public required Func<FFmpegMediaPlayer, object?>? GetLogger { get; init; }
+        }
+
+        private sealed class LoggerFieldAccessors
+        {
+            public required Func<object, object?>? GetLock { get; init; }
+            public required Func<object, string?>? GetFilePath { get; init; }
+            public required Func<object, IList?>? GetEntries { get; init; }
+            public required Action<object, bool>? SetDisposed { get; init; }
+        }
+
+        private static readonly ConcurrentDictionary<Type, PlayerFieldAccessors> PlayerAccessorCache = new();
+        private static readonly ConcurrentDictionary<Type, LoggerFieldAccessors> LoggerAccessorCache = new();
+        private static readonly ConcurrentDictionary<string, byte> LoggedDiagnosticKeys = new(StringComparer.Ordinal);
+        private static readonly PlayerFieldAccessors DefaultPlayerAccessors = BuildPlayerAccessors(typeof(FFmpegMediaPlayer));
+        private static readonly LoggerFieldAccessors DefaultLoggerAccessors = BuildLoggerAccessors(typeof(PlayerLogger));
+        private static readonly VideoFrameBufferPool SharedThumbnailBufferPool = new();
+        private static readonly VideoThumbnailCache SharedThumbnailCache = new(DefaultThumbnailCacheMaxBytes);
+
+        private static PlayerFieldAccessors GetPlayerAccessors(Type type)
+        {
+            return type == typeof(FFmpegMediaPlayer)
+                ? DefaultPlayerAccessors
+                : PlayerAccessorCache.GetOrAdd(type, BuildPlayerAccessors);
+        }
+
+        private static LoggerFieldAccessors GetLoggerAccessors(Type type)
+        {
+            return type == typeof(PlayerLogger)
+                ? DefaultLoggerAccessors
+                : LoggerAccessorCache.GetOrAdd(type, BuildLoggerAccessors);
+        }
+
+        private static FieldInfo? FindInstanceField(Type type, string fieldName)
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            for (Type? current = type; current != null; current = current.BaseType)
+            {
+                var field = current.GetField(fieldName, flags);
+                if (field != null)
+                {
+                    return field;
+                }
+            }
+
+            return null;
+        }
+
+        private static PlayerFieldAccessors BuildPlayerAccessors(Type type)
+        {
+            return new PlayerFieldAccessors
+            {
+                GetCts = BuildTypedFieldGetter<FFmpegMediaPlayer, CancellationTokenSource?>(type, FindInstanceField(type, "_cancellationTokenSource")),
+                GetPlaybackThread = BuildTypedFieldGetter<FFmpegMediaPlayer, Thread?>(type, FindInstanceField(type, "_playbackThread")),
+                GetLock = BuildTypedFieldGetter<FFmpegMediaPlayer, object?>(type, FindInstanceField(type, "_lock")),
+                GetPosition = BuildTypedFieldGetter<FFmpegMediaPlayer, double>(type, FindInstanceField(type, "_position")),
+                GetDuration = BuildTypedFieldGetter<FFmpegMediaPlayer, double>(type, FindInstanceField(type, "_duration")),
+                GetStartTime = BuildTypedFieldGetter<FFmpegMediaPlayer, double>(type, FindInstanceField(type, "_startTime")),
+                GetPlaybackStartWallTime = BuildTypedFieldGetter<FFmpegMediaPlayer, double>(type, FindInstanceField(type, "_playbackStartWallTime")),
+                GetTotalPauseTime = BuildTypedFieldGetter<FFmpegMediaPlayer, double>(type, FindInstanceField(type, "_totalPauseTime")),
+                SetStartTime = BuildTypedFieldSetter<FFmpegMediaPlayer, double>(type, FindInstanceField(type, "_startTime")),
+                SetPlaybackStartWallTime = BuildTypedFieldSetter<FFmpegMediaPlayer, double>(type, FindInstanceField(type, "_playbackStartWallTime")),
+                SetTotalPauseTime = BuildTypedFieldSetter<FFmpegMediaPlayer, double>(type, FindInstanceField(type, "_totalPauseTime")),
+                GetLogger = BuildTypedFieldGetter<FFmpegMediaPlayer, object?>(type, FindInstanceField(type, "_logger"))
+            };
+        }
+
+        private static LoggerFieldAccessors BuildLoggerAccessors(Type type)
+        {
+            return new LoggerFieldAccessors
+            {
+                GetLock = BuildTypedFieldGetter<object, object?>(type, FindInstanceField(type, "_lock")),
+                GetFilePath = BuildTypedFieldGetter<object, string?>(type, FindInstanceField(type, "_logFilePath")),
+                GetEntries = BuildTypedFieldGetter<object, IList?>(type, FindInstanceField(type, "_logEntries")),
+                SetDisposed = BuildTypedFieldSetter<object, bool>(type, FindInstanceField(type, "_disposed"))
+            };
+        }
+
+        private static Func<TInstance, TField>? BuildTypedFieldGetter<TInstance, TField>(Type targetType, FieldInfo? field)
+        {
+            if (field == null || field.IsStatic)
+            {
+                return null;
+            }
+
+            bool isCompatible = typeof(TField).IsValueType
+                ? field.FieldType == typeof(TField)
+                : typeof(TField).IsAssignableFrom(field.FieldType);
+            if (!isCompatible)
+            {
+                LogDiagnosticOnce(
+                    $"getter_mismatch:{targetType.FullName}.{field.Name}",
+                    $"Field type mismatch for {targetType.Name}.{field.Name} ({field.FieldType.Name} vs {typeof(TField).Name}); getter disabled.");
+                return null;
+            }
+
+            try
+            {
+                var param = Expression.Parameter(typeof(TInstance), "instance");
+                Type declaringType = field.DeclaringType ?? targetType;
+                Expression typedInstance = declaringType == typeof(TInstance) ? param : Expression.Convert(param, declaringType);
+                Expression fieldExpr = Expression.Field(typedInstance, field);
+                Expression resultExpr = fieldExpr.Type == typeof(TField) ? fieldExpr : Expression.Convert(fieldExpr, typeof(TField));
+                return Expression.Lambda<Func<TInstance, TField>>(resultExpr, param).Compile();
+            }
+            catch (Exception ex) when (ex is MemberAccessException or PlatformNotSupportedException or ArgumentException or InvalidOperationException)
+            {
+                LogDiagnosticOnce($"getter:{targetType.FullName}.{field.Name}", $"Compiled getter unavailable for {targetType.Name}.{field.Name}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                return null;
+            }
+        }
+
+        private static Action<TInstance, TField>? BuildTypedFieldSetter<TInstance, TField>(Type targetType, FieldInfo? field)
+        {
+            if (field == null || field.IsStatic || field.IsInitOnly || field.FieldType != typeof(TField))
+            {
+                return null;
+            }
+
+            try
+            {
+                var instanceParam = Expression.Parameter(typeof(TInstance), "instance");
+                var valueParam = Expression.Parameter(typeof(TField), "value");
+                Type declaringType = field.DeclaringType ?? targetType;
+                Expression typedInstance = declaringType == typeof(TInstance) ? instanceParam : Expression.Convert(instanceParam, declaringType);
+                Expression fieldExpr = Expression.Field(typedInstance, field);
+                Expression assignExpr = Expression.Assign(fieldExpr, valueParam);
+                return Expression.Lambda<Action<TInstance, TField>>(assignExpr, instanceParam, valueParam).Compile();
+            }
+            catch (Exception ex) when (ex is MemberAccessException or PlatformNotSupportedException or ArgumentException or InvalidOperationException)
+            {
+                LogDiagnosticOnce($"setter:{targetType.FullName}.{field.Name}", $"Compiled setter unavailable for {targetType.Name}.{field.Name}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                return null;
+            }
+        }
+
+        private static void LogDiagnosticOnce(string key, string message)
+        {
+            if (LoggedDiagnosticKeys.TryAdd(key, 0))
+            {
+                Logger.Debug(message);
+            }
+        }
+
+        public static FFmpegHardwareAccelCapabilities GetHardwareAccelCapabilities()
+            => FFmpegRuntime.GetHardwareAccelCapabilities();
+
+        public static void ClearThumbnailCache()
+        {
+            SharedThumbnailCache.Clear();
+            SharedThumbnailBufferPool.Clear();
+        }
+
+        internal static bool TryExtractFastThumbnail(
+            string filePath,
+            TimeSpan targetPosition,
+            int maxWidth,
+            int maxHeight,
+            out PooledVideoFrame? frame,
+            out VideoThumbnailMetadata? metadata,
+            out string? error,
+            CancellationToken cancellationToken = default)
+        {
+            return TryExtractFastThumbnail(
+                filePath,
+                targetPosition,
+                maxWidth,
+                maxHeight,
+                SharedThumbnailBufferPool,
+                out frame,
+                out metadata,
+                out error,
+                cancellationToken);
+        }
+
+        internal static bool TryExtractFastThumbnail(
+            string filePath,
+            TimeSpan targetPosition,
+            int maxWidth,
+            int maxHeight,
+            VideoFrameBufferPool pool,
+            out PooledVideoFrame? frame,
+            out VideoThumbnailMetadata? metadata,
+            out string? error,
+            CancellationToken cancellationToken = default)
+        {
+            frame = null;
+            metadata = null;
+            error = null;
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (string.IsNullOrWhiteSpace(filePath))
+            {
+                error = "Video file path cannot be empty.";
+                return false;
+            }
+
+            if (pool == null)
+            {
+                error = "Video frame buffer pool cannot be null.";
+                return false;
+            }
+
+            string normalizedPath;
+            long fileLength;
+            long lastWriteTicks;
+            try
+            {
+                normalizedPath = Path.GetFullPath(filePath);
+                var info = new FileInfo(normalizedPath);
+                if (!info.Exists)
+                {
+                    error = $"Video file not found: {filePath}";
+                    return false;
+                }
+
+                fileLength = info.Length;
+                lastWriteTicks = info.LastWriteTimeUtc.Ticks;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                error = ex.Message;
+                return false;
+            }
+
+            int normalizedMaxWidth = Math.Max(0, maxWidth);
+            int normalizedMaxHeight = Math.Max(0, maxHeight);
+            long positionMs = (long)Math.Round(Math.Max(0.0, targetPosition.TotalMilliseconds));
+            var cacheKey = new ThumbnailCacheKey(
+                normalizedPath,
+                fileLength,
+                lastWriteTicks,
+                positionMs,
+                normalizedMaxWidth,
+                normalizedMaxHeight);
+
+            if (SharedThumbnailCache.TryGet(cacheKey, pool, out frame, out metadata))
+            {
+                return true;
+            }
+
+            if (!FFmpegVideoStreamDecoder.TryExtractThumbnail(
+                normalizedPath,
+                targetPosition,
+                normalizedMaxWidth,
+                normalizedMaxHeight,
+                pool,
+                out frame,
+                out metadata,
+                out error,
+                allowHardwareDecode: true,
+                cancellationToken))
+            {
+                return false;
+            }
+
+            if (frame != null && metadata != null)
+            {
+                SharedThumbnailCache.Store(cacheKey, frame, metadata);
+            }
+
+            return true;
+        }
+
+        internal static bool TryExtractFastThumbnail(
+            Stream seekableStream,
+            TimeSpan targetPosition,
+            int maxWidth,
+            int maxHeight,
+            out PooledVideoFrame? frame,
+            out VideoThumbnailMetadata? metadata,
+            out string? error,
+            CancellationToken cancellationToken = default)
+        {
+            return TryExtractFastThumbnail(
+                seekableStream,
+                targetPosition,
+                maxWidth,
+                maxHeight,
+                SharedThumbnailBufferPool,
+                out frame,
+                out metadata,
+                out error,
+                cancellationToken);
+        }
+
+        internal static bool TryExtractFastThumbnail(
+            Stream seekableStream,
+            TimeSpan targetPosition,
+            int maxWidth,
+            int maxHeight,
+            VideoFrameBufferPool pool,
+            out PooledVideoFrame? frame,
+            out VideoThumbnailMetadata? metadata,
+            out string? error,
+            CancellationToken cancellationToken = default)
+        {
+            frame = null;
+            metadata = null;
+            error = null;
+            cancellationToken.ThrowIfCancellationRequested();
+
+            return FFmpegVideoStreamDecoder.TryExtractThumbnail(
+                seekableStream,
+                targetPosition,
+                Math.Max(0, maxWidth),
+                Math.Max(0, maxHeight),
+                pool,
+                out frame,
+                out metadata,
+                out error,
+                allowHardwareDecode: true,
+                cancellationToken);
+        }
 
         private static readonly HashSet<string> NativeFFmpegExtensions = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -1477,33 +2027,29 @@ namespace AssetStudio.Avalonia.Services
 
             try
             {
-                var loggerObj = PlayerLoggerField?.GetValue(player);
+                var playerAccessors = GetPlayerAccessors(player.GetType());
+                var loggerObj = playerAccessors.GetLogger?.Invoke(player);
                 if (loggerObj == null)
                 {
                     return;
                 }
 
-                var lockObj = LoggerLockField?.GetValue(loggerObj);
-                var logFilePath = LoggerFilePathField?.GetValue(loggerObj) as string;
+                var loggerAccessors = GetLoggerAccessors(loggerObj.GetType());
+                var lockObj = loggerAccessors.GetLock?.Invoke(loggerObj);
+                var logFilePath = loggerAccessors.GetFilePath?.Invoke(loggerObj);
 
                 if (lockObj != null)
                 {
                     lock (lockObj)
                     {
-                        LoggerDisposedField?.SetValue(loggerObj, true);
-                        if (LoggerEntriesField?.GetValue(loggerObj) is IList list)
-                        {
-                            list.Clear();
-                        }
+                        loggerAccessors.SetDisposed?.Invoke(loggerObj, true);
+                        loggerAccessors.GetEntries?.Invoke(loggerObj)?.Clear();
                     }
                 }
                 else
                 {
-                    LoggerDisposedField?.SetValue(loggerObj, true);
-                    if (LoggerEntriesField?.GetValue(loggerObj) is IList list)
-                    {
-                        list.Clear();
-                    }
+                    loggerAccessors.SetDisposed?.Invoke(loggerObj, true);
+                    loggerAccessors.GetEntries?.Invoke(loggerObj)?.Clear();
                 }
 
                 if (!string.IsNullOrEmpty(logFilePath) && File.Exists(logFilePath))
@@ -1511,8 +2057,9 @@ namespace AssetStudio.Avalonia.Services
                     MediaTempFiles.TryDeleteNow(logFilePath);
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                LogDiagnosticOnce("disable_logger", $"Failed to disable FFmpegMediaPlayer disk logger: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -1532,15 +2079,20 @@ namespace AssetStudio.Avalonia.Services
 
             try
             {
-                var cts = PlayerCtsField?.GetValue(player) as CancellationTokenSource;
+                var accessors = GetPlayerAccessors(player.GetType());
+                var cts = accessors.GetCts?.Invoke(player);
                 if (cts != null)
                 {
                     try
                     {
                         cts.Cancel();
                     }
-                    catch
+                    catch (ObjectDisposedException)
                     {
+                    }
+                    catch (AggregateException ex)
+                    {
+                        LogDiagnosticOnce("cancel_playback_cts", $"Playback cancellation callback faulted: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                     }
                 }
 
@@ -1548,11 +2100,12 @@ namespace AssetStudio.Avalonia.Services
                 {
                     player.AudioPlayer?.Stop();
                 }
-                catch
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
+                    LogDiagnosticOnce("stop_audio_backend", $"Audio backend stop faulted during video teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
 
-                var playbackThread = PlayerPlaybackThreadField?.GetValue(player) as Thread;
+                var playbackThread = accessors.GetPlaybackThread?.Invoke(player);
                 if (playbackThread != null
                     && playbackThread.IsAlive
                     && !ReferenceEquals(Thread.CurrentThread, playbackThread))
@@ -1562,8 +2115,9 @@ namespace AssetStudio.Avalonia.Services
 
                 return true;
             }
-            catch
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                LogDiagnosticOnce("signal_join_thread", $"Failed to signal/join video playback thread: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return false;
             }
         }
@@ -1580,18 +2134,21 @@ namespace AssetStudio.Avalonia.Services
                 return 0.0;
             }
 
-            try
+            var accessors = GetPlayerAccessors(player.GetType());
+            if (accessors.GetPosition != null)
             {
-                if (PlayerPositionField?.GetValue(player) is double posSec
-                    && !double.IsNaN(posSec)
-                    && !double.IsInfinity(posSec)
-                    && posSec >= 0.0)
+                try
                 {
-                    return posSec * 1000.0;
+                    double posSec = accessors.GetPosition(player);
+                    if (!double.IsNaN(posSec) && !double.IsInfinity(posSec) && posSec >= 0.0)
+                    {
+                        return posSec * 1000.0;
+                    }
                 }
-            }
-            catch
-            {
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogDiagnosticOnce("get_position", $"Failed to read video player position: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                }
             }
 
             return player.Length > 0 ? Math.Max(0.0, player.Position * (double)player.Length) : 0.0;
@@ -1613,7 +2170,8 @@ namespace AssetStudio.Avalonia.Services
             }
 
             var clamped = Math.Clamp(positionPercent, 0f, 1f);
-            var playerLock = PlayerLockField?.GetValue(player);
+            var accessors = GetPlayerAccessors(player.GetType());
+            var playerLock = accessors.GetLock?.Invoke(player);
             if (playerLock == null)
             {
                 player.Seek(clamped);
@@ -1623,11 +2181,11 @@ namespace AssetStudio.Avalonia.Services
             lock (playerLock)
             {
                 bool wasPlaying = player.IsPlaying;
-                double oldPos = PlayerPositionField?.GetValue(player) is double p ? p : 0.0;
-                double duration = PlayerDurationField?.GetValue(player) is double d ? d : 0.0;
-                double oldStart = PlayerStartTimeField?.GetValue(player) is double s ? s : 0.0;
-                double oldWall = PlayerPlaybackStartWallTimeField?.GetValue(player) is double w ? w : 0.0;
-                double oldPause = PlayerTotalPauseTimeField?.GetValue(player) is double pt ? pt : 0.0;
+                double oldPos = accessors.GetPosition != null ? accessors.GetPosition(player) : 0.0;
+                double duration = accessors.GetDuration != null ? accessors.GetDuration(player) : 0.0;
+                double oldStart = accessors.GetStartTime != null ? accessors.GetStartTime(player) : 0.0;
+                double oldWall = accessors.GetPlaybackStartWallTime != null ? accessors.GetPlaybackStartWallTime(player) : 0.0;
+                double oldPause = accessors.GetTotalPauseTime != null ? accessors.GetTotalPauseTime(player) : 0.0;
 
                 player.Seek(clamped);
 
@@ -1639,11 +2197,11 @@ namespace AssetStudio.Avalonia.Services
                     {
                         try
                         {
-                            PlayerStartTimeField?.SetValue(player, oldStart + delta);
-                            PlayerPlaybackStartWallTimeField?.SetValue(player, oldWall);
-                            PlayerTotalPauseTimeField?.SetValue(player, oldPause);
+                            accessors.SetStartTime?.Invoke(player, oldStart + delta);
+                            accessors.SetPlaybackStartWallTime?.Invoke(player, oldWall);
+                            accessors.SetTotalPauseTime?.Invoke(player, oldPause);
                         }
-                        catch (Exception ex)
+                        catch (Exception ex) when (ex is not OutOfMemoryException)
                         {
                             Logger.Warning($"Failed to restore video playback clock fields after seek: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         }
@@ -1666,7 +2224,7 @@ namespace AssetStudio.Avalonia.Services
             {
                 player.Stop();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger.Warning($"Video player stop faulted during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
@@ -1687,7 +2245,7 @@ namespace AssetStudio.Avalonia.Services
             {
                 player.Stop();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger.Warning($"Video player stop faulted during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
@@ -1695,15 +2253,17 @@ namespace AssetStudio.Avalonia.Services
             {
                 player.Close();
             }
-            catch
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                LogDiagnosticOnce("player_close", $"Video player close faulted during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
             try
             {
                 player.Dispose();
             }
-            catch
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                LogDiagnosticOnce("player_dispose", $"Video player dispose faulted during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -1743,6 +2303,7 @@ namespace AssetStudio.Avalonia.Services
                 var safeName = SanitizeFileNamePart(exportBaseName);
                 var prefix = $"{TempVideoFilePrefix}{safeName}_{pathId.ToString(CultureInfo.InvariantCulture)}_";
                 var tempPath = MediaTempFiles.CreateUniquePath(tempDirectory, prefix, ext);
+                MediaTempFiles.TrackTempPath(tempPath);
 
                 try
                 {
@@ -1778,6 +2339,7 @@ namespace AssetStudio.Avalonia.Services
             var rawSafeName = SanitizeFileNamePart(exportBaseName);
             var rawPrefix = $"{TempVideoFilePrefix}{rawSafeName}_{pathId.ToString(CultureInfo.InvariantCulture)}_";
             var rawTempPath = MediaTempFiles.CreateUniquePath(tempDirectory, rawPrefix, ext);
+            MediaTempFiles.TrackTempPath(rawTempPath);
             try
             {
                 WriteBytesWithCancellation(rawTempPath, rawVideoBytes, cancellationToken);
@@ -1875,7 +2437,7 @@ namespace AssetStudio.Avalonia.Services
                 {
                     fs.SetLength(bytesToCopy);
                 }
-                catch
+                catch (Exception ex) when (ex is IOException or NotSupportedException or UnauthorizedAccessException)
                 {
                 }
 
@@ -1940,7 +2502,7 @@ namespace AssetStudio.Avalonia.Services
                 {
                     fs.SetLength(byteCount);
                 }
-                catch
+                catch (Exception ex) when (ex is IOException or NotSupportedException or UnauthorizedAccessException)
                 {
                 }
 
@@ -1990,7 +2552,7 @@ namespace AssetStudio.Avalonia.Services
             {
                 fs.SetLength(bytes.Length);
             }
-            catch
+            catch (Exception ex) when (ex is IOException or NotSupportedException or UnauthorizedAccessException)
             {
             }
 
@@ -2047,7 +2609,7 @@ namespace AssetStudio.Avalonia.Services
                     }
                 }
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
             }
 
@@ -2111,7 +2673,10 @@ namespace AssetStudio.Avalonia.Services
                 {
                     for (int i = 0; i < streamFiles.Length; i++)
                     {
-                        try { streamFiles[i]?.stream?.Dispose(); } catch { }
+                        try { streamFiles[i]?.stream?.Dispose(); }
+                        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                        {
+                        }
                     }
                 }
             }
@@ -2204,17 +2769,18 @@ namespace AssetStudio.Avalonia.Services
                             var info = new FileInfo(file);
                             if (info.Exists && info.LastWriteTimeUtc < cutoffUtc)
                             {
-                                info.Delete();
+                                MediaTempFiles.TryDeleteNow(file);
                             }
                         }
-                        catch (Exception ex)
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
                         {
                             Logger.Warning($"Failed to clean up stale video preview temp file: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         }
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
                 {
+                    Logger.Warning($"Failed to enumerate stale video preview temp files: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             });
         }

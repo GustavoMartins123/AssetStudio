@@ -71,6 +71,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private double _progressPermille;
         private int _volume = DefaultVolume;
         private int _effectiveVolume = DefaultVolume;
+        private long _lastFormattedPositionCs;
+        private long _lastFormattedDurationCs;
+        private bool _lastRangeWasEmpty = true;
 
         public MediaPlaybackViewModel(Action<Action>? dispatchToUi = null)
         {
@@ -558,7 +561,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 ApplyPosition(seconds);
-                RecomputeDerived();
+                RecomputeTimelineDerived();
             });
         }
 
@@ -572,9 +575,18 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                DurationSeconds = SanitizeSeconds(durationSeconds);
+                var sanitizedDuration = SanitizeSeconds(durationSeconds);
+                var durationPresenceChanged = (_durationSeconds > 0) != (sanitizedDuration > 0);
+                DurationSeconds = sanitizedDuration;
                 ApplyPosition(seconds);
-                RecomputeDerived();
+                if (durationPresenceChanged)
+                {
+                    RecomputeDerived();
+                }
+                else
+                {
+                    RecomputeTimelineDerived();
+                }
             });
         }
 
@@ -766,19 +778,45 @@ namespace AssetStudio.Avalonia.ViewModels
                 _ => _isReady && hasMedia ? "Ready" : "Stopped"
             };
 
-            var positionMs = ToMilliseconds(_positionSeconds);
-            var durationMs = ToMilliseconds(_durationSeconds);
-            FormattedPosition = FormatTime(positionMs);
-            FormattedDuration = FormatTime(durationMs);
-            FormattedTimeRange = positionMs == 0 && (durationMs == 0 || (state == MediaPlaybackState.Stopped && !_isReady))
-                ? EmptyTimeRange
-                : FormatTimeRange(positionMs, durationMs);
-            ProgressPermille = _durationSeconds > 0
-                ? Math.Clamp(_positionSeconds * 1000.0 / _durationSeconds, 0, 1000)
-                : 0;
+            RecomputeTimelineDerived();
 
             Volume = kind == ActiveMediaKind.Video ? _videoVolume : _audioVolume;
             EffectiveVolume = _isMuted ? 0 : _volume;
+        }
+
+        private void RecomputeTimelineDerived()
+        {
+            var positionMs = ToMilliseconds(_positionSeconds);
+            var durationMs = ToMilliseconds(_durationSeconds);
+            var positionCs = positionMs / 10;
+            var durationCs = durationMs / 10;
+            var isEmptyRange = positionMs == 0 && (durationMs == 0 || (_playbackState == MediaPlaybackState.Stopped && !_isReady));
+
+            var positionChanged = positionCs != _lastFormattedPositionCs;
+            var durationChanged = durationCs != _lastFormattedDurationCs;
+            if (positionChanged)
+            {
+                _lastFormattedPositionCs = positionCs;
+                FormattedPosition = FormatTime(positionMs);
+            }
+
+            if (durationChanged)
+            {
+                _lastFormattedDurationCs = durationCs;
+                FormattedDuration = FormatTime(durationMs);
+            }
+
+            if (positionChanged || durationChanged || isEmptyRange != _lastRangeWasEmpty)
+            {
+                _lastRangeWasEmpty = isEmptyRange;
+                FormattedTimeRange = isEmptyRange
+                    ? EmptyTimeRange
+                    : _formattedPosition + " / " + _formattedDuration;
+            }
+
+            ProgressPermille = _durationSeconds > 0
+                ? Math.Clamp(_positionSeconds * 1000.0 / _durationSeconds, 0, 1000)
+                : 0;
         }
 
         private void Dispatch(Action action)

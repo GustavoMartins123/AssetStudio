@@ -1,8 +1,8 @@
 #nullable enable
 using System;
-using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -11,16 +11,34 @@ using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Preview.Pipeline;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Modding;
+using AssetStudio.Multimedia;
 
 namespace AssetStudio.Avalonia.Services.Preview.Providers
 {
     public sealed class AudioPreviewPayload : IDisposable
     {
+        private AudioPreviewSource? _decodedSource;
+        private float[] _waveformPeaks = Array.Empty<float>();
+        private MultiresolutionWaveform? _multiresolutionWaveform;
         private int _disposed;
 
         public AudioClip? AudioClip { get; init; }
-        public AudioPreviewSource? DecodedSource { get; init; }
-        public float[] WaveformPeaks { get; init; } = Array.Empty<float>();
+        public AudioPreviewSource? DecodedSource
+        {
+            get => Volatile.Read(ref _decodedSource);
+            init => _decodedSource = value;
+        }
+        public float[] WaveformPeaks
+        {
+            get => Volatile.Read(ref _waveformPeaks);
+            init => _waveformPeaks = value ?? Array.Empty<float>();
+        }
+        public MultiresolutionWaveform? MultiresolutionWaveform
+        {
+            get => Volatile.Read(ref _multiresolutionWaveform);
+            init => _multiresolutionWaveform = value;
+        }
         public string CompressionLabel { get; init; } = string.Empty;
         public int Channels { get; init; }
         public int SampleRate { get; init; }
@@ -32,7 +50,19 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
 
         public void Dispose()
         {
-            Interlocked.Exchange(ref _disposed, 1);
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            var source = Interlocked.Exchange(ref _decodedSource, null);
+            if (source is { OwnsExistingFilePath: true, ExistingFilePath.Length: > 0 })
+            {
+                MediaTempFiles.TryDeleteImmediatelyOrSchedule(source.ExistingFilePath);
+            }
+
+            Interlocked.Exchange(ref _waveformPeaks, Array.Empty<float>());
+            Interlocked.Exchange(ref _multiresolutionWaveform, null);
         }
     }
 
@@ -256,6 +286,36 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 pinnedSourceFiles: new List<string>(pinned)));
         }
 
+        private sealed class OwnedAudioPreviewSourceLease : IDisposable
+        {
+            private string? _ownedFilePath;
+            private int _disposed;
+
+            public OwnedAudioPreviewSourceLease(string ownedFilePath)
+            {
+                _ownedFilePath = ownedFilePath;
+            }
+
+            public void TransferOwnership()
+            {
+                Interlocked.Exchange(ref _ownedFilePath, null);
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                {
+                    return;
+                }
+
+                var path = Interlocked.Exchange(ref _ownedFilePath, null);
+                if (!string.IsNullOrEmpty(path))
+                {
+                    MediaTempFiles.TryDeleteImmediatelyOrSchedule(path);
+                }
+            }
+        }
+
         public ValueTask<PreviewDecodedPayload> DecodeAsync(
             PreviewPipelineContext context,
             PreviewDependencyBundle dependencies,
@@ -264,6 +324,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             cancellationToken.ThrowIfCancellationRequested();
             var clip = context.Request.AssetObject as AudioClip ?? context.CapabilityContext.AssetObject as AudioClip;
             AudioPreviewSource? decodedSource = null;
+            MultiresolutionWaveform? multiresolutionWaveform = null;
             string? warning = null;
 
             bool metadataOnly = context.Request.Options != null
@@ -279,11 +340,43 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     try
                     {
                         bool isLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
-                        decodedSource = AudioPreviewPreparer.PrepareAudioClip(
-                            clip,
-                            isLinux: isLinux,
-                            preferTranscode: false,
-                            cancellationToken: cancellationToken);
+                        if (UnityAudioDecoder.TryOpenPcmStream(clip, out var pcmStream, out _, downmixToStereo: false)
+                            && pcmStream != null)
+                        {
+                            long streamDurationMs;
+                            using (pcmStream)
+                            {
+                                multiresolutionWaveform = MultiresolutionWaveformBuilder.BuildFromPcmStream(
+                                    pcmStream,
+                                    cancellationToken: cancellationToken);
+                                streamDurationMs = pcmStream.TotalFrames > 0 && pcmStream.SampleRate > 0
+                                    ? (long)Math.Round(pcmStream.TotalFrames * 1000.0 / pcmStream.SampleRate)
+                                    : (clip.m_Length > 0 ? (long)Math.Round(clip.m_Length * 1000.0) : 0L);
+                            }
+
+                            decodedSource = new AudioPreviewSource(
+                                Array.Empty<byte>(),
+                                ".wav",
+                                streamDurationMs,
+                                AudioPreviewPreparer.FormatStreamSourceDescription(clip))
+                            {
+                                OpenPcmStream = () => UnityAudioDecoder.TryOpenPcmStream(clip, out var s, out _, downmixToStereo: false)
+                                    ? s
+                                    : null,
+                                PreferStreaming = true
+                            };
+                        }
+                        else
+                        {
+                            decodedSource = AudioPreviewPreparer.PrepareAudioClipForPlayback(
+                                clip,
+                                isLinux: isLinux,
+                                preferTranscode: false,
+                                cancellationToken: cancellationToken,
+                                tempDirectory: null,
+                                transcoder: null,
+                                allowStreaming: false);
+                        }
                     }
                     catch (OperationCanceledException)
                     {
@@ -301,10 +394,15 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             }
 
             long managedBytes = decodedSource?.Data.LongLength ?? 0L;
+            var sourceLease = decodedSource is { OwnsExistingFilePath: true, ExistingFilePath.Length: > 0 }
+                ? new OwnedAudioPreviewSourceLease(decodedSource.ExistingFilePath)
+                : null;
             var metadata = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["AudioClip"] = clip,
                 ["DecodedSource"] = decodedSource,
+                ["DecodedSourceLease"] = sourceLease,
+                ["MultiresolutionWaveform"] = multiresolutionWaveform,
                 ["Warning"] = warning,
                 ["DeferredToHost"] = deferToInteractiveHost
             };
@@ -315,12 +413,12 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
 
             return ValueTask.FromResult(new PreviewDecodedPayload(
                 providerId: DefaultProviderId,
-                data: decodedSource,
+                data: sourceLease ?? (object?)decodedSource,
                 formatName: clip != null ? AudioPreviewPreparer.FormatAudioClipCompressionInfo(clip) : "AudioClip",
                 sourceKind: sourceKind,
                 estimatedMemory: new PreviewMemorySnapshot(managedBytes, 0, 0, 0, 0, 0),
                 metadata: metadata,
-                ownsData: false));
+                ownsData: sourceLease != null));
         }
 
         public ValueTask<PreviewPreparedData> PrepareDataAsync(
@@ -331,24 +429,48 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             cancellationToken.ThrowIfCancellationRequested();
             var clip = decoded.Metadata.TryGetValue("AudioClip", out var rawClip) ? rawClip as AudioClip : null;
             var source = decoded.Metadata.TryGetValue("DecodedSource", out var rawSrc) ? rawSrc as AudioPreviewSource : null;
+            var sourceLease = decoded.Metadata.TryGetValue("DecodedSourceLease", out var rawLease)
+                ? rawLease as OwnedAudioPreviewSourceLease
+                : null;
+            var multiresolutionWaveform = decoded.Metadata.TryGetValue("MultiresolutionWaveform", out var rawWf)
+                ? rawWf as MultiresolutionWaveform
+                : null;
             var warning = decoded.Metadata.TryGetValue("Warning", out var rawWarn) ? rawWarn as string : null;
             bool deferredToHost = decoded.Metadata.TryGetValue("DeferredToHost", out var rawDeferred) && rawDeferred is true;
+
+            if (multiresolutionWaveform == null && source != null)
+            {
+                try
+                {
+                    multiresolutionWaveform = BuildWaveformFromSource(source, cancellationToken);
+                }
+                catch
+                {
+                    if (source is { OwnsExistingFilePath: true, ExistingFilePath.Length: > 0 })
+                    {
+                        MediaTempFiles.TryDeleteImmediatelyOrSchedule(source.ExistingFilePath);
+                    }
+                    throw;
+                }
+            }
 
             string compressionLabel = clip != null
                 ? AudioPreviewPreparer.FormatAudioClipCompressionInfo(clip)
                 : "Compression format: Unknown";
-            int channels = clip?.m_Channels ?? 0;
-            int sampleRate = clip?.m_Frequency ?? 0;
+            int channels = clip?.m_Channels > 0 ? clip.m_Channels : (multiresolutionWaveform?.Channels ?? 0);
+            int sampleRate = clip?.m_Frequency > 0 ? clip.m_Frequency : (multiresolutionWaveform?.SampleRate ?? 0);
             int bitsPerSample = clip?.m_BitsPerSample ?? 0;
             double durationSeconds = source is { DurationMs: > 0 }
                 ? source.DurationMs / 1000.0
-                : Math.Max(0.0, clip?.m_Length ?? 0.0);
+                : (multiresolutionWaveform is { TotalFrames: > 0, SampleRate: > 0 }
+                    ? multiresolutionWaveform.TotalFrames / (double)multiresolutionWaveform.SampleRate
+                    : Math.Max(0.0, clip?.m_Length ?? 0.0));
             long rawByteSize = clip != null
                 ? (clip.m_Size > 0 ? clip.m_Size : (clip.m_AudioData?.LongSize ?? 0L))
                 : (source?.Data.LongLength ?? 0L);
 
-            float[] waveformPeaks = source != null && string.Equals(source.Extension, ".wav", StringComparison.OrdinalIgnoreCase)
-                ? ExtractPcmWavWaveformPeaks(source.Data, WaveformBarCount, cancellationToken)
+            float[] waveformPeaks = multiresolutionWaveform != null
+                ? multiresolutionWaveform.ExtractPeakEnvelope(WaveformBarCount)
                 : Array.Empty<float>();
 
             var summary = BuildAudioMetadataSummary(
@@ -362,11 +484,17 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 source,
                 warning);
 
+            bool hasSourceMedia = source != null
+                && (source.Data.Length > 0
+                    || source.OpenPcmStream != null
+                    || (!string.IsNullOrWhiteSpace(source.ExistingFilePath) && File.Exists(source.ExistingFilePath)));
+
             var payload = new AudioPreviewPayload
             {
                 AudioClip = clip,
                 DecodedSource = source,
                 WaveformPeaks = waveformPeaks,
+                MultiresolutionWaveform = multiresolutionWaveform,
                 CompressionLabel = compressionLabel,
                 Channels = channels,
                 SampleRate = sampleRate,
@@ -374,8 +502,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 DurationSeconds = durationSeconds,
                 RawByteSize = rawByteSize,
                 MetadataSummary = summary,
-                HasPlayableAudio = deferredToHost ? rawByteSize > 0 : (source != null && source.Data.Length > 0)
+                HasPlayableAudio = deferredToHost ? rawByteSize > 0 : hasSourceMedia
             };
+            sourceLease?.TransferOwnership();
 
             var diagnostics = new List<PreviewDiagnostic>();
             if (!string.IsNullOrWhiteSpace(warning))
@@ -534,90 +663,59 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             return false;
         }
 
-        private static float[] ExtractPcmWavWaveformPeaks(byte[] wavData, int barCount, CancellationToken cancellationToken)
+        private static MultiresolutionWaveform? BuildWaveformFromSource(
+            AudioPreviewSource source,
+            CancellationToken cancellationToken)
         {
-            if (wavData == null || wavData.Length < 44 || barCount <= 0)
+            if (source.OpenPcmStream != null)
             {
-                return Array.Empty<float>();
-            }
-
-            if (wavData[0] != (byte)'R' || wavData[1] != (byte)'I' || wavData[2] != (byte)'F' || wavData[3] != (byte)'F')
-            {
-                return Array.Empty<float>();
-            }
-
-            int pos = 12;
-            ushort audioFormat = 0;
-            ushort bitsPerSample = 0;
-            int dataOffset = -1;
-            int dataSize = 0;
-
-            while (pos + 8 <= wavData.Length)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                uint chunkId = BinaryPrimitives.ReadUInt32LittleEndian(wavData.AsSpan(pos, 4));
-                int chunkSize = BinaryPrimitives.ReadInt32LittleEndian(wavData.AsSpan(pos + 4, 4));
-                pos += 8;
-                if (chunkSize < 0 || pos + chunkSize > wavData.Length)
+                using var pcmStream = source.OpenPcmStream();
+                if (pcmStream != null)
                 {
-                    break;
+                    return MultiresolutionWaveformBuilder.BuildFromPcmStream(
+                        pcmStream,
+                        cancellationToken: cancellationToken);
                 }
-
-                if (chunkId == 0x20746D66 && chunkSize >= 16)
-                {
-                    audioFormat = BinaryPrimitives.ReadUInt16LittleEndian(wavData.AsSpan(pos, 2));
-                    bitsPerSample = BinaryPrimitives.ReadUInt16LittleEndian(wavData.AsSpan(pos + 14, 2));
-                }
-                else if (chunkId == 0x61746164)
-                {
-                    dataOffset = pos;
-                    dataSize = chunkSize;
-                    break;
-                }
-
-                pos += chunkSize + (chunkSize & 1);
             }
 
-            if (dataOffset < 0 || dataSize <= 0 || audioFormat != 1 || (bitsPerSample != 16 && bitsPerSample != 8))
+            if (!string.IsNullOrWhiteSpace(source.ExistingFilePath) && File.Exists(source.ExistingFilePath))
             {
-                return Array.Empty<float>();
-            }
-
-            int bytesPerSample = bitsPerSample / 8;
-            int totalSamples = dataSize / bytesPerSample;
-            if (totalSamples <= 0)
-            {
-                return Array.Empty<float>();
-            }
-
-            int effectiveBars = Math.Min(barCount, totalSamples);
-            var peaks = new float[effectiveBars];
-            double samplesPerBar = (double)totalSamples / effectiveBars;
-
-            for (int b = 0; b < effectiveBars; b++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                int startSample = (int)(b * samplesPerBar);
-                int endSample = Math.Min(totalSamples, (int)((b + 1) * samplesPerBar));
-                int step = Math.Max(1, (endSample - startSample) / 64);
-                float maxAmp = 0f;
-
-                for (int s = startSample; s < endSample; s += step)
+                if (WavPcmStream.TryOpenFile(source.ExistingFilePath, out var wavStream, out _) && wavStream != null)
                 {
-                    int bytePos = dataOffset + s * bytesPerSample;
-                    float amp = bitsPerSample == 16
-                        ? MathF.Abs(BinaryPrimitives.ReadInt16LittleEndian(wavData.AsSpan(bytePos, 2)) / 32768f)
-                        : MathF.Abs((wavData[bytePos] - 128) / 128f);
-                    if (amp > maxAmp)
+                    using (wavStream)
                     {
-                        maxAmp = amp;
+                        return MultiresolutionWaveformBuilder.BuildFromPcmStream(
+                            wavStream,
+                            cancellationToken: cancellationToken);
                     }
                 }
 
-                peaks[b] = Math.Clamp(maxAmp, 0f, 1f);
+                if (FFmpegAudioTranscoder.TryOpenPcmStream(source.ExistingFilePath, out var ffStream, out _) && ffStream != null)
+                {
+                    using (ffStream)
+                    {
+                        return MultiresolutionWaveformBuilder.BuildFromPcmStream(
+                            ffStream,
+                            cancellationToken: cancellationToken);
+                    }
+                }
             }
 
-            return peaks;
+            if (source.Data.Length > 0 && string.Equals(source.Extension, ".wav", StringComparison.OrdinalIgnoreCase))
+            {
+                using var ms = new MemoryStream(source.Data, writable: false);
+                if (WavPcmStream.TryOpen(ms, leaveOpen: true, out var wavStream, out _) && wavStream != null)
+                {
+                    using (wavStream)
+                    {
+                        return MultiresolutionWaveformBuilder.BuildFromPcmStream(
+                            wavStream,
+                            cancellationToken: cancellationToken);
+                    }
+                }
+            }
+
+            return null;
         }
 
         private static string BuildAudioMetadataSummary(

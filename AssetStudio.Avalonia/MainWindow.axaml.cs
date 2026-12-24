@@ -667,13 +667,12 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
 
         try
         {
-            _audioMediaPlayer = CreateAudioMediaPlayer();
             _audioTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(AudioTimerIntervalMs) };
             _audioTimer.Tick += AudioTimer_Tick;
         }
         catch (Exception ex)
         {
-            logger.Log(LoggerEvent.Error, $"Failed to initialize FFmpeg audio player: {ex.Message}");
+            logger.Log(LoggerEvent.Error, $"Failed to initialize audio timer: {ex.Message}");
         }
 
         useGpuTexturePreview = appLifecycle.DetectGpuTexturePreviewSupport((evt, msg) => logger.Log(evt, msg));
@@ -2145,7 +2144,14 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     {
         if (resumePlayback && _audioPlaybackService is { HasActiveBackend: true } && MediaPlayback.IsAudioActive)
         {
-            _ = ExecuteAudioPlayAsync();
+            if (MediaPlayback.IsPaused)
+            {
+                ExecuteAudioPause();
+            }
+            else
+            {
+                _ = ExecuteAudioPlayAsync();
+            }
         }
     }
 

@@ -18,6 +18,8 @@ using AssetStudio.ExternalMiddleware.Criware;
 using AssetStudio.ExternalMiddleware.Fmod;
 using AssetStudio.ExternalMiddleware.Video;
 using AssetStudio.ExternalMiddleware.Wwise;
+using AssetStudio.Modding;
+using AssetStudio.Multimedia;
 
 namespace AssetStudio.Avalonia.Services.Preview.Providers
 {
@@ -98,12 +100,15 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
         public string? PlayableVideoFilePath { get; init; }
         public bool HasExternalPlayableAudio { get; init; }
         public bool HasExternalPlayableVideo { get; init; }
+        public Func<IAudioPcmStream?>? OpenPcmStream { get; init; }
+        public bool PreferStreaming { get; init; }
         public IReadOnlyList<ExternalStreamDescriptor> DecodableStreams { get; init; } = Array.Empty<ExternalStreamDescriptor>();
         public int SelectedStreamIndex { get; init; } = -1;
         public string? SelectedStreamId { get; init; }
         internal string? InspectFilePath { get; init; }
         public bool HasPlayableAudio =>
-            (PlayableAudioLease != null && !PlayableAudioLease.IsDisposed && PlayableAudioLease.Length > 0)
+            (OpenPcmStream != null && PreferStreaming)
+            || (PlayableAudioLease != null && !PlayableAudioLease.IsDisposed && PlayableAudioLease.Length > 0)
             || (HasExternalPlayableAudio && !string.IsNullOrWhiteSpace(PlayableAudioFilePath ?? ExternalFilePath));
         public bool HasPlayableVideo =>
             (PlayableVideoLease != null && !PlayableVideoLease.IsDisposed && PlayableVideoLease.Length > 0)
@@ -371,6 +376,14 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             PreviewDependencyBundle dependencies,
             CancellationToken cancellationToken)
         {
+            return new ValueTask<PreviewDecodedPayload>(
+                Task.Run(() => DecodeCore(context, cancellationToken), cancellationToken));
+        }
+
+        private PreviewDecodedPayload DecodeCore(
+            PreviewPipelineContext context,
+            CancellationToken cancellationToken)
+        {
             cancellationToken.ThrowIfCancellationRequested();
 
             string? externalPath = !string.IsNullOrWhiteSpace(context.CapabilityContext.ExternalSourcePath)
@@ -390,7 +403,6 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
 
             try
             {
-                // Bink Video (.bik / .bk2)
                 if (IsBinkCandidate(inMemoryBytes, externalPath, ext))
                 {
                     var binkPayload = DecodeBinkVideo(
@@ -400,10 +412,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                         externalPath,
                         ext,
                         previewDiagnostics);
-                    return ValueTask.FromResult(WrapDecodedPayload(binkPayload, previewDiagnostics));
+                    return WrapDecodedPayload(binkPayload, previewDiagnostics);
                 }
 
-                // CRIWARE ADX standalone stream
                 if (IsAdxCandidate(inMemoryBytes, externalPath, ext))
                 {
                     var adxPayload = DecodeCriAdx(
@@ -413,10 +424,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                         previewDiagnostics,
                         additionalDisposables,
                         cancellationToken);
-                    return ValueTask.FromResult(WrapDecodedPayload(adxPayload, previewDiagnostics));
+                    return WrapDecodedPayload(adxPayload, previewDiagnostics);
                 }
 
-                // Spine 2D (.skel binary or JSON) and DragonBones JSON
                 if (TryDecodeSpineOrDragonBones(
                         displayName,
                         nameHint,
@@ -427,10 +437,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                         out var f2dPayload)
                     && f2dPayload != null)
                 {
-                    return ValueTask.FromResult(WrapDecodedPayload(f2dPayload, previewDiagnostics));
+                    return WrapDecodedPayload(f2dPayload, previewDiagnostics);
                 }
 
-                // ExternalMiddlewareRegistry modules (CRIWARE, Wwise, FMOD, External Video, Auxiliary)
                 var middlewarePayload = DecodeViaMiddlewareRegistry(
                     displayName,
                     nameHint,
@@ -442,7 +451,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     additionalDisposables,
                     cancellationToken);
 
-                return ValueTask.FromResult(WrapDecodedPayload(middlewarePayload, previewDiagnostics));
+                return WrapDecodedPayload(middlewarePayload, previewDiagnostics);
             }
             catch
             {
@@ -609,68 +618,80 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             }
 
             var targetStream = decodableStreams[targetIndex];
-            var diagnostics = new List<PreviewDiagnostic>();
-            var decodedAudio = DecodeSelectedMiddlewareStream(
-                resource,
-                targetStream,
-                inspectFilePath,
-                diagnostics,
-                cancellationToken);
-
             string displayName = !string.IsNullOrWhiteSpace(context.Request.Identity.DisplayName)
                 ? context.Request.Identity.DisplayName
                 : basePayload.FormatDisplayName;
 
-            string inspectionText = FormatMiddlewareInspectionReport(
-                displayName,
-                basePayload.ModuleId,
-                basePayload.FormatId,
-                basePayload.FormatDisplayName,
-                basePayload.ResourceKind,
-                detection: null,
-                resource: resource,
-                binaryDetection: basePayload.BinaryDetection,
-                hasPlayableAudio: decodedAudio.AudioLease != null,
-                hasPlayableVideo: basePayload.HasPlayableVideo,
-                sampleRate: decodedAudio.SampleRate,
-                channels: decodedAudio.Channels,
-                bitsPerSample: decodedAudio.BitsPerSample,
-                durationSeconds: decodedAudio.DurationSeconds,
-                payloadBytes: resource.FileSizeBytes,
-                selectedStream: targetStream,
-                selectedStreamIndex: targetIndex,
-                decodableStreamCount: decodableStreams.Count);
-
-            var nextPayload = new ExternalMiddlewarePreviewPayload(
-                moduleId: basePayload.ModuleId,
-                formatId: basePayload.FormatId,
-                formatDisplayName: basePayload.FormatDisplayName,
-                resourceKind: basePayload.ResourceKind,
-                resource: resource,
-                format2DSummary: basePayload.Format2DSummary,
-                binaryDetection: basePayload.BinaryDetection,
-                playableAudioLease: decodedAudio.AudioLease,
-                playableVideoLease: null,
-                playableMediaExtension: decodedAudio.MediaExtension ?? basePayload.PlayableMediaExtension,
-                sampleRate: decodedAudio.SampleRate,
-                channels: decodedAudio.Channels,
-                bitsPerSample: decodedAudio.BitsPerSample,
-                durationSeconds: decodedAudio.DurationSeconds,
-                isEncrypted: basePayload.IsEncrypted,
-                protectionStatus: basePayload.ProtectionStatus,
-                formattedInspectionText: inspectionText)
+            var updateResult = await Task.Run(() =>
             {
-                ExternalFilePath = basePayload.ExternalFilePath,
-                PlayableVideoFilePath = basePayload.PlayableVideoFilePath,
-                HasExternalPlayableVideo = basePayload.HasExternalPlayableVideo,
-                DecodableStreams = decodableStreams,
-                SelectedStreamIndex = targetIndex,
-                SelectedStreamId = targetStream.Id,
-                InspectFilePath = inspectFilePath
-            };
+                var diagnostics = new List<PreviewDiagnostic>();
+                var decodedAudio = DecodeSelectedMiddlewareStream(
+                    resource,
+                    targetStream,
+                    inspectFilePath,
+                    diagnostics,
+                    cancellationToken);
 
-            long managedBytes = Encoding.UTF8.GetByteCount(inspectionText) + (decodedAudio.AudioLease?.Length ?? 0);
-            var memory = new PreviewMemorySnapshot(managedBytes, 0, 0, 0, 0, 0);
+                bool hasPlayableAudio = decodedAudio.AudioLease != null
+                    || (decodedAudio.OpenPcmStream != null && decodedAudio.PreferStreaming);
+
+                string inspectionText = FormatMiddlewareInspectionReport(
+                    displayName,
+                    basePayload.ModuleId,
+                    basePayload.FormatId,
+                    basePayload.FormatDisplayName,
+                    basePayload.ResourceKind,
+                    detection: null,
+                    resource: resource,
+                    binaryDetection: basePayload.BinaryDetection,
+                    hasPlayableAudio: hasPlayableAudio,
+                    hasPlayableVideo: basePayload.HasPlayableVideo,
+                    sampleRate: decodedAudio.SampleRate,
+                    channels: decodedAudio.Channels,
+                    bitsPerSample: decodedAudio.BitsPerSample,
+                    durationSeconds: decodedAudio.DurationSeconds,
+                    payloadBytes: resource.FileSizeBytes,
+                    selectedStream: targetStream,
+                    selectedStreamIndex: targetIndex,
+                    decodableStreamCount: decodableStreams.Count);
+
+                var nextPayload = new ExternalMiddlewarePreviewPayload(
+                    moduleId: basePayload.ModuleId,
+                    formatId: basePayload.FormatId,
+                    formatDisplayName: basePayload.FormatDisplayName,
+                    resourceKind: basePayload.ResourceKind,
+                    resource: resource,
+                    format2DSummary: basePayload.Format2DSummary,
+                    binaryDetection: basePayload.BinaryDetection,
+                    playableAudioLease: decodedAudio.AudioLease,
+                    playableVideoLease: null,
+                    playableMediaExtension: decodedAudio.MediaExtension ?? basePayload.PlayableMediaExtension,
+                    sampleRate: decodedAudio.SampleRate,
+                    channels: decodedAudio.Channels,
+                    bitsPerSample: decodedAudio.BitsPerSample,
+                    durationSeconds: decodedAudio.DurationSeconds,
+                    isEncrypted: basePayload.IsEncrypted,
+                    protectionStatus: basePayload.ProtectionStatus,
+                    formattedInspectionText: inspectionText)
+                {
+                    ExternalFilePath = basePayload.ExternalFilePath,
+                    PlayableVideoFilePath = basePayload.PlayableVideoFilePath,
+                    HasExternalPlayableVideo = basePayload.HasExternalPlayableVideo,
+                    OpenPcmStream = decodedAudio.OpenPcmStream,
+                    PreferStreaming = decodedAudio.PreferStreaming,
+                    DecodableStreams = decodableStreams,
+                    SelectedStreamIndex = targetIndex,
+                    SelectedStreamId = targetStream.Id,
+                    InspectFilePath = inspectFilePath
+                };
+
+                long managedBytes = Encoding.UTF8.GetByteCount(inspectionText) + (decodedAudio.AudioLease?.Length ?? 0);
+                return (Payload: nextPayload, Diagnostics: diagnostics, Memory: new PreviewMemorySnapshot(managedBytes, 0, 0, 0, 0, 0));
+            }, cancellationToken).ConfigureAwait(false);
+
+            var nextPayload = updateResult.Payload;
+            var diagnostics = updateResult.Diagnostics;
+            var memory = updateResult.Memory;
             var prepared = new PreviewPreparedData(
                 providerId: Descriptor.ProviderId,
                 surfaceKind: PreviewSurfaceKind.ExternalMiddleware,
@@ -838,6 +859,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             ExternalProtectionStatus protection = resource?.ProtectionStatus ?? ExternalProtectionStatus.None;
 
             OwnedBufferLease? playableAudioLease = null;
+            Func<IAudioPcmStream?>? openPcmStream = null;
+            bool preferStreaming = false;
             OwnedBufferLease? playableVideoLease = null;
             string? playableVideoFilePath = null;
             bool hasExternalPlayableVideo = false;
@@ -859,7 +882,6 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 ? decodableStreams[selectedStreamIndex]
                 : null;
 
-            // Decode the selected decodable stream without artificial duration/size caps.
             if (resource != null && selectedStream != null && !string.IsNullOrWhiteSpace(inspectFilePath) && File.Exists(inspectFilePath))
             {
                 var decodedAudio = DecodeSelectedMiddlewareStream(
@@ -869,6 +891,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     diagnostics,
                     cancellationToken);
                 playableAudioLease = decodedAudio.AudioLease;
+                openPcmStream = decodedAudio.OpenPcmStream;
+                preferStreaming = decodedAudio.PreferStreaming;
                 playableMediaExt = decodedAudio.MediaExtension;
                 sampleRate = decodedAudio.SampleRate;
                 channels = decodedAudio.Channels;
@@ -924,7 +948,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 detection,
                 resource,
                 binaryDetection,
-                playableAudioLease != null,
+                playableAudioLease != null || (openPcmStream != null && preferStreaming),
                 playableVideoLease != null || hasExternalPlayableVideo,
                 sampleRate,
                 channels,
@@ -958,6 +982,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 ExternalFilePath = externalPath,
                 PlayableVideoFilePath = playableVideoFilePath,
                 HasExternalPlayableVideo = hasExternalPlayableVideo,
+                OpenPcmStream = openPcmStream,
+                PreferStreaming = preferStreaming,
                 DecodableStreams = decodableStreams,
                 SelectedStreamIndex = selectedStreamIndex,
                 SelectedStreamId = selectedStream?.Id,
@@ -967,6 +993,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
 
         private readonly record struct DecodedMiddlewareStreamAudio(
             OwnedBufferLease? AudioLease,
+            Func<IAudioPcmStream?>? OpenPcmStream,
+            bool PreferStreaming,
             string? MediaExtension,
             int SampleRate,
             int Channels,
@@ -980,10 +1008,73 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             List<PreviewDiagnostic> diagnostics,
             CancellationToken cancellationToken)
         {
+            if (!string.Equals(resource.FormatId, ExternalVideoModule.CriUsmFormatId, StringComparison.OrdinalIgnoreCase)
+                && _middlewareRegistry.GetModule(resource.ModuleId)?.AudioDecoder is IExternalStreamingAudioDecoder streamingDecoder)
+            {
+                var decodeOptions = new ExternalDecodeOptions
+                {
+                    Limits = ExternalResourceLimits.Default
+                };
+                var input = ExternalDiscoveryInput.FromFile(inspectFilePath);
+                if (streamingDecoder.TryOpenPcmStream(
+                        input,
+                        stream,
+                        decodeOptions,
+                        out var probeStream,
+                        out var streamDiagnostics,
+                        out _,
+                        cancellationToken)
+                    && probeStream != null)
+                {
+                    AppendExternalDiagnostics(streamDiagnostics, "Decoding", diagnostics);
+                    int sampleRate;
+                    int channels;
+                    double durationSeconds;
+                    using (probeStream)
+                    {
+                        sampleRate = probeStream.SampleRate > 0 ? probeStream.SampleRate : stream.SampleRate;
+                        channels = probeStream.Channels > 0 ? probeStream.Channels : stream.Channels;
+                        durationSeconds = probeStream.TotalFrames > 0 && probeStream.SampleRate > 0
+                            ? probeStream.TotalFrames / (double)probeStream.SampleRate
+                            : stream.DurationSeconds;
+                    }
+
+                    int bitsPerSample = stream.BitsPerSample > 0 ? stream.BitsPerSample : 16;
+                    Func<IAudioPcmStream?> openPcmStream = () =>
+                    {
+                        if (!File.Exists(inspectFilePath))
+                        {
+                            return null;
+                        }
+
+                        var streamInput = ExternalDiscoveryInput.FromFile(inspectFilePath);
+                        return streamingDecoder.TryOpenPcmStream(
+                            streamInput,
+                            stream,
+                            decodeOptions,
+                            out var opened,
+                            out _,
+                            out _)
+                            ? opened
+                            : null;
+                    };
+
+                    return new DecodedMiddlewareStreamAudio(
+                        AudioLease: null,
+                        OpenPcmStream: openPcmStream,
+                        PreferStreaming: true,
+                        MediaExtension: ".wav",
+                        SampleRate: sampleRate,
+                        Channels: channels,
+                        BitsPerSample: bitsPerSample,
+                        DurationSeconds: durationSeconds);
+                }
+
+                AppendExternalDiagnostics(streamDiagnostics, "Decoding", diagnostics);
+            }
+
             var previewOptions = new ExternalPreviewOptions
             {
-                MaxDurationSeconds = double.MaxValue,
-                MaxPreviewBytes = int.MaxValue,
                 Limits = ExternalResourceLimits.Default
             };
 
@@ -1019,6 +1110,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                         : audioPreview.PreviewDurationSeconds;
                     return new DecodedMiddlewareStreamAudio(
                         audioLease,
+                        OpenPcmStream: null,
+                        PreferStreaming: false,
                         mediaExt,
                         audioPreview.SampleRate,
                         audioPreview.Channels,
@@ -1934,8 +2027,16 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             public static StagedTempFileLease Create(byte[] bytes, string extension)
             {
                 string path = BuildTempPath(extension);
-                File.WriteAllBytes(path, bytes);
-                return new StagedTempFileLease(path);
+                try
+                {
+                    File.WriteAllBytes(path, bytes);
+                    return new StagedTempFileLease(path);
+                }
+                catch
+                {
+                    MediaTempFiles.TryDeleteImmediatelyOrSchedule(path);
+                    throw;
+                }
             }
 
             public static StagedTempFileLease CreateEmpty(string extension)
@@ -1948,8 +2049,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 string safeExt = string.IsNullOrWhiteSpace(extension)
                     ? ".bin"
                     : (extension.StartsWith('.') ? extension : "." + extension);
-                string fileName = $"assetstudio-mw-{Guid.NewGuid():N}{safeExt}";
-                return Path.Combine(Path.GetTempPath(), fileName);
+                return MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio-mw-", safeExt);
             }
 
             public void Dispose()
@@ -1959,16 +2059,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     return;
                 }
 
-                try
-                {
-                    if (File.Exists(FilePath))
-                    {
-                        File.Delete(FilePath);
-                    }
-                }
-                catch
-                {
-                }
+                MediaTempFiles.TryDeleteImmediatelyOrSchedule(FilePath);
             }
         }
     }

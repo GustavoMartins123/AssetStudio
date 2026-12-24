@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -7,12 +8,15 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using Avalonia.Threading;
 using FFmpegVideoPlayer.Core;
 using Avalonia.FFmpegVideoPlayer;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Audio;
+using AssetStudio.Multimedia;
 using Logger = AssetStudio.Logger;
 
 namespace AssetStudio.Avalonia.Controls
@@ -50,14 +54,53 @@ namespace AssetStudio.Avalonia.Controls
             Play,
             Pause,
             Stop,
-            Seek
+            Seek,
+            RestartLoop
         }
 
         private readonly record struct PlayerCommand(
             PlayerCommandKind Kind,
             PlayerHandle Handle,
             long Sequence,
-            TaskCompletionSource? Completion);
+            TaskCompletionSource? Completion,
+            TaskCompletionSource<bool>? BoolCompletion = null,
+            CancellationToken CommandToken = default)
+        {
+            public PlayerCommand(
+                PlayerCommandKind kind,
+                PlayerHandle handle,
+                long sequence,
+                TaskCompletionSource? completion)
+                : this(kind, handle, sequence, completion, null, default)
+            {
+            }
+        }
+
+        private sealed class PendingFrame : IDisposable
+        {
+            private FrameEventArgs? _frame;
+
+            public PendingFrame(PlayerHandle handle, FrameEventArgs frame, double fallbackPositionMs)
+            {
+                Handle = handle;
+                _frame = frame;
+                FallbackPositionMs = fallbackPositionMs;
+            }
+
+            public PlayerHandle Handle { get; }
+            public double FallbackPositionMs { get; }
+            public FrameEventArgs? Frame => Volatile.Read(ref _frame);
+
+            public void Dispose()
+            {
+                Interlocked.Exchange(ref _frame, null)?.Dispose();
+            }
+        }
+
+        private sealed record PendingPositionUpdate(
+            PlayerHandle Handle,
+            double ReportedPositionMs,
+            bool IsPlaying);
 
         internal sealed class HandleGenerationSlot<THandle> where THandle : class
         {
@@ -230,16 +273,27 @@ namespace AssetStudio.Avalonia.Controls
         private readonly object _commandLock = new();
         private readonly Queue<PlayerCommand> _commandQueue = new();
         private readonly object _openCtsLock = new();
+        private readonly object _thumbnailPoolLock = new();
         private CancellationTokenSource? _openCts;
         private long _commandSequence;
         private int _commandPumpRunning;
         private bool _lastEnqueuedWasSeek;
         private PlayerHandle? _lastEnqueuedSeekHandle;
         private VideoRendererSlot? _videoRendererSlot;
+        private VideoFrameBufferPool? _thumbnailPool;
+        private WriteableBitmap? _thumbnailBitmap;
+        private Image? _thumbnailImage;
+        private PendingFrame? _pendingFrame;
+        private int _frameDispatchPending;
+        private PendingPositionUpdate? _pendingPosition;
+        private int _positionDispatchPending;
+        private int _cachedDisplayMaxWidth;
+        private int _cachedDisplayMaxHeight;
         private Border? _videoBorder;
         private string? _currentMediaPath;
         private volatile bool _hasMediaLoaded;
         private bool _isInitialized;
+        private bool _isPropertyChangedSubscribed;
         private int _previousVolume = 100;
         private int _volumeCached = 100;
         private Func<int, int, IAudioPlayer?>? _audioPlayerFactoryFunc;
@@ -453,16 +507,66 @@ namespace AssetStudio.Avalonia.Controls
             AttachedToVisualTree += OnAttachedToVisualTree;
             DetachedFromVisualTree += OnDetachedFromVisualTree;
             PropertyChanged += OnPropertyChanged;
+            _isPropertyChangedSubscribed = true;
         }
 
         private void OnAttachedToVisualTree(object? sender, VisualTreeAttachmentEventArgs e)
         {
+            if (!_isPropertyChangedSubscribed)
+            {
+                PropertyChanged += OnPropertyChanged;
+                _isPropertyChangedSubscribed = true;
+            }
             InitializePlayer();
         }
 
         private void OnDetachedFromVisualTree(object? sender, VisualTreeAttachmentEventArgs e)
         {
             Cleanup();
+        }
+
+        private VideoFrameBufferPool GetOrCreateThumbnailPool()
+        {
+            lock (_thumbnailPoolLock)
+            {
+                return _thumbnailPool ??= new VideoFrameBufferPool();
+            }
+        }
+
+        private void DisposeThumbnailPool()
+        {
+            VideoFrameBufferPool? pool;
+            lock (_thumbnailPoolLock)
+            {
+                pool = _thumbnailPool;
+                _thumbnailPool = null;
+            }
+            pool?.Dispose();
+        }
+
+        private const int DefaultUnlaidOutThumbnailWidth = 1280;
+        private const int DefaultUnlaidOutThumbnailHeight = 720;
+
+        private void CaptureDisplayPixelBounds()
+        {
+            if (!Dispatcher.UIThread.CheckAccess())
+            {
+                return;
+            }
+
+            if (Bounds.Width > 0 && Bounds.Height > 0)
+            {
+                double scaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
+                int maxW = Math.Max(1, (int)Math.Ceiling(Bounds.Width * scaling));
+                int maxH = Math.Max(1, (int)Math.Ceiling(Bounds.Height * scaling));
+                Volatile.Write(ref _cachedDisplayMaxWidth, maxW);
+                Volatile.Write(ref _cachedDisplayMaxHeight, maxH);
+            }
+            else
+            {
+                Volatile.Write(ref _cachedDisplayMaxWidth, DefaultUnlaidOutThumbnailWidth);
+                Volatile.Write(ref _cachedDisplayMaxHeight, DefaultUnlaidOutThumbnailHeight);
+            }
         }
 
         private FFmpegMediaPlayer CreateMediaPlayerInstance()
@@ -473,10 +577,7 @@ namespace AssetStudio.Avalonia.Controls
                     ch,
                     message => Logger.Warning($"Failed to initialize audio player for video: {message}")));
 
-            var mediaPlayer = new FFmpegMediaPlayer(action =>
-            {
-                Dispatcher.UIThread.Post(action);
-            }, func);
+            var mediaPlayer = new FFmpegMediaPlayer(static action => action(), func);
 
             // Disable FFmpegMediaPlayer's built-in disk JSON logger so it never allocates JSON per audio packet
             // or blocks player._lock writing multi-MB debug/player-log-*.json files.
@@ -584,6 +685,12 @@ namespace AssetStudio.Avalonia.Controls
 
         private void ClearVideoRenderer()
         {
+            if (_thumbnailImage != null)
+            {
+                _thumbnailImage.Source = null;
+            }
+            DisposeThumbnailBitmapOnUi();
+
             var slot = AcquireVideoRendererSlot();
             if (slot == null)
             {
@@ -592,12 +699,137 @@ namespace AssetStudio.Avalonia.Controls
 
             try
             {
+                if (_videoBorder != null && slot.Renderer is Control rendererControl && !ReferenceEquals(_videoBorder.Child, rendererControl))
+                {
+                    _videoBorder.Child = rendererControl;
+                }
                 slot.Renderer.Clear();
             }
             finally
             {
                 slot.Release();
             }
+        }
+
+        private void DisposeThumbnailBitmapOnUi()
+        {
+            var bitmap = Interlocked.Exchange(ref _thumbnailBitmap, null);
+            if (bitmap == null)
+            {
+                return;
+            }
+
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                bitmap.Dispose();
+            }
+            else
+            {
+                Dispatcher.UIThread.Post(bitmap.Dispose);
+            }
+        }
+
+        private void ClearThumbnailPresentation()
+        {
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                if (_thumbnailImage != null)
+                {
+                    _thumbnailImage.Source = null;
+                }
+                Interlocked.Exchange(ref _thumbnailBitmap, null)?.Dispose();
+            }
+            else
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (_thumbnailImage != null)
+                    {
+                        _thumbnailImage.Source = null;
+                    }
+                    Interlocked.Exchange(ref _thumbnailBitmap, null)?.Dispose();
+                });
+            }
+        }
+
+        private unsafe void PresentPooledThumbnailOnUi(PooledVideoFrame pooledFrame)
+        {
+            int width = pooledFrame.Width;
+            int height = pooledFrame.Height;
+            int stride = pooledFrame.Stride;
+            if (width <= 0 || height <= 0 || stride <= 0)
+            {
+                return;
+            }
+
+            if (_thumbnailBitmap == null
+                || _thumbnailBitmap.PixelSize.Width != width
+                || _thumbnailBitmap.PixelSize.Height != height)
+            {
+                _thumbnailBitmap?.Dispose();
+                _thumbnailBitmap = new WriteableBitmap(
+                    new PixelSize(width, height),
+                    new Vector(96, 96),
+                    PixelFormat.Bgra8888,
+                    AlphaFormat.Unpremul);
+            }
+
+            using (var fb = _thumbnailBitmap.Lock())
+            {
+                ReadOnlySpan<byte> src = pooledFrame.Span;
+                int copyRowBytes = Math.Min(stride, fb.RowBytes);
+                int rows = Math.Min(height, _thumbnailBitmap.PixelSize.Height);
+                byte* dstBase = (byte*)fb.Address;
+
+                if (stride == fb.RowBytes && copyRowBytes == stride && rows == height)
+                {
+                    long totalBytes = (long)stride * height;
+                    fixed (byte* srcPtr = src)
+                    {
+                        Buffer.MemoryCopy(srcPtr, dstBase, totalBytes, totalBytes);
+                    }
+                }
+                else
+                {
+                    fixed (byte* srcBase = src)
+                    {
+                        for (int y = 0; y < rows; y++)
+                        {
+                            Buffer.MemoryCopy(
+                                srcBase + ((long)y * stride),
+                                dstBase + ((long)y * fb.RowBytes),
+                                fb.RowBytes,
+                                copyRowBytes);
+                        }
+                    }
+                }
+            }
+
+            if (_thumbnailImage == null)
+            {
+                _thumbnailImage = new Image
+                {
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    Stretch = VideoStretch
+                };
+            }
+            else if (_thumbnailImage.Stretch != VideoStretch)
+            {
+                _thumbnailImage.Stretch = VideoStretch;
+            }
+
+            if (!ReferenceEquals(_thumbnailImage.Source, _thumbnailBitmap))
+            {
+                _thumbnailImage.Source = _thumbnailBitmap;
+            }
+
+            if (_videoBorder != null && !ReferenceEquals(_videoBorder.Child, _thumbnailImage))
+            {
+                _videoBorder.Child = _thumbnailImage;
+            }
+
+            _thumbnailImage.InvalidateVisual();
         }
 
         private void DisposeVideoRenderer()
@@ -698,6 +930,10 @@ namespace AssetStudio.Avalonia.Controls
                     else if (renderer is OpenGLVideoRenderer openGLVideoRenderer)
                     {
                         openGLVideoRenderer.Stretch = stretch;
+                    }
+                    if (_thumbnailImage != null)
+                    {
+                        _thumbnailImage.Stretch = stretch;
                     }
                 }
             }
@@ -813,12 +1049,16 @@ namespace AssetStudio.Avalonia.Controls
 
         private void OnPositionChanged(object? sender, PositionChangedEventArgs e)
         {
-            if (!IsSenderActivePlayer(sender) || sender is not FFmpegMediaPlayer player)
+            var handle = _handleSlot.ActiveHandle;
+            if (handle == null
+                || Volatile.Read(ref handle.State) != 1
+                || handle.IsStopTransitionPending
+                || !ReferenceEquals(sender, handle.Player))
             {
                 return;
             }
 
-            var lengthMs = player.Length;
+            var lengthMs = handle.Player.Length;
             if (lengthMs > 0)
             {
                 _timeline.SetDurationMs(lengthMs);
@@ -826,9 +1066,59 @@ namespace AssetStudio.Avalonia.Controls
 
             double reportedMs = lengthMs > 0
                 ? Math.Max(0.0, e.Position * (double)lengthMs)
-                : VideoPreviewService.TryGetPlayerPositionMs(player);
+                : VideoPreviewService.TryGetPlayerPositionMs(handle.Player);
 
-            if (_timeline.OnPositionChangedFromPlayer(reportedMs, IsPlaying, out var effectiveMs))
+            bool isPlaying = IsPlaying;
+            if (Dispatcher.UIThread.CheckAccess()
+                && Volatile.Read(ref _positionDispatchPending) == 0
+                && Volatile.Read(ref _pendingPosition) == null)
+            {
+                ApplyPositionUpdateOnUi(handle, reportedMs, isPlaying);
+                return;
+            }
+
+            Volatile.Write(ref _pendingPosition, new PendingPositionUpdate(handle, reportedMs, isPlaying));
+            if (Interlocked.CompareExchange(ref _positionDispatchPending, 1, 0) == 0)
+            {
+                Dispatcher.UIThread.Post(DrainPendingPosition);
+            }
+        }
+
+        private void DrainPendingPosition()
+        {
+            while (true)
+            {
+                var pending = Interlocked.Exchange(ref _pendingPosition, null);
+                if (pending == null)
+                {
+                    Interlocked.Exchange(ref _positionDispatchPending, 0);
+                    if (Volatile.Read(ref _pendingPosition) != null
+                        && Interlocked.CompareExchange(ref _positionDispatchPending, 1, 0) == 0)
+                    {
+                        continue;
+                    }
+                    return;
+                }
+
+                ApplyPositionUpdateOnUi(pending.Handle, pending.ReportedPositionMs, pending.IsPlaying);
+                Interlocked.Exchange(ref _positionDispatchPending, 0);
+                if (Volatile.Read(ref _pendingPosition) != null
+                    && Interlocked.CompareExchange(ref _positionDispatchPending, 1, 0) == 0)
+                {
+                    Dispatcher.UIThread.Post(DrainPendingPosition);
+                }
+                return;
+            }
+        }
+
+        private void ApplyPositionUpdateOnUi(PlayerHandle handle, double reportedMs, bool isPlaying)
+        {
+            if (!IsSenderActivePlayer(handle.Player))
+            {
+                return;
+            }
+
+            if (_timeline.OnPositionChangedFromPlayer(reportedMs, isPlaying, out var effectiveMs))
             {
                 PositionUpdated?.Invoke(this, effectiveMs);
             }
@@ -842,15 +1132,86 @@ namespace AssetStudio.Avalonia.Controls
             }
         }
 
+        private void ClearPendingFramesAndPosition()
+        {
+            Interlocked.Exchange(ref _pendingFrame, null)?.Dispose();
+            Volatile.Write(ref _pendingPosition, null);
+        }
+
         private void OnFrameReady(object? sender, FrameEventArgs e)
+        {
+            var handle = _handleSlot.ActiveHandle;
+            if (handle == null
+                || Volatile.Read(ref handle.State) == 2
+                || handle.IsStopTransitionPending
+                || !ReferenceEquals(sender, handle.Player))
+            {
+                e.Dispose();
+                return;
+            }
+
+            double fallbackMs = VideoPreviewService.TryGetPlayerPositionMs(handle.Player);
+            var incoming = new PendingFrame(handle, e, fallbackMs);
+
+            if (Dispatcher.UIThread.CheckAccess()
+                && Volatile.Read(ref _frameDispatchPending) == 0
+                && Volatile.Read(ref _pendingFrame) == null)
+            {
+                RenderPendingFrameOnUi(incoming);
+                return;
+            }
+
+            var superseded = Interlocked.Exchange(ref _pendingFrame, incoming);
+            superseded?.Dispose();
+
+            if (Interlocked.CompareExchange(ref _frameDispatchPending, 1, 0) == 0)
+            {
+                Dispatcher.UIThread.Post(DrainPendingFrame);
+            }
+        }
+
+        private void DrainPendingFrame()
+        {
+            while (true)
+            {
+                var pending = Interlocked.Exchange(ref _pendingFrame, null);
+                if (pending == null)
+                {
+                    Interlocked.Exchange(ref _frameDispatchPending, 0);
+                    if (Volatile.Read(ref _pendingFrame) != null
+                        && Interlocked.CompareExchange(ref _frameDispatchPending, 1, 0) == 0)
+                    {
+                        continue;
+                    }
+                    return;
+                }
+
+                RenderPendingFrameOnUi(pending);
+                Interlocked.Exchange(ref _frameDispatchPending, 0);
+                if (Volatile.Read(ref _pendingFrame) != null
+                    && Interlocked.CompareExchange(ref _frameDispatchPending, 1, 0) == 0)
+                {
+                    Dispatcher.UIThread.Post(DrainPendingFrame);
+                }
+                return;
+            }
+        }
+
+        private void RenderPendingFrameOnUi(PendingFrame pending)
         {
             try
             {
-                var handle = _handleSlot.ActiveHandle;
-                if (handle == null
+                var handle = pending.Handle;
+                var current = _handleSlot.ActiveHandle;
+                if (!ReferenceEquals(current, handle)
                     || Volatile.Read(ref handle.State) == 2
-                    || handle.IsStopTransitionPending
-                    || !ReferenceEquals(sender, handle.Player))
+                    || handle.IsStopTransitionPending)
+                {
+                    return;
+                }
+
+                var frame = pending.Frame;
+                if (frame == null)
                 {
                     return;
                 }
@@ -860,7 +1221,18 @@ namespace AssetStudio.Avalonia.Controls
                 {
                     try
                     {
-                        rendererSlot.Renderer.RenderFrame(e.Data, e.Width, e.Height, e.Stride);
+                        if (_videoBorder != null
+                            && rendererSlot.Renderer is Control rendererControl
+                            && !ReferenceEquals(_videoBorder.Child, rendererControl))
+                        {
+                            _videoBorder.Child = rendererControl;
+                            if (_thumbnailImage != null)
+                            {
+                                _thumbnailImage.Source = null;
+                            }
+                            Interlocked.Exchange(ref _thumbnailBitmap, null)?.Dispose();
+                        }
+                        rendererSlot.Renderer.RenderFrame(frame.Data, frame.Width, frame.Height, frame.Stride);
                     }
                     finally
                     {
@@ -868,16 +1240,13 @@ namespace AssetStudio.Avalonia.Controls
                     }
                 }
 
-                if (Volatile.Read(ref handle.State) == 1)
+                if (Volatile.Read(ref handle.State) == 1
+                    && _timeline.OnFramePresented(pending.FallbackPositionMs, out var effectiveMs))
                 {
-                    var fallbackMs = VideoPreviewService.TryGetPlayerPositionMs(handle.Player);
-                    if (_timeline.OnFramePresented(fallbackMs, out var effectiveMs))
-                    {
-                        PositionUpdated?.Invoke(this, effectiveMs);
-                    }
+                    PositionUpdated?.Invoke(this, effectiveMs);
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 if (!_frameRenderErrorLogged)
                 {
@@ -887,7 +1256,7 @@ namespace AssetStudio.Avalonia.Controls
             }
             finally
             {
-                e.Dispose();
+                pending.Dispose();
             }
         }
 
@@ -899,6 +1268,7 @@ namespace AssetStudio.Avalonia.Controls
                 _pendingSeek = null;
             }
             _timeline.Reset(0L);
+            ClearPendingFramesAndPosition();
             ClearQueuedCommands();
 
             ownedOpenCts = externalToken.CanBeCanceled
@@ -977,6 +1347,265 @@ namespace AssetStudio.Avalonia.Controls
             }
         }
 
+        public Task<bool> TryDisplayFastThumbnailAsync(
+            string filePath,
+            TimeSpan position,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || cancellationToken.IsCancellationRequested || !File.Exists(filePath))
+            {
+                return Task.FromResult(false);
+            }
+
+            CaptureDisplayPixelBounds();
+            int maxWidth = Volatile.Read(ref _cachedDisplayMaxWidth);
+            int maxHeight = Volatile.Read(ref _cachedDisplayMaxHeight);
+            long expectedGeneration = BeginOpenGeneration(cancellationToken, out var thumbCts);
+
+            return DisplayFastThumbnailCoreAsync(
+                filePath,
+                seekableStream: null,
+                position,
+                maxWidth,
+                maxHeight,
+                expectedGeneration,
+                thumbCts);
+        }
+
+        public Task<bool> TryDisplayFastThumbnailAsync(
+            Stream seekableStream,
+            TimeSpan position,
+            CancellationToken cancellationToken = default)
+        {
+            if (seekableStream == null
+                || !seekableStream.CanRead
+                || !seekableStream.CanSeek
+                || cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromResult(false);
+            }
+
+            CaptureDisplayPixelBounds();
+            int maxWidth = Volatile.Read(ref _cachedDisplayMaxWidth);
+            int maxHeight = Volatile.Read(ref _cachedDisplayMaxHeight);
+            long expectedGeneration = BeginOpenGeneration(cancellationToken, out var thumbCts);
+
+            return DisplayFastThumbnailCoreAsync(
+                filePath: null,
+                seekableStream,
+                position,
+                maxWidth,
+                maxHeight,
+                expectedGeneration,
+                thumbCts);
+        }
+
+        private async Task<bool> DisplayFastThumbnailCoreAsync(
+            string? filePath,
+            Stream? seekableStream,
+            TimeSpan position,
+            int maxWidth,
+            int maxHeight,
+            long expectedGeneration,
+            CancellationTokenSource thumbCts)
+        {
+            PooledVideoFrame? pooledFrame = null;
+            try
+            {
+                var token = thumbCts.Token;
+                var pool = GetOrCreateThumbnailPool();
+
+                VideoThumbnailMetadata? metadata = null;
+                string? error = null;
+                bool extracted = await Task.Run(() =>
+                {
+                    if (token.IsCancellationRequested || _handleSlot.CurrentGeneration != expectedGeneration)
+                    {
+                        return false;
+                    }
+
+                    return seekableStream != null
+                        ? VideoPreviewService.TryExtractFastThumbnail(
+                            seekableStream,
+                            position,
+                            maxWidth,
+                            maxHeight,
+                            pool,
+                            out pooledFrame,
+                            out metadata,
+                            out error,
+                            token)
+                        : VideoPreviewService.TryExtractFastThumbnail(
+                            filePath!,
+                            position,
+                            maxWidth,
+                            maxHeight,
+                            pool,
+                            out pooledFrame,
+                            out metadata,
+                            out error,
+                            token);
+                }, token).ConfigureAwait(false);
+
+                if (!extracted
+                    || pooledFrame == null
+                    || token.IsCancellationRequested
+                    || _handleSlot.CurrentGeneration != expectedGeneration)
+                {
+                    if (!extracted && !string.IsNullOrWhiteSpace(error))
+                    {
+                        Logger.Debug($"Fast video thumbnail extraction failed: {error}");
+                    }
+                    return false;
+                }
+
+                if (metadata != null && metadata.DurationSeconds > 0.0)
+                {
+                    _timeline.SetDurationMs((long)Math.Round(metadata.DurationSeconds * 1000.0));
+                }
+
+                var frameToPresent = pooledFrame;
+                if (Dispatcher.UIThread.CheckAccess())
+                {
+                    if (!token.IsCancellationRequested && _handleSlot.CurrentGeneration == expectedGeneration)
+                    {
+                        PresentPooledThumbnailOnUi(frameToPresent);
+                        return true;
+                    }
+                    return false;
+                }
+
+                bool presented = await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (token.IsCancellationRequested || _handleSlot.CurrentGeneration != expectedGeneration)
+                    {
+                        return false;
+                    }
+
+                    PresentPooledThumbnailOnUi(frameToPresent);
+                    return true;
+                });
+                return presented;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger.Debug($"Fast video thumbnail display failed: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                pooledFrame?.Dispose();
+                ReleaseOpenCts(thumbCts);
+            }
+        }
+
+        private async Task<bool> TryDisplayFirstFrameThumbnailAsync(string path, long expectedGeneration, CancellationToken cancellationToken)
+        {
+            PooledVideoFrame? pooledFrame = null;
+            try
+            {
+                int maxWidth = Volatile.Read(ref _cachedDisplayMaxWidth);
+                int maxHeight = Volatile.Read(ref _cachedDisplayMaxHeight);
+                var pool = GetOrCreateThumbnailPool();
+
+                if (!VideoPreviewService.TryExtractFastThumbnail(
+                    path,
+                    TimeSpan.Zero,
+                    maxWidth,
+                    maxHeight,
+                    pool,
+                    out pooledFrame,
+                    out var metadata,
+                    out _,
+                    cancellationToken)
+                    || pooledFrame == null)
+                {
+                    return false;
+                }
+
+                if (cancellationToken.IsCancellationRequested || _handleSlot.CurrentGeneration != expectedGeneration)
+                {
+                    return false;
+                }
+
+                if (metadata != null && metadata.DurationSeconds > 0.0)
+                {
+                    _timeline.SetDurationMs((long)Math.Round(metadata.DurationSeconds * 1000.0));
+                }
+
+                if (Dispatcher.UIThread.CheckAccess())
+                {
+                    PresentPooledThumbnailOnUi(pooledFrame);
+                    return true;
+                }
+
+                PooledVideoFrame frameForUi = pooledFrame;
+                pooledFrame = null;
+                int frameReleased = 0;
+                void ReleaseFrameOnce()
+                {
+                    if (Interlocked.Exchange(ref frameReleased, 1) == 0)
+                    {
+                        frameForUi.Dispose();
+                    }
+                }
+
+                DispatcherOperation<bool> op;
+                try
+                {
+                    op = Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        try
+                        {
+                            if (cancellationToken.IsCancellationRequested || _handleSlot.CurrentGeneration != expectedGeneration)
+                            {
+                                return false;
+                            }
+
+                            PresentPooledThumbnailOnUi(frameForUi);
+                            return true;
+                        }
+                        finally
+                        {
+                            ReleaseFrameOnce();
+                        }
+                    }, DispatcherPriority.Normal, cancellationToken);
+                }
+                catch
+                {
+                    ReleaseFrameOnce();
+                    throw;
+                }
+
+                Task<bool> opTask = op.GetTask();
+                _ = opTask.ContinueWith(
+                    static (_, state) => ((Action)state!)(),
+                    (Action)ReleaseFrameOnce,
+                    CancellationToken.None,
+                    TaskContinuationOptions.NotOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+
+                return await opTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger.Debug($"Fast first-frame thumbnail fallback triggered for '{path}': {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                pooledFrame?.Dispose();
+            }
+        }
+
         public async Task<bool> OpenAsync(string path, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(path) || cancellationToken.IsCancellationRequested)
@@ -984,11 +1613,12 @@ namespace AssetStudio.Avalonia.Controls
                 return false;
             }
 
+            CaptureDisplayPixelBounds();
             var expectedGeneration = BeginOpenGeneration(cancellationToken, out var openCts);
             try
             {
                 var openToken = openCts.Token;
-                return await Task.Run(() => OpenCore(path, expectedGeneration, openToken), openToken).ConfigureAwait(false);
+                return await Task.Run(() => OpenCoreAsync(path, expectedGeneration, openToken), openToken).ConfigureAwait(false);
             }
             finally
             {
@@ -1003,14 +1633,15 @@ namespace AssetStudio.Avalonia.Controls
                 return;
             }
 
+            CaptureDisplayPixelBounds();
             var expectedGeneration = BeginOpenGeneration(CancellationToken.None, out var openCts);
             var openToken = openCts.Token;
             AsyncTaskObserver.Observe(
-                Task.Run(() =>
+                Task.Run(async () =>
                 {
                     try
                     {
-                        OpenCore(path, expectedGeneration, openToken);
+                        await OpenCoreAsync(path, expectedGeneration, openToken).ConfigureAwait(false);
                     }
                     finally
                     {
@@ -1020,7 +1651,7 @@ namespace AssetStudio.Avalonia.Controls
                 "VideoPlayerControl.Open");
         }
 
-        private bool OpenCore(string path, long expectedGeneration, CancellationToken cancellationToken)
+        private async Task<bool> OpenCoreAsync(string path, long expectedGeneration, CancellationToken cancellationToken)
         {
             if (string.IsNullOrWhiteSpace(path)
                 || cancellationToken.IsCancellationRequested
@@ -1079,10 +1710,17 @@ namespace AssetStudio.Avalonia.Controls
                     && Volatile.Read(ref handle.State) == 0
                     && _handleSlot.CurrentGeneration == expectedGeneration)
                 {
-                    player.DecodeFirstFrame();
+                    if (_autoPlayCached
+                        || (!await TryDisplayFirstFrameThumbnailAsync(path, expectedGeneration, cancellationToken).ConfigureAwait(false)
+                            && !cancellationToken.IsCancellationRequested
+                            && Volatile.Read(ref handle.State) == 0
+                            && _handleSlot.CurrentGeneration == expectedGeneration))
+                    {
+                        player.DecodeFirstFrame();
+                    }
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger.Debug($"FFmpegMediaPlayer.DecodeFirstFrame failed for '{path}': {ex.Message}");
             }
@@ -1172,12 +1810,36 @@ namespace AssetStudio.Avalonia.Controls
             EnqueueCommand(new PlayerCommand(PlayerCommandKind.Pause, handle, seq, Completion: null));
         }
 
+        public Task<bool> TryRestartLoopAsync(CancellationToken cancellationToken = default)
+        {
+            var handle = _handleSlot.ActiveHandle;
+            if (handle == null || Volatile.Read(ref handle.State) != 1)
+            {
+                return Task.FromResult(false);
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled<bool>(cancellationToken);
+            }
+
+            ClearPendingFramesAndPosition();
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var seq = Interlocked.Increment(ref _commandSequence);
+            Volatile.Write(ref handle.LatestPlayCommandSeq, seq);
+            handle.IsPauseTransitionPending = false;
+            handle.IsPlayTransitionPending = true;
+            EnqueueCommand(new PlayerCommand(PlayerCommandKind.RestartLoop, handle, seq, Completion: null, BoolCompletion: tcs, CommandToken: cancellationToken));
+            return cancellationToken.CanBeCanceled ? tcs.Task.WaitAsync(cancellationToken) : tcs.Task;
+        }
+
         public void Stop()
         {
             lock (_pendingSeekLock)
             {
                 _pendingSeek = null;
             }
+            ClearPendingFramesAndPosition();
             var handle = _handleSlot.ActiveHandle;
             if (handle != null && Volatile.Read(ref handle.State) == 1)
             {
@@ -1218,6 +1880,7 @@ namespace AssetStudio.Avalonia.Controls
             }
             _timeline.Reset(0L);
             CancelOpenGeneration();
+            ClearPendingFramesAndPosition();
             ClearQueuedCommands();
 
             _handleSlot.AdvanceGenerationAndDetach(out var oldHandle, onDetached: () =>
@@ -1291,6 +1954,7 @@ namespace AssetStudio.Avalonia.Controls
         private void ClearQueuedCommands()
         {
             List<TaskCompletionSource>? completions = null;
+            List<TaskCompletionSource<bool>>? boolCompletions = null;
             lock (_commandLock)
             {
                 while (_commandQueue.Count > 0)
@@ -1299,6 +1963,10 @@ namespace AssetStudio.Avalonia.Controls
                     if (cmd.Completion != null)
                     {
                         (completions ??= new List<TaskCompletionSource>()).Add(cmd.Completion);
+                    }
+                    if (cmd.BoolCompletion != null)
+                    {
+                        (boolCompletions ??= new List<TaskCompletionSource<bool>>()).Add(cmd.BoolCompletion);
                     }
                 }
 
@@ -1311,6 +1979,14 @@ namespace AssetStudio.Avalonia.Controls
                 for (var i = 0; i < completions.Count; i++)
                 {
                     completions[i].TrySetResult();
+                }
+            }
+
+            if (boolCompletions != null)
+            {
+                for (var i = 0; i < boolCompletions.Count; i++)
+                {
+                    boolCompletions[i].TrySetCanceled();
                 }
             }
         }
@@ -1524,13 +2200,61 @@ namespace AssetStudio.Avalonia.Controls
                             handle.Player.ShowFrameAtCurrentPosition();
                         }
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
                     {
                         Logger.Debug($"Error seeking video player: {ex.Message}");
                         Dispatcher.UIThread.Post(() =>
                         {
                             _timeline.MarkSeekBarrierReached(currentSeekGen, Environment.TickCount64);
                         });
+                    }
+                    break;
+
+                case PlayerCommandKind.RestartLoop:
+                    bool restarted = false;
+                    bool cancelled = false;
+                    try
+                    {
+                        await WaitForPendingStopAsync(handle).ConfigureAwait(false);
+                        if (command.CommandToken.IsCancellationRequested)
+                        {
+                            cancelled = true;
+                        }
+                        else if (ReferenceEquals(_handleSlot.ActiveHandle, handle)
+                            && Volatile.Read(ref handle.State) == 1)
+                        {
+                            handle.IsStopTransitionPending = false;
+                            handle.IsPauseTransitionPending = false;
+                            VideoPreviewService.SafeSeekPlayer(handle.Player, 0f);
+                            long effectiveLength = handle.Player.Length > 0 ? handle.Player.Length : _timeline.DurationMs;
+                            _timeline.OnMediaOpened(effectiveLength);
+                            handle.Player.Play();
+                            restarted = handle.Player.IsPlaying;
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        cancelled = true;
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        Logger.Debug($"Fast video loop restart failed; caller may fall back to reopen: {ex.Message}");
+                    }
+                    finally
+                    {
+                        if (Volatile.Read(ref handle.LatestPlayCommandSeq) == command.Sequence)
+                        {
+                            handle.IsPlayTransitionPending = false;
+                        }
+
+                        if (cancelled)
+                        {
+                            command.BoolCompletion?.TrySetCanceled(command.CommandToken.CanBeCanceled ? command.CommandToken : default);
+                        }
+                        else
+                        {
+                            command.BoolCompletion?.TrySetResult(restarted);
+                        }
                     }
                     break;
             }
@@ -1579,8 +2303,34 @@ namespace AssetStudio.Avalonia.Controls
         private void Cleanup()
         {
             ResetMedia();
-
+            ClearPendingFramesAndPosition();
+            ClearThumbnailPresentation();
+            DisposeThumbnailPool();
             DisposeVideoRenderer();
+
+            if (_videoBorder != null)
+            {
+                if (Dispatcher.UIThread.CheckAccess())
+                {
+                    _videoBorder.Child = null;
+                }
+                else
+                {
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (_videoBorder != null)
+                        {
+                            _videoBorder.Child = null;
+                        }
+                    });
+                }
+            }
+
+            if (_isPropertyChangedSubscribed)
+            {
+                PropertyChanged -= OnPropertyChanged;
+                _isPropertyChangedSubscribed = false;
+            }
 
             _isInitialized = false;
         }
