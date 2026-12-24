@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using AssetStudio.Scheduling;
 using static AssetStudio.AssetsManager;
 
 namespace AssetStudio;
@@ -21,15 +22,20 @@ internal sealed class AssetReferenceLinker(AssetsManager manager)
             snapshot = manager.assetsFileList.ToArray();
         }
 
+        var configuredProcessThreads = GetConfiguredThreadCount("ASSETSTUDIO_PROCESS_THREADS", DefaultReadThreadRatio);
+        var processDop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.CpuBound,
+            WorkloadPriority.Normal,
+            configuredProcessThreads);
         var processOptions = new System.Threading.Tasks.ParallelOptions
         {
-            MaxDegreeOfParallelism = GetConfiguredThreadCount("ASSETSTUDIO_PROCESS_THREADS", DefaultReadThreadRatio),
+            MaxDegreeOfParallelism = processDop,
             CancellationToken = context.CancellationToken
         };
 
         var spriteAtlasEntries = new List<KeyValuePair<KeyValuePair<Guid, long>, SpriteAtlas>>?[snapshot.Length];
 
-        System.Threading.Tasks.Parallel.For(0, snapshot.Length, processOptions, fileIndex =>
+        void CollectSpriteAtlasEntries(int fileIndex)
         {
             if (manager.IsCanceledOrSuperseded(context))
             {
@@ -51,7 +57,20 @@ internal sealed class AssetReferenceLinker(AssetsManager manager)
             }
 
             spriteAtlasEntries[fileIndex] = entries;
-        });
+        }
+
+        if (processDop <= 1)
+        {
+            for (int fileIndex = 0; fileIndex < snapshot.Length; fileIndex++)
+            {
+                context.CancellationToken.ThrowIfCancellationRequested();
+                CollectSpriteAtlasEntries(fileIndex);
+            }
+        }
+        else
+        {
+            System.Threading.Tasks.Parallel.For(0, snapshot.Length, processOptions, CollectSpriteAtlasEntries);
+        }
 
         if (manager.IsCanceledOrSuperseded(context))
         {
@@ -77,7 +96,7 @@ internal sealed class AssetReferenceLinker(AssetsManager manager)
             .OfType<GameObject>()
             .ToArray();
 
-        System.Threading.Tasks.Parallel.ForEach(gameObjects, processOptions, m_GameObject =>
+        void LinkGameObjectComponents(GameObject m_GameObject)
         {
             if (manager.IsCanceledOrSuperseded(context))
             {
@@ -114,7 +133,20 @@ internal sealed class AssetReferenceLinker(AssetsManager manager)
                     }
                 }
             }
-        });
+        }
+
+        if (processDop <= 1)
+        {
+            for (int i = 0; i < gameObjects.Length; i++)
+            {
+                context.CancellationToken.ThrowIfCancellationRequested();
+                LinkGameObjectComponents(gameObjects[i]);
+            }
+        }
+        else
+        {
+            System.Threading.Tasks.Parallel.ForEach(gameObjects, processOptions, LinkGameObjectComponents);
+        }
 
         foreach (var assetsFile in snapshot)
         {

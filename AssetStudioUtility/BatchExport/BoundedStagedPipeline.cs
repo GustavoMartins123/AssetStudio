@@ -5,6 +5,7 @@ using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.BatchExport
 {
@@ -693,6 +694,26 @@ namespace AssetStudio.BatchExport
             cancellationToken.ThrowIfCancellationRequested();
         }
 
+        private static readonly WorkloadDescriptor LoadWorkDescriptor = new(
+            WorkloadKind.IoBound,
+            WorkloadPriority.Background,
+            Source: "BoundedStagedPipeline.Load");
+
+        private static readonly WorkloadDescriptor PrepareWorkDescriptor = new(
+            WorkloadKind.Background,
+            WorkloadPriority.Background,
+            Source: "BoundedStagedPipeline.Prepare");
+
+        private static readonly WorkloadDescriptor ProcessWorkDescriptor = new(
+            WorkloadKind.Background,
+            WorkloadPriority.Background,
+            Source: "BoundedStagedPipeline.Process");
+
+        private static readonly WorkloadDescriptor WriteWorkDescriptor = new(
+            WorkloadKind.IoBound,
+            WorkloadPriority.Normal,
+            Source: "BoundedStagedPipeline.Write");
+
         private static async Task RunPrepareCoordinatorAsync<TItem, TPrepared, TWritten>(
             IReadOnlyList<TItem> items,
             int workerCount,
@@ -725,7 +746,11 @@ namespace AssetStudio.BatchExport
                             await PrepareAndEnqueueAsync(
                                 item,
                                 index,
-                                static (state, ct) => state.Stage(state.Item, state.Index, ct),
+                                static (state, ct) => GlobalWorkloadCoordinator.Default.RunValueTaskAsync(
+                                    PrepareWorkDescriptor,
+                                    state,
+                                    static (inner, innerCt) => inner.Stage(inner.Item, inner.Index, innerCt),
+                                    ct),
                                 (Stage: prepareStage, Item: item, Index: index),
                                 sourceCandidate: null,
                                 estimatePendingBytes,
@@ -790,7 +815,11 @@ namespace AssetStudio.BatchExport
 
                             try
                             {
-                                loaded = await loadStage(item, index, cancellationToken).ConfigureAwait(false);
+                                loaded = await GlobalWorkloadCoordinator.Default.RunValueTaskAsync(
+                                    LoadWorkDescriptor,
+                                    (Stage: loadStage, Item: item, Index: index),
+                                    static (state, ct) => state.Stage(state.Item, state.Index, ct),
+                                    cancellationToken).ConfigureAwait(false);
                                 hasLoaded = true;
                                 await loadedWriter.WriteAsync(new LoadedItem<TItem, TLoaded>(item, index, loaded), cancellationToken)
                                     .ConfigureAwait(false);
@@ -868,7 +897,11 @@ namespace AssetStudio.BatchExport
                                     forwardedSameInstance = await PrepareAndEnqueueAsync(
                                         work.Item,
                                         work.Index,
-                                        static (state, ct) => state.Stage(state.Loaded, state.Index, ct),
+                                        static (state, ct) => GlobalWorkloadCoordinator.Default.RunValueTaskAsync(
+                                            ProcessWorkDescriptor,
+                                            state,
+                                            static (inner, innerCt) => inner.Stage(inner.Loaded, inner.Index, innerCt),
+                                            ct),
                                         (Stage: processStage, Loaded: work.Loaded, Index: work.Index),
                                         sourceCandidate,
                                         estimatePendingBytes,
@@ -990,7 +1023,11 @@ namespace AssetStudio.BatchExport
                                 TWritten written = default!;
                                 try
                                 {
-                                    written = await writeStage(work.Payload, cancellationToken).ConfigureAwait(false);
+                                    written = await GlobalWorkloadCoordinator.Default.RunValueTaskAsync(
+                                        WriteWorkDescriptor,
+                                        (Stage: writeStage, Payload: work.Payload),
+                                        static (state, ct) => state.Stage(state.Payload, ct),
+                                        cancellationToken).ConfigureAwait(false);
                                     hasWritten = true;
                                 }
                                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

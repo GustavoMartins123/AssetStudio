@@ -10,6 +10,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Models;
 
@@ -1034,7 +1035,31 @@ internal static class AssetListQuery
                     return matches == null || matches.Count == 0 ? Array.Empty<int>() : matches.ToArray();
                 }
 
-                var workerCount = Math.Max(1, Environment.ProcessorCount);
+                var requestedWorkers = Math.Max(1, Environment.ProcessorCount);
+                var workerCount = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                    WorkloadKind.LatencySensitive,
+                    WorkloadPriority.Interactive,
+                    requestedWorkers);
+                if (workerCount <= 1)
+                {
+                    List<int>? matches = null;
+                    for (var i = 0; i < count; i++)
+                    {
+                        if ((i & 4095) == 0)
+                        {
+                            state.Token.ThrowIfCancellationRequested();
+                        }
+
+                        var idx = src != null ? src[i] : i;
+                        if (MatchesRow(idx))
+                        {
+                            (matches ??= new List<int>()).Add(idx);
+                        }
+                    }
+
+                    return matches == null || matches.Count == 0 ? Array.Empty<int>() : matches.ToArray();
+                }
+
                 var chunkSize = Math.Max(FilterChunkSize, (count + (workerCount * 4) - 1) / (workerCount * 4));
                 var chunkCount = (count + chunkSize - 1) / chunkSize;
                 var chunkResults = new List<int>?[chunkCount];
@@ -1718,9 +1743,15 @@ internal static class AssetListQuery
 
         Array.Copy(scratchSlots, 0, slots, 0, count);
 
-        if (rankCount > 1 && count >= ParallelSortThreshold)
+        var sortDop = rankCount > 1 && count >= ParallelSortThreshold
+            ? GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.LatencySensitive,
+                WorkloadPriority.Interactive,
+                Math.Min(Environment.ProcessorCount, rankCount))
+            : 1;
+        if (sortDop > 1)
         {
-            Parallel.For(0, rankCount, r =>
+            Parallel.For(0, rankCount, new ParallelOptions { MaxDegreeOfParallelism = sortDop }, r =>
             {
                 if (counts[r] > 1)
                 {
@@ -2542,7 +2573,13 @@ internal static class AssetListQuery
 
     private static void ParallelSortIntCore(int[] items, int[] scratch, int n, Comparison<int> comparison)
     {
-        var parts = Math.Min(Environment.ProcessorCount, n / 4096);
+        var requestedParts = Math.Min(Environment.ProcessorCount, n / 4096);
+        var parts = requestedParts >= 2
+            ? GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.LatencySensitive,
+                WorkloadPriority.Interactive,
+                requestedParts)
+            : 1;
         if (parts < 2)
         {
             new Span<int>(items, 0, n).Sort(comparison);
@@ -2551,6 +2588,7 @@ internal static class AssetListQuery
 
         var bounds = ArrayPool<int>.Shared.Rent(parts + 1);
         var nextRuns = ArrayPool<int>.Shared.Rent(((parts + 1) / 2) + 1);
+        var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = parts };
         try
         {
             for (var i = 0; i <= parts; i++)
@@ -2558,7 +2596,7 @@ internal static class AssetListQuery
                 bounds[i] = (int)((long)n * i / parts);
             }
 
-            Parallel.For(0, parts, i =>
+            Parallel.For(0, parts, parallelOptions, i =>
             {
                 new Span<int>(items, bounds[i], bounds[i + 1] - bounds[i]).Sort(comparison);
             });
@@ -2575,13 +2613,23 @@ internal static class AssetListQuery
                 var from = src;
                 var to = dst;
                 var currentRuns = runs;
-                Parallel.For(0, pairs, p =>
+                if (pairs <= 1)
                 {
-                    var a = currentRuns[2 * p];
-                    var b = currentRuns[Math.Min(2 * p + 1, runCount)];
-                    var c = currentRuns[Math.Min(2 * p + 2, runCount)];
+                    var a = currentRuns[0];
+                    var b = currentRuns[Math.Min(1, runCount)];
+                    var c = currentRuns[Math.Min(2, runCount)];
                     MergeInts(from, a, b, c, to, comparison);
-                });
+                }
+                else
+                {
+                    Parallel.For(0, pairs, parallelOptions, p =>
+                    {
+                        var a = currentRuns[2 * p];
+                        var b = currentRuns[Math.Min(2 * p + 1, runCount)];
+                        var c = currentRuns[Math.Min(2 * p + 2, runCount)];
+                        MergeInts(from, a, b, c, to, comparison);
+                    });
+                }
 
                 for (var p = 0; p < pairs; p++)
                 {
@@ -2678,12 +2726,32 @@ internal static class AssetListQuery
             return matches;
         }
 
+        var filterDop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.LatencySensitive,
+            WorkloadPriority.Interactive,
+            Math.Max(1, Environment.ProcessorCount - 1));
+        if (filterDop <= 1)
+        {
+            var matches = new List<AssetItem>();
+            for (var i = 0; i < count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var x = arraySnapshot != null ? arraySnapshot[i] : snapshot[i];
+                if (Accepts(x, classFilter, selectedTypes, textFilter))
+                {
+                    matches.Add(x!);
+                }
+            }
+
+            return matches;
+        }
+
         var chunkCount = (count + FilterChunkSize - 1) / FilterChunkSize;
         var chunkResults = new List<AssetItem>[chunkCount];
         var options = new ParallelOptions
         {
             CancellationToken = token,
-            MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1),
+            MaxDegreeOfParallelism = filterDop,
         };
 
         Parallel.For(0, chunkCount, options, chunk =>
@@ -2779,7 +2847,13 @@ internal static class AssetListQuery
 
     private static void ParallelSortCore(AssetItem[] items, AssetItem[] scratch, int n, Comparison<AssetItem> comparison)
     {
-        var parts = Math.Min(Environment.ProcessorCount, n / 4096);
+        var requestedParts = Math.Min(Environment.ProcessorCount, n / 4096);
+        var parts = requestedParts >= 2
+            ? GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.LatencySensitive,
+                WorkloadPriority.Interactive,
+                requestedParts)
+            : 1;
         if (parts < 2)
         {
             Array.Sort(items, 0, n, Comparer<AssetItem>.Create(comparison));
@@ -2788,6 +2862,7 @@ internal static class AssetListQuery
 
         var bounds = ArrayPool<int>.Shared.Rent(parts + 1);
         var nextRuns = ArrayPool<int>.Shared.Rent(((parts + 1) / 2) + 1);
+        var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = parts };
         try
         {
             for (var i = 0; i <= parts; i++)
@@ -2795,7 +2870,7 @@ internal static class AssetListQuery
                 bounds[i] = (int)((long)n * i / parts);
             }
 
-            Parallel.For(0, parts, i =>
+            Parallel.For(0, parts, parallelOptions, i =>
             {
                 new Span<AssetItem>(items, bounds[i], bounds[i + 1] - bounds[i]).Sort(comparison);
             });
@@ -2812,13 +2887,23 @@ internal static class AssetListQuery
                 var from = src;
                 var to = dst;
                 var currentRuns = runs;
-                Parallel.For(0, pairs, p =>
+                if (pairs <= 1)
                 {
-                    var a = currentRuns[2 * p];
-                    var b = currentRuns[Math.Min(2 * p + 1, runCount)];
-                    var c = currentRuns[Math.Min(2 * p + 2, runCount)];
+                    var a = currentRuns[0];
+                    var b = currentRuns[Math.Min(1, runCount)];
+                    var c = currentRuns[Math.Min(2, runCount)];
                     Merge(from, a, b, c, to, comparison);
-                });
+                }
+                else
+                {
+                    Parallel.For(0, pairs, parallelOptions, p =>
+                    {
+                        var a = currentRuns[2 * p];
+                        var b = currentRuns[Math.Min(2 * p + 1, runCount)];
+                        var c = currentRuns[Math.Min(2 * p + 2, runCount)];
+                        Merge(from, a, b, c, to, comparison);
+                    });
+                }
 
                 for (var p = 0; p < pairs; p++)
                 {

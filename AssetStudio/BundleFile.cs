@@ -11,6 +11,7 @@ using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 using AssetStudio.Security;
 
 namespace AssetStudio
@@ -4060,7 +4061,16 @@ namespace AssetStudio
                 MemoryLease? decompressionLease = null;
                 if (memoryBudget != null)
                 {
-                    maxParallel = Math.Max(1, Math.Min(maxParallel, memoryBudget.Policy.MaxCpuConcurrency));
+                    maxParallel = Math.Max(1, Math.Min(maxParallel, memoryBudget.EffectiveMaxCpuConcurrency));
+                }
+
+                maxParallel = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                    WorkloadKind.CpuBound,
+                    WorkloadPriority.Normal,
+                    maxParallel);
+
+                if (memoryBudget != null)
+                {
                     long maxSingleBlockBytes = 0;
                     for (int i = 0; i < blockCount; i++)
                     {
@@ -4206,164 +4216,76 @@ namespace AssetStudio
                 {
                     if (srcHandle != null)
                     {
-                        Parallel.For<ParallelBlockScratch>(
-                            0,
-                            regions.Length,
-                            parallelOptions,
-                            () => new ParallelBlockScratch(),
-                            (regionIdx, loopState, scratch) =>
+                        ParallelBlockScratch ProcessRegion(int regionIdx, ParallelLoopState? loopState, ParallelBlockScratch scratch)
+                        {
+                            var region = regions[regionIdx];
+                            int currentBlockIndex = sortedIndices[region.StartPos];
+                            try
                             {
-                                var region = regions[regionIdx];
-                                int currentBlockIndex = sortedIndices[region.StartPos];
-                                try
+                                if (region.Count > 1 && region.DirectToDst)
                                 {
-                                    if (region.Count > 1 && region.DirectToDst)
-                                    {
-                                        long firstUncompOffset = uncompressedOffsets[currentBlockIndex];
-                                        Span<byte> destSpan = dstBuffer!.AsSpan(
-                                            checked(dstBufferBaseOffset + (int)firstUncompOffset),
-                                            region.Length);
-                                        ReadExactRandomAccessForCopy(
-                                            srcHandle,
-                                            destSpan,
-                                            checked(srcFileBaseOffset + region.OffsetFromBase));
+                                    long firstUncompOffset = uncompressedOffsets[currentBlockIndex];
+                                    Span<byte> destSpan = dstBuffer!.AsSpan(
+                                        checked(dstBufferBaseOffset + (int)firstUncompOffset),
+                                        region.Length);
+                                    ReadExactRandomAccessForCopy(
+                                        srcHandle,
+                                        destSpan,
+                                        checked(srcFileBaseOffset + region.OffsetFromBase));
 
-                                        if (encryptUncompressedBlocks && blockTransform != null)
-                                        {
-                                            for (int offset = 0; offset < region.Count; offset++)
-                                            {
-                                                int i = sortedIndices[region.StartPos + offset];
-                                                currentBlockIndex = i;
-                                                var blockInfo = blocksInfo[i];
-                                                Span<byte> blockSpan = dstBuffer.AsSpan(
-                                                    checked(dstBufferBaseOffset + (int)uncompressedOffsets[i]),
-                                                    (int)blockInfo.uncompressedSize);
-                                                blockTransform.TransformInPlace(blockSpan, i);
-                                            }
-                                        }
-                                    }
-                                    else if (region.Count > 1)
+                                    if (encryptUncompressedBlocks && blockTransform != null)
                                     {
-                                        byte[] regionBuf = scratch.EnsureCompressedBuffer(region.Length);
-                                        ReadExactRandomAccess(srcHandle, regionBuf.AsSpan(0, region.Length), checked(srcFileBaseOffset + region.OffsetFromBase));
-
                                         for (int offset = 0; offset < region.Count; offset++)
                                         {
                                             int i = sortedIndices[region.StartPos + offset];
                                             currentBlockIndex = i;
                                             var blockInfo = blocksInfo[i];
-                                            var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
-                                            int compressedSize = (int)blockInfo.compressedSize;
-                                            int uncompressedSize = (int)blockInfo.uncompressedSize;
-                                            int sliceStart = checked((int)(compressedOffsets[i] - region.OffsetFromBase));
-                                            long uncompOffset = uncompressedOffsets[i];
-
-                                            Span<byte> compSpan = regionBuf.AsSpan(sliceStart, compressedSize);
-                                            if (compressionType == CompressionType.None)
-                                            {
-                                                if (compressedSize == 0)
-                                                {
-                                                    continue;
-                                                }
-                                                if (encryptUncompressedBlocks && blockTransform != null)
-                                                {
-                                                    blockTransform.TransformInPlace(compSpan, i);
-                                                }
-                                                if (dstBuffer != null)
-                                                {
-                                                    compSpan.CopyTo(dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize));
-                                                }
-                                                else
-                                                {
-                                                    RandomAccess.Write(dstHandle!, compSpan, uncompOffset);
-                                                }
-                                            }
-                                            else
-                                            {
-                                                blockTransform?.TransformInPlace(compSpan, i);
-                                                if (dstBuffer != null)
-                                                {
-                                                    Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                                    DecompressCompressedBlock((int)compressionType, compressionType, compSpan, destSpan);
-                                                }
-                                                else
-                                                {
-                                                    byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
-                                                    Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
-                                                    DecompressCompressedBlock((int)compressionType, compressionType, compSpan, destSpan);
-                                                    RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
-                                                }
-                                            }
+                                            Span<byte> blockSpan = dstBuffer.AsSpan(
+                                                checked(dstBufferBaseOffset + (int)uncompressedOffsets[i]),
+                                                (int)blockInfo.uncompressedSize);
+                                            blockTransform.TransformInPlace(blockSpan, i);
                                         }
                                     }
-                                    else
+                                }
+                                else if (region.Count > 1)
+                                {
+                                    byte[] regionBuf = scratch.EnsureCompressedBuffer(region.Length);
+                                    ReadExactRandomAccess(srcHandle, regionBuf.AsSpan(0, region.Length), checked(srcFileBaseOffset + region.OffsetFromBase));
+
+                                    for (int offset = 0; offset < region.Count; offset++)
                                     {
-                                        int i = currentBlockIndex;
+                                        int i = sortedIndices[region.StartPos + offset];
+                                        currentBlockIndex = i;
                                         var blockInfo = blocksInfo[i];
                                         var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
                                         int compressedSize = (int)blockInfo.compressedSize;
                                         int uncompressedSize = (int)blockInfo.uncompressedSize;
-                                        long compOffset = compressedOffsets[i];
+                                        int sliceStart = checked((int)(compressedOffsets[i] - region.OffsetFromBase));
                                         long uncompOffset = uncompressedOffsets[i];
 
+                                        Span<byte> compSpan = regionBuf.AsSpan(sliceStart, compressedSize);
                                         if (compressionType == CompressionType.None)
                                         {
                                             if (compressedSize == 0)
                                             {
-                                                return scratch;
+                                                continue;
                                             }
-
                                             if (encryptUncompressedBlocks && blockTransform != null)
                                             {
-                                                if (dstBuffer != null)
-                                                {
-                                                    Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                                    ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
-                                                    blockTransform.TransformInPlace(destSpan, i);
-                                                }
-                                                else
-                                                {
-                                                    byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
-                                                    Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
-                                                    ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
-                                                    blockTransform.TransformInPlace(destSpan, i);
-                                                    RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
-                                                }
+                                                blockTransform.TransformInPlace(compSpan, i);
                                             }
-                                            else if (dstBuffer != null)
+                                            if (dstBuffer != null)
                                             {
-                                                Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                                ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
+                                                compSpan.CopyTo(dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize));
                                             }
                                             else
                                             {
-                                                int chunkSize = Math.Min(compressedSize, 1024 * 1024);
-                                                byte[] chunkBuf = scratch.EnsureCompressedBuffer(chunkSize);
-                                                int remaining = compressedSize;
-                                                long readOffset = checked(srcFileBaseOffset + compOffset);
-                                                long writeOffset = uncompOffset;
-                                                while (remaining > 0)
-                                                {
-                                                    int toRead = Math.Min(chunkBuf.Length, remaining);
-                                                    int read = RandomAccess.Read(srcHandle, chunkBuf.AsSpan(0, toRead), readOffset);
-                                                    if (read <= 0)
-                                                    {
-                                                        throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {remaining} bytes remaining.");
-                                                    }
-                                                    RandomAccess.Write(dstHandle!, chunkBuf.AsSpan(0, read), writeOffset);
-                                                    readOffset += read;
-                                                    writeOffset += read;
-                                                    remaining -= read;
-                                                }
+                                                RandomAccess.Write(dstHandle!, compSpan, uncompOffset);
                                             }
                                         }
                                         else
                                         {
-                                            byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
-                                            Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
-                                            ReadExactRandomAccess(srcHandle, compSpan, checked(srcFileBaseOffset + compOffset));
                                             blockTransform?.TransformInPlace(compSpan, i);
-
                                             if (dstBuffer != null)
                                             {
                                                 Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
@@ -4379,27 +4301,9 @@ namespace AssetStudio
                                         }
                                     }
                                 }
-                                catch (Exception ex)
+                                else
                                 {
-                                    blockExceptions[currentBlockIndex] = ex;
-                                    loopState.Break();
-                                }
-
-                                return scratch;
-                            },
-                            scratch => scratch.Dispose());
-                    }
-                    else
-                    {
-                        Parallel.For<ParallelBlockScratch>(
-                            0,
-                            blockCount,
-                            parallelOptions,
-                            () => new ParallelBlockScratch(),
-                            (i, loopState, scratch) =>
-                            {
-                                try
-                                {
+                                    int i = currentBlockIndex;
                                     var blockInfo = blocksInfo[i];
                                     var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
                                     int compressedSize = (int)blockInfo.compressedSize;
@@ -4414,84 +4318,234 @@ namespace AssetStudio
                                             return scratch;
                                         }
 
-                                        if (compOffset > srcBufferAvailable - compressedSize)
-                                        {
-                                            int available = (int)Math.Max(0L, srcBufferAvailable - compOffset);
-                                            throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {compressedSize - available} bytes remaining.");
-                                        }
-
-                                        ReadOnlySpan<byte> srcSpan = srcBuffer!.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize);
                                         if (encryptUncompressedBlocks && blockTransform != null)
                                         {
                                             if (dstBuffer != null)
                                             {
                                                 Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                                srcSpan.CopyTo(destSpan);
+                                                ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
                                                 blockTransform.TransformInPlace(destSpan, i);
                                             }
                                             else
                                             {
                                                 byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
                                                 Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
-                                                srcSpan.CopyTo(destSpan);
+                                                ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
                                                 blockTransform.TransformInPlace(destSpan, i);
                                                 RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
                                             }
                                         }
                                         else if (dstBuffer != null)
                                         {
-                                            srcSpan.CopyTo(dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize));
+                                            Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
+                                            ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
                                         }
                                         else
                                         {
-                                            RandomAccess.Write(dstHandle!, srcSpan, uncompOffset);
+                                            int chunkSize = Math.Min(compressedSize, 1024 * 1024);
+                                            byte[] chunkBuf = scratch.EnsureCompressedBuffer(chunkSize);
+                                            int remaining = compressedSize;
+                                            long readOffset = checked(srcFileBaseOffset + compOffset);
+                                            long writeOffset = uncompOffset;
+                                            while (remaining > 0)
+                                            {
+                                                int toRead = Math.Min(chunkBuf.Length, remaining);
+                                                int read = RandomAccess.Read(srcHandle, chunkBuf.AsSpan(0, toRead), readOffset);
+                                                if (read <= 0)
+                                                {
+                                                    throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {remaining} bytes remaining.");
+                                                }
+                                                RandomAccess.Write(dstHandle!, chunkBuf.AsSpan(0, read), writeOffset);
+                                                readOffset += read;
+                                                writeOffset += read;
+                                                remaining -= read;
+                                            }
                                         }
                                     }
                                     else
                                     {
-                                        if (compOffset > srcBufferAvailable - compressedSize)
-                                        {
-                                            int actualRead = (int)Math.Max(0L, srcBufferAvailable - compOffset);
-                                            throw new EndOfStreamException($"Unexpected end of bundle stream: expected {compressedSize} bytes, read {actualRead} bytes.");
-                                        }
-
-                                        ReadOnlySpan<byte> compressedSpan;
-                                        if (blockTransform != null)
-                                        {
-                                            byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
-                                            Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
-                                            srcBuffer!.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize).CopyTo(compSpan);
-                                            blockTransform.TransformInPlace(compSpan, i);
-                                            compressedSpan = compSpan;
-                                        }
-                                        else
-                                        {
-                                            compressedSpan = srcBuffer!.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize);
-                                        }
+                                        byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
+                                        Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
+                                        ReadExactRandomAccess(srcHandle, compSpan, checked(srcFileBaseOffset + compOffset));
+                                        blockTransform?.TransformInPlace(compSpan, i);
 
                                         if (dstBuffer != null)
                                         {
                                             Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                            DecompressCompressedBlock((int)compressionType, compressionType, compressedSpan, destSpan);
+                                            DecompressCompressedBlock((int)compressionType, compressionType, compSpan, destSpan);
                                         }
                                         else
                                         {
                                             byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
                                             Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
-                                            DecompressCompressedBlock((int)compressionType, compressionType, compressedSpan, destSpan);
+                                            DecompressCompressedBlock((int)compressionType, compressionType, compSpan, destSpan);
                                             RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
                                         }
                                     }
                                 }
-                                catch (Exception ex)
-                                {
-                                    blockExceptions[i] = ex;
-                                    loopState.Break();
-                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                blockExceptions[currentBlockIndex] = ex;
+                                loopState?.Break();
+                            }
 
-                                return scratch;
-                            },
-                            scratch => scratch.Dispose());
+                            return scratch;
+                        }
+
+                        if (maxParallel <= 1 || regions.Length <= 1)
+                        {
+                            using var scratch = new ParallelBlockScratch();
+                            for (int regionIdx = 0; regionIdx < regions.Length; regionIdx++)
+                            {
+                                ProcessRegion(regionIdx, loopState: null, scratch);
+                                var region = regions[regionIdx];
+                                bool regionFailed = false;
+                                for (int offset = 0; offset < region.Count; offset++)
+                                {
+                                    if (blockExceptions[sortedIndices[region.StartPos + offset]] != null)
+                                    {
+                                        regionFailed = true;
+                                        break;
+                                    }
+                                }
+                                if (regionFailed)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            Parallel.For<ParallelBlockScratch>(
+                                0,
+                                regions.Length,
+                                parallelOptions,
+                                () => new ParallelBlockScratch(),
+                                (regionIdx, loopState, scratch) => ProcessRegion(regionIdx, loopState, scratch),
+                                scratch => scratch.Dispose());
+                        }
+                    }
+                    else
+                    {
+                        ParallelBlockScratch ProcessMemoryBlock(int i, ParallelLoopState? loopState, ParallelBlockScratch scratch)
+                        {
+                            try
+                            {
+                                var blockInfo = blocksInfo[i];
+                                var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
+                                int compressedSize = (int)blockInfo.compressedSize;
+                                int uncompressedSize = (int)blockInfo.uncompressedSize;
+                                long compOffset = compressedOffsets[i];
+                                long uncompOffset = uncompressedOffsets[i];
+
+                                if (compressionType == CompressionType.None)
+                                {
+                                    if (compressedSize == 0)
+                                    {
+                                        return scratch;
+                                    }
+
+                                    if (compOffset > srcBufferAvailable - compressedSize)
+                                    {
+                                        int available = (int)Math.Max(0L, srcBufferAvailable - compOffset);
+                                        throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {compressedSize - available} bytes remaining.");
+                                    }
+
+                                    ReadOnlySpan<byte> srcSpan = srcBuffer!.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize);
+                                    if (encryptUncompressedBlocks && blockTransform != null)
+                                    {
+                                        if (dstBuffer != null)
+                                        {
+                                            Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
+                                            srcSpan.CopyTo(destSpan);
+                                            blockTransform.TransformInPlace(destSpan, i);
+                                        }
+                                        else
+                                        {
+                                            byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
+                                            Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
+                                            srcSpan.CopyTo(destSpan);
+                                            blockTransform.TransformInPlace(destSpan, i);
+                                            RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
+                                        }
+                                    }
+                                    else if (dstBuffer != null)
+                                    {
+                                        srcSpan.CopyTo(dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize));
+                                    }
+                                    else
+                                    {
+                                        RandomAccess.Write(dstHandle!, srcSpan, uncompOffset);
+                                    }
+                                }
+                                else
+                                {
+                                    if (compOffset > srcBufferAvailable - compressedSize)
+                                    {
+                                        int actualRead = (int)Math.Max(0L, srcBufferAvailable - compOffset);
+                                        throw new EndOfStreamException($"Unexpected end of bundle stream: expected {compressedSize} bytes, read {actualRead} bytes.");
+                                    }
+
+                                    ReadOnlySpan<byte> compressedSpan;
+                                    if (blockTransform != null)
+                                    {
+                                        byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
+                                        Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
+                                        srcBuffer!.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize).CopyTo(compSpan);
+                                        blockTransform.TransformInPlace(compSpan, i);
+                                        compressedSpan = compSpan;
+                                    }
+                                    else
+                                    {
+                                        compressedSpan = srcBuffer!.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize);
+                                    }
+
+                                    if (dstBuffer != null)
+                                    {
+                                        Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
+                                        DecompressCompressedBlock((int)compressionType, compressionType, compressedSpan, destSpan);
+                                    }
+                                    else
+                                    {
+                                        byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
+                                        Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
+                                        DecompressCompressedBlock((int)compressionType, compressionType, compressedSpan, destSpan);
+                                        RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
+                                    }
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                blockExceptions[i] = ex;
+                                loopState?.Break();
+                            }
+
+                            return scratch;
+                        }
+
+                        if (maxParallel <= 1 || blockCount <= 1)
+                        {
+                            using var scratch = new ParallelBlockScratch();
+                            for (int i = 0; i < blockCount; i++)
+                            {
+                                ProcessMemoryBlock(i, loopState: null, scratch);
+                                if (blockExceptions[i] != null)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            Parallel.For<ParallelBlockScratch>(
+                                0,
+                                blockCount,
+                                parallelOptions,
+                                () => new ParallelBlockScratch(),
+                                (i, loopState, scratch) => ProcessMemoryBlock(i, loopState, scratch),
+                                scratch => scratch.Dispose());
+                        }
                     }
                 }
                 finally

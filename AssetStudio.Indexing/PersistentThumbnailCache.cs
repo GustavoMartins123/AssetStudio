@@ -20,6 +20,7 @@ namespace AssetStudio.Indexing
         private const double EvictionHighWaterRatio = 0.85;
         private const int BusyTimeoutMs = 5000;
         private const int DrainBatchSize = 64;
+        private static readonly int WriteQueueCapacity = Math.Max(DrainBatchSize * 4, Environment.ProcessorCount * 64);
         private const int SqliteBatchDeleteParamLimit = 500;
         private const int SqliteErrorNotADb = 26;
         private const string DatabaseFileName = "thumbnails.db";
@@ -150,6 +151,7 @@ namespace AssetStudio.Indexing
         private readonly ConcurrentBag<SqliteConnection> _readPool = new();
         private readonly ConcurrentDictionary<string, long> _pendingTouches = new(StringComparer.Ordinal);
         private readonly Channel<QueueCommand> _writeChannel;
+        private readonly CancellationTokenSource _disposeCts = new();
         private readonly Task _writerTask;
 
         private SqliteConnection? _writeConnection;
@@ -197,11 +199,12 @@ namespace AssetStudio.Indexing
             _maxDiskBytes = maxDiskBytes;
             _maintenanceWriteInterval = maintenanceWriteInterval;
 
-            _writeChannel = Channel.CreateUnbounded<QueueCommand>(new UnboundedChannelOptions
+            _writeChannel = Channel.CreateBounded<QueueCommand>(new BoundedChannelOptions(WriteQueueCapacity)
             {
                 SingleReader = true,
                 SingleWriter = false,
-                AllowSynchronousContinuations = false
+                AllowSynchronousContinuations = false,
+                FullMode = BoundedChannelFullMode.Wait
             });
 
             _writerTask = Task.Run(RunWriterLoopAsync);
@@ -247,46 +250,97 @@ namespace AssetStudio.Indexing
             }
 
             var keyHash = key.ComputeKeyHashHex();
-            lock (_enqueueLock)
+            int attempt = 0;
+            Task<bool>? pendingWait = null;
+            while (Volatile.Read(ref _disposed) == 0)
             {
-                if (Volatile.Read(ref _disposed) != 0)
+                lock (_enqueueLock)
+                {
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        return;
+                    }
+
+                    var nextSeq = _nextSeq + 1;
+                    var pending = new PendingWrite(nextSeq, key, keyHash, metadata, compressedBytes);
+                    if (_writeChannel.Writer.TryWrite(new QueueCommand(pending)))
+                    {
+                        _nextSeq = nextSeq;
+                        return;
+                    }
+                }
+
+                if (!WaitForQueueSpace(attempt++, ref pendingWait))
                 {
                     return;
                 }
-
-                var seq = ++_nextSeq;
-                var pending = new PendingWrite(seq, key, keyHash, metadata, compressedBytes);
-                _writeChannel.Writer.TryWrite(new QueueCommand(pending));
             }
         }
 
-        public Task FlushAsync(CancellationToken cancellationToken = default)
+        public async Task FlushAsync(CancellationToken cancellationToken = default)
         {
             if (Volatile.Read(ref _disposed) != 0)
             {
-                return _writerTask.IsCompleted ? Task.CompletedTask : _writerTask.WaitAsync(cancellationToken);
+                await (_writerTask.IsCompleted ? Task.CompletedTask : _writerTask.WaitAsync(cancellationToken)).ConfigureAwait(false);
+                return;
             }
 
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            bool written;
-            lock (_enqueueLock)
+            var command = new QueueCommand(tcs);
+
+            while (true)
             {
-                if (Volatile.Read(ref _disposed) != 0)
+                bool disposed = false;
+                bool enqueued = false;
+                lock (_enqueueLock)
                 {
-                    written = false;
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        disposed = true;
+                    }
+                    else
+                    {
+                        enqueued = _writeChannel.Writer.TryWrite(command);
+                    }
                 }
-                else
+
+                if (disposed)
                 {
-                    written = _writeChannel.Writer.TryWrite(new QueueCommand(tcs));
+                    break;
+                }
+
+                if (enqueued)
+                {
+                    await (cancellationToken.CanBeCanceled ? tcs.Task.WaitAsync(cancellationToken) : tcs.Task).ConfigureAwait(false);
+                    return;
+                }
+
+                try
+                {
+                    using var linkedCts = cancellationToken.CanBeCanceled
+                        ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token)
+                        : null;
+                    var waitToken = linkedCts?.Token ?? _disposeCts.Token;
+                    if (!await _writeChannel.Writer.WaitToWriteAsync(waitToken).ConfigureAwait(false))
+                    {
+                        break;
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) != 0)
+                {
+                    break;
+                }
+                catch (ChannelClosedException)
+                {
+                    break;
                 }
             }
 
-            if (!written)
-            {
-                return _writerTask.IsCompleted ? Task.CompletedTask : _writerTask.WaitAsync(cancellationToken);
-            }
-
-            return cancellationToken.CanBeCanceled ? tcs.Task.WaitAsync(cancellationToken) : tcs.Task;
+            await (_writerTask.IsCompleted ? Task.CompletedTask : _writerTask.WaitAsync(cancellationToken)).ConfigureAwait(false);
         }
 
         public bool TryReadMetadata(ThumbnailCacheKey key, out ThumbnailMetadataEntry? metadata)
@@ -591,6 +645,14 @@ namespace AssetStudio.Indexing
                 return;
             }
 
+            try
+            {
+                _disposeCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
             lock (_enqueueLock)
             {
                 _writeChannel.Writer.TryComplete();
@@ -619,6 +681,7 @@ namespace AssetStudio.Indexing
             }
 
             _lifecycleLock.Dispose();
+            _disposeCts.Dispose();
         }
 
         private async Task RunWriterLoopAsync()
@@ -1440,27 +1503,88 @@ namespace AssetStudio.Indexing
             HashSet<string>? targetSet = null,
             int decoderVersion = 0)
         {
-            lock (_enqueueLock)
+            int attempt = 0;
+            Task<bool>? pendingWait = null;
+            while (Volatile.Read(ref _disposed) == 0)
             {
-                if (Volatile.Read(ref _disposed) != 0)
+                lock (_enqueueLock)
                 {
-                    return;
-                }
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        return;
+                    }
 
-                var cutoffSeq = ++_nextSeq;
-                var fence = new InvalidationFence(kind, cutoffSeq, target, targetSet, decoderVersion);
-                lock (_fenceLock)
-                {
-                    _activeFences.Add(fence);
-                }
+                    var cutoffSeq = _nextSeq + 1;
+                    var fence = new InvalidationFence(kind, cutoffSeq, target, targetSet, decoderVersion);
+                    lock (_fenceLock)
+                    {
+                        _activeFences.Add(fence);
+                    }
 
-                if (!_writeChannel.Writer.TryWrite(new QueueCommand(fence)))
-                {
+                    if (_writeChannel.Writer.TryWrite(new QueueCommand(fence)))
+                    {
+                        _nextSeq = cutoffSeq;
+                        return;
+                    }
+
                     lock (_fenceLock)
                     {
                         _activeFences.Remove(fence);
                     }
                 }
+
+                if (!WaitForQueueSpace(attempt++, ref pendingWait))
+                {
+                    return;
+                }
+            }
+        }
+
+        private bool WaitForQueueSpace(int attempt, ref Task<bool>? pendingWait)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
+            if (attempt < 8)
+            {
+                Thread.Yield();
+                return Volatile.Read(ref _disposed) == 0;
+            }
+
+            try
+            {
+                var token = _disposeCts.Token;
+                if (token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+                {
+                    return false;
+                }
+
+                if (pendingWait == null)
+                {
+                    var waitTask = _writeChannel.Writer.WaitToWriteAsync(token);
+                    if (waitTask.IsCompletedSuccessfully)
+                    {
+                        return waitTask.Result;
+                    }
+
+                    pendingWait = waitTask.AsTask();
+                }
+
+                pendingWait.Wait(5, token);
+                if (pendingWait.IsCompleted)
+                {
+                    var completed = pendingWait;
+                    pendingWait = null;
+                    return completed.IsCompletedSuccessfully && completed.Result;
+                }
+
+                return Volatile.Read(ref _disposed) == 0;
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or ChannelClosedException)
+            {
+                return false;
             }
         }
 

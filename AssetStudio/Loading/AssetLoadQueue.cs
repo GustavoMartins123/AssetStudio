@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio;
 
@@ -18,9 +19,12 @@ internal sealed class AssetLoadQueue(AssetsManager manager)
 
         var budget = manager.MemoryBudget;
         var workPriority = highPriority ? WorkPriority.Interactive : WorkPriority.Batch;
+        var coordPriority = highPriority ? WorkloadPriority.Interactive : WorkloadPriority.Normal;
+        int coordinatedIo = GlobalWorkloadCoordinator.Default.GetEffectiveConcurrency(WorkloadKind.IoBound, coordPriority);
+        int boundedConfigured = Math.Min(configuredThreadCount, coordinatedIo);
         int effectiveThreads = budget != null
-            ? Math.Min(configuredThreadCount, budget.Policy.MaxIoConcurrency)
-            : configuredThreadCount;
+            ? Math.Min(boundedConfigured, budget.EffectiveMaxIoConcurrency)
+            : boundedConfigured;
         int threadCount = Math.Min(highPriority && manager.LazyLoading ? 1 : effectiveThreads, Math.Max(1, context.Queue.Count));
         if (threadCount < 1) threadCount = 1;
         using var lazyLoadGateLease = manager.LazyLoading && !highPriority ? manager.Concurrency.GetLazyLoadGate(configuredThreadCount) : null;

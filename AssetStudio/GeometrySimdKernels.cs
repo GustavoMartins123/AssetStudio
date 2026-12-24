@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio
 {
@@ -38,7 +39,11 @@ namespace AssetStudio
                 && vertexCount >= ParallelVertexThreshold
                 && !(isContiguous && format == MeshHelper.VertexFormat.Float))
             {
-                int workerCount = Math.Min(Environment.ProcessorCount, MaxParallelWorkers);
+                int requestedWorkers = Math.Min(Environment.ProcessorCount, MaxParallelWorkers);
+                int workerCount = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                    WorkloadKind.CpuBound,
+                    WorkloadPriority.Normal,
+                    requestedWorkers);
                 if (workerCount > 1)
                 {
                     int chunkVertices = (int)((((long)vertexCount + workerCount - 1L) / workerCount + 31L) & ~31L);
@@ -152,7 +157,11 @@ namespace AssetStudio
                 && vertexCount >= ParallelVertexThreshold
                 && !(isContiguous && format is MeshHelper.VertexFormat.UInt32 or MeshHelper.VertexFormat.SInt32))
             {
-                int workerCount = Math.Min(Environment.ProcessorCount, MaxParallelWorkers);
+                int requestedWorkers = Math.Min(Environment.ProcessorCount, MaxParallelWorkers);
+                int workerCount = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                    WorkloadKind.CpuBound,
+                    WorkloadPriority.Normal,
+                    requestedWorkers);
                 if (workerCount > 1)
                 {
                     int chunkVertices = (int)((((long)vertexCount + workerCount - 1L) / workerCount + 31L) & ~31L);

@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio;
 
@@ -2151,9 +2152,13 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        int maxWorkers = state.Options.MaxTextureExportParallelism is > 0
+        int requestedWorkers = state.Options.MaxTextureExportParallelism is > 0
             ? Math.Clamp(state.Options.MaxTextureExportParallelism.Value, 1, Math.Max(1, Environment.ProcessorCount))
             : Math.Clamp(Environment.ProcessorCount, 1, MaxLiveTextureBatchCount);
+        int maxWorkers = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.Background,
+            WorkloadPriority.Background,
+            requestedWorkers);
         int effectiveWorkers = Math.Min(maxWorkers, total);
 
         if (effectiveWorkers <= 1 || total == 1)
@@ -2407,9 +2412,13 @@ public sealed partial class UnityProjectExporterService
         // (sharing SerializedFile/.resS readers safely), export FBX files in parallel within each
         // batch, and immediately call Mesh.ReleaseProcessedData() on every mesh processed solely
         // for export so hundreds of exported meshes never pin large LOH arrays across the scene.
+        int meshDop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.Background,
+            WorkloadPriority.Background,
+            Math.Clamp(Environment.ProcessorCount, 1, MeshExportBatchSize));
         var parallelOpts = new ParallelOptions
         {
-            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, MeshExportBatchSize),
+            MaxDegreeOfParallelism = meshDop,
             CancellationToken = cancellationToken
         };
 
@@ -2545,9 +2554,13 @@ public sealed partial class UnityProjectExporterService
                     }
                 }
 
-                if (batch.Count == 1)
+                if (batch.Count == 1 || meshDop <= 1)
                 {
-                    WriteSingleMeshFbx(batch[0]);
+                    for (int b = 0; b < batch.Count; b++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        WriteSingleMeshFbx(batch[b]);
+                    }
                 }
                 else if (batch.Count > 1)
                 {

@@ -173,21 +173,41 @@ namespace AssetStudio
                         && assetsFile.assetsManager is { } manager)
                     {
                         var key = NormalizePath(sibling);
-                        FileReader? created = null;
-                        BinaryReader resolvedReader;
+                        BinaryReader? resolvedReader;
                         lock (manager.loadLock)
                         {
-                            if (!manager.resourceFileReaders.TryGetValue(key, out var existingReader))
+                            manager.resourceFileReaders.TryGetValue(key, out resolvedReader);
+                        }
+
+                        if (resolvedReader == null)
+                        {
+                            var created = new FileReader(sibling);
+                            bool registered = false;
+                            try
                             {
-                                created = new FileReader(sibling);
-                                resolvedReader = created;
-                                manager.RegisterResourceFileReader(created, key);
+                                lock (manager.loadLock)
+                                {
+                                    if (manager.resourceFileReaders.TryGetValue(key, out var existingReader))
+                                    {
+                                        resolvedReader = existingReader;
+                                    }
+                                    else
+                                    {
+                                        manager.RegisterResourceFileReader(created, key);
+                                        resolvedReader = created;
+                                        registered = true;
+                                    }
+                                }
                             }
-                            else
+                            finally
                             {
-                                resolvedReader = existingReader;
+                                if (!registered)
+                                {
+                                    created.Dispose();
+                                }
                             }
                         }
+
                         reader = resolvedReader;
                         needSearch = false;
                         return CloneIfFileReader(resolvedReader, out shouldDispose);

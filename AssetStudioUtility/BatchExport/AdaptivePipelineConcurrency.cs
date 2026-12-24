@@ -1,6 +1,8 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.IO;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.BatchExport
 {
@@ -50,9 +52,22 @@ namespace AssetStudio.BatchExport
             StorageIoProfile inputProfile = StorageVolumeProfiler.GetProfileForPath(inputPath);
             StorageIoProfile outputProfile = StorageVolumeProfiler.GetProfileForPath(outputPath);
 
-            int processorCount = Math.Max(1, Environment.ProcessorCount);
-            int? maxCpuConcurrency = null;
-            int? maxIoConcurrency = null;
+            int processorCount = Math.Max(1, GlobalWorkloadCoordinator.Default.EffectiveCpuCores);
+            int downstreamHint = maxDegreeOfParallelism.HasValue && maxDegreeOfParallelism.Value > 0
+                ? maxDegreeOfParallelism.Value
+                : 0;
+            string? inputVolumeKey = TryGetVolumeKey(inputPath);
+            int coordinatedCpu = GlobalWorkloadCoordinator.Default.GetEffectiveConcurrency(
+                WorkloadKind.CpuBound,
+                WorkloadPriority.Background,
+                downstreamCapacityHint: downstreamHint);
+            int coordinatedIo = GlobalWorkloadCoordinator.Default.GetEffectiveConcurrency(
+                WorkloadKind.IoBound,
+                WorkloadPriority.Background,
+                volumeKey: inputVolumeKey,
+                downstreamCapacityHint: downstreamHint);
+            int? maxCpuConcurrency;
+            int? maxIoConcurrency;
             long availableMemoryBytes;
 
             if (memoryBudget != null)
@@ -62,8 +77,8 @@ namespace AssetStudio.BatchExport
                 long totalRemaining = Math.Max(0L, snapshot.EffectiveMaxTotalMemoryBytes - snapshot.CurrentReservedBytes);
                 long effectiveTotal = totalRemaining > 0 ? totalRemaining : snapshot.EffectiveMaxTotalMemoryBytes;
                 availableMemoryBytes = exportCap > 0 ? Math.Min(exportCap, effectiveTotal) : effectiveTotal;
-                maxCpuConcurrency = Math.Max(1, memoryBudget.EffectiveMaxCpuConcurrency);
-                maxIoConcurrency = Math.Max(1, memoryBudget.EffectiveMaxIoConcurrency);
+                maxCpuConcurrency = Math.Max(1, Math.Min(memoryBudget.EffectiveMaxCpuConcurrency, coordinatedCpu));
+                maxIoConcurrency = Math.Max(1, Math.Min(memoryBudget.EffectiveMaxIoConcurrency, coordinatedIo));
             }
             else
             {
@@ -72,6 +87,8 @@ namespace AssetStudio.BatchExport
                     ? gcInfo.TotalAvailableMemoryBytes
                     : DefaultFallbackAvailableMemoryBytes;
                 availableMemoryBytes = Math.Max(MinEstimatedItemBytes, totalAvailable / 4);
+                maxCpuConcurrency = Math.Max(1, coordinatedCpu);
+                maxIoConcurrency = Math.Max(1, coordinatedIo);
             }
 
             return CalculateForMedia(
@@ -230,6 +247,23 @@ namespace AssetStudio.BatchExport
             StorageMediaKind.NvmeSsd => Math.Clamp(cores / 2, 2, 8),
             _ => Math.Clamp(cores / 2, 1, 2)
         };
+
+        private static string? TryGetVolumeKey(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return null;
+            }
+
+            try
+            {
+                return Path.GetPathRoot(Path.GetFullPath(path));
+            }
+            catch
+            {
+                return null;
+            }
+        }
 
         private static long SaturatingMultiply(long a, long b)
         {

@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Text;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 using static AssetStudio.AssetsManager;
 
 namespace AssetStudio;
@@ -46,6 +47,7 @@ internal sealed class AssetObjectReader(AssetsManager manager)
 
         var budget = manager.MemoryBudget;
         var workPriority = highPriority ? WorkPriority.Interactive : WorkPriority.Batch;
+        var coordPriority = highPriority ? WorkloadPriority.Interactive : WorkloadPriority.Normal;
 
         if (manager.LazyLoading)
         {
@@ -54,11 +56,16 @@ internal sealed class AssetObjectReader(AssetsManager manager)
         }
 
         var configuredEagerReadThreads = GetConfiguredThreadCount("ASSETSTUDIO_READ_THREADS", DefaultReadThreadRatio);
+        var coordinatedEagerReadThreads = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.CpuBound,
+            coordPriority,
+            configuredEagerReadThreads);
+        var eagerDop = budget != null
+            ? Math.Max(1, Math.Min(coordinatedEagerReadThreads, budget.EffectiveMaxCpuConcurrency))
+            : coordinatedEagerReadThreads;
         var parallelOptions = new System.Threading.Tasks.ParallelOptions
         {
-            MaxDegreeOfParallelism = budget != null
-                ? Math.Max(1, Math.Min(configuredEagerReadThreads, budget.Policy.MaxCpuConcurrency))
-                : configuredEagerReadThreads,
+            MaxDegreeOfParallelism = eagerDop,
             CancellationToken = context.CancellationToken
         };
 
@@ -186,13 +193,18 @@ internal sealed class AssetObjectReader(AssetsManager manager)
     {
         var budget = manager.MemoryBudget;
         var workPriority = highPriority ? WorkPriority.Interactive : WorkPriority.Batch;
+        var coordPriority = highPriority ? WorkloadPriority.Interactive : WorkloadPriority.Normal;
         var threads = AssetLoadConcurrency.GetConfiguredThreadCountOrDefault(
             "ASSETSTUDIO_LAZY_READ_THREADS", AssetLoadConcurrency.DefaultLazyReadThreadCount);
+        int coordinatedThreads = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.CpuBound,
+            coordPriority,
+            threads);
         int parallelism = highPriority
             ? 1
             : budget == null
-                ? Math.Max(1, threads)
-                : Math.Max(1, Math.Min(threads, budget.Policy.MaxCpuConcurrency));
+                ? Math.Max(1, coordinatedThreads)
+                : Math.Max(1, Math.Min(coordinatedThreads, budget.EffectiveMaxCpuConcurrency));
         using var gateLease = highPriority ? null : manager.Concurrency.GetLazyReadGate(threads);
         var gate = gateLease?.Semaphore;
         int progressValue = 0;

@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 using Microsoft.Data.Sqlite;
 using SQLitePCL;
 
@@ -3423,7 +3424,8 @@ namespace AssetStudio.Indexing
             SqliteConnection conn,
             SqliteTransaction transaction,
             long projectId,
-            out bool hadStagedHashes)
+            out bool hadStagedHashes,
+            CancellationToken cancellationToken = default)
         {
             hadStagedHashes = false;
 
@@ -3771,139 +3773,158 @@ namespace AssetStudio.Indexing
             // 5) Parallel bone-hash counting per clip using O(touched) thread-local L1 scratch arrays.
             int rigCount = resolvedRigs.Length;
             var perClipWinners = new List<StagedClipMatchRow>?[clips.Length];
+            int matchDop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.Background,
+                WorkloadPriority.Background,
+                Math.Max(1, Math.Min(Environment.ProcessorCount, 12)));
             var parallelOptions = new System.Threading.Tasks.ParallelOptions
             {
-                MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount, 12))
+                MaxDegreeOfParallelism = matchDop,
+                CancellationToken = cancellationToken
             };
 
-            System.Threading.Tasks.Parallel.For(
-                0,
-                clips.Length,
-                parallelOptions,
-                () => (Counts: new int[rigCount], Touched: new int[rigCount]),
-                (ci, _, scratch) =>
+            (int[] Counts, int[] Touched) ScoreClip(int ci, (int[] Counts, int[] Touched) scratch)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var clip = clips[ci];
+                var probes = clip.Probes;
+                int probeCount = probes.Length;
+                if (probeCount == 0)
                 {
-                    var clip = clips[ci];
-                    var probes = clip.Probes;
-                    int probeCount = probes.Length;
-                    if (probeCount == 0)
-                    {
-                        return scratch;
-                    }
-
-                    var counts = scratch.Counts;
-                    var touched = scratch.Touched;
-                    int touchedCount = 0;
-
-                    for (int p = 0; p < probeCount; p++)
-                    {
-                        if (!rigsByHash.TryGetValue(probes[p], out var matchingRigs))
-                        {
-                            continue;
-                        }
-
-                        for (int r = 0; r < matchingRigs.Length; r++)
-                        {
-                            int rigId = matchingRigs[r];
-                            if (counts[rigId] == 0)
-                            {
-                                touched[touchedCount++] = rigId;
-                            }
-                            counts[rigId]++;
-                        }
-                    }
-
-                    if (touchedCount == 0)
-                    {
-                        return scratch;
-                    }
-
-                    int minRequired = probeCount <= 2
-                        ? probeCount
-                        : probeCount <= 5
-                            ? probeCount - 1
-                            : Math.Max(3, probeCount / 4);
-
-                    Dictionary<StagedRigKey, (int BestScore, int BestMatched)>? deduped = null;
-                    for (int t = 0; t < touchedCount; t++)
-                    {
-                        int rigId = touched[t];
-                        int matched = counts[rigId];
-                        counts[rigId] = 0;
-
-                        if (matched < minRequired)
-                        {
-                            continue;
-                        }
-
-                        var rig = resolvedRigs[rigId];
-                        if (!rig.IsValidTarget)
-                        {
-                            continue;
-                        }
-
-                        int sameFileBonus = (clip.SourceFileId >= 0
-                            && (clip.SourceFileId == rig.AvatarSourceFileId || clip.SourceFileId == rig.MeshSourceFileId))
-                            ? 50
-                            : 0;
-                        int score = ((matched * 1000) / Math.Max(1, probeCount))
-                            + (matched * 100)
-                            + rig.StaticBonus
-                            + sameFileBonus;
-
-                        deduped ??= new Dictionary<StagedRigKey, (int, int)>();
-                        var resolvedKey = new StagedRigKey(rig.AvatarId, rig.AnimatorId, rig.MeshId, rig.GroupId);
-                        if (deduped.TryGetValue(resolvedKey, out var prev))
-                        {
-                            deduped[resolvedKey] = (Math.Max(prev.BestScore, score), Math.Max(prev.BestMatched, matched));
-                        }
-                        else
-                        {
-                            deduped[resolvedKey] = (score, matched);
-                        }
-                    }
-
-                    if (deduped == null || deduped.Count == 0)
-                    {
-                        return scratch;
-                    }
-
-                    var rows = new List<StagedClipMatchRow>(deduped.Count);
-                    foreach (var kv in deduped)
-                    {
-                        rows.Add(new StagedClipMatchRow(
-                            clip.ClipId,
-                            kv.Key.AnimatorId,
-                            kv.Key.AvatarId,
-                            kv.Key.MeshId,
-                            kv.Key.GroupId,
-                            kv.Value.BestScore,
-                            kv.Value.BestMatched,
-                            clip.TotalClipBones));
-                    }
-
-                    rows.Sort(static (a, b) =>
-                    {
-                        int cmp = b.Score.CompareTo(a.Score);
-                        if (cmp != 0) return cmp;
-                        cmp = b.MatchedProbes.CompareTo(a.MatchedProbes);
-                        if (cmp != 0) return cmp;
-                        cmp = string.Compare(a.AvatarId, b.AvatarId, StringComparison.Ordinal);
-                        if (cmp != 0) return cmp;
-                        cmp = string.Compare(a.MeshId, b.MeshId, StringComparison.Ordinal);
-                        if (cmp != 0) return cmp;
-                        return string.Compare(a.GroupId, b.GroupId, StringComparison.Ordinal);
-                    });
-
-                    if (rows.Count > 16)
-                    {
-                        rows.RemoveRange(16, rows.Count - 16);
-                    }
-
-                    perClipWinners[ci] = rows;
                     return scratch;
-                },
-                _ => { });
+                }
+
+                var counts = scratch.Counts;
+                var touched = scratch.Touched;
+                int touchedCount = 0;
+
+                for (int p = 0; p < probeCount; p++)
+                {
+                    if (!rigsByHash.TryGetValue(probes[p], out var matchingRigs))
+                    {
+                        continue;
+                    }
+
+                    for (int r = 0; r < matchingRigs.Length; r++)
+                    {
+                        int rigId = matchingRigs[r];
+                        if (counts[rigId] == 0)
+                        {
+                            touched[touchedCount++] = rigId;
+                        }
+                        counts[rigId]++;
+                    }
+                }
+
+                if (touchedCount == 0)
+                {
+                    return scratch;
+                }
+
+                int minRequired = probeCount <= 2
+                    ? probeCount
+                    : probeCount <= 5
+                        ? probeCount - 1
+                        : Math.Max(3, probeCount / 4);
+
+                Dictionary<StagedRigKey, (int BestScore, int BestMatched)>? deduped = null;
+                for (int t = 0; t < touchedCount; t++)
+                {
+                    int rigId = touched[t];
+                    int matched = counts[rigId];
+                    counts[rigId] = 0;
+
+                    if (matched < minRequired)
+                    {
+                        continue;
+                    }
+
+                    var rig = resolvedRigs[rigId];
+                    if (!rig.IsValidTarget)
+                    {
+                        continue;
+                    }
+
+                    int sameFileBonus = (clip.SourceFileId >= 0
+                        && (clip.SourceFileId == rig.AvatarSourceFileId || clip.SourceFileId == rig.MeshSourceFileId))
+                        ? 50
+                        : 0;
+                    int score = ((matched * 1000) / Math.Max(1, probeCount))
+                        + (matched * 100)
+                        + rig.StaticBonus
+                        + sameFileBonus;
+
+                    deduped ??= new Dictionary<StagedRigKey, (int, int)>();
+                    var resolvedKey = new StagedRigKey(rig.AvatarId, rig.AnimatorId, rig.MeshId, rig.GroupId);
+                    if (deduped.TryGetValue(resolvedKey, out var prev))
+                    {
+                        deduped[resolvedKey] = (Math.Max(prev.BestScore, score), Math.Max(prev.BestMatched, matched));
+                    }
+                    else
+                    {
+                        deduped[resolvedKey] = (score, matched);
+                    }
+                }
+
+                if (deduped == null || deduped.Count == 0)
+                {
+                    return scratch;
+                }
+
+                var rows = new List<StagedClipMatchRow>(deduped.Count);
+                foreach (var kv in deduped)
+                {
+                    rows.Add(new StagedClipMatchRow(
+                        clip.ClipId,
+                        kv.Key.AnimatorId,
+                        kv.Key.AvatarId,
+                        kv.Key.MeshId,
+                        kv.Key.GroupId,
+                        kv.Value.BestScore,
+                        kv.Value.BestMatched,
+                        clip.TotalClipBones));
+                }
+
+                rows.Sort(static (a, b) =>
+                {
+                    int cmp = b.Score.CompareTo(a.Score);
+                    if (cmp != 0) return cmp;
+                    cmp = b.MatchedProbes.CompareTo(a.MatchedProbes);
+                    if (cmp != 0) return cmp;
+                    cmp = string.Compare(a.AvatarId, b.AvatarId, StringComparison.Ordinal);
+                    if (cmp != 0) return cmp;
+                    cmp = string.Compare(a.MeshId, b.MeshId, StringComparison.Ordinal);
+                    if (cmp != 0) return cmp;
+                    return string.Compare(a.GroupId, b.GroupId, StringComparison.Ordinal);
+                });
+
+                if (rows.Count > 16)
+                {
+                    rows.RemoveRange(16, rows.Count - 16);
+                }
+
+                perClipWinners[ci] = rows;
+                return scratch;
+            }
+
+            if (matchDop <= 1 || clips.Length <= 1)
+            {
+                var scratch = (Counts: new int[rigCount], Touched: new int[rigCount]);
+                for (int ci = 0; ci < clips.Length; ci++)
+                {
+                    scratch = ScoreClip(ci, scratch);
+                }
+            }
+            else
+            {
+                System.Threading.Tasks.Parallel.For(
+                    0,
+                    clips.Length,
+                    parallelOptions,
+                    () => (Counts: new int[rigCount], Touched: new int[rigCount]),
+                    (ci, _, scratch) => ScoreClip(ci, scratch),
+                    _ => { });
+            }
 
             // 6) Bulk upsert winning BoneHashMatch rows into AnimationClipTargets inside the active transaction.
             bool promotedAnyAvatarMatch = false;

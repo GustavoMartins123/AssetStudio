@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio;
 
@@ -167,9 +168,27 @@ internal sealed class ModelTextureQueue(ImageFormat imageFormat)
                 }
 
                 if (decodedCount == 1)
+                {
                     EncodeTexture(0);
+                }
                 else
-                    Parallel.For(0, decodedCount, new ParallelOptions { MaxDegreeOfParallelism = decodedCount }, EncodeTexture);
+                {
+                    int encodeDop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                        WorkloadKind.Background,
+                        WorkloadPriority.Background,
+                        decodedCount);
+                    if (encodeDop <= 1)
+                    {
+                        for (int i = 0; i < decodedCount; i++)
+                        {
+                            EncodeTexture(i);
+                        }
+                    }
+                    else
+                    {
+                        Parallel.For(0, decodedCount, new ParallelOptions { MaxDegreeOfParallelism = encodeDop }, EncodeTexture);
+                    }
+                }
 
                 // Append encoded textures in deterministic order (spilling to temp blob store when enabled).
                 for (int i = 0; i < decodedCount; i++)

@@ -11,6 +11,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using AssetStudio.Containers;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio
 {
@@ -432,10 +433,18 @@ namespace AssetStudio
                 }
             }
 
+            var configuredScanThreads = AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_SCAN_THREADS", 0.6);
+            var scanIoProfile = StorageVolumeProfiler.GetProfileForPath(result.RootPath);
+            var volumeScanCap = Math.Max(1, Math.Min(configuredScanThreads, scanIoProfile.MaxConcurrentReads));
+            var scanDop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.IoBound,
+                WorkloadPriority.Normal,
+                volumeScanCap,
+                volumeKey: Path.GetPathRoot(result.RootPath));
             var parallelOptions = new System.Threading.Tasks.ParallelOptions
             {
                 CancellationToken = cancellationToken,
-                MaxDegreeOfParallelism = AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_SCAN_THREADS", 0.6)
+                MaxDegreeOfParallelism = scanDop
             };
 
             System.Threading.Tasks.Parallel.ForEach(
@@ -846,18 +855,38 @@ namespace AssetStudio
             var reprobedBag = new ConcurrentBag<(ScannedFileInfo Info, bool IsError)>();
             if (filesToReprobe.Count > 0)
             {
-                var parallelOptions = new System.Threading.Tasks.ParallelOptions
+                var configuredScanThreads = AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_SCAN_THREADS", 0.6);
+                var scanIoProfile = StorageVolumeProfiler.GetProfileForPath(updated.RootPath);
+                var volumeScanCap = Math.Max(1, Math.Min(configuredScanThreads, scanIoProfile.MaxConcurrentReads));
+                var scanDop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                    WorkloadKind.IoBound,
+                    WorkloadPriority.Normal,
+                    volumeScanCap,
+                    volumeKey: Path.GetPathRoot(updated.RootPath));
+                if (scanDop <= 1)
                 {
-                    CancellationToken = cancellationToken,
-                    MaxDegreeOfParallelism = AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_SCAN_THREADS", 0.6)
-                };
+                    for (int i = 0; i < filesToReprobe.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var scanned = ProbeSingleFile(filesToReprobe[i], out var isError);
+                        reprobedBag.Add((scanned, isError));
+                    }
+                }
+                else
+                {
+                    var parallelOptions = new System.Threading.Tasks.ParallelOptions
+                    {
+                        CancellationToken = cancellationToken,
+                        MaxDegreeOfParallelism = scanDop
+                    };
 
-                System.Threading.Tasks.Parallel.ForEach(filesToReprobe, parallelOptions, file =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var scanned = ProbeSingleFile(file, out var isError);
-                    reprobedBag.Add((scanned, isError));
-                });
+                    System.Threading.Tasks.Parallel.ForEach(filesToReprobe, parallelOptions, file =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var scanned = ProbeSingleFile(file, out var isError);
+                        reprobedBag.Add((scanned, isError));
+                    });
+                }
             }
 
             long totalBytes = 0;
