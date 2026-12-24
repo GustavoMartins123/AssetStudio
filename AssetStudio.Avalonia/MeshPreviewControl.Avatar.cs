@@ -1895,7 +1895,7 @@ namespace AssetStudio.Avalonia
             {
                 scene3DSuspendedByHiddenTab = false;
                 colliderBuildCancelledByHiddenTab = false;
-                if (IsVisible)
+                if (IsEffectivelyVisible)
                 {
                     RequestNextFrameRendering();
                 }
@@ -3182,7 +3182,7 @@ namespace AssetStudio.Avalonia
 
         private void OnAnimationTick(object? sender, EventArgs e)
         {
-            if (!isAnimPlaying || AnimTotalFrames <= 0)
+            if (!isAnimPlaying || AnimTotalFrames <= 0 || _suspendedForHiddenTab || !IsEffectivelyVisible)
             {
                 return;
             }

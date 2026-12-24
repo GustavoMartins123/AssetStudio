@@ -49,11 +49,15 @@ namespace AssetStudio.Avalonia
     public partial class MeshPreviewControl
     {
         public const int SceneCameraSettleDelayMs = 150;
-        internal const int SceneShaderMaxSettledLongEdge = 2560;
         internal const float SceneShaderPoseAbsoluteEpsilon = 1e-5f;
         internal const float SceneShaderPoseRelativeEpsilon = 1e-6f;
         internal const int AngleZeroCopyMaxConsecutiveFailures = 3;
 
+        private int _maxGpuTextureDimension2D;
+        private int _angleBusyConsecutiveCount;
+        private int _angleBusyRetryPostPending;
+        private global::Avalonia.Threading.DispatcherTimer? _angleBusyRetryTimer;
+        private int _deferredShaderLiveUpdatePosted;
         private int _lastRequestedSceneShaderWidth;
         private int _lastRequestedSceneShaderHeight;
         private Scene3DPreviewSnapshot? _shaderViewPooledSnapshot;
@@ -474,7 +478,9 @@ void main()
         }
 
         public bool IsScene3DRenderingPaused =>
-            !isScene3DMode || scene3DSuspendedByHiddenTab || !IsVisible;
+            !isScene3DMode || scene3DSuspendedByHiddenTab || !IsEffectivelyVisible;
+
+        internal int MaxGpuTextureDimension2D => Volatile.Read(ref _maxGpuTextureDimension2D);
 
         private bool _nativeScenePresentationActive;
         internal bool NativeScenePresentationActive
@@ -756,7 +762,8 @@ void main()
             double logicalWidth,
             double logicalHeight,
             double renderScaling,
-            bool isInteractiveQuality = false)
+            bool isInteractiveQuality = false,
+            int maxTextureDimension = 0)
         {
             _ = isInteractiveQuality;
             double safeLogicalW = double.IsFinite(logicalWidth) && logicalWidth > 0 ? logicalWidth : 1.0;
@@ -768,12 +775,15 @@ void main()
             double targetW = safeLogicalW * baseScale;
             double targetH = safeLogicalH * baseScale;
 
-            double longEdge = Math.Max(targetW, targetH);
-            if (longEdge > SceneShaderMaxSettledLongEdge)
+            if (maxTextureDimension > 0)
             {
-                double clampFactor = SceneShaderMaxSettledLongEdge / longEdge;
-                targetW *= clampFactor;
-                targetH *= clampFactor;
+                double longEdge = Math.Max(targetW, targetH);
+                if (longEdge > maxTextureDimension)
+                {
+                    double clampFactor = maxTextureDimension / longEdge;
+                    targetW *= clampFactor;
+                    targetH *= clampFactor;
+                }
             }
 
             int width = Math.Max(1, (int)Math.Round(targetW, MidpointRounding.AwayFromZero));
@@ -969,7 +979,12 @@ void main()
             }
 
             double scale = global::Avalonia.Controls.TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
-            var (width, height) = ComputeSceneShaderTargetSize(Bounds.Width, Bounds.Height, scale, isInteractiveQuality: false);
+            var (width, height) = ComputeSceneShaderTargetSize(
+                Bounds.Width,
+                Bounds.Height,
+                scale,
+                isInteractiveQuality: false,
+                maxTextureDimension: Volatile.Read(ref _maxGpuTextureDimension2D));
             SetSceneShaderTargetSize(width, height);
             Scene3DLiveTransformOverride[] overrides;
             int sessionVersion;
@@ -1088,7 +1103,8 @@ void main()
             ulong visibleLayerMask = Scene3DCullingAccelerator.BuildVisibleLayerMask(filters.VisibleLayers, out bool hasOutOfRangeLayers);
             var visible = AcquireSceneShaderViewItemBuffer(snapshot, Math.Min(Math.Max(scanCount, 64), 2048));
             HashSet<int>? liveEditedItems = null;
-            const float ShadowOnlyMaxDistSq = 250f * 250f;
+            float activeShadowDistance = ResolveActiveShadowDistance(snapshot.Environment, effectiveLighting.MainLightInfo, camera.NearPlane, camera.FarPlane);
+            float shadowOnlyMaxDistSq = activeShadowDistance * activeShadowDistance;
 
             var snapshotItems = snapshot.Items;
             var origIndexSpan = accelerator.OriginalItemIndices;
@@ -1178,7 +1194,7 @@ void main()
                                 float cx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
                                 float cy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
                                 float cz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
-                                float maxCasterDist = 180f + radiusSpan[slot];
+                                float maxCasterDist = activeShadowDistance + radiusSpan[slot];
                                 float dx = cx - eyeX, dy = cy - eyeY, dz = cz - eyeZ;
                                 float distSq = dx * dx + dy * dy + dz * dz;
                                 if (distSq <= maxCasterDist * maxCasterDist)
@@ -1293,7 +1309,7 @@ void main()
                         }
                     }
 
-                    // Off-screen shadow casters (ShadowsOnly proxies + opaque casters within 180m + radius).
+                    // Off-screen shadow casters (ShadowsOnly proxies + opaque casters within active shadow distance + radius).
                     int failedShadowLimit = includeInactive
                         ? _shaderVisibility.Frustum.TotalFailedShadowCount
                         : _shaderVisibility.Frustum.ActiveFailedShadowCount;
@@ -1325,7 +1341,7 @@ void main()
                             float cz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
                             float dx = cx - eyeX, dy = cy - eyeY, dz = cz - eyeZ;
                             float distSq = dx * dx + dy * dy + dz * dz;
-                            if (distSq > ShadowOnlyMaxDistSq)
+                            if (distSq > shadowOnlyMaxDistSq)
                             {
                                 continue;
                             }
@@ -1346,7 +1362,7 @@ void main()
                             float cx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
                             float cy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
                             float cz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
-                            float maxCasterDist = 180f + radiusSpan[slot];
+                            float maxCasterDist = activeShadowDistance + radiusSpan[slot];
                             float dx = cx - eyeX, dy = cy - eyeY, dz = cz - eyeZ;
                             float distSq = dx * dx + dy * dy + dz * dz;
                             if (distSq <= maxCasterDist * maxCasterDist)
@@ -1422,7 +1438,7 @@ void main()
                                 float cx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
                                 float cy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
                                 float cz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
-                                float maxCasterDist = 180f + radiusSpan[slot];
+                                float maxCasterDist = activeShadowDistance + radiusSpan[slot];
                                 float dx = cx - eyeX, dy = cy - eyeY, dz = cz - eyeZ;
                                 float distSq = dx * dx + dy * dy + dz * dz;
                                 if (distSq <= maxCasterDist * maxCasterDist)
@@ -1478,7 +1494,7 @@ void main()
                         var shadowCenterWorld = (min + max) * 0.5f;
                         if (enableFrustum
                             && !frustum.IntersectsAabb(min, max)
-                            && System.Numerics.Vector3.DistanceSquared(shadowCenterWorld, eye) > ShadowOnlyMaxDistSq)
+                            && System.Numerics.Vector3.DistanceSquared(shadowCenterWorld, eye) > shadowOnlyMaxDistSq)
                         {
                             continue;
                         }
@@ -1507,7 +1523,7 @@ void main()
                         {
                             var offCenterWorld = (min + max) * 0.5f;
                             float boundsRadius = System.Numerics.Vector3.Distance(min, max) * 0.5f;
-                            float maxCasterDist = 180f + boundsRadius;
+                            float maxCasterDist = activeShadowDistance + boundsRadius;
                             float distSq = System.Numerics.Vector3.DistanceSquared(offCenterWorld, eye);
                             if (distSq <= maxCasterDist * maxCasterDist)
                             {
@@ -1575,6 +1591,67 @@ void main()
                 Uses2DRenderer: vm.Uses2DRenderer,
                 EnableGpuOcclusionCulling: filters.EnableOcclusionCulling,
                 WalkAvatar: walkAvatar);
+        }
+
+        private static float ResolveActiveShadowDistance(
+            Scene3DEnvironmentInfo? environment,
+            Scene3DLightInfo? mainLight,
+            float nearPlane,
+            float farPlane)
+        {
+            float distance = 0f;
+            if (environment?.HdrpVolumes is { } hdrpVolumes)
+            {
+                if (hdrpVolumes.DefaultProfile?.ShadowSettings?.MaxShadowDistance is float defaultDist
+                    && float.IsFinite(defaultDist)
+                    && defaultDist > distance)
+                {
+                    distance = defaultDist;
+                }
+
+                var volumes = hdrpVolumes.Volumes;
+                for (int i = 0; i < volumes.Count; i++)
+                {
+                    var volume = volumes[i];
+                    if (volume == null || volume.Weight <= 0f)
+                    {
+                        continue;
+                    }
+
+                    if (volume.ShadowSettings?.MaxShadowDistance is float volumeDist
+                        && float.IsFinite(volumeDist)
+                        && volumeDist > distance)
+                    {
+                        distance = volumeDist;
+                    }
+                }
+            }
+
+            if (distance <= 0f && environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
+            {
+                distance = 500f;
+            }
+
+            if (mainLight?.Hdrp is { ShadowFadeDistance: > 0f } hdrpLight
+                && float.IsFinite(hdrpLight.ShadowFadeDistance)
+                && distance > 0f)
+            {
+                distance = MathF.Min(distance, hdrpLight.ShadowFadeDistance);
+            }
+
+            float safeFar = float.IsFinite(farPlane) && farPlane > 0f
+                ? MathF.Max(farPlane, (float.IsFinite(nearPlane) ? MathF.Max(0.05f, nearPlane) : 0.05f) + 1f)
+                : 0f;
+            if (distance <= 0f)
+            {
+                distance = safeFar > 0f ? safeFar : 500f;
+            }
+            else if (safeFar > 0f)
+            {
+                distance = MathF.Min(distance, safeFar);
+            }
+
+            return MathF.Max(1f, distance);
         }
 
         private Scene3DWalkAvatarGpuPayload? CaptureNativeWalkAvatarGpuPayload(
@@ -2213,16 +2290,15 @@ void main()
                     {
                         _angleZeroCopyConsecutiveFailures = 0;
                         _angleZeroCopyLastFailedHandle = 0;
+                        Volatile.Write(ref _angleBusyConsecutiveCount, 0);
                         sceneShaderLastPresentedAngleSurface = eglSurface;
                         return true;
                     }
 
                     if (busy)
                     {
-                        // Non-blocking ping-pong: D3D11 is momentarily finishing writing this slot.
-                        // Draw the other slot (if valid and free) for this paint and request the next frame
-                        // without incrementing permanent failure count or falling back to CPU readback.
-                        RequestNextFrameRendering();
+                        // Non-blocking ping-pong with bounded backoff posted off the render callback.
+                        ScheduleAngleBusyRetry();
                         nint fallbackSurface = sceneShaderLastPresentedAngleSurface;
                         if (fallbackSurface != 0 && fallbackSurface != eglSurface
                             && TryDrawSceneShaderAngleSurface(fallbackSurface, timeoutMs: 0u, out _))
@@ -2258,7 +2334,7 @@ void main()
                     }
 
                     MarkSceneShaderDirty();
-                    SceneShaderLiveUpdateRequested?.Invoke();
+                    PostDeferredShaderLiveUpdate();
                     return false;
                 }
             }
@@ -2614,8 +2690,92 @@ void main()
             GL.UseProgram(0);
         }
 
+        private void ScheduleAngleBusyRetry()
+        {
+            Interlocked.Increment(ref _angleBusyConsecutiveCount);
+            if (Interlocked.CompareExchange(ref _angleBusyRetryPostPending, 1, 0) != 0)
+            {
+                return;
+            }
+
+            global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                Interlocked.Exchange(ref _angleBusyRetryPostPending, 0);
+                if (IsScene3DRenderingPaused || !isScene3DMode)
+                {
+                    _angleBusyRetryTimer?.Stop();
+                    return;
+                }
+
+                int count = Volatile.Read(ref _angleBusyConsecutiveCount);
+                if (count <= 0)
+                {
+                    return;
+                }
+
+                int delayMs = Math.Min(64, 2 << Math.Min(5, count - 1));
+                if (_angleBusyRetryTimer == null)
+                {
+                    _angleBusyRetryTimer = new global::Avalonia.Threading.DispatcherTimer();
+                    _angleBusyRetryTimer.Tick += OnAngleBusyRetryTimerTick;
+                }
+
+                _angleBusyRetryTimer.Stop();
+                _angleBusyRetryTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
+                _angleBusyRetryTimer.Start();
+            }, global::Avalonia.Threading.DispatcherPriority.Render);
+        }
+
+        private void OnAngleBusyRetryTimerTick(object? sender, EventArgs e)
+        {
+            _angleBusyRetryTimer?.Stop();
+            if (!IsScene3DRenderingPaused && isScene3DMode)
+            {
+                RequestOpenGlFrameIfNeeded();
+            }
+        }
+
+        private void PostDeferredShaderLiveUpdate()
+        {
+            if (Interlocked.CompareExchange(ref _deferredShaderLiveUpdatePosted, 1, 0) != 0)
+            {
+                return;
+            }
+
+            global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                Interlocked.Exchange(ref _deferredShaderLiveUpdatePosted, 0);
+                if (!IsScene3DRenderingPaused && isScene3DMode)
+                {
+                    SceneShaderLiveUpdateRequested?.Invoke();
+                }
+            }, global::Avalonia.Threading.DispatcherPriority.Render);
+        }
+
+        internal void DetachSceneShaderTimers()
+        {
+            if (_angleBusyRetryTimer != null)
+            {
+                _angleBusyRetryTimer.Stop();
+                _angleBusyRetryTimer.Tick -= OnAngleBusyRetryTimerTick;
+                _angleBusyRetryTimer = null;
+            }
+            Volatile.Write(ref _angleBusyConsecutiveCount, 0);
+            Volatile.Write(ref _angleBusyRetryPostPending, 0);
+            Volatile.Write(ref _deferredShaderLiveUpdatePosted, 0);
+        }
+
         private bool EnsureSceneShaderCompositeProgram()
         {
+            if (Volatile.Read(ref _maxGpuTextureDimension2D) <= 0)
+            {
+                int maxTextureSize = GL.GetInteger(GetPName.MaxTextureSize);
+                if (maxTextureSize > 0)
+                {
+                    Volatile.Write(ref _maxGpuTextureDimension2D, maxTextureSize);
+                }
+            }
+
             if (sceneShaderCompositeProgram != 0
                 && sceneShaderTransparentCompositeProgram != 0
                 && sceneShaderUnifiedPresentProgram != 0)
@@ -2911,6 +3071,8 @@ void main()
             }
 
             ReleaseSceneShaderCompositeTextures();
+            Volatile.Write(ref _maxGpuTextureDimension2D, 0);
+            Volatile.Write(ref _angleBusyConsecutiveCount, 0);
             _angleZeroCopyConsecutiveFailures = 0;
             _angleZeroCopyLastFailedHandle = 0;
             _angleZeroCopyLastFailedWidth = 0;

@@ -477,7 +477,8 @@ internal readonly record struct Scene3DShaderRenderOutcome(
     bool HasAnimatedDraw,
     int Signature,
     int RealDrawCount,
-    int FallbackDrawCount);
+    int FallbackDrawCount,
+    bool HasUnconvergedTemporalState = false);
 
 internal sealed class Scene3DShaderTransitionGate
 {
@@ -999,6 +1000,10 @@ internal interface ISceneRenderingHost
     void StartFrameLoop();
     void EnsureFrameLoopRunning();
     void StopFrameLoop();
+    bool IsContinuousNavigationActive => IsWalkModeActive;
+    int GetNavigationFrameDelayMs() => IsContinuousNavigationActive ? 0 : -1;
+    void ScheduleDeferredPresentRetry(int generation, int delayMs = 8) { }
+    void CancelDeferredPresentRetry() { }
     void SetShaderFrame(Scene3DShaderFrame? frame, Matrix4x4? renderedViewProj = null);
     void SetOverlayHostVisible(bool visible);
     void SyncOverlayHostVisibility(bool allowOverlay, bool invalidate = true);

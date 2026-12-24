@@ -64,6 +64,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private CancellationTokenSource? _activeRenderCts;
     private long _workEpoch;
     private long _lastInteractiveInputTimestamp;
+    private volatile bool _lastRenderHasUnconvergedTemporalState;
     private volatile bool _disposed;
 
     public Scene3DShaderViewWorker()
@@ -280,6 +281,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private static bool IsWithinInteractiveWindow(long lastTimestamp) =>
         lastTimestamp > 0 && ElapsedMilliseconds(lastTimestamp) < InteractiveUploadYieldWindowMs;
 
+    internal bool LastRenderHasUnconvergedTemporalState => _lastRenderHasUnconvergedTemporalState;
+
     internal Task Completion => _exitCompletion.Task;
 
     internal Scene3DShaderPresentationPath ActivePresentationPath => _activePresentationPath;
@@ -393,14 +396,24 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 try
                 {
                     var outcome = render(renderer, token);
+                    bool unconverged = outcome.HasUnconvergedTemporalState || renderer.HasUnconvergedTemporalState;
+                    _lastRenderHasUnconvergedTemporalState = unconverged;
                     if (outcome.Skipped || outcome.Frame is not { } frame)
-                        return outcome;
+                    {
+                        return outcome.HasUnconvergedTemporalState == unconverged
+                            ? outcome
+                            : outcome with { HasUnconvergedTemporalState = unconverged };
+                    }
                     // Never acquire/submit a Vulkan present-ring packet if this render was canceled
                     // while drawing (e.g. scene switch); otherwise no consumer would ever signal or discard it.
                     token.ThrowIfCancellationRequested();
                     var packet = ring.EndFrameAndBuildPacket(slotIndex);
                     _activePresentationPath = Scene3DShaderPresentationPath.VulkanZeroCopy;
-                    return outcome with { Frame = frame with { VulkanPresentPacket = packet } };
+                    return outcome with
+                    {
+                        Frame = frame with { VulkanPresentPacket = packet },
+                        HasUnconvergedTemporalState = unconverged
+                    };
                 }
                 finally
                 {
@@ -954,6 +967,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         {
             var renderer = GetOrCreateRenderer();
             item.Execute(renderer, renderCts.Token);
+            _lastRenderHasUnconvergedTemporalState = renderer?.HasUnconvergedTemporalState ?? false;
         }
         catch (OperationCanceledException)
         {

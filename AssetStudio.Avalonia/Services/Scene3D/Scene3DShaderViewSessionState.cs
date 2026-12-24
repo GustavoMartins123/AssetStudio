@@ -38,7 +38,6 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public const int WaveSoftSliceBudget = 512;
     public const int StatusThrottleMs = 250;
     public const int AnimatedIdleIntervalMs = 33;
-    public const int MaxLoggedWarningsPerSession = 12;
     public const int MaxSilentSharedBusyFrames = 8;
     public const long MaxPendingFastMeshBytes = 64L * 1024 * 1024;
     public const long WaveLohTrimAllocationIntervalBytes = 512L * 1024 * 1024;
@@ -174,8 +173,12 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     }
     public List<Scene3DShaderDraw>? DrawsPool;
     public bool DrawStateDirty { get; set; } = true;
-    public int EmittedWarningCount;
     public int ConsecutiveSharedBusyCount { get; set; }
+    public int ConsecutivePresentBusyCount { get; set; }
+    public long NextPresentToken;
+    public long ActivePresentToken;
+    public bool HasDeferredRenderBehindPresent { get; set; }
+    public bool HasUnconvergedTemporalState { get; set; }
     public long LastWaveLohTrimAllocatedBytes;
     public int IdleCompactedGeneration { get; set; } = -1;
     public bool Preparing { get; set; }
@@ -492,8 +495,11 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         _itemDenseCache = null;
         Interlocked.Exchange(ref DrawsPool, null);
         DrawStateDirty = true;
-        Volatile.Write(ref EmittedWarningCount, 0);
         ConsecutiveSharedBusyCount = 0;
+        ConsecutivePresentBusyCount = 0;
+        Volatile.Write(ref ActivePresentToken, 0L);
+        HasDeferredRenderBehindPresent = false;
+        HasUnconvergedTemporalState = false;
         Preparing = false;
         AssetsChanged = false;
         HasMoreToPrepare = false;

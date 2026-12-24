@@ -20,6 +20,7 @@ internal sealed class TemporalAntialiasingCameraState
     public int Height { get; private set; }
     public bool HasHistory { get; private set; }
     public bool WasHistoryReset { get; private set; }
+    public bool IsConverged => HasHistory && ConvergedFrames >= Math.Max(1, SampleCount);
     public NumericsVector2 CurrentJitterPixels { get; private set; }
     public NumericsVector2 CurrentJitterUv { get; private set; }
     public NumericsVector2 PreviousJitterUv { get; private set; }
@@ -53,6 +54,12 @@ internal sealed class TemporalAntialiasingCameraState
             ConvergedFrames = 0;
             WasHistoryReset = true;
             PreviousJitterUv = NumericsVector2.Zero;
+        }
+        else if (cameraStatic && IsConverged)
+        {
+            WasHistoryReset = false;
+            PreviousJitterUv = CurrentJitterUv;
+            return CurrentJitterPixels;
         }
         else
         {

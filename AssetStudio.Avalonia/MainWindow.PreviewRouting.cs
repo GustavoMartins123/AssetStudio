@@ -352,7 +352,10 @@ public partial class MainWindow : Window
         ViewModel.Live2DPreview.LoadModels(new[] { detached });
         RenderLive2DPreviewFrame();
         _live2DLastTickUtc = DateTime.UtcNow;
-        if (ViewModel.Live2DPreview.IsPlaying && !_tabSuspensionCoordinator.IsSuspended)
+        if (ViewModel.Live2DPreview.IsPlaying
+            && !_tabSuspensionCoordinator.IsSuspended
+            && WindowState != WindowState.Minimized
+            && IsVisible)
         {
             _live2DPreviewTimer?.Start();
         }
@@ -467,19 +470,25 @@ public partial class MainWindow : Window
                 _dumpRequestCoordinator.CancelCurrent(); _referencesRequestCoordinator.CancelCurrent(); _scriptRequestCoordinator.CancelCurrent();
                 if (_previewLifecycle.TryConsumeSuppressedRightTabSelection()) return;
 
-                if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading) { ResumeScene3DPreviewForVisibleTab(); return; }
-                if (ViewModel.Live2DPreview.IsActive) { ResumeLive2DPreviewForVisibleTab(); return; }
+                if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading) { if (WindowState != WindowState.Minimized && IsVisible) ResumeScene3DPreviewForVisibleTab(); return; }
+                if (ViewModel.Live2DPreview.IsActive) { if (WindowState != WindowState.Minimized && IsVisible) ResumeLive2DPreviewForVisibleTab(); return; }
                 if (IsUiOrParticlePreviewActive)
                 {
-                    _previewLifecycle.ResumeActiveSession();
-                    _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+                    if (WindowState != WindowState.Minimized && IsVisible)
+                    {
+                        _previewLifecycle.ResumeActiveSession();
+                        _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+                    }
                     return;
                 }
 
                 if (_previewLifecycle.CanResumeCurrentPreviewAsset(_currentlySelectedUniqueID))
                 {
-                    _previewLifecycle.ResumeActiveSession();
-                    _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+                    if (WindowState != WindowState.Minimized && IsVisible)
+                    {
+                        _previewLifecycle.ResumeActiveSession();
+                        _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+                    }
                 }
                 else
                 {

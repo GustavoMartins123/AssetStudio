@@ -48,33 +48,105 @@ internal sealed class AvaloniaVulkanCompositionBackend(
         public ValueTask DisposeAsync() => Inner.DisposeAsync();
     }
 
+    private readonly object _gate = new();
     private ICompositionGpuInterop? _interop = interop;
     private CompositionDrawingSurface? _surface = surface;
     private CompositionSurfaceVisual? _visual = visual;
+    private CompositionDrawingSurface? _pendingSurfaceDispose;
+    private int _inFlightUpdates;
+    private bool _disposed;
 
-    public bool IsReady => _interop is { IsLost: false } && _surface != null;
+    public bool IsReady
+    {
+        get
+        {
+            lock (_gate)
+                return !_disposed && _interop is { IsLost: false } && _surface != null;
+        }
+    }
 
     public IImportedGpuResource ImportImage(
         IPlatformHandle handle,
-        PlatformGraphicsExternalImageProperties properties) =>
-        new AvaloniaImportedImage(
-            (_interop ?? throw new ObjectDisposedException(nameof(VulkanCompositionSurface)))
-                .ImportImage(handle, properties));
+        PlatformGraphicsExternalImageProperties properties)
+    {
+        ICompositionGpuInterop activeInterop;
+        lock (_gate)
+        {
+            if (_disposed || _interop == null)
+                throw new ObjectDisposedException(nameof(VulkanCompositionSurface));
+            activeInterop = _interop;
+        }
+        return new AvaloniaImportedImage(activeInterop.ImportImage(handle, properties));
+    }
 
-    public IImportedGpuResource ImportSemaphore(IPlatformHandle handle) =>
-        new AvaloniaImportedSemaphore(
-            (_interop ?? throw new ObjectDisposedException(nameof(VulkanCompositionSurface)))
-                .ImportSemaphore(handle));
+    public IImportedGpuResource ImportSemaphore(IPlatformHandle handle)
+    {
+        ICompositionGpuInterop activeInterop;
+        lock (_gate)
+        {
+            if (_disposed || _interop == null)
+                throw new ObjectDisposedException(nameof(VulkanCompositionSurface));
+            activeInterop = _interop;
+        }
+        return new AvaloniaImportedSemaphore(activeInterop.ImportSemaphore(handle));
+    }
 
     public Task UpdateWithSemaphoresAsync(
         IImportedGpuResource image,
         IImportedGpuResource waitForImageSubmittedSemaphore,
-        IImportedGpuResource signalImagePresentedSemaphore) =>
-        (_surface ?? throw new ObjectDisposedException(nameof(VulkanCompositionSurface)))
-            .UpdateWithSemaphoresAsync(
+        IImportedGpuResource signalImagePresentedSemaphore)
+    {
+        CompositionDrawingSurface activeSurface;
+        lock (_gate)
+        {
+            if (_disposed || _surface == null)
+                throw new ObjectDisposedException(nameof(VulkanCompositionSurface));
+            activeSurface = _surface;
+            _inFlightUpdates++;
+        }
+
+        Task updateTask;
+        try
+        {
+            updateTask = activeSurface.UpdateWithSemaphoresAsync(
                 ((AvaloniaImportedImage)image).Inner,
                 ((AvaloniaImportedSemaphore)waitForImageSubmittedSemaphore).Inner,
                 ((AvaloniaImportedSemaphore)signalImagePresentedSemaphore).Inner);
+        }
+        catch
+        {
+            CompleteInFlightUpdate();
+            throw;
+        }
+        return TrackUpdateAsync(updateTask);
+    }
+
+    private async Task TrackUpdateAsync(Task updateTask)
+    {
+        try
+        {
+            await updateTask.ConfigureAwait(true);
+        }
+        finally
+        {
+            CompleteInFlightUpdate();
+        }
+    }
+
+    private void CompleteInFlightUpdate()
+    {
+        CompositionDrawingSurface? toDispose = null;
+        lock (_gate)
+        {
+            _inFlightUpdates--;
+            if (_disposed && _inFlightUpdates == 0)
+            {
+                toDispose = _pendingSurfaceDispose;
+                _pendingSurfaceDispose = null;
+            }
+        }
+        toDispose?.Dispose();
+    }
 
     public void SetVisualSize(double width, double height) => SetVisualBounds(0, 0, width, height);
 
@@ -99,9 +171,25 @@ internal sealed class AvaloniaVulkanCompositionBackend(
             ElementComposition.SetElementChildVisual(owner, null);
         if (_visual != null)
             _visual.Surface = null;
-        _surface?.Dispose();
         _visual = null;
-        _surface = null;
-        _interop = null;
+
+        CompositionDrawingSurface? disposeNow = null;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            _interop = null;
+            if (_inFlightUpdates == 0)
+            {
+                disposeNow = _surface;
+            }
+            else
+            {
+                _pendingSurfaceDispose = _surface;
+            }
+            _surface = null;
+        }
+        disposeNow?.Dispose();
     }
 }

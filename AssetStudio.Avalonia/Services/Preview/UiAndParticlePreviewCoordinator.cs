@@ -84,6 +84,7 @@ public sealed class UiAndParticlePreviewCoordinator : IDisposable
 
     private UiCanvasPreviewViewModel? _attachedUiVm;
     private ParticleSystemPreviewViewModel? _attachedParticleVm;
+    private System.ComponentModel.PropertyChangedEventHandler? _particleVmPropertyChangedHandler;
     private Action? _uiFrameInvalidatedHandler;
     private Action? _uiCloseRequestedHandler;
     private Action? _uiExportPngRequestedHandler;
@@ -225,11 +226,31 @@ public sealed class UiAndParticlePreviewCoordinator : IDisposable
             AsyncTaskObserver.Observe(SwitchParticlePreviewTargetAsync(option), "UiAndParticlePreviewCoordinator.SwitchParticlePreviewTarget");
         };
 
+        _particleVmPropertyChangedHandler = (_, e) =>
+        {
+            if (Volatile.Read(ref _disposed) != 0 || host.IsClosingOrClosed())
+            {
+                return;
+            }
+            if (e.PropertyName == nameof(ParticleSystemPreviewViewModel.IsPlaying))
+            {
+                if (particleVm.IsActive && particleVm.IsPlaying)
+                {
+                    host.StartParticleAnimationLoop();
+                }
+                else
+                {
+                    stopParticleLoop();
+                }
+            }
+        };
+
         particleVm.FrameInvalidated += _particleFrameInvalidatedHandler;
         particleVm.CloseRequested += _particleCloseRequestedHandler;
         particleVm.ExportPngRequested += _particleExportPngRequestedHandler;
         particleVm.ExportUnityRequested += _particleExportUnityRequestedHandler;
         particleVm.TargetOptionSelected += _particleTargetOptionSelectedHandler;
+        particleVm.PropertyChanged += _particleVmPropertyChangedHandler;
     }
 
     private void DetachViewModelHooks()
@@ -259,12 +280,14 @@ public sealed class UiAndParticlePreviewCoordinator : IDisposable
             if (_particleExportPngRequestedHandler != null) particleVm.ExportPngRequested -= _particleExportPngRequestedHandler;
             if (_particleExportUnityRequestedHandler != null) particleVm.ExportUnityRequested -= _particleExportUnityRequestedHandler;
             if (_particleTargetOptionSelectedHandler != null) particleVm.TargetOptionSelected -= _particleTargetOptionSelectedHandler;
+            if (_particleVmPropertyChangedHandler != null) particleVm.PropertyChanged -= _particleVmPropertyChangedHandler;
         }
         _particleFrameInvalidatedHandler = null;
         _particleCloseRequestedHandler = null;
         _particleExportPngRequestedHandler = null;
         _particleExportUnityRequestedHandler = null;
         _particleTargetOptionSelectedHandler = null;
+        _particleVmPropertyChangedHandler = null;
     }
 
     public void Dispose()
@@ -382,7 +405,7 @@ public sealed class UiAndParticlePreviewCoordinator : IDisposable
     public void HandleFallbackTimerTick(bool isClosingOrClosed, Action stopLoop)
     {
         var particleVm = RequireHost().GetParticleSystemPreview();
-        if (isClosingOrClosed || !particleVm.IsActive)
+        if (isClosingOrClosed || !particleVm.IsActive || !particleVm.IsPlaying)
         {
             stopLoop();
             return;
@@ -391,22 +414,19 @@ public sealed class UiAndParticlePreviewCoordinator : IDisposable
         var now = DateTime.UtcNow;
         double dt = Math.Clamp((now - _particleLastTickUtc).TotalSeconds, 0.0, 0.1);
         _particleLastTickUtc = now;
-        if (particleVm.IsPlaying)
-        {
-            particleVm.StepFrame(dt);
-        }
+        particleVm.StepFrame(dt);
     }
 
     public bool HandleParticleAnimationFrame(TimeSpan frameTimestamp, bool isClosingOrClosed)
     {
         var particleVm = RequireHost().GetParticleSystemPreview();
-        if (!_particleAnimationLoopActive || isClosingOrClosed || !particleVm.IsActive)
+        if (!_particleAnimationLoopActive || isClosingOrClosed || !particleVm.IsActive || !particleVm.IsPlaying)
         {
             StopParticleRafLoop();
             return false;
         }
 
-        if (_particleLastFrameTimestamp != TimeSpan.Zero && particleVm.IsPlaying)
+        if (_particleLastFrameTimestamp != TimeSpan.Zero)
         {
             double dt = Math.Clamp((frameTimestamp - _particleLastFrameTimestamp).TotalSeconds, 0.0, 0.1);
             if (dt > 0.0)

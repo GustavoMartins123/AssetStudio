@@ -101,7 +101,20 @@ public partial class MainWindow
     private void OnScene3DStopAnimationRequested() => StopScene3DAnimation();
     private void OnScene3DAnimationScrubDragStarted(object? sender, global::Avalonia.Input.VectorEventArgs e) => Scene3D.Animation.OnAnimationScrubStarted();
     private void OnScene3DAnimationScrubDragCompleted(object? sender, global::Avalonia.Input.VectorEventArgs e) => Scene3D.Animation.OnAnimationScrubCompleted();
-    private void OnScene3DAnimationTimerTick(object? sender, EventArgs e) => ApplyScene3DAnimationTime(Scene3D.State.Animation.AnimationClock.Advance());
+    private void OnScene3DAnimationTimerTick(object? sender, EventArgs e)
+    {
+        if (IsWindowClosingOrClosed
+            || _tabSuspensionCoordinator.IsSuspended
+            || WindowState == global::Avalonia.Controls.WindowState.Minimized
+            || !IsVisible
+            || GLPreviewControl is { IsEffectivelyVisible: false })
+        {
+            _scene3DAnimationTimer?.Stop();
+            return;
+        }
+
+        ApplyScene3DAnimationTime(Scene3D.State.Animation.AnimationClock.Advance());
+    }
 
     private DispatcherTimer CreateScene3DAnimationTimer()
     {

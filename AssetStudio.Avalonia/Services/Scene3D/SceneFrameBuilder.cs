@@ -32,7 +32,15 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         Scene3DShaderViewRequest request,
         Scene3DDisplayMode displayMode,
         IReadOnlyList<Scene3DShaderDraw> draws,
-        Scene3DShaderRenderOptions renderOptions)
+        Scene3DShaderRenderOptions renderOptions) =>
+        ComputeRenderSignature(request, displayMode, draws, renderOptions, hasUnconvergedTemporalState: false);
+
+    public static int ComputeRenderSignature(
+        Scene3DShaderViewRequest request,
+        Scene3DDisplayMode displayMode,
+        IReadOnlyList<Scene3DShaderDraw> draws,
+        Scene3DShaderRenderOptions renderOptions,
+        bool hasUnconvergedTemporalState)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(draws);
@@ -43,6 +51,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         hash.Add(request.PixelWidth);
         hash.Add(request.PixelHeight);
         hash.Add(request.OverrideVersion);
+        hash.Add(request.IsInteractiveQuality);
         hash.Add(displayMode);
         hash.Add(request.NearPlane);
         hash.Add(request.FarPlane);
@@ -52,6 +61,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         hash.Add(renderOptions.UseSharedPresent);
         hash.Add(renderOptions.UnifiedMode);
         hash.Add(renderOptions.EnableGpuOcclusionCulling);
+        hash.Add(hasUnconvergedTemporalState);
 
         HashLighting(ref hash, request.EffectiveLighting);
         HashWalkAvatar(ref hash, request.WalkAvatar);
@@ -75,7 +85,88 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         hash.Add(lighting.FillLightDirection);
         hash.Add(lighting.FillLightColor);
         hash.Add(lighting.AmbientColor);
-        hash.Add(lighting.AdditionalLights.Count);
+        if (lighting.MainLightInfo is { } mainLight)
+        {
+            hash.Add(1);
+            HashLightInfo(ref hash, mainLight);
+        }
+        else
+        {
+            hash.Add(0);
+        }
+
+        var additionalLights = lighting.AdditionalLights;
+        hash.Add(additionalLights.Count);
+        for (int i = 0; i < additionalLights.Count; i++)
+        {
+            HashLightInfo(ref hash, additionalLights[i]);
+        }
+    }
+
+    private static void HashLightInfo(ref HashCode hash, Scene3DLightInfo light)
+    {
+        hash.Add((int)light.Kind);
+        hash.Add(light.IsEnabled);
+        hash.Add(light.IsSun);
+        hash.Add(light.IsBaked);
+        hash.Add(light.DirectionOrPositionRH);
+        hash.Add(light.DirectionRH);
+        hash.Add(light.ColorRgb);
+        hash.Add(light.UseColorTemperature);
+        hash.Add(light.ColorTemperature);
+        hash.Add(light.Intensity);
+        hash.Add(light.BounceIntensity);
+        hash.Add(light.Range);
+        hash.Add(light.SpotAngle);
+        hash.Add(light.InnerSpotAngle);
+        hash.Add(light.ShadowType);
+        hash.Add(light.ShadowStrength);
+        hash.Add(light.ShadowBias);
+        hash.Add(light.ShadowNormalBias);
+        hash.Add(light.ShadowNearPlane);
+        hash.Add(light.ShadowResolution);
+        hash.Add(light.Lightmapping);
+        hash.Add(light.BakingOutputLightmapType);
+        hash.Add(light.MixedLightingMode);
+        hash.Add(light.OcclusionMaskChannel);
+        hash.Add(light.RenderingLayerMask);
+        if (light.Hdrp is { } hd)
+        {
+            hash.Add(1);
+            hash.Add(hd.Radius);
+            hash.Add(hd.FadeDistance);
+            hash.Add(hd.ApplyRangeAttenuation);
+            hash.Add(hd.AffectDiffuse);
+            hash.Add(hd.AffectSpecular);
+            hash.Add(hd.SpotShape);
+            hash.Add(hd.CastsShadows);
+            hash.Add(hd.ShadowDimmer);
+            hash.Add(hd.ShadowTintLinear);
+            hash.Add(hd.PenumbraTint);
+            hash.Add(hd.NormalBias);
+            hash.Add(hd.SlopeBias);
+            hash.Add(hd.ShadowNearPlane);
+            hash.Add(hd.ShadowFadeDistance);
+            hash.Add(hd.ShadowResolution);
+            hash.Add(hd.ShadowMaskChannel);
+            hash.Add(hd.UseCustomSpotShadowCone);
+            hash.Add(hd.CustomSpotShadowCone);
+            hash.Add(hd.GpuLightType);
+            hash.Add(hd.RightLH);
+            hash.Add(hd.UpLH);
+            hash.Add(hd.ShapeWidth);
+            hash.Add(hd.ShapeHeight);
+            hash.Add(hd.AspectRatio);
+            hash.Add(hd.BarnDoorAngle);
+            hash.Add(hd.BarnDoorLength);
+            hash.Add(hd.SpotIesCutoffPercent);
+            hash.Add(hd.CookieMode);
+            hash.Add(hd.AngularDiameter);
+        }
+        else
+        {
+            hash.Add(0);
+        }
     }
 
     private static void HashWalkAvatar(ref HashCode hash, Scene3DWalkAvatarGpuPayload? walkAvatarSig)
@@ -190,16 +281,24 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 ReuseReadbackBuffer: !useSharedPresent,
                 EnableGpuOcclusionCulling: request.EnableGpuOcclusionCulling);
 
-            int signature = ComputeRenderSignature(request, displayMode, draws, renderOptions);
+            bool hadUnconvergedTemporal = renderer.HasUnconvergedTemporalState || _state.HasUnconvergedTemporalState;
+            int signature = ComputeRenderSignature(request, displayMode, draws, renderOptions, hadUnconvergedTemporal);
             if (draws.Count == 0 && !renderer.HasSkyboxMaterial && !_state.HasRenderedUnifiedFrame)
             {
                 Volatile.Write(ref _state.LastRenderedSignature, signature);
-                return new Scene3DShaderRenderOutcome(false, null, false, signature, 0, 0);
+                return new Scene3DShaderRenderOutcome(false, null, false, signature, 0, 0, HasUnconvergedTemporalState: false);
             }
 
-            if (!forceRender && signature == Volatile.Read(ref _state.LastRenderedSignature))
+            if (!forceRender && !hadUnconvergedTemporal && signature == Volatile.Read(ref _state.LastRenderedSignature))
             {
-                return new Scene3DShaderRenderOutcome(true, null, hasAnimatedDraw, signature, realDrawCount, fallbackDrawCount);
+                return new Scene3DShaderRenderOutcome(
+                    true,
+                    null,
+                    hasAnimatedDraw,
+                    signature,
+                    realDrawCount,
+                    fallbackDrawCount,
+                    HasUnconvergedTemporalState: false);
             }
 
             renderToken.ThrowIfCancellationRequested();
@@ -213,8 +312,16 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 sceneLighting: request.EffectiveLighting,
                 cameraNear: request.NearPlane,
                 cameraFar: request.FarPlane);
+            bool hasUnconvergedTemporal = renderer.HasUnconvergedTemporalState;
             Volatile.Write(ref _state.LastRenderedSignature, signature);
-            return new Scene3DShaderRenderOutcome(false, frame, hasAnimatedDraw, signature, realDrawCount, fallbackDrawCount);
+            return new Scene3DShaderRenderOutcome(
+                false,
+                frame,
+                hasAnimatedDraw,
+                signature,
+                realDrawCount,
+                fallbackDrawCount,
+                HasUnconvergedTemporalState: hasUnconvergedTemporal);
         }
         finally
         {

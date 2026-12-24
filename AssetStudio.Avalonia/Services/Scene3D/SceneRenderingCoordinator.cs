@@ -413,7 +413,11 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.PresentedGeneration = 0;
         _state.LatestD3D11PresentSeq = 0;
         _state.LatestVulkanPresentSeq = 0;
+        Volatile.Write(ref _state.ActivePresentToken, 0L);
+        _state.HasDeferredRenderBehindPresent = false;
+        _state.HasUnconvergedTemporalState = false;
         _state.DeferredPresentRetry = false;
+        _state.ConsecutivePresentBusyCount = 0;
         _state.Preparing = false;
         _state.EnvironmentLoading = false;
         _state.DeferredLightmapLoading = false;
@@ -422,6 +426,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.RafGeneration++;
         Volatile.Write(ref _state.ScheduledRafGeneration, 0L);
 
+        _host.CancelDeferredPresentRetry();
         _host.StopFrameLoop();
         _state.ReplacePrepCts(null);
         _state.Worker?.ClearPendingWork();
@@ -469,13 +474,18 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.PresentedGeneration = 0;
         _state.LatestD3D11PresentSeq = 0;
         _state.LatestVulkanPresentSeq = 0;
+        Volatile.Write(ref _state.ActivePresentToken, 0L);
+        _state.HasDeferredRenderBehindPresent = false;
+        _state.HasUnconvergedTemporalState = false;
         _state.PendingTransitionSnapshot = null;
         _state.PendingTransitionGeneration = 0;
         _state.DeferredPresentRetry = false;
+        _state.ConsecutivePresentBusyCount = 0;
         _state.Preparing = false;
         _state.EnvironmentLoading = false;
         _state.DeferredLightmapLoading = false;
         _state.DispatchedFastMeshIndices.Clear();
+        _host.CancelDeferredPresentRetry();
         _host.StopFrameLoop();
         _host.SuspendForHiddenTab();
 
@@ -595,9 +605,14 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.PresentedGeneration = 0;
         _state.LatestD3D11PresentSeq = 0;
         _state.LatestVulkanPresentSeq = 0;
+        Volatile.Write(ref _state.ActivePresentToken, 0L);
+        _state.HasDeferredRenderBehindPresent = false;
+        _state.HasUnconvergedTemporalState = false;
         _state.PendingTransitionSnapshot = null;
         _state.PendingTransitionGeneration = 0;
         _state.DeferredPresentRetry = false;
+        _state.ConsecutivePresentBusyCount = 0;
+        _host.CancelDeferredPresentRetry();
         _host.StopFrameLoop();
         _host.InvalidatePendingSurfacePresents();
 
@@ -713,6 +728,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         bool needsWake = _state.DeferredPresentRetry
             || _state.NeedsFrameRefresh
+            || _state.HasDeferredRenderBehindPresent
+            || _state.HasUnconvergedTemporalState
             || _state.ConsecutiveSharedBusyCount > 0
             || (_host.IsViewportAvailable && _host.GetDirtyVersion() != _state.LastCapturedDirtyVersion);
         if (!needsWake)
@@ -721,8 +738,93 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         _state.DeferredPresentRetry = false;
+        _host.CancelDeferredPresentRetry();
+        _host.EnsureFrameLoopRunning();
         Tick();
     }
+
+    public int GetNextFrameLoopDelayMs()
+    {
+        if (_state.IsSuspendedForHiddenTab
+            || _state.DeviceFailed
+            || _host.IsClosingOrClosed
+            || _host.IsWindowMinimized
+            || !_host.IsSceneModeActive
+            || !_host.IsShaderViewEnabled
+            || !_host.IsViewportAvailable
+            || _host.IsRenderingPaused)
+        {
+            return -1;
+        }
+
+        if (!_host.IsCompositeAllowed(_host.GetActiveDisplayMode()) || _host.IsMeshDebugModeActive)
+        {
+            return -1;
+        }
+
+        int navDelayMs = _host.GetNavigationFrameDelayMs();
+        if (navDelayMs == 0)
+        {
+            return 0;
+        }
+
+        if (_state.Preparing
+            || _state.HasMoreToPrepare
+            || _state.UrgentFullMeshUpgrades.Count > 0
+            || _state.PendingTransitionSnapshot != null
+            || _state.ResizeDebouncer.IsResizePending)
+        {
+            return 0;
+        }
+
+        if (Volatile.Read(ref _state.ActivePresentToken) != 0L)
+        {
+            return navDelayMs > 0 ? navDelayMs : -1;
+        }
+
+        if (_state.Worker is { IsRenderBusy: true })
+        {
+            return 0;
+        }
+
+        if (_state.AssetsChanged
+            || _state.NeedsFrameRefresh
+            || _state.HasDeferredRenderBehindPresent
+            || _state.HasUnconvergedTemporalState
+            || _state.DeferredPresentRetry)
+        {
+            return 0;
+        }
+
+        if (_state.Snapshot == null)
+        {
+            return _host.CurrentSnapshot != null ? 0 : -1;
+        }
+
+        if (!_state.HasRenderedUnifiedFrame)
+        {
+            return 0;
+        }
+
+        if (_host.GetDirtyVersion() != _state.LastCapturedDirtyVersion)
+        {
+            return 0;
+        }
+
+        int bestDelayMs = navDelayMs;
+        if (_state.HasAnimatedVisibleDraws)
+        {
+            double elapsedMs = ElapsedMillisecondsSince(_state.LastAnimatedRenderTimestamp);
+            int remainingMs = elapsedMs >= Scene3DShaderViewSessionState.AnimatedIdleIntervalMs
+                ? 0
+                : Math.Max(1, (int)Math.Ceiling(Scene3DShaderViewSessionState.AnimatedIdleIntervalMs - elapsedMs));
+            bestDelayMs = bestDelayMs < 0 ? remainingMs : Math.Min(bestDelayMs, remainingMs);
+        }
+
+        return bestDelayMs;
+    }
+
+    public bool ShouldKeepFrameLoopAlive() => GetNextFrameLoopDelayMs() >= 0;
 
     public void OnMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot)
     {
@@ -990,7 +1092,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         bool showInactiveObjects = _host.ShowInactiveObjects;
         bool needsAnimatedRefresh = _state.HasAnimatedVisibleDraws
             && ElapsedMillisecondsSince(_state.LastAnimatedRenderTimestamp) >= Scene3DShaderViewSessionState.AnimatedIdleIntervalMs;
-        if (ShouldSkipIdleOrDebouncedTick(dirtyVersion, showInactiveObjects, needsAnimatedRefresh))
+        bool needsTemporalRefresh = _state.HasUnconvergedTemporalState;
+        if (ShouldSkipIdleOrDebouncedTick(dirtyVersion, showInactiveObjects, needsAnimatedRefresh, needsTemporalRefresh))
         {
             return;
         }
@@ -1015,12 +1118,12 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         TriggerNextPrepWaveIfNeeded(worker, session, request, showInactiveObjects, generation, prepToken);
         _dynamicMeshes.SyncDynamicMeshes(worker, request, generation, prepToken);
 
-        if (!dirtyChanged && !_state.AssetsChanged && !_state.NeedsFrameRefresh && !needsAnimatedRefresh)
+        if (!dirtyChanged && !_state.AssetsChanged && !_state.NeedsFrameRefresh && !needsAnimatedRefresh && !needsTemporalRefresh)
         {
             return;
         }
 
-        DispatchRenderFrame(worker, request, activeDisplayMode, isImmediateInput, needsAnimatedRefresh, generation, prepToken);
+        DispatchRenderFrame(worker, request, activeDisplayMode, isImmediateInput, needsAnimatedRefresh, needsTemporalRefresh, generation, prepToken);
     }
 
     private bool HandleDisplayModeGate(Scene3DDisplayMode activeDisplayMode)
@@ -1053,7 +1156,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         return false;
     }
 
-    private bool ShouldSkipIdleOrDebouncedTick(long dirtyVersion, bool showInactiveObjects, bool needsAnimatedRefresh)
+    private bool ShouldSkipIdleOrDebouncedTick(long dirtyVersion, bool showInactiveObjects, bool needsAnimatedRefresh, bool needsTemporalRefresh)
     {
         bool needsMorePrep = !_state.Preparing && (_state.HasMoreToPrepare
             || _state.UrgentFullMeshUpgrades.Count > 0
@@ -1069,6 +1172,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             && dirtyVersion == _state.LastCapturedDirtyVersion
             && !(_state.AssetsChanged && streamingRedrawReady)
             && !_state.NeedsFrameRefresh
+            && !needsTemporalRefresh
             && !(needsAnimatedRefresh && streamingRedrawReady)
             && !needsMorePrep)
         {
@@ -1223,9 +1327,17 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         Scene3DDisplayMode activeDisplayMode,
         bool isImmediateUserOrCameraInput,
         bool needsAnimatedRefresh,
+        bool needsTemporalRefresh,
         int generation,
         CancellationToken prepToken)
     {
+        if (Volatile.Read(ref _state.ActivePresentToken) != 0L)
+        {
+            _state.HasDeferredRenderBehindPresent = true;
+            _state.NeedsFrameRefresh = true;
+            return;
+        }
+
         bool isStreamingActive = _state.Preparing || _state.HasMoreToPrepare || _state.UrgentFullMeshUpgrades.Count > 0;
         if (!Scene3DShaderWavePlanner.ShouldScheduleRender(
                 isStreamingActive,
@@ -1245,17 +1357,19 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             _state.AssetsChanged = false;
             _state.NeedsFrameRefresh = false;
             _state.HasAnimatedVisibleDraws = false;
+            _state.HasUnconvergedTemporalState = false;
             UpdateStatus(0, force: false);
             return;
         }
 
-        bool forceRender = _state.AssetsChanged || _state.NeedsFrameRefresh || needsAnimatedRefresh;
+        bool forceRender = _state.AssetsChanged || _state.NeedsFrameRefresh || needsAnimatedRefresh || needsTemporalRefresh;
         if (_state.NeedsFrameRefresh)
         {
             Volatile.Write(ref _state.LastRenderedSignature, 0);
         }
         _state.AssetsChanged = false;
         _state.NeedsFrameRefresh = false;
+        _state.HasDeferredRenderBehindPresent = false;
         long nowTs = Stopwatch.GetTimestamp();
         _state.LastStreamingRenderTimestamp = nowTs;
         if (needsAnimatedRefresh)
@@ -1386,6 +1500,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         Matrix4x4 renderedViewProj)
     {
         _state.HasAnimatedVisibleDraws = outcome.HasAnimatedDraw;
+        _state.HasUnconvergedTemporalState = outcome.HasUnconvergedTemporalState;
         if (outcome.HasAnimatedDraw && !outcome.Skipped)
         {
             _state.LastAnimatedRenderTimestamp = Stopwatch.GetTimestamp();
@@ -1393,6 +1508,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         if (outcome.Skipped)
         {
+            if (outcome.HasUnconvergedTemporalState)
+            {
+                _host.EnsureFrameLoopRunning();
+            }
             RetriggerIfDirtyAndIdle(worker);
             return;
         }
@@ -1419,6 +1538,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         _state.LastAppliedRenderSequence = renderSequence;
         _state.ConsecutiveSharedBusyCount = 0;
+        _state.ConsecutivePresentBusyCount = 0;
+        _state.DeferredPresentRetry = false;
+        _host.CancelDeferredPresentRetry();
         if (outcome.Frame != null)
         {
             _state.HasRenderedUnifiedFrame = true;
@@ -1428,6 +1550,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         PresentRenderedFrame(outcome.Frame, worker, generation, renderedViewProj, hasNativeD3D11Frame, hasNativeVulkanFrame);
         UpdateStatus(outcome.Frame?.RenderedItemIndices.Count ?? 0, force: false);
+        if (outcome.HasUnconvergedTemporalState || outcome.HasAnimatedDraw)
+        {
+            _host.EnsureFrameLoopRunning();
+        }
         RetriggerIfDirtyAndIdle(worker);
     }
 
@@ -1444,17 +1570,19 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         {
             PrepareNativeHostVisibility(generation);
             long presentSeq = ++_state.LatestD3D11PresentSeq;
-            AsyncTaskObserver.Observe(
-                _host.PresentD3D11FrameAsync(frame!, worker.DeviceAdapterLuid, generation, presentSeq),
-                "PresentD3D11Frame");
+            long presentToken = Interlocked.Increment(ref _state.NextPresentToken);
+            Volatile.Write(ref _state.ActivePresentToken, presentToken);
+            Task presentTask = _host.PresentD3D11FrameAsync(frame!, worker.DeviceAdapterLuid, generation, presentSeq);
+            ObserveInFlightPresentTask(presentTask, presentToken, generation, "PresentD3D11Frame");
         }
         else if (hasNativeVulkanFrame && preferred == ShaderPreviewBackendKind.Vulkan && frame?.VulkanPresentPacket is { } vulkanPacket)
         {
             PrepareNativeHostVisibility(generation);
             long presentSeq = ++_state.LatestVulkanPresentSeq;
-            AsyncTaskObserver.Observe(
-                _host.PresentVulkanFrameAsync(vulkanPacket, worker, generation, presentSeq),
-                "PresentVulkanFrame");
+            long presentToken = Interlocked.Increment(ref _state.NextPresentToken);
+            Volatile.Write(ref _state.ActivePresentToken, presentToken);
+            Task presentTask = _host.PresentVulkanFrameAsync(vulkanPacket, worker, generation, presentSeq);
+            ObserveInFlightPresentTask(presentTask, presentToken, generation, "PresentVulkanFrame");
         }
         else
         {
@@ -1466,6 +1594,55 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             }
             _host.SyncOverlayHostVisibility(allowOverlay: false);
         }
+    }
+
+    private void ObserveInFlightPresentTask(Task presentTask, long presentToken, int generation, string operationName)
+    {
+        if (presentTask.IsCompleted)
+        {
+            CompleteInFlightPresent(presentToken, generation, postWakeIfNeeded: false);
+            AsyncTaskObserver.Observe(presentTask, operationName);
+            return;
+        }
+
+        AsyncTaskObserver.Observe(presentTask, operationName);
+        _ = presentTask.ContinueWith(
+            _ => CompleteInFlightPresent(presentToken, generation, postWakeIfNeeded: true),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private void CompleteInFlightPresent(long presentToken, int generation, bool postWakeIfNeeded)
+    {
+        Interlocked.CompareExchange(ref _state.ActivePresentToken, 0L, presentToken);
+        if (!postWakeIfNeeded || _host.IsClosingOrClosed || _state.IsSuspendedForHiddenTab)
+        {
+            return;
+        }
+
+        _host.PostToUi(() =>
+        {
+            if (_state.IsSuspendedForHiddenTab
+                || generation != _state.Generation
+                || _host.IsClosingOrClosed
+                || !_host.IsShaderViewEnabled)
+            {
+                return;
+            }
+
+            if (_state.HasDeferredRenderBehindPresent)
+            {
+                _state.HasDeferredRenderBehindPresent = false;
+                _state.NeedsFrameRefresh = true;
+            }
+
+            if (ShouldKeepFrameLoopAlive())
+            {
+                _host.EnsureFrameLoopRunning();
+                Tick();
+            }
+        }, Scene3DUiDispatchPriority.Render);
     }
 
     private void PrepareNativeHostVisibility(int generation)
@@ -1486,6 +1663,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     {
         if (ReferenceEquals(worker, _state.Worker)
             && !worker.IsRenderBusy
+            && Volatile.Read(ref _state.ActivePresentToken) == 0L
             && (_state.NeedsFrameRefresh
                 || (_host.IsViewportAvailable && _host.GetDirtyVersion() != _state.LastCapturedDirtyVersion)))
         {
@@ -1504,6 +1682,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         {
             _state.NeedsFrameRefresh = true;
             _state.DeferredPresentRetry = true;
+            _state.ConsecutivePresentBusyCount++;
+            int retryDelayMs = Math.Min(64, 4 << Math.Min(4, _state.ConsecutivePresentBusyCount - 1));
+            _host.ScheduleDeferredPresentRetry(generation, retryDelayMs);
             return;
         }
 
@@ -1512,6 +1693,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             _state.NeedsFrameRefresh = true;
             _state.DeferredPresentRetry = true;
             _state.ConsecutiveSharedBusyCount++;
+            int retryDelayMs = Math.Min(64, 4 << Math.Min(4, _state.ConsecutiveSharedBusyCount - 1));
+            _host.ScheduleDeferredPresentRetry(generation, retryDelayMs);
             if (_state.ConsecutiveSharedBusyCount >= Scene3DShaderViewSessionState.MaxSilentSharedBusyFrames)
             {
                 LogWarningOnce(
@@ -1543,6 +1726,12 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.PresentedGeneration = 0;
         _state.LatestD3D11PresentSeq = 0;
         _state.LatestVulkanPresentSeq = 0;
+        Volatile.Write(ref _state.ActivePresentToken, 0L);
+        _state.HasDeferredRenderBehindPresent = false;
+        _state.HasUnconvergedTemporalState = false;
+        _state.DeferredPresentRetry = false;
+        _state.ConsecutivePresentBusyCount = 0;
+        _host.CancelDeferredPresentRetry();
         _host.InvalidatePendingSurfacePresents();
 
         var prepToken = _state.ReplacePrepCts(new CancellationTokenSource())!.Token;
@@ -2291,10 +2480,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return;
         }
 
-        if (Interlocked.Increment(ref _state.EmittedWarningCount) <= Scene3DShaderViewSessionState.MaxLoggedWarningsPerSession)
-        {
-            Logger.Warning(message);
-        }
+        Logger.Warning(message);
     }
 
     private void HandleFatalDeviceFailure(int generation, string reason)

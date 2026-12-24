@@ -178,6 +178,9 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
     private void OnLive2DPreviewTimerTick(object? sender, EventArgs e)
     {
         if (_tabSuspensionCoordinator.IsSuspended
+            || WindowState == global::Avalonia.Controls.WindowState.Minimized
+            || !IsVisible
+            || Live2DPreviewViewport is { IsEffectivelyVisible: false }
             || !Live2DAndEdit.TryStepLive2DAnimationFrame(IsWindowClosingOrClosed, ViewModel.Live2DPreview, ref _live2DLastTickUtc))
         {
             _live2DPreviewTimer?.Stop();
@@ -609,7 +612,18 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
     void ISceneAnimationHost.SetScene3DAnimationFrame(Scene3DAnimationFrame frame) => GLPreviewControl?.SetScene3DAnimationFrame(frame);
     void ISceneAnimationHost.ClearScene3DAnimationFrame() => GLPreviewControl?.ClearScene3DAnimationFrame();
     void ISceneAnimationHost.SetAnimationScrubberSmallChange(double smallChange) => Scene3DAnimationScrubber.SmallChange = smallChange;
-    void ISceneAnimationHost.StartAnimationTimer() { _scene3DAnimationTimer ??= CreateScene3DAnimationTimer(); _scene3DAnimationTimer.Start(); }
+    void ISceneAnimationHost.StartAnimationTimer()
+    {
+        if (_tabSuspensionCoordinator.IsSuspended
+            || WindowState == global::Avalonia.Controls.WindowState.Minimized
+            || !IsVisible
+            || GLPreviewControl is { IsEffectivelyVisible: false })
+        {
+            return;
+        }
+        _scene3DAnimationTimer ??= CreateScene3DAnimationTimer();
+        _scene3DAnimationTimer.Start();
+    }
     void ISceneAnimationHost.StopAnimationTimer() => _scene3DAnimationTimer?.Stop();
     Task<AssetItem?> ISceneAnimationHost.ResolveAssetItemAsync(string? sourceFileName, long pathId, ClassIDType expectedType, string? displayName) =>
         ResolveScene3DAssetItemAsync(sourceFileName, pathId, expectedType, displayName);
@@ -680,7 +694,10 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             if (RightTabControl != null && RightTabControl.SelectedIndex != 0) { _suppressNextRightTabSelectionPreview = true; RightTabControl.SelectedIndex = 0; }
             PreviewSession.ActiveRightTab = RightPanelTab.Preview; RenderLive2DPreviewFrame();
             _live2DLastTickUtc = DateTime.UtcNow;
-            if (ViewModel.Live2DPreview.IsPlaying && !_tabSuspensionCoordinator.IsSuspended)
+            if (ViewModel.Live2DPreview.IsPlaying
+                && !_tabSuspensionCoordinator.IsSuspended
+                && WindowState != global::Avalonia.Controls.WindowState.Minimized
+                && IsVisible)
             {
                 _live2DPreviewTimer?.Start();
             }

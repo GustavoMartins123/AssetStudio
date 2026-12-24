@@ -218,6 +218,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     private int _gpuShutdownCompleted;
     private int _deferredGpuScopesReleased;
     private bool _scene3DCloseConfirmed;
+    private bool _suspendedForWindowVisibility;
+    private bool _windowOpenedOnce;
     private Bitmap? _windowIconBitmap;
     private readonly object _windowInFlightTasksLock = new();
     private readonly List<Task> _windowInFlightTasks = new();
@@ -1109,7 +1111,64 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     protected override void OnOpened(EventArgs e)
     {
         base.OnOpened(e);
+        _windowOpenedOnce = true;
         _applicationLifecycleCoordinator?.ScheduleStartupUpdateCheck();
+        UpdateWindowVisibilitySuspension();
+    }
+
+    protected override void OnPropertyChanged(global::Avalonia.AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == WindowStateProperty || change.Property == IsVisibleProperty)
+        {
+            UpdateWindowVisibilitySuspension();
+        }
+    }
+
+    private void UpdateWindowVisibilitySuspension()
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        bool hiddenOrMinimized = WindowState == WindowState.Minimized || !IsVisible;
+        if (hiddenOrMinimized)
+        {
+            if (!_windowOpenedOnce || _suspendedForWindowVisibility)
+            {
+                return;
+            }
+
+            _suspendedForWindowVisibility = true;
+            SuspendPreviewForHiddenTab();
+            return;
+        }
+
+        if (!_suspendedForWindowVisibility)
+        {
+            return;
+        }
+
+        _suspendedForWindowVisibility = false;
+        if (RightTabControl != null && RightTabControl.SelectedIndex != 0)
+        {
+            return;
+        }
+
+        if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading)
+        {
+            ResumeScene3DPreviewForVisibleTab();
+        }
+        else if (ViewModel.Live2DPreview.IsActive)
+        {
+            ResumeLive2DPreviewForVisibleTab();
+        }
+        else
+        {
+            _previewLifecycle.ResumeActiveSession();
+            _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+        }
     }
 
     private Task CheckForUpdatesCommandHandlerAsync()
@@ -1806,6 +1865,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             GLPreviewControl.LoadMeshPreviewGeometryCache = null;
             GLPreviewControl.SaveMeshPreviewGeometryCache = null;
             GLPreviewControl.GetNativeMeshSurface = null;
+            GLPreviewControl.DetachSceneFlyTimer();
+            GLPreviewControl.DetachSceneShaderTimers();
         }
         StopAndDetachLive2DPreviewTimer();
         StopAndDetachParticlePreviewTimer();
@@ -2112,6 +2173,15 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
         _assetSelectionCoordinator?.ResumeGalleryDecodes();
         TextureGLPreview?.RequestNextFrameRendering();
+        GLPreviewControl?.RequestOpenGlFrameIfNeeded();
+        if (ViewModel.UiCanvasPreview.IsActive)
+        {
+            UiCanvasPreviewCanvas?.InvalidateVisual();
+        }
+        if (ViewModel.ParticleSystemPreview.IsActive)
+        {
+            ParticlePreviewCanvas?.InvalidateVisual();
+        }
     }
 
     int ITabSuspensionTarget.GetActiveTimerCount()

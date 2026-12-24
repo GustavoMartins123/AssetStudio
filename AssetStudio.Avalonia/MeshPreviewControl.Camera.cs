@@ -860,16 +860,83 @@ namespace AssetStudio.Avalonia
         }
 
         private bool sceneFlyLoopActive;
+        private bool isShaderHostLoopDrivingNavigation;
         private SceneFlyRafSession? sceneFlyRafSession;
         private long sceneFlyLoopGeneration = 1;
         private long sceneFlyLastTickTimestamp;
         private long sceneFlyLastSteppedTimestamp;
+        private long lastIdleWalkAvatarUpdateTimestamp;
 
         internal bool IsSceneNavigationLoopActive => sceneFlyLoopActive;
 
+        internal bool IsShaderHostLoopDrivingNavigation
+        {
+            get => isShaderHostLoopDrivingNavigation;
+            set => isShaderHostLoopDrivingNavigation = value;
+        }
+
+        private bool HasActiveWalkIdleAvatarLoop =>
+            IsWalkModeActive
+            && sceneWalkController.IsThirdPerson
+            && ShouldUseRiggedWalkCharacter()
+            && !WalkAvatarLoadFailed
+            && (!HasActiveAnimatedWalkCharacter || sceneWalkCharacterAsset!.IsSkinned || sceneWalkCharacterAsset.Animations.Count > 0);
+
+        internal bool IsContinuousNavigationActive =>
+            sceneFlyLoopActive
+            && !IsScene3DRenderingPaused
+            && (pressedFlyKeys.Count > 0 || (IsWalkModeActive && sceneWalkController.IsPhysicsActive));
+
+        internal int GetNavigationFrameDelayMs()
+        {
+            if (!sceneFlyLoopActive || _suspendedForHiddenTab || scene3DSuspendedByHiddenTab || !IsEffectivelyVisible)
+            {
+                return -1;
+            }
+
+            if (pressedFlyKeys.Count > 0 || (IsWalkModeActive && sceneWalkController.IsPhysicsActive))
+            {
+                return 0;
+            }
+
+            if (HasActiveWalkIdleAvatarLoop)
+            {
+                long last = lastIdleWalkAvatarUpdateTimestamp;
+                if (last <= 0)
+                {
+                    return 0;
+                }
+                double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - last) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                int intervalMs = Services.Scene3D.Scene3DShaderViewSessionState.AnimatedIdleIntervalMs;
+                return elapsedMs >= intervalMs ? 0 : Math.Max(1, (int)Math.Ceiling(intervalMs - elapsedMs));
+            }
+
+            return -1;
+        }
+
+        internal void ResumeLocalNavigationLoopIfNeeded()
+        {
+            if (sceneFlyLoopActive && !isShaderHostLoopDrivingNavigation && !_suspendedForHiddenTab && !scene3DSuspendedByHiddenTab && IsEffectivelyVisible)
+            {
+                ScheduleNextSceneFlyFrame();
+            }
+        }
+
+        internal void DetachSceneFlyTimer()
+        {
+            StopSceneFlyTimer();
+            sceneFlyRafSession = null;
+            if (sceneFlyTimer != null)
+            {
+                sceneFlyTimer.Stop();
+                sceneFlyTimer.Tick -= OnSceneFlyTimerTick;
+                sceneFlyTimer = null;
+            }
+        }
+
         private void EnsureSceneFlyTimerRunning()
         {
-            if (sceneFlyLoopActive || _suspendedForHiddenTab || scene3DSuspendedByHiddenTab)
+            if (sceneFlyLoopActive || _suspendedForHiddenTab || scene3DSuspendedByHiddenTab || !IsEffectivelyVisible)
             {
                 return;
             }
@@ -877,13 +944,32 @@ namespace AssetStudio.Avalonia
             sceneFlyLoopActive = true;
             sceneFlyLastTickTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
             sceneFlyLastSteppedTimestamp = 0;
+            if (isShaderHostLoopDrivingNavigation && activeSceneViewModel?.IsShaderViewEnabled == true)
+            {
+                if (sceneFlyTimer != null && sceneFlyTimer.IsEnabled)
+                {
+                    sceneFlyTimer.Stop();
+                }
+                SceneShaderLiveUpdateRequested?.Invoke();
+                return;
+            }
+
             ScheduleNextSceneFlyFrame();
         }
 
         private void ScheduleNextSceneFlyFrame()
         {
-            if (!sceneFlyLoopActive)
+            if (!sceneFlyLoopActive || _suspendedForHiddenTab || scene3DSuspendedByHiddenTab || !IsEffectivelyVisible)
             {
+                return;
+            }
+
+            if (isShaderHostLoopDrivingNavigation && activeSceneViewModel?.IsShaderViewEnabled == true)
+            {
+                if (sceneFlyTimer != null && sceneFlyTimer.IsEnabled)
+                {
+                    sceneFlyTimer.Stop();
+                }
                 return;
             }
 
@@ -944,6 +1030,13 @@ namespace AssetStudio.Avalonia
         protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
         {
             sceneFlyRafSession = null;
+            if (sceneFlyTimer != null)
+            {
+                sceneFlyTimer.Stop();
+                sceneFlyTimer.Tick -= OnSceneFlyTimerTick;
+                sceneFlyTimer = null;
+            }
+            DetachSceneShaderTimers();
             base.OnDetachedFromVisualTree(e);
         }
 
@@ -951,6 +1044,11 @@ namespace AssetStudio.Avalonia
         {
             session.InFlight = false;
             if (!ReferenceEquals(session, sceneFlyRafSession) || !sceneFlyLoopActive)
+            {
+                return;
+            }
+
+            if (isShaderHostLoopDrivingNavigation && activeSceneViewModel?.IsShaderViewEnabled == true)
             {
                 return;
             }
@@ -1031,10 +1129,6 @@ namespace AssetStudio.Avalonia
                 {
                     return;
                 }
-                double rawWalkDt = (nowWalk - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
-                float walkDt = (float)Math.Clamp(rawWalkDt, 0.001, 0.05);
-                sceneFlyLastTickTimestamp = nowWalk;
-                sceneFlyLastSteppedTimestamp = nowWalk;
 
                 float walkFwd = 0f, walkRight = 0f;
                 if (pressedFlyKeys.Contains(Key.W) || pressedFlyKeys.Contains(Key.Up)) walkFwd += 1f;
@@ -1049,14 +1143,22 @@ namespace AssetStudio.Avalonia
                 if (!hasInput && !sceneWalkController.IsPhysicsActive)
                 {
                     sceneWalkController.ClearIdleMotionInput();
-                    bool needsIdleAnimLoop = sceneWalkController.IsThirdPerson
-                        && ShouldUseRiggedWalkCharacter()
-                        && !WalkAvatarLoadFailed
-                        && (!HasActiveAnimatedWalkCharacter || sceneWalkCharacterAsset!.IsSkinned || sceneWalkCharacterAsset.Animations.Count > 0);
-                    if (needsIdleAnimLoop && !scene3DSuspendedByHiddenTab)
+                    bool needsIdleAnimLoop = HasActiveWalkIdleAvatarLoop;
+                    if (needsIdleAnimLoop && !scene3DSuspendedByHiddenTab && IsEffectivelyVisible)
                     {
-                        // Keep Idle breathing, transition bridges, and Foot IK settle fluid without forcing double renders.
-                        UpdateWalkCharacterAnimationAndFootIk(walkDt, notify: !invokedFromHost);
+                        double idleElapsedMs = lastIdleWalkAvatarUpdateTimestamp <= 0
+                            ? double.PositiveInfinity
+                            : (nowWalk - lastIdleWalkAvatarUpdateTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                        if (idleElapsedMs < Services.Scene3D.Scene3DShaderViewSessionState.AnimatedIdleIntervalMs)
+                        {
+                            return;
+                        }
+
+                        double idleRawDt = (nowWalk - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
+                        float idleDt = (float)Math.Clamp(idleRawDt, 0.001, 0.05);
+                        sceneFlyLastTickTimestamp = nowWalk;
+                        lastIdleWalkAvatarUpdateTimestamp = nowWalk;
+                        UpdateWalkCharacterAnimationAndFootIk(idleDt, notify: !invokedFromHost);
                         if (invokedFromHost)
                         {
                             MarkSceneShaderDirty();
@@ -1066,8 +1168,9 @@ namespace AssetStudio.Avalonia
                         return;
                     }
 
+                    sceneFlyLastTickTimestamp = nowWalk;
                     StopSceneFlyTimer();
-                    if (isScene3DMode && !scene3DSuspendedByHiddenTab)
+                    if (isScene3DMode && !scene3DSuspendedByHiddenTab && IsEffectivelyVisible)
                     {
                         RefreshScene3DShaderCameraNow();
                         MarkSceneShaderDirty();
@@ -1078,6 +1181,11 @@ namespace AssetStudio.Avalonia
                     }
                     return;
                 }
+
+                double rawWalkDt = (nowWalk - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
+                float walkDt = (float)Math.Clamp(rawWalkDt, 0.001, 0.05);
+                sceneFlyLastTickTimestamp = nowWalk;
+                sceneFlyLastSteppedTimestamp = nowWalk;
 
                 StepWalkControllerFromTimer(walkDt, walkFwd, walkRight, jumpPressed, jumpHeld, flyShiftHeld, flyAltHeld, deferLiveUpdateToHost: invokedFromHost);
                 sceneFlyLastSteppedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1236,7 +1344,17 @@ namespace AssetStudio.Avalonia
                         {
                             walkJumpPending = true;
                         }
-                        EnsureSceneFlyTimerRunning();
+                        if (sceneFlyLoopActive)
+                        {
+                            if (firstPress && isShaderHostLoopDrivingNavigation && activeSceneViewModel?.IsShaderViewEnabled == true)
+                            {
+                                SceneShaderLiveUpdateRequested?.Invoke();
+                            }
+                        }
+                        else
+                        {
+                            EnsureSceneFlyTimerRunning();
+                        }
                         e.Handled = true;
                         return;
                     }

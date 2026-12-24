@@ -148,7 +148,13 @@ public partial class MainWindow
         e.Handled = true;
     }
 
-    private void UiCanvasPreviewViewport_SizeChanged(object? sender, global::Avalonia.Controls.SizeChangedEventArgs e) => RenderUiCanvasPreviewFrame();
+    private void UiCanvasPreviewViewport_SizeChanged(object? sender, global::Avalonia.Controls.SizeChangedEventArgs e)
+    {
+        if (CanRenderUiCanvasPreview())
+        {
+            RenderUiCanvasPreviewFrame();
+        }
+    }
 
     private void ParticlePreviewViewport_PointerReleased(object? sender, PointerReleasedEventArgs e)
     {
@@ -165,14 +171,56 @@ public partial class MainWindow
         e.Handled = true;
     }
 
-    private void ParticlePreviewViewport_SizeChanged(object? sender, global::Avalonia.Controls.SizeChangedEventArgs e) => RenderParticlePreviewFrame();
+    private void ParticlePreviewViewport_SizeChanged(object? sender, global::Avalonia.Controls.SizeChangedEventArgs e)
+    {
+        if (CanRenderParticlePreview())
+        {
+            RenderParticlePreviewFrame();
+        }
+    }
 
-    private void OnParticlePreviewTimerTick(object? sender, EventArgs e) =>
+    private void OnParticlePreviewTimerTick(object? sender, EventArgs e)
+    {
+        if (_tabSuspensionCoordinator.IsSuspended
+            || WindowState == global::Avalonia.Controls.WindowState.Minimized
+            || !IsVisible
+            || ParticlePreviewCanvas is { IsEffectivelyVisible: false })
+        {
+            StopParticleAnimationLoop();
+            return;
+        }
+
         _uiAndParticlePreviewCoordinator?.HandleFallbackTimerTick(IsWindowClosingOrClosed, StopParticleAnimationLoop);
+    }
+
+    private bool CanRenderUiCanvasPreview() =>
+        !IsWindowClosingOrClosed
+        && !_tabSuspensionCoordinator.IsSuspended
+        && WindowState != global::Avalonia.Controls.WindowState.Minimized
+        && IsVisible
+        && ViewModel.UiCanvasPreview.IsActive
+        && UiCanvasPreviewCanvas is { IsEffectivelyVisible: true };
+
+    private bool CanRenderParticlePreview() =>
+        !IsWindowClosingOrClosed
+        && !_tabSuspensionCoordinator.IsSuspended
+        && WindowState != global::Avalonia.Controls.WindowState.Minimized
+        && IsVisible
+        && ViewModel.ParticleSystemPreview.IsActive
+        && ParticlePreviewCanvas is { IsEffectivelyVisible: true };
 
     private void StartParticleAnimationLoop()
     {
-        if (IsWindowClosingOrClosed || _tabSuspensionCoordinator.IsSuspended || !ViewModel.ParticleSystemPreview.IsActive) return;
+        if (IsWindowClosingOrClosed
+            || _tabSuspensionCoordinator.IsSuspended
+            || WindowState == global::Avalonia.Controls.WindowState.Minimized
+            || !IsVisible
+            || !ViewModel.ParticleSystemPreview.IsActive
+            || !ViewModel.ParticleSystemPreview.IsPlaying
+            || ParticlePreviewCanvas is { IsEffectivelyVisible: false })
+        {
+            return;
+        }
         var coordinator = GetUiParticleCoordinator();
         if (global::Avalonia.Controls.TopLevel.GetTopLevel(this) is { } topLevel)
         {
@@ -200,7 +248,12 @@ public partial class MainWindow
     {
         var generation = Volatile.Read(ref _activeParticleRafGeneration);
         var coordinator = GetUiParticleCoordinator();
-        if (generation == 0L || IsWindowClosingOrClosed || _tabSuspensionCoordinator.IsSuspended)
+        if (generation == 0L
+            || IsWindowClosingOrClosed
+            || _tabSuspensionCoordinator.IsSuspended
+            || WindowState == global::Avalonia.Controls.WindowState.Minimized
+            || !IsVisible
+            || ParticlePreviewCanvas is { IsEffectivelyVisible: false })
         {
             coordinator.StopParticleRafLoop();
             return;
@@ -235,8 +288,8 @@ public partial class MainWindow
         if (GLPreviewControl != null) GLPreviewControl.IsVisible = false;
     }
 
-    private void RenderUiCanvasPreviewFrame() { if (!IsWindowClosingOrClosed && ViewModel.UiCanvasPreview.IsActive) UiCanvasPreviewCanvas?.InvalidateVisual(); }
-    private void RenderParticlePreviewFrame() { if (!IsWindowClosingOrClosed && ViewModel.ParticleSystemPreview.IsActive) ParticlePreviewCanvas?.InvalidateVisual(); }
+    private void RenderUiCanvasPreviewFrame() { if (CanRenderUiCanvasPreview()) UiCanvasPreviewCanvas?.InvalidateVisual(); }
+    private void RenderParticlePreviewFrame() { if (CanRenderParticlePreview()) ParticlePreviewCanvas?.InvalidateVisual(); }
 
     private void UiCanvasPreviewViewport_PointerPressed(object? sender, PointerPressedEventArgs e)
     {

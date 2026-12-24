@@ -50,13 +50,27 @@ public partial class MainWindow
 
         _2dAnimTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
         _2dAnimTimer.Tick += On2DAnimTimerTick;
-        _2dAnimTimer.Start();
+        if (!_tabSuspensionCoordinator.IsSuspended
+            && WindowState != global::Avalonia.Controls.WindowState.Minimized
+            && IsVisible
+            && ImagePreviewBox?.IsEffectivelyVisible != false)
+        {
+            _2dAnimTimer.Start();
+        }
         StatusStripUpdate($"AnimationClip: Playing 2D animation '{clip.m_Name}' ({prepared.OrderedFrames.Count} frames)...");
     }
 
     private void On2DAnimTimerTick(object? sender, EventArgs e)
     {
         if (ImagePreviewBox == null) { Stop2DAnimation(); return; }
+        if (_tabSuspensionCoordinator.IsSuspended
+            || WindowState == global::Avalonia.Controls.WindowState.Minimized
+            || !IsVisible
+            || !ImagePreviewBox.IsEffectivelyVisible)
+        {
+            _2dAnimTimer?.Stop();
+            return;
+        }
         var tick = _animatorAnimationPreviewCoordinator.Advance2DAnimationTick(_2dAnimBitmaps.ContainsKey, MeshPreview);
         if (!tick.HasFrames) { Stop2DAnimation(); return; }
         if (tick.IsPaused) return;

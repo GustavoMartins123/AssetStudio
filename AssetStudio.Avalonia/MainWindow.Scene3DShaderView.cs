@@ -25,9 +25,26 @@ public partial class MainWindow : ISceneRenderingHost
     internal const int Scene3DShaderViewIntervalMs = Scene3DShaderViewSessionState.ViewIntervalMs;
     internal static readonly DispatcherPriority Scene3DShaderWaveCompletionPriority = DispatcherPriority.Normal;
 
+    private sealed class Scene3DRafCallbackSlot
+    {
+        private readonly MainWindow _owner;
+        public readonly long Generation;
+        public readonly Action<TimeSpan> Callback;
+
+        public Scene3DRafCallbackSlot(MainWindow owner, long generation)
+        {
+            _owner = owner;
+            Generation = generation;
+            Callback = _ => _owner.OnScene3DShaderAnimationFrame(Generation);
+        }
+    }
+
     private SceneRenderingCoordinator? _sceneRenderingCoordinator;
     private readonly SceneSurfaceOwner _sceneSurfaces = new();
     private DispatcherTimer? _scene3DShaderTimer;
+    private DispatcherTimer? _deferredPresentRetryTimer;
+    private Scene3DRafCallbackSlot? _activeScene3DRafSlot;
+    private int _deferredPresentRetryGeneration;
     private bool _scene3DShaderHooksAttached;
     private bool _scene3DShaderGlHooksAttached;
 
@@ -185,6 +202,51 @@ public partial class MainWindow : ISceneRenderingHost
             _scene3DShaderTimer.Tick -= OnScene3DShaderTimerTick;
             _scene3DShaderTimer = null;
         }
+        if (_deferredPresentRetryTimer != null)
+        {
+            _deferredPresentRetryTimer.Stop();
+            _deferredPresentRetryTimer.Tick -= OnDeferredPresentRetryTimerTick;
+            _deferredPresentRetryTimer = null;
+        }
+        _activeScene3DRafSlot = null;
+    }
+
+    private void ScheduleDeferredPresentRetry(int generation, int delayMs)
+    {
+        if (IsWindowClosingOrClosed
+            || _sceneRenderingCoordinator?.State.IsSuspendedForHiddenTab == true
+            || WindowState == WindowState.Minimized
+            || !IsVisible)
+        {
+            return;
+        }
+
+        _deferredPresentRetryGeneration = generation;
+        if (_deferredPresentRetryTimer == null)
+        {
+            _deferredPresentRetryTimer = new DispatcherTimer();
+            _deferredPresentRetryTimer.Tick += OnDeferredPresentRetryTimerTick;
+        }
+
+        _deferredPresentRetryTimer.Stop();
+        _deferredPresentRetryTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, delayMs));
+        _deferredPresentRetryTimer.Start();
+    }
+
+    private void CancelDeferredPresentRetry()
+    {
+        _deferredPresentRetryTimer?.Stop();
+    }
+
+    private void OnDeferredPresentRetryTimerTick(object? sender, EventArgs e)
+    {
+        _deferredPresentRetryTimer?.Stop();
+        if (IsWindowClosingOrClosed || WindowState == WindowState.Minimized || !IsVisible)
+        {
+            return;
+        }
+
+        _sceneRenderingCoordinator?.WakeDeferredPresentRetryIfNeeded(_deferredPresentRetryGeneration);
     }
 
     private Task<MeshPreviewControl.Scene3DGpuPickOutcome?> PickScene3DItemOnGpuAsync(
@@ -238,7 +300,10 @@ public partial class MainWindow : ISceneRenderingHost
     private void StartScene3DShaderFrameLoop()
     {
         var state = SceneRendering.State;
-        if (state.IsSuspendedForHiddenTab || IsWindowClosingOrClosed)
+        if (state.IsSuspendedForHiddenTab
+            || IsWindowClosingOrClosed
+            || WindowState == WindowState.Minimized
+            || !IsVisible)
         {
             return;
         }
@@ -246,12 +311,19 @@ public partial class MainWindow : ISceneRenderingHost
         state.ActiveExecutionToken = CaptureCurrentExecutionToken(includeActiveTab: false);
         state.RafActive = true;
         state.RafGeneration++;
-        ScheduleNextScene3DShaderFrame();
+        if (GLPreviewControl != null)
+        {
+            GLPreviewControl.IsShaderHostLoopDrivingNavigation = true;
+        }
+        ScheduleNextScene3DShaderFrame(explicitDelayMs: 0);
     }
 
     private void EnsureScene3DShaderFrameLoopRunning()
     {
-        if (SceneRendering.State.IsSuspendedForHiddenTab || IsWindowClosingOrClosed)
+        if (SceneRendering.State.IsSuspendedForHiddenTab
+            || IsWindowClosingOrClosed
+            || WindowState == WindowState.Minimized
+            || !IsVisible)
         {
             return;
         }
@@ -262,7 +334,11 @@ public partial class MainWindow : ISceneRenderingHost
             return;
         }
 
-        ScheduleNextScene3DShaderFrame();
+        if (GLPreviewControl != null)
+        {
+            GLPreviewControl.IsShaderHostLoopDrivingNavigation = true;
+        }
+        ScheduleNextScene3DShaderFrame(explicitDelayMs: 0);
     }
 
     private void StopScene3DShaderFrameLoop()
@@ -275,13 +351,47 @@ public partial class MainWindow : ISceneRenderingHost
             state.RafGeneration++;
         }
         _scene3DShaderTimer?.Stop();
+        if (GLPreviewControl != null)
+        {
+            bool handOffToLocalNav = !IsWindowClosingOrClosed
+                && WindowState != WindowState.Minimized
+                && IsVisible
+                && _sceneRenderingCoordinator?.State.IsSuspendedForHiddenTab != true
+                && !GLPreviewControl.IsScene3DRenderingPaused;
+            GLPreviewControl.IsShaderHostLoopDrivingNavigation = false;
+            if (handOffToLocalNav)
+            {
+                GLPreviewControl.ResumeLocalNavigationLoopIfNeeded();
+            }
+        }
     }
 
-    private void ScheduleNextScene3DShaderFrame()
+    private void ScheduleNextScene3DShaderFrame(int? explicitDelayMs = null)
     {
         var state = SceneRendering.State;
-        if (!state.RafActive || state.IsSuspendedForHiddenTab || IsWindowClosingOrClosed)
+        if (!state.RafActive
+            || state.IsSuspendedForHiddenTab
+            || IsWindowClosingOrClosed
+            || WindowState == WindowState.Minimized
+            || !IsVisible)
         {
+            return;
+        }
+
+        int delayMs = explicitDelayMs ?? (_sceneRenderingCoordinator?.GetNextFrameLoopDelayMs() ?? -1);
+        if (delayMs < 0)
+        {
+            StopScene3DShaderFrameLoop();
+            return;
+        }
+
+        if (delayMs > 0)
+        {
+            Volatile.Write(ref state.ScheduledRafGeneration, 0);
+            _scene3DShaderTimer ??= CreateScene3DShaderTimer();
+            _scene3DShaderTimer.Stop();
+            _scene3DShaderTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, delayMs));
+            _scene3DShaderTimer.Start();
             return;
         }
 
@@ -296,12 +406,19 @@ public partial class MainWindow : ISceneRenderingHost
             long generation = state.RafGeneration;
             if (SceneRenderingCoordinator.TryArmRafGeneration(state.RafActive, generation, ref state.ScheduledRafGeneration))
             {
-                topLevel.RequestAnimationFrame(_ => OnScene3DShaderAnimationFrame(generation));
+                var slot = _activeScene3DRafSlot;
+                if (slot == null || slot.Generation != generation)
+                {
+                    slot = new Scene3DRafCallbackSlot(this, generation);
+                    _activeScene3DRafSlot = slot;
+                }
+                topLevel.RequestAnimationFrame(slot.Callback);
             }
             return;
         }
 
         _scene3DShaderTimer ??= CreateScene3DShaderTimer();
+        _scene3DShaderTimer.Interval = TimeSpan.FromMilliseconds(Scene3DShaderViewIntervalMs);
         if (!_scene3DShaderTimer.IsEnabled)
         {
             _scene3DShaderTimer.Start();
@@ -318,6 +435,8 @@ public partial class MainWindow : ISceneRenderingHost
         var state = _sceneRenderingCoordinator.State;
         if (IsWindowClosingOrClosed
             || state.IsSuspendedForHiddenTab
+            || WindowState == WindowState.Minimized
+            || !IsVisible
             || !IsExecutionTokenCurrentForActiveContext(state.ActiveExecutionToken))
         {
             StopScene3DShaderFrameLoop();
@@ -344,7 +463,15 @@ public partial class MainWindow : ISceneRenderingHost
 
         if (state.RafActive && !state.IsSuspendedForHiddenTab && generation == state.RafGeneration)
         {
-            ScheduleNextScene3DShaderFrame();
+            int nextDelayMs = _sceneRenderingCoordinator.GetNextFrameLoopDelayMs();
+            if (nextDelayMs < 0)
+            {
+                StopScene3DShaderFrameLoop();
+            }
+            else
+            {
+                ScheduleNextScene3DShaderFrame(nextDelayMs);
+            }
         }
     }
 
@@ -357,23 +484,41 @@ public partial class MainWindow : ISceneRenderingHost
 
     private void OnScene3DShaderTimerTick(object? sender, EventArgs e)
     {
-        if (IsWindowClosingOrClosed || _sceneRenderingCoordinator?.State.IsSuspendedForHiddenTab == true)
+        if (IsWindowClosingOrClosed
+            || _sceneRenderingCoordinator?.State.IsSuspendedForHiddenTab == true
+            || WindowState == WindowState.Minimized
+            || !IsVisible
+            || GLPreviewControl is { IsScene3DRenderingPaused: true })
         {
-            _scene3DShaderTimer?.Stop();
+            StopScene3DShaderFrameLoop();
             return;
         }
 
         if (TopLevel.GetTopLevel(this) != null)
         {
             _scene3DShaderTimer?.Stop();
-            EnsureScene3DShaderFrameLoopRunning();
-            GLPreviewControl?.StepActiveNavigationFrameFromHost();
-            TickScene3DShaderView();
-            return;
         }
 
         GLPreviewControl?.StepActiveNavigationFrameFromHost();
         TickScene3DShaderView();
+
+        int nextDelayMs = _sceneRenderingCoordinator?.GetNextFrameLoopDelayMs() ?? -1;
+        if (nextDelayMs < 0)
+        {
+            StopScene3DShaderFrameLoop();
+        }
+        else if (TopLevel.GetTopLevel(this) != null)
+        {
+            ScheduleNextScene3DShaderFrame(nextDelayMs);
+        }
+        else if (_scene3DShaderTimer != null)
+        {
+            var defaultInterval = TimeSpan.FromMilliseconds(Scene3DShaderViewIntervalMs);
+            if (_scene3DShaderTimer.Interval != defaultInterval)
+            {
+                _scene3DShaderTimer.Interval = defaultInterval;
+            }
+        }
     }
 
     private Scene3DDisplayMode GetActiveScene3DDisplayMode()
@@ -484,9 +629,11 @@ public partial class MainWindow : ISceneRenderingHost
             {
                 coordinator.State.PresentedGeneration = generation;
                 if (!host.IsVisible) host.IsVisible = true;
-                surface.Resize();
                 SyncSceneOverlayHostVisibility(allowOverlay: true);
-                coordinator.WakeDeferredPresentRetryIfNeeded(generation);
+                if (Volatile.Read(ref coordinator.State.ActivePresentToken) == 0L)
+                {
+                    coordinator.WakeDeferredPresentRetryIfNeeded(generation);
+                }
             }
         }
         catch (Exception ex)
@@ -552,9 +699,11 @@ public partial class MainWindow : ISceneRenderingHost
             {
                 coordinator.State.PresentedGeneration = generation;
                 if (!host.IsVisible) host.IsVisible = true;
-                surface.Resize();
                 SyncSceneOverlayHostVisibility(allowOverlay: true);
-                coordinator.WakeDeferredPresentRetryIfNeeded(generation);
+                if (Volatile.Read(ref coordinator.State.ActivePresentToken) == 0L)
+                {
+                    coordinator.WakeDeferredPresentRetryIfNeeded(generation);
+                }
             }
         }
         catch (Exception ex)
@@ -595,7 +744,7 @@ public partial class MainWindow : ISceneRenderingHost
 
     bool ISceneRenderingHost.IsClosingOrClosed => IsWindowClosingOrClosed;
     bool ISceneRenderingHost.IsWindowMinimized => WindowState == WindowState.Minimized;
-    bool ISceneRenderingHost.IsRenderingPaused => GLPreviewControl?.IsScene3DRenderingPaused ?? true;
+    bool ISceneRenderingHost.IsRenderingPaused => !IsVisible || (GLPreviewControl?.IsScene3DRenderingPaused ?? true);
     bool ISceneRenderingHost.IsViewportAvailable => GLPreviewControl != null;
     bool ISceneRenderingHost.IsSceneModeActive => ViewModel.Scene3DPreview.IsSceneModeActive;
     bool ISceneRenderingHost.IsShaderViewEnabled => ViewModel.Scene3DPreview.IsShaderViewEnabled;
@@ -635,7 +784,8 @@ public partial class MainWindow : ISceneRenderingHost
             GLPreviewControl?.Bounds.Width ?? 0.0,
             GLPreviewControl?.Bounds.Height ?? 0.0,
             renderScale,
-            isInteractiveQuality: false);
+            isInteractiveQuality: false,
+            maxTextureDimension: GLPreviewControl?.MaxGpuTextureDimension2D ?? 0);
     }
     Scene3DShaderViewRequest? ISceneRenderingHost.CaptureViewRequest() => GLPreviewControl?.CaptureScene3DShaderViewRequest();
     bool ISceneRenderingHost.ShouldRetainCpuOccluderMeshes() => GLPreviewControl?.ShouldRetainCpuOccluderMeshes() ?? false;
@@ -646,6 +796,10 @@ public partial class MainWindow : ISceneRenderingHost
     void ISceneRenderingHost.StartFrameLoop() => StartScene3DShaderFrameLoop();
     void ISceneRenderingHost.EnsureFrameLoopRunning() => EnsureScene3DShaderFrameLoopRunning();
     void ISceneRenderingHost.StopFrameLoop() => StopScene3DShaderFrameLoop();
+    bool ISceneRenderingHost.IsContinuousNavigationActive => GLPreviewControl?.IsContinuousNavigationActive == true;
+    int ISceneRenderingHost.GetNavigationFrameDelayMs() => GLPreviewControl?.GetNavigationFrameDelayMs() ?? -1;
+    void ISceneRenderingHost.ScheduleDeferredPresentRetry(int generation, int delayMs) => ScheduleDeferredPresentRetry(generation, delayMs);
+    void ISceneRenderingHost.CancelDeferredPresentRetry() => CancelDeferredPresentRetry();
     void ISceneRenderingHost.SetShaderFrame(Scene3DShaderFrame? frame, Matrix4x4? renderedViewProj)
     {
         if (renderedViewProj.HasValue)
