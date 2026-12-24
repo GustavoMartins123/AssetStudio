@@ -284,7 +284,6 @@ public sealed class ArchitecturalGovernanceAndLifecycleTests
         "AssetStudioUtility|AssetStudio.Extensions.RegisteredExtensionEntry|<Instance>k__BackingField:IAssetStudioExtension,<InitializationGate>k__BackingField:SemaphoreSlim",
         "AssetStudioUtility|AssetStudio.ExternalMiddleware.Video.CriUsmParser/StreamWriterState|<Stream>k__BackingField:FileStream",
         "AssetStudioUtility|AssetStudio.FbxSharpieExporter|_objectsWriter:FbxStreamWriter",
-        "AssetStudioUtility|AssetStudio.Fsb5VorbisReconstructor/OggStreamWriter|_output:MemoryStream,_body:MemoryStream",
         "AssetStudioUtility|AssetStudio.ObjectExportService/LazyExportResolverContext|_manager:AssetsManager",
         "AssetStudioUtility|AssetStudio.SceneDependencyClosureRequest|<AssetsManager>k__BackingField:AssetsManager",
         "AssetStudioUtility|AssetStudio.SceneDependencyClosureResolver/ClosureSession|_assetsManager:AssetsManager",
