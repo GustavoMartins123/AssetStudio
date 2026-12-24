@@ -149,7 +149,7 @@ namespace AssetStudio.CLI
                 {
                     assemblyLoader?.Clear();
                     resolverContext.Clear();
-                    SkiaSharp.SKGraphics.PurgeAllCaches();
+                    SkiaGraphicsLifecycle.PurgeAllCachesIfUsed();
                 }
             }
 

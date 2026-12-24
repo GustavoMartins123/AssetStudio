@@ -2,7 +2,6 @@ using AssetStudio.BatchExport;
 using AssetStudio.Editing;
 using AssetStudio.Models;
 using AssetStudio.Scheduling;
-using SkiaSharp;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -38,6 +37,26 @@ namespace AssetStudio.CLI
         };
 
         private static readonly AsyncLocal<IReadOnlyList<string>?> AmbientTypeTreeSchemaPaths = new();
+        private static readonly AsyncLocal<DecryptionOptions?> AmbientDecryptionOptions = new();
+        private static readonly AsyncLocal<StrongBox<bool>?> AmbientDecryptionLoaded = new();
+
+        private static bool IsCoreInputCommand(string command) =>
+            command.ToLowerInvariant() is "scan" or "list" or "inspect" or "export" or "batch-export"
+                or "export-scene" or "export-object" or "extract-bundle" or "deps" or "impact"
+                or "snapshot" or "compare" or "diff" or "compute";
+
+        internal static void EnsurePendingDecryptionLoaded(string? inputPath)
+        {
+            var options = AmbientDecryptionOptions.Value;
+            var loadedFlag = AmbientDecryptionLoaded.Value;
+            if (options == null || loadedFlag == null || loadedFlag.Value)
+            {
+                return;
+            }
+
+            loadedFlag.Value = true;
+            CliDecryption.LoadForPath(options, inputPath);
+        }
 
         private enum OutputFormat
         {
@@ -237,6 +256,11 @@ namespace AssetStudio.CLI
             if (string.Equals(command, CliSceneExport.UnityRoundtripCommandName, StringComparison.OrdinalIgnoreCase))
                 return CliSceneExport.RunUnityRoundtrip(subArgs, stdout, stderr, cancellationToken);
 
+            if (!IsCoreInputCommand(command))
+            {
+                return InvalidArg(stderr, $"Unknown command '{command}'.");
+            }
+
             if (!CliDecryption.TryExtractOptions(subArgs, stderr, out string[] remaining, out DecryptionOptions decryptionOptions))
             {
                 return ExitInvalidArguments;
@@ -248,10 +272,13 @@ namespace AssetStudio.CLI
             }
 
             subArgs = CliCaching.RemoveOption(remaining, out bool useDecompressionCache);
-            CliDecryption.Load(decryptionOptions, subArgs);
 
             var previousSchemas = AmbientTypeTreeSchemaPaths.Value;
+            var previousDecryptionOptions = AmbientDecryptionOptions.Value;
+            var previousDecryptionLoaded = AmbientDecryptionLoaded.Value;
             AmbientTypeTreeSchemaPaths.Value = typeTreeSchemaPaths;
+            AmbientDecryptionOptions.Value = decryptionOptions;
+            AmbientDecryptionLoaded.Value = new StrongBox<bool>(false);
             try
             {
                 if (CliComputeShaderCommands.TryDispatch(command, subArgs, stdout, stderr, useDecompressionCache, cancellationToken, out int computeExitCode))
@@ -279,6 +306,8 @@ namespace AssetStudio.CLI
             finally
             {
                 AmbientTypeTreeSchemaPaths.Value = previousSchemas;
+                AmbientDecryptionOptions.Value = previousDecryptionOptions;
+                AmbientDecryptionLoaded.Value = previousDecryptionLoaded;
             }
         }
 
@@ -330,8 +359,9 @@ namespace AssetStudio.CLI
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                EnsurePendingDecryptionLoaded(targetPath);
                 ProjectScanResult scanResult = Directory.Exists(targetPath)
-                    ? ProjectScanner.ScanFolder(targetPath)
+                    ? ProjectScanner.ScanFolder(targetPath, cancellationToken)
                     : ScanSingleFile(targetPath);
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -1253,12 +1283,12 @@ namespace AssetStudio.CLI
                             Interlocked.Decrement(ref remainingCount);
                             if ((Interlocked.Increment(ref processedItems) & 7) == 0)
                             {
-                                SkiaSharp.SKGraphics.PurgeAllCaches();
+                                SkiaGraphicsLifecycle.PurgeAllCachesIfUsed();
                                 assetsManager.LruCache.EvictToBudget();
                             }
                         }
                     });
-                SkiaSharp.SKGraphics.PurgeAllCaches();
+                SkiaGraphicsLifecycle.PurgeAllCachesIfUsed();
 
                 sw.Stop();
                 var outcomeStatus = ExportReport.ComputeOutcomeStatus(exportedCount, skippedCount, partialCount, failedCount);
@@ -1707,6 +1737,7 @@ namespace AssetStudio.CLI
 
         internal static AssetsManager CreateHeadlessAssetsManager(bool useDecompressionCache, string targetPath, TextWriter stderr, bool lazyLoading = true)
         {
+            EnsurePendingDecryptionLoaded(targetPath);
             var assetsManager = new AssetsManager
             {
                 LazyLoading = lazyLoading,
@@ -1784,7 +1815,7 @@ namespace AssetStudio.CLI
 
                     var assetType = ClassIDTypeHelper.FromClassId(info.classID);
                     if ((types != null && !types.Contains(assetType))
-                        || (!displayAll && !ProjectLoadingService.IsLazyExportableType(assetType)))
+                        || (!displayAll && !CliAssetCatalog.IsLazyExportableType(assetType)))
                     {
                         continue;
                     }
@@ -1823,7 +1854,7 @@ namespace AssetStudio.CLI
                     AssetItem item;
                     try
                     {
-                        item = ProjectLoadingService.CreateAssetItem(handle, index, includeFullSize);
+                        item = CliAssetCatalog.CreateAssetItem(handle, index, includeFullSize);
                     }
                     catch (Exception ex) when (onPresentationError != null && ex is not OperationCanceledException)
                     {

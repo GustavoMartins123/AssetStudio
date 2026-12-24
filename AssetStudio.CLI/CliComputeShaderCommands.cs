@@ -292,7 +292,7 @@ public static class CliComputeShaderCommands
                 stdout.WriteLine("  \"computeShaders\": [");
             }
 
-            foreach (var (handle, _) in ProjectLoadingService.EnumerateAssetHandles(assetsManager, ClassIDType.ComputeShader, pathId: null, cancellationToken))
+            foreach (var (handle, _) in CliAssetCatalog.EnumerateAssetHandles(assetsManager, ClassIDType.ComputeShader, pathId: null, cancellationToken))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!MatchesPreliminaryNameFilter(handle.Name, nameFilter))
@@ -548,7 +548,7 @@ public static class CliComputeShaderCommands
                 stdout.WriteLine("  \"exported\": [");
             }
 
-            foreach (var (handle, _) in ProjectLoadingService.EnumerateAssetHandles(assetsManager, ClassIDType.ComputeShader, pathId: null, cancellationToken))
+            foreach (var (handle, _) in CliAssetCatalog.EnumerateAssetHandles(assetsManager, ClassIDType.ComputeShader, pathId: null, cancellationToken))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!MatchesPreliminaryNameFilter(handle.Name, nameFilter))

@@ -44,10 +44,12 @@ namespace AssetStudio.CLI
                     ? explicitCacheDir
                     : TempStorageRouter.Default.ResolveCacheRoot("DecompressedCache");
                 long maxTotalBytes = ResolveDecompressionCacheBudgetBytes(storageOptions);
+                Directory.CreateDirectory(cacheRoot);
                 assetsManager.DecompressionCache = new DecompressedBundleCache(
                     cacheRoot,
                     maxTotalBytes: maxTotalBytes,
                     gameScopePath: scope);
+                assetsManager.OwnsDecompressionCache = true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
             {

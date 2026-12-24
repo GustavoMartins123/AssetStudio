@@ -313,6 +313,7 @@ public static partial class CliRunner
             return InvalidArg(stderr, ExtractBundleUsage);
 
         var sw = Stopwatch.StartNew();
+        EnsurePendingDecryptionLoaded(inputPath);
         var report = ObjectExportService.ExtractBundleWithReport(inputPath, output, token);
         sw.Stop();
         var normalized = CliExportAutomation.NormalizeReport(

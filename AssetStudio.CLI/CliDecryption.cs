@@ -60,9 +60,21 @@ namespace AssetStudio.CLI
 
         public static void Load(DecryptionOptions options, string[] args)
         {
+            LoadForPath(options, FindProjectRoot(args));
+        }
+
+        internal static void LoadForPath(DecryptionOptions options, string? inputPath)
+        {
             if (options.LoadLocalProfiles)
             {
-                DecryptionHelper.LoadLocalProfilesAndPlugins(FindProjectRoot(args));
+                string? projectRoot = string.IsNullOrWhiteSpace(inputPath)
+                    ? null
+                    : Directory.Exists(inputPath)
+                        ? inputPath
+                        : File.Exists(inputPath)
+                            ? Path.GetDirectoryName(Path.GetFullPath(inputPath))
+                            : null;
+                DecryptionHelper.EnsureLocalProfilesAndPluginsLoaded(projectRoot);
             }
 
             foreach (string path in options.ProfilePaths)

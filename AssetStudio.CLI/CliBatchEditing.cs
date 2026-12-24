@@ -79,9 +79,15 @@ internal static class CliBatchEditing
 
             EditedCopyFiles.PrepareNewOutputDirectory(output);
 
+            var parsedItems = ParseBatchSpecFile(specPath, input);
+            if (parsedItems.Count == 0)
+            {
+                throw new InvalidDataException("Batch specification must contain at least one operation in 'operations'.");
+            }
+
             try
             {
-                DecryptionHelper.LoadLocalProfilesAndPlugins(Path.GetDirectoryName(input));
+                DecryptionHelper.EnsureLocalProfilesAndPluginsLoaded(Path.GetDirectoryName(input));
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -89,12 +95,6 @@ internal static class CliBatchEditing
                     ex,
                     AssetOperationStage.Read,
                     "Warning: failed to load local decryption profiles/plugins"));
-            }
-
-            var parsedItems = ParseBatchSpecFile(specPath, input);
-            if (parsedItems.Count == 0)
-            {
-                throw new InvalidDataException("Batch specification must contain at least one operation in 'operations'.");
             }
 
             bool isBundle = DetectIsUnityBundle(input, parsedItems);
@@ -230,9 +230,17 @@ internal static class CliBatchEditing
                     if (!probeManagers.TryGetValue(schemaPath, out var probeManager))
                     {
                         probeManager = new AssetsManager();
-                        probeManager.LoadExternalTypeTreeSchema(schemaPath);
-                        probeManager.LoadFiles(stagedBackupPath);
-                        probeManagers[schemaPath] = probeManager;
+                        try
+                        {
+                            probeManager.LoadExternalTypeTreeSchema(schemaPath);
+                            probeManager.LoadFiles(stagedBackupPath);
+                            probeManagers[schemaPath] = probeManager;
+                        }
+                        catch
+                        {
+                            probeManager.Dispose();
+                            throw;
+                        }
                     }
 
                     TypeTree? externalTree = TypeTreeSchemaUseCases.FindObjectTypeTree(probeManager, mbOp.SerializedEntryName, mbOp.PathId);

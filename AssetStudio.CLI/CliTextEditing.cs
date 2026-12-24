@@ -136,7 +136,7 @@ internal static class CliTextEditing
 
             try
             {
-                DecryptionHelper.LoadLocalProfilesAndPlugins(Path.GetDirectoryName(fullInput));
+                DecryptionHelper.EnsureLocalProfilesAndPluginsLoaded(Path.GetDirectoryName(fullInput));
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

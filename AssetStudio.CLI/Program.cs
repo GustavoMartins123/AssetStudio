@@ -9,6 +9,7 @@ namespace AssetStudio.CLI
         private static int Main(string[] args)
         {
             using var cts = new CancellationTokenSource();
+            int cancelPressCount = 0;
 
             void RequestCancel()
             {
@@ -26,11 +27,23 @@ namespace AssetStudio.CLI
 
             void OnCancelKeyPress(object? sender, ConsoleCancelEventArgs e)
             {
-                if (!cts.IsCancellationRequested)
+                int pressCount = Interlocked.Increment(ref cancelPressCount);
+                if (pressCount == 1)
                 {
                     e.Cancel = true;
                     RequestCancel();
                 }
+                else
+                {
+                    e.Cancel = false;
+                    AssetStudio.Processes.ManagedChildProcessRegistry.KillAll();
+                }
+            }
+
+            void OnProcessExit(object? sender, EventArgs e)
+            {
+                RequestCancel();
+                AssetStudio.Processes.ManagedChildProcessRegistry.KillAll();
             }
 
             PosixSignalRegistration? sigTermRegistration = null;
@@ -48,6 +61,7 @@ namespace AssetStudio.CLI
             }
 
             Console.CancelKeyPress += OnCancelKeyPress;
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
             try
             {
                 return CliRunner.Run(args, Console.Out, Console.Error, cts.Token);
@@ -59,6 +73,7 @@ namespace AssetStudio.CLI
             }
             finally
             {
+                AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
                 Console.CancelKeyPress -= OnCancelKeyPress;
                 sigTermRegistration?.Dispose();
             }

@@ -10,12 +10,18 @@ namespace AssetStudio.CLI
 {
     internal sealed class CliAssetExporter : IDisposable
     {
-        public static IReadOnlyList<ClassIDType> AllTypes { get; } = Enum.GetValues<ClassIDType>()
-            .Where(ProjectLoadingService.IsLazyExportableType)
-            .Distinct()
-            .ToArray();
+        private static readonly Lazy<IReadOnlyList<ClassIDType>> AllTypesLazy = new(static () =>
+            Enum.GetValues<ClassIDType>()
+                .Where(CliAssetCatalog.IsLazyExportableType)
+                .Distinct()
+                .ToArray());
 
-        public static string SupportedTypeList { get; } = string.Join(", ", AllTypes) + ", all";
+        private static readonly Lazy<string> SupportedTypeListLazy = new(static () =>
+            string.Join(", ", AllTypes) + ", all");
+
+        public static IReadOnlyList<ClassIDType> AllTypes => AllTypesLazy.Value;
+
+        public static string SupportedTypeList => SupportedTypeListLazy.Value;
 
         private readonly string? _assembliesDirectory;
         private readonly TextWriter _stderr;
@@ -38,7 +44,7 @@ namespace AssetStudio.CLI
 
         public static bool TryParseType(string raw, out ClassIDType type) =>
             Enum.TryParse(raw, ignoreCase: true, out type)
-            && ProjectLoadingService.IsLazyExportableType(type)
+            && CliAssetCatalog.IsLazyExportableType(type)
             && string.Equals(type.ToString(), raw, StringComparison.OrdinalIgnoreCase);
 
         public static bool TryParseModelFormat(string raw, out ModelExportFormat format)

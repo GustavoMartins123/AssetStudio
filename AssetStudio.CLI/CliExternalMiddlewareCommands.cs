@@ -79,23 +79,33 @@ public static class CliExternalMiddlewareCommands
             return true;
         }
 
-        var facade = useCases ?? new ExternalMiddlewareUseCases();
-        if (useCases == null)
-        {
-            facade.LoadKeyProfilesFromLoadedDecryptionProfiles();
-        }
-
         exitCode = command.ToLowerInvariant() switch
         {
-            ModulesCommand => RunModules(subArgs, stdout, stderr, facade, cancellationToken),
-            ScanCommand => RunScan(subArgs, stdout, stderr, facade, cancellationToken),
-            InspectCommand => RunInspect(subArgs, stdout, stderr, facade, cancellationToken),
-            ExportCommand => RunExport(subArgs, stdout, stderr, facade, cancellationToken),
-            DemuxCommand => RunDemux(subArgs, stdout, stderr, facade, cancellationToken),
+            ModulesCommand => RunModules(subArgs, stdout, stderr, useCases, cancellationToken),
+            ScanCommand => RunScan(subArgs, stdout, stderr, useCases, cancellationToken),
+            InspectCommand => RunInspect(subArgs, stdout, stderr, useCases, cancellationToken),
+            ExportCommand => RunExport(subArgs, stdout, stderr, useCases, cancellationToken),
+            DemuxCommand => RunDemux(subArgs, stdout, stderr, useCases, cancellationToken),
             _ => CliRunner.ExitInvalidArguments
         };
 
         return true;
+    }
+
+    private static ExternalMiddlewareUseCases ResolveUseCases(ExternalMiddlewareUseCases? supplied, bool loadDecryptionProfiles)
+    {
+        if (supplied != null)
+        {
+            return supplied;
+        }
+
+        var facade = new ExternalMiddlewareUseCases();
+        if (loadDecryptionProfiles)
+        {
+            facade.LoadKeyProfilesFromLoadedDecryptionProfiles();
+        }
+
+        return facade;
     }
 
     public static bool TryPrintCommandHelp(string command, TextWriter stdout)
@@ -193,7 +203,7 @@ public static class CliExternalMiddlewareCommands
         string[] args,
         TextWriter stdout,
         TextWriter stderr,
-        ExternalMiddlewareUseCases useCases,
+        ExternalMiddlewareUseCases? suppliedUseCases,
         CancellationToken cancellationToken)
     {
         var format = MiddlewareOutputFormat.Text;
@@ -222,6 +232,7 @@ public static class CliExternalMiddlewareCommands
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var useCases = ResolveUseCases(suppliedUseCases, loadDecryptionProfiles: false);
             var modules = useCases.ListModules();
 
             if (format == MiddlewareOutputFormat.Json)
@@ -289,7 +300,7 @@ public static class CliExternalMiddlewareCommands
         string[] args,
         TextWriter stdout,
         TextWriter stderr,
-        ExternalMiddlewareUseCases useCases,
+        ExternalMiddlewareUseCases? suppliedUseCases,
         CancellationToken cancellationToken)
     {
         string? targetDir = null;
@@ -359,6 +370,7 @@ public static class CliExternalMiddlewareCommands
             return keyExitCode;
         }
 
+        var useCases = ResolveUseCases(suppliedUseCases, loadDecryptionProfiles: true);
         var previousProfiles = useCases.KeyProfiles;
         try
         {
@@ -503,7 +515,7 @@ public static class CliExternalMiddlewareCommands
         string[] args,
         TextWriter stdout,
         TextWriter stderr,
-        ExternalMiddlewareUseCases useCases,
+        ExternalMiddlewareUseCases? suppliedUseCases,
         CancellationToken cancellationToken)
     {
         string? targetFile = null;
@@ -563,6 +575,7 @@ public static class CliExternalMiddlewareCommands
             return keyExitCode;
         }
 
+        var useCases = ResolveUseCases(suppliedUseCases, loadDecryptionProfiles: true);
         var previousProfiles = useCases.KeyProfiles;
         try
         {
@@ -725,7 +738,7 @@ public static class CliExternalMiddlewareCommands
         string[] args,
         TextWriter stdout,
         TextWriter stderr,
-        ExternalMiddlewareUseCases useCases,
+        ExternalMiddlewareUseCases? suppliedUseCases,
         CancellationToken cancellationToken)
     {
         string? inputPath = null;
@@ -836,6 +849,7 @@ public static class CliExternalMiddlewareCommands
             return keyExitCode;
         }
 
+        var useCases = ResolveUseCases(suppliedUseCases, loadDecryptionProfiles: true);
         var previousProfiles = useCases.KeyProfiles;
         var exportOptions = new ExternalExportOptions
         {
@@ -1104,7 +1118,7 @@ public static class CliExternalMiddlewareCommands
         string[] args,
         TextWriter stdout,
         TextWriter stderr,
-        ExternalMiddlewareUseCases useCases,
+        ExternalMiddlewareUseCases? suppliedUseCases,
         CancellationToken cancellationToken)
     {
         string? inputFile = null;
@@ -1205,6 +1219,7 @@ public static class CliExternalMiddlewareCommands
             return keyExitCode;
         }
 
+        var useCases = ResolveUseCases(suppliedUseCases, loadDecryptionProfiles: true);
         var previousProfiles = useCases.KeyProfiles;
         try
         {
