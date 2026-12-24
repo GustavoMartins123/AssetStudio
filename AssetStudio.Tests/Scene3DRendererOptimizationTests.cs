@@ -14,6 +14,7 @@ using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Scene3D;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Viewport;
 using AssetStudio.Avalonia.Services.Vulkan;
 using AssetStudio.Models;
@@ -852,11 +853,14 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
     {
         var sceneRendererType = typeof(D3D11ShaderPreviewRenderer.SceneRenderer);
         var keyType = sceneRendererType.GetNestedType("PipelineCacheKey", BindingFlags.NonPublic);
-        var digestType = sceneRendererType.GetNestedType("BytecodeDigest", BindingFlags.NonPublic);
+        var colorTargetFormatsKeyType = sceneRendererType.GetNestedType("ColorTargetFormatsKey", BindingFlags.NonPublic);
         Assert.NotNull(keyType);
-        Assert.NotNull(digestType);
+        Assert.NotNull(colorTargetFormatsKeyType);
 
-        object emptyDigest = Activator.CreateInstance(digestType)!;
+        var fromFormats = colorTargetFormatsKeyType!.GetMethod("From", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        Assert.NotNull(fromFormats);
+
+        ShaderContentDigest emptyDigest = ShaderContentDigest.Zero;
         var state = new ShaderPreviewState();
 
         PreviewTextureFormat[] formatsA = [PreviewTextureFormat.Rgba16Float, PreviewTextureFormat.Rgba8Unorm];
@@ -866,12 +870,12 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
 
         Assert.NotSame(formatsA, formatsB);
 
-        object keyA = CreateKey(keyType, state, emptyDigest, formatsA);
-        object keyB = CreateKey(keyType, state, emptyDigest, formatsB);
-        object keyDifferent = CreateKey(keyType, state, emptyDigest, formatsDifferent);
-        object keyShorter = CreateKey(keyType, state, emptyDigest, formatsShorter);
-        object keyNull = CreateKey(keyType, state, emptyDigest, null);
-        object keyEmpty = CreateKey(keyType, state, emptyDigest, Array.Empty<PreviewTextureFormat>());
+        object keyA = CreateKey(keyType!, fromFormats!, state, emptyDigest, formatsA);
+        object keyB = CreateKey(keyType!, fromFormats!, state, emptyDigest, formatsB);
+        object keyDifferent = CreateKey(keyType!, fromFormats!, state, emptyDigest, formatsDifferent);
+        object keyShorter = CreateKey(keyType!, fromFormats!, state, emptyDigest, formatsShorter);
+        object keyNull = CreateKey(keyType!, fromFormats!, state, emptyDigest, null);
+        object keyEmpty = CreateKey(keyType!, fromFormats!, state, emptyDigest, Array.Empty<PreviewTextureFormat>());
 
         Assert.True(keyA.Equals(keyB));
         Assert.Equal(keyA.GetHashCode(), keyB.GetHashCode());
@@ -884,13 +888,79 @@ public sealed class Scene3DRendererOptimizationTests(ITestOutputHelper output)
         Assert.False(keyA.Equals(keyShorter));
         Assert.False(keyNull.Equals(keyEmpty));
 
-        static object CreateKey(Type keyType, ShaderPreviewState state, object digest, PreviewTextureFormat[]? formats) =>
-            Activator.CreateInstance(
+        var stateBlendsA = new ShaderPreviewState
+        {
+            ColorTargetBlends =
+            [
+                new PreviewRenderTargetBlendDesc(true, ShaderPreviewBlend.SrcAlpha, ShaderPreviewBlend.OneMinusSrcAlpha),
+                new PreviewRenderTargetBlendDesc(false, ColorMask: 7)
+            ]
+        };
+        var stateBlendsB = new ShaderPreviewState
+        {
+            ColorTargetBlends =
+            [
+                new PreviewRenderTargetBlendDesc(true, ShaderPreviewBlend.SrcAlpha, ShaderPreviewBlend.OneMinusSrcAlpha),
+                new PreviewRenderTargetBlendDesc(false, ColorMask: 7)
+            ]
+        };
+        var stateBlendsDifferent = new ShaderPreviewState
+        {
+            ColorTargetBlends =
+            [
+                new PreviewRenderTargetBlendDesc(true, ShaderPreviewBlend.One, ShaderPreviewBlend.One),
+                new PreviewRenderTargetBlendDesc(false, ColorMask: 7)
+            ]
+        };
+        Assert.NotSame(stateBlendsA.ColorTargetBlends, stateBlendsB.ColorTargetBlends);
+
+        object keyBlendsA = CreateKey(keyType!, fromFormats!, stateBlendsA, emptyDigest, formatsA);
+        object keyBlendsB = CreateKey(keyType!, fromFormats!, stateBlendsB, emptyDigest, formatsB);
+        object keyBlendsDifferent = CreateKey(keyType!, fromFormats!, stateBlendsDifferent, emptyDigest, formatsB);
+
+        Assert.True(keyBlendsA.Equals(keyBlendsB));
+        Assert.Equal(keyBlendsA.GetHashCode(), keyBlendsB.GetHashCode());
+        Assert.False(keyBlendsA.Equals(keyBlendsDifferent));
+
+        static object CreateKey(
+            Type keyType,
+            MethodInfo fromFormats,
+            ShaderPreviewState state,
+            ShaderContentDigest digest,
+            PreviewTextureFormat[]? formats)
+        {
+            object formatsKey = fromFormats.Invoke(null, [formats])!;
+            return Activator.CreateInstance(
                 keyType,
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
                 binder: null,
-                args: [state, digest, digest, digest, digest, digest, false, true, formats, null, PreviewVertexLayoutKind.Monolithic240],
+                args:
+                [
+                    state,
+                    digest,
+                    digest,
+                    digest,
+                    digest,
+                    digest,
+                    "main",
+                    "main",
+                    string.Empty,
+                    string.Empty,
+                    string.Empty,
+                    digest,
+                    0,
+                    false,
+                    1,
+                    digest,
+                    false,
+                    true,
+                    formatsKey,
+                    formats?.Length ?? 0,
+                    null,
+                    PreviewVertexLayoutKind.Monolithic240
+                ],
                 culture: null)!;
+        }
     }
 
     [Fact]
