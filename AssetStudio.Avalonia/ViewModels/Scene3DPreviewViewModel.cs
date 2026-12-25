@@ -117,6 +117,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private bool _showCameraOverlay;
     private bool _showLightOverlay;
     private int _selectedMeshDebugModeIndex;
+    private int _selectedDiagnosticBufferModeIndex;
     private string _walkStatusText = string.Empty;
     private int _selectedWalkAvatarModeIndex;
     private int _selectedWalkAvatarShaderModeIndex;
@@ -346,6 +347,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action<Scene3DRenderItem>? TeleportWalkToSelectedRequested;
     public event Action? SpatialOverlaysChanged;
     public event Action<Scene3DMeshDebugMode>? MeshDebugModeChanged;
+    public event Action<Scene3DDiagnosticBufferMode>? DiagnosticBufferModeChanged;
 
     private bool? _useOriginalShaders;
     private bool _enableShadows = true;
@@ -751,6 +753,71 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         "UVs",
         "Tangents",
         "Bone Weights"
+    };
+
+    public IReadOnlyList<string> DiagnosticBufferModeOptions { get; } = new[]
+    {
+        "Buffer: Off",
+        "Albedo",
+        "Base Color",
+        "Normals",
+        "Tangents",
+        "Bitangents",
+        "Depth",
+        "Linear Depth",
+        "Object ID",
+        "Material ID",
+        "UV0",
+        "UV1",
+        "Metallic",
+        "Roughness",
+        "Smoothness",
+        "Ambient Occlusion",
+        "Emission",
+        "Alpha",
+        "Direct Lighting",
+        "Indirect Lighting",
+        "Shadow Mask",
+        "Lightmaps",
+        "Reflection Probes",
+        "Motion Vectors",
+        "GBuffer",
+        "Pre-Post-Processing",
+        "Post-Processing"
+    };
+
+    public IReadOnlyList<string> ShadingModeOptions { get; } = new[]
+    {
+        "Lit PBR",
+        "Wireframe",
+        "Shading Heatmap",
+        "Bone Weights",
+        "Albedo",
+        "Base Color",
+        "Normals",
+        "Tangents",
+        "Bitangents",
+        "Depth",
+        "Linear Depth",
+        "Object ID",
+        "Material ID",
+        "UV0",
+        "UV1",
+        "Metallic",
+        "Roughness",
+        "Smoothness",
+        "Ambient Occlusion",
+        "Emission",
+        "Alpha",
+        "Direct Lighting",
+        "Indirect Lighting",
+        "Shadow Mask",
+        "Lightmaps",
+        "Reflection Probes",
+        "Motion Vectors",
+        "GBuffer",
+        "Pre-Post-Processing",
+        "Post-Processing"
     };
 
     public IReadOnlyList<string> WalkAvatarModeOptions { get; } = new[]
@@ -1411,6 +1478,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 OnPropertyChanged(nameof(MeshDebugMode));
                 OnPropertyChanged(nameof(IsMeshDebugModeActive));
                 OnPropertyChanged(nameof(MeshDebugLegendText));
+                OnPropertyChanged(nameof(SelectedShadingModeIndex));
+                OnPropertyChanged(nameof(ShadingModeLegendText));
+                OnPropertyChanged(nameof(HasShadingModeLegendText));
                 MeshDebugModeChanged?.Invoke(MeshDebugMode);
                 FiltersChanged?.Invoke();
             }
@@ -1422,9 +1492,185 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public string MeshDebugLegendText => MeshDebugMode switch
     {
-        Scene3DMeshDebugMode.Uvs => "UV Debug: R=U · G=V · Checkerboard = UV0 tiling & stretching",
-        Scene3DMeshDebugMode.Tangents => "Tangents Debug: RGB = World Tangent [-1..1] → [0..1] (brighter = +handedness)",
-        Scene3DMeshDebugMode.BoneWeights => "Bone Weights Debug: Per-bone color blend on skinned meshes · Slate = unskinned",
+        Scene3DMeshDebugMode.Uvs => "UV0: Primary texture coordinates (red = U, green = V)",
+        Scene3DMeshDebugMode.Tangents => "Tangents: World-space surface tangents",
+        Scene3DMeshDebugMode.BoneWeights => "Bone Weights: Per-bone color blend on skinned meshes · Slate = unskinned",
+        _ => string.Empty
+    };
+
+    public int SelectedDiagnosticBufferModeIndex
+    {
+        get => _selectedDiagnosticBufferModeIndex;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, DiagnosticBufferModeOptions.Count - 1);
+            if (SetProperty(ref _selectedDiagnosticBufferModeIndex, clamped))
+            {
+                OnPropertyChanged(nameof(DiagnosticBufferMode));
+                OnPropertyChanged(nameof(IsDiagnosticBufferModeActive));
+                OnPropertyChanged(nameof(DiagnosticBufferLegendText));
+                OnPropertyChanged(nameof(SelectedShadingModeIndex));
+                OnPropertyChanged(nameof(ShadingModeLegendText));
+                OnPropertyChanged(nameof(HasShadingModeLegendText));
+                DiagnosticBufferModeChanged?.Invoke(DiagnosticBufferMode);
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public Scene3DDiagnosticBufferMode DiagnosticBufferMode => (Scene3DDiagnosticBufferMode)_selectedDiagnosticBufferModeIndex;
+    public bool IsDiagnosticBufferModeActive => _selectedDiagnosticBufferModeIndex != 0;
+
+    public int SelectedShadingModeIndex
+    {
+        get
+        {
+            if (_selectedDiagnosticBufferModeIndex > 0)
+            {
+                return 3 + _selectedDiagnosticBufferModeIndex;
+            }
+            if (_selectedMeshDebugModeIndex == (int)Scene3DMeshDebugMode.BoneWeights)
+            {
+                return 3;
+            }
+            if (_selectedMeshDebugModeIndex == (int)Scene3DMeshDebugMode.Uvs)
+            {
+                return 3 + (int)Scene3DDiagnosticBufferMode.Uv0;
+            }
+            if (_selectedMeshDebugModeIndex == (int)Scene3DMeshDebugMode.Tangents)
+            {
+                return 3 + (int)Scene3DDiagnosticBufferMode.Tangents;
+            }
+            return _selectedDisplayModeIndex switch
+            {
+                (int)Scene3DDisplayMode.Wireframe => 1,
+                (int)Scene3DDisplayMode.ShadingHeatmap => 2,
+                (int)Scene3DDisplayMode.AlbedoOnly => 3 + (int)Scene3DDiagnosticBufferMode.Albedo,
+                (int)Scene3DDisplayMode.Normals => 3 + (int)Scene3DDiagnosticBufferMode.Normals,
+                _ => 0
+            };
+        }
+        set
+        {
+            int clamped = Math.Clamp(value, 0, ShadingModeOptions.Count - 1);
+            int targetDisplay;
+            int targetMeshDebug;
+            int targetDiagnostic;
+            if (clamped == 0)
+            {
+                targetDisplay = (int)Scene3DDisplayMode.LitPbr;
+                targetMeshDebug = (int)Scene3DMeshDebugMode.None;
+                targetDiagnostic = (int)Scene3DDiagnosticBufferMode.None;
+            }
+            else if (clamped == 1)
+            {
+                targetDisplay = (int)Scene3DDisplayMode.Wireframe;
+                targetMeshDebug = (int)Scene3DMeshDebugMode.None;
+                targetDiagnostic = (int)Scene3DDiagnosticBufferMode.None;
+            }
+            else if (clamped == 2)
+            {
+                targetDisplay = (int)Scene3DDisplayMode.ShadingHeatmap;
+                targetMeshDebug = (int)Scene3DMeshDebugMode.None;
+                targetDiagnostic = (int)Scene3DDiagnosticBufferMode.None;
+            }
+            else if (clamped == 3)
+            {
+                targetDisplay = (int)Scene3DDisplayMode.LitPbr;
+                targetMeshDebug = (int)Scene3DMeshDebugMode.BoneWeights;
+                targetDiagnostic = (int)Scene3DDiagnosticBufferMode.None;
+            }
+            else
+            {
+                targetDisplay = (int)Scene3DDisplayMode.LitPbr;
+                targetMeshDebug = (int)Scene3DMeshDebugMode.None;
+                targetDiagnostic = clamped - 3;
+            }
+
+            bool displayChanged = _selectedDisplayModeIndex != targetDisplay;
+            bool meshDebugChanged = _selectedMeshDebugModeIndex != targetMeshDebug;
+            bool diagnosticChanged = _selectedDiagnosticBufferModeIndex != targetDiagnostic;
+            if (!displayChanged && !meshDebugChanged && !diagnosticChanged)
+            {
+                return;
+            }
+
+            _selectedDisplayModeIndex = targetDisplay;
+            _selectedMeshDebugModeIndex = targetMeshDebug;
+            _selectedDiagnosticBufferModeIndex = targetDiagnostic;
+
+            if (displayChanged)
+            {
+                OnPropertyChanged(nameof(SelectedDisplayModeIndex));
+                OnPropertyChanged(nameof(IsHeatmapModeActive));
+            }
+            if (meshDebugChanged)
+            {
+                OnPropertyChanged(nameof(SelectedMeshDebugModeIndex));
+                OnPropertyChanged(nameof(MeshDebugMode));
+                OnPropertyChanged(nameof(IsMeshDebugModeActive));
+                OnPropertyChanged(nameof(MeshDebugLegendText));
+            }
+            if (diagnosticChanged)
+            {
+                OnPropertyChanged(nameof(SelectedDiagnosticBufferModeIndex));
+                OnPropertyChanged(nameof(DiagnosticBufferMode));
+                OnPropertyChanged(nameof(IsDiagnosticBufferModeActive));
+                OnPropertyChanged(nameof(DiagnosticBufferLegendText));
+            }
+
+            OnPropertyChanged(nameof(SelectedShadingModeIndex));
+            OnPropertyChanged(nameof(ShadingModeLegendText));
+            OnPropertyChanged(nameof(HasShadingModeLegendText));
+
+            if (meshDebugChanged)
+            {
+                MeshDebugModeChanged?.Invoke(MeshDebugMode);
+            }
+            if (diagnosticChanged)
+            {
+                DiagnosticBufferModeChanged?.Invoke(DiagnosticBufferMode);
+            }
+            FiltersChanged?.Invoke();
+        }
+    }
+
+    public string ShadingModeLegendText =>
+        IsDiagnosticBufferModeActive ? DiagnosticBufferLegendText
+        : IsMeshDebugModeActive ? MeshDebugLegendText
+        : IsHeatmapModeActive ? HeatmapLegendText
+        : string.Empty;
+
+    public bool HasShadingModeLegendText => !string.IsNullOrEmpty(ShadingModeLegendText);
+
+    public string DiagnosticBufferLegendText => DiagnosticBufferMode switch
+    {
+        Scene3DDiagnosticBufferMode.Albedo => "Albedo: Diffuse surface albedo without lighting",
+        Scene3DDiagnosticBufferMode.BaseColor => "Base Color: Unlit surface color before metallic weighting",
+        Scene3DDiagnosticBufferMode.Normals => "Normals: World-space surface normals",
+        Scene3DDiagnosticBufferMode.Tangents => "Tangents: World-space surface tangents",
+        Scene3DDiagnosticBufferMode.Bitangents => "Bitangents: World-space surface bitangents",
+        Scene3DDiagnosticBufferMode.Depth => "Depth: Hardware depth buffer (brighter = closer)",
+        Scene3DDiagnosticBufferMode.LinearDepth => "Linear Depth: View-space distance normalized between near and far planes",
+        Scene3DDiagnosticBufferMode.ObjectId => "Object ID: Distinct color per scene object",
+        Scene3DDiagnosticBufferMode.MaterialId => "Material ID: Distinct color per material",
+        Scene3DDiagnosticBufferMode.Uv0 => "UV0: Primary texture coordinates (red = U, green = V)",
+        Scene3DDiagnosticBufferMode.Uv1 => "UV1: Secondary texture coordinates (red = U, green = V)",
+        Scene3DDiagnosticBufferMode.Metallic => "Metallic: Surface metallic factor (black = non-metal, white = metal)",
+        Scene3DDiagnosticBufferMode.Roughness => "Roughness: Surface roughness factor (black = smooth, white = rough)",
+        Scene3DDiagnosticBufferMode.Smoothness => "Smoothness: Surface smoothness factor (black = rough, white = smooth)",
+        Scene3DDiagnosticBufferMode.AmbientOcclusion => "Ambient Occlusion: Surface occlusion factor (white = unoccluded)",
+        Scene3DDiagnosticBufferMode.Emission => "Emission: Self-illuminated surface color",
+        Scene3DDiagnosticBufferMode.Alpha => "Alpha: Surface opacity (black = transparent, white = opaque)",
+        Scene3DDiagnosticBufferMode.DirectLighting => "Direct Lighting: Contribution from direct lights and shadows",
+        Scene3DDiagnosticBufferMode.IndirectLighting => "Indirect Lighting: Ambient, lightmap, and environment lighting",
+        Scene3DDiagnosticBufferMode.ShadowMask => "Shadow Mask: Baked and real-time shadow attenuation",
+        Scene3DDiagnosticBufferMode.Lightmaps => "Lightmaps: Baked irradiance map contribution",
+        Scene3DDiagnosticBufferMode.ReflectionProbes => "Reflection Probes: Sampled environment reflection contribution",
+        Scene3DDiagnosticBufferMode.MotionVectors => "Motion Vectors: Per-pixel movement between consecutive frames",
+        Scene3DDiagnosticBufferMode.GBuffer => "GBuffer: 4-panel view (albedo, metallic/AO/smoothness, normals, emission/indirect)",
+        Scene3DDiagnosticBufferMode.PrePostProcessing => "Pre-Post-Processing: Rendered scene before bloom, tone mapping, and effects",
+        Scene3DDiagnosticBufferMode.PostPostProcessing => "Post-Processing: Final image after all post-processing effects",
         _ => string.Empty
     };
 
@@ -1471,6 +1717,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             SpatialOverlaysChanged?.Invoke();
         }
 
+        bool viewModeReset = false;
         if (_selectedMeshDebugModeIndex != 0)
         {
             _selectedMeshDebugModeIndex = 0;
@@ -1479,6 +1726,25 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             OnPropertyChanged(nameof(IsMeshDebugModeActive));
             OnPropertyChanged(nameof(MeshDebugLegendText));
             MeshDebugModeChanged?.Invoke(Scene3DMeshDebugMode.None);
+            viewModeReset = true;
+        }
+
+        if (_selectedDiagnosticBufferModeIndex != 0)
+        {
+            _selectedDiagnosticBufferModeIndex = 0;
+            OnPropertyChanged(nameof(SelectedDiagnosticBufferModeIndex));
+            OnPropertyChanged(nameof(DiagnosticBufferMode));
+            OnPropertyChanged(nameof(IsDiagnosticBufferModeActive));
+            OnPropertyChanged(nameof(DiagnosticBufferLegendText));
+            DiagnosticBufferModeChanged?.Invoke(Scene3DDiagnosticBufferMode.None);
+            viewModeReset = true;
+        }
+
+        if (viewModeReset)
+        {
+            OnPropertyChanged(nameof(SelectedShadingModeIndex));
+            OnPropertyChanged(nameof(ShadingModeLegendText));
+            OnPropertyChanged(nameof(HasShadingModeLegendText));
         }
     }
 
@@ -1724,6 +1990,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             if (SetProperty(ref _selectedDisplayModeIndex, clamped))
             {
                 OnPropertyChanged(nameof(IsHeatmapModeActive));
+                OnPropertyChanged(nameof(SelectedShadingModeIndex));
+                OnPropertyChanged(nameof(ShadingModeLegendText));
+                OnPropertyChanged(nameof(HasShadingModeLegendText));
                 FiltersChanged?.Invoke();
             }
         }

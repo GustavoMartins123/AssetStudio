@@ -2900,14 +2900,10 @@
                                     <CheckBox Classes="overlay-checkbox" Content="Inactive" IsChecked="{Binding Scene3DPreview.ShowInactiveObjects, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" />
                                     <TextBlock Text="{Binding Scene3DPreview.CameraSpeedText}" FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,1,4,1" />
                                     <Slider Width="80" Minimum="0.5" Maximum="100" IsEnabled="{Binding Scene3DPreview.IsStudioCamera}" Value="{Binding Scene3DPreview.CameraMoveSpeed, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,1,8,1" />
-                                    <ComboBox MinWidth="118" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,1,8,1"
-                                              ItemsSource="{Binding Scene3DPreview.DisplayModeOptions}"
-                                              SelectedIndex="{Binding Scene3DPreview.SelectedDisplayModeIndex, Mode=TwoWay}"
-                                              ToolTip.Tip="Scene 3D display / diagnostic mode" />
-                                    <ComboBox MinWidth="108" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,1,8,1"
-                                              ItemsSource="{Binding Scene3DPreview.MeshDebugModeOptions}"
-                                              SelectedIndex="{Binding Scene3DPreview.SelectedMeshDebugModeIndex, Mode=TwoWay}"
-                                              ToolTip.Tip="Optional mesh inspection shader mode (UVs, Tangents, Bone Weights — zero overhead when Off)" />
+                                    <ComboBox MinWidth="140" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,1,8,1"
+                                              ItemsSource="{Binding Scene3DPreview.ShadingModeOptions}"
+                                              SelectedIndex="{Binding Scene3DPreview.SelectedShadingModeIndex, Mode=TwoWay}"
+                                              ToolTip.Tip="Scene 3D view and diagnostic buffer mode" />
                                     <CheckBox Classes="overlay-checkbox" Content="Volumes" IsChecked="{Binding Scene3DPreview.ShowVolumeOverlay, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="Spatial wireframe overlay for URP/HDRP/PostProcess/HeightFog volumes (zero cost when off)" />
                                     <CheckBox Classes="overlay-checkbox" Content="Cameras" IsChecked="{Binding Scene3DPreview.ShowCameraOverlay, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="Spatial frustum wireframe overlay for scene cameras (zero cost when off)" />
                                     <CheckBox Classes="overlay-checkbox" Content="Lights" IsChecked="{Binding Scene3DPreview.ShowLightOverlay, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="Spatial gizmo wireframe overlay for directional, point, spot, and area lights (zero cost when off)" />
@@ -3000,19 +2996,8 @@
                                             Padding="6,2"
                                             Margin="0,1,6,1"
                                             Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
-                                            IsVisible="{Binding Scene3DPreview.IsHeatmapModeActive}">
-                                        <TextBlock Text="{Binding Scene3DPreview.HeatmapLegendText}"
-                                                   FontFamily="{StaticResource AppMonoFontFamily}"
-                                                   FontSize="10"
-                                                   Foreground="{DynamicResource AppOverlayTextBrush}"
-                                                   VerticalAlignment="Center" />
-                                    </Border>
-                                    <Border CornerRadius="3"
-                                            Padding="6,2"
-                                            Margin="0,1,6,1"
-                                            Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
-                                            IsVisible="{Binding Scene3DPreview.IsMeshDebugModeActive}">
-                                        <TextBlock Text="{Binding Scene3DPreview.MeshDebugLegendText}"
+                                            IsVisible="{Binding Scene3DPreview.HasShadingModeLegendText}">
+                                        <TextBlock Text="{Binding Scene3DPreview.ShadingModeLegendText}"
                                                    FontFamily="{StaticResource AppMonoFontFamily}"
                                                    FontSize="10"
                                                    Foreground="{DynamicResource AppOverlayTextBrush}"

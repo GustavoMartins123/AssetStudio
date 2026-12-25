@@ -215,6 +215,7 @@ namespace AssetStudio.Avalonia
         private bool pendingReleaseOverlayGlBuffers;
         private bool pendingReleaseWalkAvatarGlBuffers;
         private Scene3DMeshDebugMode _scene3DMeshDebugMode = Scene3DMeshDebugMode.None;
+        private Scene3DDiagnosticBufferMode _scene3DDiagnosticBufferMode = Scene3DDiagnosticBufferMode.None;
         private bool pendingReleaseMeshDebugVbos;
 
         internal sealed class Scene3DLazyResolveScope : IDisposable
@@ -321,6 +322,7 @@ namespace AssetStudio.Avalonia
         internal IReadOnlyCollection<Scene3DRegionKey> ProtectedWalkRegionKeys => protectedWalkRegionKeys;
         internal IReadOnlyCollection<string> ProtectedWalkBundlePaths => protectedWalkBundlePaths;
         public Scene3DMeshDebugMode Scene3DMeshDebugMode => _scene3DMeshDebugMode;
+        public Scene3DDiagnosticBufferMode Scene3DDiagnosticBufferMode => _scene3DDiagnosticBufferMode;
         private float SceneAspect => Bounds.Width > 0 && Bounds.Height > 0 ? (float)(Bounds.Width / Bounds.Height) : 1f;
         internal bool IsScene3DSuspendedByHiddenTab => scene3DSuspendedByHiddenTab;
 
@@ -2168,6 +2170,18 @@ namespace AssetStudio.Avalonia
                 pendingReleaseMeshDebugVbos = true;
             }
 
+            var nextDiagnosticMode = vm.DiagnosticBufferMode;
+            if (_scene3DDiagnosticBufferMode != nextDiagnosticMode)
+            {
+                bool wasUsingDebugVbos = _scene3DDiagnosticBufferMode == Scene3DDiagnosticBufferMode.Tangents;
+                _scene3DDiagnosticBufferMode = nextDiagnosticMode;
+                if (wasUsingDebugVbos && _scene3DMeshDebugMode == Scene3DMeshDebugMode.None)
+                {
+                    pendingReleaseMeshDebugVbos = true;
+                }
+                MarkSceneShaderDirty();
+            }
+
             // Sync Walk Mode transitions & config (preserves Free Cam 100% when OFF)
             SyncWalkModeStateFromViewModel(vm);
 
@@ -2219,6 +2233,7 @@ namespace AssetStudio.Avalonia
             activeSceneSnapshot?.ReleasePreparedMeshGeometries();
             ReleaseWalkAndOverlayCpuResources();
             _scene3DMeshDebugMode = Scene3DMeshDebugMode.None;
+            _scene3DDiagnosticBufferMode = Scene3DDiagnosticBufferMode.None;
             pendingReleaseOverlayGlBuffers = true;
             pendingReleaseWalkAvatarGlBuffers = true;
             pendingReleaseMeshDebugVbos = true;
@@ -2890,12 +2905,39 @@ namespace AssetStudio.Avalonia
                     transformOverrides, sessionSlots, singleAssetTints);
                 _sceneMeshes.UploadInstances(_drawPlan.InstanceData, writeCursor);
 
+                var effectiveGlDisplayMode = _scene3DDisplayMode;
+                var effectiveGlMeshDebugMode = _scene3DMeshDebugMode;
+                var effectiveGlDiagnosticMode = Scene3DDiagnosticBufferMode.None;
+                if (effectiveGlDisplayMode == Scene3DDisplayMode.LitPbr
+                    && effectiveGlMeshDebugMode == Scene3DMeshDebugMode.None
+                    && _scene3DDiagnosticBufferMode != Scene3DDiagnosticBufferMode.None)
+                {
+                    switch (_scene3DDiagnosticBufferMode)
+                    {
+                        case Scene3DDiagnosticBufferMode.Albedo:
+                            effectiveGlDisplayMode = Scene3DDisplayMode.AlbedoOnly;
+                            break;
+                        case Scene3DDiagnosticBufferMode.BaseColor:
+                            effectiveGlDiagnosticMode = Scene3DDiagnosticBufferMode.BaseColor;
+                            break;
+                        case Scene3DDiagnosticBufferMode.Normals:
+                            effectiveGlDisplayMode = Scene3DDisplayMode.Normals;
+                            break;
+                        case Scene3DDiagnosticBufferMode.Uv0:
+                            effectiveGlMeshDebugMode = Scene3DMeshDebugMode.Uvs;
+                            break;
+                        case Scene3DDiagnosticBufferMode.Tangents:
+                            effectiveGlMeshDebugMode = Scene3DMeshDebugMode.Tangents;
+                            break;
+                    }
+                }
+
                 _scenePass.Draw(snapshot, _drawPlan, _sceneMeshes, gpuMeshes, gpuTextures, gpuTexAlpha,
                     sessionSlots, new SceneLiveTextureBindings(liveOverrideBaseTexId, liveOverrideNormalTexId,
                         liveOverrideMaskTexId, liveOverrideEmissionTexId, liveOverrideBaseHasAlpha),
                     ref glView, ref glProj, activeCamPos, activeProgram, usePbrShader, enableSceneTextures,
-                    isUnifiedSingle, wireFrameMode, _scene3DDisplayMode, _scene3DMeshDebugMode, _scene3DUseSceneLights,
-                    isGles, supportsBaseInstanceDraw, Scene3DResolveMeshForDebug);
+                    isUnifiedSingle, wireFrameMode, effectiveGlDisplayMode, effectiveGlMeshDebugMode, _scene3DUseSceneLights,
+                    isGles, supportsBaseInstanceDraw, Scene3DResolveMeshForDebug, effectiveGlDiagnosticMode);
             }
 
             if (!isUnifiedSingle && !unifiedPresented && IsSceneShaderCompositeAllowedForCurrentModes(_scene3DDisplayMode) && sceneShaderFrame != null)

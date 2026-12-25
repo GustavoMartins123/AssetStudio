@@ -207,7 +207,8 @@ internal sealed class SceneGlDrawPass
         ref Matrix4 glView, ref Matrix4 glProj, System.Numerics.Vector3 activeCamPos,
         int activeProgram, bool usePbrShader, bool enableSceneTextures, bool isUnifiedSingle,
         int wireFrameMode, Scene3DDisplayMode displayMode, Scene3DMeshDebugMode debugMode, bool useSceneLights,
-        bool isGles, bool supportsBaseInstanceDraw, Func<Scene3DUniqueMesh, Mesh?>? resolveDebugMesh)
+        bool isGles, bool supportsBaseInstanceDraw, Func<Scene3DUniqueMesh, Mesh?>? resolveDebugMesh,
+        Scene3DDiagnosticBufferMode diagnosticBufferMode = Scene3DDiagnosticBufferMode.None)
     {
         GL.UseProgram(activeProgram);
 
@@ -240,7 +241,11 @@ internal sealed class SceneGlDrawPass
                 if (uniformScenePbrEmissionMap >= 0) GL.Uniform1(uniformScenePbrEmissionMap, 3);
                 _pbrSamplersInitialized = true;
             }
-            int desiredDisplayMode = (int)primaryDisplayMode;
+            int desiredDisplayMode = !isUnifiedSingle
+                && primaryDisplayMode == Scene3DDisplayMode.LitPbr
+                && diagnosticBufferMode == Scene3DDiagnosticBufferMode.BaseColor
+                    ? 5
+                    : (int)primaryDisplayMode;
             if (uniformScenePbrDisplayMode >= 0 && desiredDisplayMode != _pbrDisplayMode)
             {
                 GL.Uniform1(uniformScenePbrDisplayMode, desiredDisplayMode);

@@ -61,6 +61,8 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         hash.Add(renderOptions.UseSharedPresent);
         hash.Add(renderOptions.UnifiedMode);
         hash.Add(renderOptions.EnableGpuOcclusionCulling);
+        hash.Add((int)renderOptions.DiagnosticMode);
+        hash.Add((int)request.DiagnosticBufferMode);
         hash.Add(hasUnconvergedTemporalState);
 
         HashLighting(ref hash, request.EffectiveLighting);
@@ -279,7 +281,8 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 RequireCpuReadback: !useSharedPresent,
                 UnifiedMode: true,
                 ReuseReadbackBuffer: !useSharedPresent,
-                EnableGpuOcclusionCulling: request.EnableGpuOcclusionCulling);
+                EnableGpuOcclusionCulling: request.EnableGpuOcclusionCulling,
+                DiagnosticMode: request.DiagnosticBufferMode);
 
             bool hadUnconvergedTemporal = renderer.HasUnconvergedTemporalState || _state.HasUnconvergedTemporalState;
             int signature = ComputeRenderSignature(request, displayMode, draws, renderOptions, hadUnconvergedTemporal);

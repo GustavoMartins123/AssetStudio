@@ -202,7 +202,40 @@ void main()
 		if (outAlpha < 0.02) discard;
 	}
 
+	float ao = 1.0;
+	if (uHasMaskMap > 0.5)
+	{
+		vec4 mask = texture(uMaskMap, uv);
+		if (uMaskPackingKind == 1)
+		{
+			metallic = clamp(mask.r, 0.0, 1.0);
+			roughness = clamp(1.0 - mask.a, 0.04, 1.0);
+		}
+		else if (uMaskPackingKind == 2)
+		{
+			metallic = clamp(mask.r, 0.0, 1.0);
+			ao = clamp(mask.g, 0.0, 1.0);
+			roughness = clamp(1.0 - mask.a, 0.04, 1.0);
+		}
+		else if (uMaskPackingKind == 3)
+		{
+			roughness = clamp(mask.g, 0.04, 1.0);
+			metallic = clamp(mask.b, 0.0, 1.0);
+		}
+		else if (uMaskPackingKind == 4)
+		{
+			ao = clamp(mask.g, 0.0, 1.0);
+		}
+	}
+
 	if (uDisplayMode == 1)
+	{
+		vec3 diffuseAlbedo = albedo * (1.0 - metallic);
+		outputColor = vec4(sceneLinearToSrgb(clamp(diffuseAlbedo, 0.0, 1.0)), outAlpha);
+		return;
+	}
+
+	if (uDisplayMode == 5)
 	{
 		outputColor = vec4(sceneLinearToSrgb(clamp(albedo, 0.0, 1.0)), outAlpha);
 		return;
@@ -215,12 +248,13 @@ void main()
 		return;
 	}
 
-	vec3 N = normalize(vWorldNormal);
+	vec3 Ngeom = normalize(vWorldNormal);
 	float facingSign = (gl_FrontFacing ? 1.0 : -1.0) * vDetSign;
 	if (facingSign < 0.0 || (uIsDoubleSided > 0.5 && !gl_FrontFacing))
 	{
-		N = -N;
+		Ngeom = -Ngeom;
 	}
+	vec3 N = Ngeom;
 
 	if (uHasNormalMap > 0.5)
 	{
@@ -232,6 +266,7 @@ void main()
 
 	if (uDisplayMode == 3)
 	{
+		N = vec3(-N.x, N.y, N.z);
 		outputColor = vec4(clamp(N * 0.5 + 0.5, 0.0, 1.0), outAlpha);
 		return;
 	}
@@ -242,28 +277,22 @@ void main()
 	{
 		if (uMeshDebugMode == 1)
 		{
-			vec2 uvWrap = fract(uv);
-			vec2 tile = floor(uv * 8.0);
-			float checker = mod(tile.x + tile.y, 2.0);
-			vec3 uvRg = vec3(uvWrap.x, uvWrap.y, 0.16);
-			vec3 uvVis = mix(uvRg * 0.58 + vec3(0.06), uvRg * 0.96 + vec3(0.18), checker);
-			outputColor = vec4(clamp(uvVis, 0.0, 1.0), outAlpha);
+			outputColor = vec4(fract(vTexCoord.x), fract(1.0 - vTexCoord.y), 0.0, outAlpha);
 			return;
 		}
 		else if (uMeshDebugMode == 2)
 		{
 			vec3 T = vWorldTangentDebug;
-			float hand = vDebugAttr.w;
 			if (length(T) < 0.1)
 			{
 				vec3 dp1 = dFdx(vWorldPos);
 				vec3 dp2 = dFdy(vWorldPos);
 				vec2 duv1 = dFdx(uv);
 				vec2 duv2 = dFdy(uv);
-				vec3 dp2perp = cross(dp2, N);
-				vec3 dp1perp = cross(N, dp1);
+				vec3 dp2perp = cross(dp2, Ngeom);
+				vec3 dp1perp = cross(Ngeom, dp1);
 				vec3 tDeriv = dp2perp * duv1.x + dp1perp * duv2.x;
-				vec3 tOrtho = tDeriv - N * dot(N, tDeriv);
+				vec3 tOrtho = tDeriv - Ngeom * dot(Ngeom, tDeriv);
 				float tOrthoLenSq = dot(tOrtho, tOrtho);
 				if (tOrthoLenSq > 1e-8)
 				{
@@ -271,14 +300,13 @@ void main()
 				}
 				else
 				{
-					vec3 refAxis = abs(N.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-					T = normalize(cross(refAxis, N));
+					vec3 refAxis = abs(Ngeom.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+					T = normalize(cross(refAxis, Ngeom));
 				}
-				hand = 1.0;
 			}
 			else
 			{
-				vec3 tOrtho = T - N * dot(N, T);
+				vec3 tOrtho = T - Ngeom * dot(Ngeom, T);
 				float tOrthoLenSq = dot(tOrtho, tOrtho);
 				if (tOrthoLenSq > 1e-8)
 				{
@@ -286,13 +314,12 @@ void main()
 				}
 				else
 				{
-					vec3 refAxis = abs(N.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-					T = normalize(cross(refAxis, N));
+					vec3 refAxis = abs(Ngeom.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+					T = normalize(cross(refAxis, Ngeom));
 				}
 			}
-			vec3 tCol = clamp(T * 0.5 + 0.5, 0.0, 1.0);
-			float handTint = hand < 0.0 ? 0.82 : 1.0;
-			outputColor = vec4(tCol * handTint, outAlpha);
+			vec3 tUnity = vec3(-T.x, T.y, T.z);
+			outputColor = vec4(clamp(tUnity * 0.5 + 0.5, 0.0, 1.0), outAlpha);
 			return;
 		}
 		else if (uMeshDebugMode == 3)
@@ -345,32 +372,6 @@ void main()
 		vec3 mappedUnlit = (unlit.r > 1.0 || unlit.g > 1.0 || unlit.b > 1.0) ? sceneAcesToneMap(unlit) : clamp(unlit, 0.0, 1.0);
 		outputColor = vec4(sceneLinearToSrgb(mappedUnlit), outAlpha);
 		return;
-	}
-
-	float ao = 1.0;
-	if (uHasMaskMap > 0.5)
-	{
-		vec4 mask = texture(uMaskMap, uv);
-		if (uMaskPackingKind == 1)
-		{
-			metallic = clamp(mask.r, 0.0, 1.0);
-			roughness = clamp(1.0 - mask.a, 0.04, 1.0);
-		}
-		else if (uMaskPackingKind == 2)
-		{
-			metallic = clamp(mask.r, 0.0, 1.0);
-			ao = clamp(mask.g, 0.0, 1.0);
-			roughness = clamp(1.0 - mask.a, 0.04, 1.0);
-		}
-		else if (uMaskPackingKind == 3)
-		{
-			roughness = clamp(mask.g, 0.04, 1.0);
-			metallic = clamp(mask.b, 0.0, 1.0);
-		}
-		else if (uMaskPackingKind == 4)
-		{
-			ao = clamp(mask.g, 0.0, 1.0);
-		}
 	}
 
 	vec3 toCam = uCameraPos - vWorldPos;

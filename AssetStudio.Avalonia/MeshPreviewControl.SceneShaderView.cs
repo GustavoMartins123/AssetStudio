@@ -44,7 +44,8 @@ namespace AssetStudio.Avalonia
         IReadOnlyDictionary<int, MaterialLiveTexturePayload>? SessionTextureOverrides = null,
         bool Uses2DRenderer = false,
         bool EnableGpuOcclusionCulling = false,
-        Scene3DWalkAvatarGpuPayload? WalkAvatar = null);
+        Scene3DWalkAvatarGpuPayload? WalkAvatar = null,
+        Scene3DDiagnosticBufferMode DiagnosticBufferMode = Scene3DDiagnosticBufferMode.None);
 
     public partial class MeshPreviewControl
     {
@@ -1590,7 +1591,8 @@ void main()
                 SessionTextureOverrides: sessionTextureOverrides,
                 Uses2DRenderer: vm.Uses2DRenderer,
                 EnableGpuOcclusionCulling: filters.EnableOcclusionCulling,
-                WalkAvatar: walkAvatar);
+                WalkAvatar: walkAvatar,
+                DiagnosticBufferMode: _scene3DDiagnosticBufferMode);
         }
 
         private static float ResolveActiveShadowDistance(
