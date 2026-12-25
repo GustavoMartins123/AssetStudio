@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Matrix = System.Numerics.Matrix4x4;
 using Vec2 = System.Numerics.Vector2;
 using Vec3 = System.Numerics.Vector3;
@@ -15,6 +16,22 @@ public sealed record Scene3DCameraInfo(Scene3DAssetRef Source, string Name, Vec3
 {
     public string Renderer { get; init; } = string.Empty;
     public Scene3DHdrpCameraData? Hdrp { get; init; }
+    public int RendererIndex { get; init; } = -1;
+    public RenderPathKind RenderingPath { get; init; } = RenderPathKind.Unknown;
+    public int RawUnityRenderingPath { get; init; } = -1;
+    public bool RenderPostProcessing { get; init; } = true;
+    public bool RenderShadows { get; init; } = true;
+    public int AntialiasingMode { get; init; }
+    public int AntialiasingQuality { get; init; } = 1;
+    public bool? AllowHdr { get; init; }
+    public bool? AllowMsaa { get; init; }
+    public uint ClearFlags { get; init; } = 1;
+    public System.Numerics.Vector4 BackgroundColor { get; init; } = new(0.19215687f, 0.3019608f, 0.4745098f, 0f);
+    public System.Numerics.Vector4 ViewportRect { get; init; } = new(0f, 0f, 1f, 1f);
+    public float CameraDepth { get; init; }
+    public int TargetDisplay { get; init; }
+    public IReadOnlyList<Scene3DAssetRef>? OverlayStackCameras { get; init; }
+    public SettingProvenance SettingsProvenance { get; init; } = SettingProvenance.Default;
     public Matrix View => Matrix.CreateLookTo(PositionRH, ForwardRH, UpRH);
 
     public static Matrix OrthographicProjection(float aspect, float size, float near, float far)

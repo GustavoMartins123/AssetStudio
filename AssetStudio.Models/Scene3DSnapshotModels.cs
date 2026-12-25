@@ -181,7 +181,7 @@ public readonly record struct Scene3DAssetRef(
 public enum Scene3DTonemapping { None, Neutral, Aces }
 
 public readonly record struct Scene3DUrpRendererSettings(
-    int RenderingMode = 0, // 0=Forward, 1=Deferred, 2=ForwardPlus
+    int RenderingMode = 0, // 0=Forward, 1=Deferred, 2=ForwardPlus, 3=DeferredPlus
     int DecalTechnique = 0, // 0=None/Off, 1=DBuffer, 2=ScreenSpace
     int DBufferSurfaceData = 0, // 0=MRT1, 1=MRT2, 2=MRT3
     bool DecalLayers = false,
@@ -193,9 +193,14 @@ public readonly record struct Scene3DUrpRendererSettings(
     float SsaoDirectLightingStrength = 0.25f,
     bool ReflectionProbeBlending = true,
     bool ReflectionProbeBoxProjection = true,
-    bool ReflectionProbeAtlas = false)
+    bool ReflectionProbeAtlas = false,
+    SettingProvenance Provenance = SettingProvenance.Default)
 {
+    public bool IsDeferred => RenderingMode is 1 or 3;
+    public bool IsDeferredPlus => RenderingMode == 3;
     public bool IsForwardPlus => RenderingMode == 2;
+    public bool UsesClusteredLighting => RenderingMode is 2 or 3;
+    public RenderPathKind ResolvedRenderPath => RenderPathKindMapping.FromUrpRenderingMode(RenderingMode);
     public bool HasDecals => DecalTechnique is 1 or 2;
     public bool UsesDBufferDecals => DecalTechnique == 1;
     public bool UsesScreenSpaceDecals => DecalTechnique == 2;
@@ -435,6 +440,7 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
     public Scene3DCameraColor Evaluate(System.Numerics.Vector3 cameraPositionUnity, ReadOnlySpan<int> selections = default,
         Scene3DCameraInfo? camera = null)
     {
+        if (camera is { RenderPostProcessing: false }) return default;
         var grading = camera == null ? InspectionGrading : camera.Grading;
         if (grading == null) return default;
         var position = grading.Value.TriggerUnity ?? cameraPositionUnity;
@@ -607,7 +613,9 @@ public readonly record struct Scene3DHdrpFrameSettings(
     int PunctualShadowResolution2 = 1024,
     int PunctualShadowResolution3 = 2048,
     int HdrpGeneration = 14,
-    int SubsurfaceSampleBudget = 0)
+    int SubsurfaceSampleBudget = 0,
+    int SupportedLitShaderMode = 2,
+    SettingProvenance Provenance = SettingProvenance.Default)
 {
     public int ResolveDirectionalShadowResolution(int level) => level switch
     {
@@ -688,7 +696,11 @@ public readonly record struct Scene3DHdrpCameraData(
     uint VolumeLayerMask,
     System.Numerics.Vector3? VolumeAnchorOverrideUnity = null,
     uint ProbeLayerMask = uint.MaxValue,
-    int SubsurfaceSampleBudget = 0);
+    int SubsurfaceSampleBudget = 0,
+    int SupportedLitShaderMode = 2,
+    SettingProvenance Provenance = SettingProvenance.Default,
+    int CameraLitShaderMode = -1,
+    bool CustomRenderingSettings = false);
 
 public readonly record struct Scene3DHdrpSkyBaseOverride(
     float? Rotation = null,
@@ -1156,6 +1168,253 @@ public sealed class Scene3DEnvironmentInfo
     public Scene3DHdrpVolumeStack? HdrpVolumes { get; init; }
     public IReadOnlyList<Scene3DHdrpDecalProjectorInfo> HdrpDecalProjectors { get; init; } = Array.Empty<Scene3DHdrpDecalProjectorInfo>();
     public Scene3DHeightFog? HeightFog { get; init; }
+    public RenderPipelineDescriptor? PipelineDescriptor { get; init; }
+    public IReadOnlyDictionary<int, Scene3DUrpRendererSettings>? UrpRenderersByIndex { get; init; }
+    public IReadOnlyDictionary<int, string>? RendererNamesByIndex { get; init; }
+    public SettingProvenance EnvironmentProvenance { get; init; } = SettingProvenance.Default;
+
+    public Scene3DUrpRendererSettings? ResolveUrpSettingsForCamera(Scene3DCameraInfo? camera)
+    {
+        if (UrpRenderersByIndex != null)
+        {
+            if (camera != null && camera.RendererIndex >= 0
+                && UrpRenderersByIndex.TryGetValue(camera.RendererIndex, out var cameraSettings))
+            {
+                return cameraSettings;
+            }
+
+            if (PipelineDescriptor != null
+                && UrpRenderersByIndex.TryGetValue(PipelineDescriptor.DefaultRendererIndex, out var defaultSettings))
+            {
+                return defaultSettings;
+            }
+        }
+
+        return UrpSettings;
+    }
+
+    public string ResolveRendererNameForCamera(Scene3DCameraInfo? camera)
+    {
+        if (camera != null)
+        {
+            if (!string.IsNullOrWhiteSpace(camera.Renderer))
+            {
+                return camera.Renderer;
+            }
+
+            if (camera.RendererIndex >= 0)
+            {
+                if (RendererNamesByIndex != null
+                    && RendererNamesByIndex.TryGetValue(camera.RendererIndex, out var indexedName)
+                    && !string.IsNullOrWhiteSpace(indexedName))
+                {
+                    return indexedName;
+                }
+
+                if (PipelineDescriptor != null)
+                {
+                    var match = FindRendererDescriptor(PipelineDescriptor.Renderers, camera.RendererIndex);
+                    if (match != null && !string.IsNullOrWhiteSpace(match.Name))
+                    {
+                        return match.Name;
+                    }
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(DefaultRenderer))
+        {
+            return DefaultRenderer;
+        }
+
+        if (PipelineDescriptor != null)
+        {
+            var defaultMatch = FindRendererDescriptor(PipelineDescriptor.Renderers, PipelineDescriptor.DefaultRendererIndex);
+            if (defaultMatch != null && !string.IsNullOrWhiteSpace(defaultMatch.Name))
+            {
+                return defaultMatch.Name;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    public RenderPathKind ResolveRenderingPathForCamera(Scene3DCameraInfo? camera)
+    {
+        if (camera != null && camera.RenderingPath != RenderPathKind.Unknown)
+        {
+            return camera.RenderingPath;
+        }
+
+        if (PipelineDescriptor is { } descriptor)
+        {
+            if (descriptor.Family is RenderPipelineFamily.Urp or RenderPipelineFamily.Lwrp)
+            {
+                if (camera != null && camera.RendererIndex >= 0)
+                {
+                    var match = FindRendererDescriptor(descriptor.Renderers, camera.RendererIndex);
+                    if (match != null && match.RenderingPath != RenderPathKind.Unknown)
+                    {
+                        return match.RenderingPath;
+                    }
+
+                    if (UrpRenderersByIndex != null
+                        && UrpRenderersByIndex.TryGetValue(camera.RendererIndex, out var cameraUrp))
+                    {
+                        return cameraUrp.ResolvedRenderPath;
+                    }
+                }
+
+                if (descriptor.RenderingPath != RenderPathKind.Unknown)
+                {
+                    return descriptor.RenderingPath;
+                }
+            }
+            else if (descriptor.Family == RenderPipelineFamily.Hdrp)
+            {
+                int assetMode = HdrpSettings?.SupportedLitShaderMode ?? camera?.Hdrp?.SupportedLitShaderMode ?? 2;
+                int cameraMode = camera?.Hdrp?.CameraLitShaderMode ?? -1;
+                var hdrpPath = RenderPathKindMapping.ResolveHdrpCameraPath(cameraMode, assetMode);
+                if (hdrpPath != RenderPathKind.Unknown)
+                {
+                    return hdrpPath;
+                }
+            }
+            else if (descriptor.Family == RenderPipelineFamily.BuiltIn)
+            {
+                var builtInPath = camera != null
+                    ? RenderPathKindMapping.FromBuiltInCameraRenderingPath(camera.RawUnityRenderingPath)
+                    : RenderPathKind.Unknown;
+                if (builtInPath != RenderPathKind.Unknown)
+                {
+                    return builtInPath;
+                }
+
+                if (descriptor.RenderingPath != RenderPathKind.Unknown)
+                {
+                    return descriptor.RenderingPath;
+                }
+            }
+
+            if (descriptor.RenderingPath != RenderPathKind.Unknown)
+            {
+                return descriptor.RenderingPath;
+            }
+        }
+
+        if (camera != null)
+        {
+            var builtInCameraPath = RenderPathKindMapping.FromBuiltInCameraRenderingPath(camera.RawUnityRenderingPath);
+            if (builtInCameraPath != RenderPathKind.Unknown)
+            {
+                return builtInCameraPath;
+            }
+
+            if (camera.Hdrp is { } hdrpCamera)
+            {
+                return RenderPathKindMapping.ResolveHdrpCameraPath(
+                    hdrpCamera.CameraLitShaderMode,
+                    HdrpSettings?.SupportedLitShaderMode ?? hdrpCamera.SupportedLitShaderMode);
+            }
+        }
+
+        if (ResolveUrpSettingsForCamera(camera) is { } urpSettings)
+        {
+            return urpSettings.ResolvedRenderPath;
+        }
+
+        if (HdrpSettings is { } hdrpSettings)
+        {
+            return RenderPathKindMapping.FromHdrpSupportedLitShaderMode(hdrpSettings.SupportedLitShaderMode);
+        }
+
+        return RenderPathKind.Unknown;
+    }
+
+    public string ComputeEffectivePipelineSignature(Scene3DCameraInfo? camera, int? qualityLevelOverride = null)
+    {
+        var sb = new System.Text.StringBuilder(256);
+        RenderPipelineSignature.AppendString(sb, PipelineDescriptor?.ComputeResolutionSignature());
+        RenderPipelineSignature.AppendString(sb, ActiveRenderPipeline);
+        RenderPipelineSignature.AppendString(sb, DefaultRenderer);
+        RenderPipelineSignature.AppendByte(sb, (byte)EnvironmentProvenance);
+        RenderPipelineSignature.AppendBool(sb, qualityLevelOverride.HasValue);
+        RenderPipelineSignature.AppendInt(sb, qualityLevelOverride ?? -1);
+
+        var resolvedRendererName = ResolveRendererNameForCamera(camera);
+        var resolvedPath = ResolveRenderingPathForCamera(camera);
+        RenderPipelineSignature.AppendString(sb, resolvedRendererName);
+        RenderPipelineSignature.AppendByte(sb, (byte)resolvedPath);
+
+        RenderPipelineSignature.AppendBool(sb, camera != null);
+        if (camera != null)
+        {
+            RenderPipelineSignature.AppendInt(sb, camera.RendererIndex);
+            RenderPipelineSignature.AppendInt(sb, camera.RawUnityRenderingPath);
+            RenderPipelineSignature.AppendBool(sb, camera.RenderPostProcessing);
+            RenderPipelineSignature.AppendBool(sb, camera.RenderShadows);
+            RenderPipelineSignature.AppendNullableBool(sb, camera.AllowHdr);
+            RenderPipelineSignature.AppendNullableBool(sb, camera.AllowMsaa);
+            RenderPipelineSignature.AppendBool(sb, camera.IsOverlay);
+            RenderPipelineSignature.AppendByte(sb, (byte)camera.SettingsProvenance);
+            RenderPipelineSignature.AppendBool(sb, camera.Hdrp.HasValue);
+            if (camera.Hdrp is { } hdrpCam)
+            {
+                RenderPipelineSignature.AppendInt(sb, hdrpCam.SupportedLitShaderMode);
+                RenderPipelineSignature.AppendInt(sb, hdrpCam.CameraLitShaderMode);
+                RenderPipelineSignature.AppendBool(sb, hdrpCam.CustomRenderingSettings);
+                RenderPipelineSignature.AppendByte(sb, (byte)hdrpCam.Provenance);
+            }
+        }
+
+        var urp = ResolveUrpSettingsForCamera(camera);
+        RenderPipelineSignature.AppendBool(sb, urp.HasValue);
+        if (urp is { } u)
+        {
+            RenderPipelineSignature.AppendInt(sb, u.RenderingMode);
+            RenderPipelineSignature.AppendInt(sb, u.DecalTechnique);
+            RenderPipelineSignature.AppendInt(sb, u.DBufferSurfaceData);
+            RenderPipelineSignature.AppendBool(sb, u.DecalLayers);
+            RenderPipelineSignature.AppendInt(sb, u.DecalNormalBlend);
+            RenderPipelineSignature.AppendSingle(sb, u.DecalMaxDrawDistance);
+            RenderPipelineSignature.AppendBool(sb, u.SsaoEnabled);
+            RenderPipelineSignature.AppendSingle(sb, u.SsaoIntensity);
+            RenderPipelineSignature.AppendSingle(sb, u.SsaoRadius);
+            RenderPipelineSignature.AppendSingle(sb, u.SsaoDirectLightingStrength);
+            RenderPipelineSignature.AppendBool(sb, u.ReflectionProbeBlending);
+            RenderPipelineSignature.AppendBool(sb, u.ReflectionProbeBoxProjection);
+            RenderPipelineSignature.AppendBool(sb, u.ReflectionProbeAtlas);
+            RenderPipelineSignature.AppendByte(sb, (byte)u.Provenance);
+        }
+
+        RenderPipelineSignature.AppendBool(sb, HdrpSettings.HasValue);
+        if (HdrpSettings is { } h)
+        {
+            RenderPipelineSignature.AppendInt(sb, h.HdrpGeneration);
+            RenderPipelineSignature.AppendInt(sb, h.SupportedLitShaderMode);
+            RenderPipelineSignature.AppendBool(sb, h.LightLayers);
+            RenderPipelineSignature.AppendBool(sb, h.Decals);
+            RenderPipelineSignature.AppendInt(sb, h.DecalBufferCount);
+            RenderPipelineSignature.AppendByte(sb, (byte)h.Provenance);
+        }
+
+        return RenderPipelineSignature.ComputeSha256Hex(sb);
+    }
+
+    private static ResolvedRendererDescriptor? FindRendererDescriptor(
+        IReadOnlyList<ResolvedRendererDescriptor> renderers,
+        int index)
+    {
+        for (int i = 0; i < renderers.Count; i++)
+        {
+            if (renderers[i].Index == index)
+            {
+                return renderers[i];
+            }
+        }
+
+        return null;
+    }
 
     public int[] SelectGroups(NumericsVector3? cameraPositionUnity) =>
         GroupSelectors.Length == 0

@@ -125,9 +125,8 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 3;
-        internal const int Scene3DLayoutCacheFormatVersion = 35;
+        internal const int Scene3DLayoutCacheFormatVersion = 36;
         private const int LegacySceneHierarchyCacheFormatVersion = 2;
-        private const int LegacyScene3DLayoutCacheFormatVersion = 34;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -500,7 +499,7 @@ namespace AssetStudio.Indexing
             });
 
             if (payload == null || payload.Length == 0
-                || (formatVersion != Scene3DLayoutCacheFormatVersion && formatVersion != LegacyScene3DLayoutCacheFormatVersion))
+                || formatVersion != Scene3DLayoutCacheFormatVersion)
             {
                 AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Scene3D, folderPath);
                 return false;
@@ -880,6 +879,19 @@ namespace AssetStudio.Indexing
             if (snapshot.Environment is { } preEnv)
             {
                 InternFileName(preEnv.SkyboxMaterial.SourceFileName);
+                if (preEnv.Cameras is { Length: > 0 } preCameras)
+                {
+                    for (int c = 0; c < preCameras.Length; c++)
+                    {
+                        if (preCameras[c].OverlayStackCameras is { Count: > 0 } overlayStack)
+                        {
+                            for (int s = 0; s < overlayStack.Count; s++)
+                            {
+                                InternFileName(overlayStack[s].SourceFileName);
+                            }
+                        }
+                    }
+                }
                 if (preEnv.HeightFog != null) InternFileName(preEnv.HeightFog.Owner.SourceFileName);
                 if (preEnv.HdrpVolumes is { } preHdrpVolumes)
                 {
@@ -1251,8 +1263,10 @@ namespace AssetStudio.Indexing
                         bw.Write(hdrp.PunctualShadowResolution3);
                         bw.Write(hdrp.HdrpGeneration);
                         bw.Write(hdrp.SubsurfaceSampleBudget);
+                        bw.Write(hdrp.SupportedLitShaderMode);
+                        bw.Write((byte)hdrp.Provenance);
                     }
-                    WriteCameras(bw, env.Cameras);
+                    WriteCameras(bw, env.Cameras, InternFileName);
                     WriteGroupSelectors(bw, env.GroupSelectors);
                     WriteCameraVolumes(bw, env.CameraVolumes);
                     WriteHdrpVolumes(bw, env.HdrpVolumes, InternFileName);
@@ -1314,6 +1328,10 @@ namespace AssetStudio.Indexing
                     bw.Write(env.LightmapsMode);
                     bw.Write(env.UseShadowmask);
                     WriteAssetRef(bw, env.LightProbesAsset, InternFileName);
+                    bw.Write((byte)env.EnvironmentProvenance);
+                    WriteUrpRenderersByIndex(bw, env.UrpRenderersByIndex);
+                    WriteRendererNamesByIndex(bw, env.RendererNamesByIndex);
+                    WritePipelineDescriptor(bw, env.PipelineDescriptor);
                 }
 
                 // Lightmaps
@@ -1383,12 +1401,12 @@ namespace AssetStudio.Indexing
             int magic = br.ReadInt32();
             int version = br.ReadInt32();
             if (magic != Scene3DLayoutMagic
-                || (version != Scene3DLayoutCacheFormatVersion && version != LegacyScene3DLayoutCacheFormatVersion))
+                || version != Scene3DLayoutCacheFormatVersion)
             {
                 return null;
             }
 
-            bool useIntStringIndices = version >= Scene3DLayoutCacheFormatVersion;
+            bool useIntStringIndices = true;
 
             string title = br.ReadString();
             var boundsMin = ReadVec3(br);
@@ -1846,10 +1864,12 @@ namespace AssetStudio.Indexing
                         PunctualShadowResolution2: br.ReadInt32(),
                         PunctualShadowResolution3: br.ReadInt32(),
                         HdrpGeneration: br.ReadInt32(),
-                        SubsurfaceSampleBudget: ReadSubsurfaceSampleBudget(br)) : null;
+                        SubsurfaceSampleBudget: ReadSubsurfaceSampleBudget(br),
+                        SupportedLitShaderMode: ReadSupportedLitShaderMode(br),
+                        Provenance: ReadProvenance(br)) : null;
                 if (hdrp is { DecalBufferCount: not (0 or 3 or 4) } or { Decals: true, DecalBufferCount: 0 })
                     throw new InvalidDataException("Invalid HDRP decal buffer layout.");
-                var cameras = ReadCameras(br);
+                var cameras = ReadCameras(br, fileNames, useIntStringIndices);
                 var groupSelectors = ReadGroupSelectors(br);
                 var cameraVolumes = ReadCameraVolumes(br);
                 var hdrpVolumes = ReadHdrpVolumes(br, fileNames, useIntStringIndices);
@@ -1904,6 +1924,10 @@ namespace AssetStudio.Indexing
                 int lightmapsMode = br.ReadInt32();
                 bool useShadowmask = br.ReadBoolean();
                 var lightProbesAsset = ReadAssetRef(br, fileNames, useIntStringIndices);
+                var environmentProvenance = ReadProvenance(br);
+                var urpRenderersByIndex = ReadUrpRenderersByIndex(br);
+                var rendererNamesByIndex = ReadRendererNamesByIndex(br);
+                var pipelineDescriptor = ReadPipelineDescriptor(br);
 
                 environment = new Scene3DEnvironmentInfo
                 {
@@ -1943,7 +1967,11 @@ namespace AssetStudio.Indexing
                     LinearFogEnd = linearFogEnd,
                     LightmapsMode = lightmapsMode,
                     UseShadowmask = useShadowmask,
-                    LightProbesAsset = lightProbesAsset
+                    LightProbesAsset = lightProbesAsset,
+                    EnvironmentProvenance = environmentProvenance,
+                    UrpRenderersByIndex = urpRenderersByIndex,
+                    RendererNamesByIndex = rendererNamesByIndex,
+                    PipelineDescriptor = pipelineDescriptor
                 };
             }
 
@@ -2272,7 +2300,59 @@ namespace AssetStudio.Indexing
             return samples >= 0 ? samples : throw new InvalidDataException("Invalid HDRP subsurface sample budget.");
         }
 
-        private static void WriteCameras(BinaryWriter bw, Scene3DCameraInfo[] cameras)
+        private static int ReadSupportedLitShaderMode(BinaryReader reader)
+        {
+            int mode = reader.ReadInt32();
+            return mode is >= -1 and <= 2
+                ? mode
+                : throw new InvalidDataException($"Invalid HDRP supported lit shader mode ({mode}).");
+        }
+
+        private static SettingProvenance ReadProvenance(BinaryReader reader) =>
+            ReadRequiredEnum<SettingProvenance>(reader, "setting provenance");
+
+        private static TEnum ReadRequiredEnum<TEnum>(BinaryReader reader, string label) where TEnum : struct, Enum
+        {
+            byte raw = reader.ReadByte();
+            var value = (TEnum)Enum.ToObject(typeof(TEnum), raw);
+            if (!Enum.IsDefined(value))
+                throw new InvalidDataException($"Invalid {label} value ({raw}).");
+            return value;
+        }
+
+        private static void WriteNullableString(BinaryWriter bw, string? value)
+        {
+            bw.Write(value != null);
+            if (value != null) bw.Write(value);
+        }
+
+        private static string? ReadNullableString(BinaryReader br) => br.ReadBoolean() ? br.ReadString() : null;
+
+        private static void WriteStringList(BinaryWriter bw, IReadOnlyList<string>? values)
+        {
+            int count = values?.Count ?? 0;
+            bw.Write(count);
+            for (int i = 0; i < count; i++)
+            {
+                bw.Write(values![i] ?? string.Empty);
+            }
+        }
+
+        private static string[] ReadStringList(BinaryReader br, string label)
+        {
+            int count = br.ReadInt32();
+            if (count < 0 || count > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException($"Invalid {label} count.");
+            if (count == 0) return Array.Empty<string>();
+            var values = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                values[i] = br.ReadString();
+            }
+            return values;
+        }
+
+        private static void WriteCameras(BinaryWriter bw, Scene3DCameraInfo[] cameras, Func<string?, int> internFileName)
         {
             bw.Write(cameras.Length);
             foreach (var camera in cameras)
@@ -2315,11 +2395,43 @@ namespace AssetStudio.Indexing
                     if (hdCam.VolumeAnchorOverrideUnity is { } anchor) WriteVec3(bw, anchor);
                     bw.Write(hdCam.ProbeLayerMask);
                     bw.Write(hdCam.SubsurfaceSampleBudget);
+                    bw.Write(hdCam.SupportedLitShaderMode);
+                    bw.Write((byte)hdCam.Provenance);
+                    bw.Write(hdCam.CameraLitShaderMode);
+                    bw.Write(hdCam.CustomRenderingSettings);
                 }
+                bw.Write(camera.RendererIndex);
+                bw.Write((byte)camera.RenderingPath);
+                bw.Write(camera.RawUnityRenderingPath);
+                bw.Write(camera.RenderPostProcessing);
+                bw.Write(camera.RenderShadows);
+                bw.Write(camera.AntialiasingMode);
+                bw.Write(camera.AntialiasingQuality);
+                WriteNullableBool(bw, camera.AllowHdr);
+                WriteNullableBool(bw, camera.AllowMsaa);
+                bw.Write(camera.ClearFlags);
+                WriteVec4(bw, camera.BackgroundColor);
+                WriteVec4(bw, camera.ViewportRect);
+                bw.Write(camera.CameraDepth);
+                bw.Write(camera.TargetDisplay);
+                if (camera.OverlayStackCameras is { } overlayStack)
+                {
+                    bw.Write(true);
+                    bw.Write(overlayStack.Count);
+                    for (int s = 0; s < overlayStack.Count; s++)
+                    {
+                        WriteAssetRef(bw, overlayStack[s], internFileName);
+                    }
+                }
+                else
+                {
+                    bw.Write(false);
+                }
+                bw.Write((byte)camera.SettingsProvenance);
             }
         }
 
-        private static Scene3DCameraInfo[] ReadCameras(BinaryReader br)
+        private static Scene3DCameraInfo[] ReadCameras(BinaryReader br, string[] fileNames, bool useIntStringIndices)
         {
             int count = br.ReadInt32();
             if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 64)
@@ -2350,13 +2462,66 @@ namespace AssetStudio.Indexing
                     uint volMask = br.ReadUInt32();
                     System.Numerics.Vector3? anchor = br.ReadBoolean() ? ReadVec3(br) : null;
                     uint probeMask = br.ReadUInt32();
-                    hdCam = new Scene3DHdrpCameraData((Scene3DHdrpClearColorMode)clearByte, bgHdr, volMask, anchor, probeMask,
-                        ReadSubsurfaceSampleBudget(br));
+                    hdCam = new Scene3DHdrpCameraData(
+                        (Scene3DHdrpClearColorMode)clearByte,
+                        bgHdr,
+                        volMask,
+                        anchor,
+                        probeMask,
+                        ReadSubsurfaceSampleBudget(br),
+                        ReadSupportedLitShaderMode(br),
+                        ReadProvenance(br),
+                        ReadSupportedLitShaderMode(br),
+                        br.ReadBoolean());
                 }
+                int rendererIndex = br.ReadInt32();
+                var renderingPath = ReadRequiredEnum<RenderPathKind>(br, "camera rendering path");
+                int rawUnityRenderingPath = br.ReadInt32();
+                bool renderPostProcessing = br.ReadBoolean();
+                bool renderShadows = br.ReadBoolean();
+                int antialiasingMode = br.ReadInt32();
+                int antialiasingQuality = br.ReadInt32();
+                bool? allowHdr = ReadNullableBool(br);
+                bool? allowMsaa = ReadNullableBool(br);
+                uint clearFlags = br.ReadUInt32();
+                var backgroundColor = ReadVec4(br);
+                var viewportRect = ReadVec4(br);
+                float cameraDepth = br.ReadSingle();
+                int targetDisplay = br.ReadInt32();
+                Scene3DAssetRef[]? overlayStack = null;
+                if (br.ReadBoolean())
+                {
+                    int overlayCount = br.ReadInt32();
+                    int minRefBytes = useIntStringIndices ? 13 : 11;
+                    if (overlayCount < 0 || (long)overlayCount * minRefBytes > br.BaseStream.Length - br.BaseStream.Position)
+                        throw new InvalidDataException("Invalid camera overlay stack count.");
+                    overlayStack = overlayCount == 0 ? Array.Empty<Scene3DAssetRef>() : new Scene3DAssetRef[overlayCount];
+                    for (int s = 0; s < overlayCount; s++)
+                    {
+                        overlayStack[s] = ReadAssetRef(br, fileNames, useIntStringIndices);
+                    }
+                }
+                var settingsProvenance = ReadProvenance(br);
                 cameras[i] = new(source, name, position, forward, up, near, far, fov, size, mask, active, main, overlay, lens, grading)
                 {
                     Renderer = renderer,
-                    Hdrp = hdCam
+                    Hdrp = hdCam,
+                    RendererIndex = rendererIndex,
+                    RenderingPath = renderingPath,
+                    RawUnityRenderingPath = rawUnityRenderingPath,
+                    RenderPostProcessing = renderPostProcessing,
+                    RenderShadows = renderShadows,
+                    AntialiasingMode = antialiasingMode,
+                    AntialiasingQuality = antialiasingQuality,
+                    AllowHdr = allowHdr,
+                    AllowMsaa = allowMsaa,
+                    ClearFlags = clearFlags,
+                    BackgroundColor = backgroundColor,
+                    ViewportRect = viewportRect,
+                    CameraDepth = cameraDepth,
+                    TargetDisplay = targetDisplay,
+                    OverlayStackCameras = overlayStack,
+                    SettingsProvenance = settingsProvenance
                 };
             }
             return cameras;
@@ -2377,10 +2542,8 @@ namespace AssetStudio.Indexing
             return new(br.ReadUInt32(), br.ReadBoolean() ? ReadVec3(br) : null);
         }
 
-        private static void WriteUrpSettings(BinaryWriter bw, Scene3DUrpRendererSettings? settings)
+        private static void WriteUrpSettingsValue(BinaryWriter bw, in Scene3DUrpRendererSettings urp)
         {
-            bw.Write(settings.HasValue);
-            if (settings is not { } urp) return;
             bw.Write(urp.RenderingMode);
             bw.Write(urp.DecalTechnique);
             bw.Write(urp.DBufferSurfaceData);
@@ -2394,11 +2557,11 @@ namespace AssetStudio.Indexing
             bw.Write(urp.ReflectionProbeBlending);
             bw.Write(urp.ReflectionProbeBoxProjection);
             bw.Write(urp.ReflectionProbeAtlas);
+            bw.Write((byte)urp.Provenance);
         }
 
-        private static Scene3DUrpRendererSettings? ReadUrpSettings(BinaryReader br)
+        private static Scene3DUrpRendererSettings ReadUrpSettingsValue(BinaryReader br)
         {
-            if (!br.ReadBoolean()) return null;
             int renderingMode = br.ReadInt32();
             int decalTechnique = br.ReadInt32();
             int dBufferSurfaceData = br.ReadInt32();
@@ -2412,7 +2575,8 @@ namespace AssetStudio.Indexing
             bool reflectionProbeBlending = br.ReadBoolean();
             bool reflectionProbeBoxProjection = br.ReadBoolean();
             bool reflectionProbeAtlas = br.ReadBoolean();
-            if (renderingMode is < 0 or > 2
+            var provenance = ReadProvenance(br);
+            if (renderingMode is < 0 or > 3
                 || decalTechnique is < 0 or > 2
                 || dBufferSurfaceData is < 0 or > 2
                 || decalNormalBlend is < 0 or > 2)
@@ -2432,7 +2596,316 @@ namespace AssetStudio.Indexing
                 SsaoDirectLightingStrength: ssaoDirectLightingStrength,
                 ReflectionProbeBlending: reflectionProbeBlending,
                 ReflectionProbeBoxProjection: reflectionProbeBoxProjection,
-                ReflectionProbeAtlas: reflectionProbeAtlas);
+                ReflectionProbeAtlas: reflectionProbeAtlas,
+                Provenance: provenance);
+        }
+
+        private static void WriteUrpSettings(BinaryWriter bw, Scene3DUrpRendererSettings? settings)
+        {
+            bw.Write(settings.HasValue);
+            if (settings is { } urp) WriteUrpSettingsValue(bw, urp);
+        }
+
+        private static Scene3DUrpRendererSettings? ReadUrpSettings(BinaryReader br) =>
+            br.ReadBoolean() ? ReadUrpSettingsValue(br) : null;
+
+        private static void WriteUrpRenderersByIndex(
+            BinaryWriter bw,
+            IReadOnlyDictionary<int, Scene3DUrpRendererSettings>? map)
+        {
+            bw.Write(map != null);
+            if (map == null) return;
+            bw.Write(map.Count);
+            foreach (var (index, settings) in map)
+            {
+                bw.Write(index);
+                WriteUrpSettingsValue(bw, settings);
+            }
+        }
+
+        private static Dictionary<int, Scene3DUrpRendererSettings>? ReadUrpRenderersByIndex(BinaryReader br)
+        {
+            if (!br.ReadBoolean()) return null;
+            int count = br.ReadInt32();
+            if (count < 0 || (long)count * 40 > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid URP renderer settings map count.");
+            var result = new Dictionary<int, Scene3DUrpRendererSettings>(count);
+            for (int i = 0; i < count; i++)
+            {
+                int index = br.ReadInt32();
+                var settings = ReadUrpSettingsValue(br);
+                if (!result.TryAdd(index, settings))
+                    throw new InvalidDataException("Duplicate URP renderer settings index.");
+            }
+            return result;
+        }
+
+        private static void WriteRendererNamesByIndex(
+            BinaryWriter bw,
+            IReadOnlyDictionary<int, string>? map)
+        {
+            bw.Write(map != null);
+            if (map == null) return;
+            bw.Write(map.Count);
+            foreach (var (index, name) in map)
+            {
+                bw.Write(index);
+                bw.Write(name ?? string.Empty);
+            }
+        }
+
+        private static Dictionary<int, string>? ReadRendererNamesByIndex(BinaryReader br)
+        {
+            if (!br.ReadBoolean()) return null;
+            int count = br.ReadInt32();
+            if (count < 0 || (long)count * 5 > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid renderer name map count.");
+            var result = new Dictionary<int, string>(count);
+            for (int i = 0; i < count; i++)
+            {
+                int index = br.ReadInt32();
+                string name = br.ReadString();
+                if (!result.TryAdd(index, name))
+                    throw new InvalidDataException("Duplicate renderer name index.");
+            }
+            return result;
+        }
+
+        private static void WritePipelineDescriptor(BinaryWriter bw, RenderPipelineDescriptor? descriptor)
+        {
+            bw.Write(descriptor != null);
+            if (descriptor == null) return;
+
+            bw.Write((byte)descriptor.Family);
+            bw.Write(descriptor.DisplayName ?? string.Empty);
+            bw.Write(descriptor.Generation ?? string.Empty);
+            bw.Write((byte)descriptor.RenderingPath);
+            bw.Write(descriptor.ColorSpace ?? string.Empty);
+            bw.Write((int)descriptor.Platform);
+            bw.Write((byte)descriptor.GraphicsTier);
+            bw.Write(descriptor.ActiveQualityLevelIndex);
+            bw.Write(descriptor.ActiveQualityLevelName ?? string.Empty);
+            bw.Write(descriptor.QualityOverrideActive);
+            WriteNullableString(bw, descriptor.PipelineAssetName);
+            WriteNullableString(bw, descriptor.PipelineScriptClassName);
+            WriteNullableString(bw, descriptor.GlobalSettingsName);
+            WriteNullableString(bw, descriptor.DefaultVolumeProfileName);
+            bw.Write(descriptor.DefaultRendererIndex);
+
+            var renderers = descriptor.Renderers;
+            bw.Write(renderers.Count);
+            for (int i = 0; i < renderers.Count; i++)
+            {
+                var r = renderers[i];
+                bw.Write(r.Index);
+                bw.Write(r.Name ?? string.Empty);
+                bw.Write(r.ScriptClassName ?? string.Empty);
+                bw.Write((byte)r.RenderingPath);
+                bw.Write(r.Is2D);
+                bw.Write(r.DecalsEnabled);
+                bw.Write(r.DecalTechnique);
+                bw.Write(r.SsaoEnabled);
+                bw.Write(r.AccurateGbufferNormals);
+                bw.Write(r.IntermediateTextureMode);
+                WriteStringList(bw, r.FeatureClassNames);
+                bw.Write((byte)r.Provenance);
+            }
+
+            var qualityLevels = descriptor.QualityLevels;
+            bw.Write(qualityLevels.Count);
+            for (int i = 0; i < qualityLevels.Count; i++)
+            {
+                var q = qualityLevels[i];
+                bw.Write(q.Index);
+                bw.Write(q.Name ?? string.Empty);
+                bw.Write(q.HasCustomRenderPipeline);
+                WriteNullableString(bw, q.CustomRenderPipelineName);
+                bw.Write(q.PixelLightCount);
+                bw.Write(q.Shadows);
+                bw.Write(q.ShadowResolution);
+                bw.Write(q.ShadowCascades);
+                bw.Write(q.ShadowDistance);
+                bw.Write(q.AntiAliasing);
+                bw.Write(q.LodBias);
+                bw.Write(q.MaximumLodLevel);
+                bw.Write((byte)q.Provenance);
+            }
+
+            var graphicsTiers = descriptor.GraphicsTiers;
+            bw.Write(graphicsTiers.Count);
+            for (int i = 0; i < graphicsTiers.Count; i++)
+            {
+                var t = graphicsTiers[i];
+                bw.Write((int)t.Platform);
+                bw.Write((byte)t.Tier);
+                bw.Write((byte)t.RenderingPath);
+                bw.Write(t.UseHdr);
+                bw.Write(t.UseCascadedShadowMaps);
+                bw.Write(t.UseReflectionProbeBlending);
+                bw.Write(t.UseReflectionProbeBoxProjection);
+                bw.Write((byte)t.Provenance);
+            }
+
+            WriteStringList(bw, descriptor.RecoveredCustomFeatures);
+
+            var conflicts = descriptor.Conflicts;
+            bw.Write(conflicts.Count);
+            for (int i = 0; i < conflicts.Count; i++)
+            {
+                var c = conflicts[i];
+                bw.Write(c.Category ?? string.Empty);
+                bw.Write(c.Message ?? string.Empty);
+                WriteNullableString(bw, c.ChosenSource);
+                WriteNullableString(bw, c.IgnoredSource);
+            }
+
+            WriteStringList(bw, descriptor.Diagnostics);
+            WriteStringList(bw, descriptor.SignatureFiles);
+        }
+
+        private static RenderPipelineDescriptor? ReadPipelineDescriptor(BinaryReader br)
+        {
+            if (!br.ReadBoolean()) return null;
+
+            var family = ReadRequiredEnum<RenderPipelineFamily>(br, "render pipeline family");
+            string displayName = br.ReadString();
+            string generation = br.ReadString();
+            var renderingPath = ReadRequiredEnum<RenderPathKind>(br, "render pipeline path");
+            string colorSpace = br.ReadString();
+            var platform = (BuildTarget)br.ReadInt32();
+            var graphicsTier = ReadRequiredEnum<GraphicsTierLevel>(br, "graphics tier");
+            int activeQualityLevelIndex = br.ReadInt32();
+            string activeQualityLevelName = br.ReadString();
+            bool qualityOverrideActive = br.ReadBoolean();
+            string? pipelineAssetName = ReadNullableString(br);
+            string? pipelineScriptClassName = ReadNullableString(br);
+            string? globalSettingsName = ReadNullableString(br);
+            string? defaultVolumeProfileName = ReadNullableString(br);
+            int defaultRendererIndex = br.ReadInt32();
+
+            int rendererCount = br.ReadInt32();
+            if (rendererCount < 0 || (long)rendererCount * 21 > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid render pipeline renderer count.");
+            var renderers = rendererCount == 0
+                ? Array.Empty<ResolvedRendererDescriptor>()
+                : new ResolvedRendererDescriptor[rendererCount];
+            for (int i = 0; i < rendererCount; i++)
+            {
+                int index = br.ReadInt32();
+                string name = br.ReadString();
+                string scriptClass = br.ReadString();
+                var rendererPath = ReadRequiredEnum<RenderPathKind>(br, "renderer path");
+                bool is2D = br.ReadBoolean();
+                bool decalsEnabled = br.ReadBoolean();
+                int decalTechnique = br.ReadInt32();
+                bool ssaoEnabled = br.ReadBoolean();
+                bool accurateGbufferNormals = br.ReadBoolean();
+                bool intermediateTextureMode = br.ReadBoolean();
+                var features = ReadStringList(br, "renderer feature list");
+                var prov = ReadProvenance(br);
+                renderers[i] = new ResolvedRendererDescriptor(
+                    index,
+                    name,
+                    scriptClass,
+                    rendererPath,
+                    is2D,
+                    decalsEnabled,
+                    decalTechnique,
+                    ssaoEnabled,
+                    accurateGbufferNormals,
+                    intermediateTextureMode,
+                    features,
+                    prov);
+            }
+
+            int qualityCount = br.ReadInt32();
+            if (qualityCount < 0 || (long)qualityCount * 40 > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid render pipeline quality level count.");
+            var qualityLevels = qualityCount == 0
+                ? Array.Empty<ResolvedQualityLevelInfo>()
+                : new ResolvedQualityLevelInfo[qualityCount];
+            for (int i = 0; i < qualityCount; i++)
+            {
+                qualityLevels[i] = new ResolvedQualityLevelInfo(
+                    Index: br.ReadInt32(),
+                    Name: br.ReadString(),
+                    HasCustomRenderPipeline: br.ReadBoolean(),
+                    CustomRenderPipelineName: ReadNullableString(br),
+                    PixelLightCount: br.ReadInt32(),
+                    Shadows: br.ReadInt32(),
+                    ShadowResolution: br.ReadInt32(),
+                    ShadowCascades: br.ReadInt32(),
+                    ShadowDistance: br.ReadSingle(),
+                    AntiAliasing: br.ReadInt32(),
+                    LodBias: br.ReadSingle(),
+                    MaximumLodLevel: br.ReadInt32(),
+                    Provenance: ReadProvenance(br));
+            }
+
+            int tierCount = br.ReadInt32();
+            if (tierCount < 0 || (long)tierCount * 11 > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid render pipeline graphics tier count.");
+            var graphicsTiers = tierCount == 0
+                ? Array.Empty<ResolvedGraphicsTierInfo>()
+                : new ResolvedGraphicsTierInfo[tierCount];
+            for (int i = 0; i < tierCount; i++)
+            {
+                graphicsTiers[i] = new ResolvedGraphicsTierInfo(
+                    Platform: (BuildTarget)br.ReadInt32(),
+                    Tier: ReadRequiredEnum<GraphicsTierLevel>(br, "graphics tier entry"),
+                    RenderingPath: ReadRequiredEnum<RenderPathKind>(br, "graphics tier rendering path"),
+                    UseHdr: br.ReadBoolean(),
+                    UseCascadedShadowMaps: br.ReadBoolean(),
+                    UseReflectionProbeBlending: br.ReadBoolean(),
+                    UseReflectionProbeBoxProjection: br.ReadBoolean(),
+                    Provenance: ReadProvenance(br));
+            }
+
+            var recoveredCustomFeatures = ReadStringList(br, "recovered custom features");
+
+            int conflictCount = br.ReadInt32();
+            if (conflictCount < 0 || (long)conflictCount * 4 > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid render pipeline conflict count.");
+            var conflicts = conflictCount == 0
+                ? Array.Empty<ResolvedPipelineConflict>()
+                : new ResolvedPipelineConflict[conflictCount];
+            for (int i = 0; i < conflictCount; i++)
+            {
+                conflicts[i] = new ResolvedPipelineConflict(
+                    Category: br.ReadString(),
+                    Message: br.ReadString(),
+                    ChosenSource: ReadNullableString(br),
+                    IgnoredSource: ReadNullableString(br));
+            }
+
+            var diagnostics = ReadStringList(br, "render pipeline diagnostics");
+            var signatureFiles = ReadStringList(br, "render pipeline signature files");
+
+            return new RenderPipelineDescriptor
+            {
+                Family = family,
+                DisplayName = displayName,
+                Generation = generation,
+                RenderingPath = renderingPath,
+                ColorSpace = colorSpace,
+                Platform = platform,
+                GraphicsTier = graphicsTier,
+                ActiveQualityLevelIndex = activeQualityLevelIndex,
+                ActiveQualityLevelName = activeQualityLevelName,
+                QualityOverrideActive = qualityOverrideActive,
+                PipelineAssetName = pipelineAssetName,
+                PipelineScriptClassName = pipelineScriptClassName,
+                GlobalSettingsName = globalSettingsName,
+                DefaultVolumeProfileName = defaultVolumeProfileName,
+                DefaultRendererIndex = defaultRendererIndex,
+                Renderers = renderers,
+                QualityLevels = qualityLevels,
+                GraphicsTiers = graphicsTiers,
+                RecoveredCustomFeatures = recoveredCustomFeatures,
+                Conflicts = conflicts,
+                Diagnostics = diagnostics,
+                SignatureFiles = signatureFiles
+            };
         }
 
         private static void WriteCameraVolumes(BinaryWriter bw, Scene3DCameraVolumeStack? stack)

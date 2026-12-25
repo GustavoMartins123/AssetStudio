@@ -22,6 +22,33 @@ namespace AssetStudio
         public float m_Depth;
         public uint m_CullingMask = uint.MaxValue;
         public int m_RenderingPath = -1;
+        public PPtr<Texture>? m_TargetTexture;
+        public int m_TargetDisplay;
+        public int m_TargetEye = 3;
+        public bool m_HDR = true;
+        public bool m_AllowMSAA = true;
+        public bool m_AllowDynamicResolution;
+        public bool m_ForceIntoRT;
+        public bool m_OcclusionCulling = true;
+        public bool HasSerializedRenderingPath { get; private set; }
+        public bool HasSerializedTargetTexture { get; private set; }
+        public bool HasSerializedTargetDisplay { get; private set; }
+        public bool HasSerializedTargetEye { get; private set; }
+        public bool HasSerializedHdr { get; private set; }
+        public bool HasSerializedMsaa { get; private set; }
+        public bool HasSerializedAllowDynamicResolution { get; private set; }
+        public bool HasSerializedForceIntoRt { get; private set; }
+        public bool HasSerializedOcclusionCulling { get; private set; }
+        public bool HasSerializedCameraFlags =>
+            HasSerializedHdr
+            || HasSerializedMsaa
+            || HasSerializedAllowDynamicResolution
+            || HasSerializedForceIntoRt
+            || HasSerializedOcclusionCulling;
+        public bool HasTargetTexture => m_TargetTexture != null && m_TargetTexture.m_PathID != 0;
+        public int TargetTextureFileId => m_TargetTexture?.m_FileID ?? 0;
+        public long TargetTexturePathId => m_TargetTexture?.m_PathID ?? 0L;
+        public bool m_AllowHDR => m_HDR;
         public bool IsTruncated { get; private set; }
 
         public bool Enabled => m_Enabled != 0;
@@ -102,7 +129,10 @@ namespace AssetStudio
                 if (RemainingObjectBytes(reader) >= 4)
                 {
                     m_RenderingPath = reader.ReadInt32();
+                    HasSerializedRenderingPath = true;
                 }
+
+                ReadBinaryTail(reader);
             }
             catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)
             {
@@ -219,6 +249,55 @@ namespace AssetStudio
                 if (TryReadInt(dict, "m_RenderingPath", out var renderingPath))
                 {
                     m_RenderingPath = renderingPath;
+                    HasSerializedRenderingPath = true;
+                }
+
+                if (TypeTreeHelper.TryExtractPPtr<Texture>(dict, "m_TargetTexture", assetsFile, out var targetTexture))
+                {
+                    m_TargetTexture = targetTexture;
+                    HasSerializedTargetTexture = true;
+                }
+
+                if (TryReadDisplayIndex(dict, "m_TargetDisplay", out var targetDisplay))
+                {
+                    m_TargetDisplay = targetDisplay;
+                    HasSerializedTargetDisplay = true;
+                }
+
+                if (TryReadInt(dict, "m_TargetEye", out var targetEye))
+                {
+                    m_TargetEye = targetEye;
+                    HasSerializedTargetEye = true;
+                }
+
+                if (TryReadBool(dict, "m_HDR", out var hdr) || TryReadBool(dict, "m_AllowHDR", out hdr))
+                {
+                    m_HDR = hdr;
+                    HasSerializedHdr = true;
+                }
+
+                if (TryReadBool(dict, "m_AllowMSAA", out var allowMsaa))
+                {
+                    m_AllowMSAA = allowMsaa;
+                    HasSerializedMsaa = true;
+                }
+
+                if (TryReadBool(dict, "m_AllowDynamicResolution", out var allowDynamicResolution))
+                {
+                    m_AllowDynamicResolution = allowDynamicResolution;
+                    HasSerializedAllowDynamicResolution = true;
+                }
+
+                if (TryReadBool(dict, "m_ForceIntoRT", out var forceIntoRt))
+                {
+                    m_ForceIntoRT = forceIntoRt;
+                    HasSerializedForceIntoRt = true;
+                }
+
+                if (TryReadBool(dict, "m_OcclusionCulling", out var occlusionCulling))
+                {
+                    m_OcclusionCulling = occlusionCulling;
+                    HasSerializedOcclusionCulling = true;
                 }
 
                 return true;
@@ -228,6 +307,95 @@ namespace AssetStudio
                 IsTruncated = true;
                 Logger.Warning($"Camera (PathID {m_PathID}): TypeTree read failed ({ex.GetType().Name}: {ex.Message}).");
                 return true;
+            }
+        }
+
+        private void ReadBinaryTail(ObjectReader reader)
+        {
+            int pptrSize = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
+            if (RemainingObjectBytes(reader) < pptrSize)
+            {
+                return;
+            }
+
+            m_TargetTexture = new PPtr<Texture>(reader);
+            HasSerializedTargetTexture = true;
+
+            if (IsVersionAtLeast(5, 3))
+            {
+                if (RemainingObjectBytes(reader) < 4)
+                {
+                    return;
+                }
+                m_TargetDisplay = reader.ReadInt32();
+                HasSerializedTargetDisplay = true;
+
+                if (RemainingObjectBytes(reader) < 4)
+                {
+                    return;
+                }
+                m_TargetEye = reader.ReadInt32();
+                HasSerializedTargetEye = true;
+            }
+            else if (IsVersionAtLeast(4, 5))
+            {
+                if (RemainingObjectBytes(reader) < 4)
+                {
+                    return;
+                }
+                uint rawDisplay = reader.ReadUInt32();
+                m_TargetDisplay = rawDisplay > int.MaxValue ? int.MaxValue : (int)rawDisplay;
+                HasSerializedTargetDisplay = true;
+            }
+
+            if (IsVersionAtLeast(3, 5))
+            {
+                if (RemainingObjectBytes(reader) < 1)
+                {
+                    return;
+                }
+                m_HDR = reader.ReadBoolean();
+                HasSerializedHdr = true;
+            }
+
+            if (IsVersionAtLeast(5, 6))
+            {
+                if (RemainingObjectBytes(reader) < 1)
+                {
+                    return;
+                }
+                m_AllowMSAA = reader.ReadBoolean();
+                HasSerializedMsaa = true;
+            }
+
+            if (IsVersionAtLeast(2017, 3))
+            {
+                if (RemainingObjectBytes(reader) < 1)
+                {
+                    return;
+                }
+                m_AllowDynamicResolution = reader.ReadBoolean();
+                HasSerializedAllowDynamicResolution = true;
+            }
+
+            if (IsVersionAtLeast(5, 6))
+            {
+                if (RemainingObjectBytes(reader) < 1)
+                {
+                    return;
+                }
+                m_ForceIntoRT = reader.ReadBoolean();
+                HasSerializedForceIntoRt = true;
+            }
+
+            if (IsVersionAtLeast(4, 3))
+            {
+                if (RemainingObjectBytes(reader) < 1)
+                {
+                    return;
+                }
+                m_OcclusionCulling = reader.ReadBoolean();
+                HasSerializedOcclusionCulling = true;
             }
         }
 
@@ -314,6 +482,22 @@ namespace AssetStudio
             try
             {
                 value = Convert.ToInt32(dict[key]);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryReadDisplayIndex(IDictionary dict, string key, out int value)
+        {
+            value = 0;
+            if (!dict.Contains(key) || dict[key] == null) return false;
+            try
+            {
+                long raw = Convert.ToInt64(dict[key]);
+                value = raw > int.MaxValue ? int.MaxValue : raw < int.MinValue ? int.MinValue : (int)raw;
                 return true;
             }
             catch
