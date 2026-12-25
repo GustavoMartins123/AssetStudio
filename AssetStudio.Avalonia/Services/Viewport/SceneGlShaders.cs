@@ -250,7 +250,7 @@ void main()
 
 	vec3 Ngeom = normalize(vWorldNormal);
 	float facingSign = (gl_FrontFacing ? 1.0 : -1.0) * vDetSign;
-	if (facingSign < 0.0 || (uIsDoubleSided > 0.5 && !gl_FrontFacing))
+	if (uIsDoubleSided > 0.5 && facingSign < 0.0)
 	{
 		Ngeom = -Ngeom;
 	}
@@ -445,20 +445,32 @@ uniform mat4 modelMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 projMatrix;
 out vec3 vWorldNormal;
+out float vDetSign;
 void main()
 {
 	vec4 wp = modelMatrix * vec4(aPos, 1.0);
 	gl_Position = projMatrix * viewMatrix * wp;
-	vWorldNormal = normalize(mat3(modelMatrix) * aNormal);
+	mat3 m3 = mat3(modelMatrix);
+	float det = determinant(m3);
+	mat3 normalMat = abs(det) > 1e-8 ? transpose(inverse(m3)) : m3;
+	vec3 wn = normalMat * aNormal;
+	vWorldNormal = length(wn) > 1e-5 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
+	vDetSign = det < 0.0 ? -1.0 : 1.0;
 }";
 
     internal const string fsSceneWalkAvatarSource = @"
 in vec3 vWorldNormal;
+in float vDetSign;
 uniform vec3 uColor;
 layout(location = 0) out vec4 outputColor;
 void main()
 {
 	vec3 n = length(vWorldNormal) > 1e-5 ? normalize(vWorldNormal) : vec3(0.0, 1.0, 0.0);
+	float facingSign = (gl_FrontFacing ? 1.0 : -1.0) * vDetSign;
+	if (facingSign < 0.0)
+	{
+		n = -n;
+	}
 	float key = max(dot(n, normalize(vec3(0.45, 0.80, 0.40))), 0.0);
 	float hemi = n.y * 0.5 + 0.5;
 	vec3 shade = uColor * (0.36 + 0.52 * key + 0.18 * hemi);

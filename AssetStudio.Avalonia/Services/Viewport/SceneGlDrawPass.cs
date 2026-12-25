@@ -324,6 +324,7 @@ internal sealed class SceneGlDrawPass
         int boundVao = -1;
         bool vaoDirty = false;
         int cullFaceEnabled = -1;
+        int frontFaceCw = -1;
         bool cullFaceConfigured = false;
         int depthMaskEnabled = -1;
         int polyOffsetFillEnabled = -1;
@@ -359,6 +360,7 @@ internal sealed class SceneGlDrawPass
                 SetPolygonModeLine(false);
             }
             SetDepthMask(true);
+            SetFrontFaceCw(false);
             SetCullFace(false);
             if (touchedTexUnitsMask != 0)
             {
@@ -393,6 +395,16 @@ internal sealed class SceneGlDrawPass
             }
         }
 
+        void SetFrontFaceCw(bool clockwise)
+        {
+            int state = clockwise ? 1 : 0;
+            if (frontFaceCw != state)
+            {
+                GL.FrontFace(clockwise ? FrontFaceDirection.Cw : FrontFaceDirection.Ccw);
+                frontFaceCw = state;
+            }
+        }
+
         void SetCullFace(bool enabled)
         {
             int state = enabled ? 1 : 0;
@@ -404,7 +416,7 @@ internal sealed class SceneGlDrawPass
                     if (!cullFaceConfigured)
                     {
                         GL.CullFace(CullFaceMode.Back);
-                        GL.FrontFace(FrontFaceDirection.Ccw);
+                        SetFrontFaceCw(false);
                         cullFaceConfigured = true;
                     }
                 }
@@ -653,10 +665,22 @@ internal sealed class SceneGlDrawPass
             if (plan.Cullable.Count > 0)
             {
                 SetCullFace(!drawLines);
+                SetFrontFaceCw(false);
                 for (int i = 0; i < plan.Cullable.Count; i++)
                 {
                     IssueSpanDraw(plan.Cullable[i], drawLines);
                 }
+            }
+
+            if (plan.MirroredCullable.Count > 0)
+            {
+                SetCullFace(!drawLines);
+                SetFrontFaceCw(!drawLines);
+                for (int i = 0; i < plan.MirroredCullable.Count; i++)
+                {
+                    IssueSpanDraw(plan.MirroredCullable[i], drawLines);
+                }
+                SetFrontFaceCw(false);
             }
 
             SetCullFace(false);

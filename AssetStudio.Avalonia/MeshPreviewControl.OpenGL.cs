@@ -30,7 +30,11 @@ out vec4 color;
 void main()
 {
 	gl_Position = projMatrix * viewMatrix * modelMatrix * vec4(vertexPosition, 1.0);
-	normal = normalDirection;
+	mat3 m3 = mat3(modelMatrix);
+	float det = determinant(m3);
+	mat3 normalMat = abs(det) > 1e-8 ? transpose(inverse(m3)) : m3;
+	vec3 wn = normalMat * normalDirection;
+	normal = length(wn) > 1e-5 ? normalize(wn) : normalDirection;
 	color = vertexColor; 
 }";
 
@@ -298,7 +302,11 @@ out vec2 texCoord;
 void main()
 {
 	gl_Position = projMatrix * viewMatrix * modelMatrix * vec4(vertexPosition, 1.0);
-	normal = normalDirection;
+	mat3 m3 = mat3(modelMatrix);
+	float det = determinant(m3);
+	mat3 normalMat = abs(det) > 1e-8 ? transpose(inverse(m3)) : m3;
+	vec3 wn = normalMat * normalDirection;
+	normal = length(wn) > 1e-5 ? normalize(wn) : normalDirection;
 	texCoord = vec2(vertexTexCoord.x, 1.0 - vertexTexCoord.y); 
 }";
 
@@ -333,6 +341,7 @@ uniform mat4 projMatrix;
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
 out vec2 vTexCoord;
+out float vDetSign;
 void main()
 {
 	vec4 worldPos = modelMatrix * vec4(vertexPosition, 1.0);
@@ -343,6 +352,7 @@ void main()
 	mat3 normalMat = abs(det) > 1e-8 ? transpose(inverse(m3)) : m3;
 	vec3 wn = normalMat * normalDirection;
 	vWorldNormal = length(wn) > 1e-5 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
+	vDetSign = det < 0.0 ? -1.0 : 1.0;
 	vTexCoord = vec2(vertexTexCoord.x, 1.0 - vertexTexCoord.y);
 }";
 
@@ -350,6 +360,7 @@ void main()
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec2 vTexCoord;
+in float vDetSign;
 uniform sampler2D uBaseMap;
 uniform sampler2D uNormalMap;
 uniform sampler2D uMaskMap;
@@ -507,7 +518,8 @@ void main()
 	vec3 V = length(toCam) > 1e-5 ? normalize(toCam) : vec3(0.0, 0.0, -1.0);
 
 	vec3 N = normalize(vWorldNormal);
-	if (uIsDoubleSided > 0.5 && dot(N, V) < 0.0)
+	float facingSign = (gl_FrontFacing ? 1.0 : -1.0) * vDetSign;
+	if (uIsDoubleSided > 0.5 && facingSign < 0.0)
 	{
 		N = -N;
 	}

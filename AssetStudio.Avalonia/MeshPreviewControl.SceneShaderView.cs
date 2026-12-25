@@ -573,8 +573,9 @@ void main()
                 return;
             }
 
-            float aspect = (float)(Bounds.Width / Bounds.Height);
-            ComputeActiveScene3DMatrices(vm, aspect, out var sysView, out var sysProj, out var activeCamPos);
+            float width = (float)Bounds.Width;
+            float height = (float)Bounds.Height;
+            ComputeActiveScene3DMatrices(vm, width, height, out var sysView, out var sysProj, out var activeCamPos);
             GetEffectiveScene3DClipPlanes(out float nearPlane, out float farPlane);
             UpdateScene3DShaderCameraSnapshot(sysView, sysProj, activeCamPos, nearPlane, farPlane);
         }
@@ -2035,9 +2036,32 @@ void main()
         {
             nearPlane = 0f;
             farPlane = 0f;
-            if (!float.IsFinite(projectionOpenGl.M33)
-                || !float.IsFinite(projectionOpenGl.M43)
-                || MathF.Abs(projectionOpenGl.M34 + 1f) > 1e-3f)
+            if (!float.IsFinite(projectionOpenGl.M33) || !float.IsFinite(projectionOpenGl.M43))
+            {
+                return false;
+            }
+
+            if (MathF.Abs(projectionOpenGl.M34) <= 1e-5f
+                && MathF.Abs(projectionOpenGl.M44 - 1f) <= 1e-5f)
+            {
+                if (MathF.Abs(projectionOpenGl.M33) <= 1e-7f)
+                {
+                    return false;
+                }
+
+                float orthoNear = (projectionOpenGl.M43 + 1f) / projectionOpenGl.M33;
+                float orthoFar = (projectionOpenGl.M43 - 1f) / projectionOpenGl.M33;
+                if (!float.IsFinite(orthoNear) || !float.IsFinite(orthoFar) || orthoFar <= orthoNear)
+                {
+                    return false;
+                }
+
+                nearPlane = orthoNear;
+                farPlane = orthoFar;
+                return true;
+            }
+
+            if (MathF.Abs(projectionOpenGl.M34 + 1f) > 1e-3f)
             {
                 return false;
             }

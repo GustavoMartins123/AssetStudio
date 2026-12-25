@@ -537,6 +537,7 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
         }
 
         bool useHistory = !resetHistory && hadPreviousPose;
+        bool hasNonUniformOrNegativeBoneScale = HasNonUniformOrNegativeBoneScale(_currentBonePoses, activeBones);
 
         fixed (float* pMorphPos = morphedPositions)
         fixed (float* pMorphNorm = morphedNormals)
@@ -552,6 +553,7 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
                     activeBones,
                     useHistory,
                     forceScalar,
+                    hasNonUniformOrNegativeBoneScale,
                     hasMorphedPos ? pMorphPos : null,
                     hasMorphedNorm ? pMorphNorm : null,
                     hasMorphedTang ? pMorphTang : null,
@@ -567,6 +569,7 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
                     activeBones,
                     useHistory,
                     forceScalar,
+                    hasNonUniformOrNegativeBoneScale,
                     hasMorphedPos ? pMorphPos : null,
                     hasMorphedNorm ? pMorphNorm : null,
                     hasMorphedTang ? pMorphTang : null,
@@ -592,11 +595,44 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
         }
     }
 
+    private static bool HasNonUniformOrNegativeBoneScale(Mat4[] bonePoses, int activeBones)
+    {
+        int count = Math.Min(activeBones, bonePoses.Length);
+        for (int b = 0; b < count; b++)
+        {
+            ref readonly var m = ref bonePoses[b];
+            var r0 = new Vec3(m.M11, m.M12, m.M13);
+            var r1 = new Vec3(m.M21, m.M22, m.M23);
+            var r2 = new Vec3(m.M31, m.M32, m.M33);
+            float l0 = r0.LengthSquared();
+            float l1 = r1.LengthSquared();
+            float l2 = r2.LengthSquared();
+            float maxL = MathF.Max(1e-6f, MathF.Max(l0, MathF.Max(l1, l2)));
+            float tol = 1e-3f * maxL;
+            if (MathF.Abs(l0 - l1) > tol
+                || MathF.Abs(l0 - l2) > tol
+                || MathF.Abs(Vec3.Dot(r0, r1)) > tol
+                || MathF.Abs(Vec3.Dot(r0, r2)) > tol
+                || MathF.Abs(Vec3.Dot(r1, r2)) > tol)
+            {
+                return true;
+            }
+
+            float det3 = Vec3.Dot(r0, Vec3.Cross(r1, r2));
+            if (!float.IsFinite(det3) || det3 <= 0f)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private unsafe void EvaluateParallelChunks(
         int vertexCount,
         int activeBones,
         bool useHistory,
         bool forceScalar,
+        bool hasNonUniformOrNegativeBoneScale,
         float* morphedPositions,
         float* morphedNormals,
         float* morphedTangents,
@@ -628,6 +664,7 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
                     activeBones,
                     useHistory,
                     forceScalar,
+                    hasNonUniformOrNegativeBoneScale,
                     (float*)morphPosPtr,
                     (float*)morphNormPtr,
                     (float*)morphTangPtr,
@@ -652,6 +689,7 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
                         activeBones,
                         useHistory,
                         forceScalar,
+                        hasNonUniformOrNegativeBoneScale,
                         (float*)morphPosPtr,
                         (float*)morphNormPtr,
                         (float*)morphTangPtr,
@@ -705,6 +743,7 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
         int activeBones,
         bool useHistory,
         bool forceScalar,
+        bool hasNonUniformOrNegativeBoneScale,
         float* morphedPositions,
         float* morphedNormals,
         float* morphedTangents,
@@ -814,17 +853,16 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
                     if (weightSum > 1e-6f)
                     {
                         var vInvW = Vector128.Create(1f / weightSum);
+                        b0 *= vInvW;
+                        b1 *= vInvW;
+                        b2 *= vInvW;
+                        b3 *= vInvW;
+
                         Vector128<float> vPos = useFma
                             ? Fma.MultiplyAdd(b0, Vector128.Create(srcPos.X),
                                 Fma.MultiplyAdd(b1, Vector128.Create(srcPos.Y),
                                     Fma.MultiplyAdd(b2, Vector128.Create(srcPos.Z), b3)))
                             : b0 * srcPos.X + b1 * srcPos.Y + b2 * srcPos.Z + b3;
-                        vPos *= vInvW;
-
-                        Vector128<float> vNorm = useFma
-                            ? Fma.MultiplyAdd(b0, Vector128.Create(srcNorm.X),
-                                Fma.MultiplyAdd(b1, Vector128.Create(srcNorm.Y), b2 * srcNorm.Z))
-                            : b0 * srcNorm.X + b1 * srcNorm.Y + b2 * srcNorm.Z;
 
                         Vector128<float> vTang = useFma
                             ? Fma.MultiplyAdd(b0, Vector128.Create(tangXyz.X),
@@ -832,15 +870,46 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
                             : b0 * tangXyz.X + b1 * tangXyz.Y + b2 * tangXyz.Z;
 
                         pos = new Vec3(vPos.GetElement(0), vPos.GetElement(1), vPos.GetElement(2));
-                        norm = new Vec3(vNorm.GetElement(0), vNorm.GetElement(1), vNorm.GetElement(2));
                         tangXyz = new Vec3(vTang.GetElement(0), vTang.GetElement(1), vTang.GetElement(2));
+                        if (hasNonUniformOrNegativeBoneScale)
+                        {
+                            var row0 = new Vec3(b0.GetElement(0), b0.GetElement(1), b0.GetElement(2));
+                            var row1 = new Vec3(b1.GetElement(0), b1.GetElement(1), b1.GetElement(2));
+                            var row2 = new Vec3(b2.GetElement(0), b2.GetElement(1), b2.GetElement(2));
+                            var cof0 = Vec3.Cross(row1, row2);
+                            var cof1 = Vec3.Cross(row2, row0);
+                            var cof2 = Vec3.Cross(row0, row1);
+                            float det3 = Vec3.Dot(row0, cof0);
+                            if (float.IsFinite(det3) && MathF.Abs(det3) >= 1e-12f)
+                            {
+                                float invDet = 1f / det3;
+                                norm = (cof0 * srcNorm.X + cof1 * srcNorm.Y + cof2 * srcNorm.Z) * invDet;
+                                if (det3 < 0f)
+                                {
+                                    handedness = -handedness;
+                                }
+                            }
+                            else
+                            {
+                                norm = row0 * srcNorm.X + row1 * srcNorm.Y + row2 * srcNorm.Z;
+                            }
+                        }
+                        else
+                        {
+                            Vector128<float> vNorm = useFma
+                                ? Fma.MultiplyAdd(b0, Vector128.Create(srcNorm.X),
+                                    Fma.MultiplyAdd(b1, Vector128.Create(srcNorm.Y), b2 * srcNorm.Z))
+                                : b0 * srcNorm.X + b1 * srcNorm.Y + b2 * srcNorm.Z;
+                            norm = new Vec3(vNorm.GetElement(0), vNorm.GetElement(1), vNorm.GetElement(2));
+                        }
                     }
                 }
                 else
                 {
-                    Vec3 accPos = Vec3.Zero;
-                    Vec3 accNorm = Vec3.Zero;
-                    Vec3 accTang = Vec3.Zero;
+                    Vec3 row0 = Vec3.Zero;
+                    Vec3 row1 = Vec3.Zero;
+                    Vec3 row2 = Vec3.Zero;
+                    Vec3 row3 = Vec3.Zero;
                     float weightSum = 0f;
                     int end = start + count;
                     for (int i = start; i < end; i++)
@@ -853,18 +922,47 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
 
                         ref readonly var boneMat = ref _currentBonePoses[(int)inf.BoneIndex];
                         float w = inf.Weight;
-                        accPos += Vec3.Transform(srcPos, boneMat) * w;
-                        accNorm += Vec3.TransformNormal(srcNorm, boneMat) * w;
-                        accTang += Vec3.TransformNormal(tangXyz, boneMat) * w;
+                        row0 += new Vec3(boneMat.M11, boneMat.M12, boneMat.M13) * w;
+                        row1 += new Vec3(boneMat.M21, boneMat.M22, boneMat.M23) * w;
+                        row2 += new Vec3(boneMat.M31, boneMat.M32, boneMat.M33) * w;
+                        row3 += new Vec3(boneMat.M41, boneMat.M42, boneMat.M43) * w;
                         weightSum += w;
                     }
 
                     if (weightSum > 1e-6f)
                     {
                         float invW = 1f / weightSum;
-                        pos = accPos * invW;
-                        norm = accNorm;
-                        tangXyz = accTang;
+                        row0 *= invW;
+                        row1 *= invW;
+                        row2 *= invW;
+                        row3 *= invW;
+                        pos = row0 * srcPos.X + row1 * srcPos.Y + row2 * srcPos.Z + row3;
+                        tangXyz = row0 * tangXyz.X + row1 * tangXyz.Y + row2 * tangXyz.Z;
+
+                        if (hasNonUniformOrNegativeBoneScale)
+                        {
+                            var cof0 = Vec3.Cross(row1, row2);
+                            var cof1 = Vec3.Cross(row2, row0);
+                            var cof2 = Vec3.Cross(row0, row1);
+                            float det3 = Vec3.Dot(row0, cof0);
+                            if (float.IsFinite(det3) && MathF.Abs(det3) >= 1e-12f)
+                            {
+                                float invDet = 1f / det3;
+                                norm = (cof0 * srcNorm.X + cof1 * srcNorm.Y + cof2 * srcNorm.Z) * invDet;
+                                if (det3 < 0f)
+                                {
+                                    handedness = -handedness;
+                                }
+                            }
+                            else
+                            {
+                                norm = row0 * srcNorm.X + row1 * srcNorm.Y + row2 * srcNorm.Z;
+                            }
+                        }
+                        else
+                        {
+                            norm = row0 * srcNorm.X + row1 * srcNorm.Y + row2 * srcNorm.Z;
+                        }
                     }
                 }
             }

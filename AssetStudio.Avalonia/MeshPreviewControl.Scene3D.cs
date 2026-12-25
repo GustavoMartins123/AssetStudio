@@ -287,6 +287,7 @@ namespace AssetStudio.Avalonia
         private bool IsInspectingIn3D => !isUnifiedAssetPreviewMode && activeSceneViewModel is { ForcePerspective: true, IsStudioCamera: false };
         private FreeFlyCameraState NavigationCamera => IsInspectingIn3D ? _camera.Inspection : _camera.Studio;
         private int lastReportedVisible = -1;
+        private readonly int[] _sceneViewportScratch = new int[4];
         private int lastReportedFrustumCulled = -1;
         private int lastReportedOcclusionCulled = -1;
         private int lastReportedFilterCulled = -1;
@@ -298,6 +299,12 @@ namespace AssetStudio.Avalonia
         internal bool IsScene3DStreamingLoadActive => isScene3DMode && isScene3DStreamingLoad;
         public bool IsUnifiedAssetPreviewActive => isUnifiedAssetPreviewMode;
         private Scene3DCameraInfo? SelectedSceneCamera => isScene3DMode && !isUnifiedAssetPreviewMode ? activeSceneViewModel?.SelectedCamera.Camera : null;
+        private Scene3DCameraInfo? TryGetActiveUnitySceneCamera() =>
+            isScene3DMode
+            && !isUnifiedAssetPreviewMode
+            && activeSceneViewModel is { UsesPlanarNavigation: false, ForcePerspective: false } vm
+                ? vm.SelectedCamera.Camera
+                : null;
         private bool IsPlanarCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && activeSceneViewModel?.UsesPlanarNavigation == true;
         internal bool IsWalkModeActive => isScene3DMode && !isUnifiedAssetPreviewMode && activeSceneViewModel is { CanUseWalkMode: true, IsWalkModeEnabled: true };
         internal bool IsFreeCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && activeSceneViewModel is { CanUseFreeCamera: true, IsFreeCameraEnabled: true, IsWalkModeEnabled: false };
@@ -1309,7 +1316,7 @@ namespace AssetStudio.Avalonia
 
             float width = (float)Bounds.Width;
             float height = (float)Bounds.Height;
-            ComputeActiveScene3DMatrices(vm, width / height, out var sysView, out var sysProj, out var activeCamPos);
+            ComputeActiveScene3DMatrices(vm, width, height, out var sysView, out var sysProj, out var activeCamPos);
             GetEffectiveScene3DClipPlanes(out float nearPlane, out float farPlane);
             var sysViewProj = sysView * sysProj;
             if (!Scene3DRayPicker.CreateCameraRayFromViewportPoint((float)x, (float)y, width, height, sysViewProj, out var rayOrigin, out var rayDir))
@@ -1514,7 +1521,7 @@ namespace AssetStudio.Avalonia
             }
             else
             {
-                ComputeActiveScene3DMatrices(vm!, width / height, out sysView, out sysProj, out activeCamPos);
+                ComputeActiveScene3DMatrices(vm!, width, height, out sysView, out sysProj, out activeCamPos);
             }
             var sysViewProj = sysView * sysProj;
 
@@ -1573,7 +1580,17 @@ namespace AssetStudio.Avalonia
             out System.Numerics.Matrix4x4 sysView,
             out System.Numerics.Matrix4x4 sysProj,
             out System.Numerics.Vector3 activeCamPos)
+            => ComputeActiveScene3DMatrices(vm, MathF.Max(1e-4f, aspect), 1f, out sysView, out sysProj, out activeCamPos);
+
+        private void ComputeActiveScene3DMatrices(
+            Scene3DPreviewViewModel vm,
+            float targetWidth,
+            float targetHeight,
+            out System.Numerics.Matrix4x4 sysView,
+            out System.Numerics.Matrix4x4 sysProj,
+            out System.Numerics.Vector3 activeCamPos)
         {
+            float aspect = targetHeight > 0f ? targetWidth / targetHeight : 1f;
             if (vm.UsesPlanarNavigation)
             {
                 sysView = _camera.Planar.View;
@@ -1583,7 +1600,7 @@ namespace AssetStudio.Avalonia
             else if (!vm.ForcePerspective && vm.SelectedCamera.Camera is { } camera)
             {
                 sysView = camera.View;
-                sysProj = camera.Projection(aspect);
+                sysProj = camera.Projection(targetWidth, targetHeight);
                 activeCamPos = camera.PositionRH;
             }
             else if (vm.CanUseWalkMode && vm.IsWalkModeEnabled)
@@ -2691,6 +2708,64 @@ namespace AssetStudio.Avalonia
             _sceneMeshes.Replace(meshIndex, interleavedPosNormUv, indices, isGles);
         }
 
+        private void RenderScene3DWithUnityCamera(Scene3DCameraInfo camera)
+        {
+            GL.GetInteger(GetPName.Viewport, _sceneViewportScratch);
+            int savedX = _sceneViewportScratch[0];
+            int savedY = _sceneViewportScratch[1];
+            int savedW = Math.Max(1, _sceneViewportScratch[2]);
+            int savedH = Math.Max(1, _sceneViewportScratch[3]);
+            var (camX, camY, camW, camH, isSubRect) = camera.ComputePixelViewportBottomLeft(savedW, savedH);
+            int vpX = savedX + camX;
+            int vpY = savedY + camY;
+
+            if (isSubRect
+                && camera.ClearFlags != Scene3DCameraInfo.ClearFlagsNothing
+                && camera.ClearFlags != Scene3DCameraInfo.ClearFlagsDepth)
+            {
+                GL.ClearColor(0f, 0f, 0f, 1f);
+                GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+            }
+
+            try
+            {
+                if (isSubRect)
+                {
+                    GL.Viewport(vpX, vpY, camW, camH);
+                    GL.Enable(EnableCap.ScissorTest);
+                    GL.Scissor(vpX, vpY, camW, camH);
+                }
+
+                switch (camera.ClearFlags)
+                {
+                    case Scene3DCameraInfo.ClearFlagsNothing:
+                        break;
+                    case Scene3DCameraInfo.ClearFlagsDepth:
+                        GL.Clear(ClearBufferMask.DepthBufferBit);
+                        break;
+                    default:
+                        var clearColor = camera.ComputeClearColor(linearColorSpace: false);
+                        GL.ClearColor(clearColor.X, clearColor.Y, clearColor.Z, 1.0f);
+                        GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+                        break;
+                }
+
+                GL.Enable(EnableCap.DepthTest);
+                GL.DepthFunc(DepthFunction.Lequal);
+                GL.Enable(EnableCap.Blend);
+                GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+                RenderFullScene3DInstancedPass();
+            }
+            finally
+            {
+                if (isSubRect)
+                {
+                    GL.Disable(EnableCap.ScissorTest);
+                    GL.Viewport(savedX, savedY, savedW, savedH);
+                }
+            }
+        }
+
         private void RenderFullScene3DInstancedPass()
         {
             SyncSessionTextureGpuOverrides();
@@ -2723,7 +2798,7 @@ namespace AssetStudio.Avalonia
             }
             else
             {
-                ComputeActiveScene3DMatrices(vm!, aspect, out sysView, out sysProj, out activeCamPos);
+                ComputeActiveScene3DMatrices(vm!, width, height, out sysView, out sysProj, out activeCamPos);
             }
 
             var sysViewProj = sysView * sysProj;

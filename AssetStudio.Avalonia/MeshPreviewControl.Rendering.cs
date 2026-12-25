@@ -651,6 +651,7 @@ namespace AssetStudio.Avalonia
                 {
                     if (scene3DSuspendedByHiddenTab && isScene3DMode)
                     {
+                        GL.ClearColor(0.3f, 0.4f, 0.5f, 1.0f);
                         GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
                     }
                     return;
@@ -666,6 +667,7 @@ namespace AssetStudio.Avalonia
                 bool hasSkeletonGeometry = isAvatarMode && (boneLinesVertexCount > 0 || jointPointsVertexCount > 0 || pendingSkeletonVertices != null);
                 if (!hasScene3DGeometry && !hasMeshGeometry && !hasSkeletonGeometry)
                 {
+                    GL.ClearColor(0.3f, 0.4f, 0.5f, 1.0f);
                     GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
                     return;
                 }
@@ -679,20 +681,34 @@ namespace AssetStudio.Avalonia
                     ChangeGLSize(lastWidth, lastHeight);
                 }
 
+                if (hasScene3DGeometry)
+                {
+                    TryUploadPendingScene3DMeshes();
+                    if (TryGetActiveUnitySceneCamera() is { } activeUnityCamera)
+                    {
+                        RenderScene3DWithUnityCamera(activeUnityCamera);
+                    }
+                    else
+                    {
+                        GL.ClearColor(0.3f, 0.4f, 0.5f, 1.0f);
+                        GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+                        GL.Enable(EnableCap.DepthTest);
+                        GL.DepthFunc(DepthFunction.Lequal);
+                        GL.Enable(EnableCap.Blend);
+                        GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+                        RenderFullScene3DInstancedPass();
+                    }
+                    GL.BindVertexArray(0);
+                    GL.Flush();
+                    return;
+                }
+
+                GL.ClearColor(0.3f, 0.4f, 0.5f, 1.0f);
                 GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
                 GL.Enable(EnableCap.DepthTest);
                 GL.DepthFunc(DepthFunction.Lequal);
                 GL.Enable(EnableCap.Blend);
                 GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
-
-                if (hasScene3DGeometry)
-                {
-                    TryUploadPendingScene3DMeshes();
-                    RenderFullScene3DInstancedPass();
-                    GL.BindVertexArray(0);
-                    GL.Flush();
-                    return;
-                }
 
                 if (vao == 0)
                 {
@@ -757,6 +773,7 @@ namespace AssetStudio.Avalonia
         private void RenderMaterialShaderFrame(int framebuffer)
         {
             GL.BindFramebuffer(FramebufferTarget.Framebuffer, framebuffer);
+            GL.ClearColor(0.3f, 0.4f, 0.5f, 1.0f);
             GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
             if (MaterialShaderFrame is not { } frame)
             {

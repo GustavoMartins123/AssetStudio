@@ -20,6 +20,7 @@ out vec3 vWorldPos;
 out vec3 vWorldNormal;
 out vec3 vWorldSmoothNormal;
 out vec3 vAvatarForward;
+out float vDetSign;
 out vec2 vUv;
 void main()
 {
@@ -29,16 +30,17 @@ void main()
         uBones[j.y] * aWeights.y +
         uBones[j.z] * aWeights.z +
         uBones[j.w] * aWeights.w;
-    mat3 skinRot = mat3(skinMat);
+    mat3 m3 = mat3(modelMatrix) * mat3(skinMat);
+    float det = determinant(m3);
+    mat3 normalMat = abs(det) > 1e-8 ? transpose(inverse(m3)) : m3;
     vec4 skinnedPos = skinMat * vec4(aPos, 1.0);
-    vec3 skinnedNrm = skinRot * aNormal;
-    vec3 skinnedSmoothNrm = skinRot * aSmoothNormal;
     vec4 worldPos = modelMatrix * skinnedPos;
     gl_Position = projMatrix * viewMatrix * worldPos;
     vWorldPos = worldPos.xyz;
-    vWorldNormal = mat3(modelMatrix) * skinnedNrm;
-    vWorldSmoothNormal = mat3(modelMatrix) * skinnedSmoothNrm;
+    vWorldNormal = normalMat * aNormal;
+    vWorldSmoothNormal = normalMat * aSmoothNormal;
     vAvatarForward = mat3(modelMatrix) * vec3(0.0, 0.0, 1.0);
+    vDetSign = det < 0.0 ? -1.0 : 1.0;
     vUv = aUv;
 }";
 
@@ -65,10 +67,12 @@ void main()
         uBones[j.y] * aWeights.y +
         uBones[j.z] * aWeights.z +
         uBones[j.w] * aWeights.w;
+    mat3 m3 = mat3(modelMatrix) * mat3(skinMat);
+    float det = determinant(m3);
+    mat3 normalMat = abs(det) > 1e-8 ? transpose(inverse(m3)) : m3;
     vec4 skinnedPos = skinMat * vec4(aPos, 1.0);
-    vec3 skinnedSmoothNrm = mat3(skinMat) * aSmoothNormal;
     vec4 worldPos = modelMatrix * skinnedPos;
-    vec3 worldN = mat3(modelMatrix) * skinnedSmoothNrm;
+    vec3 worldN = normalMat * aSmoothNormal;
     float nLen = length(worldN);
     worldN = nLen > 1e-5 ? (worldN / nLen) : vec3(0.0, 1.0, 0.0);
     float camDist = length(uCameraPos - worldPos.xyz);
@@ -198,6 +202,7 @@ in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec3 vWorldSmoothNormal;
 in vec3 vAvatarForward;
+in float vDetSign;
 in vec2 vUv;
 uniform vec3 uCameraPos;
 uniform vec4 uBaseColorFactor;
@@ -284,7 +289,8 @@ void main()
 {
     vec3 rawN = length(vWorldNormal) > 1e-5 ? normalize(vWorldNormal) : vec3(0.0, 1.0, 0.0);
     vec3 smoothN = length(vWorldSmoothNormal) > 1e-5 ? normalize(vWorldSmoothNormal) : rawN;
-    if (!gl_FrontFacing)
+    float facingSign = (gl_FrontFacing ? 1.0 : -1.0) * vDetSign;
+    if (facingSign < 0.0)
     {
         rawN = -rawN;
         smoothN = -smoothN;

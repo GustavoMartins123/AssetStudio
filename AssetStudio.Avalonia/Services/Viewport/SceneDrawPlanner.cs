@@ -372,12 +372,15 @@ internal sealed class SceneDrawPlanner
     private float[] _instances = Array.Empty<float>();
     private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> _cullable = new();
     private readonly Dictionary<SceneBatchKey, List<int>> _cullableMeta = new();
+    private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> _mirroredCullable = new();
+    private readonly Dictionary<SceneBatchKey, List<int>> _mirroredCullableMeta = new();
     private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> _doubleSided = new();
     private readonly Dictionary<SceneBatchKey, List<int>> _doubleSidedMeta = new();
     private readonly List<OverlayDrawEntry> _overlayEntries = new();
     private readonly List<OverlaySortItem> _overlaySortItems = new();
     private readonly List<ResolvedDrawMeta> _resolvedMeta = new();
     internal readonly List<SceneDrawSpan> Cullable = new();
+    internal readonly List<SceneDrawSpan> MirroredCullable = new();
     internal readonly List<SceneDrawSpan> DoubleSided = new();
     internal readonly List<SceneDrawSpan> Overlays = new();
 
@@ -422,12 +425,15 @@ internal sealed class SceneDrawPlanner
     {
         _cullable.Clear();
         _cullableMeta.Clear();
+        _mirroredCullable.Clear();
+        _mirroredCullableMeta.Clear();
         _doubleSided.Clear();
         _doubleSidedMeta.Clear();
         _overlayEntries.Clear();
         _overlaySortItems.Clear();
         _resolvedMeta.Clear();
         Cullable.Clear();
+        MirroredCullable.Clear();
         DoubleSided.Clear();
         Overlays.Clear();
         _staleBucketKeys.Clear();
@@ -438,12 +444,15 @@ internal sealed class SceneDrawPlanner
             _instances = Array.Empty<float>();
             _cullable.TrimExcess();
             _cullableMeta.TrimExcess();
+            _mirroredCullable.TrimExcess();
+            _mirroredCullableMeta.TrimExcess();
             _doubleSided.TrimExcess();
             _doubleSidedMeta.TrimExcess();
             _overlayEntries.TrimExcess();
             _overlaySortItems.TrimExcess();
             _resolvedMeta.TrimExcess();
             Cullable.TrimExcess();
+            MirroredCullable.TrimExcess();
             DoubleSided.TrimExcess();
             Overlays.TrimExcess();
             _staleBucketKeys.TrimExcess();
@@ -529,6 +538,8 @@ internal sealed class SceneDrawPlanner
         _packCacheValid = false;
         foreach (var list in _cullable.Values) list.Clear();
         foreach (var list in _cullableMeta.Values) list.Clear();
+        foreach (var list in _mirroredCullable.Values) list.Clear();
+        foreach (var list in _mirroredCullableMeta.Values) list.Clear();
         foreach (var list in _doubleSided.Values) list.Clear();
         foreach (var list in _doubleSidedMeta.Values) list.Clear();
         _overlayEntries.Clear();
@@ -690,11 +701,16 @@ internal sealed class SceneDrawPlanner
                 && !effectiveIsDoubleSided
                 && effectiveAlphaMode == 0
                 && !preserveAlpha
-                && !texHasAlpha
-                && Scene3DOcclusionCuller.ComputeUpper3x3Determinant(effectiveWorldMatrix) >= 0f;
+                && !texHasAlpha;
+            bool isMirrored = canBackfaceCull
+                && Scene3DOcclusionCuller.ComputeUpper3x3Determinant(effectiveWorldMatrix) < 0f;
 
-            Dictionary<SceneBatchKey, List<Scene3DRenderItem>> targetMap = canBackfaceCull ? _cullable : _doubleSided;
-            Dictionary<SceneBatchKey, List<int>> targetMeta = canBackfaceCull ? _cullableMeta : _doubleSidedMeta;
+            Dictionary<SceneBatchKey, List<Scene3DRenderItem>> targetMap = !canBackfaceCull
+                ? _doubleSided
+                : isMirrored ? _mirroredCullable : _cullable;
+            Dictionary<SceneBatchKey, List<int>> targetMeta = !canBackfaceCull
+                ? _doubleSidedMeta
+                : isMirrored ? _mirroredCullableMeta : _cullableMeta;
             visibleOpaque++;
 
             if (!targetMap.TryGetValue(bucketKey, out var bucket))
@@ -750,6 +766,7 @@ internal sealed class SceneDrawPlanner
 
         int writeCursor = 0;
         PackBucketsToSpans(_cullable, _cullableMeta, Cullable, snapshot, activeCamPos, singleAssetTints, ref writeCursor);
+        PackBucketsToSpans(_mirroredCullable, _mirroredCullableMeta, MirroredCullable, snapshot, activeCamPos, singleAssetTints, ref writeCursor);
         PackBucketsToSpans(_doubleSided, _doubleSidedMeta, DoubleSided, snapshot, activeCamPos, singleAssetTints, ref writeCursor);
         PackOverlaysSortedIndividually(snapshot, activeCamPos, singleAssetTints, ref writeCursor);
 
@@ -758,11 +775,16 @@ internal sealed class SceneDrawPlanner
         {
             Cullable.Sort(CompareSpanFrontToBack);
         }
+        if (MirroredCullable.Count > 1)
+        {
+            MirroredCullable.Sort(CompareSpanFrontToBack);
+        }
         if (DoubleSided.Count > 1)
         {
             DoubleSided.Sort(CompareSpanFrontToBack);
         }
         PruneEmptyBuckets(_cullable, _cullableMeta);
+        PruneEmptyBuckets(_mirroredCullable, _mirroredCullableMeta);
         PruneEmptyBuckets(_doubleSided, _doubleSidedMeta);
 
         _packedSnapshot = snapshot;

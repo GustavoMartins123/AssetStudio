@@ -109,7 +109,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             {
                 return NumericsMatrix4x4.Identity;
             }
-            return ResolveUniversalMatrix(wasUnwrapped ? canonicalName : name, arraySize, _view, _projection);
+            return ResolveUniversalMatrix(wasUnwrapped ? canonicalName : name, arraySize, GetObjectToWorld(), _view, _projection);
         }
         if (arraySize != 1 || wasUnwrapped)
         {
@@ -140,6 +140,17 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         throw MissingValue(name);
     }
 
+    private NumericsMatrix4x4 GetObjectToWorld()
+    {
+        if (_draw.Matrices != null
+            && (_draw.Matrices.TryGetValue("unity_ObjectToWorld", out var m)
+                || _draw.Matrices.TryGetValue("_Object2World", out m)))
+        {
+            return m;
+        }
+        return _motion?.Model ?? NumericsMatrix4x4.Identity;
+    }
+
     private NumericsMatrix4x4 ResolveArrayOrInstancedMatrix(string name, string canonicalName, int arraySize, int element, bool isElement0)
     {
         if (canonicalName is "_Object2World" or "_World2Object" or "unity_ObjectToWorld" or "unity_WorldToObject")
@@ -148,15 +159,19 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         }
         if (canonicalName is "glstate_matrix_mvp" or "unity_MatrixMVP")
         {
-            return isElement0 ? _view * _projection : NumericsMatrix4x4.Identity;
+            return isElement0 ? GetObjectToWorld() * _view * _projection : NumericsMatrix4x4.Identity;
         }
         if (canonicalName is "glstate_matrix_modelview0" or "unity_MatrixMV")
         {
-            return isElement0 ? _view : NumericsMatrix4x4.Identity;
+            return isElement0 ? GetObjectToWorld() * _view : NumericsMatrix4x4.Identity;
+        }
+        if (canonicalName is "glstate_matrix_transpose_modelview0" or "unity_MatrixT_MV")
+        {
+            return isElement0 ? NumericsMatrix4x4.Transpose(GetObjectToWorld() * _view) : NumericsMatrix4x4.Identity;
         }
         if (canonicalName is "glstate_matrix_invtrans_modelview0" or "unity_MatrixITMV")
         {
-            return isElement0 ? NumericsMatrix4x4.Transpose(Inverse(_view)) : NumericsMatrix4x4.Identity;
+            return isElement0 ? NumericsMatrix4x4.Transpose(Inverse(GetObjectToWorld() * _view)) : NumericsMatrix4x4.Identity;
         }
         if (name == "unity_WorldToShadow" && arraySize == 4 && _scene.LightingPass == BuiltInLightingPass.CollectShadows)
         {
@@ -188,11 +203,13 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             (_draw.Geometry ?? _scene.Geometry) is ShaderPreviewGeometry.ScreenQuad or ShaderPreviewGeometry.UiElements =>
             NumericsMatrix4x4.Identity,
         "glstate_matrix_mvp" when (_draw.Geometry ?? _scene.Geometry) == ShaderPreviewGeometry.ScreenQuad => NumericsMatrix4x4.Identity,
-        "glstate_matrix_mvp" when _motion is { } frame => frame.Model * _view * _projection,
-        "glstate_matrix_mvp" or "unity_MatrixMVP" or "unity_MatrixVP" => _view * _projection,
-        "glstate_matrix_modelview0" or "unity_MatrixV" or "unity_MatrixMV" => _view,
+        "glstate_matrix_mvp" or "unity_MatrixMVP" => GetObjectToWorld() * _view * _projection,
+        "unity_MatrixVP" => _view * _projection,
+        "unity_MatrixV" => _view,
+        "glstate_matrix_modelview0" or "unity_MatrixMV" => GetObjectToWorld() * _view,
+        "glstate_matrix_transpose_modelview0" or "unity_MatrixT_MV" => NumericsMatrix4x4.Transpose(GetObjectToWorld() * _view),
         "glstate_matrix_projection" or "unity_MatrixP" => _projection,
-        "glstate_matrix_invtrans_modelview0" or "unity_MatrixITMV" => NumericsMatrix4x4.Transpose(Inverse(_view)),
+        "glstate_matrix_invtrans_modelview0" or "unity_MatrixITMV" => NumericsMatrix4x4.Transpose(Inverse(GetObjectToWorld() * _view)),
         "_CameraToWorld" or "unity_CameraToWorld" when _lighting != null => NumericsMatrix4x4.CreateScale(1, 1, -1) * Inverse(_view),
         "unity_MatrixInvV" or "_CameraToWorld" => Inverse(_view),
         "_WorldToCamera" or "unity_WorldToCamera" when _lighting != null => _view * NumericsMatrix4x4.CreateScale(1, 1, -1),
@@ -268,7 +285,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             {
                 return universalProperty;
             }
-            if (ResolveUniversalVector(name, _scene, _draw, _light, _view, _safeWidth, _safeHeight, _time) is { } universal)
+            if (ResolveUniversalVector(name, _scene, _draw, _light, _view, _projection, _safeWidth, _safeHeight, _time) is { } universal)
             {
                 return universal;
             }
@@ -415,7 +432,8 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
 
     private NumericsVector4? ResolveBuiltInVector(string name)
     {
-        float near = ShaderPreviewCamera.Near, far = ShaderPreviewCamera.Far;
+        var (near, far) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in _projection);
+        bool isReversedZ = D3D11ShaderPreviewRenderer.IsReversedZProjection(in _projection);
         const float detailDistanceSquared = 100 * 100;
         return name switch
         {
@@ -473,8 +491,10 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             "_TreeBillboardCameraPos" => new NumericsVector4(_eye, MathF.Abs(_view.M23)),
             "_TreeBillboardDistances" => new NumericsVector4(detailDistanceSquared, 0, 0, 0),
             "_WaveAndDistance" => new NumericsVector4(_time * 0.45f, 1, 0.22f, detailDistanceSquared),
-            "_ProjectionParams" => new NumericsVector4(_lighting != null ? -1 : 1, near, far, 1f / far),
-            "_ZBufferParams" => BuiltInLightingPreview.DepthParameters(_scene.SerializedShader),
+            "_ProjectionParams" => new NumericsVector4(_lighting != null ? -1 : 1, near, far, 1f / MathF.Max(far, 1e-5f)),
+            "_ZBufferParams" => isReversedZ || _scene.SerializedShader
+                ? D3D11ShaderPreviewRenderer.ReversedDepthParameters(near, far)
+                : DepthParameters(near, far),
             "unity_OrthoParams" when _lighting != null => PipelineUniformContext.OrthographicParameters(_projection),
             "unity_LightmapFade" or "unity_ShadowFadeCenterAndType" when _lighting != null => NumericsVector4.Zero,
             "_LightSplitsNear" when _scene.SerializedShader && _scene.LightingPass == BuiltInLightingPass.CollectShadows => new(near, far, far, far),
@@ -615,7 +635,12 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         return false;
     }
 
-    private static NumericsMatrix4x4 ResolveUniversalMatrix(string name, int arraySize, NumericsMatrix4x4 view, NumericsMatrix4x4 projection)
+    private static NumericsMatrix4x4 ResolveUniversalMatrix(
+        string name,
+        int arraySize,
+        NumericsMatrix4x4 model,
+        NumericsMatrix4x4 view,
+        NumericsMatrix4x4 projection)
     {
         if (arraySize != 1)
         {
@@ -625,13 +650,17 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         var viewProjection = view * projection;
         return name switch
         {
-            "unity_MatrixV" or "glstate_matrix_modelview0" or "_ViewMatrix" => view,
+            "unity_MatrixV" or "_ViewMatrix" => view,
+            "glstate_matrix_modelview0" or "unity_MatrixMV" => model * view,
+            "glstate_matrix_transpose_modelview0" or "unity_MatrixT_MV" => NumericsMatrix4x4.Transpose(model * view),
+            "glstate_matrix_invtrans_modelview0" or "unity_MatrixITMV" => NumericsMatrix4x4.Transpose(Inverse(model * view)),
             "unity_WorldToCamera" => view * NumericsMatrix4x4.CreateScale(1f, 1f, -1f),
             "unity_MatrixInvV" or "_InvViewMatrix" => Inverse(view),
             "unity_CameraToWorld" => NumericsMatrix4x4.CreateScale(1f, 1f, -1f) * Inverse(view),
             "unity_MatrixP" or "glstate_matrix_projection" or "unity_CameraProjection" or "_ProjMatrix" => projection,
             "unity_MatrixInvP" or "unity_CameraInvProjection" or "_InvProjMatrix" => Inverse(projection),
-            "unity_MatrixVP" or "glstate_matrix_mvp" or "unity_MatrixMVP" or "_ViewProjMatrix" or "_NonJitteredViewProjMatrix" or "_PrevViewProjMatrix" => viewProjection,
+            "glstate_matrix_mvp" or "unity_MatrixMVP" => model * viewProjection,
+            "unity_MatrixVP" or "_ViewProjMatrix" or "_NonJitteredViewProjMatrix" or "_PrevViewProjMatrix" => viewProjection,
             "unity_MatrixInvVP" or "_InvViewProjMatrix" => Inverse(viewProjection),
             _ => NumericsMatrix4x4.Identity
         };
@@ -639,11 +668,13 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
 
     private static NumericsVector4? ResolveUniversalVector(
         string name, ShaderPreviewScene scene, ShaderPreviewDraw draw,
-        ShaderPreviewLight light, NumericsMatrix4x4 view, int width, int height, float time)
+        ShaderPreviewLight light, NumericsMatrix4x4 view, in NumericsMatrix4x4 projection, int width, int height, float time)
     {
         int safeWidth = Math.Max(1, width);
         int safeHeight = Math.Max(1, draw.Output?.Height ?? height);
         int additionalCount = Math.Max(0, scene.Lights.Count - 1);
+        var (projNear, projFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in projection);
+        bool isReversedZ = D3D11ShaderPreviewRenderer.IsReversedZProjection(in projection);
         return name switch
         {
             "_MainLightPosition" => new NumericsVector4(light.Direction, 0),
@@ -690,8 +721,10 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             "unity_RenderingLayer" => new NumericsVector4(UrpRenderPipelineProvider.AllRenderingLayerBitsFloat, 0f, 0f, 0f),
             "_MainLightLayerMask" or "_DecalLayerMaskFromDecal" => new NumericsVector4(UrpRenderPipelineProvider.AllLightLayerMaskFloat, 0, 0, 0),
             "unity_WorldTransformParams" => new NumericsVector4(0f, 0f, 0f, UrpRenderPipelineProvider.ComputeWorldTransformSign(draw.Matrices)),
-            "_ProjectionParams" => new NumericsVector4(-1f, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, 1f / ShaderPreviewCamera.Far),
-            "_ZBufferParams" => DepthParameters(ShaderPreviewCamera.Near, ShaderPreviewCamera.Far),
+            "_ProjectionParams" => new NumericsVector4(-1f, projNear, projFar, 1f / MathF.Max(projFar, 1e-5f)),
+            "_ZBufferParams" => isReversedZ
+                ? D3D11ShaderPreviewRenderer.ReversedDepthParameters(projNear, projFar)
+                : DepthParameters(projNear, projFar),
             _ => null
         };
     }

@@ -167,23 +167,58 @@ namespace AssetStudio.Avalonia
                 vertices[i] = TransformPoint(matrix, part.Vertices[i]);
             }
 
+            float m00 = matrix[0], m01 = matrix[1], m02 = matrix[2];
+            float m10 = matrix[4], m11 = matrix[5], m12 = matrix[6];
+            float m20 = matrix[8], m21 = matrix[9], m22 = matrix[10];
+
+            float c00 = m11 * m22 - m12 * m21;
+            float c01 = m12 * m20 - m10 * m22;
+            float c02 = m10 * m21 - m11 * m20;
+            float c10 = m02 * m21 - m01 * m22;
+            float c11 = m00 * m22 - m02 * m20;
+            float c12 = m01 * m20 - m00 * m21;
+            float c20 = m01 * m12 - m02 * m11;
+            float c21 = m02 * m10 - m00 * m12;
+            float c22 = m00 * m11 - m01 * m10;
+            float det = m00 * c00 + m01 * c01 + m02 * c02;
+            bool invertible = float.IsFinite(det) && MathF.Abs(det) > 1e-12f;
+
             Vector3[]? normals = null;
             if (part.Normals != null)
             {
                 normals = new Vector3[part.Normals.Length];
+                float detSign = det < 0f ? -1f : 1f;
                 for (var i = 0; i < normals.Length; i++)
                 {
-                    var normal = TransformDirection(matrix, part.Normals[i]);
-                    normals[i] = normal.LengthSquared > 0
+                    var n = part.Normals[i];
+                    var normal = invertible
+                        ? new Vector3(
+                            (c00 * n.X + c01 * n.Y + c02 * n.Z) * detSign,
+                            (c10 * n.X + c11 * n.Y + c12 * n.Z) * detSign,
+                            (c20 * n.X + c21 * n.Y + c22 * n.Z) * detSign)
+                        : TransformDirection(matrix, n);
+                    float lenSq = normal.LengthSquared;
+                    normals[i] = lenSq > 0f && float.IsFinite(lenSq)
                         ? Vector3.Normalize(normal)
-                        : part.Normals[i];
+                        : n;
+                }
+            }
+
+            int[] indices = part.Indices;
+            if (det < 0f && part.Indices.Length >= 3)
+            {
+                indices = new int[part.Indices.Length];
+                Array.Copy(part.Indices, indices, part.Indices.Length);
+                for (int i = 0; i + 2 < indices.Length; i += 3)
+                {
+                    (indices[i + 1], indices[i + 2]) = (indices[i + 2], indices[i + 1]);
                 }
             }
 
             GetRobustMeshPreviewGeometryBounds(vertices, out var min, out var max);
             return new MeshPreviewPartGeometry(
                 vertices,
-                part.Indices,
+                indices,
                 normals,
                 part.Colors,
                 part.Uvs,
