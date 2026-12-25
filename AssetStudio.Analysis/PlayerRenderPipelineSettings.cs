@@ -25,6 +25,86 @@ internal static class PlayerRenderPipelineSettings
     internal const string UniversalCameraDataScriptHash = "7F127FED55657DC181275154E610AC08";
     internal const string LwrpPipelineAssetTypeHash = "1B78A74E82D9BB702AAF61FEDD85544E";
     internal const string LwrpCameraDataTypeHash = "0D094F570B6FE056A725FFFE926BDD3C";
+    internal const string Hdrp12PipelineHash = "C79ACEF3BF6214F505489EC57E3B64CA";
+    internal const string Hdrp13PipelineHash = "0ABB9CB736C08B77CA97FA55C3407CE0";
+    internal const string Hdrp14PipelineHash = "E04B3D7EFB7B6B41B6C1FF110D89E84C";
+    internal const string Hdrp17PipelineHash = "E98D183460D7C861AD1006792A079F16";
+
+    private const string Quality2018_2Hash = "8AC989E507458DE47A751D7E49CF8288";
+    private const string Quality2018_4Hash = "D8933C976EEF2701287D157AD04D9AB3";
+    private const string Quality2019_2Hash = "E8E1B87CFB3896BFD1E98217A084508C";
+    private const string Quality2020Hash = "6AF9DB8F2E101CAC5AD39A8981D8FBC6";
+    private const string Quality2021Hash = "8241E914E4354F2B3A08F23C4E6B7C9B";
+    private const string Quality2022Hash = "278DC3B90DDE2A3E54E7477B461107AA";
+    private const string QualityAdaptiveVsyncHash = "5C2453EA881B32C0AE30DD8331C1009E";
+    private const string QualityMeshLodThresholdHash = "0EC23EFA0E85E55443F83D05D29D5788";
+
+    private const string Graphics2018Hash = "9CA22190B973098AAB17573E0886F7BE";
+    private const string Graphics2019_2Hash = "44A256B912203A46FAD0C8BCBC94F868";
+    private const string Graphics2019_3Hash = "2753497A53792ED77A7DE83342D4CF97";
+    private const string Graphics2020_1Hash = "FF5CB04E346B563985D70F7745301B2D";
+    private const string Graphics2020Hash = "C6012F70E1F99F05270B166223CC9230";
+    private const string Graphics2020_3Hash = "F50A5068BE8DCA4282DC2A76F248E869";
+    private const string Graphics2021Hash = "9B60E765E21D199E3EAEF5540018E8DA";
+    private const string Graphics2022_1Hash = "05CF5BC9B953BFF55F4DC77A2E600449";
+    private const string Graphics2022AltHash = "53B5F22312B4845018C5A7FA4251DE6B";
+    private const string Graphics2022Hash = "3B625F7E2F02835439539045922904A4";
+    private const string Graphics6000Hash = "B256A381CA4E71209D4957BC77A56694";
+    private const string Graphics6000_5Hash = "5758447F0F469274D6F866AAF461133A";
+
+    internal readonly record struct StrippedUniversalRendererDetails(
+        int RenderingMode,
+        PPtr<MonoBehaviour>[] RendererFeatures,
+        bool AccurateGbufferNormals,
+        bool IntermediateTextureMode,
+        bool Is2D);
+
+    internal readonly record struct StrippedHdrpAssetSummary(
+        int SupportedLitShaderMode,
+        string Generation,
+        PPtr<MonoBehaviour>? DefaultVolumeProfile,
+        SettingProvenance Provenance);
+
+    internal sealed record CustomSrpSummary(
+        string ClassName,
+        string Namespace,
+        string AssemblyName,
+        RenderPathKind RenderingPath,
+        IReadOnlyList<PPtr<MonoBehaviour>> RendererPointers,
+        IReadOnlyList<string> RecoveredFeatures,
+        SettingProvenance Provenance);
+
+    internal sealed record GraphicsSettingsSnapshot(
+        PPtr<MonoBehaviour>? CustomRenderPipeline,
+        SettingProvenance CustomRenderPipelineProvenance,
+        PPtr<MonoBehaviour>? CurrentGlobalSettings,
+        IReadOnlyDictionary<string, PPtr<MonoBehaviour>> SrpDefaultSettings,
+        SettingProvenance GlobalSettingsProvenance,
+        IReadOnlyList<ResolvedGraphicsTierInfo> Tiers,
+        bool HasBuiltInDeferredShader,
+        SettingProvenance BuiltInDeferredProvenance,
+        bool HasSerializedObject);
+
+    internal sealed record QualitySettingsSnapshot(
+        IReadOnlyList<ResolvedQualityLevelInfo> Levels,
+        IReadOnlyList<PPtr<MonoBehaviour>> LevelPipelinePointers,
+        int SerializedCurrentQuality,
+        IReadOnlyDictionary<string, int> PerPlatformDefaultQuality,
+        int ActiveQualityIndex,
+        string ActiveQualityName,
+        bool QualityOverrideActive,
+        bool HasSerializedObject,
+        SettingProvenance Provenance);
+
+    internal sealed record PlayerSettingsSnapshot(
+        string ActiveColorSpaceName,
+        bool HasSerializedColorSpace,
+        BuildTarget TargetPlatform,
+        bool HasSerializedGraphicsJobs,
+        bool GraphicsJobs,
+        bool HasSerializedObject,
+        SettingProvenance ColorSpaceProvenance,
+        SettingProvenance GraphicsJobsProvenance);
 
     internal readonly record struct StrippedLightweightPipelineData(
         PPtr<MonoBehaviour>[] Renderers,
@@ -164,7 +244,7 @@ internal static class PlayerRenderPipelineSettings
             reader.Position += 2 * sizeof(int) + 12; // k_AssetPreviousVersion, m_RendererType, obsolete m_RendererData
             int rendererCount = reader.ReadInt32();
             long remainingAfterCount = end - reader.Position;
-            bool validUrp10Count = rendererCount >= 0 && rendererCount <= 64 && (long)rendererCount * 12 <= remainingAfterCount;
+            bool validUrp10Count = rendererCount >= 0 && (long)rendererCount * 12 <= remainingAfterCount;
             if (!validUrp10Count)
             {
                 if (matchedByUrp14Hash)
@@ -177,7 +257,7 @@ internal static class PlayerRenderPipelineSettings
             long postListBytes = remainingAfterCount - (long)rendererCount * 12;
             if (matchedByUrp14Hash && !matchedByScript && postListBytes != urp14PostListFixedBytes)
                 throw new InvalidDataException($"Invalid UniversalRenderPipelineAsset layout in '{file.fileName}'.");
-            if (postListBytes < 24 || postListBytes > 1024)
+            if (postListBytes < 24)
             {
                 if (!preferLegacyUrp7To9 && TryReadStrippedUrp7To9PipelineBody(reader, file, bodyStart, end, out data))
                     return true;
@@ -259,14 +339,10 @@ internal static class PlayerRenderPipelineSettings
     {
         data = default;
         long bodySize = end - bodyStart;
-        if (bodySize < 44 || bodySize > 1024)
+        if (bodySize < 44)
             return false;
 
-        // 1. URP 7.2-9.x (k_AssetVersion 4..7, NO k_AssetPreviousVersion):
-        // +0: k_AssetVersion(4), +4: m_RendererType(4), +8: obsolete m_RendererData(12B),
-        // +20: m_RendererDataList count(4) + count*12B, +post: m_DefaultRendererIndex(4),
-        // m_RequireDepthTexture(4), m_RequireOpaqueTexture(4), m_OpaqueDownsampling(4),
-        // m_SupportsTerrainHoles(4), m_SupportsHDR(4), ...
+        // URP 7.2-9.x (k_AssetVersion 4..7, without k_AssetPreviousVersion).
         reader.Position = bodyStart;
         int assetVersion = reader.ReadInt32();
         int rendererType = reader.ReadInt32();
@@ -278,7 +354,7 @@ internal static class PlayerRenderPipelineSettings
                 long afterSingle = reader.Position; // bodyStart + 20
                 int listCount = reader.ReadInt32();
                 long remaining = end - reader.Position;
-                if (listCount is >= 1 and <= 64 && (long)listCount * 12 + 24 <= remaining)
+                if (listCount >= 1 && (long)listCount * 12 + 24 <= remaining)
                 {
                     var renderers = new PPtr<MonoBehaviour>[listCount];
                     bool ptrsValid = true;
@@ -413,7 +489,7 @@ internal static class PlayerRenderPipelineSettings
 
         long bodyStart = reader.Position;
         long bodySize = end - bodyStart;
-        if (bodySize < 32 || bodySize > 1024)
+        if (bodySize < 32)
             return false;
 
         int assetVersion = reader.ReadInt32();
@@ -529,7 +605,7 @@ internal static class PlayerRenderPipelineSettings
 
         long bodyStart = reader.Position;
         long bodySize = end - bodyStart;
-        if (bodySize < 12 || bodySize > 128)
+        if (bodySize < 12)
             return false;
 
         int renderShadows = reader.ReadInt32();
@@ -542,7 +618,7 @@ internal static class PlayerRenderPipelineSettings
         if (bodySize >= 28 && !matchedByHash)
         {
             int candidateIdx = reader.ReadInt32();
-            if (candidateIdx is >= -1 and <= 63)
+            if (candidateIdx >= -1)
                 rendererIndex = candidateIdx;
         }
 
@@ -578,7 +654,7 @@ internal static class PlayerRenderPipelineSettings
         }
 
         long bodySize = end - reader.Position;
-        if (bodySize < 4 || bodySize > 96)
+        if (bodySize < 4)
             return false;
 
         int w0 = reader.ReadInt32();
@@ -590,7 +666,7 @@ internal static class PlayerRenderPipelineSettings
                 if (bodySize == 8)
                 {
                     int w1 = reader.ReadInt32();
-                    if (w1 is < 0 or > 16)
+                    if (w1 < 0)
                         return false;
                 }
                 data = new StrippedLegacyLightData(w0 != 0, AdditionalLightsShadowResolutionTier: 2);
@@ -599,9 +675,9 @@ internal static class PlayerRenderPipelineSettings
             return false;
         }
 
-        // URP 10-17: +0 m_Version (1..8), +4 m_UsePipelineSettings (0/1), +8 m_AdditionalLightsShadowResolutionTier (0..2).
+        // URP 10-17: +0 m_Version (>= 1), +4 m_UsePipelineSettings (0/1), +8 m_AdditionalLightsShadowResolutionTier (0..2).
         // Fail closed if a >= 12B URP 10-17 light payload carries out-of-range fields rather than misreading m_Version as a bool.
-        if (isUrpLight && bodySize >= 12 && w0 is >= 1 and <= 8)
+        if (isUrpLight && bodySize >= 12 && w0 >= 1)
         {
             int usePipe = reader.ReadInt32();
             int tier = reader.ReadInt32();
@@ -675,7 +751,7 @@ internal static class PlayerRenderPipelineSettings
         }
         int cameraCount = reader.ReadInt32();
         long remaining = end - reader.Position;
-        if (cameraCount < 0 || cameraCount > 256 || (long)cameraCount * 12 + minPostCamerasBytes > remaining)
+        if (cameraCount < 0 || (long)cameraCount * 12 + minPostCamerasBytes > remaining)
         {
             if (matchedByLegacyHash)
                 throw new InvalidDataException($"Invalid UniversalAdditionalCameraData layout in '{file.fileName}' #{component.m_PathID}.");
@@ -685,8 +761,6 @@ internal static class PlayerRenderPipelineSettings
         long postCamerasBytes = remaining - (long)cameraCount * 12;
         if (matchedByLegacyHash && !matchedByScript && postCamerasBytes != urp14PostCamerasBytes)
             throw new InvalidDataException($"Invalid UniversalAdditionalCameraData layout in '{file.fileName}' #{component.m_PathID}.");
-        if (postCamerasBytes > 512)
-            return false;
 
         reader.Position += (long)cameraCount * 12;
         int rendererIndex = reader.ReadInt32();
@@ -718,7 +792,7 @@ internal static class PlayerRenderPipelineSettings
     {
         data = default;
         long bodySize = end - bodyStart;
-        if (bodySize < 36 || bodySize > 512)
+        if (bodySize < 36)
             return false;
 
         reader.Position = bodyStart;
@@ -728,19 +802,16 @@ internal static class PlayerRenderPipelineSettings
         if ((renderShadows is not (0 or 1)) || depthOpt is < 0 or > 2 || opaqueOpt is < 0 or > 2)
             return false;
 
-        // 1. URP 7.2-9.x (camera stacking present, NO m_VolumeFrameworkUpdateModeOption):
-        // +12: m_CameraType(0/1), +16: m_Cameras count + 12*count,
-        // +post: m_RendererIndex(4), m_VolumeLayerMask(4U), m_VolumeTrigger(12B),
-        //        m_RenderPostProcessing(4B aligned bool), m_Antialiasing(0..2), m_AntialiasingQuality(0..2), ...
+        // URP 7.2-9.x (camera stacking present, without m_VolumeFrameworkUpdateModeOption).
         if (end - reader.Position >= 2 * sizeof(int))
         {
             int camType = reader.ReadInt32();
             int camCount = reader.ReadInt32();
             long remaining = end - reader.Position;
-            if ((camType is 0 or 1) && camCount is >= 0 and <= 256 && (long)camCount * 12 + 24 <= remaining)
+            if ((camType is 0 or 1) && camCount >= 0 && (long)camCount * 12 + 24 <= remaining)
             {
                 long postBytes = remaining - (long)camCount * 12;
-                if (postBytes is >= 24 and <= 88)
+                if (postBytes >= 24)
                 {
                     bool ptrsValid = true;
                     for (int i = 0; i < camCount; i++)
@@ -766,7 +837,7 @@ internal static class PlayerRenderPipelineSettings
                             int aaQ = reader.ReadInt32();
                             aaValid = aa is >= 0 and <= 2 && aaQ is >= 0 and <= 2;
                         }
-                        if (rendererIdx is >= -1 and <= 63
+                        if (rendererIdx >= -1
                             && IsValidExternalFileId(file, volTrigger.m_FileID)
                             && (postProc is 0 or 1)
                             && aaValid)
@@ -779,9 +850,7 @@ internal static class PlayerRenderPipelineSettings
             }
         }
 
-        // 2. URP 7.0-7.1 (pre-camera-stacking: NO m_CameraType, NO m_Cameras, NO m_VolumeFrameworkUpdateModeOption):
-        // +12: m_RendererIndex(4), +16: m_VolumeLayerMask(4U), +20: m_VolumeTrigger(12B),
-        // +32: m_RenderPostProcessing(4B), +36: m_Antialiasing(0..2), +40: m_AntialiasingQuality(0..2), ...
+        // URP 7.0-7.1 (pre-camera-stacking).
         reader.Position = bodyStart + 12;
         if (end - reader.Position >= 24)
         {
@@ -796,7 +865,7 @@ internal static class PlayerRenderPipelineSettings
                 int aaQ = reader.ReadInt32();
                 aaValid = aa is >= 0 and <= 2 && aaQ is >= 0 and <= 2;
             }
-            if (rendererIdx is >= -1 and <= 63
+            if (rendererIdx >= -1
                 && IsValidExternalFileId(file, volTrigger.m_FileID)
                 && (postProc is 0 or 1)
                 && aaValid)
@@ -814,11 +883,27 @@ internal static class PlayerRenderPipelineSettings
         MonoScript? script,
         out StrippedUniversalRendererData data)
     {
+        if (TryReadStrippedUniversalRendererDetails(rendererAsset, script, out var details))
+        {
+            data = new StrippedUniversalRendererData(details.RenderingMode, details.RendererFeatures);
+            return true;
+        }
         data = default;
+        return false;
+    }
+
+    internal static bool TryReadStrippedUniversalRendererDetails(
+        MonoBehaviour rendererAsset,
+        MonoScript? script,
+        out StrippedUniversalRendererDetails data)
+    {
+        data = default;
+        bool is2D = script is { m_ClassName: "Renderer2DData" }
+            && (script.m_Namespace is UniversalNamespace or "UnityEngine.Experimental.Rendering.Universal" or LwrpNamespace or LegacyLwrpNamespace);
         bool isUrpRenderer = script is { m_Namespace: UniversalNamespace, m_ClassName: "UniversalRendererData" or "ForwardRendererData" };
         bool isLwrpRenderer = script is { m_ClassName: "ForwardRendererData" or "LightweightForwardRendererData" }
             && IsLwrpNamespace(script.m_Namespace);
-        if (!isUrpRenderer && !isLwrpRenderer)
+        if (!isUrpRenderer && !isLwrpRenderer && !is2D)
             return false;
 
         if (!TryGetObjectInfo(rendererAsset, out var file, out var info))
@@ -841,12 +926,9 @@ internal static class PlayerRenderPipelineSettings
         if (bodySize < 4)
             return false;
 
-        // m_RendererFeatures (count + count*12B PPtr) is immediately followed by m_RendererFeatureMap (same count + count*8B int64)
-        // in URP 7.2-17. LWRP 6.x & URP 7.0 ForwardRendererData serialized m_RendererFeatures without m_RendererFeatureMap.
-        // Prefix before m_RendererFeatures: 0B (LWRP/URP 7-12), 12B (URP 14 debugShaders), or 24B (URP 17 debugShaders + probeVolumeResources).
         int majorVersion = file.version is { Length: > 0 } v ? v[0] : 0;
-        int[] candidatePrefixes = isLwrpRenderer || script!.m_ClassName == "ForwardRendererData"
-            ? [0]
+        int[] candidatePrefixes = isLwrpRenderer || is2D || script!.m_ClassName == "ForwardRendererData"
+            ? [0, 12, 24]
             : majorVersion >= 6000
                 ? [24, 12, 0]
                 : majorVersion >= 2022
@@ -854,36 +936,46 @@ internal static class PlayerRenderPipelineSettings
                     : [0, 12, 24];
 
         PPtr<MonoBehaviour>[]? features = null;
+        PPtr<MonoBehaviour>[]? emptyMappedFallback = null;
         foreach (int prefix in candidatePrefixes)
         {
             if (TryReadRendererFeaturesAt(reader, file, bodyStart + prefix, end, out var parsedFeatures))
             {
-                features = parsedFeatures;
-                break;
+                if (parsedFeatures.Length > 0)
+                {
+                    features = parsedFeatures;
+                    break;
+                }
+                emptyMappedFallback ??= parsedFeatures;
             }
         }
-        if (features == null && (isLwrpRenderer || script!.m_ClassName == "ForwardRendererData"))
+        if (features == null && (isLwrpRenderer || is2D || script!.m_ClassName == "ForwardRendererData")
+            && TryReadUnmappedRendererFeaturesAt(reader, file, bodyStart, end, out var unmappedFeatures)
+            && unmappedFeatures is { Length: > 0 })
         {
-            TryReadUnmappedRendererFeaturesAt(reader, file, bodyStart, end, out features);
+            features = unmappedFeatures;
         }
-        features ??= [];
+        features ??= emptyMappedFallback ?? [];
 
         int renderingMode = 0;
+        bool accurateGbufferNormals = false;
+        bool intermediateTextureMode = false;
         if (script!.m_ClassName == "UniversalRendererData")
         {
-            // m_RenderingMode sits in the fixed tail: 20B from end in v2 (URP 14), 28B or 32B from end in v3 (URP 17).
             int[] tailOffsets = majorVersion >= 6000 ? [28, 32, 20] : [20, 28, 32];
             foreach (int tailOffset in tailOffsets)
             {
-                if (TryReadRenderingModeAtTail(reader, bodyStart, end, tailOffset, out int mode))
+                if (TryReadRenderingModeAtTail(reader, bodyStart, end, tailOffset, out int mode, out bool agn, out bool itm))
                 {
                     renderingMode = mode;
+                    accurateGbufferNormals = agn;
+                    intermediateTextureMode = itm;
                     break;
                 }
             }
         }
 
-        data = new StrippedUniversalRendererData(renderingMode, features);
+        data = new StrippedUniversalRendererDetails(renderingMode, features, accurateGbufferNormals, intermediateTextureMode, is2D);
         return true;
     }
 
@@ -900,7 +992,7 @@ internal static class PlayerRenderPipelineSettings
 
         reader.Position = listOffset;
         int featCount = reader.ReadInt32();
-        if (featCount < 0 || featCount > 128 || (long)featCount * 12 > end - reader.Position)
+        if (featCount < 0 || (long)featCount * 12 > end - reader.Position)
             return false;
 
         var parsed = new PPtr<MonoBehaviour>[featCount];
@@ -941,7 +1033,7 @@ internal static class PlayerRenderPipelineSettings
         }
 
         long bodySize = end - reader.Position;
-        if (bodySize < 24 || bodySize > 128)
+        if (bodySize < 24)
             return false;
 
         // First 24B are identical across URP 14 (48B) and URP 17 (24B):
@@ -1000,7 +1092,7 @@ internal static class PlayerRenderPipelineSettings
 
         long bodyStart = reader.Position;
         long bodySize = end - bodyStart;
-        if (bodySize < 32 || bodySize > 128)
+        if (bodySize < 32)
             return false;
 
         byte activeByte = reader.ReadByte();
@@ -1137,13 +1229,14 @@ internal static class PlayerRenderPipelineSettings
         }
 
         int asmLen = BitConverter.ToInt32(buffer, afterNs);
-        if (asmLen < 0 || asmLen > 256)
+        if (asmLen < 0)
         {
             reader.Position = startPos;
             return false;
         }
 
-        int dataOffset = afterNs + sizeof(int) + ((asmLen + 3) & ~3);
+        long alignedAsmLen = ((long)asmLen + 3L) & ~3L;
+        long dataOffset = afterNs + sizeof(int) + alignedAsmLen;
         if (dataOffset > buffer.Length)
         {
             reader.Position = startPos;
@@ -1188,7 +1281,7 @@ internal static class PlayerRenderPipelineSettings
         // Locate AdditionalLightsShadowResolutionTierLow/Medium/High (3 ascending power-of-2 resolutions in [128..4096]),
         // immediately followed by m_ReflectionProbeBlending, m_ReflectionProbeBoxProjection, and (URP 17.2+) m_ReflectionProbeAtlas.
         long scanStart = postListStart + 40;
-        long scanEnd = Math.Min(end - 20, postListStart + 160);
+        long scanEnd = end - 20;
         for (long pos = scanStart; pos <= scanEnd; pos += 4)
         {
             reader.Position = pos;
@@ -1256,7 +1349,7 @@ internal static class PlayerRenderPipelineSettings
 
         reader.Position = listOffset;
         int featCount = reader.ReadInt32();
-        if (featCount < 0 || featCount > 128)
+        if (featCount < 0)
             return false;
         long bytesNeeded = (long)featCount * 12 + sizeof(int) + (long)featCount * 8;
         if (bytesNeeded > end - reader.Position)
@@ -1284,9 +1377,13 @@ internal static class PlayerRenderPipelineSettings
         long bodyStart,
         long end,
         int bytesFromEnd,
-        out int renderingMode)
+        out int renderingMode,
+        out bool accurateGbufferNormals,
+        out bool intermediateTextureMode)
     {
         renderingMode = 0;
+        accurateGbufferNormals = false;
+        intermediateTextureMode = false;
         long modePos = end - bytesFromEnd;
         // Require m_DefaultStencilState (24B) + m_ShadowTransparentReceive (4B) before m_RenderingMode,
         // and m_RenderingMode + m_DepthPrimingMode + m_CopyDepthMode + m_AccurateGbufferNormals + m_IntermediateTextureMode (20B).
@@ -1305,7 +1402,7 @@ internal static class PlayerRenderPipelineSettings
         int mode = reader.ReadInt32();
         int depthPriming = reader.ReadInt32();
         int copyDepth = reader.ReadInt32();
-        int accurateGbufferNormals = reader.ReadInt32();
+        int accurateNormals = reader.ReadInt32();
         int intermediateTexMode = reader.ReadInt32();
 
         if ((overrideStencil is not (0 or 1))
@@ -1315,16 +1412,18 @@ internal static class PlayerRenderPipelineSettings
             || (failOp is < 0 or > 7)
             || (zFailOp is < 0 or > 7)
             || (shadowTransparentReceive is not (0 or 1))
-            || (mode is < 0 or > 2)
+            || (mode is < 0 or > 3)
             || (depthPriming is < 0 or > 2)
             || (copyDepth is < 0 or > 2)
-            || (accurateGbufferNormals is not (0 or 1))
+            || (accurateNormals is not (0 or 1))
             || (intermediateTexMode is not (0 or 1)))
         {
             return false;
         }
 
         renderingMode = mode;
+        accurateGbufferNormals = accurateNormals != 0;
+        intermediateTextureMode = intermediateTexMode != 0;
         return true;
     }
 
@@ -1401,16 +1500,48 @@ internal static class PlayerRenderPipelineSettings
             ? new(id, pathId, file) : throw new InvalidDataException($"Invalid pipeline object reference in '{file.fileName}'.");
 
     // A null PPtr is Unity's built-in pipeline. A missing schema cannot identify a pipeline.
-    internal static PPtr<MonoBehaviour>? ReadActivePipeline(SerializedFile file, TypeTreeStore typeTrees)
+    internal static PPtr<MonoBehaviour>? ReadActivePipeline(
+        SerializedFile file,
+        TypeTreeStore typeTrees,
+        BuildTarget? targetOverride = null,
+        int? qualityLevelOverride = null)
     {
         if (file.version[0] == 0) return null;
         if (file.version[0] < 2017 || (file.version[0] == 2017 && file.version[1] < 1))
             return new(0, 0, file);
         if (!file.m_Objects.Any(i => i.classID == (int)ClassIDType.QualitySettings))
             return ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees);
-        var quality = ReadSettings(file, ClassIDType.QualitySettings, typeTrees);
+
+        var qualitySnapshot = ReadQualitySettingsSnapshot(file, typeTrees, targetOverride, qualityLevelOverride);
+        if (!qualitySnapshot.HasSerializedObject)
+            return ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees);
+        if (qualitySnapshot.Provenance == SettingProvenance.Default)
+            return null;
+
+        if (qualitySnapshot.LevelPipelinePointers.Count == 0)
+        {
+            var qInfo = file.m_Objects.SingleOrDefault(static i => i.classID == (int)ClassIDType.QualitySettings);
+            string qHash = Convert.ToHexString(qInfo?.serializedType?.m_OldTypeHash ?? []);
+            if (qHash is Quality2018_2Hash or Quality2018_4Hash or Quality2019_2Hash)
+                return ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees);
+            throw new InvalidDataException("Invalid current quality level in the player settings.");
+        }
+
+        BuildTarget effectiveTarget = targetOverride ?? file.m_TargetPlatform;
+        bool hasExplicitOverride = qualityLevelOverride.HasValue
+            && (uint)qualityLevelOverride.Value < (uint)qualitySnapshot.LevelPipelinePointers.Count;
+        bool hasPlatformDefault = qualitySnapshot.PerPlatformDefaultQuality.Count > 0
+            && TryResolvePlatformQualityIndex(qualitySnapshot.PerPlatformDefaultQuality, effectiveTarget, out int platformIdx)
+            && (uint)platformIdx < (uint)qualitySnapshot.LevelPipelinePointers.Count;
+        if (!hasExplicitOverride && !hasPlatformDefault
+            && (uint)qualitySnapshot.SerializedCurrentQuality >= (uint)qualitySnapshot.LevelPipelinePointers.Count)
+        {
+            throw new InvalidDataException("Invalid current quality level in the player settings.");
+        }
+
+        var activeQualityPtr = qualitySnapshot.LevelPipelinePointers[qualitySnapshot.ActiveQualityIndex];
         // A null quality override selects GraphicsSettings.defaultRenderPipeline in Unity.
-        return quality is { IsNull: true } ? ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees) : quality;
+        return activeQualityPtr.IsNull ? ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees) : activeQualityPtr;
     }
 
     internal static PPtr<MonoBehaviour>? ReadGlobalSettings(SerializedFile file, TypeTreeStore typeTrees, string pipelineType) =>
@@ -1606,5 +1737,1432 @@ internal static class PlayerRenderPipelineSettings
             if (bytes < 0 || bytes > reader.byteStart + reader.byteSize - reader.Position)
                 throw new InvalidDataException($"Invalid {kind} layout in '{file.fileName}'.");
         }
+    }
+
+    internal static PlayerSettingsSnapshot ReadPlayerSettingsSnapshot(SerializedFile player)
+    {
+        var fallbackPlatform = player.m_TargetPlatform;
+        var info = player.m_Objects.FirstOrDefault(static i => i.classID == (int)ClassIDType.PlayerSettings);
+        if (info == null || player.reader == null)
+        {
+            return new PlayerSettingsSnapshot(
+                ActiveColorSpaceName: "Unknown",
+                HasSerializedColorSpace: false,
+                TargetPlatform: fallbackPlatform,
+                HasSerializedGraphicsJobs: false,
+                GraphicsJobs: false,
+                HasSerializedObject: false,
+                ColorSpaceProvenance: SettingProvenance.Default,
+                GraphicsJobsProvenance: SettingProvenance.Default);
+        }
+
+        using var stream = player.reader.Clone();
+        var reader = new ObjectReader(stream, player, info);
+        if (AssetsManager.CreateObjectFromReader(reader) is not PlayerSettings settings)
+        {
+            return new PlayerSettingsSnapshot(
+                ActiveColorSpaceName: "Unknown",
+                HasSerializedColorSpace: false,
+                TargetPlatform: fallbackPlatform,
+                HasSerializedGraphicsJobs: false,
+                GraphicsJobs: false,
+                HasSerializedObject: false,
+                ColorSpaceProvenance: SettingProvenance.Default,
+                GraphicsJobsProvenance: SettingProvenance.Default);
+        }
+
+        return new PlayerSettingsSnapshot(
+            ActiveColorSpaceName: settings.ActiveColorSpaceName,
+            HasSerializedColorSpace: settings.HasSerializedColorSpace,
+            TargetPlatform: settings.TargetPlatform != BuildTarget.NoTarget && settings.TargetPlatform != BuildTarget.UnknownPlatform
+                ? settings.TargetPlatform
+                : fallbackPlatform,
+            HasSerializedGraphicsJobs: settings.HasSerializedGraphicsJobs,
+            GraphicsJobs: settings.m_GraphicsJobs,
+            HasSerializedObject: true,
+            ColorSpaceProvenance: settings.HasSerializedColorSpace ? SettingProvenance.SerializedProven : SettingProvenance.Default,
+            GraphicsJobsProvenance: settings.HasSerializedGraphicsJobs ? SettingProvenance.SerializedProven : SettingProvenance.Default);
+    }
+
+    internal static GraphicsSettingsSnapshot ReadGraphicsSettingsSnapshot(
+        SerializedFile player,
+        TypeTreeStore? store,
+        BuildTarget? targetOverride = null)
+    {
+        var emptySrp = new Dictionary<string, PPtr<MonoBehaviour>>(StringComparer.Ordinal);
+        var info = player.m_Objects.SingleOrDefault(static i => i.classID == (int)ClassIDType.GraphicsSettings);
+        if (info == null || player.reader == null)
+        {
+            return new GraphicsSettingsSnapshot(
+                CustomRenderPipeline: null,
+                CustomRenderPipelineProvenance: SettingProvenance.Default,
+                CurrentGlobalSettings: null,
+                SrpDefaultSettings: emptySrp,
+                GlobalSettingsProvenance: SettingProvenance.Default,
+                Tiers: Array.Empty<ResolvedGraphicsTierInfo>(),
+                HasBuiltInDeferredShader: false,
+                BuiltInDeferredProvenance: SettingProvenance.Default,
+                HasSerializedObject: false);
+        }
+
+        using var stream = player.reader.Clone();
+        var reader = new ObjectReader(stream, player, info);
+        reader.Reset();
+        var tree = store != null
+            ? store.GetExactTypeTree(info.serializedType, reader.version, reader.buildType)
+            : info.serializedType?.m_Type;
+
+        if (tree is { m_Nodes.Count: > 0 })
+        {
+            var fields = TypeTreeHelper.ReadType(tree, reader);
+            if (reader.Position != reader.byteStart + reader.byteSize)
+                throw new InvalidDataException($"The GraphicsSettings schema does not match the object in '{player.fileName}'.");
+
+            PPtr<MonoBehaviour>? customPipeline = null;
+            SettingProvenance customProvenance = SettingProvenance.Default;
+            if (fields.Contains("m_CustomRenderPipeline"))
+            {
+                customPipeline = Pointer(fields["m_CustomRenderPipeline"], player);
+                customProvenance = SettingProvenance.SerializedProven;
+            }
+
+            PPtr<MonoBehaviour>? currentGlobal = null;
+            SettingProvenance globalProvenance = SettingProvenance.Default;
+            if (fields.Contains("m_CurrentRenderPipelineGlobalSettings"))
+            {
+                currentGlobal = Pointer(fields["m_CurrentRenderPipelineGlobalSettings"], player);
+                globalProvenance = SettingProvenance.SerializedProven;
+            }
+
+            var srpDefaults = new Dictionary<string, PPtr<MonoBehaviour>>(StringComparer.Ordinal);
+            if (fields.Contains("m_SRPDefaultSettings") && fields["m_SRPDefaultSettings"] is IList srpList)
+            {
+                globalProvenance = SettingProvenance.SerializedProven;
+                for (int i = 0; i < srpList.Count; i++)
+                {
+                    if (srpList[i] is KeyValuePair<object, object> kv && kv.Key is string keyStr)
+                    {
+                        srpDefaults[keyStr] = Pointer(kv.Value, player);
+                    }
+                    else if (srpList[i] is IDictionary pairDict
+                        && pairDict.Contains("first") && pairDict["first"] is string firstStr
+                        && pairDict.Contains("second"))
+                    {
+                        srpDefaults[firstStr] = Pointer(pairDict["second"], player);
+                    }
+                }
+            }
+
+            bool hasDeferred = false;
+            SettingProvenance deferredProvenance = SettingProvenance.Default;
+            if (TryReadBuiltinShaderEnabled(fields, "m_Deferred", player, out bool defEnabled))
+            {
+                hasDeferred |= defEnabled;
+                deferredProvenance = SettingProvenance.SerializedProven;
+            }
+            if (TryReadBuiltinShaderEnabled(fields, "m_DeferredReflections", player, out bool defRefEnabled))
+            {
+                hasDeferred |= defRefEnabled;
+                deferredProvenance = SettingProvenance.SerializedProven;
+            }
+
+            var tiers = ReadGraphicsTiersFromFields(fields, targetOverride ?? player.m_TargetPlatform);
+
+            return new GraphicsSettingsSnapshot(
+                CustomRenderPipeline: customPipeline,
+                CustomRenderPipelineProvenance: customProvenance,
+                CurrentGlobalSettings: currentGlobal,
+                SrpDefaultSettings: srpDefaults,
+                GlobalSettingsProvenance: globalProvenance,
+                Tiers: tiers,
+                HasBuiltInDeferredShader: hasDeferred,
+                BuiltInDeferredProvenance: deferredProvenance,
+                HasSerializedObject: true);
+        }
+
+        string hash = Convert.ToHexString(info.serializedType?.m_OldTypeHash ?? []);
+        if (hash is not (Graphics2018Hash or Graphics2019_2Hash or Graphics2019_3Hash or Graphics2020_1Hash or Graphics2020Hash
+            or Graphics2020_3Hash or Graphics2021Hash or Graphics2022_1Hash or Graphics2022Hash or Graphics2022AltHash
+            or Graphics6000Hash or Graphics6000_5Hash))
+        {
+            return new GraphicsSettingsSnapshot(
+                CustomRenderPipeline: null,
+                CustomRenderPipelineProvenance: SettingProvenance.Default,
+                CurrentGlobalSettings: null,
+                SrpDefaultSettings: emptySrp,
+                GlobalSettingsProvenance: SettingProvenance.Default,
+                Tiers: Array.Empty<ResolvedGraphicsTierInfo>(),
+                HasBuiltInDeferredShader: false,
+                BuiltInDeferredProvenance: SettingProvenance.Default,
+                HasSerializedObject: true);
+        }
+
+        long end = reader.byteStart + reader.byteSize;
+        bool isPreVideoMode = hash is Graphics2018Hash or Graphics2019_2Hash or Graphics2019_3Hash;
+        int builtinShaderCount = isPreVideoMode || hash is Graphics2020_1Hash or Graphics2020Hash or Graphics2020_3Hash or Graphics2021Hash or Graphics2022_1Hash ? 8 : 7;
+
+        bool hasBuiltInDeferred = false;
+        SettingProvenance builtInDeferredProvenance = SettingProvenance.Default;
+        if (end - reader.Position >= 32)
+        {
+            int defMode = reader.ReadInt32();
+            var defPtr = new PPtr<MonoBehaviour>(reader);
+            int defRefMode = reader.ReadInt32();
+            var defRefPtr = new PPtr<MonoBehaviour>(reader);
+            if ((defMode is >= 0 and <= 2) && (defRefMode is >= 0 and <= 2)
+                && IsValidExternalFileId(player, defPtr.m_FileID) && IsValidExternalFileId(player, defRefPtr.m_FileID))
+            {
+                hasBuiltInDeferred = (defMode == 1 || (defMode == 2 && !defPtr.IsNull))
+                    || (defRefMode == 1 || (defRefMode == 2 && !defRefPtr.IsNull));
+                builtInDeferredProvenance = SettingProvenance.SerializedProven;
+            }
+            SkipGraphicsBytes(reader, end, (long)(builtinShaderCount - 2) * 16 + (isPreVideoMode ? 0 : sizeof(int)), player.fileName);
+        }
+        else
+        {
+            SkipGraphicsBytes(reader, end, (long)builtinShaderCount * 16 + (isPreVideoMode ? 0 : sizeof(int)), player.fileName);
+        }
+
+        SkipGraphicsArray(reader, end, 12, player.fileName);
+        SkipGraphicsArray(reader, end, 12, player.fileName);
+        if (!isPreVideoMode && hash is not (Graphics2020_1Hash or Graphics2020Hash or Graphics2020_3Hash))
+            SkipGraphicsBytes(reader, end, sizeof(int), player.fileName);
+        if (hash == Graphics6000_5Hash)
+        {
+            SkipGraphicsBytes(reader, end, 16, player.fileName);
+            SkipGraphicsArray(reader, end, 1, player.fileName);
+            reader.AlignStream();
+            SkipGraphicsBytes(reader, end, 16, player.fileName);
+            SkipGraphicsArray(reader, end, 1, player.fileName);
+            reader.AlignStream();
+        }
+        SkipGraphicsBytes(reader, end, 12, player.fileName);
+        var pipelinePtr = ReadGraphicsPointer(reader, end, player.fileName);
+        if (!IsValidExternalFileId(player, pipelinePtr.m_FileID))
+            throw new InvalidDataException($"Invalid GraphicsSettings pipeline reference in '{player.fileName}'.");
+
+        PPtr<MonoBehaviour>? globalPtr = null;
+        var srpMap = new Dictionary<string, PPtr<MonoBehaviour>>(StringComparer.Ordinal);
+        SettingProvenance globalProv = SettingProvenance.Default;
+
+        if (hash is Graphics2021Hash or Graphics2022_1Hash or Graphics2022Hash or Graphics6000Hash or Graphics6000_5Hash)
+        {
+            SkipGraphicsBytes(reader, end, 16 + 3 * 16, player.fileName);
+            int platforms = ReadGraphicsCount(reader, end, 4 * sizeof(int), player.fileName);
+            for (int i = 0; i < platforms; i++)
+            {
+                SkipGraphicsBytes(reader, end, sizeof(int), player.fileName);
+                for (int tier = 0; tier < 3; tier++)
+                    SkipGraphicsArray(reader, end, sizeof(uint), player.fileName);
+            }
+
+            if (hash is Graphics6000Hash or Graphics6000_5Hash)
+            {
+                SkipGraphicsBytes(reader, end, 8, player.fileName);
+                var current = ReadGraphicsPointer(reader, end, player.fileName);
+                if (IsValidExternalFileId(player, current.m_FileID))
+                {
+                    globalPtr = current;
+                    globalProv = SettingProvenance.SerializedProven;
+                }
+            }
+            else
+            {
+                SkipGraphicsBytes(reader, end, 12, player.fileName);
+                int count = ReadGraphicsCount(reader, end, sizeof(int) + 12, player.fileName);
+                globalProv = SettingProvenance.SerializedProven;
+                for (int i = 0; i < count; i++)
+                {
+                    int byteCount = ReadGraphicsCount(reader, end, 1, player.fileName);
+                    string name = System.Text.Encoding.UTF8.GetString(reader.ReadBytes(byteCount));
+                    reader.AlignStream();
+                    var value = ReadGraphicsPointer(reader, end, player.fileName);
+                    if (IsValidExternalFileId(player, value.m_FileID))
+                        srpMap[name] = value;
+                }
+            }
+        }
+
+        return new GraphicsSettingsSnapshot(
+            CustomRenderPipeline: pipelinePtr,
+            CustomRenderPipelineProvenance: SettingProvenance.SerializedProven,
+            CurrentGlobalSettings: globalPtr,
+            SrpDefaultSettings: srpMap,
+            GlobalSettingsProvenance: globalProv,
+            Tiers: Array.Empty<ResolvedGraphicsTierInfo>(),
+            HasBuiltInDeferredShader: hasBuiltInDeferred,
+            BuiltInDeferredProvenance: builtInDeferredProvenance,
+            HasSerializedObject: true);
+    }
+
+    internal static QualitySettingsSnapshot ReadQualitySettingsSnapshot(
+        SerializedFile player,
+        TypeTreeStore? store,
+        BuildTarget? targetOverride = null,
+        int? qualityLevelOverride = null)
+    {
+        var emptyPlatformMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var info = player.m_Objects.SingleOrDefault(static i => i.classID == (int)ClassIDType.QualitySettings);
+        if (info == null || player.reader == null)
+        {
+            return new QualitySettingsSnapshot(
+                Levels: Array.Empty<ResolvedQualityLevelInfo>(),
+                LevelPipelinePointers: Array.Empty<PPtr<MonoBehaviour>>(),
+                SerializedCurrentQuality: 0,
+                PerPlatformDefaultQuality: emptyPlatformMap,
+                ActiveQualityIndex: 0,
+                ActiveQualityName: string.Empty,
+                QualityOverrideActive: false,
+                HasSerializedObject: false,
+                Provenance: SettingProvenance.Default);
+        }
+
+        BuildTarget effectiveTarget = targetOverride ?? player.m_TargetPlatform;
+        using var stream = player.reader.Clone();
+        var reader = new ObjectReader(stream, player, info);
+        reader.Reset();
+        var tree = store != null
+            ? store.GetExactTypeTree(info.serializedType, reader.version, reader.buildType)
+            : info.serializedType?.m_Type;
+
+        if (tree is { m_Nodes.Count: > 0 })
+        {
+            var fields = TypeTreeHelper.ReadType(tree, reader);
+            if (reader.Position != reader.byteStart + reader.byteSize)
+                throw new InvalidDataException($"The QualitySettings schema does not match the object in '{player.fileName}'.");
+
+            int serializedCurrent = fields.Contains("m_CurrentQuality") && fields["m_CurrentQuality"] is int cq ? cq : 0;
+            var levels = new List<ResolvedQualityLevelInfo>();
+            var pointers = new List<PPtr<MonoBehaviour>>();
+
+            if (fields.Contains("m_QualitySettings") && fields["m_QualitySettings"] is IList rawLevels)
+            {
+                for (int i = 0; i < rawLevels.Count; i++)
+                {
+                    if (rawLevels[i] is not IDictionary level) continue;
+                    string name = level.Contains("name") && level["name"] is string n ? n : string.Empty;
+                    var pipelinePtr = level.Contains("customRenderPipeline")
+                        ? Pointer(level["customRenderPipeline"], player)
+                        : new PPtr<MonoBehaviour>(0, 0, player);
+                    pointers.Add(pipelinePtr);
+                    levels.Add(new ResolvedQualityLevelInfo(
+                        Index: levels.Count,
+                        Name: name,
+                        HasCustomRenderPipeline: !pipelinePtr.IsNull,
+                        CustomRenderPipelineName: null,
+                        PixelLightCount: ReadDictInt(level, "pixelLightCount"),
+                        Shadows: ReadDictInt(level, "shadows"),
+                        ShadowResolution: ReadDictInt(level, "shadowResolution"),
+                        ShadowCascades: ReadDictInt(level, "shadowCascades"),
+                        ShadowDistance: ReadDictFloat(level, "shadowDistance"),
+                        AntiAliasing: ReadDictInt(level, "antiAliasing"),
+                        LodBias: ReadDictFloat(level, "lodBias"),
+                        MaximumLodLevel: ReadDictInt(level, "maximumLODLevel"),
+                        Provenance: SettingProvenance.SerializedProven));
+                }
+            }
+
+            var perPlatform = ReadPerPlatformDefaultQualityFromFields(fields);
+            int activeIdx = ResolveActiveQualityIndex(levels.Count, serializedCurrent, perPlatform, effectiveTarget, qualityLevelOverride);
+            string activeName = activeIdx >= 0 && activeIdx < levels.Count ? levels[activeIdx].Name : string.Empty;
+            bool overrideActive = activeIdx >= 0 && activeIdx < pointers.Count && !pointers[activeIdx].IsNull;
+
+            return new QualitySettingsSnapshot(
+                Levels: levels,
+                LevelPipelinePointers: pointers,
+                SerializedCurrentQuality: serializedCurrent,
+                PerPlatformDefaultQuality: perPlatform,
+                ActiveQualityIndex: activeIdx,
+                ActiveQualityName: activeName,
+                QualityOverrideActive: overrideActive,
+                HasSerializedObject: true,
+                Provenance: SettingProvenance.SerializedProven);
+        }
+
+        string hash = Convert.ToHexString(info.serializedType?.m_OldTypeHash ?? []);
+        if (hash is Quality2018_2Hash or Quality2018_4Hash or Quality2019_2Hash)
+        {
+            return new QualitySettingsSnapshot(
+                Levels: Array.Empty<ResolvedQualityLevelInfo>(),
+                LevelPipelinePointers: Array.Empty<PPtr<MonoBehaviour>>(),
+                SerializedCurrentQuality: 0,
+                PerPlatformDefaultQuality: emptyPlatformMap,
+                ActiveQualityIndex: 0,
+                ActiveQualityName: string.Empty,
+                QualityOverrideActive: false,
+                HasSerializedObject: true,
+                Provenance: SettingProvenance.SerializedProven);
+        }
+
+        bool hasMeshLodThreshold = hash == QualityMeshLodThresholdHash;
+        bool hasAdaptiveVsync = hasMeshLodThreshold || hash == QualityAdaptiveVsyncHash;
+        if (!hasAdaptiveVsync && hash is not (Quality2020Hash or Quality2021Hash or Quality2022Hash))
+        {
+            return new QualitySettingsSnapshot(
+                Levels: Array.Empty<ResolvedQualityLevelInfo>(),
+                LevelPipelinePointers: Array.Empty<PPtr<MonoBehaviour>>(),
+                SerializedCurrentQuality: 0,
+                PerPlatformDefaultQuality: emptyPlatformMap,
+                ActiveQualityIndex: 0,
+                ActiveQualityName: string.Empty,
+                QualityOverrideActive: false,
+                HasSerializedObject: true,
+                Provenance: SettingProvenance.Default);
+        }
+
+        long qEnd = reader.byteStart + reader.byteSize;
+        SkipGraphicsBytes(reader, qEnd, 0, player.fileName);
+        if (qEnd - reader.Position < 2 * sizeof(int))
+            throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+
+        int selected = reader.ReadInt32();
+        int count = reader.ReadInt32();
+        if (count < 0)
+            throw new InvalidDataException($"Invalid quality level count in '{player.fileName}'.");
+
+        var strippedLevels = new List<ResolvedQualityLevelInfo>(count);
+        var strippedPointers = new List<PPtr<MonoBehaviour>>(count);
+
+        for (int i = 0; i < count; i++)
+        {
+            int nameLen = ReadGraphicsCount(reader, qEnd, 1, player.fileName);
+            string name = System.Text.Encoding.UTF8.GetString(reader.ReadBytes(nameLen));
+            reader.AlignStream();
+
+            int pixelLightCount;
+            int shadows;
+            int shadowResolution;
+            int shadowCascades;
+            float shadowDistance;
+            int antiAliasing;
+            float lodBias;
+            int maxLodLevel;
+            PPtr<MonoBehaviour> ptr;
+
+            if (hash is Quality2020Hash or Quality2021Hash)
+            {
+                if (qEnd - reader.Position < 16 * sizeof(int) + 4)
+                    throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                pixelLightCount = reader.ReadInt32();
+                shadows = reader.ReadInt32();
+                shadowResolution = reader.ReadInt32();
+                _ = reader.ReadInt32(); // shadowProjection
+                shadowCascades = reader.ReadInt32();
+                shadowDistance = reader.ReadSingle();
+                SkipGraphicsBytes(reader, qEnd, 8 * sizeof(int), player.fileName); // nearPlane..textureQuality
+                _ = reader.ReadInt32(); // anisotropicTextures
+                antiAliasing = reader.ReadInt32();
+                SkipGraphicsBytes(reader, qEnd, 4, player.fileName);
+                if (hash == Quality2021Hash)
+                    SkipGraphicsBytes(reader, qEnd, sizeof(int), player.fileName);
+                if (qEnd - reader.Position < 3 * sizeof(int) + 2)
+                    throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                _ = reader.ReadInt32(); // vSyncCount
+                lodBias = reader.ReadSingle();
+                maxLodLevel = reader.ReadInt32();
+                SkipGraphicsBytes(reader, qEnd, 2, player.fileName);
+                reader.AlignStream();
+                SkipGraphicsBytes(reader, qEnd, 7 * sizeof(int) + 1, player.fileName);
+                reader.AlignStream();
+                SkipGraphicsBytes(reader, qEnd, sizeof(float), player.fileName);
+                ptr = ReadGraphicsPointer(reader, qEnd, player.fileName);
+            }
+            else
+            {
+                if (qEnd - reader.Position < 14 * sizeof(int))
+                    throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                pixelLightCount = reader.ReadInt32();
+                shadows = reader.ReadInt32();
+                shadowResolution = reader.ReadInt32();
+                _ = reader.ReadInt32(); // shadowProjection
+                shadowCascades = reader.ReadInt32();
+                shadowDistance = reader.ReadSingle();
+                SkipGraphicsBytes(reader, qEnd, 8 * sizeof(int), player.fileName); // nearPlane..globalTextureMipmapLimit
+                SkipGraphicsArray(reader, qEnd, 2 * sizeof(int), player.fileName); // textureMipmapLimitSettings
+                if (qEnd - reader.Position < 2 * sizeof(int) + 5 + (hasAdaptiveVsync ? 1 : 0))
+                    throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                _ = reader.ReadInt32(); // anisotropicTextures
+                antiAliasing = reader.ReadInt32();
+                SkipGraphicsBytes(reader, qEnd, 5 + (hasAdaptiveVsync ? 1 : 0), player.fileName);
+                reader.AlignStream();
+                SkipGraphicsBytes(reader, qEnd, (2 + (hasAdaptiveVsync ? 2 : 0)) * sizeof(int), player.fileName);
+                if (qEnd - reader.Position < sizeof(float) + (hasMeshLodThreshold ? sizeof(float) : 0) + sizeof(int) + 3)
+                    throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                lodBias = reader.ReadSingle();
+                if (hasMeshLodThreshold)
+                    SkipGraphicsBytes(reader, qEnd, sizeof(float), player.fileName);
+                maxLodLevel = reader.ReadInt32();
+                SkipGraphicsBytes(reader, qEnd, 3, player.fileName);
+                reader.AlignStream();
+                SkipGraphicsBytes(reader, qEnd, 7 * sizeof(int) + 1, player.fileName);
+                reader.AlignStream();
+                SkipGraphicsBytes(reader, qEnd, sizeof(float), player.fileName);
+                ptr = ReadGraphicsPointer(reader, qEnd, player.fileName);
+                SkipGraphicsBytes(reader, qEnd, 9 * sizeof(int), player.fileName); // terrain fields
+            }
+
+            if (ptr.m_FileID < 0 || (player.m_Externals is { Count: > 0 } && ptr.m_FileID > player.m_Externals.Count))
+                throw new InvalidDataException($"Invalid QualitySettings pipeline reference in '{player.fileName}'.");
+
+            strippedPointers.Add(ptr);
+            strippedLevels.Add(new ResolvedQualityLevelInfo(
+                Index: i,
+                Name: name,
+                HasCustomRenderPipeline: !ptr.IsNull,
+                CustomRenderPipelineName: null,
+                PixelLightCount: pixelLightCount,
+                Shadows: shadows,
+                ShadowResolution: shadowResolution,
+                ShadowCascades: shadowCascades,
+                ShadowDistance: shadowDistance,
+                AntiAliasing: antiAliasing,
+                LodBias: lodBias,
+                MaximumLodLevel: maxLodLevel,
+                Provenance: SettingProvenance.SerializedProven));
+        }
+
+        var strippedPlatformMap = TryReadStrippedPerPlatformDefaultQuality(reader, qEnd, strippedLevels.Count);
+        int resolvedIndex = ResolveActiveQualityIndex(strippedLevels.Count, selected, strippedPlatformMap, effectiveTarget, qualityLevelOverride);
+        string resolvedName = resolvedIndex >= 0 && resolvedIndex < strippedLevels.Count ? strippedLevels[resolvedIndex].Name : string.Empty;
+        bool strippedOverrideActive = resolvedIndex >= 0 && resolvedIndex < strippedPointers.Count && !strippedPointers[resolvedIndex].IsNull;
+
+        return new QualitySettingsSnapshot(
+            Levels: strippedLevels,
+            LevelPipelinePointers: strippedPointers,
+            SerializedCurrentQuality: selected,
+            PerPlatformDefaultQuality: strippedPlatformMap,
+            ActiveQualityIndex: resolvedIndex,
+            ActiveQualityName: resolvedName,
+            QualityOverrideActive: strippedOverrideActive,
+            HasSerializedObject: true,
+            Provenance: SettingProvenance.SerializedProven);
+    }
+
+    internal static bool TryReadStrippedHdrpAssetSummary(MonoBehaviour asset, out StrippedHdrpAssetSummary summary) =>
+        TryReadStrippedHdrpAssetSummary(asset, script: null, fields: null, out summary);
+
+    internal static bool TryReadStrippedHdrpAssetSummary(
+        MonoBehaviour asset,
+        MonoScript? script,
+        IDictionary? fields,
+        out StrippedHdrpAssetSummary summary)
+    {
+        summary = default;
+        string oldHash = Convert.ToHexString(asset.serializedType?.m_OldTypeHash ?? []);
+        bool isKnownHdrpHash = oldHash is Hdrp12PipelineHash or Hdrp13PipelineHash or Hdrp14PipelineHash or Hdrp17PipelineHash;
+        bool isHdrpScript = script is
+        {
+            m_Namespace: "UnityEngine.Rendering.HighDefinition" or "UnityEngine.Experimental.Rendering.HDPipeline",
+            m_ClassName: "HDRenderPipelineAsset"
+        };
+        if (!isKnownHdrpHash && !isHdrpScript && script != null)
+            return false;
+
+        int[] version = asset.assetsFile?.version ?? [];
+        string generation = DetectHdrpGeneration(oldHash, version);
+
+        if (fields != null)
+        {
+            if (fields.Contains("m_RenderPipelineSettings") && fields["m_RenderPipelineSettings"] is IDictionary rps
+                && rps.Contains("supportedLitShaderMode") && rps["supportedLitShaderMode"] is int mode
+                && mode is >= 0 and <= 2)
+            {
+                PPtr<MonoBehaviour>? vp = null;
+                if (asset.assetsFile != null
+                    && fields.Contains("m_DefaultVolumeProfile") && fields["m_DefaultVolumeProfile"] is IDictionary vpDict
+                    && vpDict["m_FileID"] is int vf && vpDict["m_PathID"] is long vpId)
+                {
+                    var candidate = new PPtr<MonoBehaviour>(vf, vpId, asset.assetsFile);
+                    if (!candidate.IsNull) vp = candidate;
+                }
+                else if (asset.assetsFile != null
+                    && fields.Contains("m_ObsoleteDefaultVolumeProfile") && fields["m_ObsoleteDefaultVolumeProfile"] is IDictionary ovpDict
+                    && ovpDict["m_FileID"] is int ovf && ovpDict["m_PathID"] is long ovpId)
+                {
+                    var candidate = new PPtr<MonoBehaviour>(ovf, ovpId, asset.assetsFile);
+                    if (!candidate.IsNull) vp = candidate;
+                }
+                if (fields.Contains("m_LensAttenuation") && generation == "7")
+                    generation = "9";
+                summary = new StrippedHdrpAssetSummary(mode, generation, vp, SettingProvenance.SerializedProven);
+                return true;
+            }
+        }
+
+        if (!TryGetObjectInfo(asset, out var file, out var info))
+            return false;
+
+        using var stream = file.reader.Clone();
+        var reader = new ObjectReader(stream, file, info);
+        reader.Reset();
+        long end = reader.byteStart + reader.byteSize;
+        try
+        {
+            SkipMonoBehaviourHeader(reader, end, "HDRenderPipelineAsset");
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+
+        long bodyStart = reader.Position;
+
+        if (oldHash is Hdrp12PipelineHash or Hdrp13PipelineHash)
+        {
+            if (TryReadHdrp12To14LitMode(reader, bodyStart, end, intsBeforeLitMode: 7, out int mode))
+            {
+                summary = new StrippedHdrpAssetSummary(mode, generation, null, SettingProvenance.SerializedProven);
+                return true;
+            }
+            return false;
+        }
+
+        if (oldHash == Hdrp14PipelineHash)
+        {
+            if (TryReadHdrp12To14LitMode(reader, bodyStart, end, intsBeforeLitMode: 10, out int mode))
+            {
+                summary = new StrippedHdrpAssetSummary(mode, generation, null, SettingProvenance.SerializedProven);
+                return true;
+            }
+            return false;
+        }
+
+        if (oldHash == Hdrp17PipelineHash)
+        {
+            if (TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: false, is17Point5: false, out int mode, out var vp))
+            {
+                summary = new StrippedHdrpAssetSummary(mode, "17", vp, SettingProvenance.SerializedProven);
+                return true;
+            }
+            return false;
+        }
+
+        int major = version.Length > 0 ? version[0] : 0;
+        int minor = version.Length > 1 ? version[1] : 0;
+
+        if (major >= 6000)
+        {
+            bool is17_5 = major > 6000 || minor >= 5;
+            if (major > 6000 || minor >= 3)
+            {
+                if (is17_5 && TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: true, is17Point5: true, out int mode175, out var vp175))
+                {
+                    summary = new StrippedHdrpAssetSummary(mode175, "17", vp175, SettingProvenance.SerializedProven);
+                    return true;
+                }
+                if (TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: true, is17Point5: false, out int mode173, out var vp173))
+                {
+                    summary = new StrippedHdrpAssetSummary(mode173, "17", vp173, SettingProvenance.SerializedProven);
+                    return true;
+                }
+            }
+            if (TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: false, is17Point5: false, out int mode17, out var vp17))
+            {
+                summary = new StrippedHdrpAssetSummary(mode17, "17", vp17, SettingProvenance.SerializedProven);
+                return true;
+            }
+        }
+
+        if (major == 2022 && minor >= 2 && TryReadHdrp12To14LitMode(reader, bodyStart, end, intsBeforeLitMode: 10, out int mode14))
+        {
+            summary = new StrippedHdrpAssetSummary(mode14, "14", null, SettingProvenance.SerializedProven);
+            return true;
+        }
+
+        if (major is 2021 or 2022 && TryReadHdrp12To14LitMode(reader, bodyStart, end, intsBeforeLitMode: 7, out int mode12))
+        {
+            summary = new StrippedHdrpAssetSummary(mode12, major == 2021 ? "12" : "13", null, SettingProvenance.SerializedProven);
+            return true;
+        }
+
+        if (TryReadHdrp10LitMode(reader, file, bodyStart, end, out int mode10, out var vp10))
+        {
+            summary = new StrippedHdrpAssetSummary(mode10, string.IsNullOrEmpty(generation) ? "10" : generation, vp10, SettingProvenance.SerializedProven);
+            return true;
+        }
+
+        if (TryReadHdrp8LitMode(reader, file, bodyStart, end, out int mode8, out var vp8))
+        {
+            summary = new StrippedHdrpAssetSummary(mode8, major < 2020 && major > 0 ? "7" : "8", vp8, SettingProvenance.SerializedProven);
+            return true;
+        }
+
+        if (TryReadHdrp7Or9LitMode(reader, file, bodyStart, end, out int mode79, out string gen79, out var vp79))
+        {
+            summary = new StrippedHdrpAssetSummary(mode79, gen79, vp79, SettingProvenance.SerializedProven);
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool TryRecoverCustomSrpSummary(
+        MonoBehaviour asset,
+        PlayerBehaviourFields? fields,
+        MonoScript script,
+        out CustomSrpSummary summary)
+    {
+        string className = script.m_ClassName ?? string.Empty;
+        string ns = script.m_Namespace ?? string.Empty;
+        string assemblyName = script.m_AssemblyName ?? string.Empty;
+
+        var rendererPointers = new List<PPtr<MonoBehaviour>>();
+        var recoveredFeatures = new List<string>();
+        var seenFeatures = new HashSet<string>(StringComparer.Ordinal);
+        RenderPathKind renderingPath = RenderPathKind.Custom;
+        SettingProvenance provenance = SettingProvenance.Inferred;
+
+        IDictionary? dict = null;
+        if (fields != null)
+        {
+            try
+            {
+                dict = fields.Read(asset, script);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or NotSupportedException or Mono.Cecil.AssemblyResolutionException)
+            {
+                dict = null;
+            }
+        }
+
+        if (dict == null && asset.serializedType?.m_Type is { m_Nodes.Count: > 0 } tree
+            && TryGetObjectInfo(asset, out var file, out var info))
+        {
+            try
+            {
+                using var stream = file.reader.Clone();
+                var reader = new ObjectReader(stream, file, info);
+                reader.Reset();
+                dict = TypeTreeHelper.ReadType(tree, reader);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or EndOfStreamException)
+            {
+                dict = null;
+            }
+        }
+
+        if (dict != null && asset.assetsFile != null)
+        {
+            var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            bool pathFromSerialized = false;
+            ScanCustomSrpGraph(dict, asset.assetsFile, string.Empty, visited, rendererPointers, recoveredFeatures, seenFeatures, ref renderingPath, ref pathFromSerialized);
+            provenance = pathFromSerialized ? SettingProvenance.SerializedProven : SettingProvenance.Inferred;
+        }
+
+        if (renderingPath == RenderPathKind.Custom)
+        {
+            renderingPath = InferPathFromName(className);
+            if (renderingPath == RenderPathKind.Unknown)
+                renderingPath = RenderPathKind.Custom;
+        }
+
+        summary = new CustomSrpSummary(
+            ClassName: className,
+            Namespace: ns,
+            AssemblyName: assemblyName,
+            RenderingPath: renderingPath,
+            RendererPointers: rendererPointers,
+            RecoveredFeatures: recoveredFeatures,
+            Provenance: provenance);
+        return true;
+    }
+
+    private static void ScanCustomSrpGraph(
+        object? node,
+        SerializedFile ownerFile,
+        string keyHint,
+        HashSet<object> visited,
+        List<PPtr<MonoBehaviour>> rendererPointers,
+        List<string> recoveredFeatures,
+        HashSet<string> seenFeatures,
+        ref RenderPathKind renderingPath,
+        ref bool pathFromSerialized)
+    {
+        if (node == null) return;
+
+        if (node is IDictionary dict)
+        {
+            if (!visited.Add(dict)) return;
+
+            if (dict.Contains("m_FileID") && dict.Contains("m_PathID")
+                && dict["m_FileID"] is int fileId && dict["m_PathID"] is long pathId)
+            {
+                var ptr = new PPtr<MonoBehaviour>(fileId, pathId, ownerFile);
+                if (!ptr.IsNull && IsValidExternalFileId(ownerFile, fileId)
+                    && (keyHint.Contains("renderer", StringComparison.OrdinalIgnoreCase)
+                        || keyHint.Contains("feature", StringComparison.OrdinalIgnoreCase)))
+                {
+                    rendererPointers.Add(ptr);
+                    if (!string.IsNullOrWhiteSpace(keyHint) && seenFeatures.Add(keyHint))
+                        recoveredFeatures.Add(keyHint);
+                }
+                return;
+            }
+
+            foreach (DictionaryEntry entry in dict)
+            {
+                string key = entry.Key as string ?? keyHint;
+                object? val = entry.Value;
+                if (val == null) continue;
+
+                bool isPathKey = key.Contains("renderingpath", StringComparison.OrdinalIgnoreCase)
+                    || key.Contains("renderingmode", StringComparison.OrdinalIgnoreCase)
+                    || key.Contains("litshadermode", StringComparison.OrdinalIgnoreCase);
+
+                if (isPathKey && !pathFromSerialized)
+                {
+                    if (val is int intMode)
+                    {
+                        var mapped = key.Contains("litshadermode", StringComparison.OrdinalIgnoreCase)
+                            ? RenderPathKindMapping.FromHdrpSupportedLitShaderMode(intMode)
+                            : key.Contains("renderingmode", StringComparison.OrdinalIgnoreCase)
+                                ? RenderPathKindMapping.FromUrpRenderingMode(intMode)
+                                : RenderPathKindMapping.FromBuiltInCameraRenderingPath(intMode);
+                        if (mapped != RenderPathKind.Unknown)
+                        {
+                            renderingPath = mapped;
+                            pathFromSerialized = true;
+                        }
+                    }
+                    else if (val is string strMode)
+                    {
+                        var inferred = InferPathFromName(strMode);
+                        if (inferred != RenderPathKind.Unknown)
+                        {
+                            renderingPath = inferred;
+                            pathFromSerialized = true;
+                        }
+                    }
+                }
+                else if (val is string featureStr
+                    && !string.IsNullOrWhiteSpace(featureStr)
+                    && (key.Contains("feature", StringComparison.OrdinalIgnoreCase)
+                        || key.Contains("renderer", StringComparison.OrdinalIgnoreCase)))
+                {
+                    if (seenFeatures.Add(featureStr))
+                        recoveredFeatures.Add(featureStr);
+                }
+                else
+                {
+                    ScanCustomSrpGraph(val, ownerFile, key, visited, rendererPointers, recoveredFeatures, seenFeatures, ref renderingPath, ref pathFromSerialized);
+                }
+            }
+        }
+        else if (node is IList list)
+        {
+            if (!visited.Add(list)) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                ScanCustomSrpGraph(list[i], ownerFile, keyHint, visited, rendererPointers, recoveredFeatures, seenFeatures, ref renderingPath, ref pathFromSerialized);
+            }
+        }
+    }
+
+    private static RenderPathKind InferPathFromName(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return RenderPathKind.Unknown;
+        if (text.Contains("DeferredPlus", StringComparison.OrdinalIgnoreCase) || text.Contains("Deferred+", StringComparison.OrdinalIgnoreCase))
+            return RenderPathKind.DeferredPlus;
+        if (text.Contains("ForwardPlus", StringComparison.OrdinalIgnoreCase) || text.Contains("Forward+", StringComparison.OrdinalIgnoreCase))
+            return RenderPathKind.ForwardPlus;
+        if (text.Contains("Deferred", StringComparison.OrdinalIgnoreCase))
+            return RenderPathKind.Deferred;
+        if (text.Contains("Forward", StringComparison.OrdinalIgnoreCase))
+            return RenderPathKind.Forward;
+        return RenderPathKind.Unknown;
+    }
+
+    private static string DetectHdrpGeneration(string oldHash, int[] version) => oldHash switch
+    {
+        Hdrp17PipelineHash => "17",
+        Hdrp14PipelineHash => "14",
+        Hdrp13PipelineHash => "13",
+        Hdrp12PipelineHash => "12",
+        _ => version switch
+        {
+            [>= 6000, ..] => "17",
+            [2022, >= 2, ..] => "14",
+            [2022, ..] => "13",
+            [2021, ..] => "12",
+            [2020, >= 2, ..] => "10",
+            [2020, ..] => "8",
+            [> 0 and < 2020, ..] => "7",
+            _ => string.Empty
+        }
+    };
+
+    private static bool TryReadHdrp12To14LitMode(ObjectReader reader, long bodyStart, long end, int intsBeforeLitMode, out int mode)
+    {
+        mode = 0;
+        reader.Position = bodyStart;
+        try
+        {
+            if (end - reader.Position < 6 * sizeof(int)) return false;
+            reader.Position += 6 * sizeof(int); // supportShadowMask..supportSubsurfaceScattering
+            if (!TrySkipHdrpScalableSetting(reader, end)) return false; // sssSampleBudget
+            if (end - reader.Position < 3 * sizeof(int) + (long)(intsBeforeLitMode + 1) * sizeof(int)) return false;
+            reader.Position += 3 * sizeof(int); // volumetrics, clouds, supportLightLayers
+            reader.Position += (long)intsBeforeLitMode * sizeof(int);
+            int candidate = reader.ReadInt32();
+            if (candidate is < 0 or > 2) return false;
+            mode = candidate;
+            return true;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryReadHdrp17LitMode(
+        ObjectReader reader,
+        SerializedFile file,
+        long bodyStart,
+        long end,
+        bool hasMigrationExtraInts,
+        bool is17Point5,
+        out int mode,
+        out PPtr<MonoBehaviour>? defaultVolumeProfile)
+    {
+        mode = 0;
+        defaultVolumeProfile = null;
+        reader.Position = bodyStart;
+        long headerPrefix = sizeof(int) + 3 * 172;
+        if (end - reader.Position < headerPrefix + 2 * 12 + 3 * 64) return false;
+        reader.Position += headerPrefix;
+        var vpPtr = new PPtr<MonoBehaviour>(reader);
+        if (!IsValidExternalFileId(file, vpPtr.m_FileID)) return false;
+        reader.Position += 12 + 3 * 64;
+        for (int i = 0; i < 4; i++)
+        {
+            if (!TrySkipHdrpStringList(reader, end)) return false;
+        }
+        if (end - reader.Position < 2 * sizeof(int)) return false;
+        reader.Position += 2 * sizeof(int);
+        if (!TrySkipHdrpPPtrList(reader, end)) return false;
+
+        if (hasMigrationExtraInts)
+        {
+            int extraInts = is17Point5 ? 2 : 1;
+            if (end - reader.Position < extraInts * sizeof(int)) return false;
+            reader.Position += extraInts * sizeof(int);
+        }
+
+        int leadingBools = hasMigrationExtraInts ? 7 : 6;
+        if (end - reader.Position < leadingBools * sizeof(int)) return false;
+        reader.Position += leadingBools * sizeof(int);
+        if (!TrySkipHdrpScalableSetting(reader, end)) return false; // sssSampleBudget
+        if (!TrySkipHdrpScalableSetting(reader, end)) return false; // sssDownsampleSteps
+
+        int intsBeforeLit = hasMigrationExtraInts ? (is17Point5 ? 22 : 21) : 18;
+        if (end - reader.Position < (4 + intsBeforeLit + 1) * sizeof(int)) return false;
+        reader.Position += (4 + intsBeforeLit) * sizeof(int); // volumetrics, clouds, layers, renderingLayerMaskBuffer, features..customBuffer
+        int candidate = reader.ReadInt32();
+        if (candidate is < 0 or > 2) return false;
+        mode = candidate;
+        defaultVolumeProfile = vpPtr.IsNull ? null : vpPtr;
+        return true;
+    }
+
+    private static bool TryReadHdrp10LitMode(
+        ObjectReader reader,
+        SerializedFile file,
+        long bodyStart,
+        long end,
+        out int mode,
+        out PPtr<MonoBehaviour>? defaultVolumeProfile)
+    {
+        mode = 0;
+        defaultVolumeProfile = null;
+        long bodySize = end - bodyStart;
+        if (bodySize < 236 + 64) return false;
+
+        reader.Position = bodyStart;
+        int firstWord = reader.ReadInt32();
+
+        // Real Unity 2020.3 HDRP 10 layout.
+        if (firstWord is >= 8 and <= 32 && bodySize >= 732 + 64)
+        {
+            reader.Position = bodyStart + 4 + 3 * 172 + 2 * 12;
+            var vp = new PPtr<MonoBehaviour>(reader);
+            if (IsValidExternalFileId(file, vp.m_FileID) && end - reader.Position >= 4 + 4 + 3 * 56 + 6 * 4)
+            {
+                reader.Position += 4 + 4 + 3 * 56 + 6 * 4;
+                if (TrySkipHdrpScalableSetting(reader, end) && end - reader.Position >= 2 * 4)
+                {
+                    reader.Position += 2 * 4; // volumetrics, lightLayers
+                    bool stringsOk = true;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        if (!TrySkipHdrpAlignedString(reader, end)) { stringsOk = false; break; }
+                    }
+                    if (stringsOk && end - reader.Position >= 8 * 4)
+                    {
+                        reader.Position += 7 * 4;
+                        int candidate = reader.ReadInt32();
+                        if (candidate is >= 0 and <= 2)
+                        {
+                            mode = candidate;
+                            defaultVolumeProfile = vp.IsNull ? null : vp;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact HDRP 10 layout.
+        reader.Position = bodyStart + 24;
+        var compactVp = new PPtr<MonoBehaviour>(reader);
+        if (IsValidExternalFileId(file, compactVp.m_FileID) && end - reader.Position >= 4 + 4 + 12 + 3 * 60 + 6 * 4)
+        {
+            reader.Position += 4 + 4 + 12 + 3 * 60 + 6 * 4;
+            if (TrySkipHdrpScalableSetting(reader, end) && end - reader.Position >= 9 * 4)
+            {
+                reader.Position += 8 * 4; // volumetrics, lightLayers, 6 ints
+                int candidate = reader.ReadInt32();
+                if (candidate is >= 0 and <= 2)
+                {
+                    mode = candidate;
+                    defaultVolumeProfile = compactVp.IsNull ? null : compactVp;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryReadHdrp8LitMode(
+        ObjectReader reader,
+        SerializedFile file,
+        long bodyStart,
+        long end,
+        out int mode,
+        out PPtr<MonoBehaviour>? defaultVolumeProfile)
+    {
+        mode = 0;
+        defaultVolumeProfile = null;
+        if (end - bodyStart < 720) return false;
+
+        reader.Position = bodyStart + 4 + 3 * 172 + 2 * 12;
+        var vp = new PPtr<MonoBehaviour>(reader);
+        if (!IsValidExternalFileId(file, vp.m_FileID)) return false;
+        reader.Position += 3 * 44 + 8 * 4;
+        for (int i = 0; i < 8; i++)
+        {
+            if (!TrySkipHdrpAlignedString(reader, end)) return false;
+        }
+        if (end - reader.Position < 8 * 4) return false;
+        reader.Position += 8 * 4;
+        for (int i = 0; i < 8; i++)
+        {
+            if (!TrySkipHdrpAlignedString(reader, end)) return false;
+        }
+        if (end - reader.Position < 8 * 4) return false;
+        reader.Position += 7 * 4;
+        int candidate = reader.ReadInt32();
+        if (candidate is < 0 or > 2) return false;
+        mode = candidate;
+        defaultVolumeProfile = vp.IsNull ? null : vp;
+        return true;
+    }
+
+    private static bool TryReadHdrp7Or9LitMode(
+        ObjectReader reader,
+        SerializedFile file,
+        long bodyStart,
+        long end,
+        out int mode,
+        out string generation,
+        out PPtr<MonoBehaviour>? defaultVolumeProfile)
+    {
+        mode = 0;
+        generation = "7";
+        defaultVolumeProfile = null;
+
+        // HDRP 9 with obsolete frame settings.
+        if (end - bodyStart >= 4 + 3 * 172 + 2 * 12 + 4 + 12 + 3 * 60 + 6 * 4)
+        {
+            reader.Position = bodyStart + 4 + 3 * 172 + 2 * 12;
+            var vp = new PPtr<MonoBehaviour>(reader);
+            if (IsValidExternalFileId(file, vp.m_FileID))
+            {
+                reader.Position += 4 + 12 + 3 * 60 + 6 * 4;
+                if (TrySkipHdrpScalableSetting(reader, end) && end - reader.Position >= 9 * 4)
+                {
+                    reader.Position += 8 * 4;
+                    int candidate = reader.ReadInt32();
+                    if (candidate is >= 0 and <= 2)
+                    {
+                        mode = candidate;
+                        generation = "9";
+                        defaultVolumeProfile = vp.IsNull ? null : vp;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // HDRP 7 serialized layout (lightLayerName strings inside RenderPipelineSettings).
+        if (end - bodyStart >= 4 + 3 * 172 + 3 * 12 + 3 * 44 + 8 * 4)
+        {
+            reader.Position = bodyStart + 4 + 3 * 172 + 2 * 12;
+            var vp = new PPtr<MonoBehaviour>(reader);
+            if (IsValidExternalFileId(file, vp.m_FileID))
+            {
+                reader.Position += 3 * 44 + 8 * 4;
+                bool stringsOk = true;
+                for (int i = 0; i < 8; i++)
+                {
+                    if (!TrySkipHdrpAlignedString(reader, end)) { stringsOk = false; break; }
+                }
+                if (stringsOk && end - reader.Position >= 8 * 4)
+                {
+                    reader.Position += 7 * 4;
+                    int candidate = reader.ReadInt32();
+                    if (candidate is >= 0 and <= 2)
+                    {
+                        mode = candidate;
+                        generation = "7";
+                        defaultVolumeProfile = vp.IsNull ? null : vp;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TrySkipHdrpAlignedString(ObjectReader reader, long end)
+    {
+        if (end - reader.Position < sizeof(int)) return false;
+        int len = reader.ReadInt32();
+        if (len < 0) return false;
+        long aligned = ((long)len + 3L) & ~3L;
+        if (aligned > end - reader.Position) return false;
+        reader.Position += aligned;
+        return true;
+    }
+
+    private static bool TrySkipHdrpStringList(ObjectReader reader, long end)
+    {
+        if (end - reader.Position < sizeof(int)) return false;
+        int count = reader.ReadInt32();
+        if (count < 0) return false;
+        for (int i = 0; i < count; i++)
+        {
+            if (!TrySkipHdrpAlignedString(reader, end)) return false;
+        }
+        return true;
+    }
+
+    private static bool TrySkipHdrpPPtrList(ObjectReader reader, long end)
+    {
+        if (end - reader.Position < sizeof(int)) return false;
+        int count = reader.ReadInt32();
+        if (count < 0 || (long)count * 12 > end - reader.Position) return false;
+        reader.Position += (long)count * 12;
+        return true;
+    }
+
+    private static bool TrySkipHdrpScalableSetting(ObjectReader reader, long end)
+    {
+        if (end - reader.Position < sizeof(int)) return false;
+        int count = reader.ReadInt32();
+        if (count < 0 || (long)count * sizeof(int) > end - reader.Position) return false;
+        reader.Position += (long)count * sizeof(int);
+        return TrySkipHdrpAlignedString(reader, end);
+    }
+
+    private static bool TryReadBuiltinShaderEnabled(IDictionary fields, string key, SerializedFile file, out bool enabled)
+    {
+        enabled = false;
+        if (!fields.Contains(key) || fields[key] is not IDictionary entry)
+            return false;
+        int mode = ReadDictInt(entry, "m_Mode");
+        if (mode == 0)
+        {
+            enabled = false;
+            return true;
+        }
+        if (mode == 1)
+        {
+            enabled = true;
+            return true;
+        }
+        if (mode == 2 && entry.Contains("m_Shader") && entry["m_Shader"] is IDictionary shaderDict
+            && shaderDict["m_FileID"] is int fid && shaderDict["m_PathID"] is long pid)
+        {
+            enabled = pid != 0 && IsValidExternalFileId(file, fid);
+            return true;
+        }
+        return false;
+    }
+
+    private static IReadOnlyList<ResolvedGraphicsTierInfo> ReadGraphicsTiersFromFields(IDictionary fields, BuildTarget fallbackTarget)
+    {
+        if (!fields.Contains("m_TierSettings") || fields["m_TierSettings"] is not IList rawTiers || rawTiers.Count == 0)
+            return Array.Empty<ResolvedGraphicsTierInfo>();
+
+        var result = new List<ResolvedGraphicsTierInfo>(rawTiers.Count);
+        for (int i = 0; i < rawTiers.Count; i++)
+        {
+            if (rawTiers[i] is not IDictionary tierEntry) continue;
+            int rawTarget = ReadDictInt(tierEntry, "m_BuildTarget");
+            var platform = MapBuildTargetGroupToBuildTarget(rawTarget, fallbackTarget);
+            int rawTier = ReadDictInt(tierEntry, "m_Tier", 2);
+            var tierLevel = rawTier switch
+            {
+                0 => GraphicsTierLevel.Tier1,
+                1 => GraphicsTierLevel.Tier2,
+                _ => GraphicsTierLevel.Tier3
+            };
+
+            var settings = tierEntry.Contains("m_Settings") && tierEntry["m_Settings"] is IDictionary s ? s : tierEntry;
+            var path = RenderPathKindMapping.FromTierSettingsRenderingPath(ReadDictInt(settings, "renderingPath", 1));
+            bool useHdr = ReadDictBool(settings, "useHDR");
+            bool useCascadedShadows = ReadDictBool(settings, "useCascadedShadowMaps");
+            bool useProbeBlending = ReadDictBool(settings, "useReflectionProbeBlending");
+            bool useProbeBoxProjection = ReadDictBool(settings, "useReflectionProbeBoxProjection");
+
+            result.Add(new ResolvedGraphicsTierInfo(
+                Platform: platform,
+                Tier: tierLevel,
+                RenderingPath: path,
+                UseHdr: useHdr,
+                UseCascadedShadowMaps: useCascadedShadows,
+                UseReflectionProbeBlending: useProbeBlending,
+                UseReflectionProbeBoxProjection: useProbeBoxProjection,
+                Provenance: SettingProvenance.SerializedProven));
+        }
+        return result;
+    }
+
+    internal static BuildTarget MapBuildTargetGroupToBuildTarget(int buildTargetGroup, BuildTarget fallback) => buildTargetGroup switch
+    {
+        1 => BuildTarget.StandaloneWindows64,
+        4 => BuildTarget.iOS,
+        7 => BuildTarget.Android,
+        13 => BuildTarget.WebGL,
+        14 => BuildTarget.WSAPlayer,
+        19 => BuildTarget.PS4,
+        21 => BuildTarget.XboxOne,
+        25 => BuildTarget.tvOS,
+        27 => BuildTarget.Switch,
+        _ => fallback
+    };
+
+    internal static bool PlatformsMatch(BuildTarget tierPlatform, BuildTarget targetPlatform)
+    {
+        if (tierPlatform == targetPlatform) return true;
+        bool tierIsStandalone = tierPlatform is BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64
+            or BuildTarget.StandaloneOSX or BuildTarget.StandaloneLinux64;
+        bool targetIsStandalone = targetPlatform is BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64
+            or BuildTarget.StandaloneOSX or BuildTarget.StandaloneLinux64;
+        return tierIsStandalone && targetIsStandalone;
+    }
+
+    internal static ResolvedGraphicsTierInfo? SelectEffectiveTier(IReadOnlyList<ResolvedGraphicsTierInfo> tiers, BuildTarget platform)
+    {
+        if (tiers.Count == 0) return null;
+        ResolvedGraphicsTierInfo? bestMatch = null;
+        ResolvedGraphicsTierInfo? bestAny = null;
+        for (int i = 0; i < tiers.Count; i++)
+        {
+            var tier = tiers[i];
+            if (bestAny == null || tier.Tier > bestAny.Tier)
+            {
+                bestAny = tier;
+            }
+            if (PlatformsMatch(tier.Platform, platform) && (bestMatch == null || tier.Tier > bestMatch.Tier))
+            {
+                bestMatch = tier;
+            }
+        }
+        return bestMatch ?? bestAny;
+    }
+
+    private static Dictionary<string, int> ReadPerPlatformDefaultQualityFromFields(IDictionary fields)
+    {
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (!fields.Contains("m_PerPlatformDefaultQuality") || fields["m_PerPlatformDefaultQuality"] is not IList rawMap)
+            return map;
+
+        for (int i = 0; i < rawMap.Count; i++)
+        {
+            if (rawMap[i] is KeyValuePair<object, object> kv && kv.Key is string keyStr && kv.Value is int intVal)
+            {
+                map[keyStr] = intVal;
+            }
+            else if (rawMap[i] is IDictionary pairDict
+                && pairDict.Contains("first") && pairDict["first"] is string firstStr
+                && pairDict.Contains("second") && pairDict["second"] is int secondInt)
+            {
+                map[firstStr] = secondInt;
+            }
+        }
+        return map;
+    }
+
+    private static Dictionary<string, int> TryReadStrippedPerPlatformDefaultQuality(ObjectReader reader, long end, int levelCount)
+    {
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (levelCount <= 0 || end - reader.Position < sizeof(int))
+            return map;
+
+        long saved = reader.Position;
+        int count = reader.ReadInt32();
+        if (count < 0 || (long)count * (2 * sizeof(int)) > end - reader.Position)
+        {
+            reader.Position = saved;
+            return map;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            if (end - reader.Position < sizeof(int))
+            {
+                reader.Position = saved;
+                return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            }
+            int len = reader.ReadInt32();
+            long aligned = ((long)len + 3L) & ~3L;
+            if (len < 0 || aligned + sizeof(int) > end - reader.Position)
+            {
+                reader.Position = saved;
+                return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            }
+            string key = System.Text.Encoding.UTF8.GetString(reader.ReadBytes(len));
+            reader.AlignStream();
+            int value = reader.ReadInt32();
+            if (value < 0 || value >= levelCount)
+            {
+                reader.Position = saved;
+                return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            }
+            map[key] = value;
+        }
+        return map;
+    }
+
+    private static int ResolveActiveQualityIndex(
+        int levelCount,
+        int serializedCurrentQuality,
+        IReadOnlyDictionary<string, int> perPlatformDefaultQuality,
+        BuildTarget effectiveTarget,
+        int? qualityLevelOverride)
+    {
+        if (levelCount <= 0)
+            return 0;
+
+        if (qualityLevelOverride.HasValue && (uint)qualityLevelOverride.Value < (uint)levelCount)
+            return qualityLevelOverride.Value;
+
+        if (perPlatformDefaultQuality.Count > 0 && TryResolvePlatformQualityIndex(perPlatformDefaultQuality, effectiveTarget, out int platformIdx)
+            && (uint)platformIdx < (uint)levelCount)
+        {
+            return platformIdx;
+        }
+
+        if ((uint)serializedCurrentQuality < (uint)levelCount)
+            return serializedCurrentQuality;
+
+        return 0;
+    }
+
+    private static bool TryResolvePlatformQualityIndex(
+        IReadOnlyDictionary<string, int> perPlatformDefaultQuality,
+        BuildTarget target,
+        out int index)
+    {
+        string[] keys = target switch
+        {
+            BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64 => [target.ToString(), "Windows", "Win64", "Standalone"],
+            BuildTarget.StandaloneOSX => [target.ToString(), "OSX", "Standalone"],
+            BuildTarget.StandaloneLinux64 => [target.ToString(), "Linux", "Standalone"],
+            BuildTarget.iOS => ["iPhone", "iOS"],
+            BuildTarget.WSAPlayer => ["Windows Store Apps", "WSA", target.ToString()],
+            BuildTarget.Switch => ["Nintendo Switch", "Switch"],
+            _ => [target.ToString()]
+        };
+
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (perPlatformDefaultQuality.TryGetValue(keys[i], out index))
+                return true;
+        }
+
+        index = 0;
+        return false;
+    }
+
+    private static int ReadDictInt(IDictionary dict, string key, int defaultValue = 0)
+    {
+        if (!dict.Contains(key) || dict[key] == null) return defaultValue;
+        return dict[key] switch
+        {
+            int i => i,
+            long l => checked((int)l),
+            byte b => b,
+            _ => defaultValue
+        };
+    }
+
+    private static float ReadDictFloat(IDictionary dict, string key, float defaultValue = 0f)
+    {
+        if (!dict.Contains(key) || dict[key] == null) return defaultValue;
+        return dict[key] switch
+        {
+            float f => f,
+            double d => (float)d,
+            int i => i,
+            _ => defaultValue
+        };
+    }
+
+    private static bool ReadDictBool(IDictionary dict, string key, bool defaultValue = false)
+    {
+        if (!dict.Contains(key) || dict[key] == null) return defaultValue;
+        return dict[key] switch
+        {
+            bool b => b,
+            byte bt => bt != 0,
+            int i => i != 0,
+            _ => defaultValue
+        };
+    }
+
+    private static PPtr<MonoBehaviour> ReadGraphicsPointer(ObjectReader reader, long end, string fileName)
+    {
+        if (end - reader.Position < 12)
+            throw new InvalidDataException($"Invalid GraphicsSettings/QualitySettings layout in '{fileName}'.");
+        return new PPtr<MonoBehaviour>(reader);
+    }
+
+    private static void SkipGraphicsArray(ObjectReader reader, long end, int stride, string fileName)
+    {
+        if (end - reader.Position < sizeof(int))
+            throw new InvalidDataException($"Invalid GraphicsSettings/QualitySettings layout in '{fileName}'.");
+        int length = reader.ReadInt32();
+        SkipGraphicsBytes(reader, end, (long)length * stride, fileName);
+    }
+
+    private static int ReadGraphicsCount(ObjectReader reader, long end, int minimumStride, string fileName)
+    {
+        if (end - reader.Position < sizeof(int))
+            throw new InvalidDataException($"Invalid GraphicsSettings/QualitySettings layout in '{fileName}'.");
+        int count = reader.ReadInt32();
+        if (count < 0 || (long)count * minimumStride > end - reader.Position)
+            throw new InvalidDataException($"Invalid GraphicsSettings/QualitySettings layout in '{fileName}'.");
+        return count;
+    }
+
+    private static void SkipGraphicsBytes(ObjectReader reader, long end, long bytes, string fileName)
+    {
+        if (bytes < 0 || bytes > end - reader.Position)
+            throw new InvalidDataException($"Invalid GraphicsSettings/QualitySettings layout in '{fileName}'.");
+        reader.Position += bytes;
     }
 }

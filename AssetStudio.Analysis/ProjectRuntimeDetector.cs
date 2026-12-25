@@ -207,9 +207,39 @@ public sealed class ProjectRuntimeDetector
 
         var playerDirectories = dataDirectories.Where(dir => File.Exists(Path.Combine(dir, "globalgamemanagers"))
             || File.Exists(Path.Combine(dir, "data.unity3d"))).ToArray();
-        result.RenderPipeline = playerDirectories.Length == 1
-            ? PlayerRenderPipelineProbe.Read(playerDirectories[0], signatureFiles, result.Warnings)
-            : "Unknown";
+        if (playerDirectories.Length == 1)
+        {
+            var descriptor = PlayerRenderPipelineProbe.ReadDescriptor(playerDirectories[0], signatureFiles, result.Warnings);
+            result.RenderPipelineDescriptor = descriptor;
+            result.RenderPipeline = PlayerRenderPipelineProbe.FormatLegacyLabel(descriptor);
+        }
+        else if (playerDirectories.Length > 1)
+        {
+            var (chosenDescriptor, chosenDir, ignoredDirs) = ProbeMultipleDataDirectories(playerDirectories, signatureFiles, result.Warnings);
+            var conflict = new ResolvedPipelineConflict(
+                Category: "MultipleDataDirectories",
+                Message: $"Multiple Unity data directories were found under '{fullRoot}'; selected '{Path.GetFileName(chosenDir)}' and ignored {ignoredDirs.Count} other candidate(s).",
+                ChosenSource: chosenDir,
+                IgnoredSource: string.Join(", ", ignoredDirs));
+            var conflicts = new List<ResolvedPipelineConflict>(chosenDescriptor.Conflicts.Count + 1);
+            conflicts.AddRange(chosenDescriptor.Conflicts);
+            conflicts.Add(conflict);
+            var diagnostics = new List<string>(chosenDescriptor.Diagnostics.Count + 1);
+            diagnostics.AddRange(chosenDescriptor.Diagnostics);
+            diagnostics.Add(conflict.Message);
+            chosenDescriptor = chosenDescriptor with
+            {
+                Conflicts = conflicts,
+                Diagnostics = diagnostics
+            };
+            result.Warnings.Add($"Render pipeline detection: {conflict.Message}");
+            result.RenderPipelineDescriptor = chosenDescriptor;
+            result.RenderPipeline = PlayerRenderPipelineProbe.FormatLegacyLabel(chosenDescriptor);
+        }
+        else
+        {
+            result.RenderPipeline = "Unknown";
+        }
 
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -235,8 +265,12 @@ public sealed class ProjectRuntimeDetector
         // 8. Probe core data files and VFS containers for stream encryption barriers
         result.EncryptionBarriers.AddRange(DetectStreamEncryptionBarriers(fullRoot, dataDirectories, cancellationToken));
 
-        // 8. Compute deterministic SHA-256 signature over detected artifacts
-        result.Signature = ComputeSignature(fullRoot, signatureFiles);
+        // Compute deterministic SHA-256 signature over detected artifacts and resolved pipeline descriptor
+        result.Signature = ComputeSignature(
+            fullRoot,
+            signatureFiles,
+            caseSensitive: OperatingSystem.IsLinux(),
+            pipelineResolutionSignature: result.RenderPipelineDescriptor?.ComputeResolutionSignature());
         return result;
     }
 
@@ -246,6 +280,15 @@ public sealed class ProjectRuntimeDetector
     }
 
     internal static string ComputeSignature(string projectRoot, IEnumerable<string> artifactFilePaths, bool caseSensitive)
+    {
+        return ComputeSignature(projectRoot, artifactFilePaths, caseSensitive, pipelineResolutionSignature: null);
+    }
+
+    internal static string ComputeSignature(
+        string projectRoot,
+        IEnumerable<string> artifactFilePaths,
+        bool caseSensitive,
+        string? pipelineResolutionSignature)
     {
         var fullRoot = Path.GetFullPath(projectRoot);
         var entries = new List<(string Key, long Length, long LastWriteTicks)>();
@@ -298,7 +341,108 @@ public sealed class ProjectRuntimeDetector
             AppendUtf8(hasher, "\n");
         }
 
+        if (!string.IsNullOrWhiteSpace(pipelineResolutionSignature))
+        {
+            AppendUtf8(hasher, "pipeline|");
+            AppendUtf8(hasher, pipelineResolutionSignature);
+            AppendUtf8(hasher, "\n");
+        }
+
         return Convert.ToHexStringLower(hasher.GetHashAndReset());
+    }
+
+    private static (RenderPipelineDescriptor Descriptor, string ChosenDirectory, List<string> IgnoredDirectories) ProbeMultipleDataDirectories(
+        IReadOnlyList<string> playerDirectories,
+        HashSet<string> signatureFiles,
+        List<string> warnings)
+    {
+        var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+        var ranked = playerDirectories
+            .Select(dir => (
+                Directory: dir,
+                MatchesSiblingExecutable: HasMatchingSiblingExecutable(dir),
+                HasGlobalGameManagers: File.Exists(Path.Combine(dir, "globalgamemanagers"))))
+            .OrderByDescending(static c => c.MatchesSiblingExecutable)
+            .ThenByDescending(static c => c.HasGlobalGameManagers)
+            .ThenBy(static c => c.Directory, pathComparer)
+            .Select(static c => c.Directory)
+            .ToList();
+
+        foreach (var dir in ranked)
+        {
+            string ggm = Path.Combine(dir, "globalgamemanagers");
+            if (File.Exists(ggm))
+            {
+                signatureFiles.Add(ggm);
+            }
+            string packed = Path.Combine(dir, "data.unity3d");
+            if (File.Exists(packed))
+            {
+                signatureFiles.Add(packed);
+            }
+        }
+
+        RenderPipelineDescriptor? fallbackDescriptor = null;
+        string fallbackDir = ranked[0];
+        List<string> fallbackWarnings = new();
+        HashSet<string> fallbackSignatures = new(pathComparer);
+
+        for (int i = 0; i < ranked.Count; i++)
+        {
+            var candidateDir = ranked[i];
+            var candidateSignatures = new HashSet<string>(pathComparer);
+            var candidateWarnings = new List<string>();
+            var candidateDescriptor = PlayerRenderPipelineProbe.ReadDescriptor(candidateDir, candidateSignatures, candidateWarnings);
+
+            if (fallbackDescriptor == null)
+            {
+                fallbackDescriptor = candidateDescriptor;
+                fallbackDir = candidateDir;
+                fallbackWarnings = candidateWarnings;
+                fallbackSignatures = candidateSignatures;
+            }
+
+            if (candidateDescriptor.Family != RenderPipelineFamily.Unknown)
+            {
+                foreach (var sig in candidateSignatures)
+                {
+                    signatureFiles.Add(sig);
+                }
+                warnings.AddRange(candidateWarnings);
+                var ignored = ranked.Where(d => !pathComparer.Equals(d, candidateDir)).ToList();
+                return (candidateDescriptor, candidateDir, ignored);
+            }
+        }
+
+        foreach (var sig in fallbackSignatures)
+        {
+            signatureFiles.Add(sig);
+        }
+        warnings.AddRange(fallbackWarnings);
+        var fallbackIgnored = ranked.Where(d => !pathComparer.Equals(d, fallbackDir)).ToList();
+        return (fallbackDescriptor!, fallbackDir, fallbackIgnored);
+    }
+
+    private static bool HasMatchingSiblingExecutable(string dataDirectory)
+    {
+        var trimmed = Path.TrimEndingDirectorySeparator(dataDirectory);
+        var leafName = Path.GetFileName(trimmed);
+        if (!leafName.EndsWith("_Data", StringComparison.OrdinalIgnoreCase) || leafName.Length <= 5)
+        {
+            return false;
+        }
+
+        var parentDir = Path.GetDirectoryName(trimmed);
+        if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir))
+        {
+            return false;
+        }
+
+        var stem = leafName[..^5];
+        return File.Exists(Path.Combine(parentDir, stem + ".exe"))
+            || File.Exists(Path.Combine(parentDir, stem))
+            || File.Exists(Path.Combine(parentDir, stem + ".x86_64"))
+            || Directory.Exists(Path.Combine(parentDir, stem + ".app"));
     }
 
     private static void AppendUtf8(IncrementalHash hasher, string text)

@@ -359,6 +359,7 @@ public sealed class ProjectRuntimeDetectionResult
     public string Signature { get; set; } = string.Empty;
     public string UnityVersion { get; set; } = string.Empty;
     public string RenderPipeline { get; set; } = string.Empty;
+    public RenderPipelineDescriptor? RenderPipelineDescriptor { get; set; }
     public UnityScriptingBackend ScriptingBackend { get; set; } = UnityScriptingBackend.Unknown;
     public bool HasGameAssembly { get; set; }
     public string GameAssemblyPath { get; set; } = string.Empty;
