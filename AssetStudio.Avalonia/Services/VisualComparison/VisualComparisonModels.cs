@@ -803,6 +803,32 @@ public sealed record VisualComparisonThresholds(
     double? MaxHdrLinearMaeRgb = null,
     double? MinActualNonBlackRatio = null);
 
+public sealed record VisualNormalComparisonMetrics(
+    double MeanAngularErrorDegrees,
+    double P95AngularErrorDegrees,
+    double MaxAngularErrorDegrees,
+    int ValidNormalPixelCount,
+    double ValidNormalRatio);
+
+public sealed record VisualDepthComparisonMetrics(
+    double LinearDepthMae,
+    double LinearDepthRmse,
+    double LinearDepthMaxAbsDiff,
+    double RelativeDepthMae,
+    int ValidDepthPixelCount,
+    double ValidDepthRatio);
+
+public sealed record VisualGeometryCoverageMetrics(
+    double ReferenceCoverageRatio,
+    double ActualCoverageRatio,
+    double IntersectionOverUnion,
+    int CoveredReferencePixels,
+    int CoveredActualPixels,
+    int IntersectionPixels,
+    int MissingGeometryPixels,
+    int ExtraGeometryPixels,
+    double CoverageMismatchRatio);
+
 public sealed record VisualComparisonMetrics(
     int PixelCount,
     double MaeRgb,
@@ -825,7 +851,17 @@ public sealed record VisualComparisonMetrics(
     bool HasHdrComparison,
     double HdrLinearMaeRgb,
     double HdrPeakValueRef,
-    double HdrPeakValueActual);
+    double HdrPeakValueActual,
+    bool PsnrApplicable = true,
+    double LuminanceMae = 0.0,
+    double LuminanceRmse = 0.0,
+    double LuminanceBias = 0.0,
+    double AlphaMae = 0.0,
+    double AlphaRmse = 0.0,
+    int AlphaMaxAbsDiff = 0,
+    VisualNormalComparisonMetrics? NormalMetrics = null,
+    VisualDepthComparisonMetrics? DepthMetrics = null,
+    VisualGeometryCoverageMetrics? CoverageMetrics = null);
 
 public sealed record VisualRegionComparisonResult(
     string Name,
@@ -857,7 +893,11 @@ public sealed record VisualComparisonReport(
     string? ReferenceImagePath = null,
     string? ActualImagePath = null,
     string? DiffImagePath = null,
-    string? SideBySideImagePath = null)
+    string? SideBySideImagePath = null,
+    VisualNormalComparisonMetrics? NormalMetrics = null,
+    VisualDepthComparisonMetrics? DepthMetrics = null,
+    VisualGeometryCoverageMetrics? CoverageMetrics = null,
+    VisualDivergenceAnalysisReport? DivergenceAnalysis = null)
 {
     private static readonly JsonSerializerOptions ReadOnlySerializerOptions = CreateReadOnlyJsonSerializerOptions();
 
@@ -921,7 +961,10 @@ public sealed record VisualComparisonReport(
         sb.AppendLine();
         sb.AppendLine($"- MAE RGB: {FullFrameMetrics.MaeRgb.ToString("F4", CultureInfo.InvariantCulture)} (R={FullFrameMetrics.MaeR.ToString("F4", CultureInfo.InvariantCulture)}, G={FullFrameMetrics.MaeG.ToString("F4", CultureInfo.InvariantCulture)}, B={FullFrameMetrics.MaeB.ToString("F4", CultureInfo.InvariantCulture)}, A={FullFrameMetrics.MaeA.ToString("F4", CultureInfo.InvariantCulture)})");
         sb.AppendLine($"- RMSE RGB: {FullFrameMetrics.RmseRgb.ToString("F4", CultureInfo.InvariantCulture)} | MaxAbsDiff: {FullFrameMetrics.MaxAbsDiffRgb}");
-        sb.AppendLine($"- PSNR: {(double.IsPositiveInfinity(FullFrameMetrics.PsnrDb) ? "Inf" : FullFrameMetrics.PsnrDb.ToString("F3", CultureInfo.InvariantCulture))} dB | SSIM: {FullFrameMetrics.Ssim.ToString("F5", CultureInfo.InvariantCulture)}");
+        string fullPsnr = FormatPsnr(FullFrameMetrics.PsnrDb, FullFrameMetrics.PsnrApplicable, "F3");
+        sb.AppendLine($"- PSNR: {fullPsnr} | SSIM: {FullFrameMetrics.Ssim.ToString("F5", CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"- Luminance (BT.709): MAE={FullFrameMetrics.LuminanceMae.ToString("F4", CultureInfo.InvariantCulture)}, RMSE={FullFrameMetrics.LuminanceRmse.ToString("F4", CultureInfo.InvariantCulture)}, Bias={FullFrameMetrics.LuminanceBias.ToString("F4", CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"- Alpha: MAE={FullFrameMetrics.AlphaMae.ToString("F4", CultureInfo.InvariantCulture)}, RMSE={FullFrameMetrics.AlphaRmse.ToString("F4", CultureInfo.InvariantCulture)}, MaxAbsDiff={FullFrameMetrics.AlphaMaxAbsDiff}");
         sb.AppendLine($"- DeltaE76: mean={FullFrameMetrics.MeanDeltaE76.ToString("F4", CultureInfo.InvariantCulture)}, p95={FullFrameMetrics.P95DeltaE76.ToString("F4", CultureInfo.InvariantCulture)}");
         sb.AppendLine($"- Linear MAE RGB: {FullFrameMetrics.LinearMaeRgb.ToString("F6", CultureInfo.InvariantCulture)}");
         sb.AppendLine($"- Within 2/8/16: {FullFrameMetrics.PercentWithin2.ToString("F2", CultureInfo.InvariantCulture)}% / {FullFrameMetrics.PercentWithin8.ToString("F2", CultureInfo.InvariantCulture)}% / {FullFrameMetrics.PercentWithin16.ToString("F2", CultureInfo.InvariantCulture)}%");
@@ -929,6 +972,24 @@ public sealed record VisualComparisonReport(
         if (FullFrameMetrics.HasHdrComparison)
         {
             sb.AppendLine($"- HDR Linear MAE RGB: {FullFrameMetrics.HdrLinearMaeRgb.ToString("F6", CultureInfo.InvariantCulture)} (peak ref={FullFrameMetrics.HdrPeakValueRef.ToString("F4", CultureInfo.InvariantCulture)}, actual={FullFrameMetrics.HdrPeakValueActual.ToString("F4", CultureInfo.InvariantCulture)})");
+        }
+
+        var normalMetrics = NormalMetrics ?? FullFrameMetrics.NormalMetrics;
+        if (normalMetrics != null)
+        {
+            sb.AppendLine($"- Normals: mean={normalMetrics.MeanAngularErrorDegrees.ToString("F4", CultureInfo.InvariantCulture)} deg, p95={normalMetrics.P95AngularErrorDegrees.ToString("F4", CultureInfo.InvariantCulture)} deg, max={normalMetrics.MaxAngularErrorDegrees.ToString("F4", CultureInfo.InvariantCulture)} deg (valid={normalMetrics.ValidNormalPixelCount}, ratio={normalMetrics.ValidNormalRatio.ToString("F4", CultureInfo.InvariantCulture)})");
+        }
+
+        var depthMetrics = DepthMetrics ?? FullFrameMetrics.DepthMetrics;
+        if (depthMetrics != null)
+        {
+            sb.AppendLine($"- Linear Depth: MAE={depthMetrics.LinearDepthMae.ToString("F6", CultureInfo.InvariantCulture)}, RMSE={depthMetrics.LinearDepthRmse.ToString("F6", CultureInfo.InvariantCulture)}, MaxAbsDiff={depthMetrics.LinearDepthMaxAbsDiff.ToString("F6", CultureInfo.InvariantCulture)}, RelMAE={depthMetrics.RelativeDepthMae.ToString("F6", CultureInfo.InvariantCulture)} (valid={depthMetrics.ValidDepthPixelCount}, ratio={depthMetrics.ValidDepthRatio.ToString("F4", CultureInfo.InvariantCulture)})");
+        }
+
+        var coverageMetrics = CoverageMetrics ?? FullFrameMetrics.CoverageMetrics;
+        if (coverageMetrics != null)
+        {
+            sb.AppendLine($"- Geometry Coverage: ref={coverageMetrics.ReferenceCoverageRatio.ToString("F4", CultureInfo.InvariantCulture)}, actual={coverageMetrics.ActualCoverageRatio.ToString("F4", CultureInfo.InvariantCulture)}, IoU={coverageMetrics.IntersectionOverUnion.ToString("F4", CultureInfo.InvariantCulture)}, missing={coverageMetrics.MissingGeometryPixels}, extra={coverageMetrics.ExtraGeometryPixels}, mismatchRatio={coverageMetrics.CoverageMismatchRatio.ToString("F4", CultureInfo.InvariantCulture)}");
         }
 
         if (RegionResults.Count > 0)
@@ -948,8 +1009,49 @@ public sealed record VisualComparisonReport(
                 else
                 {
                     var m = r.Metrics;
-                    string psnr = double.IsPositiveInfinity(m.PsnrDb) ? "Inf" : m.PsnrDb.ToString("F2", CultureInfo.InvariantCulture);
+                    string psnr = FormatPsnrTableCell(m.PsnrDb, m.PsnrApplicable);
                     sb.AppendLine($"| {r.Name} | {r.ProbeKind} | ({r.X},{r.Y}) {r.Width}x{r.Height} | {(r.Passed ? "PASS" : "FAIL")} | {m.MaeRgb.ToString("F3", CultureInfo.InvariantCulture)} | {m.Ssim.ToString("F4", CultureInfo.InvariantCulture)} | {m.MeanDeltaE76.ToString("F3", CultureInfo.InvariantCulture)} | {psnr} |");
+                }
+            }
+        }
+
+        if (DivergenceAnalysis != null)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## Divergence Analysis");
+            sb.AppendLine();
+            sb.AppendLine($"- Total divergent pixels: {DivergenceAnalysis.TotalDivergentPixels} ({(DivergenceAnalysis.DivergentPixelRatio * 100.0).ToString("F3", CultureInfo.InvariantCulture)}%)");
+            sb.AppendLine($"- Detected regions: {DivergenceAnalysis.Regions.Count}");
+
+            if (DivergenceAnalysis.Regions.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("| # | Bounds | Pixels | Ratio | Mean Err | Max Err | Severity | Channel | Primary Attribution |");
+                sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+                for (int i = 0; i < DivergenceAnalysis.Regions.Count; i++)
+                {
+                    var region = DivergenceAnalysis.Regions[i];
+                    string primary = region.Attributions.Count > 0
+                        ? FormatAttributionSummary(region.Attributions[0])
+                        : "-";
+                    sb.AppendLine(
+                        $"| {region.RegionIndex} | ({region.X},{region.Y}) {region.Width}x{region.Height} | {region.DivergentPixelCount} | " +
+                        $"{region.RegionDivergenceRatio.ToString("F3", CultureInfo.InvariantCulture)} | {region.MeanError.ToString("F3", CultureInfo.InvariantCulture)} | " +
+                        $"{region.MaxError.ToString("F3", CultureInfo.InvariantCulture)} | {region.SeverityScore.ToString("F2", CultureInfo.InvariantCulture)} | " +
+                        $"{region.DominantChannel} | {primary} |");
+                }
+            }
+
+            if (DivergenceAnalysis.TopCulprits.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("### Top Culprits");
+                sb.AppendLine();
+                for (int i = 0; i < DivergenceAnalysis.TopCulprits.Count; i++)
+                {
+                    var culprit = DivergenceAnalysis.TopCulprits[i];
+                    sb.AppendLine(
+                        $"- {FormatAttributionSummary(culprit)} — {culprit.DivergentPixelCount} px ({(culprit.ShareOfRegionDivergentPixels * 100.0).ToString("F2", CultureInfo.InvariantCulture)}%)");
                 }
             }
         }
@@ -977,6 +1079,42 @@ public sealed record VisualComparisonReport(
         }
 
         return sb.ToString();
+    }
+
+    private static string FormatPsnr(double psnrDb, bool applicable, string format)
+    {
+        if (!applicable || double.IsNaN(psnrDb))
+        {
+            return "N/A";
+        }
+        return double.IsPositiveInfinity(psnrDb)
+            ? "Inf dB"
+            : $"{psnrDb.ToString(format, CultureInfo.InvariantCulture)} dB";
+    }
+
+    private static string FormatPsnrTableCell(double psnrDb, bool applicable)
+    {
+        if (!applicable || double.IsNaN(psnrDb))
+        {
+            return "N/A";
+        }
+        return double.IsPositiveInfinity(psnrDb)
+            ? "Inf"
+            : psnrDb.ToString("F2", CultureInfo.InvariantCulture);
+    }
+
+    private static string FormatAttributionSummary(VisualDivergenceAttribution attribution)
+    {
+        if (attribution.Draw == null)
+        {
+            return $"objectId={attribution.ObjectId}, materialId={attribution.MaterialId}";
+        }
+
+        var d = attribution.Draw;
+        string textureList = d.Textures.Count == 0
+            ? "none"
+            : string.Join(", ", d.Textures.Select(t => $"{t.SlotName}:{t.TextureName}"));
+        return $"obj={d.GameObjectName} (#{d.ItemIndex}), mat={d.MaterialName} (key={d.MaterialKey}), tex=[{textureList}], shader={d.ShaderName}, variant={d.VariantKey}, pass={d.PassName}[{d.PassIndex}] ({d.LightMode})";
     }
 }
 

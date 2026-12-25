@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -35,7 +36,12 @@ public sealed record VisualCaptureRequest(
     bool CaptureHdrPixels = false,
     float AnimationTimeSeconds = 0f,
     float ParticleSimulationTimeSeconds = 0f,
-    string? OutputArtifactsDirectory = null);
+    string? OutputArtifactsDirectory = null,
+    Scene3DDiagnosticBufferMode DiagnosticMode = Scene3DDiagnosticBufferMode.None,
+    bool CaptureIdBuffers = false,
+    bool CaptureDrawAttributions = false,
+    VisualCameraSettings? PreviousCamera = null,
+    bool CaptureDepthBuffer = false);
 
 public sealed record VisualCaptureResult(
     VisualImageBuffer Image,
@@ -44,7 +50,14 @@ public sealed record VisualCaptureResult(
     int RenderedDrawCount,
     int RealShaderDrawCount,
     int FallbackPbrDrawCount,
-    double RenderDurationMs);
+    double RenderDurationMs,
+    Scene3DDiagnosticBufferMode ActiveDiagnosticMode = Scene3DDiagnosticBufferMode.None,
+    float[]? DepthBuffer = null,
+    int[]? ObjectIdBuffer = null,
+    int[]? MaterialIdBuffer = null,
+    Half[]? PrePostProcessingHdrRgba = null,
+    IReadOnlyDictionary<int, Scene3DDrawAttribution>? DrawAttributionsByItemIndex = null,
+    IReadOnlyDictionary<int, Scene3DDrawAttribution>? DrawAttributionsByMaterialKey = null);
 
 public sealed class Scene3DVisualCaptureService
 {
@@ -226,13 +239,21 @@ public sealed class Scene3DVisualCaptureService
             .ToDictionary(static g => g.Key, static g => g.First());
         var declaredLightmapsFrozen = declaredLightmaps.ToFrozenDictionary();
 
+        bool captureAttributions = request.CaptureDrawAttributions || request.CaptureIdBuffers;
         var uploadedMeshKeys = new Dictionary<int, int>();
         var preparedRealMaterials = new Dictionary<int, bool>();
+        var realMaterialAttributions = captureAttributions ? new Dictionary<int, RealMaterialAttributionInfo>() : null;
         var fallbackTextureMeta = new Dictionary<int, Scene3DFallbackTextureMetadata>();
         var uploadedFallbackTextures = new HashSet<(int TextureIndex, bool Srgb)>();
         var preparedFallbackMaterials = new HashSet<int>();
+        var fallbackAttributionData = captureAttributions ? new Dictionary<int, FallbackPbrMaterialData>() : null;
+        var serializedFilesByName = captureAttributions ? BuildSerializedFileLookup(manager.assetsFileList) : null;
+        var materialObjectCache = captureAttributions ? new Dictionary<(string FileName, long PathId), Material?>() : null;
+        var drawAttributionsByItemIndex = captureAttributions ? new Dictionary<int, Scene3DDrawAttribution>() : null;
+        var drawAttributionsByMaterialKey = captureAttributions ? new Dictionary<int, Scene3DDrawAttribution>() : null;
         var draws = new List<Scene3DShaderDraw>(snapshot.Items.Count);
         var loadedProbeBounds = new List<Scene3DReflectionProbeBounds>();
+        string defaultPipelineLabel = ResolveEnvironmentPipelineLabel(environment);
 
         if (snapshot.ReflectionProbes.Count > 0)
         {
@@ -303,6 +324,9 @@ public sealed class Scene3DVisualCaptureService
 
             bool usedRealShader = false;
             int materialKey = 0;
+            bool isLightmapped = false;
+            bool hasDirLm = false;
+            bool hasShadowMask = false;
             if (!SceneMaterialVariants.IsSpriteFallbackRenderItem(item) && (item.MaterialPathId != 0 || item.GameObjectPathId != 0))
             {
                 if (variants.TryGetRealMaterialKey(
@@ -314,9 +338,9 @@ public sealed class Scene3DVisualCaptureService
                     variantEnableAdditionalLights,
                     device.BackendKind,
                     out int realMatKey,
-                    out bool isLightmapped,
-                    out bool hasDirLm,
-                    out bool hasShadowMask))
+                    out isLightmapped,
+                    out hasDirLm,
+                    out hasShadowMask))
                 {
                     if (!preparedRealMaterials.TryGetValue(realMatKey, out bool ready))
                     {
@@ -334,6 +358,10 @@ public sealed class Scene3DVisualCaptureService
                             if (prepared != null && D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out _))
                             {
                                 renderer.AddMaterial(realMatKey, prepared.Scene);
+                                if (realMaterialAttributions != null)
+                                {
+                                    realMaterialAttributions[realMatKey] = ExtractRealMaterialAttributionInfo(prepared.Scene);
+                                }
                                 ready = true;
                             }
                         }
@@ -360,6 +388,10 @@ public sealed class Scene3DVisualCaptureService
                     EnsureFallbackTexturesUploaded(renderer, session, snapshot, item, cache, uploadedFallbackTextures, fallbackTextureMeta, cancellationToken);
                     var fallbackData = ScenePbrMaterials.BuildFallbackPbrMaterialData(item, liveOverride: null, fallbackTextureMeta, sessionTextureOverrides: null);
                     renderer.SetFallbackMaterial(materialKey, fallbackData);
+                    if (fallbackAttributionData != null)
+                    {
+                        fallbackAttributionData[materialKey] = fallbackData;
+                    }
                 }
             }
 
@@ -392,6 +424,28 @@ public sealed class Scene3DVisualCaptureService
             {
                 if (usedRealShader) realShaderDrawCount++;
                 else fallbackPbrDrawCount++;
+
+                if (drawAttributionsByItemIndex != null && drawAttributionsByMaterialKey != null)
+                {
+                    var attribution = BuildBundleDrawAttribution(
+                        item,
+                        materialKey,
+                        usedRealShader,
+                        isLightmapped,
+                        hasDirLm,
+                        hasShadowMask,
+                        variantFogMode,
+                        request.EnableShadows && variantEnableShadows,
+                        variantEnableAdditionalLights,
+                        defaultPipelineLabel,
+                        snapshot,
+                        serializedFilesByName!,
+                        materialObjectCache!,
+                        realMaterialAttributions!,
+                        fallbackAttributionData!);
+                    drawAttributionsByItemIndex[item.Index] = attribution;
+                    drawAttributionsByMaterialKey.TryAdd(materialKey, attribution);
+                }
             }
         }
 
@@ -402,8 +456,42 @@ public sealed class Scene3DVisualCaptureService
             EnableFog = request.EnableFog,
             RequireCpuReadback = true,
             UseSharedPresent = false,
-            CaptureHdrPixels = request.CaptureHdrPixels
+            CaptureHdrPixels = request.CaptureHdrPixels,
+            DiagnosticMode = request.DiagnosticMode,
+            CaptureIdBuffers = request.CaptureIdBuffers,
+            CaptureDepthBuffer = request.CaptureDepthBuffer
         };
+
+        if (request.PreviousCamera != null)
+        {
+            var (prevViewRh, prevProjGl, prevEyeRh) = BuildSceneRendererCamera(request.PreviousCamera, request.Width, request.Height);
+            var (prevViewUnity, prevProjUnity, prevEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(prevViewRh, prevProjGl, prevEyeRh);
+            var prevLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
+                snapshot.SceneLights,
+                useSceneLights: snapshot.SceneLights.Count > 0,
+                snapshot.Environment,
+                prevEyeRh);
+            var warmUpOptions = renderOptions with
+            {
+                DiagnosticMode = request.DiagnosticMode == Scene3DDiagnosticBufferMode.MotionVectors
+                    ? Scene3DDiagnosticBufferMode.MotionVectors
+                    : Scene3DDiagnosticBufferMode.None,
+                RequireCpuReadback = false,
+                UseSharedPresent = false,
+                CaptureHdrPixels = false,
+                CaptureIdBuffers = false,
+                CaptureDepthBuffer = false
+            };
+            renderer.Render(
+                draws, prevViewUnity, prevProjUnity, prevEyeUnity,
+                request.Width, request.Height,
+                request.AnimationTimeSeconds,
+                cancellationToken,
+                warmUpOptions,
+                sceneLighting: prevLighting,
+                cameraNear: request.PreviousCamera.NearClip,
+                cameraFar: request.PreviousCamera.FarClip);
+        }
 
         var startTimestamp = Stopwatch.GetTimestamp();
         var frame = renderer.Render(
@@ -479,7 +567,14 @@ public sealed class Scene3DVisualCaptureService
             RenderedDrawCount: frame.RenderedItemIndices.Count,
             RealShaderDrawCount: realShaderDrawCount,
             FallbackPbrDrawCount: fallbackPbrDrawCount,
-            RenderDurationMs: renderDurationMs);
+            RenderDurationMs: renderDurationMs,
+            ActiveDiagnosticMode: frame.ActiveDiagnosticMode,
+            DepthBuffer: frame.Depth,
+            ObjectIdBuffer: frame.ObjectIdBuffer,
+            MaterialIdBuffer: frame.MaterialIdBuffer,
+            PrePostProcessingHdrRgba: frame.PrePostProcessingHdrRgba,
+            DrawAttributionsByItemIndex: drawAttributionsByItemIndex,
+            DrawAttributionsByMaterialKey: drawAttributionsByMaterialKey);
     }
 
     public VisualCaptureResult CaptureSyntheticScene(
@@ -545,8 +640,37 @@ public sealed class Scene3DVisualCaptureService
             EnableFog = request.EnableFog,
             RequireCpuReadback = true,
             UseSharedPresent = false,
-            CaptureHdrPixels = request.CaptureHdrPixels
+            CaptureHdrPixels = request.CaptureHdrPixels,
+            DiagnosticMode = request.DiagnosticMode,
+            CaptureIdBuffers = request.CaptureIdBuffers,
+            CaptureDepthBuffer = request.CaptureDepthBuffer
         };
+
+        if (request.PreviousCamera != null)
+        {
+            var (prevViewRh, prevProjGl, prevEyeRh) = BuildSceneRendererCamera(request.PreviousCamera, request.Width, request.Height);
+            var (prevViewUnity, prevProjUnity, prevEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(prevViewRh, prevProjGl, prevEyeRh);
+            var warmUpOptions = renderOptions with
+            {
+                DiagnosticMode = request.DiagnosticMode == Scene3DDiagnosticBufferMode.MotionVectors
+                    ? Scene3DDiagnosticBufferMode.MotionVectors
+                    : Scene3DDiagnosticBufferMode.None,
+                RequireCpuReadback = false,
+                UseSharedPresent = false,
+                CaptureHdrPixels = false,
+                CaptureIdBuffers = false,
+                CaptureDepthBuffer = false
+            };
+            renderer.Render(
+                draws, prevViewUnity, prevProjUnity, prevEyeUnity,
+                request.Width, request.Height,
+                request.AnimationTimeSeconds,
+                cancellationToken,
+                warmUpOptions,
+                sceneLighting: syntheticScene.EffectiveLighting,
+                cameraNear: request.PreviousCamera.NearClip,
+                cameraFar: request.PreviousCamera.FarClip);
+        }
 
         var startTimestamp = Stopwatch.GetTimestamp();
         var frame = renderer.Render(
@@ -605,11 +729,22 @@ public sealed class Scene3DVisualCaptureService
             TonemappingMode: tonemapMode,
             AnimationTimeSeconds: syntheticScene.AnimationTimeSeconds,
             ParticleSimulationTimeSeconds: syntheticScene.ParticleSimulationTimeSeconds,
-            AntialiasingSettings: syntheticScene.Metadata.AntialiasingSettings,
+            AntialiasingSettings: new VisualAntialiasingSettings("None", 1, false),
             RenderTargetFormat: BuildRenderTargetFormat(request.CaptureHdrPixels),
             HdrCaptureEnabled: request.CaptureHdrPixels,
             CollectedProbes: syntheticScene.IncludedProbes,
             UncollectedProbes: Array.Empty<VisualReferenceProbeKind>());
+
+        Dictionary<int, Scene3DDrawAttribution>? drawAttributionsByItemIndex = null;
+        Dictionary<int, Scene3DDrawAttribution>? drawAttributionsByMaterialKey = null;
+        if (request.CaptureDrawAttributions || request.CaptureIdBuffers)
+        {
+            BuildSyntheticDrawAttributions(
+                syntheticScene,
+                trace.RenderPipeline,
+                out drawAttributionsByItemIndex,
+                out drawAttributionsByMaterialKey);
+        }
 
         var image = new VisualImageBuffer(frame.Width, frame.Height, frame.RgbaPixels, frame.HdrRgbaPixels);
         SaveCaptureArtifactIfRequested(image, request.OutputArtifactsDirectory);
@@ -621,7 +756,218 @@ public sealed class Scene3DVisualCaptureService
             RenderedDrawCount: frame.RenderedItemIndices.Count,
             RealShaderDrawCount: 0,
             FallbackPbrDrawCount: draws.Length,
-            RenderDurationMs: renderDurationMs);
+            RenderDurationMs: renderDurationMs,
+            ActiveDiagnosticMode: frame.ActiveDiagnosticMode,
+            DepthBuffer: frame.Depth,
+            ObjectIdBuffer: frame.ObjectIdBuffer,
+            MaterialIdBuffer: frame.MaterialIdBuffer,
+            PrePostProcessingHdrRgba: frame.PrePostProcessingHdrRgba,
+            DrawAttributionsByItemIndex: drawAttributionsByItemIndex,
+            DrawAttributionsByMaterialKey: drawAttributionsByMaterialKey);
+    }
+
+    public VisualCaptureResult CaptureDiagnosticBuffer(
+        string bundleOrFolderPath,
+        VisualCaptureRequest request,
+        Scene3DDiagnosticBufferMode mode,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var effectiveRequest = request with
+        {
+            DiagnosticMode = mode,
+            CaptureIdBuffers = request.CaptureIdBuffers || mode is Scene3DDiagnosticBufferMode.ObjectId or Scene3DDiagnosticBufferMode.MaterialId
+        };
+        var result = CaptureUnityBundleScene(bundleOrFolderPath, effectiveRequest, cancellationToken);
+        SaveDiagnosticArtifactIfRequested(result.Image, mode, request.OutputArtifactsDirectory);
+        return result;
+    }
+
+    public VisualCaptureResult CaptureDiagnosticBuffer(
+        SyntheticVisualReferenceScene syntheticScene,
+        VisualCaptureRequest request,
+        Scene3DDiagnosticBufferMode mode,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var effectiveRequest = request with
+        {
+            DiagnosticMode = mode,
+            CaptureIdBuffers = request.CaptureIdBuffers || mode is Scene3DDiagnosticBufferMode.ObjectId or Scene3DDiagnosticBufferMode.MaterialId
+        };
+        var result = CaptureSyntheticScene(syntheticScene, effectiveRequest, cancellationToken);
+        SaveDiagnosticArtifactIfRequested(result.Image, mode, request.OutputArtifactsDirectory);
+        return result;
+    }
+
+    public VisualComparisonReport CompareWithDiagnostics(
+        VisualReferenceMetadata reference,
+        VisualImageBuffer referenceImage,
+        VisualCaptureResult actual,
+        VisualImageBuffer? referenceNormals = null,
+        VisualImageBuffer? actualNormals = null,
+        float[]? referenceDepth = null,
+        float[]? actualDepth = null,
+        VisualComparisonThresholds? thresholds = null,
+        VisualDivergenceDetectionOptions? divergenceOptions = null,
+        string? artifactOutputDir = null)
+    {
+        ArgumentNullException.ThrowIfNull(reference);
+        ArgumentNullException.ThrowIfNull(referenceImage);
+        ArgumentNullException.ThrowIfNull(actual);
+
+        var baseReport = CompareReferenceImage(reference, referenceImage, actual, thresholds, artifactOutputDir: null);
+        int width = referenceImage.Width;
+        int height = referenceImage.Height;
+        int expectedPixels = checked(width * height);
+
+        float[]? effectiveActualDepth = actualDepth
+            ?? (actual.DepthBuffer is { Length: > 0 } capturedDepth && capturedDepth.Length == expectedPixels
+                ? capturedDepth
+                : null);
+
+        VisualNormalComparisonMetrics? normalMetrics = null;
+        if (referenceNormals != null && actualNormals != null)
+        {
+            normalMetrics = VisualImageMetrics.CompareNormals(referenceNormals, actualNormals);
+        }
+
+        VisualDepthComparisonMetrics? depthMetrics = null;
+        if (referenceDepth != null && effectiveActualDepth != null)
+        {
+            depthMetrics = VisualImageMetrics.CompareDepth(width, height, referenceDepth, effectiveActualDepth);
+        }
+
+        bool writeArtifacts = !string.IsNullOrWhiteSpace(artifactOutputDir);
+        bool[]? pooledRefCoverage = null;
+        bool[]? pooledActCoverage = null;
+        VisualGeometryCoverageMetrics? coverageMetrics = null;
+        bool coverageFromDepth = referenceDepth != null && effectiveActualDepth != null;
+
+        try
+        {
+            if (coverageFromDepth)
+            {
+                coverageMetrics = VisualImageMetrics.CompareGeometryCoverageFromDepth(width, height, referenceDepth!, effectiveActualDepth!);
+            }
+            else if (TryBuildCoverageMasksFromObjectId(
+                referenceImage,
+                referenceNormals,
+                actual.ObjectIdBuffer,
+                expectedPixels,
+                out pooledRefCoverage,
+                out pooledActCoverage))
+            {
+                coverageMetrics = VisualImageMetrics.CompareGeometryCoverage(
+                    width,
+                    height,
+                    pooledRefCoverage!.AsSpan(0, expectedPixels),
+                    pooledActCoverage!.AsSpan(0, expectedPixels));
+            }
+
+            var divergence = VisualDivergenceAnalyzer.Analyze(
+                referenceImage,
+                actual.Image,
+                referenceNormals,
+                actualNormals,
+                referenceDepth,
+                effectiveActualDepth,
+                actual.ObjectIdBuffer,
+                actual.MaterialIdBuffer,
+                actual.DrawAttributionsByItemIndex,
+                actual.DrawAttributionsByMaterialKey,
+                divergenceOptions);
+
+            string? actualImagePath = null;
+            string? diffImagePath = null;
+            string? sideBySideImagePath = null;
+
+            if (writeArtifacts)
+            {
+                Directory.CreateDirectory(artifactOutputDir!);
+                actualImagePath = Path.Combine(artifactOutputDir!, "actual.png");
+                diffImagePath = Path.Combine(artifactOutputDir!, "diff.png");
+                sideBySideImagePath = Path.Combine(artifactOutputDir!, "side-by-side.png");
+
+                VisualPngCodec.SaveRgba8(actualImagePath, actual.Image);
+                VisualPngCodec.SaveRgba8(diffImagePath, VisualImageMetrics.GenerateAmplifiedDiffMap(referenceImage, actual.Image));
+                VisualPngCodec.SaveRgba8(
+                    Path.Combine(artifactOutputDir!, "diff-luminance.png"),
+                    VisualImageMetrics.GenerateLuminanceDiffMap(referenceImage, actual.Image));
+                VisualPngCodec.SaveRgba8(
+                    Path.Combine(artifactOutputDir!, "diff-alpha.png"),
+                    VisualImageMetrics.GenerateAlphaDiffMap(referenceImage, actual.Image));
+
+                if (referenceNormals != null && actualNormals != null)
+                {
+                    VisualPngCodec.SaveRgba8(
+                        Path.Combine(artifactOutputDir!, "diff-normals.png"),
+                        VisualImageMetrics.GenerateNormalAngularErrorMap(referenceNormals, actualNormals));
+                }
+
+                if (coverageFromDepth)
+                {
+                    VisualPngCodec.SaveRgba8(
+                        Path.Combine(artifactOutputDir!, "diff-depth.png"),
+                        VisualImageMetrics.GenerateDepthDiffMap(width, height, referenceDepth!, effectiveActualDepth!));
+                    VisualPngCodec.SaveRgba8(
+                        Path.Combine(artifactOutputDir!, "diff-coverage.png"),
+                        VisualImageMetrics.GenerateGeometryCoverageDiffMap(width, height, referenceDepth!, effectiveActualDepth!));
+                }
+                else if (pooledRefCoverage != null && pooledActCoverage != null)
+                {
+                    VisualPngCodec.SaveRgba8(
+                        Path.Combine(artifactOutputDir!, "diff-coverage.png"),
+                        VisualImageMetrics.GenerateGeometryCoverageDiffMap(
+                            width,
+                            height,
+                            pooledRefCoverage.AsSpan(0, expectedPixels),
+                            pooledActCoverage.AsSpan(0, expectedPixels)));
+                }
+
+                VisualPngCodec.SaveRgba8(
+                    sideBySideImagePath,
+                    VisualImageMetrics.GenerateSideBySideComposite(referenceImage, actual.Image));
+            }
+
+            var updatedFullFrame = baseReport.FullFrameMetrics with
+            {
+                NormalMetrics = normalMetrics,
+                DepthMetrics = depthMetrics,
+                CoverageMetrics = coverageMetrics
+            };
+
+            var report = baseReport with
+            {
+                FullFrameMetrics = updatedFullFrame,
+                ActualImagePath = actualImagePath,
+                DiffImagePath = diffImagePath,
+                SideBySideImagePath = sideBySideImagePath,
+                NormalMetrics = normalMetrics,
+                DepthMetrics = depthMetrics,
+                CoverageMetrics = coverageMetrics,
+                DivergenceAnalysis = divergence
+            };
+
+            if (writeArtifacts)
+            {
+                report.WriteJson(Path.Combine(artifactOutputDir!, "report.json"));
+                File.WriteAllText(Path.Combine(artifactOutputDir!, "summary.md"), report.FormatMarkdownSummary(), Encoding.UTF8);
+            }
+
+            return report;
+        }
+        finally
+        {
+            if (pooledRefCoverage != null)
+            {
+                ArrayPool<bool>.Shared.Return(pooledRefCoverage);
+            }
+            if (pooledActCoverage != null)
+            {
+                ArrayPool<bool>.Shared.Return(pooledActCoverage);
+            }
+        }
     }
 
     public VisualCaptureResult CaptureSingleMaterialPreview(
@@ -1662,6 +2008,519 @@ public sealed class Scene3DVisualCaptureService
             Directory.CreateDirectory(outputDir);
             VisualPngCodec.SaveRgba8(Path.Combine(outputDir, "actual.png"), image);
         }
+    }
+
+    private static void SaveDiagnosticArtifactIfRequested(
+        VisualImageBuffer image,
+        Scene3DDiagnosticBufferMode mode,
+        string? outputDir)
+    {
+        if (!string.IsNullOrWhiteSpace(outputDir))
+        {
+            Directory.CreateDirectory(outputDir);
+            VisualPngCodec.SaveRgba8(Path.Combine(outputDir, $"diag-{mode}.png"), image);
+        }
+    }
+
+    private sealed record RealMaterialAttributionInfo(
+        string ShaderName,
+        string RenderPipeline,
+        IReadOnlyList<string> Keywords,
+        string PassName,
+        int PassIndex,
+        string LightMode,
+        int RenderQueue,
+        IReadOnlyList<(string SlotName, string? AssetCacheKey)> TextureSlots);
+
+    private static string ResolveEnvironmentPipelineLabel(Scene3DEnvironmentInfo? environment)
+    {
+        if (IsHdrpPipeline(environment))
+        {
+            return "HDRP";
+        }
+        if (environment?.UsesUniversalPipeline == true
+            || string.Equals(environment?.ActiveRenderPipeline, "URP", StringComparison.OrdinalIgnoreCase)
+            || (environment?.ActiveRenderPipeline?.Contains("Universal", StringComparison.OrdinalIgnoreCase) == true))
+        {
+            return "URP";
+        }
+        return "Built-in";
+    }
+
+    private static string FormatPipelineKind(Pipelines.RenderPipelineKind kind) =>
+        kind switch
+        {
+            Pipelines.RenderPipelineKind.Hdrp => "HDRP",
+            Pipelines.RenderPipelineKind.Urp => "URP",
+            _ => "Built-in"
+        };
+
+    private static Dictionary<string, SerializedFile> BuildSerializedFileLookup(IReadOnlyList<SerializedFile> files)
+    {
+        var map = new Dictionary<string, SerializedFile>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < files.Count; i++)
+        {
+            var sf = files[i];
+            if (!string.IsNullOrWhiteSpace(sf.fileName))
+            {
+                map.TryAdd(sf.fileName, sf);
+            }
+            if (!string.IsNullOrWhiteSpace(sf.originalPath))
+            {
+                map.TryAdd(Path.GetFileName(sf.originalPath), sf);
+            }
+        }
+        return map;
+    }
+
+    private static Material? ResolveMaterialObject(
+        Dictionary<string, SerializedFile> filesByName,
+        Dictionary<(string FileName, long PathId), Material?> cache,
+        string materialSourceFileName,
+        string fallbackSourceFileName,
+        long materialPathId)
+    {
+        if (materialPathId == 0)
+        {
+            return null;
+        }
+
+        string fileName = !string.IsNullOrWhiteSpace(materialSourceFileName)
+            ? materialSourceFileName
+            : fallbackSourceFileName;
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return null;
+        }
+
+        var key = (fileName, materialPathId);
+        if (cache.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        Material? resolved = null;
+        if ((filesByName.TryGetValue(fileName, out var sf)
+                || filesByName.TryGetValue(Path.GetFileName(fileName), out sf))
+            && sf.TryGetObject(materialPathId, out var obj)
+            && obj is Material mat)
+        {
+            resolved = mat;
+        }
+
+        cache[key] = resolved;
+        return resolved;
+    }
+
+    private static long ResolveShaderPathId(Material? material)
+    {
+        if (material == null)
+        {
+            return 0;
+        }
+        try
+        {
+            return material.m_Shader.TryGet(out var shader) && shader != null
+                ? shader.m_PathID
+                : material.m_Shader.m_PathID;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return material.m_Shader.m_PathID;
+        }
+    }
+
+    private static Dictionary<string, (long PathId, string Name)> BuildMaterialTextureLookup(Material? material)
+    {
+        var map = new Dictionary<string, (long PathId, string Name)>(StringComparer.Ordinal);
+        var texEnvs = material?.m_SavedProperties?.m_TexEnvs;
+        if (texEnvs == null)
+        {
+            return map;
+        }
+
+        for (int i = 0; i < texEnvs.Length; i++)
+        {
+            string slotName = texEnvs[i].Key;
+            var texPtr = texEnvs[i].Value?.m_Texture;
+            if (string.IsNullOrEmpty(slotName) || texPtr == null)
+            {
+                continue;
+            }
+
+            long pathId = texPtr.m_PathID;
+            string name = string.Empty;
+            try
+            {
+                if (texPtr.TryGet(out var unityTex) && unityTex != null)
+                {
+                    pathId = unityTex.m_PathID;
+                    name = unityTex.m_Name ?? string.Empty;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+            }
+
+            map.TryAdd(slotName, (pathId, name));
+        }
+
+        return map;
+    }
+
+    private static RealMaterialAttributionInfo ExtractRealMaterialAttributionInfo(ShaderPreviewScene scene)
+    {
+        ShaderPreviewDraw? firstDraw = null;
+        int firstDrawIndex = -1;
+        ShaderPreviewDraw? preferredDraw = null;
+        int preferredDrawIndex = -1;
+        int drawIndex = 0;
+
+        for (int i = 0; i < scene.Operations.Count; i++)
+        {
+            if (scene.Operations[i] is not ShaderPreviewDraw drawOp)
+            {
+                continue;
+            }
+
+            if (firstDraw == null)
+            {
+                firstDraw = drawOp;
+                firstDrawIndex = drawIndex;
+            }
+
+            if (preferredDraw == null && IsPrimaryColorLightMode(drawOp.Pass.LightMode))
+            {
+                preferredDraw = drawOp;
+                preferredDrawIndex = drawIndex;
+            }
+
+            drawIndex++;
+        }
+
+        var selectedDraw = preferredDraw ?? firstDraw;
+        int selectedIndex = preferredDraw != null ? preferredDrawIndex : firstDrawIndex;
+        var keywords = selectedDraw != null && selectedDraw.Pass.Keywords.Count > 0
+            ? selectedDraw.Pass.Keywords.ToArray()
+            : Array.Empty<string>();
+        string passName = selectedDraw != null
+            ? (!string.IsNullOrWhiteSpace(selectedDraw.Pass.PassName) ? selectedDraw.Pass.PassName : selectedDraw.Pass.LightMode)
+            : string.Empty;
+        string lightMode = selectedDraw?.Pass.LightMode ?? string.Empty;
+
+        var textureSlots = scene.Textures.Count == 0
+            ? (IReadOnlyList<(string SlotName, string? AssetCacheKey)>)Array.Empty<(string SlotName, string? AssetCacheKey)>()
+            : scene.Textures
+                .OrderBy(static kv => kv.Key, StringComparer.Ordinal)
+                .Select(static kv => (kv.Key, kv.Value.AssetCacheKey))
+                .ToArray();
+
+        return new RealMaterialAttributionInfo(
+            ShaderName: scene.ShaderName,
+            RenderPipeline: FormatPipelineKind(scene.PipelineKind),
+            Keywords: keywords,
+            PassName: passName,
+            PassIndex: selectedIndex,
+            LightMode: lightMode,
+            RenderQueue: scene.RenderQueue,
+            TextureSlots: textureSlots);
+    }
+
+    private static bool IsPrimaryColorLightMode(string lightMode) =>
+        string.Equals(lightMode, "ForwardBase", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(lightMode, "UniversalForward", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(lightMode, "UniversalForwardOnly", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(lightMode, "Forward", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(lightMode, "GBuffer", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(lightMode, "ForwardOnly", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(lightMode, "Always", StringComparison.OrdinalIgnoreCase);
+
+    private static Scene3DDrawAttribution BuildBundleDrawAttribution(
+        Scene3DRenderItem item,
+        int materialKey,
+        bool usedRealShader,
+        bool isLightmapped,
+        bool hasDirLightmap,
+        bool hasShadowMask,
+        int variantFogMode,
+        bool enableShadows,
+        bool enableAdditionalLights,
+        string defaultPipelineLabel,
+        Scene3DPreviewSnapshot snapshot,
+        Dictionary<string, SerializedFile> filesByName,
+        Dictionary<(string FileName, long PathId), Material?> materialCache,
+        Dictionary<int, RealMaterialAttributionInfo> realMaterialAttributions,
+        Dictionary<int, FallbackPbrMaterialData> fallbackAttributionData)
+    {
+        var material = ResolveMaterialObject(filesByName, materialCache, item.MaterialSourceFileName, item.SourceFileName, item.MaterialPathId);
+        long shaderPathId = ResolveShaderPathId(material);
+        var materialTexLookup = BuildMaterialTextureLookup(material);
+
+        if (usedRealShader && realMaterialAttributions.TryGetValue(materialKey, out var realInfo))
+        {
+            var textures = realInfo.TextureSlots.Count == 0
+                ? (IReadOnlyList<Scene3DTextureBindingAttribution>)Array.Empty<Scene3DTextureBindingAttribution>()
+                : BuildRealTextureAttributions(realInfo.TextureSlots, materialTexLookup);
+            string variantKey =
+                $"mat:{materialKey}|lm:{(isLightmapped ? 1 : 0)}|dir:{(hasDirLightmap ? 1 : 0)}|sm:{(hasShadowMask ? 1 : 0)}|fog:{variantFogMode}|sh:{(enableShadows ? 1 : 0)}|al:{(enableAdditionalLights ? 1 : 0)}";
+
+            return new Scene3DDrawAttribution(
+                ItemIndex: item.Index,
+                GameObjectName: item.Name,
+                GameObjectPathId: item.GameObjectPathId,
+                HierarchyPath: item.HierarchyPath,
+                SourceFileName: item.SourceFileName,
+                MaterialKey: materialKey,
+                MaterialName: item.MaterialName,
+                MaterialPathId: item.MaterialPathId,
+                MaterialSourceFileName: item.MaterialSourceFileName,
+                IsFallbackPbr: false,
+                Textures: textures,
+                ShaderName: !string.IsNullOrWhiteSpace(realInfo.ShaderName) ? realInfo.ShaderName : item.ShaderName,
+                ShaderPathId: shaderPathId,
+                RenderPipeline: realInfo.RenderPipeline,
+                VariantKey: variantKey,
+                Keywords: realInfo.Keywords,
+                Defines: Array.Empty<string>(),
+                PassName: realInfo.PassName,
+                PassIndex: realInfo.PassIndex,
+                LightMode: realInfo.LightMode,
+                RenderQueue: realInfo.RenderQueue);
+        }
+
+        fallbackAttributionData.TryGetValue(materialKey, out var fallbackData);
+        var fallbackTextures = BuildFallbackTextureAttributions(fallbackData, snapshot, materialTexLookup);
+        string fallbackShaderName = !string.IsNullOrWhiteSpace(item.ShaderName)
+            ? item.ShaderName
+            : "AssetStudio/FallbackPbr";
+
+        return new Scene3DDrawAttribution(
+            ItemIndex: item.Index,
+            GameObjectName: item.Name,
+            GameObjectPathId: item.GameObjectPathId,
+            HierarchyPath: item.HierarchyPath,
+            SourceFileName: item.SourceFileName,
+            MaterialKey: materialKey,
+            MaterialName: item.MaterialName,
+            MaterialPathId: item.MaterialPathId,
+            MaterialSourceFileName: item.MaterialSourceFileName,
+            IsFallbackPbr: true,
+            Textures: fallbackTextures,
+            ShaderName: fallbackShaderName,
+            ShaderPathId: shaderPathId,
+            RenderPipeline: defaultPipelineLabel,
+            VariantKey: "fallback-pbr",
+            Keywords: Array.Empty<string>(),
+            Defines: Array.Empty<string>(),
+            PassName: "FallbackPbr",
+            PassIndex: 0,
+            LightMode: "ForwardBase",
+            RenderQueue: fallbackData?.RenderQueue ?? (item.AlphaMode == 2 ? 3000 : (item.AlphaMode == 1 ? 2450 : 2000)));
+    }
+
+    private static IReadOnlyList<Scene3DTextureBindingAttribution> BuildRealTextureAttributions(
+        IReadOnlyList<(string SlotName, string? AssetCacheKey)> textureSlots,
+        Dictionary<string, (long PathId, string Name)> materialTexLookup)
+    {
+        var list = new Scene3DTextureBindingAttribution[textureSlots.Count];
+        for (int i = 0; i < textureSlots.Count; i++)
+        {
+            var (slotName, assetCacheKey) = textureSlots[i];
+            long pathId = 0;
+            string texName = !string.IsNullOrWhiteSpace(assetCacheKey) ? assetCacheKey : slotName;
+            if (materialTexLookup.TryGetValue(slotName, out var matTex))
+            {
+                pathId = matTex.PathId;
+                if (!string.IsNullOrWhiteSpace(matTex.Name))
+                {
+                    texName = matTex.Name;
+                }
+            }
+            list[i] = new Scene3DTextureBindingAttribution(slotName, texName, pathId, assetCacheKey);
+        }
+        return list;
+    }
+
+    private static IReadOnlyList<Scene3DTextureBindingAttribution> BuildFallbackTextureAttributions(
+        FallbackPbrMaterialData? fallbackData,
+        Scene3DPreviewSnapshot? snapshot,
+        Dictionary<string, (long PathId, string Name)>? materialTexLookup)
+    {
+        if (fallbackData == null)
+        {
+            return Array.Empty<Scene3DTextureBindingAttribution>();
+        }
+
+        var list = new List<Scene3DTextureBindingAttribution>(4 + fallbackData.HdrpMaps.Length);
+        AddFallbackTextureBinding(list, "_BaseMap", fallbackData.BaseMap, fallbackData.BaseMapTextureIndex, snapshot, materialTexLookup);
+        AddFallbackTextureBinding(list, "_BumpMap", fallbackData.NormalMap, fallbackData.NormalMapTextureIndex, snapshot, materialTexLookup);
+        AddFallbackTextureBinding(list, "_MaskMap", fallbackData.MaskMap, fallbackData.MaskMapTextureIndex, snapshot, materialTexLookup);
+        AddFallbackTextureBinding(list, "_EmissionMap", fallbackData.EmissionMap, fallbackData.EmissionMapTextureIndex, snapshot, materialTexLookup);
+        for (int i = 0; i < fallbackData.HdrpMaps.Length; i++)
+        {
+            var entry = fallbackData.HdrpMaps[i];
+            AddFallbackTextureBinding(list, $"_HdrpMap_{entry.Slot}", entry.Texture, entry.TextureIndex, snapshot, materialTexLookup);
+        }
+        return list.Count == 0 ? Array.Empty<Scene3DTextureBindingAttribution>() : list;
+    }
+
+    private static void AddFallbackTextureBinding(
+        List<Scene3DTextureBindingAttribution> destination,
+        string slotName,
+        ShaderPreviewTexture? texture,
+        int textureIndex,
+        Scene3DPreviewSnapshot? snapshot,
+        Dictionary<string, (long PathId, string Name)>? materialTexLookup)
+    {
+        if (texture == null && textureIndex < 0)
+        {
+            return;
+        }
+
+        long pathId = 0;
+        string? directName = null;
+        string? assetCacheKey = texture?.AssetCacheKey;
+
+        if (snapshot != null && textureIndex >= 0 && textureIndex < snapshot.UniqueTextures.Count)
+        {
+            var texRef = snapshot.UniqueTextures[textureIndex];
+            if (!string.IsNullOrWhiteSpace(texRef.AssetUniqueId))
+            {
+                assetCacheKey ??= texRef.AssetUniqueId;
+                int hashIdx = texRef.AssetUniqueId.LastIndexOf('#');
+                if (hashIdx > 0 && long.TryParse(texRef.AssetUniqueId.AsSpan(hashIdx + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedId))
+                {
+                    pathId = parsedId;
+                }
+            }
+            if (snapshot.DirectTexturesByIndex != null
+                && snapshot.DirectTexturesByIndex.TryGetValue(textureIndex, out var directTex)
+                && directTex != null
+                && !string.IsNullOrWhiteSpace(directTex.m_Name))
+            {
+                directName = directTex.m_Name;
+            }
+        }
+
+        if (materialTexLookup != null && materialTexLookup.TryGetValue(slotName, out var matTex))
+        {
+            if (pathId == 0)
+            {
+                pathId = matTex.PathId;
+            }
+            if (string.IsNullOrWhiteSpace(directName) && !string.IsNullOrWhiteSpace(matTex.Name))
+            {
+                directName = matTex.Name;
+            }
+        }
+
+        string textureName = !string.IsNullOrWhiteSpace(directName)
+            ? directName
+            : (!string.IsNullOrWhiteSpace(assetCacheKey) ? assetCacheKey : slotName);
+        destination.Add(new Scene3DTextureBindingAttribution(slotName, textureName, pathId, assetCacheKey));
+    }
+
+    private static void BuildSyntheticDrawAttributions(
+        SyntheticVisualReferenceScene syntheticScene,
+        string renderPipeline,
+        out Dictionary<int, Scene3DDrawAttribution> byItemIndex,
+        out Dictionary<int, Scene3DDrawAttribution> byMaterialKey)
+    {
+        var materialsByKey = new Dictionary<int, FallbackPbrMaterialData>(syntheticScene.Materials.Count);
+        for (int i = 0; i < syntheticScene.Materials.Count; i++)
+        {
+            var mat = syntheticScene.Materials[i];
+            materialsByKey[mat.MaterialKey] = mat.Data;
+        }
+
+        byItemIndex = new Dictionary<int, Scene3DDrawAttribution>(syntheticScene.Draws.Count);
+        byMaterialKey = new Dictionary<int, Scene3DDrawAttribution>(syntheticScene.Materials.Count);
+        string sceneName = syntheticScene.Metadata.SceneName;
+
+        for (int i = 0; i < syntheticScene.Draws.Count; i++)
+        {
+            var draw = syntheticScene.Draws[i];
+            materialsByKey.TryGetValue(draw.MaterialKey, out var matData);
+            var textures = BuildFallbackTextureAttributions(matData, snapshot: null, materialTexLookup: null);
+            string objectName = $"SyntheticObject_{draw.ItemIndex}";
+            var attribution = new Scene3DDrawAttribution(
+                ItemIndex: draw.ItemIndex,
+                GameObjectName: objectName,
+                GameObjectPathId: 0,
+                HierarchyPath: $"/{sceneName}/{objectName}",
+                SourceFileName: sceneName,
+                MaterialKey: draw.MaterialKey,
+                MaterialName: $"SyntheticMaterial_{draw.MaterialKey}",
+                MaterialPathId: 0,
+                MaterialSourceFileName: sceneName,
+                IsFallbackPbr: true,
+                Textures: textures,
+                ShaderName: "AssetStudio/FallbackPbr",
+                ShaderPathId: 0,
+                RenderPipeline: renderPipeline,
+                VariantKey: $"fallback-pbr:{draw.MaterialKey}",
+                Keywords: Array.Empty<string>(),
+                Defines: Array.Empty<string>(),
+                PassName: "FallbackPbr",
+                PassIndex: 0,
+                LightMode: "ForwardBase",
+                RenderQueue: matData?.RenderQueue ?? 2000);
+            byItemIndex[draw.ItemIndex] = attribution;
+            byMaterialKey.TryAdd(draw.MaterialKey, attribution);
+        }
+    }
+
+    private static bool TryBuildCoverageMasksFromObjectId(
+        VisualImageBuffer referenceImage,
+        VisualImageBuffer? referenceNormals,
+        int[]? actualObjectIds,
+        int expectedPixels,
+        out bool[]? referenceCovered,
+        out bool[]? actualCovered)
+    {
+        referenceCovered = null;
+        actualCovered = null;
+        if (actualObjectIds is not { Length: > 0 } || actualObjectIds.Length != expectedPixels)
+        {
+            return false;
+        }
+
+        if (referenceNormals != null)
+        {
+            referenceCovered = ArrayPool<bool>.Shared.Rent(expectedPixels);
+            actualCovered = ArrayPool<bool>.Shared.Rent(expectedPixels);
+            var normPx = referenceNormals.Rgba8;
+            for (int p = 0; p < expectedPixels; p++)
+            {
+                referenceCovered[p] = VisualImageMetrics.TryDecodeRgba8Normal(normPx, p * 4, out _, out _, out _);
+                actualCovered[p] = actualObjectIds[p] > 0;
+            }
+            return true;
+        }
+
+        var refPx = referenceImage.Rgba8;
+        bool hasTransparency = false;
+        for (int p = 0; p < expectedPixels; p++)
+        {
+            if (refPx[p * 4 + 3] < 255)
+            {
+                hasTransparency = true;
+                break;
+            }
+        }
+        if (!hasTransparency)
+        {
+            return false;
+        }
+
+        referenceCovered = ArrayPool<bool>.Shared.Rent(expectedPixels);
+        actualCovered = ArrayPool<bool>.Shared.Rent(expectedPixels);
+        for (int p = 0; p < expectedPixels; p++)
+        {
+            referenceCovered[p] = refPx[p * 4 + 3] > 0;
+            actualCovered[p] = actualObjectIds[p] > 0;
+        }
+        return true;
     }
 
     private static void ValidateDimensions(int width, int height)
