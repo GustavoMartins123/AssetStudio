@@ -270,10 +270,13 @@ public sealed class Scene3DTabPersistenceAndActionsTests
 
         var axamlSource = File.ReadAllText(mainWindowAxamlPath);
         Assert.False(ClickHandlerRegex.IsMatch(axamlSource), "MainWindow.axaml must not contain Click= handlers.");
-        Assert.Contains("Scene3DPreview.DisplayModeOptions", axamlSource, StringComparison.Ordinal);
-        Assert.Contains("Scene3DPreview.SelectedDisplayModeIndex", axamlSource, StringComparison.Ordinal);
+        Assert.Contains("Scene3DPreview.ShadingModeOptions", axamlSource, StringComparison.Ordinal);
+        Assert.Contains("Scene3DPreview.SelectedShadingModeIndex", axamlSource, StringComparison.Ordinal);
         Assert.Contains("Scene3DPreview.UseSceneLights", axamlSource, StringComparison.Ordinal);
-        Assert.Contains("Scene3DPreview.IsHeatmapModeActive", axamlSource, StringComparison.Ordinal);
+        Assert.Contains("Scene3DPreview.HasShadingModeLegendText", axamlSource, StringComparison.Ordinal);
+        Assert.Contains("Scene3DPreview.ShadingModeLegendText", axamlSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("Scene3DPreview.MeshDebugModeOptions", axamlSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("Scene3DPreview.DiagnosticBufferModeOptions", axamlSource, StringComparison.Ordinal);
         Assert.Contains("Scene3DPreview.EditSelectedMaterialCommand", axamlSource, StringComparison.Ordinal);
         Assert.Contains("Scene3DPreview.InspectSelectedDumpCommand", axamlSource, StringComparison.Ordinal);
         Assert.Contains("Scene3DPreview.InspectSelectedReferencesCommand", axamlSource, StringComparison.Ordinal);
