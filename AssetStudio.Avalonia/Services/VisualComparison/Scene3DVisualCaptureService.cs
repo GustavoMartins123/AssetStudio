@@ -41,7 +41,9 @@ public sealed record VisualCaptureRequest(
     bool CaptureIdBuffers = false,
     bool CaptureDrawAttributions = false,
     VisualCameraSettings? PreviousCamera = null,
-    bool CaptureDepthBuffer = false);
+    bool CaptureDepthBuffer = false,
+    bool CapturePrePostProcessingHdr = false,
+    string? ColorSpaceOverride = null);
 
 public sealed record VisualCaptureResult(
     VisualImageBuffer Image,
@@ -57,7 +59,8 @@ public sealed record VisualCaptureResult(
     int[]? MaterialIdBuffer = null,
     Half[]? PrePostProcessingHdrRgba = null,
     IReadOnlyDictionary<int, Scene3DDrawAttribution>? DrawAttributionsByItemIndex = null,
-    IReadOnlyDictionary<int, Scene3DDrawAttribution>? DrawAttributionsByMaterialKey = null);
+    IReadOnlyDictionary<int, Scene3DDrawAttribution>? DrawAttributionsByMaterialKey = null,
+    VisualHdrBuffer? PreTonemapHdr = null);
 
 public sealed class Scene3DVisualCaptureService
 {
@@ -244,6 +247,13 @@ public sealed class Scene3DVisualCaptureService
         _ => "Skybox"
     };
 
+    private static bool? ParseColorSpaceOverride(string? colorSpace) => colorSpace?.Trim().ToLowerInvariant() switch
+    {
+        "linear" => true,
+        "gamma" => false,
+        _ => null
+    };
+
     private static uint MapClearFlagsFromString(string? clearFlags) => clearFlags?.Trim().ToLowerInvariant() switch
     {
         "skybox" => Scene3DCameraInfo.ClearFlagsSkybox,
@@ -396,9 +406,13 @@ public sealed class Scene3DVisualCaptureService
         var cache = ShaderPreviewSceneCache.Shared;
         var variants = new SceneMaterialVariants();
         var environment = snapshot.Environment;
+        bool? projectLinearColorSpace = ParseColorSpaceOverride(request.ColorSpaceOverride)
+            ?? TryResolveProjectLinearColorSpace(manager.assetsFileList, environment);
+        bool effectiveLinearColorSpace = projectLinearColorSpace
+            ?? Scene3DEnvironmentCoordinator.ResolveEffectiveLinearColorSpace(environment);
 
         bool hasEnvironmentReflections = UploadSceneEnvironment(
-            renderer, session, snapshot, environment, cache, variants, cancellationToken);
+            renderer, session, snapshot, environment, cache, variants, effectiveLinearColorSpace, cancellationToken);
 
         var (animTransforms, animMeshes) = EvaluateSceneAnimations(manager.assetsFileList, snapshot, request.AnimationTimeSeconds);
 
@@ -529,7 +543,10 @@ public sealed class Scene3DVisualCaptureService
                             EnableLightmap: isLightmapped,
                             EnableDirLightmap: hasDirLm,
                             EnableShadowmask: hasShadowMask,
-                            FogMode: variantFogMode);
+                            FogMode: variantFogMode)
+                        {
+                            ProjectLinearColorSpace = projectLinearColorSpace
+                        };
                         var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(basePrepOpts, environment, activeCamera) ?? basePrepOpts;
                         try
                         {
@@ -640,7 +657,8 @@ public sealed class Scene3DVisualCaptureService
             CaptureHdrPixels = request.CaptureHdrPixels,
             DiagnosticMode = request.DiagnosticMode,
             CaptureIdBuffers = request.CaptureIdBuffers,
-            CaptureDepthBuffer = request.CaptureDepthBuffer
+            CaptureDepthBuffer = request.CaptureDepthBuffer,
+            CapturePrePostProcessingHdr = request.CapturePrePostProcessingHdr
         };
 
         if (request.PreviousCamera != null)
@@ -667,7 +685,8 @@ public sealed class Scene3DVisualCaptureService
                 UseSharedPresent = false,
                 CaptureHdrPixels = false,
                 CaptureIdBuffers = false,
-                CaptureDepthBuffer = false
+                CaptureDepthBuffer = false,
+                CapturePrePostProcessingHdr = false
             };
             renderer.Render(
                 draws, prevViewUnity, prevProjUnity, prevEyeUnity,
@@ -702,6 +721,8 @@ public sealed class Scene3DVisualCaptureService
         int shadowCascades = ResolveShadowCascades(environment);
         bool isSoftware = device.Capabilities.IsSoftwareRenderer;
         string deviceName = ResolveDeviceDisplayName(device);
+        string resolvedColorSpace = effectiveLinearColorSpace ? "Linear" : "Gamma";
+        bool hdrCaptureEnabled = request.CaptureHdrPixels || request.CapturePrePostProcessingHdr;
 
         var trace = RendererPipelineTracer.CaptureSceneTrace(
             backendKind: device.BackendKind,
@@ -709,7 +730,7 @@ public sealed class Scene3DVisualCaptureService
             isSoftwareBackend: isSoftware,
             sceneLighting: effectiveLighting,
             renderOptions: renderOptions,
-            colorSpace: "Linear",
+            colorSpace: resolvedColorSpace,
             renderPipeline: environment?.ActiveRenderPipeline,
             realShaderDrawCount: realShaderDrawCount,
             fallbackPbrDrawCount: fallbackPbrDrawCount,
@@ -728,7 +749,7 @@ public sealed class Scene3DVisualCaptureService
             IsSoftwareBackend: isSoftware,
             RenderPipeline: trace.RenderPipeline,
             Resolution: new VisualResolution(frame.Width, frame.Height),
-            ColorSpace: "Linear",
+            ColorSpace: resolvedColorSpace,
             CameraSettings: cameraSettings,
             ShadowsEnabled: renderOptions.EnableShadows,
             ShadowCascades: shadowCascades,
@@ -739,13 +760,14 @@ public sealed class Scene3DVisualCaptureService
             AnimationTimeSeconds: request.AnimationTimeSeconds,
             ParticleSimulationTimeSeconds: request.ParticleSimulationTimeSeconds,
             AntialiasingSettings: new VisualAntialiasingSettings("None", 1, false),
-            RenderTargetFormat: BuildRenderTargetFormat(request.CaptureHdrPixels),
-            HdrCaptureEnabled: request.CaptureHdrPixels,
+            RenderTargetFormat: BuildRenderTargetFormat(hdrCaptureEnabled),
+            HdrCaptureEnabled: hdrCaptureEnabled,
             CollectedProbes: collectedProbes,
             UncollectedProbes: uncollectedProbes);
 
         var image = new VisualImageBuffer(frame.Width, frame.Height, frame.RgbaPixels, frame.HdrRgbaPixels);
-        SaveCaptureArtifactIfRequested(image, request.OutputArtifactsDirectory);
+        var preTonemapHdr = BuildPreTonemapHdrBuffer(frame);
+        SaveCaptureArtifactIfRequested(image, preTonemapHdr, request.OutputArtifactsDirectory);
 
         return new VisualCaptureResult(
             Image: image,
@@ -761,7 +783,8 @@ public sealed class Scene3DVisualCaptureService
             MaterialIdBuffer: frame.MaterialIdBuffer,
             PrePostProcessingHdrRgba: frame.PrePostProcessingHdrRgba,
             DrawAttributionsByItemIndex: drawAttributionsByItemIndex,
-            DrawAttributionsByMaterialKey: drawAttributionsByMaterialKey);
+            DrawAttributionsByMaterialKey: drawAttributionsByMaterialKey,
+            PreTonemapHdr: preTonemapHdr);
     }
 
     public VisualCaptureResult CaptureSyntheticScene(
@@ -834,7 +857,8 @@ public sealed class Scene3DVisualCaptureService
             CaptureHdrPixels = request.CaptureHdrPixels,
             DiagnosticMode = request.DiagnosticMode,
             CaptureIdBuffers = request.CaptureIdBuffers,
-            CaptureDepthBuffer = request.CaptureDepthBuffer
+            CaptureDepthBuffer = request.CaptureDepthBuffer,
+            CapturePrePostProcessingHdr = request.CapturePrePostProcessingHdr
         };
 
         if (request.PreviousCamera != null)
@@ -853,7 +877,8 @@ public sealed class Scene3DVisualCaptureService
                 UseSharedPresent = false,
                 CaptureHdrPixels = false,
                 CaptureIdBuffers = false,
-                CaptureDepthBuffer = false
+                CaptureDepthBuffer = false,
+                CapturePrePostProcessingHdr = false
             };
             renderer.Render(
                 draws, prevViewUnity, prevProjUnity, prevEyeUnity,
@@ -907,6 +932,7 @@ public sealed class Scene3DVisualCaptureService
             hasActivePostProcessing: syntheticScene.Metadata.VolumeSettings.HasVolume,
             tonemappingMode: tonemapMode);
 
+        bool hdrCaptureEnabled = request.CaptureHdrPixels || request.CapturePrePostProcessingHdr;
         var conditions = new VisualCaptureConditions(
             BackendKind: device.BackendKind,
             BackendDeviceName: deviceName,
@@ -924,10 +950,11 @@ public sealed class Scene3DVisualCaptureService
             AnimationTimeSeconds: syntheticScene.AnimationTimeSeconds,
             ParticleSimulationTimeSeconds: syntheticScene.ParticleSimulationTimeSeconds,
             AntialiasingSettings: new VisualAntialiasingSettings("None", 1, false),
-            RenderTargetFormat: BuildRenderTargetFormat(request.CaptureHdrPixels),
-            HdrCaptureEnabled: request.CaptureHdrPixels,
+            RenderTargetFormat: BuildRenderTargetFormat(hdrCaptureEnabled),
+            HdrCaptureEnabled: hdrCaptureEnabled,
             CollectedProbes: syntheticScene.IncludedProbes,
-            UncollectedProbes: Array.Empty<VisualReferenceProbeKind>());
+            UncollectedProbes: Array.Empty<VisualReferenceProbeKind>(),
+            VolumeSettings: syntheticScene.Metadata.VolumeSettings);
 
         Dictionary<int, Scene3DDrawAttribution>? drawAttributionsByItemIndex = null;
         Dictionary<int, Scene3DDrawAttribution>? drawAttributionsByMaterialKey = null;
@@ -941,7 +968,8 @@ public sealed class Scene3DVisualCaptureService
         }
 
         var image = new VisualImageBuffer(frame.Width, frame.Height, frame.RgbaPixels, frame.HdrRgbaPixels);
-        SaveCaptureArtifactIfRequested(image, request.OutputArtifactsDirectory);
+        var preTonemapHdr = BuildPreTonemapHdrBuffer(frame);
+        SaveCaptureArtifactIfRequested(image, preTonemapHdr, request.OutputArtifactsDirectory);
 
         return new VisualCaptureResult(
             Image: image,
@@ -957,7 +985,8 @@ public sealed class Scene3DVisualCaptureService
             MaterialIdBuffer: frame.MaterialIdBuffer,
             PrePostProcessingHdrRgba: frame.PrePostProcessingHdrRgba,
             DrawAttributionsByItemIndex: drawAttributionsByItemIndex,
-            DrawAttributionsByMaterialKey: drawAttributionsByMaterialKey);
+            DrawAttributionsByMaterialKey: drawAttributionsByMaterialKey,
+            PreTonemapHdr: preTonemapHdr);
     }
 
     public VisualCaptureResult CaptureDiagnosticBuffer(
@@ -973,7 +1002,7 @@ public sealed class Scene3DVisualCaptureService
             CaptureIdBuffers = request.CaptureIdBuffers || mode is Scene3DDiagnosticBufferMode.ObjectId or Scene3DDiagnosticBufferMode.MaterialId
         };
         var result = CaptureUnityBundleScene(bundleOrFolderPath, effectiveRequest, cancellationToken);
-        SaveDiagnosticArtifactIfRequested(result.Image, mode, request.OutputArtifactsDirectory);
+        SaveDiagnosticArtifactIfRequested(result.Image, mode, request.OutputArtifactsDirectory, mode == Scene3DDiagnosticBufferMode.PrePostProcessing ? result.PreTonemapHdr : null);
         return result;
     }
 
@@ -990,7 +1019,7 @@ public sealed class Scene3DVisualCaptureService
             CaptureIdBuffers = request.CaptureIdBuffers || mode is Scene3DDiagnosticBufferMode.ObjectId or Scene3DDiagnosticBufferMode.MaterialId
         };
         var result = CaptureSyntheticScene(syntheticScene, effectiveRequest, cancellationToken);
-        SaveDiagnosticArtifactIfRequested(result.Image, mode, request.OutputArtifactsDirectory);
+        SaveDiagnosticArtifactIfRequested(result.Image, mode, request.OutputArtifactsDirectory, mode == Scene3DDiagnosticBufferMode.PrePostProcessing ? result.PreTonemapHdr : null);
         return result;
     }
 
@@ -1004,13 +1033,24 @@ public sealed class Scene3DVisualCaptureService
         float[]? actualDepth = null,
         VisualComparisonThresholds? thresholds = null,
         VisualDivergenceDetectionOptions? divergenceOptions = null,
-        string? artifactOutputDir = null)
+        string? artifactOutputDir = null,
+        VisualHdrBuffer? referencePreTonemapHdr = null,
+        VisualHdrThresholds? hdrThresholds = null,
+        VisualHdrDivergenceDetectionOptions? hdrDivergenceOptions = null)
     {
         ArgumentNullException.ThrowIfNull(reference);
         ArgumentNullException.ThrowIfNull(referenceImage);
         ArgumentNullException.ThrowIfNull(actual);
 
-        var baseReport = CompareReferenceImage(reference, referenceImage, actual, thresholds, artifactOutputDir: null);
+        var effectiveRefHdr = ResolveReferencePreTonemapHdr(reference, referencePreTonemapHdr);
+        var baseReport = CompareReferenceImage(
+            reference,
+            referenceImage,
+            actual,
+            thresholds,
+            artifactOutputDir: null,
+            referencePreTonemapHdr: effectiveRefHdr,
+            hdrThresholds: hdrThresholds);
         int width = referenceImage.Width;
         int height = referenceImage.Height;
         int expectedPixels = checked(width * height);
@@ -1076,6 +1116,20 @@ public sealed class Scene3DVisualCaptureService
             string? diffImagePath = null;
             string? sideBySideImagePath = null;
 
+            VisualHdrComparisonReport? hdrReport = baseReport.PreTonemapHdrReport;
+            if (hdrReport != null && effectiveRefHdr != null && actual.PreTonemapHdr != null)
+            {
+                var hdrDivergence = VisualDivergenceAnalyzer.AnalyzeHdrRegions(
+                    effectiveRefHdr,
+                    actual.PreTonemapHdr,
+                    actual.ObjectIdBuffer,
+                    actual.MaterialIdBuffer,
+                    actual.DrawAttributionsByItemIndex,
+                    actual.DrawAttributionsByMaterialKey,
+                    hdrDivergenceOptions);
+                hdrReport = hdrReport with { DivergenceAnalysis = hdrDivergence };
+            }
+
             if (writeArtifacts)
             {
                 Directory.CreateDirectory(artifactOutputDir!);
@@ -1091,6 +1145,16 @@ public sealed class Scene3DVisualCaptureService
                 VisualPngCodec.SaveRgba8(
                     Path.Combine(artifactOutputDir!, "diff-alpha.png"),
                     VisualImageMetrics.GenerateAlphaDiffMap(referenceImage, actual.Image));
+
+                if (hdrReport != null && effectiveRefHdr != null && actual.PreTonemapHdr != null)
+                {
+                    hdrReport = SaveHdrComparisonArtifacts(
+                        hdrReport,
+                        reference,
+                        effectiveRefHdr,
+                        actual.PreTonemapHdr,
+                        artifactOutputDir!);
+                }
 
                 if (referenceNormals != null && actualNormals != null)
                 {
@@ -1140,7 +1204,8 @@ public sealed class Scene3DVisualCaptureService
                 NormalMetrics = normalMetrics,
                 DepthMetrics = depthMetrics,
                 CoverageMetrics = coverageMetrics,
-                DivergenceAnalysis = divergence
+                DivergenceAnalysis = divergence,
+                PreTonemapHdrReport = hdrReport
             };
 
             if (writeArtifacts)
@@ -1300,7 +1365,9 @@ public sealed class Scene3DVisualCaptureService
         VisualImageBuffer referenceImage,
         VisualCaptureResult actual,
         VisualComparisonThresholds? thresholds = null,
-        string? artifactOutputDir = null)
+        string? artifactOutputDir = null,
+        VisualHdrBuffer? referencePreTonemapHdr = null,
+        VisualHdrThresholds? hdrThresholds = null)
     {
         ArgumentNullException.ThrowIfNull(reference);
         ArgumentNullException.ThrowIfNull(referenceImage);
@@ -1308,14 +1375,24 @@ public sealed class Scene3DVisualCaptureService
 
         var effectiveThresholds = thresholds ?? new VisualComparisonThresholds();
         var equivalence = VisualConditionEquivalenceEvaluator.Evaluate(reference, actual.Conditions);
-        var (fullFrameMetrics, regionResults, metricsPassed, metricFailures) = VisualImageMetrics.Compare(
-            referenceImage,
-            actual.Image,
-            reference.RegionsOfInterest,
-            effectiveThresholds);
+        var effectiveRefHdr = ResolveReferencePreTonemapHdr(reference, referencePreTonemapHdr);
+        var (fullFrameMetrics, regionResults, metricsPassed, metricFailures, preTonemapHdrReport, stageDivergence, stageDivergenceDiagnosis) =
+            VisualImageMetrics.CompareDualStage(
+                referenceImage,
+                actual.Image,
+                effectiveRefHdr,
+                actual.PreTonemapHdr,
+                reference.RegionsOfInterest,
+                effectiveThresholds,
+                hdrThresholds);
 
         var failureReasons = new List<string>(metricFailures);
         var warnings = new List<string>();
+        if (preTonemapHdrReport != null)
+        {
+            failureReasons.AddRange(preTonemapHdrReport.FailureReasons);
+            warnings.AddRange(preTonemapHdrReport.Warnings);
+        }
         for (int i = 0; i < equivalence.Items.Count; i++)
         {
             var item = equivalence.Items[i];
@@ -1348,9 +1425,20 @@ public sealed class Scene3DVisualCaptureService
             VisualPngCodec.SaveRgba8(diffImagePath, diffImage);
             var sideBySide = VisualImageMetrics.GenerateSideBySideComposite(referenceImage, actual.Image);
             VisualPngCodec.SaveRgba8(sideBySideImagePath, sideBySide);
+
+            if (preTonemapHdrReport != null && effectiveRefHdr != null && actual.PreTonemapHdr != null)
+            {
+                preTonemapHdrReport = SaveHdrComparisonArtifacts(
+                    preTonemapHdrReport,
+                    reference,
+                    effectiveRefHdr,
+                    actual.PreTonemapHdr,
+                    artifactOutputDir);
+            }
         }
 
-        bool passed = metricsPassed && equivalence.AllStrictConditionsMatched;
+        bool hdrPassed = preTonemapHdrReport?.Passed ?? true;
+        bool passed = metricsPassed && hdrPassed && equivalence.AllStrictConditionsMatched;
         string reportId = $"{reference.ReferenceId}_vs_{actual.Conditions.BackendKind}_{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
 
         var report = new VisualComparisonReport(
@@ -1369,7 +1457,10 @@ public sealed class Scene3DVisualCaptureService
             ReferenceImagePath: referenceImagePath,
             ActualImagePath: actualImagePath,
             DiffImagePath: diffImagePath,
-            SideBySideImagePath: sideBySideImagePath);
+            SideBySideImagePath: sideBySideImagePath,
+            PreTonemapHdrReport: preTonemapHdrReport,
+            StageDivergence: stageDivergence,
+            StageDivergenceDiagnosis: stageDivergenceDiagnosis);
 
         if (!string.IsNullOrWhiteSpace(artifactOutputDir))
         {
@@ -1386,7 +1477,8 @@ public sealed class Scene3DVisualCaptureService
         VisualCaptureRequest candidateRequest,
         VisualComparisonThresholds? thresholds = null,
         string? artifactOutputDir = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        VisualHdrThresholds? hdrThresholds = null)
     {
         ArgumentNullException.ThrowIfNull(syntheticScene);
         ArgumentNullException.ThrowIfNull(baselineRequest);
@@ -1397,12 +1489,22 @@ public sealed class Scene3DVisualCaptureService
 
         string? referenceImagePath = null;
         string? referenceSha256 = null;
+        string? referenceHdrPath = null;
+        string? referenceHdrSha256 = null;
+        string? referenceHdrFormat = null;
         if (!string.IsNullOrWhiteSpace(artifactOutputDir))
         {
             Directory.CreateDirectory(artifactOutputDir);
             referenceImagePath = Path.Combine(artifactOutputDir, "reference.png");
             VisualPngCodec.SaveRgba8(referenceImagePath, baseline.Image);
             referenceSha256 = VisualReferenceManifest.ComputeFileSha256(referenceImagePath);
+            if (baseline.PreTonemapHdr != null)
+            {
+                referenceHdrPath = Path.Combine(artifactOutputDir, "reference" + VisualHdrCodec.PreTonemapSidecarSuffix);
+                VisualHdrCodec.SaveExr(referenceHdrPath, baseline.PreTonemapHdr);
+                referenceHdrSha256 = VisualReferenceManifest.ComputeFileSha256(referenceHdrPath);
+                referenceHdrFormat = baseline.PreTonemapHdr.IsFloat32 ? "EXR-Float32" : "EXR-HalfFloat";
+            }
         }
 
         var crossMetadata = syntheticScene.Metadata with
@@ -1415,10 +1517,21 @@ public sealed class Scene3DVisualCaptureService
             RenderTargetFormat = baseline.Conditions.RenderTargetFormat,
             ReferenceImagePath = referenceImagePath,
             ReferenceImageSha256 = referenceSha256,
-            CapturedUtc = DateTimeOffset.UtcNow
+            CapturedUtc = DateTimeOffset.UtcNow,
+            PreTonemapHdrPath = referenceHdrPath,
+            PreTonemapHdrSha256 = referenceHdrSha256,
+            PreTonemapHdrFormat = referenceHdrFormat,
+            PreTonemapExposureState = baseline.PreTonemapHdr?.ExposureState
         };
 
-        return CompareReferenceImage(crossMetadata, baseline.Image, candidate, thresholds, artifactOutputDir);
+        return CompareReferenceImage(
+            crossMetadata,
+            baseline.Image,
+            candidate,
+            thresholds,
+            artifactOutputDir,
+            referencePreTonemapHdr: baseline.PreTonemapHdr,
+            hdrThresholds: hdrThresholds);
     }
 
     public VisualComparisonReport CompareBackends(
@@ -1427,7 +1540,8 @@ public sealed class Scene3DVisualCaptureService
         VisualCaptureRequest candidateRequest,
         VisualComparisonThresholds? thresholds = null,
         string? artifactOutputDir = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        VisualHdrThresholds? hdrThresholds = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(bundleOrFolderPath);
         ArgumentNullException.ThrowIfNull(baselineRequest);
@@ -1438,12 +1552,22 @@ public sealed class Scene3DVisualCaptureService
 
         string? referenceImagePath = null;
         string? referenceSha256 = null;
+        string? referenceHdrPath = null;
+        string? referenceHdrSha256 = null;
+        string? referenceHdrFormat = null;
         if (!string.IsNullOrWhiteSpace(artifactOutputDir))
         {
             Directory.CreateDirectory(artifactOutputDir);
             referenceImagePath = Path.Combine(artifactOutputDir, "reference.png");
             VisualPngCodec.SaveRgba8(referenceImagePath, baseline.Image);
             referenceSha256 = VisualReferenceManifest.ComputeFileSha256(referenceImagePath);
+            if (baseline.PreTonemapHdr != null)
+            {
+                referenceHdrPath = Path.Combine(artifactOutputDir, "reference" + VisualHdrCodec.PreTonemapSidecarSuffix);
+                VisualHdrCodec.SaveExr(referenceHdrPath, baseline.PreTonemapHdr);
+                referenceHdrSha256 = VisualReferenceManifest.ComputeFileSha256(referenceHdrPath);
+                referenceHdrFormat = baseline.PreTonemapHdr.IsFloat32 ? "EXR-Float32" : "EXR-HalfFloat";
+            }
         }
 
         string sceneName = Path.GetFileName(bundleOrFolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
@@ -1514,9 +1638,20 @@ public sealed class Scene3DVisualCaptureService
             ReferenceImageSha256: referenceSha256,
             BundlePath: bundleOrFolderPath,
             BundleSha256: bundleSha256,
-            CapturedUtc: DateTimeOffset.UtcNow);
+            CapturedUtc: DateTimeOffset.UtcNow,
+            PreTonemapHdrPath: referenceHdrPath,
+            PreTonemapHdrSha256: referenceHdrSha256,
+            PreTonemapHdrFormat: referenceHdrFormat,
+            PreTonemapExposureState: baseline.PreTonemapHdr?.ExposureState);
 
-        return CompareReferenceImage(crossMetadata, baseline.Image, candidate, thresholds, artifactOutputDir);
+        return CompareReferenceImage(
+            crossMetadata,
+            baseline.Image,
+            candidate,
+            thresholds,
+            artifactOutputDir,
+            referencePreTonemapHdr: baseline.PreTonemapHdr,
+            hdrThresholds: hdrThresholds);
     }
 
     private static bool UploadSceneEnvironment(
@@ -1526,6 +1661,7 @@ public sealed class Scene3DVisualCaptureService
         Scene3DEnvironmentInfo? environment,
         ShaderPreviewSceneCache cache,
         SceneMaterialVariants variants,
+        bool linearColorSpace,
         CancellationToken cancellationToken)
     {
         bool hasReflections = false;
@@ -1556,7 +1692,7 @@ public sealed class Scene3DVisualCaptureService
             {
                 try
                 {
-                    var reflTex = session.TryPrepareTexture(reflRef, linearColorSpace: true, cache, cancellationToken, out var reflFormat);
+                    var reflTex = session.TryPrepareTexture(reflRef, linearColorSpace: linearColorSpace, cache, cancellationToken, out var reflFormat);
                     if (reflTex is { Dimension: ShaderPreviewTextureDimension.Cube })
                     {
                         renderer.SetEnvironmentReflection(reflTex, reflFormat, intensity: environment.ReflectionIntensity);
@@ -1581,18 +1717,18 @@ public sealed class Scene3DVisualCaptureService
                 }
                 try
                 {
-                    var colorTex = session.TryPrepareTexture(lm.ColorLightmap, linearColorSpace: true, cache, cancellationToken, out var colorFormat);
+                    var colorTex = session.TryPrepareTexture(lm.ColorLightmap, linearColorSpace: linearColorSpace, cache, cancellationToken, out var colorFormat, out int colorLightmapFormat);
                     if (colorTex is not { Dimension: ShaderPreviewTextureDimension.Texture2D })
                     {
                         continue;
                     }
                     var dirTex = lm.DirLightmap.IsValid
-                        ? session.TryPrepareTexture(lm.DirLightmap, linearColorSpace: true, cache, cancellationToken, out _)
+                        ? session.TryPrepareTexture(lm.DirLightmap, linearColorSpace: false, cache, cancellationToken, out _)
                         : null;
                     var maskTex = lm.ShadowMask.IsValid
-                        ? session.TryPrepareTexture(lm.ShadowMask, linearColorSpace: true, cache, cancellationToken, out _)
+                        ? session.TryPrepareTexture(lm.ShadowMask, linearColorSpace: false, cache, cancellationToken, out _)
                         : null;
-                    renderer.AddLightmap(new Scene3DLightmapGpuEntry(lm.Index, colorTex, colorFormat, dirTex, maskTex));
+                    renderer.AddLightmap(new Scene3DLightmapGpuEntry(lm.Index, colorTex, colorFormat, dirTex, maskTex, colorLightmapFormat));
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -1613,7 +1749,7 @@ public sealed class Scene3DVisualCaptureService
                 }
                 try
                 {
-                    var cubeTex = session.TryPrepareTexture(probe.EffectiveTexture, linearColorSpace: true, cache, cancellationToken, out var cubeFormat);
+                    var cubeTex = session.TryPrepareTexture(probe.EffectiveTexture, linearColorSpace: linearColorSpace, cache, cancellationToken, out var cubeFormat);
                     if (cubeTex is { Dimension: ShaderPreviewTextureDimension.Cube })
                     {
                         probeEntries.Add(SceneReflectionProbes.ConvertReflectionProbeToGpuEntry(probe, cubeTex, cubeFormat, out _));
@@ -1803,7 +1939,7 @@ public sealed class Scene3DVisualCaptureService
         {
             if (snapshot.DirectTexturesByIndex != null && snapshot.DirectTexturesByIndex.TryGetValue(textureIndex, out var directTex) && directTex != null)
             {
-                decoded = ShaderPreviewService.ReadTexture(directTex, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: !srgb, cache);
+                decoded = ShaderPreviewService.ReadTexture(directTex, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: srgb, cache);
             }
             else
             {
@@ -1815,7 +1951,7 @@ public sealed class Scene3DVisualCaptureService
                     {
                         var filePart = texRef.AssetUniqueId[..hashIdx];
                         var assetRef = new Scene3DAssetRef(filePart, pathId, texRef.AssetUniqueId);
-                        decoded = session.TryPrepareTexture(assetRef, linearColorSpace: !srgb, cache, cancellationToken, out _);
+                        decoded = session.TryPrepareTexture(assetRef, linearColorSpace: srgb, cache, cancellationToken, out _);
                     }
                 }
             }
@@ -2177,24 +2313,151 @@ public sealed class Scene3DVisualCaptureService
             DepthFormat: "Depth32Float",
             OutputEncoding: "sRGB");
 
-    private static void SaveCaptureArtifactIfRequested(VisualImageBuffer image, string? outputDir)
+    private static bool? TryResolveProjectLinearColorSpace(
+        IReadOnlyList<SerializedFile> files,
+        Scene3DEnvironmentInfo? environment)
+    {
+        if (IsHdrpPipeline(environment))
+        {
+            return true;
+        }
+
+        if (string.Equals(environment?.PipelineDescriptor?.ColorSpace, "Linear", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (string.Equals(environment?.PipelineDescriptor?.ColorSpace, "Gamma", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        for (int f = 0; f < files.Count; f++)
+        {
+            var objects = files[f].SnapshotObjects();
+            for (int i = 0; i < objects.Length; i++)
+            {
+                if (objects[i] is PlayerSettings settings && settings.m_ActiveColorSpace is 0 or 1)
+                {
+                    return settings.m_ActiveColorSpace == 1;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static VisualHdrBuffer? BuildPreTonemapHdrBuffer(Scene3DShaderFrame frame)
+    {
+        if (frame.PrePostProcessingHdrRgba is not { } prePostHdr)
+        {
+            return null;
+        }
+
+        var exposureState = frame.IsPreExposedHdr
+            ? VisualHdrExposureState.PreExposed
+            : VisualHdrExposureState.SceneReferredUnexposed;
+        return new VisualHdrBuffer(
+            frame.Width,
+            frame.Height,
+            rgba16: prePostHdr,
+            exposureState: exposureState,
+            stage: VisualHdrStage.PrePostProcessing);
+    }
+
+    private static VisualHdrBuffer? ResolveReferencePreTonemapHdr(
+        VisualReferenceMetadata reference,
+        VisualHdrBuffer? explicitBuffer)
+    {
+        if (explicitBuffer != null)
+        {
+            return explicitBuffer;
+        }
+
+        if (string.IsNullOrWhiteSpace(reference.PreTonemapHdrPath))
+        {
+            return null;
+        }
+
+        string candidatePath = reference.PreTonemapHdrPath;
+        if (!Path.IsPathRooted(candidatePath) && !string.IsNullOrWhiteSpace(reference.ReferenceImagePath))
+        {
+            string? refDir = Path.GetDirectoryName(Path.GetFullPath(reference.ReferenceImagePath));
+            if (!string.IsNullOrEmpty(refDir))
+            {
+                candidatePath = Path.Combine(refDir, candidatePath);
+            }
+        }
+
+        if (!File.Exists(candidatePath))
+        {
+            return null;
+        }
+
+        return VisualHdrCodec.LoadExr(
+            candidatePath,
+            exposureState: reference.PreTonemapExposureState ?? VisualHdrExposureState.Unknown,
+            stage: VisualHdrStage.PrePostProcessing);
+    }
+
+    private static VisualHdrComparisonReport SaveHdrComparisonArtifacts(
+        VisualHdrComparisonReport report,
+        VisualReferenceMetadata reference,
+        VisualHdrBuffer referenceHdr,
+        VisualHdrBuffer actualHdr,
+        string artifactOutputDir)
+    {
+        Directory.CreateDirectory(artifactOutputDir);
+        string actualHdrPath = Path.Combine(artifactOutputDir, "actual" + VisualHdrCodec.PreTonemapSidecarSuffix);
+        string logLumDiffPath = Path.Combine(artifactOutputDir, "diff-hdr-loglum.png");
+        string hiMaskDiffPath = Path.Combine(artifactOutputDir, "diff-hdr-highlights.png");
+
+        VisualHdrCodec.SaveExr(actualHdrPath, actualHdr);
+        VisualPngCodec.SaveRgba8(logLumDiffPath, VisualImageMetrics.GenerateHdrLogLuminanceDiffMap(referenceHdr, actualHdr));
+        VisualPngCodec.SaveRgba8(hiMaskDiffPath, VisualImageMetrics.GenerateHdrHighlightMaskDiffMap(referenceHdr, actualHdr));
+
+        return report with
+        {
+            ReferenceHdrPath = reference.PreTonemapHdrPath ?? report.ReferenceHdrPath,
+            ActualHdrPath = actualHdrPath,
+            LogLuminanceDiffImagePath = logLumDiffPath,
+            HighlightMaskDiffImagePath = hiMaskDiffPath
+        };
+    }
+
+    private static void SaveCaptureArtifactIfRequested(
+        VisualImageBuffer image,
+        VisualHdrBuffer? preTonemapHdr,
+        string? outputDir)
     {
         if (!string.IsNullOrWhiteSpace(outputDir))
         {
             Directory.CreateDirectory(outputDir);
             VisualPngCodec.SaveRgba8(Path.Combine(outputDir, "actual.png"), image);
+            if (preTonemapHdr != null)
+            {
+                VisualHdrCodec.SaveExr(
+                    Path.Combine(outputDir, "actual" + VisualHdrCodec.PreTonemapSidecarSuffix),
+                    preTonemapHdr);
+            }
         }
     }
 
     private static void SaveDiagnosticArtifactIfRequested(
         VisualImageBuffer image,
         Scene3DDiagnosticBufferMode mode,
-        string? outputDir)
+        string? outputDir,
+        VisualHdrBuffer? preTonemapHdr = null)
     {
         if (!string.IsNullOrWhiteSpace(outputDir))
         {
             Directory.CreateDirectory(outputDir);
             VisualPngCodec.SaveRgba8(Path.Combine(outputDir, $"diag-{mode}.png"), image);
+            if (preTonemapHdr != null)
+            {
+                VisualHdrCodec.SaveExr(
+                    Path.Combine(outputDir, $"diag-{mode}" + VisualHdrCodec.PreTonemapSidecarSuffix),
+                    preTonemapHdr);
+            }
         }
     }
 

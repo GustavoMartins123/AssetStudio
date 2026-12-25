@@ -149,6 +149,82 @@ public sealed record VisualRegionOfInterest(
     int Width,
     int Height);
 
+public enum VisualStageDivergenceKind
+{
+    None,
+    PreTonemapOnly,
+    PostTonemapOnly,
+    BothStages
+}
+
+public enum VisualHdrExposureState
+{
+    Unknown,
+    SceneReferredUnexposed,
+    PreExposed
+}
+
+public enum VisualHdrStage
+{
+    PrePostProcessing,
+    PreTonemapping
+}
+
+public sealed record VisualHdrBuffer
+{
+    public VisualHdrBuffer(
+        int width,
+        int height,
+        Half[]? rgba16 = null,
+        float[]? rgba32 = null,
+        VisualHdrExposureState exposureState = VisualHdrExposureState.Unknown,
+        VisualHdrStage stage = VisualHdrStage.PrePostProcessing)
+    {
+        if (width <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(width), width, "HDR image width must be positive.");
+        }
+        if (height <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(height), height, "HDR image height must be positive.");
+        }
+        if (rgba16 == null && rgba32 == null)
+        {
+            throw new ArgumentException("At least one HDR pixel buffer (rgba16 or rgba32) must be supplied.");
+        }
+
+        int expectedLength = checked(width * height * 4);
+        if (rgba16 != null && rgba16.Length != expectedLength)
+        {
+            throw new ArgumentException(
+                $"HDR RGBA16 buffer length {rgba16.Length} does not match expected length {expectedLength} for {width}x{height}.",
+                nameof(rgba16));
+        }
+        if (rgba32 != null && rgba32.Length != expectedLength)
+        {
+            throw new ArgumentException(
+                $"HDR RGBA32 buffer length {rgba32.Length} does not match expected length {expectedLength} for {width}x{height}.",
+                nameof(rgba32));
+        }
+
+        Width = width;
+        Height = height;
+        Rgba16 = rgba16;
+        Rgba32 = rgba32;
+        ExposureState = exposureState;
+        Stage = stage;
+    }
+
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public Half[]? Rgba16 { get; init; }
+    public float[]? Rgba32 { get; init; }
+    public VisualHdrExposureState ExposureState { get; init; }
+    public VisualHdrStage Stage { get; init; }
+    public bool IsFloat32 => Rgba32 != null;
+    public bool IsHalfFloat => Rgba16 != null && Rgba32 == null;
+}
+
 public sealed record VisualReferenceMetadata(
     string ReferenceId,
     VisualReferenceSourceKind SourceKind,
@@ -174,7 +250,11 @@ public sealed record VisualReferenceMetadata(
     string? ReferenceImageSha256,
     string? BundlePath,
     string? BundleSha256,
-    DateTimeOffset CapturedUtc);
+    DateTimeOffset CapturedUtc,
+    string? PreTonemapHdrPath = null,
+    string? PreTonemapHdrSha256 = null,
+    string? PreTonemapHdrFormat = null,
+    VisualHdrExposureState? PreTonemapExposureState = null);
 
 public sealed record VisualCaptureConditions(
     ShaderPreviewBackendKind BackendKind,
@@ -196,7 +276,8 @@ public sealed record VisualCaptureConditions(
     VisualRenderTargetFormat RenderTargetFormat,
     bool HdrCaptureEnabled,
     IReadOnlyList<VisualReferenceProbeKind> CollectedProbes,
-    IReadOnlyList<VisualReferenceProbeKind> UncollectedProbes);
+    IReadOnlyList<VisualReferenceProbeKind> UncollectedProbes,
+    VisualVolumeSettings? VolumeSettings = null);
 
 public sealed record VisualConditionCheckItem(
     string Condition,
@@ -238,6 +319,7 @@ public static class VisualConditionEquivalenceEvaluator
         AddPostProcessingChecks(items, reference.VolumeSettings, actual);
         AddAntialiasingChecks(items, reference.AntialiasingSettings, actual.AntialiasingSettings);
         AddRenderTargetFormatChecks(items, reference.RenderTargetFormat, actual.RenderTargetFormat);
+        AddHdrCaptureCheck(items, reference, actual);
         AddProbeChecks(items, reference.IncludedProbes, actual.CollectedProbes, actual.UncollectedProbes);
 
         int exactCount = 0;
@@ -426,6 +508,66 @@ public static class VisualConditionEquivalenceEvaluator
                 actual.TonemappingMode,
                 VisualConditionStatus.Mismatch,
                 "Active tonemapping operator differs from reference volume."));
+        }
+
+        if (actual.VolumeSettings is { } actVol)
+        {
+            AddBoolCheck(items, "PostProcessing.BloomEnabled", reference.BloomEnabled, actVol.BloomEnabled);
+            if (reference.BloomEnabled && actVol.BloomEnabled)
+            {
+                AddFloatCheck(items, "PostProcessing.BloomThreshold", reference.BloomThreshold, actVol.BloomThreshold);
+                AddFloatCheck(items, "PostProcessing.BloomIntensity", reference.BloomIntensity, actVol.BloomIntensity);
+                AddFloatCheck(items, "PostProcessing.BloomScatter", reference.BloomScatter, actVol.BloomScatter);
+            }
+            AddFloatCheck(items, "PostProcessing.PostExposure", reference.PostExposure, actVol.PostExposure);
+            AddFloatCheck(items, "PostProcessing.Contrast", reference.Contrast, actVol.Contrast);
+            AddFloatCheck(items, "PostProcessing.Saturation", reference.Saturation, actVol.Saturation);
+            AddFloatCheck(items, "PostProcessing.VignetteIntensity", reference.VignetteIntensity, actVol.VignetteIntensity);
+            if (reference.FogEnabled && actVol.FogEnabled)
+            {
+                AddStringCheck(items, "Fog.Mode", reference.FogMode, actVol.FogMode);
+                AddVectorCheck(items, "Fog.Color", reference.FogColor, actVol.FogColor);
+                AddFloatCheck(items, "Fog.Density", reference.FogDensity, actVol.FogDensity);
+                AddFloatCheck(items, "Fog.StartDistance", reference.FogStartDistance, actVol.FogStartDistance);
+                AddFloatCheck(items, "Fog.EndDistance", reference.FogEndDistance, actVol.FogEndDistance);
+            }
+        }
+    }
+
+    private static void AddHdrCaptureCheck(
+        List<VisualConditionCheckItem> items,
+        VisualReferenceMetadata reference,
+        VisualCaptureConditions actual)
+    {
+        bool refHasHdrSidecarOrTarget = !string.IsNullOrWhiteSpace(reference.PreTonemapHdrPath)
+            || reference.RenderTargetFormat.ColorFormat.Contains("Float", StringComparison.OrdinalIgnoreCase)
+            || reference.RenderTargetFormat.ColorFormat.Contains("Half", StringComparison.OrdinalIgnoreCase);
+
+        if (refHasHdrSidecarOrTarget == actual.HdrCaptureEnabled)
+        {
+            items.Add(new VisualConditionCheckItem(
+                "HdrCaptureEnabled",
+                refHasHdrSidecarOrTarget.ToString(),
+                actual.HdrCaptureEnabled.ToString(),
+                VisualConditionStatus.Exact));
+        }
+        else if (refHasHdrSidecarOrTarget && !actual.HdrCaptureEnabled)
+        {
+            items.Add(new VisualConditionCheckItem(
+                "HdrCaptureEnabled",
+                "True",
+                "False",
+                VisualConditionStatus.Mismatch,
+                "Reference provides HDR render target or sidecar data, but actual capture disabled HDR readback."));
+        }
+        else
+        {
+            items.Add(new VisualConditionCheckItem(
+                "HdrCaptureEnabled",
+                "False",
+                "True",
+                VisualConditionStatus.ExpectedLimitation,
+                "Actual capture enabled HDR readback while reference only provides an LDR render target."));
         }
     }
 
@@ -836,6 +978,81 @@ public sealed record VisualGeometryCoverageMetrics(
     int ExtraGeometryPixels,
     double CoverageMismatchRatio);
 
+public sealed record VisualHdrThresholds(
+    double? MaxMaeRgb = null,
+    double? MaxRmseRgb = null,
+    double? MaxLogLuminanceMae = null,
+    double? MaxAlphaMae = null,
+    double? MaxPeakRelDiff = null,
+    double? MaxHighlightPixelRatioDiff = null,
+    double? MaxTransparentRgbMae = null,
+    int? MaxNonFiniteMismatchCount = null);
+
+public sealed record VisualHdrComparisonMetrics(
+    int PixelCount,
+    double MaeRgb,
+    double MaeR,
+    double MaeG,
+    double MaeB,
+    double RmseRgb,
+    double MaxAbsDiffRgb,
+    double AlphaMae,
+    double AlphaRmse,
+    double AlphaMaxAbsDiff,
+    double LinearLuminanceMae,
+    double LinearLuminanceRmse,
+    double LinearLuminanceBias,
+    double LogLuminanceMae,
+    double LogLuminanceRmse,
+    double PeakValueRef,
+    double PeakValueActual,
+    double PeakAbsDiff,
+    double PeakRelDiff,
+    double HighlightPixelRatioRef,
+    double HighlightPixelRatioActual,
+    double HighlightPixelRatioDiff,
+    double HighlightPreservationRatio,
+    double TransparentRgbMae,
+    double TransparentRgbMaxAbsDiff,
+    int TransparentPixelCount,
+    int NonFiniteRefCount,
+    int NonFiniteActualCount,
+    int NonFiniteMismatchCount,
+    VisualHdrExposureState ExposureStateRef = VisualHdrExposureState.Unknown,
+    VisualHdrExposureState ExposureStateActual = VisualHdrExposureState.Unknown,
+    VisualHdrStage StageRef = VisualHdrStage.PrePostProcessing,
+    VisualHdrStage StageActual = VisualHdrStage.PrePostProcessing);
+
+public sealed record VisualHdrRegionComparisonResult(
+    string Name,
+    VisualReferenceProbeKind ProbeKind,
+    int X,
+    int Y,
+    int Width,
+    int Height,
+    bool Clamped,
+    bool Skipped,
+    string? SkipReason,
+    VisualHdrComparisonMetrics? Metrics,
+    bool Passed,
+    IReadOnlyList<string> FailureReasons);
+
+public sealed record VisualHdrComparisonReport(
+    VisualHdrStage Stage,
+    VisualHdrExposureState ReferenceExposureState,
+    VisualHdrExposureState ActualExposureState,
+    VisualHdrThresholds Thresholds,
+    VisualHdrComparisonMetrics FullFrameMetrics,
+    IReadOnlyList<VisualHdrRegionComparisonResult> RegionResults,
+    bool Passed,
+    IReadOnlyList<string> FailureReasons,
+    IReadOnlyList<string> Warnings,
+    string? ReferenceHdrPath = null,
+    string? ActualHdrPath = null,
+    string? LogLuminanceDiffImagePath = null,
+    string? HighlightMaskDiffImagePath = null,
+    VisualDivergenceAnalysisReport? DivergenceAnalysis = null);
+
 public sealed record VisualComparisonMetrics(
     int PixelCount,
     double MaeRgb,
@@ -868,7 +1085,10 @@ public sealed record VisualComparisonMetrics(
     int AlphaMaxAbsDiff = 0,
     VisualNormalComparisonMetrics? NormalMetrics = null,
     VisualDepthComparisonMetrics? DepthMetrics = null,
-    VisualGeometryCoverageMetrics? CoverageMetrics = null);
+    VisualGeometryCoverageMetrics? CoverageMetrics = null,
+    double TransparentRgbMae = 0.0,
+    double TransparentRgbMaxAbsDiff = 0.0,
+    int TransparentPixelCount = 0);
 
 public sealed record VisualRegionComparisonResult(
     string Name,
@@ -904,7 +1124,10 @@ public sealed record VisualComparisonReport(
     VisualNormalComparisonMetrics? NormalMetrics = null,
     VisualDepthComparisonMetrics? DepthMetrics = null,
     VisualGeometryCoverageMetrics? CoverageMetrics = null,
-    VisualDivergenceAnalysisReport? DivergenceAnalysis = null)
+    VisualDivergenceAnalysisReport? DivergenceAnalysis = null,
+    VisualHdrComparisonReport? PreTonemapHdrReport = null,
+    VisualStageDivergenceKind StageDivergence = VisualStageDivergenceKind.None,
+    string? StageDivergenceDiagnosis = null)
 {
     private static readonly JsonSerializerOptions ReadOnlySerializerOptions = CreateReadOnlyJsonSerializerOptions();
 
@@ -972,6 +1195,10 @@ public sealed record VisualComparisonReport(
         sb.AppendLine($"- PSNR: {fullPsnr} | SSIM: {FullFrameMetrics.Ssim.ToString("F5", CultureInfo.InvariantCulture)}");
         sb.AppendLine($"- Luminance (BT.709): MAE={FullFrameMetrics.LuminanceMae.ToString("F4", CultureInfo.InvariantCulture)}, RMSE={FullFrameMetrics.LuminanceRmse.ToString("F4", CultureInfo.InvariantCulture)}, Bias={FullFrameMetrics.LuminanceBias.ToString("F4", CultureInfo.InvariantCulture)}");
         sb.AppendLine($"- Alpha: MAE={FullFrameMetrics.AlphaMae.ToString("F4", CultureInfo.InvariantCulture)}, RMSE={FullFrameMetrics.AlphaRmse.ToString("F4", CultureInfo.InvariantCulture)}, MaxAbsDiff={FullFrameMetrics.AlphaMaxAbsDiff}");
+        if (FullFrameMetrics.TransparentPixelCount > 0)
+        {
+            sb.AppendLine($"- Transparent RGB (alpha==0): MAE={FullFrameMetrics.TransparentRgbMae.ToString("F4", CultureInfo.InvariantCulture)}, MaxAbsDiff={FullFrameMetrics.TransparentRgbMaxAbsDiff.ToString("F4", CultureInfo.InvariantCulture)}, pixels={FullFrameMetrics.TransparentPixelCount}");
+        }
         sb.AppendLine($"- DeltaE76: mean={FullFrameMetrics.MeanDeltaE76.ToString("F4", CultureInfo.InvariantCulture)}, p95={FullFrameMetrics.P95DeltaE76.ToString("F4", CultureInfo.InvariantCulture)}");
         sb.AppendLine($"- Linear MAE RGB: {FullFrameMetrics.LinearMaeRgb.ToString("F6", CultureInfo.InvariantCulture)}");
         sb.AppendLine($"- Within 2/8/16: {FullFrameMetrics.PercentWithin2.ToString("F2", CultureInfo.InvariantCulture)}% / {FullFrameMetrics.PercentWithin8.ToString("F2", CultureInfo.InvariantCulture)}% / {FullFrameMetrics.PercentWithin16.ToString("F2", CultureInfo.InvariantCulture)}%");
@@ -997,6 +1224,37 @@ public sealed record VisualComparisonReport(
         if (coverageMetrics != null)
         {
             sb.AppendLine($"- Geometry Coverage: ref={coverageMetrics.ReferenceCoverageRatio.ToString("F4", CultureInfo.InvariantCulture)}, actual={coverageMetrics.ActualCoverageRatio.ToString("F4", CultureInfo.InvariantCulture)}, IoU={coverageMetrics.IntersectionOverUnion.ToString("F4", CultureInfo.InvariantCulture)}, missing={coverageMetrics.MissingGeometryPixels}, extra={coverageMetrics.ExtraGeometryPixels}, mismatchRatio={coverageMetrics.CoverageMismatchRatio.ToString("F4", CultureInfo.InvariantCulture)}");
+        }
+
+        if (PreTonemapHdrReport != null || StageDivergence != VisualStageDivergenceKind.None)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## Pre-Tonemapping HDR & Stage Classification");
+            sb.AppendLine();
+            sb.AppendLine($"- Stage divergence: `{StageDivergence}`");
+            if (!string.IsNullOrWhiteSpace(StageDivergenceDiagnosis))
+            {
+                sb.AppendLine($"- Diagnosis: {StageDivergenceDiagnosis}");
+            }
+            if (PreTonemapHdrReport != null)
+            {
+                var hm = PreTonemapHdrReport.FullFrameMetrics;
+                sb.AppendLine($"- Pre-tonemap status: {(PreTonemapHdrReport.Passed ? "PASS" : "FAIL")} (stage={PreTonemapHdrReport.Stage}, refExposure={PreTonemapHdrReport.ReferenceExposureState}, actualExposure={PreTonemapHdrReport.ActualExposureState})");
+                sb.AppendLine($"- HDR MAE RGB: {hm.MaeRgb.ToString("F6", CultureInfo.InvariantCulture)} (R={hm.MaeR.ToString("F6", CultureInfo.InvariantCulture)}, G={hm.MaeG.ToString("F6", CultureInfo.InvariantCulture)}, B={hm.MaeB.ToString("F6", CultureInfo.InvariantCulture)}) | RMSE={hm.RmseRgb.ToString("F6", CultureInfo.InvariantCulture)} | MaxAbsDiff={hm.MaxAbsDiffRgb.ToString("F6", CultureInfo.InvariantCulture)}");
+                sb.AppendLine($"- HDR Linear Luminance: MAE={hm.LinearLuminanceMae.ToString("F6", CultureInfo.InvariantCulture)}, RMSE={hm.LinearLuminanceRmse.ToString("F6", CultureInfo.InvariantCulture)}, Bias={hm.LinearLuminanceBias.ToString("F6", CultureInfo.InvariantCulture)}");
+                sb.AppendLine($"- HDR Log2 Luminance: MAE={hm.LogLuminanceMae.ToString("F6", CultureInfo.InvariantCulture)}, RMSE={hm.LogLuminanceRmse.ToString("F6", CultureInfo.InvariantCulture)}");
+                sb.AppendLine($"- HDR Peak: ref={hm.PeakValueRef.ToString("F4", CultureInfo.InvariantCulture)}, actual={hm.PeakValueActual.ToString("F4", CultureInfo.InvariantCulture)}, absDiff={hm.PeakAbsDiff.ToString("F4", CultureInfo.InvariantCulture)}, relDiff={hm.PeakRelDiff.ToString("F4", CultureInfo.InvariantCulture)}");
+                sb.AppendLine($"- HDR Highlights (>1.0): ref={hm.HighlightPixelRatioRef.ToString("F5", CultureInfo.InvariantCulture)}, actual={hm.HighlightPixelRatioActual.ToString("F5", CultureInfo.InvariantCulture)}, preservation={hm.HighlightPreservationRatio.ToString("F4", CultureInfo.InvariantCulture)}");
+                sb.AppendLine($"- HDR Alpha: MAE={hm.AlphaMae.ToString("F6", CultureInfo.InvariantCulture)}, RMSE={hm.AlphaRmse.ToString("F6", CultureInfo.InvariantCulture)}, MaxAbsDiff={hm.AlphaMaxAbsDiff.ToString("F6", CultureInfo.InvariantCulture)}");
+                if (hm.TransparentPixelCount > 0)
+                {
+                    sb.AppendLine($"- HDR Transparent RGB (alpha==0): MAE={hm.TransparentRgbMae.ToString("F6", CultureInfo.InvariantCulture)}, MaxAbsDiff={hm.TransparentRgbMaxAbsDiff.ToString("F6", CultureInfo.InvariantCulture)}, pixels={hm.TransparentPixelCount}");
+                }
+                if (hm.NonFiniteRefCount > 0 || hm.NonFiniteActualCount > 0 || hm.NonFiniteMismatchCount > 0)
+                {
+                    sb.AppendLine($"- HDR Non-Finite: ref={hm.NonFiniteRefCount}, actual={hm.NonFiniteActualCount}, mismatches={hm.NonFiniteMismatchCount}");
+                }
+            }
         }
 
         if (RegionResults.Count > 0)
@@ -1135,7 +1393,11 @@ public sealed record VisualReferenceManifestEntry(
     string ImagePath,
     string ImageSha256,
     string? BundlePath = null,
-    string? BundleSha256 = null);
+    string? BundleSha256 = null,
+    string? PreTonemapHdrPath = null,
+    string? PreTonemapHdrSha256 = null,
+    string? PreTonemapHdrFormat = null,
+    VisualHdrExposureState? PreTonemapExposureState = null);
 
 public sealed record VisualReferenceManifest(
     string SchemaVersion,

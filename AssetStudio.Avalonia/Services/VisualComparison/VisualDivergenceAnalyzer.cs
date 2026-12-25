@@ -41,7 +41,9 @@ public enum VisualDivergenceChannel
     Alpha,
     Normal,
     Depth,
-    GeometryCoverage
+    GeometryCoverage,
+    HdrLuminance,
+    HdrHighlight
 }
 
 public sealed record VisualDivergenceAttribution(
@@ -74,6 +76,15 @@ public sealed record VisualDivergenceDetectionOptions(
     int MinRegionPixels = 16,
     int MergeGapPixels = 4);
 
+public sealed record VisualHdrDivergenceDetectionOptions(
+    double LogLuminanceStopsThreshold = 0.5,
+    double LinearRgbErrorThreshold = 0.1,
+    double HighlightDeltaThreshold = 0.25,
+    double AlphaErrorThreshold = 0.05,
+    double HighlightValueThreshold = 1.0,
+    int MinRegionPixels = 16,
+    int MergeGapPixels = 4);
+
 public sealed record VisualDivergenceAnalysisReport(
     int Width,
     int Height,
@@ -88,7 +99,8 @@ public static class VisualDivergenceAnalyzer
     private const double Bt709G = 0.7152;
     private const double Bt709B = 0.0722;
     private const double MinCoverageMismatchScore = 2.0;
-    private const int ChannelCount = 6;
+    private const double LogLuminanceFloor = 1e-6;
+    private const int ChannelCount = 8;
 
     public static VisualDivergenceAnalysisReport Analyze(
         VisualImageBuffer reference,
@@ -197,6 +209,144 @@ public static class VisualDivergenceAnalyzer
                     Array.Empty<VisualDivergenceAttribution>());
             }
 
+            return BuildReportFromDivergenceFields(
+                width,
+                height,
+                totalPixels,
+                totalDivergentPixels,
+                pixelError,
+                pixelChannel,
+                labels,
+                queue,
+                opts.MinRegionPixels,
+                opts.MergeGapPixels,
+                objectIdBuffer,
+                materialIdBuffer,
+                drawAttributionsByItemIndex,
+                drawAttributionsByMaterialKey);
+        }
+        finally
+        {
+            if (labelToRegion != null)
+            {
+                ArrayPool<int>.Shared.Return(labelToRegion);
+            }
+            ArrayPool<int>.Shared.Return(queue);
+            ArrayPool<int>.Shared.Return(labels);
+            ArrayPool<byte>.Shared.Return(pixelChannel);
+            ArrayPool<float>.Shared.Return(pixelError);
+        }
+    }
+
+    public static VisualDivergenceAnalysisReport AnalyzeHdrRegions(
+        VisualHdrBuffer reference,
+        VisualHdrBuffer actual,
+        int[]? objectIdBuffer = null,
+        int[]? materialIdBuffer = null,
+        IReadOnlyDictionary<int, Scene3DDrawAttribution>? drawAttributionsByItemIndex = null,
+        IReadOnlyDictionary<int, Scene3DDrawAttribution>? drawAttributionsByMaterialKey = null,
+        VisualHdrDivergenceDetectionOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(reference);
+        ArgumentNullException.ThrowIfNull(actual);
+        if (reference.Width != actual.Width || reference.Height != actual.Height)
+        {
+            throw new ArgumentException(
+                $"HDR image dimensions do not match: reference is {reference.Width}x{reference.Height}, actual is {actual.Width}x{actual.Height}.");
+        }
+
+        int width = reference.Width;
+        int height = reference.Height;
+        int totalPixels = checked(width * height);
+
+        if (objectIdBuffer != null && objectIdBuffer.Length != totalPixels)
+        {
+            throw new ArgumentException(
+                $"Object ID buffer length {objectIdBuffer.Length} does not match expected length {totalPixels}.",
+                nameof(objectIdBuffer));
+        }
+        if (materialIdBuffer != null && materialIdBuffer.Length != totalPixels)
+        {
+            throw new ArgumentException(
+                $"Material ID buffer length {materialIdBuffer.Length} does not match expected length {totalPixels}.",
+                nameof(materialIdBuffer));
+        }
+
+        var opts = options ?? new VisualHdrDivergenceDetectionOptions();
+        ValidateHdrOptions(opts);
+
+        float[] pixelError = ArrayPool<float>.Shared.Rent(totalPixels);
+        byte[] pixelChannel = ArrayPool<byte>.Shared.Rent(totalPixels);
+        int[] labels = ArrayPool<int>.Shared.Rent(totalPixels);
+        int[] queue = ArrayPool<int>.Shared.Rent(totalPixels);
+
+        try
+        {
+            Array.Clear(labels, 0, totalPixels);
+
+            int totalDivergentPixels = ComputePerPixelHdrDivergence(
+                reference,
+                actual,
+                opts,
+                totalPixels,
+                pixelError,
+                pixelChannel);
+
+            if (totalDivergentPixels == 0)
+            {
+                return new VisualDivergenceAnalysisReport(
+                    width,
+                    height,
+                    0,
+                    0.0,
+                    Array.Empty<VisualDivergentRegion>(),
+                    Array.Empty<VisualDivergenceAttribution>());
+            }
+
+            return BuildReportFromDivergenceFields(
+                width,
+                height,
+                totalPixels,
+                totalDivergentPixels,
+                pixelError,
+                pixelChannel,
+                labels,
+                queue,
+                opts.MinRegionPixels,
+                opts.MergeGapPixels,
+                objectIdBuffer,
+                materialIdBuffer,
+                drawAttributionsByItemIndex,
+                drawAttributionsByMaterialKey);
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(queue);
+            ArrayPool<int>.Shared.Return(labels);
+            ArrayPool<byte>.Shared.Return(pixelChannel);
+            ArrayPool<float>.Shared.Return(pixelError);
+        }
+    }
+
+    private static VisualDivergenceAnalysisReport BuildReportFromDivergenceFields(
+        int width,
+        int height,
+        int totalPixels,
+        int totalDivergentPixels,
+        float[] pixelError,
+        byte[] pixelChannel,
+        int[] labels,
+        int[] queue,
+        int minRegionPixels,
+        int mergeGapPixels,
+        int[]? objectIdBuffer,
+        int[]? materialIdBuffer,
+        IReadOnlyDictionary<int, Scene3DDrawAttribution>? drawAttributionsByItemIndex,
+        IReadOnlyDictionary<int, Scene3DDrawAttribution>? drawAttributionsByMaterialKey)
+    {
+        int[]? labelToRegion = null;
+        try
+        {
             var components = new List<ComponentStats>();
             int nextLabel = 1;
             Span<long> channelCounts = stackalloc long[ChannelCount];
@@ -264,7 +414,7 @@ public static class VisualDivergenceAnalyzer
                     }
                 }
 
-                if (count >= opts.MinRegionPixels)
+                if (count >= minRegionPixels)
                 {
                     components.Add(new ComponentStats(
                         componentLabel,
@@ -280,7 +430,9 @@ public static class VisualDivergenceAnalyzer
                         channelCounts[2],
                         channelCounts[3],
                         channelCounts[4],
-                        channelCounts[5]));
+                        channelCounts[5],
+                        channelCounts[6],
+                        channelCounts[7]));
                 }
             }
 
@@ -295,7 +447,7 @@ public static class VisualDivergenceAnalyzer
                     Array.Empty<VisualDivergenceAttribution>());
             }
 
-            var mergedGroups = MergeNearbyComponents(components, opts.MergeGapPixels);
+            var mergedGroups = MergeNearbyComponents(components, mergeGapPixels);
             mergedGroups.Sort(CompareMergedGroupsBySeverity);
 
             labelToRegion = ArrayPool<int>.Shared.Rent(nextLabel);
@@ -406,10 +558,137 @@ public static class VisualDivergenceAnalyzer
             {
                 ArrayPool<int>.Shared.Return(labelToRegion);
             }
-            ArrayPool<int>.Shared.Return(queue);
-            ArrayPool<int>.Shared.Return(labels);
-            ArrayPool<byte>.Shared.Return(pixelChannel);
-            ArrayPool<float>.Shared.Return(pixelError);
+        }
+    }
+
+    private static int ComputePerPixelHdrDivergence(
+        VisualHdrBuffer reference,
+        VisualHdrBuffer actual,
+        VisualHdrDivergenceDetectionOptions opts,
+        int totalPixels,
+        float[] pixelError,
+        byte[] pixelChannel)
+    {
+        double invLogThresh = 1.0 / opts.LogLuminanceStopsThreshold;
+        double invRgbThresh = 1.0 / opts.LinearRgbErrorThreshold;
+        double invHiThresh = 1.0 / opts.HighlightDeltaThreshold;
+        double invAlphaThresh = 1.0 / opts.AlphaErrorThreshold;
+        double hiValueThresh = opts.HighlightValueThreshold;
+
+        int divergentCount = 0;
+        for (int p = 0; p < totalPixels; p++)
+        {
+            int idx = p * 4;
+            VisualImageMetrics.ReadHdrPixel(reference, idx, out double rr, out double rg, out double rb, out double ra);
+            VisualImageMetrics.ReadHdrPixel(actual, idx, out double ar, out double ag, out double ab, out double aa);
+
+            bool nonFiniteMismatch = VisualImageMetrics.IsNonFiniteMismatch(rr, ar)
+                || VisualImageMetrics.IsNonFiniteMismatch(rg, ag)
+                || VisualImageMetrics.IsNonFiniteMismatch(rb, ab)
+                || VisualImageMetrics.IsNonFiniteMismatch(ra, aa);
+
+            if (nonFiniteMismatch)
+            {
+                pixelError[p] = (float)MinCoverageMismatchScore;
+                pixelChannel[p] = (byte)VisualDivergenceChannel.HdrHighlight;
+                divergentCount++;
+                continue;
+            }
+
+            double bestNorm = 0.0;
+            VisualDivergenceChannel dominant = VisualDivergenceChannel.Color;
+
+            bool refRgbFinite = double.IsFinite(rr) && double.IsFinite(rg) && double.IsFinite(rb);
+            bool actRgbFinite = double.IsFinite(ar) && double.IsFinite(ag) && double.IsFinite(ab);
+            if (refRgbFinite && actRgbFinite)
+            {
+                double maxRgbDiff = Math.Max(Math.Abs(rr - ar), Math.Max(Math.Abs(rg - ag), Math.Abs(rb - ab)));
+                double refPeak = Math.Max(rr, Math.Max(rg, rb));
+                double actPeak = Math.Max(ar, Math.Max(ag, ab));
+                bool refHi = refPeak > hiValueThresh;
+                bool actHi = actPeak > hiValueThresh;
+
+                if (refHi || actHi)
+                {
+                    double hiNorm = maxRgbDiff * invHiThresh;
+                    if (refHi != actHi)
+                    {
+                        hiNorm = Math.Max(hiNorm, MinCoverageMismatchScore);
+                    }
+                    if (hiNorm >= 1.0 && hiNorm > bestNorm)
+                    {
+                        bestNorm = hiNorm;
+                        dominant = VisualDivergenceChannel.HdrHighlight;
+                    }
+                }
+
+                double lumRef = Bt709R * rr + Bt709G * rg + Bt709B * rb;
+                double lumAct = Bt709R * ar + Bt709G * ag + Bt709B * ab;
+                double logDiff = Math.Abs(Math.Log2(Math.Max(lumAct, LogLuminanceFloor)) - Math.Log2(Math.Max(lumRef, LogLuminanceFloor)));
+                double logNorm = logDiff * invLogThresh;
+                if (logNorm >= 1.0 && logNorm > bestNorm)
+                {
+                    bestNorm = logNorm;
+                    dominant = VisualDivergenceChannel.HdrLuminance;
+                }
+
+                if (!(refHi || actHi))
+                {
+                    double rgbNorm = maxRgbDiff * invRgbThresh;
+                    if (rgbNorm >= 1.0 && rgbNorm > bestNorm)
+                    {
+                        bestNorm = rgbNorm;
+                        dominant = VisualDivergenceChannel.Color;
+                    }
+                }
+            }
+
+            if (double.IsFinite(ra) && double.IsFinite(aa))
+            {
+                double alphaNorm = Math.Abs(ra - aa) * invAlphaThresh;
+                if (alphaNorm >= 1.0 && alphaNorm > bestNorm)
+                {
+                    bestNorm = alphaNorm;
+                    dominant = VisualDivergenceChannel.Alpha;
+                }
+            }
+
+            if (bestNorm >= 1.0)
+            {
+                pixelError[p] = (float)bestNorm;
+                pixelChannel[p] = (byte)dominant;
+                divergentCount++;
+            }
+            else
+            {
+                pixelError[p] = 0f;
+                pixelChannel[p] = 0;
+            }
+        }
+
+        return divergentCount;
+    }
+
+    private static void ValidateHdrOptions(VisualHdrDivergenceDetectionOptions options)
+    {
+        ValidatePositiveThreshold(options.LogLuminanceStopsThreshold, nameof(options.LogLuminanceStopsThreshold));
+        ValidatePositiveThreshold(options.LinearRgbErrorThreshold, nameof(options.LinearRgbErrorThreshold));
+        ValidatePositiveThreshold(options.HighlightDeltaThreshold, nameof(options.HighlightDeltaThreshold));
+        ValidatePositiveThreshold(options.AlphaErrorThreshold, nameof(options.AlphaErrorThreshold));
+        if (!double.IsFinite(options.HighlightValueThreshold) || options.HighlightValueThreshold < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                options.HighlightValueThreshold,
+                "HighlightValueThreshold must be finite and non-negative.");
+        }
+        if (options.MinRegionPixels < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.MinRegionPixels, "MinRegionPixels must be at least 1.");
+        }
+        if (options.MergeGapPixels < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.MergeGapPixels, "MergeGapPixels must be non-negative.");
         }
     }
 
@@ -702,7 +981,9 @@ public static class VisualDivergenceAnalyzer
         long AlphaCount,
         long NormalCount,
         long DepthCount,
-        long CoverageCount);
+        long CoverageCount,
+        long HdrLuminanceCount,
+        long HdrHighlightCount);
 
     private sealed class MergedGroup
     {
@@ -721,6 +1002,8 @@ public static class VisualDivergenceAnalyzer
             NormalCount = initial.NormalCount;
             DepthCount = initial.DepthCount;
             CoverageCount = initial.CoverageCount;
+            HdrLuminanceCount = initial.HdrLuminanceCount;
+            HdrHighlightCount = initial.HdrHighlightCount;
             ComponentLabels = new List<int> { initial.Label };
         }
 
@@ -737,6 +1020,8 @@ public static class VisualDivergenceAnalyzer
         public long NormalCount { get; private set; }
         public long DepthCount { get; private set; }
         public long CoverageCount { get; private set; }
+        public long HdrLuminanceCount { get; private set; }
+        public long HdrHighlightCount { get; private set; }
         public List<int> ComponentLabels { get; }
         public bool Removed { get; set; }
 
@@ -755,6 +1040,8 @@ public static class VisualDivergenceAnalyzer
             NormalCount += other.NormalCount;
             DepthCount += other.DepthCount;
             CoverageCount += other.CoverageCount;
+            HdrLuminanceCount += other.HdrLuminanceCount;
+            HdrHighlightCount += other.HdrHighlightCount;
             ComponentLabels.AddRange(other.ComponentLabels);
         }
 
@@ -766,7 +1053,9 @@ public static class VisualDivergenceAnalyzer
             if (AlphaCount > bestCount) { bestCount = AlphaCount; best = VisualDivergenceChannel.Alpha; }
             if (NormalCount > bestCount) { bestCount = NormalCount; best = VisualDivergenceChannel.Normal; }
             if (DepthCount > bestCount) { bestCount = DepthCount; best = VisualDivergenceChannel.Depth; }
-            if (CoverageCount > bestCount) { best = VisualDivergenceChannel.GeometryCoverage; }
+            if (CoverageCount > bestCount) { bestCount = CoverageCount; best = VisualDivergenceChannel.GeometryCoverage; }
+            if (HdrLuminanceCount > bestCount) { bestCount = HdrLuminanceCount; best = VisualDivergenceChannel.HdrLuminance; }
+            if (HdrHighlightCount > bestCount) { best = VisualDivergenceChannel.HdrHighlight; }
             return best;
         }
     }
