@@ -22,7 +22,10 @@ namespace AssetStudio
             "PnkBstrA", "PnkBstrB", "pbsvc", "FACEITAc", "FACEITClient", "xcorona", "neac",
         };
 
-        public static bool TryDetect(string gameDirectory, out string reason)
+        public static bool TryDetect(string gameDirectory, out string reason) =>
+            TryDetect(gameDirectory, out reason, isAntiCheatProcessRunning: null);
+
+        internal static bool TryDetect(string gameDirectory, out string reason, Func<string, bool>? isAntiCheatProcessRunning)
         {
             reason = string.Empty;
             try
@@ -40,6 +43,19 @@ namespace AssetStudio
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+            }
+
+            if (isAntiCheatProcessRunning != null)
+            {
+                foreach (string name in ProcessNames)
+                {
+                    if (isAntiCheatProcessRunning(name))
+                    {
+                        reason = $"Anti-cheat process '{name}' is running. Capture aborted.";
+                        return true;
+                    }
+                }
+                return false;
             }
 
             string prefix = Path.GetFullPath(gameDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;

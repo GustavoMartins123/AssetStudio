@@ -327,7 +327,7 @@ internal static class DxilContainerParser
         }
 
         uint runtimeInfoSize = ReadUInt(payload, 0);
-        if (runtimeInfoSize < 24 || 4 + runtimeInfoSize > (uint)payload.Length)
+        if (runtimeInfoSize < 24 || (ulong)runtimeInfoSize > (ulong)payload.Length - 4UL)
         {
             throw new InvalidDataException($"Invalid PSV0 runtime info size {runtimeInfoSize}.");
         }
@@ -514,7 +514,7 @@ internal static class DxilContainerParser
                         uint typeOffset = ReadUInt(payload, vPos + 16);
                         int rows = 1, cols = 4, arraySize = 1, paramType = 0;
                         bool isMatrix = false;
-                        if (typeOffset + 16 <= (uint)payload.Length)
+                        if ((ulong)typeOffset + 16UL <= (ulong)payload.Length)
                         {
                             ushort varClass = BinaryPrimitives.ReadUInt16LittleEndian(payload[(int)typeOffset..]);
                             ushort varType = BinaryPrimitives.ReadUInt16LittleEndian(payload[((int)typeOffset + 2)..]);
@@ -610,7 +610,7 @@ internal static class DxilContainerParser
     }
 
     private static uint ReadUInt(ReadOnlySpan<byte> data, int offset) =>
-        offset <= data.Length - 4
+        data.Length >= 4 && (uint)offset <= (uint)(data.Length - 4)
             ? BinaryPrimitives.ReadUInt32LittleEndian(data[offset..])
             : throw new EndOfStreamException("Truncated DXIL container data.");
 }

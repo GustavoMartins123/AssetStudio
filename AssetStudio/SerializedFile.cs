@@ -332,11 +332,11 @@ namespace AssetStudio
 
                     if (objectOffsetFields != null && !objectOffsetFields.TryAdd(pathId, reader.Position))
                         throw new InvalidDataException($"Duplicate PathID {pathId} in {fileName}.");
-                    long byteStart = header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport
+                    long rawByteStart = header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport
                         ? reader.ReadInt64()
                         : reader.ReadUInt32();
 
-                    byteStart = checked(byteStart + header.m_DataOffset);
+                    long byteStart = AddObjectTableOffset(header.m_DataOffset, rawByteStart, fileName);
                     uint byteSize = reader.ReadUInt32();
                     int typeId = reader.ReadInt32();
                     int classId;
@@ -564,13 +564,13 @@ namespace AssetStudio
                             pathId = BinaryPrimitives.ReadInt64BigEndian(rec.Slice(0, 8));
                             if (largeFiles)
                             {
-                                byteStart = checked(BinaryPrimitives.ReadInt64BigEndian(rec.Slice(8, 8)) + dataOffset);
+                                byteStart = AddObjectTableOffset(dataOffset, BinaryPrimitives.ReadInt64BigEndian(rec.Slice(8, 8)), fileName);
                                 byteSize = BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(16, 4));
                                 typeId = BinaryPrimitives.ReadInt32BigEndian(rec.Slice(20, 4));
                             }
                             else
                             {
-                                byteStart = checked(BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(8, 4)) + dataOffset);
+                                byteStart = AddObjectTableOffset(dataOffset, BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(8, 4)), fileName);
                                 byteSize = BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(12, 4));
                                 typeId = BinaryPrimitives.ReadInt32BigEndian(rec.Slice(16, 4));
                             }
@@ -580,13 +580,13 @@ namespace AssetStudio
                             pathId = BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(0, 8));
                             if (largeFiles)
                             {
-                                byteStart = checked(BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(8, 8)) + dataOffset);
+                                byteStart = AddObjectTableOffset(dataOffset, BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(8, 8)), fileName);
                                 byteSize = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(16, 4));
                                 typeId = BinaryPrimitives.ReadInt32LittleEndian(rec.Slice(20, 4));
                             }
                             else
                             {
-                                byteStart = checked(BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(8, 4)) + dataOffset);
+                                byteStart = AddObjectTableOffset(dataOffset, BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(8, 4)), fileName);
                                 byteSize = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(12, 4));
                                 typeId = BinaryPrimitives.ReadInt32LittleEndian(rec.Slice(16, 4));
                             }
@@ -1220,6 +1220,10 @@ namespace AssetStudio
         public void WriteRawObject(ObjectInfo info, Stream destination, System.Threading.CancellationToken cancellationToken = default)
         {
             using var source = reader.Clone();
+            if (info.byteStart < 0 || (source.BaseStream.CanSeek && info.byteStart > source.BaseStream.Length))
+            {
+                throw new EndOfStreamException($"Object {info.m_PathID} byteStart {info.byteStart} is outside stream bounds.");
+            }
             source.Position = info.byteStart;
             var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(65536);
             try
@@ -1240,13 +1244,34 @@ namespace AssetStudio
         public string? DumpObject(ObjectInfo info, bool requireComplete = false) =>
             info.serializedType?.m_Type is { } tree ? DumpObject(info, tree, requireComplete) : null;
 
+        private static long AddObjectTableOffset(long baseOffset, long relativeOffset, string sourceName)
+        {
+            if ((relativeOffset > 0 && baseOffset > long.MaxValue - relativeOffset)
+                || (relativeOffset < 0 && baseOffset < long.MinValue - relativeOffset))
+            {
+                throw new InvalidDataException($"Invalid object offset ({baseOffset} + {relativeOffset}) in {sourceName}.");
+            }
+            return relativeOffset < 0 ? -1L : baseOffset + relativeOffset;
+        }
+
+        private static long CheckedAddOffset(long baseOffset, long relativeOffset, string context, string sourceName)
+        {
+            if (baseOffset < 0 || relativeOffset < 0 || relativeOffset > long.MaxValue - baseOffset)
+                throw new InvalidDataException($"Invalid {context} offset ({baseOffset} + {relativeOffset}) in {sourceName}.");
+            return baseOffset + relativeOffset;
+        }
+
         internal string DumpObject(ObjectInfo info, TypeTree tree, bool requireComplete = false)
         {
             using var source = reader.Clone();
             var obj = new ObjectReader(source, this, info);
             var dump = TypeTreeHelper.ReadTypeString(tree, obj);
-            if (requireComplete && obj.Position != checked(info.byteStart + (long)info.byteSize))
-                throw new InvalidDataException($"TypeTree did not consume the declared size of PathID {info.m_PathID}.");
+            if (requireComplete)
+            {
+                long expectedEnd = CheckedAddOffset(info.byteStart, info.byteSize, "object end", fileName);
+                if (obj.Position != expectedEnd)
+                    throw new InvalidDataException($"TypeTree did not consume the declared size of PathID {info.m_PathID}.");
+            }
             return dump;
         }
 

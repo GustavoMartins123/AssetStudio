@@ -51,8 +51,8 @@ internal sealed class DxilBufferAndMemoryOperations
             if (m == 0) isFloat = mIsFloat;
         }
 
-        uint regIndex = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
-        uint vecPtr = _resources.EmitCbVec4Pointer(inst.OperandValueIds[1], regIndex);
+        uint regIndex = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint);
+        uint vecPtr = _resources.EmitCbVec4Pointer(_ctx.RequireOperand(inst, 1), regIndex);
         uint vec = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Load, _ctx.TVec4, vec, vecPtr);
 
@@ -86,7 +86,8 @@ internal sealed class DxilBufferAndMemoryOperations
                 "CBufferLoadReturnType",
                 $"DXIL cbufferLoad return type {retTy.Kind} ({retTy.BitWidth}-bit) is not supported in SPIR-V 1.0 (only 32-bit scalar float/int/uint).");
         }
-        if (_ctx.TryGetConstantInt32(inst.OperandValueIds[2], out int constByteOff) && (constByteOff < 0 || (constByteOff & 3) != 0))
+        int cbOffId = _ctx.RequireOperand(inst, 2);
+        if (_ctx.TryGetConstantInt32(cbOffId, out int constByteOff) && (constByteOff < 0 || (constByteOff & 3) != 0))
         {
             throw SpirVTranslationDiagnostics.UnsupportedFeature(
                 _ctx.StageName,
@@ -94,7 +95,7 @@ internal sealed class DxilBufferAndMemoryOperations
                 $"DXIL cbufferLoad unaligned byte offset {constByteOff} is not supported (requires 4-byte alignment).");
         }
 
-        uint byteOff = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
+        uint byteOff = _ctx.CoerceScalar(_ctx.EvalValue(cbOffId), SpvScalarKind.Uint);
         uint vecIdx = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ShiftRightLogical, _ctx.TUint, vecIdx, byteOff, _ctx.ConstU32(4u));
         uint wordInVec = _ctx.AllocId();
@@ -102,7 +103,7 @@ internal sealed class DxilBufferAndMemoryOperations
         uint compIdx = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BitwiseAnd, _ctx.TUint, compIdx, wordInVec, _ctx.ConstU32(3u));
 
-        uint ptrF = _resources.EmitCbFloatPointer(inst.OperandValueIds[1], vecIdx, compIdx);
+        uint ptrF = _resources.EmitCbFloatPointer(_ctx.RequireOperand(inst, 1), vecIdx, compIdx);
         uint f = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Load, _ctx.TFloat, f, ptrF);
 
@@ -117,10 +118,11 @@ internal sealed class DxilBufferAndMemoryOperations
 
     internal SpvVal EmitBufferLoad(LlvmInstruction inst, bool isRaw, LlvmType retTy)
     {
-        int handleId = inst.OperandValueIds[1];
+        int handleId = _ctx.RequireOperand(inst, 1);
+        int idxOp = _ctx.RequireOperand(inst, 2);
         if (!isRaw && _resources.TryLoadTypedBufferHandle(handleId, out uint tbImg, out uint tbCompType, out bool tbIsUav))
         {
-            uint elemCoord = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
+            uint elemCoord = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(idxOp), SpvScalarKind.Uint));
             uint vecType = _types.Vec4ForComp(tbCompType);
             uint loadedVec = _ctx.AllocId();
             if (tbIsUav)
@@ -148,8 +150,8 @@ internal sealed class DxilBufferAndMemoryOperations
             out var bufKind,
             out uint strideBytes);
 
-        uint baseWordIdx = ComputeBufferWordIndex(bufKind, strideBytes, inst.OperandValueIds[2], inst.OperandValueIds[3]);
-        int mask = isRaw ? _ctx.GetConstantInt32(inst.OperandValueIds[4]) : 0xF;
+        uint baseWordIdx = ComputeBufferWordIndex(bufKind, strideBytes, idxOp, _ctx.RequireOperand(inst, 3));
+        int mask = isRaw ? _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 4)) : 0xF;
 
         bool isFloat = retTy.Kind == LlvmTypeKind.Struct && retTy.MemberTypeIds.Length > 0
             && _ctx.Module.GetType(retTy.MemberTypeIds[0]).Kind is LlvmTypeKind.Float or LlvmTypeKind.Half;
@@ -185,8 +187,9 @@ internal sealed class DxilBufferAndMemoryOperations
 
     internal void EmitBufferStore(LlvmInstruction inst, bool isRaw)
     {
-        int handleId = inst.OperandValueIds[1];
-        int mask = _ctx.GetConstantInt32(inst.OperandValueIds[8]);
+        int handleId = _ctx.RequireOperand(inst, 1);
+        int idxOp = _ctx.RequireOperand(inst, 2);
+        int mask = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 8));
 
         if (!isRaw && _resources.TryLoadTypedBufferHandle(handleId, out uint tbImg, out uint tbCompType, out bool tbIsUav))
         {
@@ -197,17 +200,18 @@ internal sealed class DxilBufferAndMemoryOperations
                     "DXIL bufferStore cannot target read-only typed buffer SRV.");
             }
             _ctx.AddCapability(SpirVCapability.StorageImageWriteWithoutFormat);
-            uint elemCoord = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
+            uint elemCoord = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(idxOp), SpvScalarKind.Uint));
             uint zeroScalar = tbCompType == _ctx.TFloat ? _ctx.CFloat0 : (tbCompType == _ctx.TInt ? _ctx.CInt0 : _ctx.CUint0);
             Span<uint> comps = stackalloc uint[4];
             for (int c = 0; c < 4; c++)
             {
-                if ((mask & (1 << c)) == 0 || _ctx.IsUndefValue(inst.OperandValueIds[4 + c]))
+                int valOp = _ctx.RequireOperand(inst, 4 + c);
+                if ((mask & (1 << c)) == 0 || _ctx.IsUndefValue(valOp))
                 {
                     comps[c] = zeroScalar;
                     continue;
                 }
-                var v = _ctx.EvalValue(inst.OperandValueIds[4 + c]);
+                var v = _ctx.EvalValue(valOp);
                 comps[c] = tbCompType == _ctx.TFloat
                     ? _ctx.CoerceScalar(v, SpvScalarKind.Float)
                     : (tbCompType == _ctx.TInt
@@ -233,12 +237,12 @@ internal sealed class DxilBufferAndMemoryOperations
             out var bufKind,
             out uint strideBytes);
 
-        uint baseWordIdx = ComputeBufferWordIndex(bufKind, strideBytes, inst.OperandValueIds[2], inst.OperandValueIds[3]);
+        uint baseWordIdx = ComputeBufferWordIndex(bufKind, strideBytes, idxOp, _ctx.RequireOperand(inst, 3));
 
         for (int c = 0; c < 4; c++)
         {
             if ((mask & (1 << c)) == 0) continue;
-            var val = _ctx.EvalValue(inst.OperandValueIds[4 + c]);
+            var val = _ctx.EvalValue(_ctx.RequireOperand(inst, 4 + c));
             uint word = val.ScalarKind == SpvScalarKind.Float ? _ctx.BitcastToUint(val.Id) : _ctx.CoerceScalar(val, SpvScalarKind.Uint);
             uint wordIdx = c == 0 ? baseWordIdx : _ctx.AddUint(baseWordIdx, _ctx.ConstU32((uint)c));
             uint ptr = _resources.EmitSsboWordPointer(ssboVarId, isDynArr, descIdx, isNonUniform, wordIdx);
@@ -248,7 +252,7 @@ internal sealed class DxilBufferAndMemoryOperations
 
     internal bool TryEmitBufferGetDimensions(LlvmInstruction inst, ResolvedHandle h, out SpvVal? result)
     {
-        int handleId = inst.OperandValueIds[1];
+        int handleId = _ctx.RequireOperand(inst, 1);
         if (_resources.TryLoadTypedBufferHandle(handleId, out uint tbImg, out _, out _))
         {
             uint sizeVal = _ctx.AllocId();
@@ -408,6 +412,12 @@ internal sealed class DxilBufferAndMemoryOperations
 
     internal uint ResolvePointerOperand(int ptrValId, out int pointeeLlvmTyId)
     {
+        if ((uint)ptrValId >= (uint)_ctx.Entry.LocalValues.Count)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                $"DXIL memory pointer value ID {ptrValId} out of range [0, {_ctx.Entry.LocalValues.Count}).");
+        }
         if (_ctx.GepPointers.TryGetValue(ptrValId, out uint gepPtr))
         {
             var ptrTy = _ctx.Module.GetType(_ctx.Entry.LocalValues[ptrValId].TypeId);
@@ -434,7 +444,7 @@ internal sealed class DxilBufferAndMemoryOperations
 
     internal SpvVal EmitLoad(LlvmInstruction inst)
     {
-        uint ptr = ResolvePointerOperand(inst.OperandValueIds[0], out _);
+        uint ptr = ResolvePointerOperand(_ctx.RequireOperand(inst, 0), out _);
         var ty = _ctx.Module.GetType(inst.TypeId);
         if (ty.Kind == LlvmTypeKind.Double || (ty.Kind == LlvmTypeKind.Integer && ty.BitWidth > 32))
         {
@@ -458,8 +468,8 @@ internal sealed class DxilBufferAndMemoryOperations
 
     internal void EmitStore(LlvmInstruction inst)
     {
-        var val = _ctx.EvalValue(inst.OperandValueIds[0]);
-        uint ptr = ResolvePointerOperand(inst.OperandValueIds[1], out int pointeeTyId);
+        var val = _ctx.EvalValue(_ctx.RequireOperand(inst, 0));
+        uint ptr = ResolvePointerOperand(_ctx.RequireOperand(inst, 1), out int pointeeTyId);
         var ty = _ctx.Module.GetType(pointeeTyId);
         if (ty.Kind == LlvmTypeKind.Double || (ty.Kind == LlvmTypeKind.Integer && ty.BitWidth > 32))
         {

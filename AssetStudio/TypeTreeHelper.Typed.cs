@@ -160,32 +160,66 @@ namespace AssetStudio
                         if (zeroByteElements)
                         {
                             AlignZeroByteCollection(reader, alignElements || align);
-                            if (size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                            if (size > 0)
                             {
-                                var key = ReadZeroByteStructShape(m_Nodes, nextSibling, firstIndex);
-                                var item = ReadZeroByteStructShape(m_Nodes, nextSibling, secondIndex);
-                                value = new TypeTreeValue(new TypeTreeZeroByteCollection(size, new KeyValuePair<object, object>(key, item)));
+                                if (!TryReserveZeroByteMaterializedElements(size))
+                                {
+                                    var key = ReadZeroByteStructShape(m_Nodes, nextSibling, firstIndex);
+                                    var item = ReadZeroByteStructShape(m_Nodes, nextSibling, secondIndex);
+                                    value = new TypeTreeValue(new TypeTreeZeroByteCollection(size, new KeyValuePair<object, object>(key, item)));
+                                    break;
+                                }
+                                int tmp1 = firstIndex;
+                                int tmp2 = secondIndex;
+                                var sharedPair = new KeyValuePair<TypeTreeValue, TypeTreeValue>(
+                                    FreezeZeroByteTypedValue(ReadValueTyped(m_Nodes, plan, reader, ref tmp1, depth + 1)),
+                                    FreezeZeroByteTypedValue(ReadValueTyped(m_Nodes, plan, reader, ref tmp2, depth + 1)));
+                                List<KeyValuePair<TypeTreeValue, TypeTreeValue>> sharedDic = [with(capacity: size)];
+                                for (int j = 0; j < size; j++)
+                                {
+                                    sharedDic.Add(sharedPair);
+                                }
+                                value = new TypeTreeValue(sharedDic);
                                 break;
                             }
                         }
                         int initialCapacity = Math.Min(size, MaxInitialCollectionCapacity);
                         List<KeyValuePair<TypeTreeValue, TypeTreeValue>> dic = [with(capacity: initialCapacity)];
+                        value = new TypeTreeValue(dic);
                         for (int j = 0; j < size; j++)
                         {
                             long posBefore = reader.Position;
                             int tmp1 = firstIndex;
                             int tmp2 = secondIndex;
-                            dic.Add(new KeyValuePair<TypeTreeValue, TypeTreeValue>(
+                            var pair = new KeyValuePair<TypeTreeValue, TypeTreeValue>(
                                 ReadValueTyped(m_Nodes, plan, reader, ref tmp1, depth + 1),
-                                ReadValueTyped(m_Nodes, plan, reader, ref tmp2, depth + 1)));
+                                ReadValueTyped(m_Nodes, plan, reader, ref tmp2, depth + 1));
                             if (pairAlign)
                             {
                                 reader.AlignStream();
                             }
                             if (!zeroByteElements && j == 0 && reader.Position == posBefore)
+                            {
                                 ValidateEmptyCollectionCount(size, "map");
+                                var frozenKey = FreezeZeroByteTypedValue(pair.Key);
+                                var frozenVal = FreezeZeroByteTypedValue(pair.Value);
+                                if (!TryReserveZeroByteMaterializedElements(size))
+                                {
+                                    var compactPair = new KeyValuePair<object, object>(
+                                        FreezeZeroByteValue(frozenKey.ToBoxedObject()!),
+                                        FreezeZeroByteValue(frozenVal.ToBoxedObject()!));
+                                    value = new TypeTreeValue(new TypeTreeZeroByteCollection(size, compactPair));
+                                    break;
+                                }
+                                var frozenPair = new KeyValuePair<TypeTreeValue, TypeTreeValue>(frozenKey, frozenVal);
+                                for (int r = 0; r < size; r++)
+                                {
+                                    dic.Add(frozenPair);
+                                }
+                                break;
+                            }
+                            dic.Add(pair);
                         }
-                        value = new TypeTreeValue(dic);
                         break;
                     }
                 case TypeTreeFieldKind.TypelessData:
@@ -349,23 +383,52 @@ namespace AssetStudio
                             if (zeroByteElements)
                             {
                                 AlignZeroByteCollection(reader, alignElements || align);
-                                if (size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                                if (size > 0)
                                 {
-                                    value = new TypeTreeValue(new TypeTreeZeroByteCollection(size, ReadZeroByteStructShape(m_Nodes, nextSibling, elemIndex)));
+                                    if (!TryReserveZeroByteMaterializedElements(size))
+                                    {
+                                        value = new TypeTreeValue(new TypeTreeZeroByteCollection(size, ReadZeroByteStructShape(m_Nodes, nextSibling, elemIndex)));
+                                        break;
+                                    }
+                                    int tmp = elemIndex;
+                                    var sharedItem = FreezeZeroByteTypedValue(ReadValueTyped(m_Nodes, plan, reader, ref tmp, depth + 1));
+                                    List<TypeTreeValue> sharedList = [with(capacity: size)];
+                                    for (int j = 0; j < size; j++)
+                                    {
+                                        sharedList.Add(sharedItem);
+                                    }
+                                    value = new TypeTreeValue(sharedList);
                                     break;
                                 }
                             }
                             int initialCapacity = Math.Min(size, MaxInitialCollectionCapacity);
                             List<TypeTreeValue> list = [with(capacity: initialCapacity)];
+                            value = new TypeTreeValue(list);
                             for (int j = 0; j < size; j++)
                             {
                                 long posBefore = reader.Position;
                                 int tmp = elemIndex;
-                                list.Add(ReadValueTyped(m_Nodes, plan, reader, ref tmp, depth + 1));
+                                var item = ReadValueTyped(m_Nodes, plan, reader, ref tmp, depth + 1);
                                 if (!zeroByteElements && j == 0 && reader.Position == posBefore)
+                                {
                                     ValidateEmptyCollectionCount(size, "Array");
+                                    var frozenItem = FreezeZeroByteTypedValue(item);
+                                    if (!TryReserveZeroByteMaterializedElements(size))
+                                    {
+                                        object compactElem = frozenItem.ToBoxedObject() is { } objVal
+                                            ? FreezeZeroByteValue(objVal)
+                                            : new System.Collections.Specialized.OrderedDictionary().AsReadOnly();
+                                        value = new TypeTreeValue(new TypeTreeZeroByteCollection(size, compactElem));
+                                        break;
+                                    }
+                                    for (int r = 0; r < size; r++)
+                                    {
+                                        list.Add(frozenItem);
+                                    }
+                                    break;
+                                }
+                                list.Add(item);
                             }
-                            value = new TypeTreeValue(list);
                             break;
                         }
                         else
@@ -393,6 +456,30 @@ namespace AssetStudio
             }
             if (align)
                 reader.AlignStream();
+            return value;
+        }
+
+        private static TypeTreeValue FreezeZeroByteTypedValue(TypeTreeValue value)
+        {
+            if (value.TryGetValue(out TypeTreeObject? obj))
+            {
+                obj.Freeze();
+            }
+            else if (value.TryGetValue(out List<TypeTreeValue>? list))
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    FreezeZeroByteTypedValue(list[i]);
+                }
+            }
+            else if (value.TryGetValue(out List<KeyValuePair<TypeTreeValue, TypeTreeValue>>? pairs))
+            {
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    FreezeZeroByteTypedValue(pairs[i].Key);
+                    FreezeZeroByteTypedValue(pairs[i].Value);
+                }
+            }
             return value;
         }
 
@@ -574,14 +661,21 @@ namespace AssetStudio
                 return c;
             }
 
-            static ObjectReader BoundedReader(ObjectReader input, long endPosition) =>
-                new(input, input.assetsFile, new ObjectInfo
+            static ObjectReader BoundedReader(ObjectReader input, long endPosition)
+            {
+                long span = endPosition - input.Position;
+                if (span < 0 || span > uint.MaxValue)
+                {
+                    throw new InvalidDataException($"Managed reference registry range ({input.Position}..{endPosition}) exceeds 32-bit object size.");
+                }
+                return new(input, input.assetsFile, new ObjectInfo
                 {
                     byteStart = input.Position,
-                    byteSize = checked((uint)(endPosition - input.Position)),
+                    byteSize = (uint)span,
                     classID = (int)input.type,
                     m_PathID = input.m_PathID
                 });
+            }
         }
 
         private static int CountDirectChildren(int[] nextSibling, int start, int end)

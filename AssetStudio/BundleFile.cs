@@ -870,6 +870,33 @@ namespace AssetStudio
             BlockCompressionRegistry.DecompressBlock(codecId, compressedSpan, destSpan);
         }
 
+        private static long CheckedAdd(long a, long b, string context)
+        {
+            if ((b > 0 && a > long.MaxValue - b) || (b < 0 && a < long.MinValue - b))
+            {
+                throw new InvalidDataException($"Integer overflow while computing {context} ({a} + {b}).");
+            }
+            return a + b;
+        }
+
+        private static long CheckedSub(long a, long b, string context)
+        {
+            if ((b > 0 && a < long.MinValue + b) || (b < 0 && a > long.MaxValue + b))
+            {
+                throw new InvalidDataException($"Integer overflow while computing {context} ({a} - {b}).");
+            }
+            return a - b;
+        }
+
+        private static int CheckedToInt32(long value, string context)
+        {
+            if (value < int.MinValue || value > int.MaxValue)
+            {
+                throw new InvalidDataException($"Value {value} for {context} exceeds Int32 range.");
+            }
+            return (int)value;
+        }
+
         private void DecompressCustomBlockToStream(int codecId, ReadOnlySpan<byte> compressedSpan, Stream blocksStream, uint uncompressedSize)
         {
             if (blockCodecOverride != null && blockCodecOverride.CanHandle(codecId, compressedSpan))
@@ -880,7 +907,7 @@ namespace AssetStudio
                     return;
                 }
 
-                int expected = checked((int)uncompressedSize);
+                int expected = CheckedToInt32(uncompressedSize, "decompressed block size");
                 byte[] rented = BigArrayPool<byte>.Shared.Rent(Math.Max(1, expected));
                 try
                 {
@@ -1015,7 +1042,7 @@ namespace AssetStudio
                 byte[] headerPaddingBytes = Array.Empty<byte>();
                 if (headerSize > headerFieldsEnd)
                 {
-                    int padLen = checked((int)(headerSize - headerFieldsEnd));
+                    int padLen = CheckedToInt32(CheckedSub(headerSize, headerFieldsEnd, "legacy header padding"), "legacy header padding");
                     headerPaddingBytes = reader.ReadBytes(padLen);
                     if (headerPaddingBytes.Length != padLen)
                     {
@@ -1061,7 +1088,7 @@ namespace AssetStudio
             }
             if (reader.BaseStream.CanSeek)
             {
-                long expectedEnd = checked(m_Header.size + m_BlocksInfo[0].compressedSize);
+                long expectedEnd = CheckedAdd(m_Header.size, m_BlocksInfo[0].compressedSize, "legacy bundle end offset");
                 if (expectedEnd > reader.BaseStream.Length)
                 {
                     throw new EndOfStreamException($"Legacy {m_Header.signature} bundle is truncated: expected {expectedEnd} bytes, stream length is {reader.BaseStream.Length}.");
@@ -1641,7 +1668,7 @@ namespace AssetStudio
             if (reader.BaseStream is MemoryStream memStream && memStream.TryGetBuffer(out var seg) && seg.Array != null)
             {
                 sharedMemBuffer = seg.Array;
-                memBaseOffset = checked(seg.Offset + m_Header.size);
+                memBaseOffset = CheckedAdd(seg.Offset, m_Header.size, "legacy memory base offset");
             }
             else if (reader.BaseStream is FileStream fs && !string.IsNullOrEmpty(fs.Name))
             {
@@ -1653,13 +1680,13 @@ namespace AssetStudio
                 if (!ss.SharedHandle.IsUnpooled && !string.IsNullOrEmpty(ss.FilePath))
                 {
                     ownedBacking = new PooledFileHandleStream(ss.FilePath);
-                    backingBaseOffset = checked(ss.Offset + m_Header.size);
+                    backingBaseOffset = CheckedAdd(ss.Offset, m_Header.size, "legacy backing base offset");
                 }
                 else
                 {
                     sharedHandle = ss.SharedHandle.AddRef();
                     releaseLocalHandle = true;
-                    backingBaseOffset = checked(ss.Offset + m_Header.size);
+                    backingBaseOffset = CheckedAdd(ss.Offset, m_Header.size, "legacy backing base offset");
                 }
             }
             else if (TryCloneWithPooledFileHandle(reader.BaseStream, out var pooledClone))
@@ -1717,20 +1744,20 @@ namespace AssetStudio
                             }
                             entryStream = new MemoryStream(
                                 sharedMemBuffer,
-                                checked((int)(memBaseOffset + node.offset)),
+                                CheckedToInt32(CheckedAdd(memBaseOffset, node.offset, "bundle node memory offset"), "bundle node memory offset"),
                                 (int)node.size,
                                 writable: false,
                                 publiclyVisible: true);
                         }
                         else if (sharedHandle != null)
                         {
-                            entryStream = new SubStream(sharedHandle, checked(backingBaseOffset + node.offset), node.size);
+                            entryStream = new SubStream(sharedHandle, CheckedAdd(backingBaseOffset, node.offset, "bundle node offset"), node.size);
                         }
                         else
                         {
                             entryStream = new SubStream(
                                 ownedBacking!,
-                                checked(backingBaseOffset + node.offset),
+                                CheckedAdd(backingBaseOffset, node.offset, "bundle node offset"),
                                 node.size,
                                 syncRoot: ownedBacking,
                                 leaveOpen: true);
@@ -1829,7 +1856,7 @@ namespace AssetStudio
             {
                 var block = m_BlocksInfo[i];
                 long compOffset = block.compressedOffset ?? runningCompressed;
-                runningCompressed = Math.Max(runningCompressed, checked(compOffset + block.compressedSize));
+                runningCompressed = Math.Max(runningCompressed, CheckedAdd(compOffset, block.compressedSize, "compressed block end offset"));
 
                 if (TuanjieDetector.HasUnityCnBlockEncryptionFlag(block.flags))
                 {
@@ -1850,7 +1877,7 @@ namespace AssetStudio
                     continue;
                 }
 
-                long fileOffset = checked(baseOffset + compOffset);
+                long fileOffset = CheckedAdd(baseOffset, compOffset, "storage block file offset");
                 int probeLen = (int)Math.Min(4u, block.compressedSize);
                 if (fileOffset < 0 || fileOffset > streamLength - probeLen)
                 {
@@ -2146,7 +2173,7 @@ namespace AssetStudio
                         compressedSize,
                         maxBlockAllowed,
                         expectedUncompressedSize: -1);
-                    totalDecompressed = checked(totalDecompressed + blockWritten);
+                    totalDecompressed = CheckedAdd(totalDecompressed, blockWritten, "total legacy decompressed bytes");
                 }
                 else
                 {
@@ -2299,7 +2326,11 @@ namespace AssetStudio
             long savedPos = stream.Position;
             try
             {
-                long v6VersionOffset = checked(archiveStart + 17);
+                if (archiveStart < 0 || archiveStart > long.MaxValue - 17)
+                {
+                    return true;
+                }
+                long v6VersionOffset = archiveStart + 17;
                 if (v6VersionOffset < 0 || v6VersionOffset > stream.Length - 4)
                 {
                     return true;
@@ -2318,8 +2349,10 @@ namespace AssetStudio
                     && HasPrintableNullTerminatedAscii(stream, afterFirstString, 64, out _);
                 bool pointsToV5Header = candidateHeaderOffset >= 21
                     && candidateHeaderOffset <= availableLength - 4
-                    && PeekUInt32BE(stream, checked(archiveStart + candidateHeaderOffset)) == 5u
-                    && HasPrintableNullTerminatedAscii(stream, checked(archiveStart + candidateHeaderOffset + 4), 64, out long afterTarget)
+                    && candidateHeaderOffset <= long.MaxValue - archiveStart
+                    && candidateHeaderOffset + 4 <= long.MaxValue - archiveStart
+                    && PeekUInt32BE(stream, archiveStart + candidateHeaderOffset) == 5u
+                    && HasPrintableNullTerminatedAscii(stream, archiveStart + candidateHeaderOffset + 4, 64, out long afterTarget)
                     && HasPrintableNullTerminatedAscii(stream, afterTarget, 64, out _);
 
                 return !(pointsToV5Header && !looksLikeV6VersionString);
@@ -2361,7 +2394,8 @@ namespace AssetStudio
                 uint lowU32 = reader.ReadUInt32();
                 long candidate = ((long)firstU32 << 32) | lowU32;
                 if (candidate >= 21 && candidate <= availableLength - 4
-                    && PeekUInt32BE(reader.BaseStream, checked(archiveStart + candidate)) == 5u)
+                    && archiveStart >= 0 && candidate <= long.MaxValue - archiveStart
+                    && PeekUInt32BE(reader.BaseStream, archiveStart + candidate) == 5u)
                 {
                     reader.Position = savedPos + 4;
                     headerOffset = candidate;
@@ -2428,7 +2462,7 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid UnityArchive header offset {headerOffset}.");
             }
 
-            reader.Position = checked(archiveStart + headerOffset);
+            reader.Position = CheckedAdd(archiveStart, headerOffset, "UnityArchive header offset");
 
             uint formatVersion = reader.ReadUInt32();
             if (formatVersion != 5)
@@ -2463,7 +2497,7 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid UnityArchive storage info offset {storageInfoOffset}.");
             }
 
-            reader.Position = checked(archiveStart + storageInfoPos);
+            reader.Position = CheckedAdd(archiveStart, storageInfoPos, "UnityArchive storage info offset");
             uint dataOffset = reader.ReadUInt32();
             long storageDataOffset = dataOffset;
             if (storageDataOffset > availableLength)
@@ -2578,7 +2612,7 @@ namespace AssetStudio
                 lastFileOffset = fileOffset;
             }
 
-            long absPayloadStart = checked(archiveStart + storageDataOffset);
+            long absPayloadStart = CheckedAdd(archiveStart, storageDataOffset, "UnityArchive payload offset");
             if (numBlocks > 0)
             {
                 if (lastFileOffset > (ulong)long.MaxValue || (long)lastFileOffset > availableLength - storageDataOffset)
@@ -2592,7 +2626,7 @@ namespace AssetStudio
                 long baseBlockOffset = (long)firstBlockOffset;
                 for (int i = 0; i < m_DirectoryInfo.Length; i++)
                 {
-                    long adjusted = checked(m_DirectoryInfo[i].offset - baseBlockOffset);
+                    long adjusted = CheckedSub(m_DirectoryInfo[i].offset, baseBlockOffset, "UnityArchive node offset");
                     if (adjusted < 0)
                     {
                         throw new InvalidDataException($"Invalid UnityArchive node '{m_DirectoryInfo[i].path}' offset {m_DirectoryInfo[i].offset} precedes firstBlockOffset {firstBlockOffset}.");
@@ -2602,7 +2636,7 @@ namespace AssetStudio
             }
 
             long metadataEnd = reader.Position - archiveStart;
-            long dataEnd = checked(storageDataOffset + (numBlocks > 0 ? (long)lastFileOffset : 0L));
+            long dataEnd = CheckedAdd(storageDataOffset, numBlocks > 0 ? (long)lastFileOffset : 0L, "UnityArchive data end offset");
             m_Header.size = Math.Max(dataEnd, metadataEnd);
             PayloadDataStart = absPayloadStart;
             reader.Position = absPayloadStart;
@@ -2788,7 +2822,7 @@ namespace AssetStudio
                     };
                 }
                 if (infoReader.Position < infoStream.Length && EditLayout != null)
-                    EditLayout.DirectoryTrailer = infoReader.ReadBytes(checked((int)(infoStream.Length - infoReader.Position)));
+                    EditLayout.DirectoryTrailer = infoReader.ReadBytes(CheckedToInt32(CheckedSub(infoStream.Length, infoReader.Position, "directory trailer length"), "directory trailer length"));
             }
             }
             finally
@@ -2966,7 +3000,7 @@ namespace AssetStudio
                     return false;
                 }
 
-                totalSelectedBytes = checked(totalSelectedBytes + node.size);
+                totalSelectedBytes = CheckedAdd(totalSelectedBytes, node.size, "selected bundle nodes size");
                 selectedNodes.Add(node);
             }
 
@@ -3050,7 +3084,7 @@ namespace AssetStudio
                     ValidateLz4BlockBounds(neededBlock.compressedSize, neededBlock.uncompressedSize);
                 }
 
-                long blockFileOffset = checked(baseCompressedOffset + compressedOffsets[b]);
+                long blockFileOffset = CheckedAdd(baseCompressedOffset, compressedOffsets[b], "bundle block file offset");
                 if (blockFileOffset < 0 || neededBlock.compressedSize > sourceLength - blockFileOffset)
                 {
                     long available = Math.Max(0L, sourceLength - blockFileOffset);
@@ -3079,7 +3113,7 @@ namespace AssetStudio
             }
             else if (sourceStream is SubStream partialSs && partialSs.SharedHandle != null)
             {
-                srcHandleBaseOffset = checked(partialSs.Offset + baseCompressedOffset);
+                srcHandleBaseOffset = CheckedAdd(partialSs.Offset, baseCompressedOffset, "partial bundle source offset");
                 srcFilePath = partialSs.FilePath;
                 if (partialSs.SharedHandle.TryAcquireLease(out srcLease))
                 {
@@ -3115,9 +3149,7 @@ namespace AssetStudio
                         }
                     }
 
-                    neededIndices.Sort((a, b) =>
-                        checked(srcHandleBaseOffset + compressedOffsets[a])
-                            .CompareTo(checked(srcHandleBaseOffset + compressedOffsets[b])));
+                    neededIndices.Sort((a, b) => compressedOffsets[a].CompareTo(compressedOffsets[b]));
 
                     StorageIoProfile ioProfile = StorageVolumeProfiler.GetProfileForPath(srcFilePath, isCompressed: true);
                     int maxRegionBytes = ioProfile.MaxCoalescedRegionBytes;
@@ -3131,14 +3163,14 @@ namespace AssetStudio
                     while (idx < neededIndices.Count)
                     {
                         int groupEnd = idx;
-                        long regionStart = checked(srcHandleBaseOffset + compressedOffsets[neededIndices[idx]]);
-                        long regionEnd = checked(regionStart + m_BlocksInfo[neededIndices[idx]].compressedSize);
+                        long regionStart = CheckedAdd(srcHandleBaseOffset, compressedOffsets[neededIndices[idx]], "partial region start");
+                        long regionEnd = CheckedAdd(regionStart, m_BlocksInfo[neededIndices[idx]].compressedSize, "partial region end");
 
                         while (groupEnd + 1 < neededIndices.Count)
                         {
                             int nextBlock = neededIndices[groupEnd + 1];
-                            long nextStart = checked(srcHandleBaseOffset + compressedOffsets[nextBlock]);
-                            long nextEnd = checked(nextStart + m_BlocksInfo[nextBlock].compressedSize);
+                            long nextStart = CheckedAdd(srcHandleBaseOffset, compressedOffsets[nextBlock], "next partial block start");
+                            long nextEnd = CheckedAdd(nextStart, m_BlocksInfo[nextBlock].compressedSize, "next partial block end");
                             long gap = nextStart - regionEnd;
                             long span = nextEnd - regionStart;
                             if (gap < 0 || gap > ioProfile.CoalesceGapBytes || span > maxRegionBytes || span > int.MaxValue)
@@ -3152,7 +3184,7 @@ namespace AssetStudio
 
                         if (groupEnd > idx)
                         {
-                            int regionLength = checked((int)(regionEnd - regionStart));
+                            int regionLength = CheckedToInt32(CheckedSub(regionEnd, regionStart, "partial region length"), "partial region length");
                             EnsureBufferCapacity(ref regionBuffer, regionLength);
                             ReadExactRandomAccess(srcHandle, regionBuffer!.AsSpan(0, regionLength), regionStart);
 
@@ -3162,7 +3194,7 @@ namespace AssetStudio
                                 var blockInfo = m_BlocksInfo[b];
                                 int compressedSize = (int)blockInfo.compressedSize;
                                 int uncompressedSize = (int)blockInfo.uncompressedSize;
-                                int offsetInRegion = checked((int)(checked(srcHandleBaseOffset + compressedOffsets[b]) - regionStart));
+                                int offsetInRegion = CheckedToInt32(CheckedSub(CheckedAdd(srcHandleBaseOffset, compressedOffsets[b], "partial block offset"), regionStart, "partial block offset in region"), "partial block offset in region");
                                 var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
 
                                 if (compressionType == CompressionType.None)
@@ -3198,7 +3230,7 @@ namespace AssetStudio
                             var blockInfo = m_BlocksInfo[b];
                             int compressedSize = (int)blockInfo.compressedSize;
                             int uncompressedSize = (int)blockInfo.uncompressedSize;
-                            long physicalOffset = checked(srcHandleBaseOffset + compressedOffsets[b]);
+                            long physicalOffset = CheckedAdd(srcHandleBaseOffset, compressedOffsets[b], "partial block physical offset");
                             var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
 
                             if (compressionType == CompressionType.None)
@@ -3252,7 +3284,7 @@ namespace AssetStudio
                             continue;
                         }
 
-                        long targetPos = checked(baseCompressedOffset + compressedOffsets[b]);
+                        long targetPos = CheckedAdd(baseCompressedOffset, compressedOffsets[b], "partial block stream offset");
                         if (reader.Position != targetPos)
                         {
                             reader.Position = targetPos;
@@ -3519,7 +3551,7 @@ namespace AssetStudio
                     {
                         lazyStream = new RegisteredCodecBlockStream(
                             sharedHandle,
-                            checked(ssReg.Offset + baseCompressedOffset),
+                            CheckedAdd(ssReg.Offset, baseCompressedOffset, "registered codec base offset"),
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
@@ -3614,7 +3646,7 @@ namespace AssetStudio
                         lazyStream = new UnityFsBlockStream(
                             pooledStream,
                             ownedDisposable: null,
-                            checked(ss.Offset + baseCompressedOffset),
+                            CheckedAdd(ss.Offset, baseCompressedOffset, "UnityFS base offset"),
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
@@ -3634,7 +3666,7 @@ namespace AssetStudio
                     {
                         lazyStream = new UnityFsBlockStream(
                             sharedHandle,
-                            checked(ss.Offset + baseCompressedOffset),
+                            CheckedAdd(ss.Offset, baseCompressedOffset, "UnityFS base offset"),
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
@@ -3875,10 +3907,15 @@ namespace AssetStudio
                     return false;
                 }
 
-                compOffsets[i] = block.compressedOffset ?? runningCompressed;
+                long blockCompOffset = block.compressedOffset ?? runningCompressed;
+                if (blockCompOffset < 0 || blockCompOffset > long.MaxValue - block.compressedSize || runningUncompressed > long.MaxValue - block.uncompressedSize)
+                {
+                    return false;
+                }
+                compOffsets[i] = blockCompOffset;
                 uncompOffsets[i] = runningUncompressed;
-                runningCompressed = Math.Max(runningCompressed, checked(compOffsets[i] + block.compressedSize));
-                runningUncompressed = checked(runningUncompressed + block.uncompressedSize);
+                runningCompressed = Math.Max(runningCompressed, blockCompOffset + block.compressedSize);
+                runningUncompressed += block.uncompressedSize;
             }
 
             compressedOffsets = compOffsets;
@@ -4032,7 +4069,7 @@ namespace AssetStudio
             }
             else if (sourceStream is SubStream srcSubStream && srcSubStream.SharedHandle != null)
             {
-                srcFileBaseOffset = checked(srcSubStream.Offset + baseCompressedOffset);
+                srcFileBaseOffset = CheckedAdd(srcSubStream.Offset, baseCompressedOffset, "parallel source base offset");
                 srcFilePath = srcSubStream.FilePath;
                 if (srcSubStream.SharedHandle.TryAcquireLease(out srcLease))
                 {
@@ -4200,7 +4237,7 @@ namespace AssetStudio
                         var firstBlock = blocksInfo[firstIdx];
                         var firstType = (CompressionType)(firstBlock.flags & StorageBlockFlags.CompressionTypeMask);
                         long regionStart = compressedOffsets[firstIdx];
-                        long regionEnd = checked(regionStart + firstBlock.compressedSize);
+                        long regionEnd = CheckedAdd(regionStart, firstBlock.compressedSize, "parallel region end");
                         int groupEnd = rIdx;
                         bool directToDst = false;
 
@@ -4209,7 +4246,7 @@ namespace AssetStudio
                             if (firstBlock.compressedSize > 0
                                 && firstBlock.compressedSize == firstBlock.uncompressedSize)
                             {
-                                long regionUncompEnd = checked(uncompressedOffsets[firstIdx] + firstBlock.uncompressedSize);
+                                long regionUncompEnd = CheckedAdd(uncompressedOffsets[firstIdx], firstBlock.uncompressedSize, "parallel region uncompressed end");
                                 while (groupEnd + 1 < blockCount)
                                 {
                                     int nextIdx = sortedIndices[groupEnd + 1];
@@ -4224,7 +4261,7 @@ namespace AssetStudio
 
                                     long nextStart = compressedOffsets[nextIdx];
                                     long nextUncompStart = uncompressedOffsets[nextIdx];
-                                    long nextEnd = checked(nextStart + nextBlock.compressedSize);
+                                    long nextEnd = CheckedAdd(nextStart, nextBlock.compressedSize, "parallel next block end");
                                     long span = nextEnd - regionStart;
                                     if (nextStart != regionEnd
                                         || nextUncompStart != regionUncompEnd
@@ -4235,7 +4272,7 @@ namespace AssetStudio
                                     }
 
                                     regionEnd = nextEnd;
-                                    regionUncompEnd = checked(nextUncompStart + nextBlock.uncompressedSize);
+                                    regionUncompEnd = CheckedAdd(nextUncompStart, nextBlock.uncompressedSize, "parallel next uncompressed end");
                                     groupEnd++;
                                 }
 
@@ -4261,7 +4298,7 @@ namespace AssetStudio
                                     }
 
                                     long nextStart = compressedOffsets[nextIdx];
-                                    long nextEnd = checked(nextStart + nextBlock.compressedSize);
+                                    long nextEnd = CheckedAdd(nextStart, nextBlock.compressedSize, "parallel next block end");
                                     long gap = nextStart - regionEnd;
                                     long span = nextEnd - regionStart;
                                     if (gap < 0 || gap > ioProfile.CoalesceGapBytes || span > maxRegionBytes || span > int.MaxValue)
@@ -4276,7 +4313,7 @@ namespace AssetStudio
                         }
 
                         int count = groupEnd - rIdx + 1;
-                        int regionLen = count > 1 ? checked((int)(regionEnd - regionStart)) : 0;
+                        int regionLen = count > 1 ? CheckedToInt32(CheckedSub(regionEnd, regionStart, "parallel region length"), "parallel region length") : 0;
                         regionList.Add(new CoalescedBlockRegion(rIdx, count, regionStart, regionLen, directToDst));
                         rIdx = groupEnd + 1;
                     }
@@ -4308,12 +4345,12 @@ namespace AssetStudio
                                 {
                                     long firstUncompOffset = uncompressedOffsets[currentBlockIndex];
                                     Span<byte> destSpan = dstBuffer!.AsSpan(
-                                        checked(dstBufferBaseOffset + (int)firstUncompOffset),
+                                        CheckedToInt32(CheckedAdd(dstBufferBaseOffset, firstUncompOffset, "destination buffer offset"), "destination buffer offset"),
                                         region.Length);
                                     ReadExactRandomAccessForCopy(
                                         srcHandle,
                                         destSpan,
-                                        checked(srcFileBaseOffset + region.OffsetFromBase));
+                                        CheckedAdd(srcFileBaseOffset, region.OffsetFromBase, "region read offset"));
 
                                     if (encryptUncompressedBlocks && blockTransform != null)
                                     {
@@ -4323,7 +4360,7 @@ namespace AssetStudio
                                             currentBlockIndex = i;
                                             var blockInfo = blocksInfo[i];
                                             Span<byte> blockSpan = dstBuffer.AsSpan(
-                                                checked(dstBufferBaseOffset + (int)uncompressedOffsets[i]),
+                                                CheckedToInt32(CheckedAdd(dstBufferBaseOffset, uncompressedOffsets[i], "block buffer offset"), "block buffer offset"),
                                                 (int)blockInfo.uncompressedSize);
                                             blockTransform.TransformInPlace(blockSpan, i);
                                         }
@@ -4332,7 +4369,7 @@ namespace AssetStudio
                                 else if (region.Count > 1)
                                 {
                                     byte[] regionBuf = scratch.EnsureCompressedBuffer(region.Length);
-                                    ReadExactRandomAccess(srcHandle, regionBuf.AsSpan(0, region.Length), checked(srcFileBaseOffset + region.OffsetFromBase));
+                                    ReadExactRandomAccess(srcHandle, regionBuf.AsSpan(0, region.Length), CheckedAdd(srcFileBaseOffset, region.OffsetFromBase, "region read offset"));
 
                                     for (int offset = 0; offset < region.Count; offset++)
                                     {
@@ -4342,7 +4379,7 @@ namespace AssetStudio
                                         var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
                                         int compressedSize = (int)blockInfo.compressedSize;
                                         int uncompressedSize = (int)blockInfo.uncompressedSize;
-                                        int sliceStart = checked((int)(compressedOffsets[i] - region.OffsetFromBase));
+                                        int sliceStart = CheckedToInt32(CheckedSub(compressedOffsets[i], region.OffsetFromBase, "region slice offset"), "region slice offset");
                                         long uncompOffset = uncompressedOffsets[i];
 
                                         Span<byte> compSpan = regionBuf.AsSpan(sliceStart, compressedSize);
@@ -4405,14 +4442,14 @@ namespace AssetStudio
                                             if (dstBuffer != null)
                                             {
                                                 Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                                ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
+                                                ReadExactRandomAccessForCopy(srcHandle, destSpan, CheckedAdd(srcFileBaseOffset, compOffset, "block read offset"));
                                                 blockTransform.TransformInPlace(destSpan, i);
                                             }
                                             else
                                             {
                                                 byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
                                                 Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
-                                                ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
+                                                ReadExactRandomAccessForCopy(srcHandle, destSpan, CheckedAdd(srcFileBaseOffset, compOffset, "block read offset"));
                                                 blockTransform.TransformInPlace(destSpan, i);
                                                 RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
                                             }
@@ -4420,14 +4457,14 @@ namespace AssetStudio
                                         else if (dstBuffer != null)
                                         {
                                             Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                            ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
+                                            ReadExactRandomAccessForCopy(srcHandle, destSpan, CheckedAdd(srcFileBaseOffset, compOffset, "block read offset"));
                                         }
                                         else
                                         {
                                             int chunkSize = Math.Min(compressedSize, 1024 * 1024);
                                             byte[] chunkBuf = scratch.EnsureCompressedBuffer(chunkSize);
                                             int remaining = compressedSize;
-                                            long readOffset = checked(srcFileBaseOffset + compOffset);
+                                            long readOffset = CheckedAdd(srcFileBaseOffset, compOffset, "block read offset");
                                             long writeOffset = uncompOffset;
                                             while (remaining > 0)
                                             {
@@ -4448,7 +4485,7 @@ namespace AssetStudio
                                     {
                                         byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
                                         Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
-                                        ReadExactRandomAccess(srcHandle, compSpan, checked(srcFileBaseOffset + compOffset));
+                                        ReadExactRandomAccess(srcHandle, compSpan, CheckedAdd(srcFileBaseOffset, compOffset, "block read offset"));
                                         blockTransform?.TransformInPlace(compSpan, i);
 
                                         if (dstBuffer != null)
@@ -4644,7 +4681,7 @@ namespace AssetStudio
                     }
                 }
 
-                reader.Position = checked(baseCompressedOffset + totalCompressedSize);
+                reader.Position = CheckedAdd(baseCompressedOffset, totalCompressedSize, "bundle compressed end offset");
                 blocksStream.Position = 0;
                 return true;
             }
@@ -4682,7 +4719,7 @@ namespace AssetStudio
             List<Node> selectedNodes,
             byte[][] nodeBuffers)
         {
-            long blockEnd = checked(blockStart + uncompressedSize);
+            long blockEnd = CheckedAdd(blockStart, uncompressedSize, "scatter block end offset");
             for (int n = 0; n < selectedNodes.Count; n++)
             {
                 var node = selectedNodes[n];
@@ -4692,7 +4729,7 @@ namespace AssetStudio
                 }
 
                 long nodeStart = node.offset;
-                long nodeEnd = checked(nodeStart + node.size);
+                long nodeEnd = CheckedAdd(nodeStart, node.size, "scatter node end offset");
                 if (nodeEnd <= blockStart || nodeStart >= blockEnd)
                 {
                     continue;
@@ -4856,7 +4893,7 @@ namespace AssetStudio
                         throw new NotSupportedException($"UnityFS storage block uses Tuanjie/UnityCN block encryption flag (0x{(uint)blockInfo.flags:X}) and requires a matching decryption key or adapter.");
                     }
                     if (blockInfo.compressedOffset is long offset)
-                        reader.Position = checked(dataStart + offset);
+                        reader.Position = CheckedAdd(dataStart, offset, "sequential block offset");
                     var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
                     switch (compressionType)
                     {

@@ -63,12 +63,19 @@ namespace AssetStudio
         }
 
         // The nested readers share the cursor and retain the file's absolute alignment.
-        private static ObjectReader BoundedRegistryReader(ObjectReader input, long endPosition) =>
-            new(input, input.assetsFile, new ObjectInfo
+        private static ObjectReader BoundedRegistryReader(ObjectReader input, long endPosition)
+        {
+            long span = endPosition - input.Position;
+            if (span < 0 || span > uint.MaxValue)
+                throw new InvalidDataException($"Managed reference registry range ({input.Position}..{endPosition}) exceeds 32-bit object size.");
+            return new(input, input.assetsFile, new ObjectInfo
             {
-                byteStart = input.Position, byteSize = checked((uint)(endPosition - input.Position)),
-                classID = (int)input.type, m_PathID = input.m_PathID
+                byteStart = input.Position,
+                byteSize = (uint)span,
+                classID = (int)input.type,
+                m_PathID = input.m_PathID
             });
+        }
 
         private static OrderedDictionary ReadRegistryFrame(ObjectReader reader, int depth, StringBuilder? dump = null, int level = 0)
         {

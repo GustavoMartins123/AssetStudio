@@ -80,9 +80,10 @@ namespace AssetStudio
                                 if (--remainingNodes < 0 || (j > 0 && original.m_Level == 0))
                                     throw new InvalidDataException($"Invalid expanded TypeTree in {fileName}.");
                                 var node = original.Copy();
-                                node.m_Level += levelOffset;
-                                if (node.m_Level > MaxTypeTreeDepth)
+                                long expandedLevel = (long)node.m_Level + levelOffset;
+                                if (expandedLevel < 0 || expandedLevel > MaxTypeTreeDepth)
                                     throw new InvalidDataException($"Shared TypeTree exceeds the maximum depth in {fileName}.");
+                                node.m_Level = (int)expandedLevel;
                                 long expandedIndex = (long)node.m_Index + indexOffset;
                                 if (expandedIndex < int.MinValue || expandedIndex > int.MaxValue)
                                     throw new InvalidDataException($"Expanded TypeTree node index overflow in {fileName}.");

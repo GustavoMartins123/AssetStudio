@@ -418,7 +418,7 @@ internal sealed class DxilTranslationContext
                 {
                     return new SpvVal(ci.SignedValue != 0 ? CBoolTrue : CBoolFalse, SpvScalarKind.Bool, 1);
                 }
-                if (ty.BitWidth > 32)
+                if (ty.BitWidth <= 0 || ty.BitWidth > 32)
                 {
                     throw SpirVTranslationDiagnostics.UnsupportedFeature(
                         StageName,
@@ -604,6 +604,17 @@ internal sealed class DxilTranslationContext
         if (v is LlvmConstantInt ci) { result = unchecked((int)ci.SignedValue); return true; }
         if (v.Kind == LlvmValueKind.ConstantNull) { result = 0; return true; }
         return false;
+    }
+
+    internal int RequireOperand(LlvmInstruction inst, int index)
+    {
+        if ((uint)index >= (uint)inst.OperandValueIds.Length)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                StageName,
+                $"DXIL instruction {inst.InstKind} (%{inst.Id}) is missing required operand {index} (has {inst.OperandValueIds.Length}).");
+        }
+        return inst.OperandValueIds[index];
     }
 
     internal int GetConstantInt32(int valId) =>

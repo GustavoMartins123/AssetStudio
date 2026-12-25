@@ -115,15 +115,15 @@ internal sealed class DxilStageIoEmitter
 
     internal SpvVal EmitLoadInput(LlvmInstruction inst, LlvmType retTy)
     {
-        int sigId = _ctx.GetConstantInt32(inst.OperandValueIds[1]);
-        int colIdx = _ctx.GetConstantInt32(inst.OperandValueIds[3]);
+        int sigId = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 1));
+        int colIdx = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 3));
         if (!_ctx.InputSigs.TryGetValue(sigId, out var sig))
         {
             throw SpirVTranslationDiagnostics.InvalidBytecode(
                 _ctx.StageName,
                 $"DXIL loadInput references unknown input signature ID {sigId}.");
         }
-        if (!_ctx.TryGetConstantInt32(inst.OperandValueIds[2], out int rowIdx))
+        if (!_ctx.TryGetConstantInt32(_ctx.RequireOperand(inst, 2), out int rowIdx))
         {
             throw SpirVTranslationDiagnostics.UnsupportedFeature(
                 _ctx.StageName,
@@ -210,16 +210,16 @@ internal sealed class DxilStageIoEmitter
 
     internal void EmitStoreOutput(LlvmInstruction inst)
     {
-        int sigId = _ctx.GetConstantInt32(inst.OperandValueIds[1]);
-        int colIdx = _ctx.GetConstantInt32(inst.OperandValueIds[3]);
-        var val = _ctx.EvalValue(inst.OperandValueIds[4]);
+        int sigId = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 1));
+        int colIdx = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 3));
+        var val = _ctx.EvalValue(_ctx.RequireOperand(inst, 4));
         if (!_ctx.OutputSigs.TryGetValue(sigId, out var sig))
         {
             throw SpirVTranslationDiagnostics.InvalidBytecode(
                 _ctx.StageName,
                 $"DXIL storeOutput references unknown output signature ID {sigId}.");
         }
-        if (!_ctx.TryGetConstantInt32(inst.OperandValueIds[2], out int rowIdx))
+        if (!_ctx.TryGetConstantInt32(_ctx.RequireOperand(inst, 2), out int rowIdx))
         {
             throw SpirVTranslationDiagnostics.UnsupportedFeature(
                 _ctx.StageName,
@@ -284,7 +284,7 @@ internal sealed class DxilStageIoEmitter
                 "DiscardStage",
                 "DXIL discard is only valid in Pixel shaders.");
         }
-        uint cond = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Bool);
+        uint cond = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Bool);
         uint lKill = _ctx.AllocId();
         uint lAfter = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, lAfter, SpirVSelectionControl.None);
@@ -292,6 +292,18 @@ internal sealed class DxilStageIoEmitter
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, lKill);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Kill);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, lAfter);
+    }
+
+    private int ComputeSignatureLocation(int startRow, int rowOffset)
+    {
+        long loc = (long)Math.Max(0, startRow) + rowOffset;
+        if (loc < 0 || loc > int.MaxValue)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                $"DXIL signature location {loc} overflows Int32.");
+        }
+        return (int)loc;
     }
 
     private void DeclareVertexIo()
@@ -316,7 +328,7 @@ internal sealed class DxilStageIoEmitter
             var rowVars = new uint[rows];
             for (int r = 0; r < rows; r++)
             {
-                int loc = checked(Math.Max(0, elem.StartRow) + r);
+                int loc = ComputeSignatureLocation(elem.StartRow, r);
                 if (!locVars.TryGetValue(loc, out var existing))
                 {
                     uint vecType = _types.Vec4ForComp(compType);
@@ -418,7 +430,7 @@ internal sealed class DxilStageIoEmitter
             var rowShadows = new uint[rows];
             for (int r = 0; r < rows; r++)
             {
-                int loc = checked(Math.Max(0, elem.StartRow) + r);
+                int loc = ComputeSignatureLocation(elem.StartRow, r);
                 if (!outLocVars.TryGetValue(loc, out var existing))
                 {
                     uint vecType = _types.Vec4ForComp(compType);
@@ -485,7 +497,7 @@ internal sealed class DxilStageIoEmitter
             var rowVars = new uint[rows];
             for (int r = 0; r < rows; r++)
             {
-                int loc = checked(Math.Max(0, elem.StartRow) + r);
+                int loc = ComputeSignatureLocation(elem.StartRow, r);
                 if (!inLocVars.TryGetValue(loc, out var existing))
                 {
                     uint vecType = _types.Vec4ForComp(compType);
@@ -535,7 +547,9 @@ internal sealed class DxilStageIoEmitter
             {
                 int targetIdx = elem.SemanticIndices.Length > r
                     ? elem.SemanticIndices[r]
-                    : (elem.SemanticIndices.Length > 0 ? elem.SemanticIndices[0] + r : checked(Math.Max(0, elem.StartRow) + r));
+                    : (elem.SemanticIndices.Length > 0
+                        ? ComputeSignatureLocation(elem.SemanticIndices[0], r)
+                        : ComputeSignatureLocation(elem.StartRow, r));
                 if (!outTargetVars.TryGetValue(targetIdx, out var existing))
                 {
                     uint vecType = _types.Vec4ForComp(compType);

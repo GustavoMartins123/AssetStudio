@@ -62,16 +62,24 @@ namespace AssetStudio
         private static bool currentReaderLimitsExplicit;
         [ThreadStatic]
         private static int remainingZeroByteCollectionDumpCharacters;
+        [ThreadStatic]
+        private static int remainingZeroByteMaterializedElements;
 
         private readonly struct ReaderLimitsScope : IDisposable
         {
             private readonly AssetReaderLimits? previousLimits;
             private readonly bool previousExplicit;
+            private readonly int previousMaterializedBudget;
 
             public ReaderLimitsScope(AssetReaderLimits? limits, ObjectReader? reader)
             {
                 previousLimits = currentReaderLimits;
                 previousExplicit = currentReaderLimitsExplicit;
+                previousMaterializedBudget = remainingZeroByteMaterializedElements;
+                if (previousLimits == null)
+                {
+                    remainingZeroByteMaterializedElements = AssetReaderLimits.DefaultMaxEmptyStructElements;
+                }
 
                 if (limits != null)
                 {
@@ -103,6 +111,7 @@ namespace AssetStudio
             {
                 currentReaderLimits = previousLimits;
                 currentReaderLimitsExplicit = previousExplicit;
+                remainingZeroByteMaterializedElements = previousMaterializedBudget;
             }
         }
 
@@ -542,7 +551,7 @@ namespace AssetStudio
 
             private void EnsureCapacity(int additional)
             {
-                int required = checked(_length + additional);
+                long required = (long)_length + additional;
                 if (required <= _buffer.Length)
                 {
                     return;
@@ -554,7 +563,7 @@ namespace AssetStudio
                 {
                     if (required > Array.MaxLength)
                     {
-                        throw new OutOfMemoryException();
+                        throw new InvalidDataException($"TypeTree text dump size ({required}) exceeds maximum supported length.");
                     }
                     target = required;
                 }
@@ -732,11 +741,12 @@ namespace AssetStudio
         {
             ValidateDepth(depth);
             var m_Node = m_Nodes[i];
-            var level = m_Node.m_Level + levelOffset;
-            if (level < 0)
+            long levelLong = (long)m_Node.m_Level + levelOffset;
+            if (levelLong < 0 || levelLong > int.MaxValue)
             {
-                throw new InvalidDataException($"Invalid TypeTree node level: {level}.");
+                throw new InvalidDataException($"Invalid TypeTree node level: {levelLong}.");
             }
+            var level = (int)levelLong;
             if (HasRegistryFrame(reader, m_Node))
             {
                 var frameSb = new StringBuilder();
@@ -883,7 +893,7 @@ namespace AssetStudio
                         i = mapEnd - 1;
                         if (zeroByteElements)
                         {
-                            if (size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                            if (size > 0)
                                 ReserveZeroByteCollectionDumpCharacters(m_Nodes, firstIndex, mapEnd, level, levelOffset, size, isMap: true);
                             AlignZeroByteCollection(reader, alignElements || align);
                         }
@@ -905,7 +915,11 @@ namespace AssetStudio
                                 reader.AlignStream();
                             }
                             if (!zeroByteElements && j == 0 && reader.Position == posBefore)
+                            {
                                 ValidateEmptyCollectionCount(size, "map");
+                                if (size > 1)
+                                    ReserveZeroByteCollectionDumpCharacters(m_Nodes, firstIndex, mapEnd, level, levelOffset, size - 1, isMap: true);
+                            }
                         }
                         break;
                     }
@@ -1087,7 +1101,7 @@ namespace AssetStudio
                             i = arrayEnd - 1;
                             if (zeroByteElements)
                             {
-                                if (size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                                if (size > 0)
                                     ReserveZeroByteCollectionDumpCharacters(m_Nodes, elemIndex, arrayEnd, level, levelOffset, size, isMap: false);
                                 AlignZeroByteCollection(reader, alignElements || align);
                             }
@@ -1101,7 +1115,11 @@ namespace AssetStudio
                                 int tmp = elemIndex;
                                 ReadStringValueTo(writer, m_Nodes, nextSibling, reader, ref tmp, depth + 1, levelOffset);
                                 if (!zeroByteElements && j == 0 && reader.Position == posBefore)
+                                {
                                     ValidateEmptyCollectionCount(size, "Array");
+                                    if (size > 1)
+                                        ReserveZeroByteCollectionDumpCharacters(m_Nodes, elemIndex, arrayEnd, level, levelOffset, size - 1, isMap: false);
+                                }
                             }
                             break;
                         }
@@ -1273,31 +1291,54 @@ namespace AssetStudio
                         if (zeroByteElements)
                         {
                             AlignZeroByteCollection(reader, alignElements || align);
-                            if (size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                            if (size > 0)
                             {
                                 var key = ReadZeroByteStructShape(m_Nodes, nextSibling, firstIndex);
                                 var item = ReadZeroByteStructShape(m_Nodes, nextSibling, secondIndex);
-                                value = new TypeTreeZeroByteCollection(size, new KeyValuePair<object, object>(key, item));
+                                var pair = new KeyValuePair<object, object>(key, item);
+                                if (!TryReserveZeroByteMaterializedElements(size))
+                                {
+                                    value = new TypeTreeZeroByteCollection(size, pair);
+                                    break;
+                                }
+                                var sharedDic = new List<KeyValuePair<object, object>>(size);
+                                for (int j = 0; j < size; j++)
+                                    sharedDic.Add(pair);
+                                value = sharedDic;
                                 break;
                             }
                         }
                         var dic = new List<KeyValuePair<object, object>>(Math.Min(size, MaxInitialCollectionCapacity));
+                        value = dic;
                         for (int j = 0; j < size; j++)
                         {
                             long posBefore = reader.Position;
                             int tmp1 = firstIndex;
                             int tmp2 = secondIndex;
-                            dic.Add(new KeyValuePair<object, object>(
+                            var pair = new KeyValuePair<object, object>(
                                 ReadValue(m_Nodes, nextSibling, reader, ref tmp1, depth + 1),
-                                ReadValue(m_Nodes, nextSibling, reader, ref tmp2, depth + 1)));
+                                ReadValue(m_Nodes, nextSibling, reader, ref tmp2, depth + 1));
                             if (pairAlign)
                             {
                                 reader.AlignStream();
                             }
                             if (!zeroByteElements && j == 0 && reader.Position == posBefore)
+                            {
                                 ValidateEmptyCollectionCount(size, "map");
+                                var frozenPair = new KeyValuePair<object, object>(
+                                    FreezeZeroByteValue(pair.Key),
+                                    FreezeZeroByteValue(pair.Value));
+                                if (!TryReserveZeroByteMaterializedElements(size))
+                                {
+                                    value = new TypeTreeZeroByteCollection(size, frozenPair);
+                                    break;
+                                }
+                                for (int r = 0; r < size; r++)
+                                    dic.Add(frozenPair);
+                                break;
+                            }
+                            dic.Add(pair);
                         }
-                        value = dic;
                         break;
                     }
                 case "TypelessData":
@@ -1459,22 +1500,43 @@ namespace AssetStudio
                             if (zeroByteElements)
                             {
                                 AlignZeroByteCollection(reader, alignElements || align);
-                                if (size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                                if (size > 0)
                                 {
-                                    value = new TypeTreeZeroByteCollection(size, ReadZeroByteStructShape(m_Nodes, nextSibling, elemIndex));
+                                    var shape = ReadZeroByteStructShape(m_Nodes, nextSibling, elemIndex);
+                                    if (!TryReserveZeroByteMaterializedElements(size))
+                                    {
+                                        value = new TypeTreeZeroByteCollection(size, shape);
+                                        break;
+                                    }
+                                    var sharedList = new List<object>(size);
+                                    for (int j = 0; j < size; j++)
+                                        sharedList.Add(shape);
+                                    value = sharedList;
                                     break;
                                 }
                             }
                             var list = new List<object>(Math.Min(size, MaxInitialCollectionCapacity));
+                            value = list;
                             for (int j = 0; j < size; j++)
                             {
                                 long posBefore = reader.Position;
                                 int tmp = elemIndex;
-                                list.Add(ReadValue(m_Nodes, nextSibling, reader, ref tmp, depth + 1));
+                                var item = ReadValue(m_Nodes, nextSibling, reader, ref tmp, depth + 1);
                                 if (!zeroByteElements && j == 0 && reader.Position == posBefore)
+                                {
                                     ValidateEmptyCollectionCount(size, "Array");
+                                    var frozenItem = FreezeZeroByteValue(item);
+                                    if (!TryReserveZeroByteMaterializedElements(size))
+                                    {
+                                        value = new TypeTreeZeroByteCollection(size, frozenItem);
+                                        break;
+                                    }
+                                    for (int r = 0; r < size; r++)
+                                        list.Add(frozenItem);
+                                    break;
+                                }
+                                list.Add(item);
                             }
-                            value = list;
                             break;
                         }
                         else //Class
@@ -1518,6 +1580,11 @@ namespace AssetStudio
             if (count < 0)
             {
                 throw new InvalidDataException($"Invalid byte length: {count}");
+            }
+
+            if (reader.byteStart < 0 || reader.Position < reader.byteStart)
+            {
+                throw new EndOfStreamException($"Object {reader.m_PathID} reader position {reader.Position} is invalid for byteStart {reader.byteStart}.");
             }
 
             long remainingStream = reader.BaseStream.Length - reader.BaseStream.Position;
@@ -1610,6 +1677,8 @@ namespace AssetStudio
             int sizeIndex = itemIndex - 1;
             int arrayIndex = sizeIndex - 1;
             int collectionIndex = arrayIndex - 1;
+            if (collectionIndex < 0)
+                return false;
             var array = nodes[arrayIndex];
             var size = nodes[sizeIndex];
             var item = nodes[itemIndex];
@@ -1663,7 +1732,10 @@ namespace AssetStudio
                 align |= (node.m_MetaFlag & 0x4000) != 0;
             }
 
-            ValidateDepth(checked(depth + (deepestLevel - baseLevel)));
+            long totalDepth = (long)depth + (deepestLevel - baseLevel);
+            if (totalDepth < 0 || totalDepth > MaxRecursionDepth)
+                throw new InvalidDataException($"TypeTree depth {totalDepth} exceeds maximum supported depth ({MaxRecursionDepth}).");
+            ValidateDepth((int)totalDepth);
             return true;
         }
 
@@ -1672,6 +1744,65 @@ namespace AssetStudio
             // Once the first element reaches the next alignment boundary, every other element starts there.
             if (align)
                 AdvanceObjectBytes(reader, (4 - reader.Position % 4) % 4);
+        }
+
+        private static bool TryReserveZeroByteMaterializedElements(int size)
+        {
+            if (size <= 0)
+            {
+                return true;
+            }
+            if (size > AssetReaderLimits.DefaultMaxEmptyStructElements
+                || size > remainingZeroByteMaterializedElements)
+            {
+                return false;
+            }
+            remainingZeroByteMaterializedElements -= size;
+            return true;
+        }
+
+        private static object FreezeZeroByteValue(object value)
+        {
+            if (value is OrderedDictionary od)
+            {
+                if (od.IsReadOnly)
+                {
+                    return od;
+                }
+                var frozen = new OrderedDictionary(od.Count);
+                foreach (DictionaryEntry entry in od)
+                {
+                    frozen[entry.Key] = entry.Value != null ? FreezeZeroByteValue(entry.Value) : null;
+                }
+                return frozen.AsReadOnly();
+            }
+            if (value is KeyValuePair<object, object> kvp)
+            {
+                return new KeyValuePair<object, object>(
+                    kvp.Key != null ? FreezeZeroByteValue(kvp.Key) : kvp.Key!,
+                    kvp.Value != null ? FreezeZeroByteValue(kvp.Value) : kvp.Value!);
+            }
+            if (value is List<object> list)
+            {
+                var copy = new List<object>(list.Count);
+                for (int i = 0; i < list.Count; i++)
+                {
+                    copy.Add(list[i] != null ? FreezeZeroByteValue(list[i]) : list[i]!);
+                }
+                return copy.AsReadOnly();
+            }
+            if (value is List<KeyValuePair<object, object>> pairs)
+            {
+                var copy = new List<KeyValuePair<object, object>>(pairs.Count);
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    copy.Add(new KeyValuePair<object, object>(
+                        pairs[i].Key != null ? FreezeZeroByteValue(pairs[i].Key) : pairs[i].Key!,
+                        pairs[i].Value != null ? FreezeZeroByteValue(pairs[i].Value) : pairs[i].Value!));
+                }
+                return copy.AsReadOnly();
+            }
+            return value;
         }
 
         private static OrderedDictionary ReadZeroByteStructShape(List<TypeTreeNode> nodes, int[] nextSibling, int index)
@@ -1685,11 +1816,21 @@ namespace AssetStudio
         private static void ReserveZeroByteCollectionDumpCharacters(List<TypeTreeNode> nodes,
             int firstIndex, int end, int level, int levelOffset, int size, bool isMap)
         {
+            if (size <= 0)
+                return;
             // Count one digit for every index, then one more for each decimal threshold it reaches.
             long indexDigits = size;
             for (long threshold = 10; threshold < size; threshold *= 10)
                 indexDigits += size - threshold;
 
+            if (remainingZeroByteCollectionDumpCharacters < indexDigits)
+            {
+                string kind = isMap ? "map" : "Array";
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.LimitExceeded,
+                    AssetOperationStage.Decoding,
+                    $"Zero-byte {kind} element count {size} exceeds the TypeTree text dump limit ({MaxZeroByteCollectionDumpCharacters} characters).");
+            }
             long maxCharsPerElement = (remainingZeroByteCollectionDumpCharacters - indexDigits) / size;
             long indexIndent = (long)level + 2;
             long charsPerElement = indexIndent + 4;
@@ -1976,10 +2117,13 @@ namespace AssetStudio
             {
                 if (endPosition < input.byteStart || endPosition > input.byteStart + input.byteSize)
                     throw new InvalidDataException("Managed reference registry range exceeds owning object bounds.");
+                long span = endPosition - input.byteStart;
+                if (span < 0 || span > uint.MaxValue)
+                    throw new InvalidDataException($"Managed reference registry range ({input.byteStart}..{endPosition}) exceeds 32-bit object size.");
                 return new(input, input.assetsFile, new ObjectInfo
                 {
                     byteStart = input.byteStart,
-                    byteSize = checked((uint)(endPosition - input.byteStart)),
+                    byteSize = (uint)span,
                     classID = (int)input.type,
                     m_PathID = input.m_PathID
                 });
@@ -2055,7 +2199,10 @@ namespace AssetStudio
                                     reader.AlignStream();
                                 }
                                 if (j == 0 && reader.Position == posBefore)
+                                {
                                     ValidateEmptyCollectionCount(size, "map");
+                                    break;
+                                }
                             }
                             break;
                         }
@@ -2211,7 +2358,10 @@ namespace AssetStudio
                                         int tmp = elemIndex;
                                         SkipNodeCore(nodes, nextSibling, reader, ref tmp, depth + 1, visitor);
                                         if (j == 0 && reader.Position == posBefore)
+                                        {
                                             ValidateEmptyCollectionCount(size, "Array");
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -2338,14 +2488,42 @@ namespace AssetStudio
                 case "SInt32": value = reader.ReadInt32(); break;
                 case "UInt32":
                 case "unsigned int":
-                case "Type*": value = checked((int)reader.ReadUInt32()); break;
+                case "Type*":
+                    {
+                        uint raw = reader.ReadUInt32();
+                        if (raw > int.MaxValue) throw new InvalidDataException($"Value {raw} overflows Int32.");
+                        value = (int)raw;
+                        break;
+                    }
                 case "long long":
-                case "SInt64": value = checked((int)reader.ReadInt64()); break;
+                case "SInt64":
+                    {
+                        long raw = reader.ReadInt64();
+                        if (raw < int.MinValue || raw > int.MaxValue) throw new InvalidDataException($"Value {raw} overflows Int32.");
+                        value = (int)raw;
+                        break;
+                    }
                 case "UInt64":
                 case "unsigned long long":
-                case "FileSize": value = checked((int)reader.ReadUInt64()); break;
-                case "float": value = Convert.ToInt32(reader.ReadSingle()); break;
-                case "double": value = Convert.ToInt32(reader.ReadDouble()); break;
+                case "FileSize":
+                    {
+                        ulong raw = reader.ReadUInt64();
+                        if (raw > int.MaxValue) throw new InvalidDataException($"Value {raw} overflows Int32.");
+                        value = (int)raw;
+                        break;
+                    }
+                case "float":
+                    {
+                        try { value = Convert.ToInt32(reader.ReadSingle()); }
+                        catch (OverflowException ex) { throw new InvalidDataException("Float value overflows Int32.", ex); }
+                        break;
+                    }
+                case "double":
+                    {
+                        try { value = Convert.ToInt32(reader.ReadDouble()); }
+                        catch (OverflowException ex) { throw new InvalidDataException("Double value overflows Int32.", ex); }
+                        break;
+                    }
                 case "bool": value = reader.ReadBoolean() ? 1 : 0; break;
                 default:
                     ok = false;
@@ -2372,25 +2550,65 @@ namespace AssetStudio
             bool ok = true;
             switch (node.m_Type)
             {
-                case "SInt8": value = checked((uint)reader.ReadSByte()); break;
+                case "SInt8":
+                    {
+                        sbyte raw = reader.ReadSByte();
+                        if (raw < 0) throw new InvalidDataException($"Value {raw} overflows UInt32.");
+                        value = (uint)raw;
+                        break;
+                    }
                 case "UInt8": value = reader.ReadByte(); break;
                 case "char": value = ReadCharValue(reader); break;
                 case "short":
-                case "SInt16": value = checked((uint)reader.ReadInt16()); break;
+                case "SInt16":
+                    {
+                        short raw = reader.ReadInt16();
+                        if (raw < 0) throw new InvalidDataException($"Value {raw} overflows UInt32.");
+                        value = (uint)raw;
+                        break;
+                    }
                 case "UInt16":
                 case "unsigned short": value = reader.ReadUInt16(); break;
                 case "int":
-                case "SInt32": value = checked((uint)reader.ReadInt32()); break;
+                case "SInt32":
+                    {
+                        int raw = reader.ReadInt32();
+                        if (raw < 0) throw new InvalidDataException($"Value {raw} overflows UInt32.");
+                        value = (uint)raw;
+                        break;
+                    }
                 case "UInt32":
                 case "unsigned int":
                 case "Type*": value = reader.ReadUInt32(); break;
                 case "long long":
-                case "SInt64": value = checked((uint)reader.ReadInt64()); break;
+                case "SInt64":
+                    {
+                        long raw = reader.ReadInt64();
+                        if (raw < 0 || raw > uint.MaxValue) throw new InvalidDataException($"Value {raw} overflows UInt32.");
+                        value = (uint)raw;
+                        break;
+                    }
                 case "UInt64":
                 case "unsigned long long":
-                case "FileSize": value = checked((uint)reader.ReadUInt64()); break;
-                case "float": value = Convert.ToUInt32(reader.ReadSingle()); break;
-                case "double": value = Convert.ToUInt32(reader.ReadDouble()); break;
+                case "FileSize":
+                    {
+                        ulong raw = reader.ReadUInt64();
+                        if (raw > uint.MaxValue) throw new InvalidDataException($"Value {raw} overflows UInt32.");
+                        value = (uint)raw;
+                        break;
+                    }
+                case "float":
+                    {
+                        try { value = Convert.ToUInt32(reader.ReadSingle()); }
+                        catch (OverflowException ex) { throw new InvalidDataException("Float value overflows UInt32.", ex); }
+                        break;
+                    }
+                case "double":
+                    {
+                        try { value = Convert.ToUInt32(reader.ReadDouble()); }
+                        catch (OverflowException ex) { throw new InvalidDataException("Double value overflows UInt32.", ex); }
+                        break;
+                    }
                 case "bool": value = reader.ReadBoolean() ? 1u : 0u; break;
                 default:
                     ok = false;
@@ -2433,9 +2651,25 @@ namespace AssetStudio
                 case "SInt64": value = reader.ReadInt64(); break;
                 case "UInt64":
                 case "unsigned long long":
-                case "FileSize": value = checked((long)reader.ReadUInt64()); break;
-                case "float": value = Convert.ToInt64(reader.ReadSingle()); break;
-                case "double": value = Convert.ToInt64(reader.ReadDouble()); break;
+                case "FileSize":
+                    {
+                        ulong raw = reader.ReadUInt64();
+                        if (raw > long.MaxValue) throw new InvalidDataException($"Value {raw} overflows Int64.");
+                        value = (long)raw;
+                        break;
+                    }
+                case "float":
+                    {
+                        try { value = Convert.ToInt64(reader.ReadSingle()); }
+                        catch (OverflowException ex) { throw new InvalidDataException("Float value overflows Int64.", ex); }
+                        break;
+                    }
+                case "double":
+                    {
+                        try { value = Convert.ToInt64(reader.ReadDouble()); }
+                        catch (OverflowException ex) { throw new InvalidDataException("Double value overflows Int64.", ex); }
+                        break;
+                    }
                 case "bool": value = reader.ReadBoolean() ? 1L : 0L; break;
                 default:
                     ok = false;
@@ -3188,10 +3422,10 @@ namespace AssetStudio
         internal static bool TryExtractBoolean(IDictionary dict, string key, out bool value)
         {
             value = false;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToBoolean(dict[key], CultureInfo.InvariantCulture);
+                value = Convert.ToBoolean(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch
@@ -3203,10 +3437,10 @@ namespace AssetStudio
         internal static bool TryExtractByte(IDictionary dict, string key, out byte value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToByte(dict[key], CultureInfo.InvariantCulture);
+                value = Convert.ToByte(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch
@@ -3218,10 +3452,10 @@ namespace AssetStudio
         internal static bool TryExtractInt16(IDictionary dict, string key, out short value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToInt16(dict[key], CultureInfo.InvariantCulture);
+                value = Convert.ToInt16(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch
@@ -3233,10 +3467,10 @@ namespace AssetStudio
         internal static bool TryExtractUInt16(IDictionary dict, string key, out ushort value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToUInt16(dict[key], CultureInfo.InvariantCulture);
+                value = Convert.ToUInt16(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch
@@ -3254,10 +3488,10 @@ namespace AssetStudio
         internal static bool TryExtractUInt32(IDictionary dict, string key, out uint value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = unchecked((uint)Convert.ToInt64(dict[key], CultureInfo.InvariantCulture));
+                value = unchecked((uint)Convert.ToInt64(convertible, CultureInfo.InvariantCulture));
                 return true;
             }
             catch
@@ -3269,10 +3503,10 @@ namespace AssetStudio
         internal static bool TryExtractSingle(IDictionary dict, string key, out float value)
         {
             value = 0f;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToSingle(dict[key], CultureInfo.InvariantCulture);
+                value = Convert.ToSingle(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch
@@ -3292,10 +3526,10 @@ namespace AssetStudio
             var list = new List<float>();
             foreach (var item in items)
             {
-                if (item == null) continue;
+                if (item is not IConvertible convertible) continue;
                 try
                 {
-                    list.Add(Convert.ToSingle(item, CultureInfo.InvariantCulture));
+                    list.Add(Convert.ToSingle(convertible, CultureInfo.InvariantCulture));
                 }
                 catch
                 {
@@ -3318,10 +3552,10 @@ namespace AssetStudio
             var list = new List<uint>();
             foreach (var item in items)
             {
-                if (item == null) continue;
+                if (item is not IConvertible convertible) continue;
                 try
                 {
-                    list.Add(unchecked((uint)Convert.ToInt64(item, CultureInfo.InvariantCulture)));
+                    list.Add(unchecked((uint)Convert.ToInt64(convertible, CultureInfo.InvariantCulture)));
                 }
                 catch
                 {
@@ -3367,10 +3601,10 @@ namespace AssetStudio
         private static bool TryConvertInt32(object? raw, out int value)
         {
             value = 0;
-            if (raw == null) return false;
+            if (raw is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToInt32(raw, CultureInfo.InvariantCulture);
+                value = Convert.ToInt32(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch
@@ -3382,10 +3616,10 @@ namespace AssetStudio
         private static bool TryConvertInt64(object? raw, out long value)
         {
             value = 0;
-            if (raw == null) return false;
+            if (raw is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToInt64(raw, CultureInfo.InvariantCulture);
+                value = Convert.ToInt64(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch

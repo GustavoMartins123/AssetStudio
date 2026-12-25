@@ -301,7 +301,12 @@ namespace AssetStudio
                     {
                         if (cachedMemoryBuffer == null)
                         {
-                            var buffer = new byte[checked((int)romStream.Length)];
+                            long romLen = romStream.Length;
+                            if (romLen < 0 || romLen > Array.MaxLength)
+                            {
+                                throw new InvalidDataException($"Stream length {romLen} exceeds maximum supported array size.");
+                            }
+                            var buffer = new byte[(int)romLen];
                             long savedPos = romStream.Position;
                             romStream.Position = 0;
                             romStream.ReadExactly(buffer);
@@ -418,7 +423,12 @@ namespace AssetStudio
                 {
                     return new ReadOnlyMemoryStream(memory);
                 }
-                var buffer = new byte[checked((int)romStream.Length)];
+                long romLen = romStream.Length;
+                if (romLen < 0 || romLen > Array.MaxLength)
+                {
+                    throw new InvalidDataException($"Stream length {romLen} exceeds maximum supported array size.");
+                }
+                var buffer = new byte[(int)romLen];
                 long savedPos = romStream.Position;
                 if (savedPos != 0)
                 {

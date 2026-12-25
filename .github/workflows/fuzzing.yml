@@ -224,7 +224,7 @@ jobs:
           --max-memory-mb "${{ steps.params.outputs.memory }}"
           --timeout-ms 10000
           --artifacts fuzz-artifacts
-          --grow-corpus fuzz-artifacts/grown-corpus
+          --grow-corpus fuzz-grown-corpus
           --quiet
 
       - name: Publish campaign summary

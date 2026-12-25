@@ -31,7 +31,14 @@ internal sealed class DxilTypeResolver
                         _ctx.StageName,
                         "Int64MemoryType",
                         $"Unsupported {ty.BitWidth}-bit integer in DXIL memory type.")),
-            LlvmTypeKind.Vector => MapVectorSpvType(ConvertLlvmTypeToSpvMemoryType(ty.ElementTypeId), (int)ty.ElementCount),
+            LlvmTypeKind.Vector => MapVectorSpvType(
+                ConvertLlvmTypeToSpvMemoryType(ty.ElementTypeId),
+                ty.ElementCount is >= 2 and <= 4
+                    ? (int)ty.ElementCount
+                    : throw SpirVTranslationDiagnostics.UnsupportedFeature(
+                        _ctx.StageName,
+                        "VectorWidth",
+                        $"Unsupported DXIL vector width {ty.ElementCount}.")),
             LlvmTypeKind.Array => _ctx.GetArrayType(
                 ConvertLlvmTypeToSpvMemoryType(ty.ElementTypeId),
                 ty.ElementCount is > 0 and <= uint.MaxValue

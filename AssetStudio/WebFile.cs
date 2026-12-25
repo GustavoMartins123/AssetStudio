@@ -103,7 +103,7 @@ namespace AssetStudio
                     var data = dataList[i];
                     Stream entryStream = data.dataLength == 0
                         ? new MemoryStream(Array.Empty<byte>(), writable: false)
-                        : new MemoryStream(memBuffer, (int)(memBaseOffset + data.dataOffset), data.dataLength, writable: false, publiclyVisible: true);
+                        : new MemoryStream(memBuffer, CheckedMemoryOffset(memBaseOffset, data.dataOffset, memBuffer.Length, data.dataLength), data.dataLength, writable: false, publiclyVisible: true);
                     fileList[i] = CreateEntry(data, entryStream);
                 }
                 return;
@@ -121,7 +121,7 @@ namespace AssetStudio
                         var data = dataList[i];
                         Stream entryStream = data.dataLength == 0
                             ? new MemoryStream(Array.Empty<byte>(), writable: false)
-                            : new SubStream(sharedHandle, baseFileOffset + data.dataOffset, data.dataLength);
+                            : new SubStream(sharedHandle, CheckedAddOffset(baseFileOffset, data.dataOffset, "WebFile entry offset"), data.dataLength);
                         fileList[i] = CreateEntry(data, entryStream);
                     }
                     return;
@@ -155,7 +155,7 @@ namespace AssetStudio
                         {
                             entryStream = new SubStream(
                                 entryView,
-                                checked(randomAccessBaseOffset + data.dataOffset),
+                                CheckedAddOffset(randomAccessBaseOffset, data.dataOffset, "WebFile entry offset"),
                                 data.dataLength,
                                 syncRoot: null,
                                 leaveOpen: false);
@@ -256,6 +256,25 @@ namespace AssetStudio
             return false;
         }
 
+        private static long CheckedAddOffset(long a, long b, string context)
+        {
+            if (a < 0 || b < 0 || b > long.MaxValue - a)
+            {
+                throw new InvalidDataException($"Invalid {context} ({a} + {b}).");
+            }
+            return a + b;
+        }
+
+        private static int CheckedMemoryOffset(long baseOffset, long entryOffset, int bufferLength, int entryLength)
+        {
+            long combined = CheckedAddOffset(baseOffset, entryOffset, "WebFile memory entry offset");
+            if (combined > int.MaxValue || entryLength < 0 || combined > bufferLength - entryLength)
+            {
+                throw new InvalidDataException($"WebFile entry offset {combined} (length {entryLength}) exceeds buffer length {bufferLength}.");
+            }
+            return (int)combined;
+        }
+
         private static bool TryGetRandomAccessCloneable(
             Stream stream,
             out IIndependentPositionStream cloneable,
@@ -265,7 +284,7 @@ namespace AssetStudio
             Stream? current = stream;
             while (current is SubStream sub)
             {
-                accumulatedOffset = checked(accumulatedOffset + sub.Offset);
+                accumulatedOffset = CheckedAddOffset(accumulatedOffset, sub.Offset, "WebFile substream offset");
                 current = sub.BaseStream;
             }
 

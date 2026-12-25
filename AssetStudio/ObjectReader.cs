@@ -222,18 +222,29 @@ namespace AssetStudio
                 throw new EndOfStreamException($"Object {m_PathID} byteStart {byteStart} is negative.");
             }
 
-            _ = checked(byteStart + (long)byteSize);
+            if ((long)byteSize > long.MaxValue - byteStart)
+            {
+                throw new InvalidDataException($"Object {m_PathID} range ({byteStart} + {byteSize}) overflows 64-bit offset.");
+            }
             return new BoundedObjectStream(BaseStream, byteStart, byteSize);
         }
 
         public int ReadIncremental(Span<byte> destination)
         {
-            if (destination.IsEmpty || byteStart < 0 || Position < byteStart)
+            if (destination.IsEmpty || byteStart < 0)
             {
                 return 0;
             }
 
-            long end = checked(byteStart + (long)byteSize);
+            if ((long)byteSize > long.MaxValue - byteStart)
+            {
+                throw new InvalidDataException($"Object {m_PathID} range ({byteStart} + {byteSize}) overflows 64-bit offset.");
+            }
+            if (Position < byteStart)
+            {
+                return 0;
+            }
+            long end = byteStart + (long)byteSize;
             long remaining = end - Position;
             if (remaining <= 0)
             {
@@ -302,11 +313,10 @@ namespace AssetStudio
                 {
                     throw new ArgumentOutOfRangeException(nameof(start));
                 }
-                if (length < 0)
+                if (length < 0 || length > long.MaxValue - start)
                 {
-                    throw new ArgumentOutOfRangeException(nameof(length));
+                    throw new InvalidDataException($"Bounded object range ({start} + {length}) overflows 64-bit offset.");
                 }
-                _ = checked(start + length);
                 this.start = start;
                 this.length = length;
             }
@@ -462,8 +472,8 @@ namespace AssetStudio
                 long next = origin switch
                 {
                     SeekOrigin.Begin => offset,
-                    SeekOrigin.Current => checked(relativePosition + offset),
-                    SeekOrigin.End => checked(length + offset),
+                    SeekOrigin.Current => AddSeekOffset(relativePosition, offset),
+                    SeekOrigin.End => AddSeekOffset(length, offset),
                     _ => throw new ArgumentOutOfRangeException(nameof(origin))
                 };
                 if (next < 0 || next > length)
@@ -491,6 +501,15 @@ namespace AssetStudio
 
             public override void SetLength(long value) => throw new NotSupportedException();
             public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            private static long AddSeekOffset(long basis, long offset)
+            {
+                if ((offset > 0 && basis > long.MaxValue - offset) || (offset < 0 && basis < long.MinValue - offset))
+                {
+                    throw new IOException($"Seek offset ({basis} + {offset}) overflows 64-bit stream position.");
+                }
+                return basis + offset;
+            }
 
             private void ThrowIfDisposed()
             {

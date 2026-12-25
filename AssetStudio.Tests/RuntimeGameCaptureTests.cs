@@ -328,16 +328,19 @@ namespace AssetStudio.Tests
             try
             {
                 string gameDirectory = Path.Combine(root, GameName);
-                Assert.False(AntiCheatDetector.TryDetect(gameDirectory, out string? reason));
+                Assert.False(AntiCheatDetector.TryDetect(gameDirectory, out string? reason, static _ => false));
+                Assert.True(AntiCheatDetector.TryDetect(gameDirectory, out reason, static n => n == "BEService"));
+                Assert.Contains("BEService", reason, StringComparison.Ordinal);
+
                 string plugins = Path.Combine(gameDirectory, GameName + "_Data", "Plugins", "x86_64");
                 Directory.CreateDirectory(plugins);
                 File.WriteAllBytes(Path.Combine(plugins, "BEService.dll"), new byte[] { 1 });
-                Assert.True(AntiCheatDetector.TryDetect(gameDirectory, out reason));
+                Assert.True(AntiCheatDetector.TryDetect(gameDirectory, out reason, static _ => false));
                 Assert.Contains("BEService.dll", reason, StringComparison.Ordinal);
                 File.Delete(Path.Combine(plugins, "BEService.dll"));
-                Assert.False(AntiCheatDetector.TryDetect(gameDirectory, out _));
+                Assert.False(AntiCheatDetector.TryDetect(gameDirectory, out _, static _ => false));
                 Directory.CreateDirectory(Path.Combine(gameDirectory, "EasyAntiCheat"));
-                Assert.True(AntiCheatDetector.TryDetect(gameDirectory, out reason));
+                Assert.True(AntiCheatDetector.TryDetect(gameDirectory, out reason, static _ => false));
                 Assert.Contains("EasyAntiCheat", reason, StringComparison.Ordinal);
             }
             finally

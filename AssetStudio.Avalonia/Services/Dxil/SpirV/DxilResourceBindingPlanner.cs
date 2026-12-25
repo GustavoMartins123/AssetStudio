@@ -36,13 +36,13 @@ internal sealed class DxilResourceBindingPlanner
                         "NonDxilFunctionCall",
                         $"Unsupported non-DXIL function call '{callee}' inside DXIL shader.");
                 }
-                int dxOp = _ctx.GetConstantInt32(inst.OperandValueIds[0]);
+                int dxOp = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 0));
                 switch (dxOp)
                 {
                     case 57: // CreateHandle(57, resClass, rangeId, index, nonUniform)
                     {
-                        var cls = (DxilResourceClass)_ctx.GetConstantInt32(inst.OperandValueIds[1]);
-                        uint rangeId = (uint)_ctx.GetConstantInt32(inst.OperandValueIds[2]);
+                        var cls = (DxilResourceClass)_ctx.GetConstantInt32(_ctx.RequireOperand(inst, 1));
+                        uint rangeId = (uint)_ctx.GetConstantInt32(_ctx.RequireOperand(inst, 2));
                         var decl = FindResourceByRangeId(cls, rangeId);
                         if (decl.Space != 0)
                         {
@@ -53,7 +53,8 @@ internal sealed class DxilResourceBindingPlanner
                         }
                         bool nonUniform = inst.OperandValueIds.Length >= 5
                             && _ctx.TryGetConstantInt32(inst.OperandValueIds[4], out int nu57) && nu57 != 0;
-                        if (!_ctx.TryGetConstantInt32(inst.OperandValueIds[3], out int idxVal))
+                        int idxOp57 = _ctx.RequireOperand(inst, 3);
+                        if (!_ctx.TryGetConstantInt32(idxOp57, out int idxVal))
                         {
                             if (!_ctx.Options.EnableDynamicDescriptorIndexing)
                             {
@@ -72,7 +73,7 @@ internal sealed class DxilResourceBindingPlanner
                                 decl.ElementType,
                                 IsDynamicBinding: true,
                                 IsNonUniform: nonUniform || true,
-                                IndexValueId: inst.OperandValueIds[3],
+                                IndexValueId: idxOp57,
                                 BaseLowerBound: decl.LowerBound,
                                 StrideBytesHint: decl.StrideBytes,
                                 SizeBytesHint: decl.SizeBytes);
@@ -101,7 +102,7 @@ internal sealed class DxilResourceBindingPlanner
                     }
                     case 217: // CreateHandleFromBinding(217, ResBind{lower,upper,space,class}, index, nonUniform)
                     {
-                        ParseResBindConstant(inst.OperandValueIds[1], out uint lower, out uint upper, out uint space, out var cls);
+                        ParseResBindConstant(_ctx.RequireOperand(inst, 1), out uint lower, out uint upper, out uint space, out var cls);
                         if (space != 0)
                         {
                             throw SpirVTranslationDiagnostics.UnsupportedFeature(
@@ -111,7 +112,8 @@ internal sealed class DxilResourceBindingPlanner
                         }
                         bool nonUniform = inst.OperandValueIds.Length >= 4
                             && _ctx.TryGetConstantInt32(inst.OperandValueIds[3], out int nu217) && nu217 != 0;
-                        if (!_ctx.TryGetConstantInt32(inst.OperandValueIds[2], out int idxVal))
+                        int idxOp217 = _ctx.RequireOperand(inst, 2);
+                        if (!_ctx.TryGetConstantInt32(idxOp217, out int idxVal))
                         {
                             if (!_ctx.Options.EnableDynamicDescriptorIndexing)
                             {
@@ -131,7 +133,7 @@ internal sealed class DxilResourceBindingPlanner
                                 baseDecl?.ElementType ?? DxilComponentType.F32,
                                 IsDynamicBinding: true,
                                 IsNonUniform: nonUniform || true,
-                                IndexValueId: inst.OperandValueIds[2],
+                                IndexValueId: idxOp217,
                                 BaseLowerBound: lower,
                                 StrideBytesHint: baseDecl?.StrideBytes ?? 0u,
                                 SizeBytesHint: baseDecl?.SizeBytes ?? 0u);
@@ -179,7 +181,7 @@ internal sealed class DxilResourceBindingPlanner
                                 $"DXIL SM 6.6 CreateHandleFromHeap ({heapKind}) requires dynamic descriptor heap indexing (UsesDynamicDescriptorHeaps=true) and is not supported when descriptor indexing is disabled on the target Vulkan profile.");
                         }
 
-                        int indexValId = inst.OperandValueIds[1];
+                        int indexValId = _ctx.RequireOperand(inst, 1);
                         bool dynamicIdx = !_ctx.TryGetConstantInt32(indexValId, out int constHeapIdx);
                         bool nonUniformEffective = isNonUniform || dynamicIdx;
                         var initialCls = isSampler ? DxilResourceClass.Sampler : DxilResourceClass.Srv;
@@ -232,14 +234,14 @@ internal sealed class DxilResourceBindingPlanner
                         break;
                     case 216: // AnnotateHandle(216, handle, ResourceProperties{prop0, prop1})
                     {
-                        int srcHandleId = inst.OperandValueIds[1];
+                        int srcHandleId = _ctx.RequireOperand(inst, 1);
                         if (!_ctx.Handles.TryGetValue(srcHandleId, out var srcHandle))
                         {
                             throw SpirVTranslationDiagnostics.InvalidBytecode(
                                 _ctx.StageName,
                                 "DXIL AnnotateHandle references an unresolved resource handle.");
                         }
-                        ParseResourcePropertiesConstant(inst.OperandValueIds[2], out uint prop0, out uint prop1);
+                        ParseResourcePropertiesConstant(_ctx.RequireOperand(inst, 2), out uint prop0, out uint prop1);
                         var kindHint = (DxilResourceKind)(prop0 & 0xFFu);
                         bool isUavProp = (prop0 & 0x1000u) != 0;
                         var resolvedKind = kindHint != DxilResourceKind.Invalid ? kindHint : srcHandle.KindHint;
@@ -304,7 +306,7 @@ internal sealed class DxilResourceBindingPlanner
                         break;
                     case 66: // TextureLoad
                     {
-                        if (_ctx.Handles.TryGetValue(inst.OperandValueIds[1], out var h) && h.ResourceClass == DxilResourceClass.Uav)
+                        if (_ctx.Handles.TryGetValue(_ctx.RequireOperand(inst, 1), out var h) && h.ResourceClass == DxilResourceClass.Uav)
                         {
                             _ctx.AddCapability(SpirVCapability.StorageImageReadWithoutFormat);
                         }
@@ -315,7 +317,7 @@ internal sealed class DxilResourceBindingPlanner
                         break;
                     case 68: // BufferLoad
                     {
-                        if (_ctx.Handles.TryGetValue(inst.OperandValueIds[1], out var h)
+                        if (_ctx.Handles.TryGetValue(_ctx.RequireOperand(inst, 1), out var h)
                             && h.ResourceClass == DxilResourceClass.Uav
                             && h.KindHint == DxilResourceKind.TypedBuffer)
                         {
@@ -325,7 +327,7 @@ internal sealed class DxilResourceBindingPlanner
                     }
                     case 69: // BufferStore
                     {
-                        if (_ctx.Handles.TryGetValue(inst.OperandValueIds[1], out var h)
+                        if (_ctx.Handles.TryGetValue(_ctx.RequireOperand(inst, 1), out var h)
                             && h.ResourceClass == DxilResourceClass.Uav
                             && h.KindHint == DxilResourceKind.TypedBuffer)
                         {
@@ -1258,6 +1260,12 @@ internal sealed class DxilResourceBindingPlanner
     {
         lower = upper = space = 0;
         cls = DxilResourceClass.Srv;
+        if ((uint)valId >= (uint)_ctx.Entry.LocalValues.Count)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                $"DXIL ResBind value ID {valId} out of range [0, {_ctx.Entry.LocalValues.Count}).");
+        }
         var v = _ctx.Entry.LocalValues[valId];
         if (v.Kind is LlvmValueKind.ConstantNull or LlvmValueKind.ConstantUndef) return;
         if (v is LlvmConstantAggregate agg && agg.ElementValueIds.Length >= 4)
@@ -1276,6 +1284,12 @@ internal sealed class DxilResourceBindingPlanner
     private void ParseResourcePropertiesConstant(int valId, out uint prop0, out uint prop1)
     {
         prop0 = prop1 = 0;
+        if ((uint)valId >= (uint)_ctx.Entry.LocalValues.Count)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                $"DXIL ResourceProperties value ID {valId} out of range [0, {_ctx.Entry.LocalValues.Count}).");
+        }
         var v = _ctx.Entry.LocalValues[valId];
         if (v is LlvmConstantAggregate agg && agg.ElementValueIds.Length >= 2)
         {

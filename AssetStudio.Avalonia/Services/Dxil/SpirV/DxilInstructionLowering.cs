@@ -107,11 +107,11 @@ internal sealed class DxilInstructionLowering
         {
             // Unary float math (6..29)
             case 6: // FAbs
-                result = EmitGlslUnaryF32(SpirVGlslStd450Op.FAbs, inst.OperandValueIds[1]);
+                result = EmitGlslUnaryF32(SpirVGlslStd450Op.FAbs, _ctx.RequireOperand(inst, 1));
                 return true;
             case 7: // Saturate
             {
-                uint v = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Float);
+                uint v = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Float);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ExtInst, _ctx.TFloat, r, _ctx.GlslExtId, SpirVGlslStd450Op.FClamp, v, _ctx.CFloat0, _ctx.CFloat1);
                 result = new SpvVal(r, SpvScalarKind.Float, 32);
@@ -119,7 +119,7 @@ internal sealed class DxilInstructionLowering
             }
             case 8: // IsNaN
             {
-                uint v = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Float);
+                uint v = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Float);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.IsNan, _ctx.TBool, r, v);
                 result = new SpvVal(r, SpvScalarKind.Bool, 1);
@@ -127,7 +127,7 @@ internal sealed class DxilInstructionLowering
             }
             case 9: // IsInf
             {
-                uint v = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Float);
+                uint v = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Float);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.IsInf, _ctx.TBool, r, v);
                 result = new SpvVal(r, SpvScalarKind.Bool, 1);
@@ -135,7 +135,7 @@ internal sealed class DxilInstructionLowering
             }
             case 10: // IsFinite
             {
-                uint v = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Float);
+                uint v = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Float);
                 uint n = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.IsNan, _ctx.TBool, n, v);
                 uint inf = _ctx.AllocId();
@@ -149,7 +149,7 @@ internal sealed class DxilInstructionLowering
             }
             case 11: // IsNormal
             {
-                uint v = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Float);
+                uint v = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Float);
                 uint bits = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Bitcast, _ctx.TUint, bits, v);
                 uint exp = _ctx.AllocId();
@@ -163,29 +163,29 @@ internal sealed class DxilInstructionLowering
                 result = new SpvVal(r, SpvScalarKind.Bool, 1);
                 return true;
             }
-            case 12: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Cos, inst.OperandValueIds[1]); return true;
-            case 13: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Sin, inst.OperandValueIds[1]); return true;
-            case 14: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Tan, inst.OperandValueIds[1]); return true;
-            case 15: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Acos, inst.OperandValueIds[1]); return true;
-            case 16: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Asin, inst.OperandValueIds[1]); return true;
-            case 17: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Atan, inst.OperandValueIds[1]); return true;
-            case 18: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Cosh, inst.OperandValueIds[1]); return true;
-            case 19: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Sinh, inst.OperandValueIds[1]); return true;
-            case 20: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Tanh, inst.OperandValueIds[1]); return true;
-            case 21: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Exp2, inst.OperandValueIds[1]); return true;
-            case 22: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Fract, inst.OperandValueIds[1]); return true;
-            case 23: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Log2, inst.OperandValueIds[1]); return true;
-            case 24: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Sqrt, inst.OperandValueIds[1]); return true;
-            case 25: result = EmitGlslUnaryF32(SpirVGlslStd450Op.InverseSqrt, inst.OperandValueIds[1]); return true;
-            case 26: result = EmitGlslUnaryF32(SpirVGlslStd450Op.RoundEven, inst.OperandValueIds[1]); return true;
-            case 27: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Floor, inst.OperandValueIds[1]); return true;
-            case 28: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Ceil, inst.OperandValueIds[1]); return true;
-            case 29: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Trunc, inst.OperandValueIds[1]); return true;
+            case 12: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Cos, _ctx.RequireOperand(inst, 1)); return true;
+            case 13: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Sin, _ctx.RequireOperand(inst, 1)); return true;
+            case 14: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Tan, _ctx.RequireOperand(inst, 1)); return true;
+            case 15: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Acos, _ctx.RequireOperand(inst, 1)); return true;
+            case 16: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Asin, _ctx.RequireOperand(inst, 1)); return true;
+            case 17: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Atan, _ctx.RequireOperand(inst, 1)); return true;
+            case 18: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Cosh, _ctx.RequireOperand(inst, 1)); return true;
+            case 19: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Sinh, _ctx.RequireOperand(inst, 1)); return true;
+            case 20: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Tanh, _ctx.RequireOperand(inst, 1)); return true;
+            case 21: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Exp2, _ctx.RequireOperand(inst, 1)); return true;
+            case 22: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Fract, _ctx.RequireOperand(inst, 1)); return true;
+            case 23: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Log2, _ctx.RequireOperand(inst, 1)); return true;
+            case 24: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Sqrt, _ctx.RequireOperand(inst, 1)); return true;
+            case 25: result = EmitGlslUnaryF32(SpirVGlslStd450Op.InverseSqrt, _ctx.RequireOperand(inst, 1)); return true;
+            case 26: result = EmitGlslUnaryF32(SpirVGlslStd450Op.RoundEven, _ctx.RequireOperand(inst, 1)); return true;
+            case 27: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Floor, _ctx.RequireOperand(inst, 1)); return true;
+            case 28: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Ceil, _ctx.RequireOperand(inst, 1)); return true;
+            case 29: result = EmitGlslUnaryF32(SpirVGlslStd450Op.Trunc, _ctx.RequireOperand(inst, 1)); return true;
 
             // Bitwise unary (30..34)
             case 30: // Bfrev
             {
-                uint u = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
+                uint u = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BitReverse, _ctx.TUint, r, u);
                 result = new SpvVal(r, SpvScalarKind.Uint, 32);
@@ -193,7 +193,7 @@ internal sealed class DxilInstructionLowering
             }
             case 31: // Countbits
             {
-                uint u = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
+                uint u = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BitCount, _ctx.TUint, r, u);
                 result = new SpvVal(r, SpvScalarKind.Uint, 32);
@@ -201,7 +201,7 @@ internal sealed class DxilInstructionLowering
             }
             case 32: // FirstbitLo
             {
-                uint u = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
+                uint u = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ExtInst, _ctx.TUint, r, _ctx.GlslExtId, SpirVGlslStd450Op.FindILsb, u);
                 result = new SpvVal(r, SpvScalarKind.Uint, 32);
@@ -210,7 +210,7 @@ internal sealed class DxilInstructionLowering
             case 33: // FirstbitHi (DXIL returns 31 - msb, or 0xFFFFFFFF if 0)
             case 34: // FirstbitSHi
             {
-                uint u = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
+                uint u = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
                 uint msb;
                 if (dxOp == 33)
                 {
@@ -235,20 +235,20 @@ internal sealed class DxilInstructionLowering
             }
 
             // Binary math (35..40)
-            case 35: result = EmitGlslBinaryF32(SpirVGlslStd450Op.FMax, inst.OperandValueIds[1], inst.OperandValueIds[2]); return true;
-            case 36: result = EmitGlslBinaryF32(SpirVGlslStd450Op.FMin, inst.OperandValueIds[1], inst.OperandValueIds[2]); return true;
-            case 37: result = EmitGlslBinaryS32(SpirVGlslStd450Op.SMax, inst.OperandValueIds[1], inst.OperandValueIds[2]); return true;
-            case 38: result = EmitGlslBinaryS32(SpirVGlslStd450Op.SMin, inst.OperandValueIds[1], inst.OperandValueIds[2]); return true;
-            case 39: result = EmitGlslBinaryU32(SpirVGlslStd450Op.UMax, inst.OperandValueIds[1], inst.OperandValueIds[2]); return true;
-            case 40: result = EmitGlslBinaryU32(SpirVGlslStd450Op.UMin, inst.OperandValueIds[1], inst.OperandValueIds[2]); return true;
+            case 35: result = EmitGlslBinaryF32(SpirVGlslStd450Op.FMax, _ctx.RequireOperand(inst, 1), _ctx.RequireOperand(inst, 2)); return true;
+            case 36: result = EmitGlslBinaryF32(SpirVGlslStd450Op.FMin, _ctx.RequireOperand(inst, 1), _ctx.RequireOperand(inst, 2)); return true;
+            case 37: result = EmitGlslBinaryS32(SpirVGlslStd450Op.SMax, _ctx.RequireOperand(inst, 1), _ctx.RequireOperand(inst, 2)); return true;
+            case 38: result = EmitGlslBinaryS32(SpirVGlslStd450Op.SMin, _ctx.RequireOperand(inst, 1), _ctx.RequireOperand(inst, 2)); return true;
+            case 39: result = EmitGlslBinaryU32(SpirVGlslStd450Op.UMax, _ctx.RequireOperand(inst, 1), _ctx.RequireOperand(inst, 2)); return true;
+            case 40: result = EmitGlslBinaryU32(SpirVGlslStd450Op.UMin, _ctx.RequireOperand(inst, 1), _ctx.RequireOperand(inst, 2)); return true;
 
             // Ternary / bitfield math (46..53)
             case 46: // FMad
             case 47: // Fma
             {
-                uint a = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Float);
-                uint b = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Float);
-                uint c = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[3]), SpvScalarKind.Float);
+                uint a = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Float);
+                uint b = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Float);
+                uint c = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 3)), SpvScalarKind.Float);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ExtInst, _ctx.TFloat, r, _ctx.GlslExtId, SpirVGlslStd450Op.Fma, a, b, c);
                 result = new SpvVal(r, SpvScalarKind.Float, 32);
@@ -257,9 +257,9 @@ internal sealed class DxilInstructionLowering
             case 48: // IMad
             case 49: // UMad
             {
-                uint a = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
-                uint b = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
-                uint c = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[3]), SpvScalarKind.Uint);
+                uint a = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
+                uint b = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint);
+                uint c = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 3)), SpvScalarKind.Uint);
                 uint m = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.IMul, _ctx.TUint, m, a, b);
                 uint r = _ctx.AllocId();
@@ -269,9 +269,9 @@ internal sealed class DxilInstructionLowering
             }
             case 51: // Ibfe(width, offset, val)
             {
-                uint w = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
-                uint o = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
-                uint v = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[3]), SpvScalarKind.Uint));
+                uint w = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
+                uint o = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint);
+                uint v = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 3)), SpvScalarKind.Uint));
                 uint s = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BitFieldSExtract, _ctx.TInt, s, v, o, w);
                 result = new SpvVal(_ctx.BitcastToUint(s), SpvScalarKind.Uint, 32);
@@ -279,9 +279,9 @@ internal sealed class DxilInstructionLowering
             }
             case 52: // Ubfe(width, offset, val)
             {
-                uint w = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
-                uint o = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
-                uint v = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[3]), SpvScalarKind.Uint);
+                uint w = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
+                uint o = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint);
+                uint v = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 3)), SpvScalarKind.Uint);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BitFieldUExtract, _ctx.TUint, r, v, o, w);
                 result = new SpvVal(r, SpvScalarKind.Uint, 32);
@@ -289,10 +289,10 @@ internal sealed class DxilInstructionLowering
             }
             case 53: // Bfi(width, offset, insert, base)
             {
-                uint w = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
-                uint o = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
-                uint ins = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[3]), SpvScalarKind.Uint);
-                uint bas = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[4]), SpvScalarKind.Uint);
+                uint w = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
+                uint o = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint);
+                uint ins = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 3)), SpvScalarKind.Uint);
+                uint bas = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 4)), SpvScalarKind.Uint);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BitFieldInsert, _ctx.TUint, r, bas, ins, o, w);
                 result = new SpvVal(r, SpvScalarKind.Uint, 32);
@@ -307,7 +307,7 @@ internal sealed class DxilInstructionLowering
             // Legacy F32 <-> F16 conversion (130, 131)
             case 130: // LegacyF32ToF16
             {
-                uint f = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Float);
+                uint f = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Float);
                 uint v2 = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.CompositeConstruct, _ctx.TVec2, v2, f, _ctx.CFloat0);
                 uint packed = _ctx.AllocId();
@@ -319,7 +319,7 @@ internal sealed class DxilInstructionLowering
             }
             case 131: // LegacyF16ToF32
             {
-                uint u = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
+                uint u = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
                 uint v2 = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ExtInst, _ctx.TVec2, v2, _ctx.GlslExtId, SpirVGlslStd450Op.UnpackHalf2x16, u);
                 uint f = _ctx.AllocId();
@@ -338,15 +338,15 @@ internal sealed class DxilInstructionLowering
     {
         var ty = _ctx.Module.GetType(inst.TypeId);
         bool isFloat = ty.Kind is LlvmTypeKind.Float or LlvmTypeKind.Half;
-        if (ty.Kind == LlvmTypeKind.Double || (ty.Kind == LlvmTypeKind.Integer && ty.BitWidth > 32))
+        if (ty.Kind == LlvmTypeKind.Double || (ty.Kind == LlvmTypeKind.Integer && (ty.BitWidth <= 0 || ty.BitWidth > 32)))
         {
             throw SpirVTranslationDiagnostics.UnsupportedFeature(
                 _ctx.StageName,
                 "Arithmetic64Bit",
                 $"DXIL 64-bit arithmetic ({ty.Kind} {ty.BitWidth}) is not supported in SPIR-V 1.0.");
         }
-        var a = _ctx.EvalValue(inst.OperandValueIds[0]);
-        var b = _ctx.EvalValue(inst.OperandValueIds[1]);
+        var a = _ctx.EvalValue(_ctx.RequireOperand(inst, 0));
+        var b = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
 
         if (isFloat)
         {
@@ -441,9 +441,9 @@ internal sealed class DxilInstructionLowering
 
     private SpvVal EmitCast(LlvmInstruction inst)
     {
-        var src = _ctx.EvalValue(inst.OperandValueIds[0]);
+        var src = _ctx.EvalValue(_ctx.RequireOperand(inst, 0));
         var dstTy = _ctx.Module.GetType(inst.TypeId);
-        if (dstTy.Kind == LlvmTypeKind.Double || (dstTy.Kind == LlvmTypeKind.Integer && dstTy.BitWidth > 32))
+        if (dstTy.Kind == LlvmTypeKind.Double || (dstTy.Kind == LlvmTypeKind.Integer && (dstTy.BitWidth <= 0 || dstTy.BitWidth > 32)))
         {
             throw SpirVTranslationDiagnostics.UnsupportedFeature(
                 _ctx.StageName,
@@ -567,8 +567,8 @@ internal sealed class DxilInstructionLowering
 
     private SpvVal EmitCmp(LlvmInstruction inst)
     {
-        var a = _ctx.EvalValue(inst.OperandValueIds[0]);
-        var b = _ctx.EvalValue(inst.OperandValueIds[1]);
+        var a = _ctx.EvalValue(_ctx.RequireOperand(inst, 0));
+        var b = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
         uint pred = inst.SubOpcode;
 
         if (pred <= 15u) // FCmp
@@ -642,9 +642,9 @@ internal sealed class DxilInstructionLowering
 
     private SpvVal EmitSelect(LlvmInstruction inst)
     {
-        uint cond = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[0]), SpvScalarKind.Bool);
-        var tv = _ctx.EvalValue(inst.OperandValueIds[1]);
-        var fv = _ctx.EvalValue(inst.OperandValueIds[2]);
+        uint cond = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 0)), SpvScalarKind.Bool);
+        var tv = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
+        var fv = _ctx.EvalValue(_ctx.RequireOperand(inst, 2));
         var dstTy = _ctx.Module.GetType(inst.TypeId);
         if (dstTy.Kind is LlvmTypeKind.Float or LlvmTypeKind.Half)
         {
@@ -671,7 +671,7 @@ internal sealed class DxilInstructionLowering
 
     private SpvVal EmitExtractValue(LlvmInstruction inst)
     {
-        var cur = _ctx.EvalValue(inst.OperandValueIds[0]);
+        var cur = _ctx.EvalValue(_ctx.RequireOperand(inst, 0));
         foreach (int fieldIdx in inst.Indices)
         {
             if (!cur.IsAggregate || cur.Fields == null || (uint)fieldIdx >= (uint)cur.Fields.Length)
@@ -686,8 +686,8 @@ internal sealed class DxilInstructionLowering
 
     private SpvVal EmitInsertValue(LlvmInstruction inst)
     {
-        var agg = _ctx.EvalValue(inst.OperandValueIds[0]);
-        var elt = _ctx.EvalValue(inst.OperandValueIds[1]);
+        var agg = _ctx.EvalValue(_ctx.RequireOperand(inst, 0));
+        var elt = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
         if (inst.Indices.Length != 1 || !agg.IsAggregate || agg.Fields == null)
         {
             throw SpirVTranslationDiagnostics.UnsupportedFeature(
@@ -706,8 +706,8 @@ internal sealed class DxilInstructionLowering
 
     private SpvVal EmitExtractElement(LlvmInstruction inst)
     {
-        var vec = _ctx.EvalValue(inst.OperandValueIds[0]);
-        int idx = _ctx.GetConstantInt32(inst.OperandValueIds[1]);
+        var vec = _ctx.EvalValue(_ctx.RequireOperand(inst, 0));
+        int idx = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 1));
         if (!vec.IsAggregate || vec.Fields == null || (uint)idx >= (uint)vec.Fields.Length)
         {
             throw SpirVTranslationDiagnostics.InvalidBytecode(
@@ -718,9 +718,9 @@ internal sealed class DxilInstructionLowering
 
     private SpvVal EmitInsertElement(LlvmInstruction inst)
     {
-        var vec = _ctx.EvalValue(inst.OperandValueIds[0]);
-        var elt = _ctx.EvalValue(inst.OperandValueIds[1]);
-        int idx = _ctx.GetConstantInt32(inst.OperandValueIds[2]);
+        var vec = _ctx.EvalValue(_ctx.RequireOperand(inst, 0));
+        var elt = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
+        int idx = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 2));
         if (!vec.IsAggregate || vec.Fields == null || (uint)idx >= (uint)vec.Fields.Length)
         {
             throw SpirVTranslationDiagnostics.InvalidBytecode(
@@ -737,8 +737,8 @@ internal sealed class DxilInstructionLowering
         Span<uint> b = stackalloc uint[dims];
         for (int i = 0; i < dims; i++)
         {
-            a[i] = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1 + i]), SpvScalarKind.Float);
-            b[i] = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1 + dims + i]), SpvScalarKind.Float);
+            a[i] = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1 + i)), SpvScalarKind.Float);
+            b[i] = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1 + dims + i)), SpvScalarKind.Float);
         }
         uint vecTy = dims switch { 2 => _ctx.TVec2, 3 => _ctx.TVec3, _ => _ctx.TVec4 };
         uint va = _ctx.AllocId();

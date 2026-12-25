@@ -291,14 +291,14 @@ namespace AssetStudio
         private static bool TryReadSingle(IDictionary dict, string key, out float value)
         {
             value = 0f;
-            if (!dict.Contains(key) || dict[key] == null)
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible)
             {
                 return false;
             }
 
             try
             {
-                value = Convert.ToSingle(dict[key], CultureInfo.InvariantCulture);
+                value = Convert.ToSingle(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch

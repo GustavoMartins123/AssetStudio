@@ -258,8 +258,8 @@ namespace AssetStudio
             var list = new List<int>(4);
             foreach (var item in seq)
             {
-                if (item == null) continue;
-                try { list.Add(Convert.ToInt32(item, CultureInfo.InvariantCulture)); }
+                if (item is not IConvertible convertible) continue;
+                try { list.Add(Convert.ToInt32(convertible, CultureInfo.InvariantCulture)); }
                 catch { }
             }
             return list.ToArray();
@@ -270,8 +270,8 @@ namespace AssetStudio
             var list = new List<float>(4);
             foreach (var item in seq)
             {
-                if (item == null) continue;
-                try { list.Add(Convert.ToSingle(item, CultureInfo.InvariantCulture)); }
+                if (item is not IConvertible convertible) continue;
+                try { list.Add(Convert.ToSingle(convertible, CultureInfo.InvariantCulture)); }
                 catch { }
             }
             return list.ToArray();
@@ -282,8 +282,8 @@ namespace AssetStudio
             var list = new List<sbyte>(4);
             foreach (var item in seq)
             {
-                if (item == null) continue;
-                try { list.Add(Convert.ToSByte(item, CultureInfo.InvariantCulture)); }
+                if (item is not IConvertible convertible) continue;
+                try { list.Add(Convert.ToSByte(convertible, CultureInfo.InvariantCulture)); }
                 catch { }
             }
             return list.ToArray();

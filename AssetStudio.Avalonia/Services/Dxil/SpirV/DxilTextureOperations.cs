@@ -36,19 +36,19 @@ internal sealed class DxilTextureOperations
         }
 
         _resources.LoadSampledTextureHandle(
-            inst.OperandValueIds[1],
+            _ctx.RequireOperand(inst, 1),
             out uint img,
             out uint sampledImgTypeId,
             out var texKind,
             out uint sampledCompType,
             out bool texNonUniform);
-        _resources.LoadSamplerHandle(inst.OperandValueIds[2], out uint smp, out bool smpNonUniform);
+        _resources.LoadSamplerHandle(_ctx.RequireOperand(inst, 2), out uint smp, out bool smpNonUniform);
         uint combined = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SampledImage, sampledImgTypeId, combined, img, smp);
         if (texNonUniform || smpNonUniform) _ctx.Decorate(combined, SpirVDecoration.NonUniform);
 
-        uint coord = BuildSampleCoord(texKind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5], inst.OperandValueIds[6]);
-        bool hasOffset = TryBuildConstTexOffset(texKind, inst.OperandValueIds[7], inst.OperandValueIds[8], inst.OperandValueIds[9], out uint offsetId);
+        uint coord = BuildSampleCoord(texKind, _ctx.RequireOperand(inst, 3), _ctx.RequireOperand(inst, 4), _ctx.RequireOperand(inst, 5), _ctx.RequireOperand(inst, 6));
+        bool hasOffset = TryBuildConstTexOffset(texKind, _ctx.RequireOperand(inst, 7), _ctx.RequireOperand(inst, 8), _ctx.RequireOperand(inst, 9), out uint offsetId);
 
         bool isCmp = dxOp is 64 or 65;
         uint resultVecType = isCmp ? _ctx.TFloat : _types.Vec4ForComp(sampledCompType);
@@ -66,20 +66,20 @@ internal sealed class DxilTextureOperations
                 break;
             case 61: // SampleBias
                 extraMask |= SpirVImageOperands.Bias;
-                extraOps[extraCount++] = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[10]), SpvScalarKind.Float);
+                extraOps[extraCount++] = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 10)), SpvScalarKind.Float);
                 if (hasOffset) { extraMask |= SpirVImageOperands.ConstOffset; extraOps[extraCount++] = offsetId; }
                 EmitSampleInstruction(SpirVOp.ImageSampleImplicitLod, resultVecType, sampledId, combined, coord, drefId: 0u, extraMask, extraOps[..extraCount]);
                 break;
             case 62: // SampleLevel
                 extraMask |= SpirVImageOperands.Lod;
-                extraOps[extraCount++] = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[10]), SpvScalarKind.Float);
+                extraOps[extraCount++] = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 10)), SpvScalarKind.Float);
                 if (hasOffset) { extraMask |= SpirVImageOperands.ConstOffset; extraOps[extraCount++] = offsetId; }
                 EmitSampleInstruction(SpirVOp.ImageSampleExplicitLod, resultVecType, sampledId, combined, coord, drefId: 0u, extraMask, extraOps[..extraCount]);
                 break;
             case 63: // SampleGrad
             {
-                uint ddx = BuildGradVector(texKind, inst.OperandValueIds[10], inst.OperandValueIds[11], inst.OperandValueIds[12]);
-                uint ddy = BuildGradVector(texKind, inst.OperandValueIds[13], inst.OperandValueIds[14], inst.OperandValueIds[15]);
+                uint ddx = BuildGradVector(texKind, _ctx.RequireOperand(inst, 10), _ctx.RequireOperand(inst, 11), _ctx.RequireOperand(inst, 12));
+                uint ddy = BuildGradVector(texKind, _ctx.RequireOperand(inst, 13), _ctx.RequireOperand(inst, 14), _ctx.RequireOperand(inst, 15));
                 extraMask |= SpirVImageOperands.Grad;
                 extraOps[extraCount++] = ddx;
                 extraOps[extraCount++] = ddy;
@@ -89,14 +89,14 @@ internal sealed class DxilTextureOperations
             }
             case 64: // SampleCmp
             {
-                uint dref = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[10]), SpvScalarKind.Float);
+                uint dref = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 10)), SpvScalarKind.Float);
                 if (hasOffset) { extraMask |= SpirVImageOperands.ConstOffset; extraOps[extraCount++] = offsetId; }
                 EmitSampleInstruction(SpirVOp.ImageSampleDrefImplicitLod, _ctx.TFloat, sampledId, combined, coord, dref, extraMask, extraOps[..extraCount]);
                 break;
             }
             case 65: // SampleCmpLevelZero
             {
-                uint dref = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[10]), SpvScalarKind.Float);
+                uint dref = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 10)), SpvScalarKind.Float);
                 extraMask |= SpirVImageOperands.Lod;
                 extraOps[extraCount++] = _ctx.CFloat0;
                 if (hasOffset) { extraMask |= SpirVImageOperands.ConstOffset; extraOps[extraCount++] = offsetId; }
@@ -115,19 +115,19 @@ internal sealed class DxilTextureOperations
     internal SpvVal EmitTextureGather(LlvmInstruction inst, bool isCmp, LlvmType retTy)
     {
         _resources.LoadSampledTextureHandle(
-            inst.OperandValueIds[1],
+            _ctx.RequireOperand(inst, 1),
             out uint img,
             out uint sampledImgTypeId,
             out var texKind,
             out uint sampledCompType,
             out bool texNonUniform);
-        _resources.LoadSamplerHandle(inst.OperandValueIds[2], out uint smp, out bool smpNonUniform);
+        _resources.LoadSamplerHandle(_ctx.RequireOperand(inst, 2), out uint smp, out bool smpNonUniform);
         uint combined = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SampledImage, sampledImgTypeId, combined, img, smp);
         if (texNonUniform || smpNonUniform) _ctx.Decorate(combined, SpirVDecoration.NonUniform);
 
-        uint coord = BuildSampleCoord(texKind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5], inst.OperandValueIds[6]);
-        bool hasOffset = TryBuildConstTexOffset(texKind, inst.OperandValueIds[7], inst.OperandValueIds[8], -1, out uint offsetId);
+        uint coord = BuildSampleCoord(texKind, _ctx.RequireOperand(inst, 3), _ctx.RequireOperand(inst, 4), _ctx.RequireOperand(inst, 5), _ctx.RequireOperand(inst, 6));
+        bool hasOffset = TryBuildConstTexOffset(texKind, _ctx.RequireOperand(inst, 7), _ctx.RequireOperand(inst, 8), -1, out uint offsetId);
 
         uint resultVecType = isCmp ? _ctx.TVec4 : _types.Vec4ForComp(sampledCompType);
         uint gatheredId = _ctx.AllocId();
@@ -139,15 +139,16 @@ internal sealed class DxilTextureOperations
         ops[count++] = coord;
         if (isCmp)
         {
-            uint dref = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[10]), SpvScalarKind.Float);
+            uint dref = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 10)), SpvScalarKind.Float);
             ops[count++] = dref;
             if (hasOffset) { ops[count++] = SpirVImageOperands.ConstOffset; ops[count++] = offsetId; }
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageDrefGather, ops[..count]);
             return _types.BuildResRetFromVec4(gatheredId, _ctx.TFloat, retTy);
         }
 
+        int compOp = _ctx.RequireOperand(inst, 9);
         uint compId;
-        if (_ctx.TryGetConstantInt32(inst.OperandValueIds[9], out int constComp))
+        if (_ctx.TryGetConstantInt32(compOp, out int constComp))
         {
             if ((uint)constComp > 3u)
             {
@@ -160,7 +161,7 @@ internal sealed class DxilTextureOperations
         else
         {
             _ctx.AddCapability(SpirVCapability.ImageGatherExtended);
-            compId = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[9]), SpvScalarKind.Uint));
+            compId = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(compOp), SpvScalarKind.Uint));
         }
         ops[count++] = compId;
         if (hasOffset) { ops[count++] = SpirVImageOperands.ConstOffset; ops[count++] = offsetId; }
@@ -170,7 +171,7 @@ internal sealed class DxilTextureOperations
 
     internal SpvVal EmitTextureLoad(LlvmInstruction inst, LlvmType retTy)
     {
-        int handleId = inst.OperandValueIds[1];
+        int handleId = _ctx.RequireOperand(inst, 1);
         if (!_ctx.Handles.TryGetValue(handleId, out var h))
         {
             throw SpirVTranslationDiagnostics.InvalidBytecode(
@@ -180,13 +181,13 @@ internal sealed class DxilTextureOperations
         if (h.ResourceClass == DxilResourceClass.Uav)
         {
             _resources.LoadStorageImageHandle(handleId, allowTypedBuffer: false, out uint img, out var uavKind, out uint uavCompType);
-            uint coord = BuildIntCoord(uavKind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5]);
+            uint coord = BuildIntCoord(uavKind, _ctx.RequireOperand(inst, 3), _ctx.RequireOperand(inst, 4), _ctx.RequireOperand(inst, 5));
             uint vecType = _types.Vec4ForComp(uavCompType);
             uint readVec = _ctx.AllocId();
             bool isUavMs = uavKind is DxilResourceKind.Texture2DMS or DxilResourceKind.Texture2DMSArray;
             if (isUavMs)
             {
-                uint sampleIdx = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
+                uint sampleIdx = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint));
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageRead, vecType, readVec, img, coord, SpirVImageOperands.Sample, sampleIdx);
             }
             else
@@ -197,13 +198,13 @@ internal sealed class DxilTextureOperations
         }
 
         _resources.LoadSampledTextureHandle(handleId, out uint sImg, out _, out var srvKind, out uint srvCompType, out _);
-        uint sCoord = BuildIntCoord(srvKind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5]);
+        uint sCoord = BuildIntCoord(srvKind, _ctx.RequireOperand(inst, 3), _ctx.RequireOperand(inst, 4), _ctx.RequireOperand(inst, 5));
         uint sVecType = _types.Vec4ForComp(srvCompType);
         uint fetched = _ctx.AllocId();
 
         bool isMs = srvKind is DxilResourceKind.Texture2DMS or DxilResourceKind.Texture2DMSArray;
-        uint lodOrSample = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
-        bool hasOffset = TryBuildConstTexOffset(srvKind, inst.OperandValueIds[6], inst.OperandValueIds[7], inst.OperandValueIds[8], out uint offsetId);
+        uint lodOrSample = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint));
+        bool hasOffset = TryBuildConstTexOffset(srvKind, _ctx.RequireOperand(inst, 6), _ctx.RequireOperand(inst, 7), _ctx.RequireOperand(inst, 8), out uint offsetId);
 
         uint mask = isMs ? SpirVImageOperands.Sample : SpirVImageOperands.Lod;
         Span<uint> ops = stackalloc uint[9];
@@ -223,13 +224,13 @@ internal sealed class DxilTextureOperations
 
     internal void EmitTextureStore(LlvmInstruction inst)
     {
-        _resources.LoadStorageImageHandle(inst.OperandValueIds[1], allowTypedBuffer: false, out uint img, out var uavKind, out uint uavCompType);
-        uint coord = BuildIntCoord(uavKind, inst.OperandValueIds[2], inst.OperandValueIds[3], inst.OperandValueIds[4]);
+        _resources.LoadStorageImageHandle(_ctx.RequireOperand(inst, 1), allowTypedBuffer: false, out uint img, out var uavKind, out uint uavCompType);
+        uint coord = BuildIntCoord(uavKind, _ctx.RequireOperand(inst, 2), _ctx.RequireOperand(inst, 3), _ctx.RequireOperand(inst, 4));
 
         Span<uint> comps = stackalloc uint[4];
         for (int c = 0; c < 4; c++)
         {
-            var v = _ctx.EvalValue(inst.OperandValueIds[5 + c]);
+            var v = _ctx.EvalValue(_ctx.RequireOperand(inst, 5 + c));
             comps[c] = uavCompType == _ctx.TFloat
                 ? _ctx.CoerceScalar(v, SpvScalarKind.Float)
                 : (uavCompType == _ctx.TInt
@@ -252,7 +253,7 @@ internal sealed class DxilTextureOperations
 
     internal SpvVal EmitTextureGetDimensions(LlvmInstruction inst, ResolvedHandle h)
     {
-        int handleId = inst.OperandValueIds[1];
+        int handleId = _ctx.RequireOperand(inst, 1);
         uint img;
         DxilResourceKind texKind;
         bool isStorageUav = h.ResourceClass == DxilResourceClass.Uav;
@@ -280,9 +281,10 @@ internal sealed class DxilTextureOperations
         }
         else
         {
-            uint mip = _ctx.IsUndefValue(inst.OperandValueIds[2])
+            int mipOp = _ctx.RequireOperand(inst, 2);
+            uint mip = _ctx.IsUndefValue(mipOp)
                 ? _ctx.CInt0
-                : _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
+                : _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(mipOp), SpvScalarKind.Uint));
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageQuerySizeLod, sizeType, texSizeVal, img, mip);
         }
 

@@ -210,8 +210,41 @@ namespace AssetStudio.Fuzzing.Engine
             }
         }
 
-        public static string Describe(FindingRecord r) =>
-            $"[{r.Kind}] {r.Target} {r.ExceptionType}: {Truncate(r.Message, 160)} (hits={r.Hits}, bucket={r.Bucket}, input={r.InputLength}B)\n    reproducer: {r.MinimizedPath ?? r.ReproducerPath}";
+        public static string Describe(FindingRecord r)
+        {
+            string line = $"[{r.Kind}] {r.Target} {r.ExceptionType}: {Truncate(r.Message, 160)} (hits={r.Hits}, bucket={r.Bucket}, input={r.InputLength}B)\n    reproducer: {r.MinimizedPath ?? r.ReproducerPath}";
+            string frames = FormatTopStackFrames(r.StackTrace, 4);
+            return frames.Length > 0 ? line + "\n" + frames : line;
+        }
+
+        public static string FormatTopStackFrames(string? stackTrace, int maxFrames)
+        {
+            if (string.IsNullOrWhiteSpace(stackTrace) || maxFrames <= 0)
+            {
+                return string.Empty;
+            }
+
+            var sb = new System.Text.StringBuilder();
+            int count = 0;
+            foreach (var rawLine in stackTrace.Split('\n'))
+            {
+                string trimmed = rawLine.Trim();
+                if (!trimmed.StartsWith("at ", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (count > 0)
+                {
+                    sb.Append('\n');
+                }
+                sb.Append("    ").Append(Truncate(trimmed, 200));
+                if (++count >= maxFrames)
+                {
+                    break;
+                }
+            }
+            return sb.ToString();
+        }
 
         private static string Truncate(string s, int max) => s.Length <= max ? s : s.Substring(0, max) + "…";
     }

@@ -743,14 +743,14 @@ namespace AssetStudio
         private static bool TryReadFloat(IDictionary dict, string key, out float value)
         {
             value = 0f;
-            if (!dict.Contains(key) || dict[key] == null)
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible)
             {
                 return false;
             }
 
             try
             {
-                value = Convert.ToSingle(dict[key]);
+                value = Convert.ToSingle(convertible);
                 return true;
             }
             catch
@@ -768,14 +768,14 @@ namespace AssetStudio
         private static bool TryReadBool(IDictionary dict, string key, out bool value)
         {
             value = false;
-            if (!dict.Contains(key) || dict[key] == null)
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible)
             {
                 return false;
             }
 
             try
             {
-                value = Convert.ToBoolean(dict[key]);
+                value = Convert.ToBoolean(convertible);
                 return true;
             }
             catch
@@ -787,10 +787,10 @@ namespace AssetStudio
         private static bool TryConvertInt(object? raw, out int value)
         {
             value = 0;
-            if (raw == null) return false;
+            if (raw is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToInt32(raw);
+                value = Convert.ToInt32(convertible);
                 return true;
             }
             catch
@@ -802,10 +802,10 @@ namespace AssetStudio
         private static bool TryConvertLong(object? raw, out long value)
         {
             value = 0;
-            if (raw == null) return false;
+            if (raw is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToInt64(raw);
+                value = Convert.ToInt64(convertible);
                 return true;
             }
             catch

@@ -538,10 +538,10 @@ namespace AssetStudio
         private static bool TryReadFloat(IDictionary dict, string key, out float value)
         {
             value = 0f;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToSingle(dict[key], CultureInfo.InvariantCulture);
+                value = Convert.ToSingle(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch
@@ -553,10 +553,10 @@ namespace AssetStudio
         private static bool TryReadInt(IDictionary dict, string key, out int value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToInt32(dict[key], CultureInfo.InvariantCulture);
+                value = Convert.ToInt32(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch
@@ -568,10 +568,10 @@ namespace AssetStudio
         private static bool TryReadByte(IDictionary dict, string key, out byte value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToByte(dict[key], CultureInfo.InvariantCulture);
+                value = Convert.ToByte(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch

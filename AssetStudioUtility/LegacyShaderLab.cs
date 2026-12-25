@@ -373,10 +373,13 @@ namespace AssetStudio
 
         private void ReadBlend()
         {
-            ReadRenderTargetIndex();
+            int rtIndex = ReadRenderTargetIndex();
             if (Take("Off"))
             {
-                State = State with { Blend = false };
+                if (rtIndex == 0)
+                {
+                    State = State with { Blend = false };
+                }
                 return;
             }
             var source = ReadEnum<ShaderPreviewBlend>();
@@ -388,18 +391,25 @@ namespace AssetStudio
                 sourceAlpha = ReadEnum<ShaderPreviewBlend>();
                 destinationAlpha = ReadEnum<ShaderPreviewBlend>();
             }
-            State = State with
+            if (rtIndex == 0)
             {
-                Blend = true, Source = source, Destination = destination,
-                SourceAlpha = sourceAlpha, DestinationAlpha = destinationAlpha
-            };
+                State = State with
+                {
+                    Blend = true, Source = source, Destination = destination,
+                    SourceAlpha = sourceAlpha, DestinationAlpha = destinationAlpha
+                };
+            }
         }
 
         private void ReadBlendOp()
         {
-            ReadRenderTargetIndex();
+            int rtIndex = ReadRenderTargetIndex();
             var op = ReadEnum<ShaderPreviewBlendOp>();
-            State = State with { Operation = op, AlphaOperation = Take(",") ? ReadEnum<ShaderPreviewBlendOp>() : op };
+            var alphaOp = Take(",") ? ReadEnum<ShaderPreviewBlendOp>() : op;
+            if (rtIndex == 0)
+            {
+                State = State with { Operation = op, AlphaOperation = alphaOp };
+            }
         }
 
         private byte ReadColorMask()
@@ -407,8 +417,9 @@ namespace AssetStudio
             string channels = ReadStateValue();
             if (byte.TryParse(channels, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte unityMask) && unityMask <= 15)
             {
-                ReadRenderTargetIndex();
-                return (byte)(((unityMask & 1) << 3) | ((unityMask & 2) << 1) | ((unityMask & 4) >> 1) | ((unityMask & 8) >> 3));
+                int rtIndex = ReadRenderTargetIndex();
+                byte numericMask = (byte)(((unityMask & 1) << 3) | ((unityMask & 2) << 1) | ((unityMask & 4) >> 1) | ((unityMask & 8) >> 3));
+                return rtIndex == 0 ? numericMask : State.ColorMask;
             }
             byte mask = 0;
             foreach (char channel in channels)
@@ -419,20 +430,18 @@ namespace AssetStudio
                     _ => throw Unsupported($"ColorMask {channels}")
                 };
             }
-            ReadRenderTargetIndex();
-            return mask;
+            int targetIndex = ReadRenderTargetIndex();
+            return targetIndex == 0 ? mask : State.ColorMask;
         }
 
-        private void ReadRenderTargetIndex()
+        private int ReadRenderTargetIndex()
         {
-            if (int.TryParse(Peek(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int index))
+            if (int.TryParse(Peek(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int index) && index >= 0)
             {
                 Read();
-                if (index != 0)
-                {
-                    throw Unsupported($"render target {index}");
-                }
+                return index;
             }
+            return 0;
         }
 
         private T ReadEnum<T>() where T : struct, Enum

@@ -256,8 +256,12 @@ namespace AssetStudio
 
             try
             {
-                fileId = Convert.ToInt32(pptrDict["m_FileID"]);
-                pathId = Convert.ToInt64(pptrDict["m_PathID"]);
+                if (pptrDict["m_FileID"] is not IConvertible fileIdConv || pptrDict["m_PathID"] is not IConvertible pathIdConv)
+                {
+                    return false;
+                }
+                fileId = Convert.ToInt32(fileIdConv);
+                pathId = Convert.ToInt64(pathIdConv);
                 return true;
             }
             catch
@@ -315,10 +319,10 @@ namespace AssetStudio
         private static bool TryReadFloat(IDictionary dict, string key, out float value)
         {
             value = 0f;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToSingle(dict[key]);
+                value = Convert.ToSingle(convertible);
                 return true;
             }
             catch
@@ -330,10 +334,10 @@ namespace AssetStudio
         private static bool TryReadBool(IDictionary dict, string key, out bool value)
         {
             value = false;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToBoolean(dict[key]);
+                value = Convert.ToBoolean(convertible);
                 return true;
             }
             catch

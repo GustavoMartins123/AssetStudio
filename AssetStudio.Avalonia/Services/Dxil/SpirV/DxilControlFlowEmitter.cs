@@ -39,6 +39,13 @@ internal sealed class DxilControlFlowEmitter
 
     internal void EmitFunctionBody()
     {
+        if (_ctx.Entry.BasicBlocks.Count == 0)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                "DXIL entry function has no basic blocks.");
+        }
+
         // Declare all allocas in entry block first (SPIR-V requires Function OpVariables at entry top).
         foreach (var bb in _ctx.Entry.BasicBlocks)
         {
@@ -241,6 +248,12 @@ internal sealed class DxilControlFlowEmitter
 
         if (!term.IsConditional)
         {
+            if (term.TargetBlocks.Length < 1)
+            {
+                throw SpirVTranslationDiagnostics.InvalidBytecode(
+                    _ctx.StageName,
+                    "DXIL unconditional branch is missing target block.");
+            }
             int target = term.TargetBlocks[0];
             EmitPhiEdgeCopies(curBb, target);
             if (target == activeLoopHeader)
@@ -262,7 +275,13 @@ internal sealed class DxilControlFlowEmitter
             return target;
         }
 
-        uint cond = _ctx.CoerceScalar(_ctx.EvalValue(term.OperandValueIds[0]), SpvScalarKind.Bool);
+        uint cond = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(term, 0)), SpvScalarKind.Bool);
+        if (term.TargetBlocks.Length < 2)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                "DXIL conditional branch is missing target blocks.");
+        }
         int t = term.TargetBlocks[0];
         int f = term.TargetBlocks[1];
         int mergeBb = plan.ImmediatePostDom[curBb];
@@ -431,7 +450,9 @@ internal sealed class DxilControlFlowEmitter
         {
             if (defBlock.TryGetValue(valId, out int db) && db != useBlock)
             {
-                if (crossBlockUsed.Add(valId) && _ctx.Entry.LocalValues[valId] is LlvmInstruction { InstKind: LlvmInstKind.Gep } gep)
+                if (crossBlockUsed.Add(valId)
+                    && (uint)valId < (uint)_ctx.Entry.LocalValues.Count
+                    && _ctx.Entry.LocalValues[valId] is LlvmInstruction { InstKind: LlvmInstKind.Gep } gep)
                 {
                     // Re-emitting a cross-block GEP in another block also evaluates its index operands.
                     foreach (int gepOp in gep.OperandValueIds)
@@ -471,7 +492,7 @@ internal sealed class DxilControlFlowEmitter
 
         foreach (int valId in crossBlockUsed)
         {
-            if (_ctx.Handles.ContainsKey(valId) || _ctx.MemVars.ContainsKey(valId)) continue;
+            if (_ctx.Handles.ContainsKey(valId) || _ctx.MemVars.ContainsKey(valId) || (uint)valId >= (uint)_ctx.Entry.LocalValues.Count) continue;
             var val = _ctx.Entry.LocalValues[valId];
             if (val is LlvmInstruction { InstKind: LlvmInstKind.Gep }) continue;
             var slot = AllocatePromotedSlotForLlvmType(val.TypeId);

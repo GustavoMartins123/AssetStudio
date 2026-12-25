@@ -376,7 +376,12 @@ namespace AssetStudio
                     uint externalAttributes = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(38, 4));
                     long localHeaderOffset = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(42, 4));
 
-                    long nextCursor = checked(cdCursor + CentralDirectoryFixedSize + nameLength + extraLength + commentLength);
+                    long entrySize = (long)CentralDirectoryFixedSize + nameLength + extraLength + commentLength;
+                    if (cdCursor < 0 || cdCursor > long.MaxValue - entrySize)
+                    {
+                        throw new InvalidDataException($"ZIP central directory entry {i} offset overflows 64-bit bounds.");
+                    }
+                    long nextCursor = cdCursor + entrySize;
                     if (nextCursor > cdEnd)
                     {
                         throw new InvalidDataException($"ZIP central directory entry {i} extends past directory bounds.");
@@ -620,7 +625,12 @@ namespace AssetStudio
 
                 int nameLen = BinaryPrimitives.ReadUInt16LittleEndian(localHeader.Slice(26, 2));
                 int extraLen = BinaryPrimitives.ReadUInt16LittleEndian(localHeader.Slice(28, 2));
-                long offset = checked(entry.LocalHeaderOffset + LocalHeaderFixedSize + nameLen + extraLen);
+                long headerBytes = (long)LocalHeaderFixedSize + nameLen + extraLen;
+                if (entry.LocalHeaderOffset < 0 || entry.LocalHeaderOffset > long.MaxValue - headerBytes)
+                {
+                    return false;
+                }
+                long offset = entry.LocalHeaderOffset + headerBytes;
                 if (offset < 0 || entry.CompressedSize < 0 || entry.CompressedSize > _source.Length - offset)
                 {
                     return false;
@@ -716,7 +726,11 @@ namespace AssetStudio
                     while ((read = deflate.Read(copyBuffer, 0, copyBuffer.Length)) > 0)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        totalWritten = checked(totalWritten + read);
+                        if (read > long.MaxValue - totalWritten)
+                        {
+                            throw new InvalidDataException($"Deflate entry '{entry.NormalizedPath}' size overflows 64-bit bounds.");
+                        }
+                        totalWritten += read;
 
                         SafePathGuard.ValidateDecompressionBudget(
                             compressedSize,
@@ -783,7 +797,11 @@ namespace AssetStudio
         {
             if (_sharedHandle != null)
             {
-                return new SubStream(_sharedHandle, checked(_baseStreamOffset + dataOffset), length);
+                if (_baseStreamOffset < 0 || dataOffset < 0 || dataOffset > long.MaxValue - _baseStreamOffset)
+                {
+                    throw new InvalidDataException($"ZIP entry slice offset ({_baseStreamOffset} + {dataOffset}) overflows 64-bit bounds.");
+                }
+                return new SubStream(_sharedHandle, _baseStreamOffset + dataOffset, length);
             }
 
             return new SubStream(_source, dataOffset, length, syncRoot: _streamLock, leaveOpen: true);

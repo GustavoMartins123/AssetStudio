@@ -333,7 +333,15 @@ namespace AssetStudio.Fuzzing.Engine
                 sb.AppendLine();
                 foreach (var f in Findings)
                 {
-                    sb.AppendLine($"- **{f.Kind}** `{f.Target}` `{f.ExceptionType}` — {f.Message.Split('\n')[0]} (hits {f.Hits}, reproducer `{Path.GetFileName(f.MinimizedPath ?? f.ReproducerPath)}`)");
+                    sb.AppendLine($"- **{f.Kind}** `{f.Target}` `{f.ExceptionType}` — {f.Message.Split('\n')[0]} (hits {f.Hits}, bucket `{f.Bucket}`, input {f.InputLength}B, reproducer `{Path.GetFileName(f.MinimizedPath ?? f.ReproducerPath)}`)");
+                    string frames = ArtifactStore.FormatTopStackFrames(f.StackTrace, 4);
+                    if (frames.Length > 0)
+                    {
+                        foreach (var frame in frames.Split('\n'))
+                        {
+                            sb.AppendLine($"  - `{frame.Trim()}`");
+                        }
+                    }
                 }
                 sb.AppendLine();
                 sb.AppendLine("Replay locally: `dotnet run --project tools/AssetStudio.Fuzzing -c Release -- --replay <artifact.bin> --target <target>`");

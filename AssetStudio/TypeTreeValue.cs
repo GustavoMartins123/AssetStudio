@@ -551,6 +551,7 @@ namespace AssetStudio
 
         private readonly List<KeyValuePair<string, TypeTreeValue>> _entries;
         private Dictionary<string, int>? _index;
+        private bool _isReadOnly;
 
         public TypeTreeObject()
         {
@@ -561,6 +562,8 @@ namespace AssetStudio
         {
             _entries = capacity > 0 ? [with(capacity: capacity)] : [];
         }
+
+        public bool IsReadOnly => _isReadOnly;
 
         public int Count => _entries.Count;
 
@@ -590,6 +593,10 @@ namespace AssetStudio
         public void Set(string key, TypeTreeValue value)
         {
             ArgumentNullException.ThrowIfNull(key);
+            if (_isReadOnly)
+            {
+                throw new NotSupportedException("Cannot modify a read-only TypeTreeObject.");
+            }
 
             if (_index != null)
             {
@@ -635,6 +642,43 @@ namespace AssetStudio
         public void Add(KeyValuePair<string, TypeTreeValue> entry) => Set(entry.Key, entry.Value);
 
         public void Add(string key, TypeTreeValue value) => Set(key, value);
+
+        internal TypeTreeObject Freeze()
+        {
+            if (_isReadOnly)
+            {
+                return this;
+            }
+            _isReadOnly = true;
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                FreezeNestedValue(_entries[i].Value);
+            }
+            return this;
+        }
+
+        private static void FreezeNestedValue(TypeTreeValue value)
+        {
+            if (value.TryGetValue(out TypeTreeObject? nestedObj))
+            {
+                nestedObj.Freeze();
+            }
+            else if (value.TryGetValue(out List<TypeTreeValue>? list))
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    FreezeNestedValue(list[i]);
+                }
+            }
+            else if (value.TryGetValue(out List<KeyValuePair<TypeTreeValue, TypeTreeValue>>? pairs))
+            {
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    FreezeNestedValue(pairs[i].Key);
+                    FreezeNestedValue(pairs[i].Value);
+                }
+            }
+        }
 
         public List<KeyValuePair<string, TypeTreeValue>>.Enumerator GetEnumerator() => _entries.GetEnumerator();
 

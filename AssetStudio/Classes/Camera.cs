@@ -463,10 +463,10 @@ namespace AssetStudio
         private static bool TryReadFloat(IDictionary dict, string key, out float value)
         {
             value = 0f;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToSingle(dict[key]);
+                value = Convert.ToSingle(convertible);
                 return true;
             }
             catch
@@ -478,10 +478,10 @@ namespace AssetStudio
         private static bool TryReadInt(IDictionary dict, string key, out int value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToInt32(dict[key]);
+                value = Convert.ToInt32(convertible);
                 return true;
             }
             catch
@@ -493,10 +493,10 @@ namespace AssetStudio
         private static bool TryReadDisplayIndex(IDictionary dict, string key, out int value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                long raw = Convert.ToInt64(dict[key]);
+                long raw = Convert.ToInt64(convertible);
                 value = raw > int.MaxValue ? int.MaxValue : raw < int.MinValue ? int.MinValue : (int)raw;
                 return true;
             }
@@ -509,10 +509,10 @@ namespace AssetStudio
         private static bool TryReadUInt(IDictionary dict, string key, out uint value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = unchecked((uint)Convert.ToInt64(dict[key]));
+                value = unchecked((uint)Convert.ToInt64(convertible));
                 return true;
             }
             catch
@@ -524,10 +524,10 @@ namespace AssetStudio
         private static bool TryReadByte(IDictionary dict, string key, out byte value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToByte(dict[key]);
+                value = Convert.ToByte(convertible);
                 return true;
             }
             catch
@@ -539,10 +539,10 @@ namespace AssetStudio
         private static bool TryReadBool(IDictionary dict, string key, out bool value)
         {
             value = false;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToBoolean(dict[key]);
+                value = Convert.ToBoolean(convertible);
                 return true;
             }
             catch

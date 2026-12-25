@@ -364,8 +364,8 @@ namespace AssetStudio
                 }
                 if (TryReadInt(dict, "m_LightmapIndex", out int lightmap)) m_LightmapIndex = (ushort)lightmap;
                 if (TryReadInt(dict, "m_LightmapIndexDynamic", out int dynamicMap)) m_LightmapIndexDynamic = (ushort)dynamicMap;
-                if (dict["m_LightmapTilingOffset"] is IDictionary st) m_LightmapTilingOffset = ReadScaleOffset(st);
-                if (dict["m_LightmapTilingOffsetDynamic"] is IDictionary dst) m_LightmapTilingOffsetDynamic = ReadScaleOffset(dst);
+                if (dict.Contains("m_LightmapTilingOffset") && dict["m_LightmapTilingOffset"] is IDictionary st) m_LightmapTilingOffset = ReadScaleOffset(st);
+                if (dict.Contains("m_LightmapTilingOffsetDynamic") && dict["m_LightmapTilingOffsetDynamic"] is IDictionary dst) m_LightmapTilingOffsetDynamic = ReadScaleOffset(dst);
                 if (TryReadInt(dict, "m_GroupingID", out int groupingId)) m_GroupingID = groupingId;
                 if (TryReadUInt(dict, "m_RenderingLayerMask", out uint renderingLayerMask)) m_RenderingLayerMask = renderingLayerMask;
                 if (TryReadBool(dict, "m_AllowAutoConnect", out bool allowAutoConnect)) m_AllowAutoConnect = allowAutoConnect;
@@ -380,8 +380,14 @@ namespace AssetStudio
             }
         }
 
-        private static Vector4 ReadScaleOffset(IDictionary value) => new(
-            Convert.ToSingle(value["x"]), Convert.ToSingle(value["y"]), Convert.ToSingle(value["z"]), Convert.ToSingle(value["w"]));
+        private static Vector4 ReadScaleOffset(IDictionary value)
+        {
+            TryReadFloat(value, "x", out float x);
+            TryReadFloat(value, "y", out float y);
+            TryReadFloat(value, "z", out float z);
+            TryReadFloat(value, "w", out float w);
+            return new Vector4(x, y, z, w);
+        }
 
         private bool IsVersionAtLeast(int major, int minor, int patch = 0)
         {
@@ -416,8 +422,12 @@ namespace AssetStudio
 
             try
             {
-                fileId = Convert.ToInt32(pptrDict["m_FileID"]);
-                pathId = Convert.ToInt64(pptrDict["m_PathID"]);
+                if (pptrDict["m_FileID"] is not IConvertible fileIdConv || pptrDict["m_PathID"] is not IConvertible pathIdConv)
+                {
+                    return false;
+                }
+                fileId = Convert.ToInt32(fileIdConv);
+                pathId = Convert.ToInt64(pathIdConv);
                 return true;
             }
             catch
@@ -429,10 +439,10 @@ namespace AssetStudio
         private static bool TryReadFloat(IDictionary dict, string key, out float value)
         {
             value = 0f;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToSingle(dict[key]);
+                value = Convert.ToSingle(convertible);
                 return true;
             }
             catch
@@ -444,10 +454,10 @@ namespace AssetStudio
         private static bool TryReadInt(IDictionary dict, string key, out int value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToInt32(dict[key]);
+                value = Convert.ToInt32(convertible);
                 return true;
             }
             catch
@@ -459,10 +469,10 @@ namespace AssetStudio
         private static bool TryReadUInt(IDictionary dict, string key, out uint value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToUInt32(dict[key]);
+                value = Convert.ToUInt32(convertible);
                 return true;
             }
             catch
@@ -474,10 +484,10 @@ namespace AssetStudio
         private static bool TryReadByte(IDictionary dict, string key, out byte value)
         {
             value = 0;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToByte(dict[key]);
+                value = Convert.ToByte(convertible);
                 return true;
             }
             catch
@@ -489,10 +499,10 @@ namespace AssetStudio
         private static bool TryReadBool(IDictionary dict, string key, out bool value)
         {
             value = false;
-            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (!dict.Contains(key) || dict[key] is not IConvertible convertible) return false;
             try
             {
-                value = Convert.ToBoolean(dict[key]);
+                value = Convert.ToBoolean(convertible);
                 return true;
             }
             catch

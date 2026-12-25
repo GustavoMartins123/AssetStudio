@@ -44,7 +44,7 @@ internal sealed class DxilIntrinsicDispatcher
                 $"Unsupported DXIL call target '{callee}'.");
         }
 
-        int dxOp = _ctx.GetConstantInt32(inst.OperandValueIds[0]);
+        int dxOp = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 0));
         var retTy = _ctx.Module.GetType(inst.TypeId);
 
         switch (dxOp)
@@ -99,7 +99,7 @@ internal sealed class DxilIntrinsicDispatcher
             // Resource dimension query (72)
             case 72:
             {
-                int handleId = inst.OperandValueIds[1];
+                int handleId = _ctx.RequireOperand(inst, 1);
                 if (!_ctx.Handles.TryGetValue(handleId, out var h))
                 {
                     throw SpirVTranslationDiagnostics.InvalidBytecode(
@@ -125,21 +125,21 @@ internal sealed class DxilIntrinsicDispatcher
                 _stageIo.EmitDiscard(inst);
                 return null;
             case 83:
-                return _textureOps.EmitDeriv(SpirVOp.DPdxCoarse, inst.OperandValueIds[1]);
+                return _textureOps.EmitDeriv(SpirVOp.DPdxCoarse, _ctx.RequireOperand(inst, 1));
             case 84:
-                return _textureOps.EmitDeriv(SpirVOp.DPdyCoarse, inst.OperandValueIds[1]);
+                return _textureOps.EmitDeriv(SpirVOp.DPdyCoarse, _ctx.RequireOperand(inst, 1));
             case 85:
-                return _textureOps.EmitDeriv(SpirVOp.DPdxFine, inst.OperandValueIds[1]);
+                return _textureOps.EmitDeriv(SpirVOp.DPdxFine, _ctx.RequireOperand(inst, 1));
             case 86:
-                return _textureOps.EmitDeriv(SpirVOp.DPdyFine, inst.OperandValueIds[1]);
+                return _textureOps.EmitDeriv(SpirVOp.DPdyFine, _ctx.RequireOperand(inst, 1));
 
             // Compute thread/group IDs (93..96)
             case 93:
-                return _computeOps.EmitComputeBuiltInVec3(_ctx.CsGlobalIdVar, inst.OperandValueIds[1]);
+                return _computeOps.EmitComputeBuiltInVec3(_ctx.CsGlobalIdVar, _ctx.RequireOperand(inst, 1));
             case 94:
-                return _computeOps.EmitComputeBuiltInVec3(_ctx.CsWorkgroupIdVar, inst.OperandValueIds[1]);
+                return _computeOps.EmitComputeBuiltInVec3(_ctx.CsWorkgroupIdVar, _ctx.RequireOperand(inst, 1));
             case 95:
-                return _computeOps.EmitComputeBuiltInVec3(_ctx.CsLocalIdVar, inst.OperandValueIds[1]);
+                return _computeOps.EmitComputeBuiltInVec3(_ctx.CsLocalIdVar, _ctx.RequireOperand(inst, 1));
             case 96:
                 return _computeOps.EmitComputeLocalIndex();
 

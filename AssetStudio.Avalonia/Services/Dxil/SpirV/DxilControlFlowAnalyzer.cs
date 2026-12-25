@@ -30,6 +30,10 @@ internal sealed class DxilControlFlowAnalyzer
     internal StructuredCfgPlan? TryBuildStructuredCfgPlan()
     {
         int n = _ctx.Entry.BasicBlocks.Count;
+        if (n <= 0)
+        {
+            return null;
+        }
         int vExit = n;
         var succs = new List<int>[n];
         var terminators = new LlvmInstruction?[n];
@@ -48,6 +52,7 @@ internal sealed class DxilControlFlowAnalyzer
                     terminators[b] = inst;
                     if (inst.InstKind == LlvmInstKind.Br)
                     {
+                        if (inst.TargetBlocks.Length < (inst.IsConditional ? 2 : 1)) return null;
                         foreach (int t in inst.TargetBlocks)
                         {
                             if ((uint)t >= (uint)n) return null;
@@ -330,6 +335,7 @@ internal sealed class DxilControlFlowAnalyzer
 
         if (!term.IsConditional)
         {
+            if (term.TargetBlocks.Length < 1) return false;
             int target = term.TargetBlocks[0];
             if (target == activeLoopHeader || target == activeLoopExitBb || target == stopBb)
             {
@@ -340,6 +346,7 @@ internal sealed class DxilControlFlowAnalyzer
             return true;
         }
 
+        if (term.TargetBlocks.Length < 2) return false;
         int t = term.TargetBlocks[0];
         int f = term.TargetBlocks[1];
         int mergeBb = plan.ImmediatePostDom[curBb];

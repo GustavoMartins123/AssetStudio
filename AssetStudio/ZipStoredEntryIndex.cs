@@ -69,17 +69,14 @@ namespace AssetStudio
                 return false;
             }
 
-            long offset;
-            try
-            {
-                offset = checked(entry.LocalHeaderOffset + 30
-                    + BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(26, 2))
-                    + BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(28, 2)));
-            }
-            catch (OverflowException)
+            long headerBytes = 30L
+                + BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(26, 2))
+                + BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(28, 2));
+            if (entry.LocalHeaderOffset < 0 || entry.LocalHeaderOffset > long.MaxValue - headerBytes)
             {
                 return false;
             }
+            long offset = entry.LocalHeaderOffset + headerBytes;
 
             if (offset < 0 || entry.Size < 0 || entry.Size > _source.Length - offset)
             {

@@ -216,14 +216,14 @@ namespace AssetStudio
         private static bool TryConvertSingle(object? raw, out float value)
         {
             value = 0f;
-            if (raw == null)
+            if (raw is not IConvertible convertible)
             {
                 return false;
             }
 
             try
             {
-                value = Convert.ToSingle(raw, CultureInfo.InvariantCulture);
+                value = Convert.ToSingle(convertible, CultureInfo.InvariantCulture);
                 return true;
             }
             catch

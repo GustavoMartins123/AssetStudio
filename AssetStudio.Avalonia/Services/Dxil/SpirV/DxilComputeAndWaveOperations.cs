@@ -42,8 +42,8 @@ internal sealed class DxilComputeAndWaveOperations
 
     internal SpvVal EmitAtomicRmw(LlvmInstruction inst)
     {
-        uint ptr = _bufferOps.ResolvePointerOperand(inst.OperandValueIds[0], out _);
-        uint val = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
+        uint ptr = _bufferOps.ResolvePointerOperand(_ctx.RequireOperand(inst, 0), out _);
+        uint val = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
         uint scope = _ctx.ConstU32(SpirVScope.Workgroup);
         uint sem = _ctx.CUint0;
         uint spvOp = inst.SubOpcode switch
@@ -68,9 +68,9 @@ internal sealed class DxilComputeAndWaveOperations
 
     internal SpvVal EmitCmpXchg(LlvmInstruction inst)
     {
-        uint ptr = _bufferOps.ResolvePointerOperand(inst.OperandValueIds[0], out _);
-        uint cmp = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
-        uint newVal = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
+        uint ptr = _bufferOps.ResolvePointerOperand(_ctx.RequireOperand(inst, 0), out _);
+        uint cmp = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
+        uint newVal = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint);
         uint oldVal = _ctx.AllocId();
         SpirVModuleBuilder.Emit(
             _ctx.FuncBody,
@@ -95,7 +95,7 @@ internal sealed class DxilComputeAndWaveOperations
     internal SpvVal EmitAtomicBinOp(LlvmInstruction inst)
     {
         _resources.ResolveSsboHandle(
-            inst.OperandValueIds[1],
+            _ctx.RequireOperand(inst, 1),
             requireWritable: true,
             defaultKind: DxilResourceKind.StructuredBuffer,
             out uint ssboVarId,
@@ -106,9 +106,9 @@ internal sealed class DxilComputeAndWaveOperations
             out var bufKind,
             out uint strideBytes);
 
-        int atomicOp = _ctx.GetConstantInt32(inst.OperandValueIds[2]);
-        uint wordIdx = _bufferOps.ComputeBufferWordIndex(bufKind, strideBytes, inst.OperandValueIds[3], inst.OperandValueIds[4]);
-        uint val = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[6]), SpvScalarKind.Uint);
+        int atomicOp = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 2));
+        uint wordIdx = _bufferOps.ComputeBufferWordIndex(bufKind, strideBytes, _ctx.RequireOperand(inst, 3), _ctx.RequireOperand(inst, 4));
+        uint val = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 6)), SpvScalarKind.Uint);
 
         uint ptr = _resources.EmitSsboWordPointer(ssboVarId, isDynArr, descIdx, isNonUniform, wordIdx);
         uint spvOp = atomicOp switch
@@ -133,7 +133,7 @@ internal sealed class DxilComputeAndWaveOperations
     internal SpvVal EmitAtomicCompareExchange(LlvmInstruction inst)
     {
         _resources.ResolveSsboHandle(
-            inst.OperandValueIds[1],
+            _ctx.RequireOperand(inst, 1),
             requireWritable: true,
             defaultKind: DxilResourceKind.StructuredBuffer,
             out uint ssboVarId,
@@ -144,9 +144,9 @@ internal sealed class DxilComputeAndWaveOperations
             out var bufKind,
             out uint strideBytes);
 
-        uint wordIdx = _bufferOps.ComputeBufferWordIndex(bufKind, strideBytes, inst.OperandValueIds[2], inst.OperandValueIds[3]);
-        uint cmpVal = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[5]), SpvScalarKind.Uint);
-        uint newVal = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[6]), SpvScalarKind.Uint);
+        uint wordIdx = _bufferOps.ComputeBufferWordIndex(bufKind, strideBytes, _ctx.RequireOperand(inst, 2), _ctx.RequireOperand(inst, 3));
+        uint cmpVal = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 5)), SpvScalarKind.Uint);
+        uint newVal = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 6)), SpvScalarKind.Uint);
         uint ptr = _resources.EmitSsboWordPointer(ssboVarId, isDynArr, descIdx, isNonUniform, wordIdx);
         uint res = _ctx.AllocId();
         SpirVModuleBuilder.Emit(
@@ -165,7 +165,7 @@ internal sealed class DxilComputeAndWaveOperations
 
     internal void EmitBarrier(LlvmInstruction inst)
     {
-        int mode = _ctx.GetConstantInt32(inst.OperandValueIds[1]);
+        int mode = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 1));
         bool syncGroup = (mode & 1) != 0;
         uint memSem = SpirVMemorySemantics.AcquireRelease;
         if ((mode & 2) != 0 || (mode & 4) != 0)
@@ -236,28 +236,28 @@ internal sealed class DxilComputeAndWaveOperations
             }
             case 113: // WaveAnyTrue -> OpGroupNonUniformAny (335)
             {
-                uint pred = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Bool);
+                uint pred = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Bool);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.GroupNonUniformAny, _ctx.TBool, r, _ctx.ConstU32(SpirVScope.Subgroup), pred);
                 return new SpvVal(r, SpvScalarKind.Bool, 1);
             }
             case 114: // WaveAllTrue -> OpGroupNonUniformAll (334)
             {
-                uint pred = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Bool);
+                uint pred = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Bool);
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.GroupNonUniformAll, _ctx.TBool, r, _ctx.ConstU32(SpirVScope.Subgroup), pred);
                 return new SpvVal(r, SpvScalarKind.Bool, 1);
             }
             case 115: // WaveActiveAllEqual -> OpGroupNonUniformAllEqual (336)
             {
-                var val = _ctx.EvalValue(inst.OperandValueIds[1]);
+                var val = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.GroupNonUniformAllEqual, _ctx.TBool, r, _ctx.ConstU32(SpirVScope.Subgroup), val.Id);
                 return new SpvVal(r, SpvScalarKind.Bool, 1);
             }
             case 116: // WaveActiveBallot -> OpGroupNonUniformBallot (339)
             {
-                uint pred = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Bool);
+                uint pred = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Bool);
                 uint vec = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.GroupNonUniformBallot, _ctx.TUvec4, vec, _ctx.ConstU32(SpirVScope.Subgroup), pred);
                 var fields = new SpvVal[4];
@@ -269,8 +269,8 @@ internal sealed class DxilComputeAndWaveOperations
             }
             case 117: // WaveReadLaneAt -> OpGroupNonUniformShuffle (345)
             {
-                var val = _ctx.EvalValue(inst.OperandValueIds[1]);
-                uint lane = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
+                var val = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
+                uint lane = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint);
                 uint spvTy = val.ScalarKind == SpvScalarKind.Float ? _ctx.TFloat : val.ScalarKind == SpvScalarKind.Bool ? _ctx.TBool : _ctx.TUint;
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.GroupNonUniformShuffle, spvTy, r, _ctx.ConstU32(SpirVScope.Subgroup), val.Id, lane);
@@ -278,7 +278,7 @@ internal sealed class DxilComputeAndWaveOperations
             }
             case 118: // WaveReadLaneFirst -> OpGroupNonUniformBroadcastFirst (338)
             {
-                var val = _ctx.EvalValue(inst.OperandValueIds[1]);
+                var val = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
                 uint spvTy = val.ScalarKind == SpvScalarKind.Float ? _ctx.TFloat : val.ScalarKind == SpvScalarKind.Bool ? _ctx.TBool : _ctx.TUint;
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.GroupNonUniformBroadcastFirst, spvTy, r, _ctx.ConstU32(SpirVScope.Subgroup), val.Id);
@@ -292,8 +292,8 @@ internal sealed class DxilComputeAndWaveOperations
                 return EmitSubgroupArithmeticOp(inst, SpirVGroupOperation.ExclusiveScan);
             case 122: // QuadReadLaneAt -> OpGroupNonUniformQuadBroadcast (365)
             {
-                var val = _ctx.EvalValue(inst.OperandValueIds[1]);
-                uint lane = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
+                var val = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
+                uint lane = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint);
                 uint spvTy = val.ScalarKind == SpvScalarKind.Float ? _ctx.TFloat : val.ScalarKind == SpvScalarKind.Bool ? _ctx.TBool : _ctx.TUint;
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.GroupNonUniformQuadBroadcast, spvTy, r, _ctx.ConstU32(SpirVScope.Subgroup), val.Id, lane);
@@ -301,8 +301,8 @@ internal sealed class DxilComputeAndWaveOperations
             }
             case 123: // QuadOp(value, op) -> OpGroupNonUniformQuadSwap (366)
             {
-                var val = _ctx.EvalValue(inst.OperandValueIds[1]);
-                uint dir = _ctx.ConstU32((uint)Math.Clamp(_ctx.GetConstantInt32(inst.OperandValueIds[2]), 0, 2));
+                var val = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
+                uint dir = _ctx.ConstU32((uint)Math.Clamp(_ctx.GetConstantInt32(_ctx.RequireOperand(inst, 2)), 0, 2));
                 uint spvTy = val.ScalarKind == SpvScalarKind.Float ? _ctx.TFloat : val.ScalarKind == SpvScalarKind.Bool ? _ctx.TBool : _ctx.TUint;
                 uint r = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.GroupNonUniformQuadSwap, spvTy, r, _ctx.ConstU32(SpirVScope.Subgroup), val.Id, dir);
@@ -315,9 +315,9 @@ internal sealed class DxilComputeAndWaveOperations
 
     private SpvVal EmitSubgroupArithmeticOp(LlvmInstruction inst, uint groupOp)
     {
-        var val = _ctx.EvalValue(inst.OperandValueIds[1]);
-        int opKind = _ctx.GetConstantInt32(inst.OperandValueIds[2]); // 0=Sum, 1=Product, 2=Min, 3=Max
-        int sop = _ctx.GetConstantInt32(inst.OperandValueIds[3]); // 0=Signed, 1=Unsigned
+        var val = _ctx.EvalValue(_ctx.RequireOperand(inst, 1));
+        int opKind = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 2)); // 0=Sum, 1=Product, 2=Min, 3=Max
+        int sop = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 3)); // 0=Signed, 1=Unsigned
         uint scope = _ctx.ConstU32(SpirVScope.Subgroup);
 
         if (val.ScalarKind == SpvScalarKind.Float)
@@ -362,8 +362,8 @@ internal sealed class DxilComputeAndWaveOperations
 
     private SpvVal EmitSubgroupBitOp(LlvmInstruction inst)
     {
-        uint uVal = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
-        int opKind = _ctx.GetConstantInt32(inst.OperandValueIds[2]); // 0=And, 1=Or, 2=Xor
+        uint uVal = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 1)), SpvScalarKind.Uint);
+        int opKind = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 2)); // 0=And, 1=Or, 2=Xor
         uint opcode = opKind switch
         {
             0 => SpirVOp.GroupNonUniformBitwiseAnd,

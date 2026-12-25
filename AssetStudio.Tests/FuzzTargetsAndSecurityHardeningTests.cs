@@ -2,6 +2,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -1265,6 +1266,404 @@ public sealed class FuzzTargetsAndSecurityHardeningTests
         }
 
         return raw;
+    }
+
+    [Fact]
+    public void SerializedFile_ObjectByteStartOverflow_ThrowsInvalidDataException()
+    {
+        byte[] sfBytes = BuildFormat22SerializedFile(rawByteStart: long.MaxValue - 4, objectPayload: new byte[16], classId: 49);
+        using var ms = new MemoryStream(sfBytes, writable: false);
+        using var reader = new FileReader("overflow.assets", ms);
+        reader.Position = 0;
+        using var manager = new AssetsManager { LazyLoading = true };
+
+        Assert.Throws<InvalidDataException>(() => new SerializedFile(reader, manager));
+    }
+
+    [Fact]
+    public void ObjectReader_BoundedStreamAndSeekOverflow_DoNotThrowOverflowException()
+    {
+        byte[] sfBytes = BuildFormat22SerializedFile(rawByteStart: 0, objectPayload: new byte[16], classId: 49);
+        using var ms = new MemoryStream(sfBytes, writable: false);
+        using var reader = new FileReader("bounded.assets", ms);
+        reader.Position = 0;
+        using var manager = new AssetsManager { LazyLoading = true };
+        var sf = new SerializedFile(reader, manager);
+
+        var overflowingInfo = new ObjectInfo
+        {
+            m_PathID = 99,
+            byteStart = long.MaxValue - 4,
+            byteSize = 16,
+            classID = 49
+        };
+        var overflowReader = new ObjectReader(sf.reader, sf, overflowingInfo);
+        Assert.Throws<InvalidDataException>(() => overflowReader.CreateBoundedStream());
+        Assert.Throws<InvalidDataException>(() => overflowReader.ReadIncremental(stackalloc byte[4]));
+
+        var validReader = new ObjectReader(sf.reader, sf, sf.m_Objects[0]);
+        using var bounded = validReader.CreateBoundedStream();
+        Assert.Equal(4, bounded.Seek(4, SeekOrigin.Begin));
+        Assert.Throws<IOException>(() => bounded.Seek(long.MaxValue, SeekOrigin.Current));
+        Assert.Throws<IOException>(() => bounded.Seek(long.MaxValue, SeekOrigin.End));
+        Assert.Throws<ArgumentOutOfRangeException>(() => bounded.Seek(long.MinValue, SeekOrigin.End));
+    }
+
+    [Fact]
+    public void TypeTree_ZeroByteStructArray_ReusesSharedShapeAndEnforcesDumpBudget()
+    {
+        var tree = new TypeTree
+        {
+            m_Nodes =
+            [
+                new("Root", "Base", 0, false),
+                new("vector", "m_Items", 1, false),
+                new("Array", "Array", 2, false),
+                new("int", "size", 3, false) { m_ByteSize = 4 },
+                new("EmptyStruct", "data", 3, false) { m_ByteSize = 0 },
+                new("EmptyChild", "a", 4, false) { m_ByteSize = 0 },
+                new("EmptyChild", "b", 4, false) { m_ByteSize = 0 },
+                new("int", "m_Tail", 1, false) { m_ByteSize = 4 }
+            ]
+        };
+        var payload = new byte[8];
+        BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(0, 4), 1024);
+        BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(4, 4), 42);
+        byte[] sfBytes = BuildFormat22SerializedFile(rawByteStart: 0, objectPayload: payload, classId: 114);
+        using var ms = new MemoryStream(sfBytes, writable: false);
+        using var reader = new FileReader("zerobyte.assets", ms);
+        reader.Position = 0;
+        using var manager = new AssetsManager { LazyLoading = true };
+        var sf = new SerializedFile(reader, manager);
+        var objReader = new ObjectReader(sf.reader, sf, sf.m_Objects[0]);
+
+        var read = TypeTreeHelper.ReadType(tree, objReader);
+        var list = Assert.IsType<List<object>>(read["m_Items"]);
+        Assert.Equal(1024, list.Count);
+        Assert.Same(list[0], list[1023]);
+        Assert.Equal(42, read["m_Tail"]);
+        Assert.True(Assert.IsType<OrderedDictionary>(list[0]).IsReadOnly);
+
+        objReader.Reset();
+        var typed = TypeTreeHelper.ReadTypeTyped(tree, objReader);
+        Assert.Equal(2, typed.Count);
+        Assert.True(typed["m_Items"].TryGetValue(out List<TypeTreeValue>? typedList));
+        Assert.Equal(1024, typedList.Count);
+        Assert.True(typedList[0].TryGetValue(out TypeTreeObject? frozenObj));
+        Assert.True(frozenObj.IsReadOnly);
+        Assert.Throws<NotSupportedException>(() => frozenObj["x"] = new TypeTreeValue(1));
+
+        var nestedTree = new TypeTree
+        {
+            m_Nodes =
+            [
+                new("Root", "Base", 0, false),
+                new("vector", "m_Outer", 1, false),
+                new("Array", "Array", 2, false),
+                new("int", "size", 3, false) { m_ByteSize = 4 },
+                new("Outer", "data", 3, false) { m_ByteSize = -1 },
+                new("vector", "m_Inner", 4, false),
+                new("Array", "Array", 5, false),
+                new("int", "size", 6, false) { m_ByteSize = 4 },
+                new("EmptyStruct", "data", 6, false) { m_ByteSize = 0 }
+            ]
+        };
+        var nestedPayload = new byte[4 + 1024 * 4];
+        BinaryPrimitives.WriteInt32LittleEndian(nestedPayload.AsSpan(0, 4), 1024);
+        for (int i = 0; i < 1024; i++)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(nestedPayload.AsSpan(4 + i * 4, 4), 1024);
+        }
+        byte[] nestedSf = BuildFormat22SerializedFile(rawByteStart: 0, objectPayload: nestedPayload, classId: 114);
+        using var nestedMs = new MemoryStream(nestedSf, writable: false);
+        using var nestedReader = new FileReader("nested-zerobyte.assets", nestedMs);
+        nestedReader.Position = 0;
+        var sfNested = new SerializedFile(nestedReader, manager);
+        var nestedObjReader = new ObjectReader(sfNested.reader, sfNested, sfNested.m_Objects[0]);
+        Assert.Throws<InvalidDataException>(() => TypeTreeHelper.ReadTypeString(nestedTree, nestedObjReader));
+
+        nestedObjReader.Reset();
+        var nestedRead = TypeTreeHelper.ReadType(nestedTree, nestedObjReader);
+        var nestedOuter = Assert.IsType<List<object>>(nestedRead["m_Outer"]);
+        Assert.Equal(1024, nestedOuter.Count);
+        var secondInner = Assert.IsType<OrderedDictionary>(nestedOuter[1])["m_Inner"];
+        Assert.Equal(1024, Assert.IsType<TypeTreeZeroByteCollection>(secondInner).Count);
+
+        nestedObjReader.Reset();
+        var nestedTyped = TypeTreeHelper.ReadTypeTyped(nestedTree, nestedObjReader);
+        Assert.True(nestedTyped["m_Outer"].TryGetValue(out List<TypeTreeValue>? typedOuter));
+        Assert.True(typedOuter[1].TryGetValue(out TypeTreeObject? typedSecondObj));
+        var typedSecondInner = typedSecondObj["m_Inner"];
+        Assert.Equal(TypeTreeValueKind.ZeroByteCollection, typedSecondInner.Kind);
+        Assert.True(typedSecondInner.TryGetValue(out TypeTreeZeroByteCollection? typedZeroCol));
+        Assert.Equal(1024, typedZeroCol.Count);
+
+        var mapTree = new TypeTree
+        {
+            m_Nodes =
+            [
+                new("Root", "Base", 0, false),
+                new("map", "m_Map", 1, false),
+                new("Array", "Array", 2, false),
+                new("int", "size", 3, false) { m_ByteSize = 4 },
+                new("pair", "data", 3, false) { m_ByteSize = 8 },
+                new("int", "first", 4, false) { m_ByteSize = 4 },
+                new("int", "second", 4, false) { m_ByteSize = 4 }
+            ]
+        };
+        var mapPayload = new byte[12];
+        BinaryPrimitives.WriteInt32LittleEndian(mapPayload.AsSpan(0, 4), 1);
+        BinaryPrimitives.WriteInt32LittleEndian(mapPayload.AsSpan(4, 4), 7);
+        BinaryPrimitives.WriteInt32LittleEndian(mapPayload.AsSpan(8, 4), 9);
+        byte[] mapSf = BuildFormat22SerializedFile(rawByteStart: 0, objectPayload: mapPayload, classId: 114);
+        using var mapMs = new MemoryStream(mapSf, writable: false);
+        using var mapReader = new FileReader("map-dump.assets", mapMs);
+        mapReader.Position = 0;
+        var sfMap = new SerializedFile(mapReader, manager);
+        var mapObjReader = new ObjectReader(sfMap.reader, sfMap, sfMap.m_Objects[0]);
+        string mapDump = TypeTreeHelper.ReadTypeString(mapTree, mapObjReader);
+        Assert.Contains("pair data\r\n", mapDump, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BundleFile_TryBuildBlockOffsets_ReturnsFalseOnOffsetOverflow()
+    {
+        var blocks = new[]
+        {
+            new BundleFile.StorageBlock
+            {
+                compressedOffset = long.MaxValue - 2,
+                compressedSize = 10,
+                uncompressedSize = 10,
+                flags = 0
+            }
+        };
+
+        bool ok = BundleFile.TryBuildBlockOffsets(
+            blocks,
+            out _,
+            out _,
+            out _,
+            out _,
+            allowUncompressedBlocksOver2GiB: false,
+            allowLazyLzmaBlocks: false);
+
+        Assert.False(ok);
+    }
+
+    [Fact]
+    public void Terrain_TypeTreeWithOrderedDictionaryInScaleOffset_DoesNotThrowInvalidCastException()
+    {
+        var payload = new byte[28];
+        payload[12] = 1;
+        var tree = new TypeTree
+        {
+            m_Nodes =
+            [
+                new("Terrain", "Base", 0, false),
+                new("PPtr<GameObject>", "m_GameObject", 1, false),
+                new("int", "m_FileID", 2, false) { m_ByteSize = 4 },
+                new("SInt64", "m_PathID", 2, false) { m_ByteSize = 8 },
+                new("UInt8", "m_Enabled", 1, true) { m_ByteSize = 1 },
+                new("Vector4f", "m_LightmapTilingOffset", 1, false),
+                new("NestedStruct", "x", 2, false) { m_ByteSize = 0 },
+                new("float", "y", 2, false) { m_ByteSize = 4 },
+                new("float", "z", 2, false) { m_ByteSize = 4 },
+                new("float", "w", 2, false) { m_ByteSize = 4 }
+            ]
+        };
+
+        byte[] sfBytes = BuildFormat22SerializedFile(rawByteStart: 0, objectPayload: payload, classId: (int)ClassIDType.Terrain);
+        using var ms = new MemoryStream(sfBytes, writable: false);
+        using var reader = new FileReader("terrain-dict.assets", ms);
+        reader.Position = 0;
+        using var manager = new AssetsManager { LazyLoading = true };
+        var sf = new SerializedFile(reader, manager);
+        sf.m_Types[0].m_Type = tree;
+        var objectReader = new ObjectReader(sf.reader, sf, sf.m_Objects[0]);
+
+        var terrain = new Terrain(objectReader);
+        Assert.Equal(0f, terrain.m_LightmapTilingOffset.X);
+
+        var dict = new OrderedDictionary { ["x"] = new OrderedDictionary() };
+        Assert.False(TypeTreeHelper.TryExtractSingle(dict, "x", out _));
+        Assert.False(TypeTreeHelper.TryExtractInt32(dict, "x", out _));
+        Assert.False(TypeTreeHelper.TryExtractBoolean(dict, "x", out _));
+    }
+
+    [Fact]
+    public void DxilContainerParser_UintWrapInPsv0AndRdef_ThrowsControlledOrSkips()
+    {
+        byte[] psvPayload = new byte[28];
+        BinaryPrimitives.WriteUInt32LittleEndian(psvPayload.AsSpan(0, 4), 0xFFFFFFFDu);
+        byte[] psvContainer = BuildDxilContainerWithExtraChunk("PSV0"u8, psvPayload);
+        Assert.Throws<InvalidDataException>(() => DxilContainerParser.Parse(psvContainer));
+
+        byte[] rdefPayload = new byte[80];
+        BinaryPrimitives.WriteUInt32LittleEndian(rdefPayload.AsSpan(0, 4), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(rdefPayload.AsSpan(4, 4), 32u);
+        BinaryPrimitives.WriteUInt32LittleEndian(rdefPayload.AsSpan(36, 4), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(rdefPayload.AsSpan(40, 4), 56u);
+        BinaryPrimitives.WriteUInt32LittleEndian(rdefPayload.AsSpan(56 + 16, 4), 0xFFFFFFF0u);
+        byte[] rdefContainer = BuildDxilContainerWithExtraChunk("RDEF"u8, rdefPayload);
+        var parsed = DxilContainerParser.Parse(rdefContainer);
+        Assert.NotNull(parsed.Rdef);
+    }
+
+    [Fact]
+    public void DxilTranslator_MissingOperandsEmptyBlocksAndRowOverflow_ThrowInvalidDataException()
+    {
+        var voidModule = new LlvmModule();
+        voidModule.Types.Add(new LlvmType { Kind = LlvmTypeKind.Void });
+        voidModule.Types.Add(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+        voidModule.Values.Add(new LlvmConstantInt { Id = 0, Kind = LlvmValueKind.ConstantInt, TypeId = 1, SignedValue = 4 });
+        voidModule.Values.Add(new LlvmValue { Id = 1, Kind = LlvmValueKind.Function, TypeId = 0, Name = "dx.op.loadInput.f32" });
+
+        var header = new DxilProgramHeader(DxilShaderKind.Vertex, 6, 0, 6, 1, 0, 16, 4);
+        var container = new DxilContainer(header, [0x42, 0x43, 0xC0, 0xDE], [], [], [], null, null, null, 0, null);
+        var baseReflection = new DxilReflectionInfo(
+            DxilShaderKind.Vertex, DxbcShaderStage.Vertex, 6, 0, 1, 0, "main", 1, 1, 1, 0,
+            [], [], [], [], [], [], []);
+
+        var emptyBlocksFn = new LlvmFunction { Id = 2, Kind = LlvmValueKind.Function, TypeId = 0, Name = "main" };
+        var emptyBlocksProgram = new DxilProgram(container, voidModule, emptyBlocksFn, baseReflection);
+        Assert.Throws<InvalidDataException>(() => DxilToSpirVTranslator.Translate(emptyBlocksProgram, FullSm66Profile));
+
+        var missingOpFn = new LlvmFunction { Id = 3, Kind = LlvmValueKind.Function, TypeId = 0, Name = "main" };
+        missingOpFn.LocalValues.AddRange(voidModule.Values);
+        var missingOpBlock = new LlvmBasicBlock { Index = 0 };
+        missingOpBlock.Instructions.Add(new LlvmInstruction
+        {
+            Id = 2,
+            Kind = LlvmValueKind.Instruction,
+            InstKind = LlvmInstKind.Call,
+            TypeId = 0,
+            CalleeValueId = 1,
+            OperandValueIds = [0]
+        });
+        missingOpFn.BasicBlocks.Add(missingOpBlock);
+        var missingOpProgram = new DxilProgram(container, voidModule, missingOpFn, baseReflection);
+        Assert.Throws<InvalidDataException>(() => DxilToSpirVTranslator.Translate(missingOpProgram, FullSm66Profile));
+
+        var badBinOpFn = new LlvmFunction { Id = 4, Kind = LlvmValueKind.Function, TypeId = 0, Name = "main" };
+        var badBinOpBlock = new LlvmBasicBlock { Index = 0 };
+        badBinOpBlock.Instructions.Add(new LlvmInstruction
+        {
+            Id = 0,
+            Kind = LlvmValueKind.Instruction,
+            InstKind = LlvmInstKind.BinOp,
+            TypeId = 1,
+            SubOpcode = 0,
+            OperandValueIds = []
+        });
+        badBinOpFn.BasicBlocks.Add(badBinOpBlock);
+        var badBinOpProgram = new DxilProgram(container, voidModule, badBinOpFn, baseReflection);
+        Assert.Throws<InvalidDataException>(() => DxilToSpirVTranslator.Translate(badBinOpProgram, FullSm66Profile));
+
+        var badStoreFn = new LlvmFunction { Id = 6, Kind = LlvmValueKind.Function, TypeId = 0, Name = "main" };
+        var badStoreBlock = new LlvmBasicBlock { Index = 0 };
+        badStoreBlock.Instructions.Add(new LlvmInstruction
+        {
+            Id = 0,
+            Kind = LlvmValueKind.Instruction,
+            InstKind = LlvmInstKind.Store,
+            TypeId = 0,
+            OperandValueIds = [0]
+        });
+        badStoreFn.BasicBlocks.Add(badStoreBlock);
+        var badStoreProgram = new DxilProgram(container, voidModule, badStoreFn, baseReflection);
+        Assert.Throws<InvalidDataException>(() => DxilToSpirVTranslator.Translate(badStoreProgram, FullSm66Profile));
+
+        var overflowSig = new DxilSignatureElement(
+            0, "TEXCOORD", DxilComponentType.F32, DxilSemanticKind.Arbitrary, [0],
+            DxilInterpolationMode.Linear, Rows: 2, Cols: 4, StartRow: int.MaxValue, StartCol: 0);
+        var overflowRefl = baseReflection with { Inputs = [overflowSig] };
+        var singleBlockFn = new LlvmFunction { Id = 5, Kind = LlvmValueKind.Function, TypeId = 0, Name = "main" };
+        singleBlockFn.BasicBlocks.Add(new LlvmBasicBlock { Index = 0 });
+        var overflowSigProgram = new DxilProgram(container, voidModule, singleBlockFn, overflowRefl);
+        Assert.Throws<InvalidDataException>(() => DxilToSpirVTranslator.Translate(overflowSigProgram, FullSm66Profile));
+    }
+
+    private static byte[] BuildFormat22SerializedFile(long rawByteStart, byte[] objectPayload, int classId)
+    {
+        using var meta = new MemoryStream();
+        using (var mw = new BinaryWriter(meta, Encoding.UTF8, leaveOpen: true))
+        {
+            mw.Write(Encoding.ASCII.GetBytes("2022.3.20f1\0"));
+            mw.Write(19);
+            mw.Write((byte)0);
+            mw.Write(1);
+            mw.Write(classId);
+            mw.Write((byte)0);
+            mw.Write((short)-1);
+            if (classId == 114)
+            {
+                mw.Write(new byte[16]);
+            }
+            mw.Write(new byte[16]);
+            mw.Write(1);
+            while ((meta.Position & 3) != 0)
+            {
+                mw.Write((byte)0);
+            }
+            mw.Write(1L);
+            mw.Write(rawByteStart);
+            mw.Write((uint)objectPayload.Length);
+            mw.Write(0);
+            mw.Write(0);
+            mw.Write(0);
+            mw.Write(0);
+            mw.Write((byte)0);
+        }
+
+        byte[] metaBytes = meta.ToArray();
+        long dataOffset = 48L + metaBytes.Length;
+        long totalFileSize = dataOffset + objectPayload.Length;
+        byte[] result = new byte[totalFileSize];
+        var span = result.AsSpan();
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(8, 4), 22u);
+        span[16] = 0;
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice(20, 4), (uint)metaBytes.Length);
+        BinaryPrimitives.WriteInt64BigEndian(span.Slice(24, 8), totalFileSize);
+        BinaryPrimitives.WriteInt64BigEndian(span.Slice(32, 8), dataOffset);
+        BinaryPrimitives.WriteInt64BigEndian(span.Slice(40, 8), 0L);
+        metaBytes.CopyTo(span.Slice(48));
+        objectPayload.CopyTo(span.Slice((int)dataOffset));
+        return result;
+    }
+
+    private static byte[] BuildDxilContainerWithExtraChunk(ReadOnlySpan<byte> extraFourCc, byte[] extraPayload)
+    {
+        byte[] dxilChunk = new byte[28];
+        BinaryPrimitives.WriteUInt32LittleEndian(dxilChunk.AsSpan(0, 4), (1u << 16) | (6u << 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(dxilChunk.AsSpan(4, 4), 7u);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxilChunk.AsSpan(8, 4), 0x4C495844u);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxilChunk.AsSpan(12, 4), 0x0100u);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxilChunk.AsSpan(16, 4), 16u);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxilChunk.AsSpan(20, 4), 4u);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxilChunk.AsSpan(24, 4), 0xDEC04342u);
+
+        int tableEnd = 32 + 2 * 4;
+        int dxilOffset = tableEnd;
+        int extraOffset = dxilOffset + 8 + dxilChunk.Length;
+        int totalSize = extraOffset + 8 + extraPayload.Length;
+
+        byte[] container = new byte[totalSize];
+        var span = container.AsSpan();
+        "DXBC"u8.CopyTo(span.Slice(0, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(24, 4), (uint)totalSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(28, 4), 2u);
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(32, 4), (uint)dxilOffset);
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(36, 4), (uint)extraOffset);
+
+        "DXIL"u8.CopyTo(span.Slice(dxilOffset, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(dxilOffset + 4, 4), (uint)dxilChunk.Length);
+        dxilChunk.CopyTo(span.Slice(dxilOffset + 8));
+
+        extraFourCc.CopyTo(span.Slice(extraOffset, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(extraOffset + 4, 4), (uint)extraPayload.Length);
+        extraPayload.CopyTo(span.Slice(extraOffset + 8));
+        return container;
     }
 
     private static bool TryCreateDirectorySymlink(string linkPath, string targetPath)
