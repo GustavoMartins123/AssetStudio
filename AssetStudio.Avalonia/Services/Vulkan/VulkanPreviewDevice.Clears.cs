@@ -53,7 +53,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _texturesWithPendingClear.Remove(tex);
             if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
             {
-                ClearMsaaDepthTarget(tex, depthVal);
+                ClearMsaaDepthTarget(tex, depthVal, clearStencil);
             }
             else
             {
@@ -226,8 +226,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         var tex = _resources.GetTexture(depthTarget);
         // Defer full-surface depth clears for single-mip depth targets into VK_ATTACHMENT_LOAD_OP_CLEAR on the next render pass.
-        if (tex.Desc.MipLevels == 1 && (tex.Usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0 &&
-            (clearStencil || !tex.Format.HasStencil))
+        if (tex.Desc.MipLevels == 1 && (tex.Usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0)
         {
             if (_inRenderPass)
             {
@@ -239,7 +238,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
             tex.HasPendingDepthClear = true;
             tex.PendingDepthClearValue = value;
-            tex.PendingDepthClearStencil = clearStencil;
+            tex.PendingDepthClearStencil = clearStencil && tex.Format.HasStencil;
             return;
         }
 
@@ -250,7 +249,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
         {
-            ClearMsaaDepthTarget(tex, value);
+            ClearMsaaDepthTarget(tex, value, clearStencil);
             return;
         }
 
@@ -263,7 +262,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             WaitForCompute();
         }
-        uint aspect = clearStencil ? tex.Format.AspectMask : VK_IMAGE_ASPECT_DEPTH_BIT;
+        uint aspect = (clearStencil && tex.Format.HasStencil) ? tex.Format.AspectMask : VK_IMAGE_ASPECT_DEPTH_BIT;
         var clearVal = new VkClearDepthStencilValue { Depth = value, Stencil = 0 };
         var range = new VkImageSubresourceRange
         {
@@ -297,7 +296,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         tex.LastUsedInBatchSeq = _batch.Sequence;
     }
 
-    private void ClearMsaaDepthTarget(VkTextureResource tex, float value)
+    private void ClearMsaaDepthTarget(VkTextureResource tex, float value, bool clearStencil)
     {
         if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
         {
@@ -308,7 +307,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
             tex.Format.VkFormat,
             tex.SampleCountBits,
             clearColorOnLoad: false,
-            clearDepthOnLoad: true));
+            clearDepthOnLoad: true,
+            clearStencilOnLoad: clearStencil && tex.Format.HasStencil));
 
         Span<ulong> views = [tex.AttachmentView];
         ulong fb = _targets.GetOrCreateFramebuffer(rp, views, (uint)tex.Desc.Width, (uint)tex.Desc.Height, tex.ArrayLayers);

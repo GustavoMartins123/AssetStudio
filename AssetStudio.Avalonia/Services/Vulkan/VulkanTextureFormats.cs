@@ -27,7 +27,8 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
     internal ResolvedVkFormat ResolveTextureFormat(
         PreviewTextureFormat format,
         bool srgb = false,
-        ShaderPreviewTextureDimension dimension = ShaderPreviewTextureDimension.Texture2D)
+        ShaderPreviewTextureDimension dimension = ShaderPreviewTextureDimension.Texture2D,
+        bool includeStencil = false)
     {
         if (dimension == ShaderPreviewTextureDimension.Texture3D
             && (PreviewTextureFormatInfo.IsEtc2OrEac(format) || PreviewTextureFormatInfo.IsAstcLdr(format)))
@@ -43,7 +44,13 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         PreviewTextureFormat.R11G11B10Float => new(VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
         PreviewTextureFormat.Rgba8Unorm => new(srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
         PreviewTextureFormat.Rg16Float => new(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
-        PreviewTextureFormat.Depth32Float => new(VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, true, false, false, CpuUploadTransform.None),
+        PreviewTextureFormat.Depth32Float => includeStencil
+            ? (caps.SupportsD32SfloatS8Uint
+                ? new(VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, true, true, false, CpuUploadTransform.None)
+                : caps.SupportsD24UnormS8Uint
+                    ? new(VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, true, true, false, CpuUploadTransform.None)
+                    : new(VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, true, false, false, CpuUploadTransform.None))
+            : new(VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, true, false, false, CpuUploadTransform.None),
         PreviewTextureFormat.R32Float => new(VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
         PreviewTextureFormat.Depth24Stencil8 => caps.SupportsD24UnormS8Uint
             ? new(VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, true, true, false, CpuUploadTransform.None)

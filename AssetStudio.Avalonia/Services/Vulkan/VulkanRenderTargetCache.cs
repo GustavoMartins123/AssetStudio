@@ -12,9 +12,16 @@ internal readonly record struct RenderPassKey(
     uint DepthFormat,
     uint SampleBits,
     bool ClearColorOnLoad,
-    bool ClearDepthOnLoad)
+    bool ClearDepthOnLoad,
+    bool ClearStencilOnLoad = false)
 {
-    public static RenderPassKey Create(ReadOnlySpan<uint> colorFormats, uint depthFormat, uint sampleBits, bool clearColorOnLoad, bool clearDepthOnLoad) => new(
+    public static RenderPassKey Create(
+        ReadOnlySpan<uint> colorFormats,
+        uint depthFormat,
+        uint sampleBits,
+        bool clearColorOnLoad,
+        bool clearDepthOnLoad,
+        bool clearStencilOnLoad = false) => new(
         colorFormats.Length > 0 ? colorFormats[0] : 0u,
         colorFormats.Length > 1 ? colorFormats[1] : 0u,
         colorFormats.Length > 2 ? colorFormats[2] : 0u,
@@ -27,7 +34,8 @@ internal readonly record struct RenderPassKey(
         depthFormat,
         sampleBits,
         clearColorOnLoad,
-        clearDepthOnLoad);
+        clearDepthOnLoad,
+        clearStencilOnLoad);
 
     public uint GetColorFormat(int index) => index switch
     {
@@ -75,7 +83,8 @@ internal readonly record struct TempTexturePoolKey(
     int Height,
     PreviewTextureFormat Format,
     PreviewTextureUsage Usage,
-    int SampleCount);
+    int SampleCount,
+    bool IncludeStencil = false);
 
 /// <summary>Owns render passes, reusable temporary textures and framebuffer references to borrowed attachment views.</summary>
 internal sealed unsafe class VulkanRenderTargetCache(VulkanContext context, VulkanResourceRetirement retirement)
@@ -135,7 +144,8 @@ internal sealed unsafe class VulkanRenderTargetCache(VulkanContext context, Vulk
             texture.Desc.Height,
             texture.Desc.Format,
             texture.Desc.Usage,
-            texture.Desc.SampleCount);
+            texture.Desc.SampleCount,
+            texture.Desc.IncludeStencil);
         if (!_tempTexturePool.TryGetValue(key, out var list))
         {
             list = new List<PooledTempTexture>(2);
@@ -256,7 +266,7 @@ internal sealed unsafe class VulkanRenderTargetCache(VulkanContext context, Vulk
                 Samples = key.SampleBits,
                 LoadOp = key.ClearDepthOnLoad ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                 StoreOp = VK_ATTACHMENT_STORE_OP_STORE,
-                StencilLoadOp = key.ClearDepthOnLoad ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+                StencilLoadOp = key.ClearStencilOnLoad ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                 StencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
                 InitialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                 FinalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL

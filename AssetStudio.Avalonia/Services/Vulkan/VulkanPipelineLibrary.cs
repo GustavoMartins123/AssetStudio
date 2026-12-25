@@ -872,8 +872,6 @@ internal sealed unsafe class VulkanPipelineLibrary(
         builder.AppendUInt32(rasterState.CullMode);
         builder.AppendUInt32(rasterState.FrontFace);
         builder.AppendUInt32(rasterState.DepthBiasEnable);
-        builder.AppendInt32(NormalizeFloatBits(rasterState.DepthBiasConstantFactor));
-        builder.AppendInt32(NormalizeFloatBits(rasterState.DepthBiasSlopeFactor));
 
         builder.AppendUInt32(multisampleState.RasterizationSamples);
         builder.AppendUInt32(multisampleState.AlphaToCoverageEnable);
@@ -913,13 +911,6 @@ internal sealed unsafe class VulkanPipelineLibrary(
         return builder.Finish();
     }
 
-    private static int NormalizeFloatBits(float value)
-    {
-        if (value == 0f) return 0;
-        if (float.IsNaN(value)) return 0x7FC00000;
-        return BitConverter.SingleToInt32Bits(value);
-    }
-
     private static void AppendStencilOpState(ShaderDigestBuilder builder, in VkStencilOpState st)
     {
         builder.AppendUInt32(st.FailOp);
@@ -928,6 +919,5 @@ internal sealed unsafe class VulkanPipelineLibrary(
         builder.AppendUInt32(st.CompareOp);
         builder.AppendUInt32(st.CompareMask);
         builder.AppendUInt32(st.WriteMask);
-        builder.AppendUInt32(st.Reference);
     }
 }

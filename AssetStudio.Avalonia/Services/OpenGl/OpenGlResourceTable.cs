@@ -17,7 +17,8 @@ internal readonly record struct GlTexturePoolKey(
     int ArraySize,
     int Depth,
     int SampleCount,
-    bool Srgb);
+    bool Srgb,
+    bool IncludeStencil);
 
 internal readonly record struct GlPooledTexture(uint GlTexture, uint Target, PreviewTextureDesc Desc, GlTextureFormatInfo Format, long EstimatedBytes);
 
@@ -574,7 +575,8 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
         desc.ArraySize,
         desc.Depth,
         desc.SampleCount,
-        desc.Srgb);
+        desc.Srgb,
+        desc.IncludeStencil);
 
     private void QueueTextureBindlessHandlesLocked(GlTextureResource texture)
     {

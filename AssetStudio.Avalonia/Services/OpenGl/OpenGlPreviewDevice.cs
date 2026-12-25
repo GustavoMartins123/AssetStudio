@@ -1098,13 +1098,20 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
+    private static bool IsDepthStencilTexture(GlTextureResource tex) =>
+        tex.Desc.Format == PreviewTextureFormat.Depth24Stencil8
+        || (tex.Desc.Format == PreviewTextureFormat.Depth32Float && tex.Desc.IncludeStencil);
+
+    private static bool IsDepthTexture(GlTextureResource tex) =>
+        PreviewTextureFormatInfo.IsDepthFormat(tex.Desc.Format);
+
     public void ClearDepth(GpuTextureHandle depthTarget, float value, bool clearStencil = false)
     {
         var tex = _resources.GetTexture(depthTarget);
         ResetWriteMasksForClear();
         var key = FboCacheKey.CreateDepthOnly(tex);
         BindDrawFramebuffer(GetOrCreateDrawFbo(in key));
-        if (clearStencil && tex.Desc.Format == PreviewTextureFormat.Depth24Stencil8)
+        if (clearStencil && IsDepthStencilTexture(tex))
         {
             _gl.ClearBufferfi(GlDispatchTable.GL_DEPTH_STENCIL, 0, value, 0);
         }
@@ -2740,7 +2747,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var dst = _resources.GetTexture(destination);
 
         if (!resolveMultisample && src.Desc.SampleCount == 1 && dst.Desc.SampleCount == 1 &&
-            src.Desc.Format == dst.Desc.Format && src.Desc.Width == dst.Desc.Width && src.Desc.Height == dst.Desc.Height &&
+            src.Desc.Format == dst.Desc.Format && IsDepthStencilTexture(src) == IsDepthStencilTexture(dst) &&
+            src.Desc.Width == dst.Desc.Width && src.Desc.Height == dst.Desc.Height &&
             _caps.SupportsCopyImage && _gl.CopyImageSubData != null)
         {
             _gl.CopyImageSubData(src.GlTexture, src.Target, 0, 0, 0, 0,
@@ -2751,9 +2759,24 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
 
         ResetWriteMasksForClear();
-        bool depth = src.Desc.Format == PreviewTextureFormat.Depth32Float && dst.Desc.Format == src.Desc.Format;
-        uint attachment = depth ? GlDispatchTable.GL_DEPTH_ATTACHMENT : GlDispatchTable.GL_COLOR_ATTACHMENT0;
+        bool srcDepth = IsDepthTexture(src);
+        bool dstDepth = IsDepthTexture(dst);
+        if (srcDepth != dstDepth)
+        {
+            throw new InvalidOperationException($"Cannot blit between depth ({src.Desc.Format}) and color ({dst.Desc.Format}) textures.");
+        }
+        bool depth = srcDepth && dstDepth;
+        bool hasStencil = depth && IsDepthStencilTexture(src) && IsDepthStencilTexture(dst);
+        uint srcAttachment = depth
+            ? (IsDepthStencilTexture(src) ? GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT : GlDispatchTable.GL_DEPTH_ATTACHMENT)
+            : GlDispatchTable.GL_COLOR_ATTACHMENT0;
+        uint dstAttachment = depth
+            ? (IsDepthStencilTexture(dst) ? GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT : GlDispatchTable.GL_DEPTH_ATTACHMENT)
+            : GlDispatchTable.GL_COLOR_ATTACHMENT0;
         uint colorBuffer = depth ? GlDispatchTable.GL_NONE : GlDispatchTable.GL_COLOR_ATTACHMENT0;
+        uint blitMask = depth
+            ? (hasStencil ? GlDispatchTable.GL_DEPTH_BUFFER_BIT | GlDispatchTable.GL_STENCIL_BUFFER_BIT : GlDispatchTable.GL_DEPTH_BUFFER_BIT)
+            : GlDispatchTable.GL_COLOR_BUFFER_BIT;
         BindReadFramebuffer(_blitReadFbo);
         BindDrawFramebuffer(_blitDrawFbo);
         try
@@ -2763,17 +2786,17 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
                 _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
             }
-            Attach2DOrMsaa(_blitReadFbo, GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, src, 0, 0);
-            Attach2DOrMsaa(_blitDrawFbo, GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, dst, 0, 0);
+            Attach2DOrMsaa(_blitReadFbo, GlDispatchTable.GL_READ_FRAMEBUFFER, srcAttachment, src, 0, 0);
+            Attach2DOrMsaa(_blitDrawFbo, GlDispatchTable.GL_DRAW_FRAMEBUFFER, dstAttachment, dst, 0, 0);
             _gl.ReadBuffer(colorBuffer);
             _gl.DrawBuffer(colorBuffer);
             _gl.BlitFramebuffer(0, 0, src.Desc.Width, src.Desc.Height, 0, 0, dst.Desc.Width, dst.Desc.Height,
-                depth ? GlDispatchTable.GL_DEPTH_BUFFER_BIT : GlDispatchTable.GL_COLOR_BUFFER_BIT, GlDispatchTable.GL_NEAREST);
+                blitMask, GlDispatchTable.GL_NEAREST);
         }
         finally
         {
-            _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, 0, 0);
-            _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, 0, 0);
+            _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, srcAttachment, 0, 0);
+            _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, dstAttachment, 0, 0);
             BindReadFramebuffer(0);
             BindDrawFramebuffer(0);
         }
@@ -2788,7 +2811,9 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         int w = Math.Max(1, src.Desc.Width >> sourceMip);
         int h = Math.Max(1, src.Desc.Height >> sourceMip);
 
-        if (_caps.SupportsCopyImage && _gl.CopyImageSubData != null && src.Desc.Format == dst.Desc.Format)
+        if (_caps.SupportsCopyImage && _gl.CopyImageSubData != null
+            && src.Desc.Format == dst.Desc.Format
+            && IsDepthStencilTexture(src) == IsDepthStencilTexture(dst))
         {
             _gl.CopyImageSubData(src.GlTexture, src.Target, sourceMip, 0, 0, sourceSlice,
                 dst.GlTexture, dst.Target, destinationMip, 0, 0, destinationSlice,
@@ -2798,20 +2823,43 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
 
         ResetWriteMasksForClear();
+        bool srcDepth = IsDepthTexture(src);
+        bool dstDepth = IsDepthTexture(dst);
+        if (srcDepth != dstDepth)
+        {
+            throw new InvalidOperationException($"Cannot blit between depth ({src.Desc.Format}) and color ({dst.Desc.Format}) textures.");
+        }
+        bool depth = srcDepth && dstDepth;
+        bool hasStencil = depth && IsDepthStencilTexture(src) && IsDepthStencilTexture(dst);
+        uint srcAttachment = depth
+            ? (IsDepthStencilTexture(src) ? GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT : GlDispatchTable.GL_DEPTH_ATTACHMENT)
+            : GlDispatchTable.GL_COLOR_ATTACHMENT0;
+        uint dstAttachment = depth
+            ? (IsDepthStencilTexture(dst) ? GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT : GlDispatchTable.GL_DEPTH_ATTACHMENT)
+            : GlDispatchTable.GL_COLOR_ATTACHMENT0;
+        uint colorBuffer = depth ? GlDispatchTable.GL_NONE : GlDispatchTable.GL_COLOR_ATTACHMENT0;
+        uint blitMask = depth
+            ? (hasStencil ? GlDispatchTable.GL_DEPTH_BUFFER_BIT | GlDispatchTable.GL_STENCIL_BUFFER_BIT : GlDispatchTable.GL_DEPTH_BUFFER_BIT)
+            : GlDispatchTable.GL_COLOR_BUFFER_BIT;
         BindReadFramebuffer(_blitReadFbo);
         BindDrawFramebuffer(_blitDrawFbo);
         try
         {
-            Attach2DOrMsaa(_blitReadFbo, GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, src, sourceMip, sourceSlice);
-            Attach2DOrMsaa(_blitDrawFbo, GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, dst, destinationMip, destinationSlice);
-            _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
-            _gl.DrawBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
-            _gl.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, GlDispatchTable.GL_COLOR_BUFFER_BIT, GlDispatchTable.GL_NEAREST);
+            if (depth)
+            {
+                _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
+                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
+            }
+            Attach2DOrMsaa(_blitReadFbo, GlDispatchTable.GL_READ_FRAMEBUFFER, srcAttachment, src, sourceMip, sourceSlice);
+            Attach2DOrMsaa(_blitDrawFbo, GlDispatchTable.GL_DRAW_FRAMEBUFFER, dstAttachment, dst, destinationMip, destinationSlice);
+            _gl.ReadBuffer(colorBuffer);
+            _gl.DrawBuffer(colorBuffer);
+            _gl.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, blitMask, GlDispatchTable.GL_NEAREST);
         }
         finally
         {
-            _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
-            _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
+            _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, srcAttachment, 0, 0);
+            _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, dstAttachment, 0, 0);
             BindReadFramebuffer(0);
             BindDrawFramebuffer(0);
         }
@@ -4143,7 +4191,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         public static FboCacheKey CreateDepthOnly(GlTextureResource tex)
         {
             var depth = new FboAttachmentKey(tex.GlTexture, tex.Target, -1, 0,
-                IsDepthStencil: tex.Desc.Format == PreviewTextureFormat.Depth24Stencil8);
+                IsDepthStencil: IsDepthStencilTexture(tex));
             return new FboCacheKey(default, default, default, default, default, default, default, default, depth, colorCount: 0, hasDepth: true);
         }
 
@@ -4205,7 +4253,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         public void SetDepth(GlTextureResource tex)
         {
             _depth = new FboAttachmentKey(tex.GlTexture, tex.Target, -1, 0,
-                IsDepthStencil: tex.Desc.Format == PreviewTextureFormat.Depth24Stencil8);
+                IsDepthStencil: IsDepthStencilTexture(tex));
             _hasDepth = true;
         }
 

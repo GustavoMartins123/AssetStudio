@@ -259,13 +259,14 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
         }
         bool useLoadOpClearDepth = depthTarget != null && depthTarget.HasPendingDepthClear;
+        bool useLoadOpClearStencil = useLoadOpClearDepth && depthTarget!.PendingDepthClearStencil && depthTarget.Format.HasStencil;
 
         // Compile graphics pipeline against the base LOAD_OP_LOAD render pass (compatible with LOAD_OP_CLEAR per Vulkan spec!)
         // so LOAD_OP_CLEAR never forces duplicate graphics pipeline compilations.
-        var baseRpKey = RenderPassKey.Create(colorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: false, clearDepthOnLoad: false);
+        var baseRpKey = RenderPassKey.Create(colorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: false, clearDepthOnLoad: false, clearStencilOnLoad: false);
         ulong baseRenderPass = _targets.GetOrCreateRenderPass(baseRpKey);
         var rpKey = (useLoadOpClearColor || useLoadOpClearDepth)
-            ? RenderPassKey.Create(colorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: useLoadOpClearColor, clearDepthOnLoad: useLoadOpClearDepth)
+            ? RenderPassKey.Create(colorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: useLoadOpClearColor, clearDepthOnLoad: useLoadOpClearDepth, clearStencilOnLoad: useLoadOpClearStencil)
             : baseRpKey;
         ulong renderPass = (useLoadOpClearColor || useLoadOpClearDepth)
             ? _targets.GetOrCreateRenderPass(rpKey)
@@ -289,20 +290,32 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         // DXBC produces Direct3D clip coordinates. Vulkan 1.1 negative height
         // preserves the viewport rectangle while applying the D3D Y convention.
+        int targetW = (int)Math.Max(1u, fbWidth);
+        int targetH = (int)Math.Max(1u, fbHeight);
+        int rawX = _activeRenderPass.ViewportX;
+        int rawY = _activeRenderPass.ViewportY;
+        int rawW = Math.Max(0, _activeRenderPass.ViewportWidth);
+        int rawH = Math.Max(0, _activeRenderPass.ViewportHeight);
+        int vpX0 = Math.Clamp(rawX, 0, targetW - 1);
+        int vpY0 = Math.Clamp(rawY, 0, targetH - 1);
+        int vpX1 = (int)Math.Clamp((long)rawX + rawW, vpX0 + 1L, targetW);
+        int vpY1 = (int)Math.Clamp((long)rawY + rawH, vpY0 + 1L, targetH);
+        int vpW = vpX1 - vpX0;
+        int vpH = vpY1 - vpY0;
         bool d3dViewport = pipeline.Stages[0].FromDxbc;
         var viewport = new VkViewport
         {
-            X = _activeRenderPass.ViewportX,
-            Y = _activeRenderPass.ViewportY + (d3dViewport ? _activeRenderPass.ViewportHeight : 0),
-            Width = _activeRenderPass.ViewportWidth,
-            Height = d3dViewport ? -_activeRenderPass.ViewportHeight : _activeRenderPass.ViewportHeight,
+            X = vpX0,
+            Y = d3dViewport ? vpY0 + vpH : vpY0,
+            Width = vpW,
+            Height = d3dViewport ? -vpH : vpH,
             MinDepth = 0f,
             MaxDepth = 1f
         };
         var scissor = new VkRect2D
         {
-            Offset = new VkOffset2D { X = Math.Max(0, _activeRenderPass.ViewportX), Y = Math.Max(0, _activeRenderPass.ViewportY) },
-            Extent = new VkExtent2D { Width = (uint)Math.Max(1, _activeRenderPass.ViewportWidth), Height = (uint)Math.Max(1, _activeRenderPass.ViewportHeight) }
+            Offset = new VkOffset2D { X = vpX0, Y = vpY0 },
+            Extent = new VkExtent2D { Width = (uint)vpW, Height = (uint)vpH }
         };
 
         void StampDrawResourcesInActiveBatch()

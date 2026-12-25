@@ -12,6 +12,8 @@ internal sealed unsafe class OpenGlTextureUploader(
 {
     private const uint GL_CLAMP_TO_BORDER = 0x812D;
     private const uint GL_TEXTURE_BORDER_COLOR = 0x1004;
+    private const uint GL_DEPTH32F_STENCIL8 = 0x8CAD;
+    private const uint GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD;
 
     internal bool CanUploadLayerArray(ShaderPreviewTexture map)
     {
@@ -114,7 +116,7 @@ internal sealed unsafe class OpenGlTextureUploader(
                 $"TextureCubeArray requires ArraySize >= 6 and divisible by 6 (got {desc.ArraySize}).");
         }
 
-        GlTextureFormatInfo fmt = ResolveTextureFormat(desc.Format, desc.Srgb, out bool needsCpuDecode, desc.Dimension);
+        GlTextureFormatInfo fmt = ResolveTextureFormat(desc.Format, desc.Srgb, out bool needsCpuDecode, desc.Dimension, desc.IncludeStencil);
         uint target = ResolveTextureTarget(desc);
         bool generateMips = desc.GenerateMips
             && target == GlDispatchTable.GL_TEXTURE_2D
@@ -564,7 +566,8 @@ internal sealed unsafe class OpenGlTextureUploader(
         PreviewTextureFormat format,
         bool srgb,
         out bool needsCpuDecode,
-        ShaderPreviewTextureDimension dimension = ShaderPreviewTextureDimension.Texture2D)
+        ShaderPreviewTextureDimension dimension = ShaderPreviewTextureDimension.Texture2D,
+        bool includeStencil = false)
     {
         needsCpuDecode = false;
         if (dimension == ShaderPreviewTextureDimension.Texture3D
@@ -587,7 +590,9 @@ internal sealed unsafe class OpenGlTextureUploader(
             case PreviewTextureFormat.Rg16Float:
                 return new(GlDispatchTable.GL_RG16F, GlDispatchTable.GL_RG, GlDispatchTable.GL_HALF_FLOAT, false);
             case PreviewTextureFormat.Depth32Float:
-                return new(GlDispatchTable.GL_DEPTH_COMPONENT32F, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, false);
+                return includeStencil
+                    ? new(GL_DEPTH32F_STENCIL8, GlDispatchTable.GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, false)
+                    : new(GlDispatchTable.GL_DEPTH_COMPONENT32F, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, false);
             case PreviewTextureFormat.R32Float:
                 return new(GlDispatchTable.GL_R32F, GlDispatchTable.GL_RED, GlDispatchTable.GL_FLOAT, false);
             case PreviewTextureFormat.Depth24Stencil8:
