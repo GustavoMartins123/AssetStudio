@@ -34,8 +34,9 @@ internal static partial class ShaderPreviewService
 
     internal static ShaderPreviewScene PrepareUniversal(Shader shader, Material? material,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
-        CancellationToken cancellationToken, bool sceneCameraTextures, ShaderPreviewSceneCache? cache = null) =>
-        UrpPreparationWorkflow.PrepareUniversal(shader, material, loadExternalSources, resolveAsset, cancellationToken, sceneCameraTextures, cache);
+        CancellationToken cancellationToken, bool sceneCameraTextures, ShaderPreviewSceneCache? cache = null,
+        bool? projectLinearColorSpace = null) =>
+        UrpPreparationWorkflow.PrepareUniversal(shader, material, loadExternalSources, resolveAsset, cancellationToken, sceneCameraTextures, cache, projectLinearColorSpace);
 
     internal static (ShaderPreviewScene? Scene, UrpDeferredDiagnostic? Diagnostic) PrepareUniversalWithDeferredDiagnostics(
         Shader shader,
@@ -46,9 +47,10 @@ internal static partial class ShaderPreviewService
         bool sceneCameraTextures,
         Scene3DUrpRendererSettings? urpSettings,
         bool deferredResolveAvailable,
-        ShaderPreviewSceneCache? cache = null) =>
+        ShaderPreviewSceneCache? cache = null,
+        bool? projectLinearColorSpace = null) =>
         UrpPreparationWorkflow.PrepareUniversalWithDeferredDiagnostics(
-            shader, material, loadExternalSources, resolveAsset, cancellationToken, sceneCameraTextures, urpSettings, deferredResolveAvailable, cache);
+            shader, material, loadExternalSources, resolveAsset, cancellationToken, sceneCameraTextures, urpSettings, deferredResolveAvailable, cache, projectLinearColorSpace);
 
     internal static int ResolveRenderQueue(Material? material, ShaderPreviewSubShader subShader) =>
         ShaderPassFilter.ResolveRenderQueue(material, subShader);

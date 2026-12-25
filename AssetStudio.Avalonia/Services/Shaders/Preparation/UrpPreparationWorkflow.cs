@@ -38,10 +38,12 @@ internal static class UrpPreparationWorkflow
         Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         CancellationToken cancellationToken,
         bool sceneCameraTextures,
-        ShaderPreviewSceneCache? cache = null)
+        ShaderPreviewSceneCache? cache = null,
+        bool? projectLinearColorSpace = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        bool isLinear = projectLinearColorSpace ?? true;
         var reader = effectiveCache.GetOrAddReader(shader);
         if (reader is LegacyShaderPreview)
         {
@@ -54,7 +56,10 @@ internal static class UrpPreparationWorkflow
         var values = new Dictionary<string, NumericsVector4>(reader.Values, StringComparer.Ordinal);
         var textureSlots = new Dictionary<string, UnityTexEnv>(StringComparer.Ordinal);
         PropertyResolutionStage.ApplyMaterialSavedProperties(material, values, textureSlots);
-        PropertyResolutionStage.ConvertMaterialColorsToLinear(shader, values);
+        if (isLinear)
+        {
+            PropertyResolutionStage.ConvertMaterialColorsToLinear(shader, values);
+        }
         PropertyResolutionStage.PopulateTextureTransforms(reader.Name, serialized: true, reader.TextureDefaults.Keys, textureSlots, values);
 
         UrpRenderPipelineProvider.Instance.ConfigureInitialValues(reader, subShader, material, values);
@@ -63,6 +68,14 @@ internal static class UrpPreparationWorkflow
         if (material == null)
         {
             materialKeywords.UnionWith(reader.DefaultKeywords);
+        }
+        if (isLinear)
+        {
+            materialKeywords.Remove("UNITY_COLORSPACE_GAMMA");
+        }
+        else
+        {
+            materialKeywords.Add("UNITY_COLORSPACE_GAMMA");
         }
         UrpRenderPipelineProvider.InferStructuralSurfaceKeywords(reader, subShader, material, materialKeywords, values);
 
@@ -167,7 +180,7 @@ internal static class UrpPreparationWorkflow
                 textures.Add(name, CreateUniversalTexture(
                     name, binding.Dimension, material, textureSlots, reader,
                     loadExternalSources, resolveAsset, effectiveCache, sceneCameraTextures,
-                    cancellationToken, diagnostics));
+                    isLinear, cancellationToken, diagnostics));
             }
         }
 
@@ -203,7 +216,7 @@ internal static class UrpPreparationWorkflow
         {
             SerializedShader = true,
             UniversalPipeline = true,
-            LinearColorSpace = true,
+            LinearColorSpace = isLinear,
             PipelineKind = RenderPipelineKind.Urp,
             StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null,
             RenderQueue = ShaderPassFilter.ResolveRenderQueue(material, subShader),
@@ -224,7 +237,8 @@ internal static class UrpPreparationWorkflow
         bool sceneCameraTextures,
         Scene3DUrpRendererSettings? urpSettings,
         bool deferredResolveAvailable,
-        ShaderPreviewSceneCache? cache = null)
+        ShaderPreviewSceneCache? cache = null,
+        bool? projectLinearColorSpace = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
@@ -251,7 +265,7 @@ internal static class UrpPreparationWorkflow
             }
         }
 
-        return (PrepareUniversal(shader, material, loadExternalSources, resolveAsset, cancellationToken, sceneCameraTextures, cache), null);
+        return (PrepareUniversal(shader, material, loadExternalSources, resolveAsset, cancellationToken, sceneCameraTextures, cache, projectLinearColorSpace), null);
     }
 
     private static bool IsUniversal(ShaderPreviewSubShader subShader) =>
@@ -268,9 +282,11 @@ internal static class UrpPreparationWorkflow
         Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         ShaderPreviewSceneCache cache,
         bool reversedZ,
+        bool linearColorSpace,
         CancellationToken cancellationToken,
         ShaderPreparationDiagnostics diagnostics)
     {
+        bool slotLinear = linearColorSpace && !ShaderTextureDecoder.IsDataTextureSlot(name);
         if (material != null && textureSlots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull)
         {
             if (ShaderDefaultTextureResolver.IsRuntimeRenderTextureReference(slot.m_Texture, material.assetsFile, loadExternalSources, cancellationToken))
@@ -286,7 +302,7 @@ internal static class UrpPreparationWorkflow
                 try
                 {
                     var asset = ShaderPreviewService.ResolveReference(slot.m_Texture, material.assetsFile, loadExternalSources, resolveAsset, cancellationToken);
-                    return ShaderTextureDecoder.ReadTexture(asset, dimension, linearColorSpace: true, cache: cache);
+                    return ShaderTextureDecoder.ReadTexture(asset, dimension, linearColorSpace: slotLinear, cache: cache);
                 }
                 catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
                 {
@@ -298,11 +314,11 @@ internal static class UrpPreparationWorkflow
 
         if (reader.TextureDefaults.TryGetValue(name, out string? declared))
         {
-            return ShaderDefaultTextureResolver.CreateDeclaredTexture(name, declared, dimension, linearColorSpace: true, UrpRenderPipelineProvider.Instance, reversedZ);
+            return ShaderDefaultTextureResolver.CreateDeclaredTexture(name, declared, dimension, linearColorSpace: slotLinear, UrpRenderPipelineProvider.Instance, reversedZ);
         }
 
         if (UrpRenderPipelineProvider.Instance.TryProvideDefaultTexture(
-            name, dimension, ShaderDefaultTextureResolver.DefaultPreviewAmbientLinear, reversedZ) is { } providerTexture)
+            name, dimension, ShaderDefaultTextureResolver.DefaultPreviewAmbientLinear, reversedZ, linearColorSpace) is { } providerTexture)
         {
             return providerTexture;
         }
@@ -314,7 +330,7 @@ internal static class UrpPreparationWorkflow
 
         return dimension switch
         {
-            ShaderPreviewTextureDimension.Cube => ShaderDefaultTextureResolver.CreateReflectionProbe(ShaderDefaultTextureResolver.DefaultPreviewAmbientLinear, srgb: true),
+            ShaderPreviewTextureDimension.Cube => ShaderDefaultTextureResolver.CreateReflectionProbe(ShaderDefaultTextureResolver.DefaultPreviewAmbientLinear, srgb: linearColorSpace),
             ShaderPreviewTextureDimension.Texture3D => new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255], 1, 1, 1, 0,
                 VolumeDepth: 1, Dimension: ShaderPreviewTextureDimension.Texture3D),
             ShaderPreviewTextureDimension.Texture2DArray => new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255, 255, 255, 255, 255], 1, 1, 1, 0,

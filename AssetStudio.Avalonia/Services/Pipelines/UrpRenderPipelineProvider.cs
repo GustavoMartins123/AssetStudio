@@ -849,8 +849,26 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         Material? material,
         HashSet<string> enabledKeywords,
         IReadOnlyDictionary<string, NumericsVector4> values,
-        IReadOnlyDictionary<string, UnityTexEnv> textureSlots)
+        IReadOnlyDictionary<string, UnityTexEnv> textureSlots) =>
+        ConfigureKeywords(reader, subShader, material, enabledKeywords, values, textureSlots, linearColorSpace: true);
+
+    public void ConfigureKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        Material? material,
+        HashSet<string> enabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        IReadOnlyDictionary<string, UnityTexEnv> textureSlots,
+        bool linearColorSpace)
     {
+        if (linearColorSpace)
+        {
+            enabledKeywords.Remove("UNITY_COLORSPACE_GAMMA");
+        }
+        else
+        {
+            enabledKeywords.Add("UNITY_COLORSPACE_GAMMA");
+        }
         // Strip runtime/scene-incompatible keywords (instancing, lightmaps, APV, shadows, Forward+ clusters,
         // light layers, DBuffer, debug modes) so URP never actively requests broken preview variants.
         enabledKeywords.ExceptWith(UrpPipelineRules.UnsupportedUniversalKeywordSet);
@@ -918,12 +936,20 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         string name,
         ShaderPreviewTextureDimension dimension,
         NumericsVector3 ambientLinear,
-        bool reversedZ)
+        bool reversedZ) =>
+        TryProvideDefaultTexture(name, dimension, ambientLinear, reversedZ, linearColorSpace: true);
+
+    public ShaderPreviewTexture? TryProvideDefaultTexture(
+        string name,
+        ShaderPreviewTextureDimension dimension,
+        NumericsVector3 ambientLinear,
+        bool reversedZ,
+        bool linearColorSpace)
     {
         if (dimension == ShaderPreviewTextureDimension.Cube &&
             name is "unity_SpecCube0" or "unity_SpecCube1" or "_GlossyEnvironmentCubeMap")
         {
-            return SoftUniformDefaults.CreateReflectionProbe(ambientLinear, srgb: true);
+            return SoftUniformDefaults.CreateReflectionProbe(ambientLinear, srgb: linearColorSpace);
         }
 
         if (dimension == ShaderPreviewTextureDimension.Texture3D)
@@ -1617,32 +1643,60 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = NumericsVector4.Zero;
                 return true;
 
-            // Unity 6 URP 17 Linear Color Space & Ambient Globals
+            // Color Space & Ambient Globals
             case "unity_ColorSpaceDielectricSpec":
-                value = new NumericsVector4(0.04f, 0.04f, 0.04f, 0.96f);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(0.04f, 0.04f, 0.04f, 0.96f)
+                    : new NumericsVector4(0.2209163f, 0.2209163f, 0.2209163f, 0.7790837f);
                 return true;
             case "unity_ColorSpaceDouble":
-                value = new NumericsVector4(4.5947938f, 4.5947938f, 4.5947938f, 2.0f);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(4.5947938f, 4.5947938f, 4.5947938f, 2.0f)
+                    : new NumericsVector4(2.0f);
                 return true;
             case "unity_ColorSpaceGrey":
-                value = new NumericsVector4(0.214041144f, 0.214041144f, 0.214041144f, 0.5f);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(0.214041144f, 0.214041144f, 0.214041144f, 0.5f)
+                    : new NumericsVector4(0.5f, 0.5f, 0.5f, 0.5f);
                 return true;
             case "unity_ColorSpaceLuminance":
-                value = new NumericsVector4(0.2126729f, 0.7151522f, 0.0721750f, 0f);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(0.2126729f, 0.7151522f, 0.0721750f, 0f)
+                    : new NumericsVector4(0.22f, 0.707f, 0.071f, 0f);
                 return true;
             case "unity_AmbientSky":
-                value = new NumericsVector4(ComputeAmbientSky(ctx.Scene.AmbientLinear), 1f);
+            {
+                var sky = ComputeAmbientSky(ctx.Scene.AmbientLinear);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(sky, 1f)
+                    : new NumericsVector4(SoftUniformDefaults.LinearToSrgb(sky.X), SoftUniformDefaults.LinearToSrgb(sky.Y), SoftUniformDefaults.LinearToSrgb(sky.Z), 1f);
                 return true;
+            }
             case "unity_AmbientEquator":
-                value = new NumericsVector4(ComputeAmbientEquator(ctx.Scene.AmbientLinear), 1f);
+            {
+                var eq = ComputeAmbientEquator(ctx.Scene.AmbientLinear);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(eq, 1f)
+                    : new NumericsVector4(SoftUniformDefaults.LinearToSrgb(eq.X), SoftUniformDefaults.LinearToSrgb(eq.Y), SoftUniformDefaults.LinearToSrgb(eq.Z), 1f);
                 return true;
+            }
             case "unity_AmbientGround":
-                value = new NumericsVector4(ComputeAmbientGround(ctx.Scene.AmbientLinear), 1f);
+            {
+                var gnd = ComputeAmbientGround(ctx.Scene.AmbientLinear);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(gnd, 1f)
+                    : new NumericsVector4(SoftUniformDefaults.LinearToSrgb(gnd.X), SoftUniformDefaults.LinearToSrgb(gnd.Y), SoftUniformDefaults.LinearToSrgb(gnd.Z), 1f);
                 return true;
+            }
             case "glstate_lightmodel_ambient":
             case "UNITY_LIGHTMODEL_AMBIENT":
-                value = new NumericsVector4(ctx.Scene.AmbientLinear, 1f);
+            {
+                var amb = ctx.Scene.AmbientLinear;
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(amb, 1f)
+                    : new NumericsVector4(SoftUniformDefaults.LinearToSrgb(amb.X), SoftUniformDefaults.LinearToSrgb(amb.Y), SoftUniformDefaults.LinearToSrgb(amb.Z), 1f);
                 return true;
+            }
 
             // UnityPerCamera / UnityPerFrame / UnityPerView
             case "_WorldSpaceCameraPos":
@@ -1704,8 +1758,13 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "_GlossyEnvironmentColor":
             case "glossyEnvironmentColor":
             case "unity_IndirectSpecColor":
-                value = new NumericsVector4(ctx.Scene.AmbientLinear, 1);
+            {
+                var amb = ctx.Scene.AmbientLinear;
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(amb, 1f)
+                    : new NumericsVector4(SoftUniformDefaults.LinearToSrgb(amb.X), SoftUniformDefaults.LinearToSrgb(amb.Y), SoftUniformDefaults.LinearToSrgb(amb.Z), 1f);
                 return true;
+            }
             case "_RTHandleScale":
                 value = NumericsVector4.One;
                 return true;
@@ -2902,11 +2961,30 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     /// full HDR formats (<c>BC6H</c>, <c>RGBAHalf</c>, <c>RGBAFloat</c>, <c>RGB9e5Float</c>) use identity <c>(1, 1, 0, 0)</c>,
     /// while RGBM/dLDR formats use Unity's exact linear <c>(34.493242, 2.2, 0, 1)</c> or gamma <c>(5, 1, 0, 0)</c> constants.
     /// </summary>
-    internal static NumericsVector4 ComputeLightmapHdrParams(TextureFormat format, bool linearColorSpace = true)
+    internal static NumericsVector4 ComputeLightmapHdrParams(TextureFormat format, bool linearColorSpace = true) =>
+        ComputeLightmapHdrParams(format, lightmapFormat: 0, linearColorSpace);
+
+    internal static NumericsVector4 ComputeLightmapHdrParams(TextureFormat format, int lightmapFormat, bool linearColorSpace = true)
     {
-        if (IsHdrTextureFormat(format))
+        // Unity TextureUsageMode values: 1 = BakedLightmapDoubleLDR, 2 = BakedLightmapRGBM,
+        // 5 = RGBMEncoded, 8 = BakedLightmapFullHDR, 9 = RealtimeLightmapRGBM.
+        if (lightmapFormat == 8 || IsHdrTextureFormat(format))
         {
             return new NumericsVector4(1f, 1f, 0f, 0f);
+        }
+
+        if (lightmapFormat == 1)
+        {
+            return linearColorSpace
+                ? new NumericsVector4(4.5947938f, 1f, 0f, 0f)
+                : new NumericsVector4(2f, 1f, 0f, 0f);
+        }
+
+        if (lightmapFormat is 2 or 5 or 9)
+        {
+            return linearColorSpace
+                ? new NumericsVector4(34.493242f, 2.2f, 0f, 1f)
+                : new NumericsVector4(5f, 1f, 0f, 0f);
         }
 
         return linearColorSpace
@@ -2920,7 +2998,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         bool isHdrProbe = false,
         bool linearColorSpace = true)
     {
-        float intensity = float.IsFinite(reflectionIntensity) ? Math.Clamp(reflectionIntensity, 0f, 8f) : 1f;
+        float intensity = float.IsFinite(reflectionIntensity) ? MathF.Max(0f, reflectionIntensity) : 1f;
         if (IsHdrTextureFormat(format) || !isHdrProbe)
         {
             return new NumericsVector4(intensity, 1f, 0f, 0f);
@@ -2999,6 +3077,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     /// <summary>
     /// Packs Unity L0+L1+L2 Spherical Harmonics registers (<c>unity_SHAr/g/b</c>, <c>unity_SHBr/g/b</c>, <c>unity_SHC</c>)
     /// from <see cref="Scene3DEnvironmentInfo"/> (Skybox L2 <c>AmbientProbeSh</c>, Trilight, or Flat) or calibrated studio SH.
+    /// Unity always binds linear SH coefficients in <c>unity_SH*</c> even in Gamma projects because shaders compiled with
+    /// <c>UNITY_COLORSPACE_GAMMA</c> apply <c>LinearToGammaSpace</c> / <c>LinearToSRGB</c> after evaluating SH.
     /// </summary>
     internal static UnityShaderShVectors ComputeSceneEnvironmentSh(
         Scene3DEnvironmentInfo? environment,
@@ -3009,7 +3089,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         if (useSceneEnvironment && environment is { HasRenderSettings: true })
         {
             float intensity = float.IsFinite(environment.AmbientIntensity)
-                ? Math.Clamp(environment.AmbientIntensity, 0f, 8f)
+                ? MathF.Max(0f, environment.AmbientIntensity)
                 : 1f;
 
             if (environment.AmbientMode is 0 or 4

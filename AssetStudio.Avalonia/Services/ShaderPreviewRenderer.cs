@@ -115,7 +115,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 _multisampled = scene.Operations.OfType<ShaderPreviewDraw>().Any(draw => draw.Pass.State.AlphaToMask);
                 _showBackgroundPattern = scene.Operations.Any(operation => operation is ShaderPreviewGrab);
                 bool depthBlit = scene.DepthBlitSamples != 0;
-                bool srgbTarget = scene.UniversalPipeline;
+                bool srgbTarget = scene.LinearColorSpace;
                 const int sampleCount = 4;
                 if (_multisampled)
                 {
@@ -264,6 +264,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             || current.PipelineKind != next.PipelineKind
             || current.LinearColorSpace != next.LinearColorSpace
             || current.FlatUvBake != next.FlatUvBake
+            || current.PreserveAlpha != next.PreserveAlpha
             || current.ImageEffect != next.ImageEffect
             || current.StereoLayout != next.StereoLayout
             || current.LightingPass != next.LightingPass
@@ -626,8 +627,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             token.ThrowIfCancellationRequested();
             var pixels = _scene.DepthBlitSamples != 0 ? ReadDepthImage(renderCamera.Distance) :
                 _device.ReadPixels(_resolved, _frameSize, _frameSize, PreviewTextureFormat.Rgba8Unorm);
-            // The preview is already composited over its scene background.
-            if (!_scene.FlatUvBake)
+            // The preview is already composited over its scene background unless alpha preservation is requested.
+            if (!_scene.FlatUvBake && !_scene.PreserveAlpha)
             {
                 for (int alpha = 3; alpha < pixels.Length; alpha += 4)
                 {

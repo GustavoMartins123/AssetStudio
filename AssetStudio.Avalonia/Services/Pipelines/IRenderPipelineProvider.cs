@@ -112,11 +112,29 @@ internal interface IRenderPipelineProvider
         IReadOnlyDictionary<string, NumericsVector4> values,
         IReadOnlyDictionary<string, UnityTexEnv> textureSlots);
 
+    void ConfigureKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        Material? material,
+        HashSet<string> enabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        IReadOnlyDictionary<string, UnityTexEnv> textureSlots,
+        bool linearColorSpace) =>
+        ConfigureKeywords(reader, subShader, material, enabledKeywords, values, textureSlots);
+
     ShaderPreviewTexture? TryProvideDefaultTexture(
         string name,
         ShaderPreviewTextureDimension dimension,
         NumericsVector3 ambientLinear,
         bool reversedZ);
+
+    ShaderPreviewTexture? TryProvideDefaultTexture(
+        string name,
+        ShaderPreviewTextureDimension dimension,
+        NumericsVector3 ambientLinear,
+        bool reversedZ,
+        bool linearColorSpace) =>
+        TryProvideDefaultTexture(name, dimension, ambientLinear, reversedZ);
 
     IReadOnlyDictionary<string, ShaderPreviewStructuredBufferData> CreateStructuredBuffers(
         IReadOnlyList<ShaderPreviewLight> lights,
@@ -521,7 +539,12 @@ internal static class RenderPipelineKeywordMatcher
         "_SURFACE_TYPE_TRANSPARENT",
         "_ALPHAPREMULTIPLY_ON",
         "_ALPHAMODULATE_ON",
-        "_ALPHABLEND_ON"
+        "_ALPHABLEND_ON",
+        "GEOM_TYPE_BRANCH",
+        "GEOM_TYPE_BRANCH_DETAIL",
+        "GEOM_TYPE_FROND",
+        "GEOM_TYPE_LEAF",
+        "GEOM_TYPE_MESH"
     }.ToFrozenSet(StringComparer.Ordinal);
 
     // Genuinely unsupported scene keywords that cannot be bound safely; penalized strictly above StructuralSurfaceKeywords (50,000 vs 10,000).

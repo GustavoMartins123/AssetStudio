@@ -576,14 +576,8 @@ internal sealed class ShaderPreviewSceneCache
     internal static string BuildTextureAssetCacheKey(TextureCacheKey key, ShaderPreviewTextureDimension dimension) =>
         $"{key.SerializedFileName}:{key.PathID}:{(int)dimension}";
 
-    private static bool IsSrgbAuthoredTexture(Texture asset) => asset switch
-    {
-        Cubemap cubemap => cubemap.Image?.m_ColorSpace == 1,
-        Texture2D texture2D => texture2D.m_ColorSpace == 1,
-        Texture2DArray texture2DArray => texture2DArray.m_ColorSpace == 1,
-        Texture3D texture3D => texture3D.m_ColorSpace == 1,
-        _ => true
-    };
+    private static bool IsSrgbAuthoredTexture(Texture asset) =>
+        ShaderTextureDecoder.IsSrgbAuthoredTexture(asset);
 
     internal bool TryGetReader(ReaderCacheKey key, out ShaderPreviewReader? reader)
     {

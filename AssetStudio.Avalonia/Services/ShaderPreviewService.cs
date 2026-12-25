@@ -106,6 +106,7 @@ public sealed record Scene3DShaderPrepareOptions(
         init => ScenePipeline = value ? RenderPipelineKind.Urp : null;
     }
     internal bool? Use2DRenderer { get; init; }
+    public bool? ProjectLinearColorSpace { get; init; }
     internal Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
     internal Scene3DUrpRendererSettings? UrpSettings { get; init; }
     internal int AdditionalLightCount { get; init; }
@@ -183,6 +184,18 @@ public sealed record Scene3DShaderPrepareOptions(
         var platform = descriptor?.Platform ?? (options?.Platform ?? BuildTarget.NoTarget);
         bool isLwrp = descriptor?.Family == RenderPipelineFamily.Lwrp
             || string.Equals(environment.ActiveRenderPipeline, PlayerRenderPipelineSettings.Lightweight, StringComparison.OrdinalIgnoreCase);
+        bool? projectLinear = options?.ProjectLinearColorSpace;
+        if (projectLinear == null && descriptor != null && !string.IsNullOrWhiteSpace(descriptor.ColorSpace))
+        {
+            if (string.Equals(descriptor.ColorSpace, "Linear", StringComparison.OrdinalIgnoreCase))
+            {
+                projectLinear = true;
+            }
+            else if (string.Equals(descriptor.ColorSpace, "Gamma", StringComparison.OrdinalIgnoreCase))
+            {
+                projectLinear = false;
+            }
+        }
 
         if (environment.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition
             || descriptor?.Family == RenderPipelineFamily.Hdrp)
@@ -200,13 +213,14 @@ public sealed record Scene3DShaderPrepareOptions(
                 QualityLevel = qualityLevel,
                 Platform = platform,
                 IsLwrp = false,
-                SupportedLitShaderMode = litShaderMode
+                SupportedLitShaderMode = litShaderMode,
+                ProjectLinearColorSpace = true
             };
         }
 
         if (!environment.UsesUniversalPipeline && !isLwrp && descriptor?.Family != RenderPipelineFamily.Urp)
         {
-            if (descriptor == null && activeCamera == null)
+            if (descriptor == null && activeCamera == null && projectLinear == null)
             {
                 return options;
             }
@@ -218,7 +232,8 @@ public sealed record Scene3DShaderPrepareOptions(
                 QualityLevel = qualityLevel,
                 Platform = platform,
                 IsLwrp = false,
-                SupportedLitShaderMode = options?.SupportedLitShaderMode ?? -1
+                SupportedLitShaderMode = options?.SupportedLitShaderMode ?? -1,
+                ProjectLinearColorSpace = projectLinear
             };
         }
 
@@ -237,7 +252,8 @@ public sealed record Scene3DShaderPrepareOptions(
             QualityLevel = qualityLevel,
             Platform = platform,
             IsLwrp = isLwrp,
-            SupportedLitShaderMode = options?.SupportedLitShaderMode ?? -1
+            SupportedLitShaderMode = options?.SupportedLitShaderMode ?? -1,
+            ProjectLinearColorSpace = projectLinear
         };
     }
 }
@@ -331,7 +347,12 @@ internal sealed record ShaderPreviewScene(
     internal RenderPipelineKind PipelineKind { get; init; } = RenderPipelineKind.BuiltIn;
     internal IRenderPipelineProvider? PipelineProvider { get; init; }
     internal IReadOnlyDictionary<string, ShaderPreviewStructuredBufferData>? StructuredBuffers { get; init; }
-    internal bool LinearColorSpace { get; init; }
+    private readonly bool? _linearColorSpace;
+    internal bool LinearColorSpace
+    {
+        get => _linearColorSpace ?? (UniversalPipeline || PipelineKind is RenderPipelineKind.Urp or RenderPipelineKind.Hdrp);
+        init => _linearColorSpace = value;
+    }
     internal ShaderPreviewDraw? HdrpDepthDraw { get; init; }
     internal ShaderPreviewDraw? HdrpDecalBufferDepthDraw { get; init; }
     internal ShaderPreviewDraw? HdrpDecalEmissiveDraw { get; init; }
@@ -343,6 +364,7 @@ internal sealed record ShaderPreviewScene(
     internal ShaderPreviewDraw? ShadowCasterDraw { get; init; }
     internal ShaderPreviewDraw? ForwardAddDraw { get; init; }
     internal bool FlatUvBake { get; init; }
+    internal bool PreserveAlpha { get; init; }
     internal int? OutputSizeOverride { get; init; }
     internal ShaderPreviewFallbackKind FallbackKind { get; init; } = ShaderPreviewFallbackKind.NativeCompiled;
     internal IReadOnlyList<string> FallbackNotes { get; init; } = Array.Empty<string>();

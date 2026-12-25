@@ -130,12 +130,26 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         Material? material,
         HashSet<string> enabledKeywords,
         IReadOnlyDictionary<string, NumericsVector4> values,
-        IReadOnlyDictionary<string, UnityTexEnv> textureSlots)
+        IReadOnlyDictionary<string, UnityTexEnv> textureSlots) =>
+        ConfigureKeywords(reader, subShader, material, enabledKeywords, values, textureSlots, linearColorSpace: false);
+
+    public void ConfigureKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        Material? material,
+        HashSet<string> enabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        IReadOnlyDictionary<string, UnityTexEnv> textureSlots,
+        bool linearColorSpace)
     {
         enabledKeywords.UnionWith(BuiltInPipelineRules.DefaultPreviewKeywords);
-        if (reader is not LegacyShaderPreview)
+        if (reader is not LegacyShaderPreview && !linearColorSpace)
         {
             enabledKeywords.Add("UNITY_COLORSPACE_GAMMA");
+        }
+        else if (linearColorSpace)
+        {
+            enabledKeywords.Remove("UNITY_COLORSPACE_GAMMA");
         }
         if (subShader.Tags.TryGetValue("WaterMode", out string? waterMode) &&
             !enabledKeywords.Overlaps(["WATER_REFRACTIVE", "WATER_REFLECTIVE", "WATER_SIMPLE"]))
@@ -158,12 +172,20 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         string name,
         ShaderPreviewTextureDimension dimension,
         NumericsVector3 ambientLinear,
-        bool reversedZ)
+        bool reversedZ) =>
+        TryProvideDefaultTexture(name, dimension, ambientLinear, reversedZ, linearColorSpace: false);
+
+    public ShaderPreviewTexture? TryProvideDefaultTexture(
+        string name,
+        ShaderPreviewTextureDimension dimension,
+        NumericsVector3 ambientLinear,
+        bool reversedZ,
+        bool linearColorSpace)
     {
         if (dimension == ShaderPreviewTextureDimension.Cube &&
             name is "unity_SpecCube0" or "unity_SpecCube1")
         {
-            return SoftUniformDefaults.CreateReflectionProbe(ambientLinear, srgb: false);
+            return SoftUniformDefaults.CreateReflectionProbe(ambientLinear, srgb: linearColorSpace);
         }
         if (dimension == ShaderPreviewTextureDimension.Texture3D && name == "_DitherMaskLOD")
         {
@@ -400,8 +422,13 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(1, 1, 1, 0);
                 return true;
             case "unity_IndirectSpecColor":
-                value = new NumericsVector4(ctx.Scene.AmbientLinear, 1);
+            {
+                var amb = ctx.Scene.AmbientLinear;
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(amb, 1f)
+                    : new NumericsVector4(SoftUniformDefaults.LinearToSrgb(amb.X), SoftUniformDefaults.LinearToSrgb(amb.Y), SoftUniformDefaults.LinearToSrgb(amb.Z), 1f);
                 return true;
+            }
             case "unity_LightShadowBias":
                 value = new NumericsVector4(0.005f, 1f, 0.01f, 0f);
                 return true;
@@ -426,7 +453,13 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 return true;
             case "unity_ShadowColor":
                 // Unity's default RenderSettings.subtractiveShadowColor (5.6-2019.4 mixed lighting).
-                value = new NumericsVector4(0.42f, 0.478f, 0.627f, 1f);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(
+                        SoftUniformDefaults.SrgbToLinear(0.42f),
+                        SoftUniformDefaults.SrgbToLinear(0.478f),
+                        SoftUniformDefaults.SrgbToLinear(0.627f),
+                        1f)
+                    : new NumericsVector4(0.42f, 0.478f, 0.627f, 1f);
                 return true;
             case "_LightPositionRange":
                 value = new NumericsVector4(0f, 0f, 0f, 0.1f);
@@ -719,7 +752,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             float distSq = NumericsVector3.DistanceSquared(worldCenterLH, posLH);
             float atten = 1f / (1f + distSq * (25f / (range * range)));
             var rgb = light.EffectiveColorRgb;
-            float lum = MathF.Max(0f, 0.2126f * rgb.X + 0.7152f * rgb.Y + 0.0722f * rgb.Z) * Math.Clamp(light.Intensity, 0f, 64f);
+            float lum = MathF.Max(0f, 0.2126f * rgb.X + 0.7152f * rgb.Y + 0.0722f * rgb.Z) * MathF.Max(0f, light.Intensity);
             float score = lum * atten;
 
             if (filled < maxLights)
@@ -759,7 +792,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             var light = additionalLights[selected[slot]];
             var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
             float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
-            float intensity = Math.Clamp(light.Intensity, 0f, 64f);
+            float intensity = MathF.Max(0f, light.Intensity);
             var rawRgb = light.EffectiveColorRgb;
             var rgb = linearColorSpace
                 ? new NumericsVector3(

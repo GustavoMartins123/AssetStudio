@@ -371,6 +371,7 @@ internal static class ResourceAndBindingValidationStage
             return;
         }
 
+        bool slotLinear = ctx.LinearColorSpace && !ShaderTextureDecoder.IsDataTextureSlot(name);
         ShaderPreviewTexture? texture = null;
         if (hasBoundMaterialTexture && material != null && textureSlots.TryGetValue(name, out var slot))
         {
@@ -379,7 +380,7 @@ internal static class ResourceAndBindingValidationStage
                 texture = dimension == ShaderPreviewTextureDimension.Texture2D
                     ? ShaderDefaultTextureResolver.CreateSolidTexture([0, 0, 0, 255], 1)
                     : (reader.TextureDefaults.TryGetValue(name, out string? rtDeclared)
-                        ? ShaderDefaultTextureResolver.CreateDeclaredTexture(name, rtDeclared, dimension, ctx.LinearColorSpace, pipelineProvider, ctx.SceneCameraTextures)
+                        ? ShaderDefaultTextureResolver.CreateDeclaredTexture(name, rtDeclared, dimension, slotLinear, pipelineProvider, ctx.SceneCameraTextures)
                         : SoftUniformDefaults.CreateDefaultTexture(name, dimension, ShaderDefaultTextureResolver.DefaultPreviewAmbientLinear, ctx.SceneCameraTextures));
                 ctx.Diagnostics.RecordFallbackNote($"Substituted neutral fallback texture for runtime RenderTexture slot '{name}'");
             }
@@ -406,7 +407,7 @@ internal static class ResourceAndBindingValidationStage
                     }
                     else
                     {
-                        texture = ShaderTextureDecoder.ReadTexture(asset, dimension, linearColorSpace: ctx.LinearColorSpace, cache: ctx.Cache);
+                        texture = ShaderTextureDecoder.ReadTexture(asset, dimension, linearColorSpace: slotLinear, cache: ctx.Cache);
                     }
                 }
                 catch (Exception ex) when (ctx.SceneCameraTextures && ex is IOException or InvalidDataException or NotSupportedException)
@@ -435,9 +436,9 @@ internal static class ResourceAndBindingValidationStage
         }
         else if (reader.TextureDefaults.TryGetValue(name, out string? declared))
         {
-            texture = ShaderDefaultTextureResolver.CreateDeclaredTexture(name, declared, dimension, ctx.LinearColorSpace, pipelineProvider, useReversedZDefaults);
+            texture = ShaderDefaultTextureResolver.CreateDeclaredTexture(name, declared, dimension, slotLinear, pipelineProvider, useReversedZDefaults);
         }
-        else if (pipelineProvider.TryProvideDefaultTexture(name, dimension, ShaderDefaultTextureResolver.DefaultPreviewAmbientLinear, useReversedZDefaults) is { } pipelineTexture)
+        else if (pipelineProvider.TryProvideDefaultTexture(name, dimension, ShaderDefaultTextureResolver.DefaultPreviewAmbientLinear, useReversedZDefaults, ctx.LinearColorSpace) is { } pipelineTexture)
         {
             texture = pipelineTexture;
             if (image && name == "_GUIClipTexture")

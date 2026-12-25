@@ -45,7 +45,7 @@ internal static class KeywordResolutionStage
             enabled.UnionWith(reader.DefaultKeywords);
         }
 
-        pipelineProvider.ConfigureKeywords(reader, ctx.SubShader, material, enabled, ctx.Values, ctx.TextureSlots);
+        pipelineProvider.ConfigureKeywords(reader, ctx.SubShader, material, enabled, ctx.Values, ctx.TextureSlots, ctx.LinearColorSpace);
         // Material m_InvalidKeywords always overrides provider defaults.
         enabled.ExceptWith(invalidMaterialKeywords);
 
@@ -74,7 +74,7 @@ internal static class KeywordResolutionStage
             enabled.Remove("INSTANCING_ON");
         }
 
-        if (ctx.ForceLinearSkybox)
+        if (ctx.LinearColorSpace || ctx.ForceLinearSkybox)
         {
             enabled.Remove("UNITY_COLORSPACE_GAMMA");
         }

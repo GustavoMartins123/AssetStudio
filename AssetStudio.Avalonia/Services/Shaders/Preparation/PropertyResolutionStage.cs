@@ -198,39 +198,54 @@ internal static class PropertyResolutionStage
             return;
         }
 
-        const uint nonLinearExcludedFlags = (uint)(SerializedPropertyFlag.HDR | SerializedPropertyFlag.Gamma);
+        int[]? version = shader?.version ?? shader?.assetsFile?.version;
+        bool isPre2018 = version is { Length: > 0 } && version[0] > 0 && version[0] < 2018;
+
         for (int i = 0; i < props.Length; i++)
         {
             var prop = props[i];
-            if (prop.m_Type != SerializedPropertyType.Color)
+            bool hasHdr = (prop.m_Flags & (uint)SerializedPropertyFlag.HDR) != 0
+                || (prop.m_Attributes is { Length: > 0 } hdrAttrs && HasAttribute(hdrAttrs, "HDR"));
+            bool hasGamma = (prop.m_Flags & (uint)SerializedPropertyFlag.Gamma) != 0
+                || (prop.m_Attributes is { Length: > 0 } gammaAttrs && HasAttribute(gammaAttrs, "Gamma"));
+
+            if (prop.m_Type == SerializedPropertyType.Color)
             {
-                continue;
+                if (hasGamma)
+                {
+                    continue;
+                }
+                if (hasHdr && !isPre2018)
+                {
+                    continue;
+                }
+                if (values.TryGetValue(prop.m_Name, out var srgb))
+                {
+                    values[prop.m_Name] = new NumericsVector4(
+                        SoftUniformDefaults.SrgbToLinear(srgb.X),
+                        SoftUniformDefaults.SrgbToLinear(srgb.Y),
+                        SoftUniformDefaults.SrgbToLinear(srgb.Z),
+                        srgb.W);
+                }
             }
-            if ((prop.m_Flags & nonLinearExcludedFlags) != 0)
+            else if (prop.m_Type is SerializedPropertyType.Float or SerializedPropertyType.Range && hasGamma)
             {
-                continue;
-            }
-            if (prop.m_Attributes is { Length: > 0 } attrs && HasHdrOrGammaAttribute(attrs))
-            {
-                continue;
-            }
-            if (values.TryGetValue(prop.m_Name, out var srgb))
-            {
-                values[prop.m_Name] = new NumericsVector4(
-                    SoftUniformDefaults.SrgbToLinear(srgb.X),
-                    SoftUniformDefaults.SrgbToLinear(srgb.Y),
-                    SoftUniformDefaults.SrgbToLinear(srgb.Z),
-                    srgb.W);
+                if (values.TryGetValue(prop.m_Name, out var scalar))
+                {
+                    values[prop.m_Name] = new NumericsVector4(
+                        SoftUniformDefaults.SrgbToLinear(scalar.X),
+                        scalar.Y,
+                        scalar.Z,
+                        scalar.W);
+                }
             }
         }
 
-        static bool HasHdrOrGammaAttribute(string[] attributes)
+        static bool HasAttribute(string[] attributes, string target)
         {
             for (int i = 0; i < attributes.Length; i++)
             {
-                string raw = attributes[i];
-                if (raw.Equals("HDR", StringComparison.OrdinalIgnoreCase)
-                    || raw.Equals("Gamma", StringComparison.OrdinalIgnoreCase))
+                if (attributes[i].Equals(target, StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }

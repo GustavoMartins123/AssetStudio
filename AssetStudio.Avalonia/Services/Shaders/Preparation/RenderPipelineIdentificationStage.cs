@@ -105,7 +105,9 @@ internal static class RenderPipelineIdentificationStage
         ctx.SubShader = subShader;
         ctx.DetectedPipelineKind = detectedPipelineKind;
         ctx.IsBuiltInPipeline = pipelineProvider.Kind == RenderPipelineKind.BuiltIn;
-        ctx.LinearColorSpace = ctx.ForceLinearSkybox || detectedPipelineKind != RenderPipelineKind.BuiltIn;
+        ctx.LinearColorSpace = detectedPipelineKind == RenderPipelineKind.Hdrp
+            || ctx.ForceLinearSkybox
+            || (ctx.SceneOptions?.ProjectLinearColorSpace ?? (detectedPipelineKind != RenderPipelineKind.BuiltIn));
         ctx.IsLwrp = LwrpPipelineRules.IsLwrpSubShader(subShader, reader.Name);
     }
 }

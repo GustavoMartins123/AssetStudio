@@ -86,7 +86,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         _provider = provider;
         _allowSoft = allowSoft;
         _isForwardBase = draw.Pass.LightMode.Equals("ForwardBase", StringComparison.OrdinalIgnoreCase);
-        _isLinear = scene.LinearColorSpace || scene.UniversalPipeline || scene.PipelineKind != RenderPipelineKind.BuiltIn;
+        _isLinear = scene.LinearColorSpace;
         _uniformCtx = new PipelineUniformContext(scene, draw, view, projection, eye, safeWidth, time, deltaTime,
             lighting, motion, billboardTransform, safeHeight);
     }
@@ -285,7 +285,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             {
                 return universalProperty;
             }
-            if (ResolveUniversalVector(name, _scene, _draw, _light, _view, _projection, _safeWidth, _safeHeight, _time) is { } universal)
+            if (ResolveUniversalVector(name, _scene, _draw, _light, _view, _projection, _safeWidth, _safeHeight, _time, _isLinear) is { } universal)
             {
                 return universal;
             }
@@ -668,7 +668,8 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
 
     private static NumericsVector4? ResolveUniversalVector(
         string name, ShaderPreviewScene scene, ShaderPreviewDraw draw,
-        ShaderPreviewLight light, NumericsMatrix4x4 view, in NumericsMatrix4x4 projection, int width, int height, float time)
+        ShaderPreviewLight light, NumericsMatrix4x4 view, in NumericsMatrix4x4 projection, int width, int height, float time,
+        bool isLinear = true)
     {
         int safeWidth = Math.Max(1, width);
         int safeHeight = Math.Max(1, draw.Output?.Height ?? height);
@@ -689,7 +690,9 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             "_FPParams2" => additionalCount > 0 ? new NumericsVector4(1f, 1f, 0f, 0f) : NumericsVector4.Zero,
             "unity_LightData" => new NumericsVector4(0, additionalCount, 1, 0),
             "_AdditionalLightsCount" => new NumericsVector4(additionalCount, 0, 0, 0),
-            "_GlossyEnvironmentColor" or "glossyEnvironmentColor" => new NumericsVector4(scene.AmbientLinear, 1),
+            "_GlossyEnvironmentColor" or "glossyEnvironmentColor" => isLinear
+                ? new NumericsVector4(scene.AmbientLinear, 1)
+                : new NumericsVector4(ToGamma(scene.AmbientLinear), 1),
             "_GlossyEnvironmentCubeMap_HDR" or "unity_SpecCube0_HDR" or "unity_SpecCube1_HDR"
                 or "unity_Lightmap_HDR" or "unity_DynamicLightmap_HDR" => new NumericsVector4(1, 1, 0, 0),
             "unity_SpecCube0_Rotation" or "unity_SpecCube0_ProbeRotation" or "unity_SpecCube1_Rotation" or "unity_SpecCube1_ProbeRotation" or "urp_ReflProbes_Rotation" => NumericsVector4.UnitW,
@@ -707,14 +710,30 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             "_CameraDirection" => new NumericsVector4(-view.M13, -view.M23, -view.M33, 0f),
             "_RTHandleScale" => NumericsVector4.One,
             "unity_FogParams" => new NumericsVector4(0f, 0f, 0f, 1f),
-            "unity_ColorSpaceDielectricSpec" => new NumericsVector4(0.04f, 0.04f, 0.04f, 0.96f),
-            "unity_ColorSpaceDouble" => new NumericsVector4(4.5947938f, 4.5947938f, 4.5947938f, 2.0f),
-            "unity_ColorSpaceGrey" => new NumericsVector4(0.214041144f, 0.214041144f, 0.214041144f, 0.5f),
-            "unity_ColorSpaceLuminance" => new NumericsVector4(0.2126729f, 0.7151522f, 0.0721750f, 0f),
-            "unity_AmbientSky" => new NumericsVector4(UrpRenderPipelineProvider.ComputeAmbientSky(scene.AmbientLinear), 1f),
-            "unity_AmbientEquator" => new NumericsVector4(UrpRenderPipelineProvider.ComputeAmbientEquator(scene.AmbientLinear), 1f),
-            "unity_AmbientGround" => new NumericsVector4(UrpRenderPipelineProvider.ComputeAmbientGround(scene.AmbientLinear), 1f),
-            "glstate_lightmodel_ambient" or "UNITY_LIGHTMODEL_AMBIENT" => new NumericsVector4(scene.AmbientLinear, 1f),
+            "unity_ColorSpaceDielectricSpec" => isLinear
+                ? new NumericsVector4(0.04f, 0.04f, 0.04f, 0.96f)
+                : new NumericsVector4(0.2209163f, 0.2209163f, 0.2209163f, 0.7790837f),
+            "unity_ColorSpaceDouble" => isLinear
+                ? new NumericsVector4(4.5947938f, 4.5947938f, 4.5947938f, 2.0f)
+                : new NumericsVector4(2f),
+            "unity_ColorSpaceGrey" => isLinear
+                ? new NumericsVector4(0.214041144f, 0.214041144f, 0.214041144f, 0.5f)
+                : new NumericsVector4(0.5f, 0.5f, 0.5f, 0.5f),
+            "unity_ColorSpaceLuminance" => isLinear
+                ? new NumericsVector4(0.2126729f, 0.7151522f, 0.0721750f, 0f)
+                : new NumericsVector4(0.22f, 0.707f, 0.071f, 0f),
+            "unity_AmbientSky" => isLinear
+                ? new NumericsVector4(UrpRenderPipelineProvider.ComputeAmbientSky(scene.AmbientLinear), 1f)
+                : new NumericsVector4(ToGamma(scene.AmbientLinear), 1f),
+            "unity_AmbientEquator" => isLinear
+                ? new NumericsVector4(UrpRenderPipelineProvider.ComputeAmbientEquator(scene.AmbientLinear), 1f)
+                : new NumericsVector4(ToGamma(scene.AmbientLinear), 1f),
+            "unity_AmbientGround" => isLinear
+                ? new NumericsVector4(UrpRenderPipelineProvider.ComputeAmbientGround(scene.AmbientLinear), 1f)
+                : new NumericsVector4(ToGamma(scene.AmbientLinear), 1f),
+            "glstate_lightmodel_ambient" or "UNITY_LIGHTMODEL_AMBIENT" => isLinear
+                ? new NumericsVector4(scene.AmbientLinear, 1f)
+                : new NumericsVector4(ToGamma(scene.AmbientLinear), 1f),
             "unity_SHAr" => UrpRenderPipelineProvider.ComputeHemisphereSh(scene.AmbientLinear, light).ShAr,
             "unity_SHAg" => UrpRenderPipelineProvider.ComputeHemisphereSh(scene.AmbientLinear, light).ShAg,
             "unity_SHAb" => UrpRenderPipelineProvider.ComputeHemisphereSh(scene.AmbientLinear, light).ShAb,
