@@ -1,0 +1,473 @@
+name: Endurance
+
+on:
+  schedule:
+    - cron: '17 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Endurance duration profile'
+        required: false
+        type: choice
+        options:
+          - 15m
+          - 1h
+          - 4h
+          - 8h
+          - 12h
+        default: '15m'
+      scenario:
+        description: 'Scenario filter (all or scenario name)'
+        required: false
+        type: string
+        default: 'all'
+      seed:
+        description: 'Deterministic seed (decimal or 0x-hex). Empty derives from run id.'
+        required: false
+        type: string
+        default: ''
+      os:
+        description: 'Runner operating system'
+        required: false
+        type: choice
+        options:
+          - windows-latest
+          - ubuntu-latest
+        default: 'windows-latest'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: endurance-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  MSBUILDDISABLENODEREUSE: '1'
+  DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+
+jobs:
+  plan:
+    name: Plan endurance segments
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      profile: ${{ steps.resolve.outputs.profile }}
+      scenario: ${{ steps.resolve.outputs.scenario }}
+      seed: ${{ steps.resolve.outputs.seed }}
+      os: ${{ steps.resolve.outputs.os }}
+      segment_count: ${{ steps.resolve.outputs.segment_count }}
+      segment_seconds: ${{ steps.resolve.outputs.segment_seconds }}
+
+    steps:
+      - name: Resolve endurance parameters
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PROFILE: ${{ github.event.inputs.profile }}
+          INPUT_SCENARIO: ${{ github.event.inputs.scenario }}
+          INPUT_SEED: ${{ github.event.inputs.seed }}
+          INPUT_OS: ${{ github.event.inputs.os }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          profile="${INPUT_PROFILE:-}"
+          scenario="${INPUT_SCENARIO:-all}"
+          seed="${INPUT_SEED:-}"
+          runner_os="${INPUT_OS:-}"
+
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            profile="${profile:-1h}"
+            runner_os="${runner_os:-ubuntu-latest}"
+          else
+            profile="${profile:-15m}"
+            runner_os="${runner_os:-windows-latest}"
+          fi
+
+          if [[ -z "$seed" ]]; then
+            seed="$(( RUN_ID % 2147483647 ))"
+          fi
+
+          if ! [[ "$profile" =~ ^(15m|1h|4h|8h|12h)$ ]]; then
+            echo "Invalid endurance profile '$profile'." >&2
+            exit 2
+          fi
+          if ! [[ "$scenario" =~ ^[A-Za-z0-9_,.-]+$ ]]; then
+            echo "Invalid endurance scenario filter '$scenario'." >&2
+            exit 2
+          fi
+          if ! [[ "$seed" =~ ^(0x[0-9A-Fa-f]+|[0-9]+)$ ]]; then
+            echo "Invalid endurance seed '$seed'." >&2
+            exit 2
+          fi
+          if [[ "$runner_os" != "windows-latest" && "$runner_os" != "ubuntu-latest" ]]; then
+            echo "Invalid endurance OS '$runner_os'." >&2
+            exit 2
+          fi
+
+          case "$profile" in
+            15m)
+              segment_count=1
+              segment_seconds=900
+              ;;
+            1h)
+              segment_count=1
+              segment_seconds=3600
+              ;;
+            4h)
+              segment_count=1
+              segment_seconds=14400
+              ;;
+            8h)
+              segment_count=2
+              segment_seconds=14400
+              ;;
+            12h)
+              segment_count=3
+              segment_seconds=14400
+              ;;
+          esac
+
+          {
+            echo "profile=$profile"
+            echo "scenario=$scenario"
+            echo "seed=$seed"
+            echo "os=$runner_os"
+            echo "segment_count=$segment_count"
+            echo "segment_seconds=$segment_seconds"
+          } >> "$GITHUB_OUTPUT"
+
+  segment-1:
+    name: Endurance segment 1/${{ needs.plan.outputs.segment_count }} (${{ needs.plan.outputs.profile }}, ${{ needs.plan.outputs.os }})
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.os }}
+    timeout-minutes: 330
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Set up MSBuild
+        if: runner.os == 'Windows'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Texture2DDecoderNative (Windows x64 Release)
+        if: runner.os == 'Windows'
+        run: msbuild Texture2DDecoderNative/Texture2DDecoderNative.vcxproj /p:Configuration=Release /p:Platform=x64 /m /verbosity:minimal
+
+      - name: Build Texture2DDecoderNative (Linux x64 Release)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -S Texture2DDecoderNative -B Texture2DDecoderNative/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build Texture2DDecoderNative/build --parallel
+
+      - name: Cache Linux FFmpeg shared libraries
+        id: ffmpeg-cache
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: AssetStudio.Avalonia/Libraries/x64/ffmpeg
+          key: ffmpeg-linux-x64-${{ hashFiles('scripts/publish-linux.sh') }}
+
+      - name: Set up Linux FFmpeg shared libraries
+        if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash scripts/publish-linux.sh --stage-ffmpeg-only
+
+      - name: Set up Blender
+        uses: ./.github/actions/setup-blender
+
+      - name: Set up SPIRV-Tools (spirv-val)
+        uses: ./.github/actions/setup-spirv-tools
+
+      - name: Restore Tests
+        run: dotnet restore AssetStudio.Tests/AssetStudio.Tests.csproj --locked-mode
+
+      - name: Build Tests
+        run: dotnet build AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore
+
+      - name: Run Endurance Tests (Segment 1)
+        shell: bash
+        env:
+          ASSETSTUDIO_ENDURANCE_PROFILE: ${{ needs.plan.outputs.profile }}
+          ASSETSTUDIO_ENDURANCE_SCENARIOS: ${{ needs.plan.outputs.scenario }}
+          ASSETSTUDIO_ENDURANCE_SEED: ${{ needs.plan.outputs.seed }}
+          ASSETSTUDIO_ENDURANCE_SEGMENT_SECONDS: ${{ needs.plan.outputs.segment_seconds }}
+          ASSETSTUDIO_ENDURANCE_REPORT_DIR: ${{ github.workspace }}/endurance-reports
+          ASSETSTUDIO_ENDURANCE_CHECKPOINT_PATH: ${{ github.workspace }}/endurance-checkpoint/checkpoint.json
+          ASSETSTUDIO_FFMPEG_DIR: ${{ runner.os == 'Linux' && format('{0}/AssetStudio.Avalonia/Libraries/x64/ffmpeg', github.workspace) || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$ASSETSTUDIO_ENDURANCE_REPORT_DIR" "$(dirname "$ASSETSTUDIO_ENDURANCE_CHECKPOINT_PATH")"
+          dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --no-build \
+            --filter "Category=Endurance" \
+            --verbosity normal \
+            --blame-hang-timeout 300m \
+            --blame-hang-dump-type none \
+            --logger "trx;LogFileName=endurance-segment-1.trx" \
+            --results-directory TestResults
+
+      - name: Append Segment 1 Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -d endurance-reports ]; then
+            for f in endurance-reports/*.md; do
+              if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
+            done
+          fi
+
+      - name: Upload Segment 1 Checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: endurance-checkpoint-1-${{ github.run_id }}
+          path: endurance-checkpoint
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Segment 1 Reports and Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: endurance-report-segment-1-${{ github.run_id }}
+          path: |
+            endurance-reports
+            TestResults
+          if-no-files-found: ignore
+          retention-days: 30
+
+  segment-2:
+    name: Endurance segment 2/${{ needs.plan.outputs.segment_count }} (${{ needs.plan.outputs.profile }}, ${{ needs.plan.outputs.os }})
+    needs: [plan, segment-1]
+    if: success() && fromJSON(needs.plan.outputs.segment_count) >= 2
+    runs-on: ${{ needs.plan.outputs.os }}
+    timeout-minutes: 330
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Set up MSBuild
+        if: runner.os == 'Windows'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Texture2DDecoderNative (Windows x64 Release)
+        if: runner.os == 'Windows'
+        run: msbuild Texture2DDecoderNative/Texture2DDecoderNative.vcxproj /p:Configuration=Release /p:Platform=x64 /m /verbosity:minimal
+
+      - name: Build Texture2DDecoderNative (Linux x64 Release)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -S Texture2DDecoderNative -B Texture2DDecoderNative/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build Texture2DDecoderNative/build --parallel
+
+      - name: Cache Linux FFmpeg shared libraries
+        id: ffmpeg-cache
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: AssetStudio.Avalonia/Libraries/x64/ffmpeg
+          key: ffmpeg-linux-x64-${{ hashFiles('scripts/publish-linux.sh') }}
+
+      - name: Set up Linux FFmpeg shared libraries
+        if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash scripts/publish-linux.sh --stage-ffmpeg-only
+
+      - name: Set up Blender
+        uses: ./.github/actions/setup-blender
+
+      - name: Set up SPIRV-Tools (spirv-val)
+        uses: ./.github/actions/setup-spirv-tools
+
+      - name: Restore Tests
+        run: dotnet restore AssetStudio.Tests/AssetStudio.Tests.csproj --locked-mode
+
+      - name: Build Tests
+        run: dotnet build AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore
+
+      - name: Download Segment 1 Checkpoint
+        uses: actions/download-artifact@v4
+        with:
+          name: endurance-checkpoint-1-${{ github.run_id }}
+          path: endurance-checkpoint
+
+      - name: Run Endurance Tests (Segment 2)
+        shell: bash
+        env:
+          ASSETSTUDIO_ENDURANCE_PROFILE: ${{ needs.plan.outputs.profile }}
+          ASSETSTUDIO_ENDURANCE_SCENARIOS: ${{ needs.plan.outputs.scenario }}
+          ASSETSTUDIO_ENDURANCE_SEED: ${{ needs.plan.outputs.seed }}
+          ASSETSTUDIO_ENDURANCE_SEGMENT_SECONDS: ${{ needs.plan.outputs.segment_seconds }}
+          ASSETSTUDIO_ENDURANCE_REPORT_DIR: ${{ github.workspace }}/endurance-reports
+          ASSETSTUDIO_ENDURANCE_CHECKPOINT_PATH: ${{ github.workspace }}/endurance-checkpoint/checkpoint.json
+          ASSETSTUDIO_FFMPEG_DIR: ${{ runner.os == 'Linux' && format('{0}/AssetStudio.Avalonia/Libraries/x64/ffmpeg', github.workspace) || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$ASSETSTUDIO_ENDURANCE_REPORT_DIR" "$(dirname "$ASSETSTUDIO_ENDURANCE_CHECKPOINT_PATH")"
+          dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --no-build \
+            --filter "Category=Endurance" \
+            --verbosity normal \
+            --blame-hang-timeout 300m \
+            --blame-hang-dump-type none \
+            --logger "trx;LogFileName=endurance-segment-2.trx" \
+            --results-directory TestResults
+
+      - name: Append Segment 2 Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -d endurance-reports ]; then
+            for f in endurance-reports/*.md; do
+              if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
+            done
+          fi
+
+      - name: Upload Segment 2 Checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: endurance-checkpoint-2-${{ github.run_id }}
+          path: endurance-checkpoint
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Segment 2 Reports and Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: endurance-report-segment-2-${{ github.run_id }}
+          path: |
+            endurance-reports
+            TestResults
+          if-no-files-found: ignore
+          retention-days: 30
+
+  segment-3:
+    name: Endurance segment 3/${{ needs.plan.outputs.segment_count }} (${{ needs.plan.outputs.profile }}, ${{ needs.plan.outputs.os }})
+    needs: [plan, segment-2]
+    if: success() && fromJSON(needs.plan.outputs.segment_count) >= 3
+    runs-on: ${{ needs.plan.outputs.os }}
+    timeout-minutes: 330
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Set up MSBuild
+        if: runner.os == 'Windows'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Texture2DDecoderNative (Windows x64 Release)
+        if: runner.os == 'Windows'
+        run: msbuild Texture2DDecoderNative/Texture2DDecoderNative.vcxproj /p:Configuration=Release /p:Platform=x64 /m /verbosity:minimal
+
+      - name: Build Texture2DDecoderNative (Linux x64 Release)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -S Texture2DDecoderNative -B Texture2DDecoderNative/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build Texture2DDecoderNative/build --parallel
+
+      - name: Cache Linux FFmpeg shared libraries
+        id: ffmpeg-cache
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: AssetStudio.Avalonia/Libraries/x64/ffmpeg
+          key: ffmpeg-linux-x64-${{ hashFiles('scripts/publish-linux.sh') }}
+
+      - name: Set up Linux FFmpeg shared libraries
+        if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash scripts/publish-linux.sh --stage-ffmpeg-only
+
+      - name: Set up Blender
+        uses: ./.github/actions/setup-blender
+
+      - name: Set up SPIRV-Tools (spirv-val)
+        uses: ./.github/actions/setup-spirv-tools
+
+      - name: Restore Tests
+        run: dotnet restore AssetStudio.Tests/AssetStudio.Tests.csproj --locked-mode
+
+      - name: Build Tests
+        run: dotnet build AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore
+
+      - name: Download Segment 2 Checkpoint
+        uses: actions/download-artifact@v4
+        with:
+          name: endurance-checkpoint-2-${{ github.run_id }}
+          path: endurance-checkpoint
+
+      - name: Run Endurance Tests (Segment 3)
+        shell: bash
+        env:
+          ASSETSTUDIO_ENDURANCE_PROFILE: ${{ needs.plan.outputs.profile }}
+          ASSETSTUDIO_ENDURANCE_SCENARIOS: ${{ needs.plan.outputs.scenario }}
+          ASSETSTUDIO_ENDURANCE_SEED: ${{ needs.plan.outputs.seed }}
+          ASSETSTUDIO_ENDURANCE_SEGMENT_SECONDS: ${{ needs.plan.outputs.segment_seconds }}
+          ASSETSTUDIO_ENDURANCE_REPORT_DIR: ${{ github.workspace }}/endurance-reports
+          ASSETSTUDIO_ENDURANCE_CHECKPOINT_PATH: ${{ github.workspace }}/endurance-checkpoint/checkpoint.json
+          ASSETSTUDIO_FFMPEG_DIR: ${{ runner.os == 'Linux' && format('{0}/AssetStudio.Avalonia/Libraries/x64/ffmpeg', github.workspace) || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$ASSETSTUDIO_ENDURANCE_REPORT_DIR" "$(dirname "$ASSETSTUDIO_ENDURANCE_CHECKPOINT_PATH")"
+          dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --no-build \
+            --filter "Category=Endurance" \
+            --verbosity normal \
+            --blame-hang-timeout 300m \
+            --blame-hang-dump-type none \
+            --logger "trx;LogFileName=endurance-segment-3.trx" \
+            --results-directory TestResults
+
+      - name: Append Segment 3 Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -d endurance-reports ]; then
+            for f in endurance-reports/*.md; do
+              if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
+            done
+          fi
+
+      - name: Upload Segment 3 Checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: endurance-checkpoint-3-${{ github.run_id }}
+          path: endurance-checkpoint
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Segment 3 Reports and Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: endurance-report-segment-3-${{ github.run_id }}
+          path: |
+            endurance-reports
+            TestResults
+          if-no-files-found: ignore
+          retention-days: 30

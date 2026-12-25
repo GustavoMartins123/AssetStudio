@@ -75,7 +75,7 @@ jobs:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'
           ASSETSTUDIO_FFMPEG_DIR: ${{ github.workspace }}/AssetStudio.Avalonia/Libraries/x64/ffmpeg
-        run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --no-build --verbosity normal --blame-hang-timeout 10m --blame-hang-dump-type none --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
+        run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --no-build --filter "Category!=Endurance" --verbosity normal --blame-hang-timeout 10m --blame-hang-dump-type none --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
 
       - name: Architecture & Complexity Metrics (Advisory)
         if: always()
