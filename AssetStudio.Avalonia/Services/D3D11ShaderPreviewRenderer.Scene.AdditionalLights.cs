@@ -30,8 +30,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private PackedUrpAdditionalLights GetOrPackAdditionalLights(
             IReadOnlyList<Scene3DLightInfo>? additionalLights,
             int reflectionProbeCount,
-            ForwardPlusClusterCamera? clusterCamera = null,
-            ProbeAtlas? reflectionAtlas = null)
+            ForwardPlusClusterCamera? clusterCamera,
+            ProbeAtlas? reflectionAtlas)
         {
             int count = additionalLights?.Count ?? 0;
             if (_cachedPackedAdditionalLinear != null
@@ -71,9 +71,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _cachedAdditionalLightsClusterCamera = clusterCamera;
             _cachedAdditionalLightsClusterAtlas = clusterCamera.HasValue ? reflectionAtlas : null;
             _cachedPackedAdditionalLinear = packed;
+            _cachedPackedAdditionalGamma = null;
             _packedAdditionalGeneration++;
             _perObjectLightIndicesCache.Clear();
             return packed;
+        }
+
+        private PackedUrpAdditionalLights GetPackedAdditionalLights(SceneFrameContext frameCtx, bool isLinear)
+        {
+            var linear = frameCtx.PackedAdditionalLinear;
+            if (isLinear || linear.Count == 0)
+            {
+                return linear;
+            }
+
+            if (_cachedPackedAdditionalGamma != null)
+            {
+                return _cachedPackedAdditionalGamma;
+            }
+
+            // Pack gamma additional-light colors on demand without re-running Forward+ spatial clustering.
+            var gamma = UrpRenderPipelineProvider.PackAdditionalLights(
+                _cachedAdditionalLightsSource,
+                linearColorSpace: false,
+                reflectionProbeCount: _cachedAdditionalLightsProbeCount,
+                additionalLightStride: UrpRenderPipelineProvider.AdditionalLightBufferStride,
+                clusterCamera: null,
+                probeBounds: default);
+            _cachedPackedAdditionalGamma = gamma;
+            return gamma;
         }
 
         private static bool AdditionalLightsEqual(Scene3DLightInfo[]? cached, IReadOnlyList<Scene3DLightInfo>? current, int currentCount)
@@ -100,20 +126,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 stride: 16);
         }
 
-        private GpuBufferHandle GetOrUpdateDynamicAdditionalLightsBuffer(SceneFrameContext frameCtx, int declaredStride)
+        private GpuBufferHandle GetOrUpdateDynamicAdditionalLightsBuffer(SceneFrameContext frameCtx, int declaredStride, bool isLinear = true)
         {
             int stride = declaredStride >= UrpRenderPipelineProvider.AdditionalLightBufferStride
                 ? declaredStride
                 : UrpRenderPipelineProvider.AdditionalLightBufferStride;
-            if (!_dynamicAdditionalLightsByStride.TryGetValue(stride, out var entry))
+            var key = (stride, isLinear);
+            if (!_dynamicAdditionalLightsByStride.TryGetValue(key, out var entry))
             {
                 entry = new DynamicAdditionalLightsBufferEntry();
-                _dynamicAdditionalLightsByStride.Add(stride, entry);
+                _dynamicAdditionalLightsByStride.Add(key, entry);
             }
 
             if (entry.LastUpdatedFrameId != frameCtx.FrameId || !entry.Handle.IsValid)
             {
-                byte[] data = frameCtx.PackedAdditionalLinear.GetStructuredBufferBytesForStride(stride);
+                var packed = GetPackedAdditionalLights(frameCtx, isLinear);
+                byte[] data = packed.GetStructuredBufferBytesForStride(stride);
                 UploadOrResizeMutableStructuredBuffer(ref entry.Handle, ref entry.ByteLen, data, stride);
                 entry.LastUpdatedFrameId = frameCtx.FrameId;
             }

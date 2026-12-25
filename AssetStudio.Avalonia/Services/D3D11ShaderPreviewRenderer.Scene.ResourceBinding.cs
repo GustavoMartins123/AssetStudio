@@ -209,7 +209,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             for (int i = 0; i < structured.Length; i++)
             {
                 var sb = structured[i];
-                var handle = ResolveStructuredBuffer(sb, frameCtx);
+                var handle = ResolveStructuredBuffer(sb, frameCtx, scene.LinearColorSpace);
                 _device.SetStructuredBuffer(kind, sb.Slot, handle);
             }
 
@@ -324,7 +324,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private GpuBufferHandle ResolveStructuredBuffer(in CompiledStructuredBinding sb, SceneFrameContext frameCtx)
+        private GpuBufferHandle ResolveStructuredBuffer(in CompiledStructuredBinding sb, SceneFrameContext frameCtx, bool isLinear = true)
         {
             if (sb.DynamicKind == DynamicStructuredKind.HdrpDirectionalLights
                 && _hdrpDirectionalLightsBuffer.IsValid
@@ -357,7 +357,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     case DynamicStructuredKind.AdditionalLights
                         when sb.DeclaredStride == 0 || sb.DeclaredStride >= UrpRenderPipelineProvider.AdditionalLightBufferStride:
-                        return GetOrUpdateDynamicAdditionalLightsBuffer(frameCtx, sb.DeclaredStride);
+                        return GetOrUpdateDynamicAdditionalLightsBuffer(frameCtx, sb.DeclaredStride, isLinear);
                     case DynamicStructuredKind.ForwardPlusZBins
                         when _dynamicForwardPlusZBinSb.IsValid
                              && (sb.DeclaredStride == 0 || sb.DeclaredStride == 16):

@@ -109,8 +109,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _builtinGbufferResolveCb = _device.CreateBuffer<NumericsVector4>([default, default, default, default], PreviewBufferKind.Constant, mutable: true);
             }
             bool targetIsLinear = frame.Options.UnifiedMode || _linearTargets;
-            bool firstIsGamma = builtinList.Count > 0 && !GetMaterialByKey(builtinList[0].MaterialKey).IsLinear;
-            bool convertGammaToLinear = targetIsLinear && firstIsGamma;
+            bool allGamma = builtinList.Count > 0 && !GetMaterialByKey(builtinList[0].MaterialKey).IsLinear;
+            bool convertGammaToLinear = targetIsLinear && allGamma;
             var lightColor = targetIsLinear ? frame.MainLightColorLinear : frame.MainLightColorGamma;
             var ambient = targetIsLinear ? frame.AmbientEquatorLinear : ToSrgbVector(frame.AmbientEquatorLinear);
             ReadOnlySpan<NumericsVector4> cb =

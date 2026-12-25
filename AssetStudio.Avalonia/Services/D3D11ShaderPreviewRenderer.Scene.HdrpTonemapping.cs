@@ -72,7 +72,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (bloomActive)
             {
                 ComputeHdrpBloomThresholdCurve(state.Bloom.Threshold, out float lthresh, out var curve);
-                float uberInt = MathF.Pow(2f, Math.Clamp(state.Bloom.Intensity, 0f, 1f)) - 1f;
+                float uberInt = MathF.Pow(2f, MathF.Max(0f, float.IsFinite(state.Bloom.Intensity) ? state.Bloom.Intensity : 0f)) - 1f;
                 var tint = Vec3.Max(state.Bloom.TintLinear, Vec3.Zero);
                 float tintLum = tint.X * 0.2126f + tint.Y * 0.7152f + tint.Z * 0.0722f;
                 var tintNorm = tintLum > 1e-5f ? (tint / tintLum) : Vec3.One;

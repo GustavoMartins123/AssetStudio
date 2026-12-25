@@ -296,11 +296,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ctx.MainLightDirLH = -forwardLH;
                 if (mainInfo.IsRealtimeContributor)
                 {
-                    float intensity = float.IsFinite(mainInfo.Intensity) ? Math.Clamp(mainInfo.Intensity, 0f, 16f) : 1f;
+                    float intensity = float.IsFinite(mainInfo.Intensity) ? MathF.Max(0f, mainInfo.Intensity) : 1f;
                     var srgbRgb = mainInfo.EffectiveColorRgb;
                     var linRgb = SrgbVectorToLinear(srgbRgb);
-                    ctx.MainLightColorLinear = SanitizeColor(linRgb * intensity, maxChannel: 16f);
-                    ctx.MainLightColorGamma = SanitizeColor(srgbRgb * intensity, maxChannel: 16f);
+                    ctx.MainLightColorLinear = SanitizeColor(linRgb * intensity);
+                    ctx.MainLightColorGamma = SanitizeColor(srgbRgb * intensity);
                     ctx.MainLightShadowStrength = mainInfo.ShadowType != 0
                         ? Math.Clamp(float.IsFinite(mainInfo.ShadowStrength) ? mainInfo.ShadowStrength : 1f, 0f, 1f)
                         : 0f;
@@ -325,8 +325,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     new NumericsVector3(-sceneLighting.KeyLightDirection.X, sceneLighting.KeyLightDirection.Y, sceneLighting.KeyLightDirection.Z),
                     fallbackLightDirLH);
                 float keyScale = sceneLighting.UsingSceneLights ? 1f : 0.55f;
-                ctx.MainLightColorLinear = SanitizeColor(sceneLighting.KeyLightColor * keyScale, maxChannel: 16f);
-                ctx.MainLightColorGamma = ToSrgbVector(SanitizeColor(ctx.MainLightColorLinear, maxChannel: 1f));
+                ctx.MainLightColorLinear = SanitizeColor(sceneLighting.KeyLightColor * keyScale);
+                ctx.MainLightColorGamma = ToSrgbVector(ctx.MainLightColorLinear);
                 ctx.MainLightShadowStrength = ctx.MainLightColorLinear.LengthSquared() > 1e-6f ? 0.85f : 0f;
                 ctx.MainLightSoftShadows = true;
                 ctx.MainLightShadowBias = 0.05f;

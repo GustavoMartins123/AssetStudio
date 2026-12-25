@@ -199,6 +199,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             if (_diagPrePostTarget.IsValid && _diagPrePostWidth == width && _diagPrePostHeight == height)
             {
+                _diagResourcesAllocated = true;
                 return;
             }
             ReleaseTexture(_diagPrePostTarget);
@@ -211,7 +212,36 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _diagPrePostWidth = width;
             _diagPrePostHeight = height;
             _diagPrePostTargetBytes = (long)width * height * 8L;
+            _diagResourcesAllocated = true;
             RecomputeDiagnosticGpuBytes();
+        }
+
+        private void ReleaseDiagnosticPrePostTarget()
+        {
+            if (!_diagPrePostTarget.IsValid)
+            {
+                return;
+            }
+
+            ReleaseTexture(_diagPrePostTarget);
+            _diagPrePostTarget = default;
+            _diagPrePostWidth = _diagPrePostHeight = 0;
+            _diagPrePostTargetBytes = 0L;
+            RecomputeDiagnosticGpuBytes();
+            if (_diagGpuBytes == 0L
+                && !_diagColorTarget.IsValid
+                && !_diagIdTarget.IsValid
+                && !_diagDepthTarget.IsValid
+                && !_diagFallbackCube.IsValid
+                && !_diagPointClampSampler.IsValid
+                && !_diagFrameCb.IsValid
+                && !_diagObjectCb.IsValid
+                && !_diagPassCb.IsValid
+                && !_diagFullscreenPipeline.IsValid
+                && _diagSurfacePipelines.Count == 0)
+            {
+                _diagResourcesAllocated = false;
+            }
         }
 
         private void RecomputeDiagnosticGpuBytes()
@@ -350,7 +380,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private Half[]? CaptureDiagnosticPrePostProcessing(int width, int height, Scene3DShaderRenderOptions options)
         {
-            EnsureDiagnosticResources(width, height);
+            if (options.DiagnosticMode == Scene3DDiagnosticBufferMode.PrePostProcessing)
+            {
+                EnsureDiagnosticResources(width, height);
+            }
             EnsureDiagnosticPrePostTarget(width, height);
             _device.ClearBindings();
             _device.CopyColor(_target, _diagPrePostTarget, resolveMultisample: false);
@@ -983,7 +1016,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var values = mat.Scene.Values;
             var baseColor = FindMaterialVector(values, DiagBaseColorKeys, NumericsVector4.One);
-            var emissionColor = FindMaterialVector(values, DiagEmissionColorKeys, NumericsVector4.Zero);
             if (!mat.IsLinear)
             {
                 baseColor = new NumericsVector4(
@@ -991,15 +1023,36 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     SrgbToLinearChannel(baseColor.Y),
                     SrgbToLinearChannel(baseColor.Z),
                     baseColor.W);
+            }
+
+            // PropertyResolutionStage already converts non-linear emission colors when mat.IsLinear is true;
+            // only convert here when the material stayed in gamma space or came from an explicit LDR slot.
+            NumericsVector4 emissionColor;
+            if (TryFindMaterialVector(values, DiagEmissionColorKeys, out var foundEmission))
+            {
+                emissionColor = mat.IsLinear
+                    ? new NumericsVector4(
+                        SanitizeNonNegativeFinite(foundEmission.X),
+                        SanitizeNonNegativeFinite(foundEmission.Y),
+                        SanitizeNonNegativeFinite(foundEmission.Z),
+                        1f)
+                    : new NumericsVector4(
+                        SrgbToLinearChannel(foundEmission.X),
+                        SrgbToLinearChannel(foundEmission.Y),
+                        SrgbToLinearChannel(foundEmission.Z),
+                        1f);
+            }
+            else if (values != null && values.TryGetValue("_EmissiveColorLDR", out var emissiveLdr))
+            {
                 emissionColor = new NumericsVector4(
-                    SrgbToLinearChannel(emissionColor.X),
-                    SrgbToLinearChannel(emissionColor.Y),
-                    SrgbToLinearChannel(emissionColor.Z),
+                    SrgbToLinearChannel(emissiveLdr.X),
+                    SrgbToLinearChannel(emissiveLdr.Y),
+                    SrgbToLinearChannel(emissiveLdr.Z),
                     1f);
             }
             else
             {
-                emissionColor = new NumericsVector4(emissionColor.X, emissionColor.Y, emissionColor.Z, 1f);
+                emissionColor = new NumericsVector4(0f, 0f, 0f, 1f);
             }
 
             float hdrpExposure = ResolveFallbackHdrpExposureScale(frameCtx);
@@ -1084,6 +1137,29 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             return default;
         }
+
+        private static bool TryFindMaterialVector(
+            IReadOnlyDictionary<string, NumericsVector4>? values,
+            string[] keys,
+            out NumericsVector4 result)
+        {
+            if (values != null)
+            {
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    if (values.TryGetValue(keys[i], out var value))
+                    {
+                        result = value;
+                        return true;
+                    }
+                }
+            }
+            result = default;
+            return false;
+        }
+
+        private static float SanitizeNonNegativeFinite(float value) =>
+            float.IsFinite(value) && value > 0f ? value : 0f;
 
         private static NumericsVector4 FindMaterialVector(
             IReadOnlyDictionary<string, NumericsVector4>? values,

@@ -42,8 +42,7 @@ internal sealed class SceneFrameTargets(IShaderPreviewDevice device) : IDisposab
             Linear = linear;
             _unified = unifiedMode;
             HasStencil = needStencil;
-            bool isD3D11 = device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
-            bool useHdrTarget = unifiedMode || (Linear && isD3D11);
+            bool useHdrTarget = unifiedMode || Linear;
             var colorFormat = useHdrTarget ? PreviewTextureFormat.Rgba16Float : PreviewTextureFormat.Rgba8Unorm;
             bool colorSrgb = Linear && !useHdrTarget;
 

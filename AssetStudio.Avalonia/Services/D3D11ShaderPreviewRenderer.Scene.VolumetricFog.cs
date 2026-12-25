@@ -182,7 +182,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.UpdateBuffer<VolumetricFogCb>(_volumetricFogCb, [cb]);
 
             _device.ClearBindings();
-            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+            CopyTargetToOpaqueCopy();
 
             if (useCompute)
             {

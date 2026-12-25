@@ -173,7 +173,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             values["_WorldSpaceLightPos0"] = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
             values["_LightColor0"] = new NumericsVector4(mainColor, 1f);
 
-            // Real L2/Trilight/Flat/Studio SH
+            // Real L2/Trilight/Flat/Studio SH (always linear in Unity; UNITY_COLORSPACE_GAMMA shaders convert after evaluation).
             var sh = frameCtx.AmbientSh;
             values["unity_SHAr"] = sh.ShAr;
             values["unity_SHAg"] = sh.ShAg;
@@ -191,9 +191,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             values["unity_AmbientGround"] = new NumericsVector4(gndUniform, 1f);
             values["glstate_lightmodel_ambient"] = new NumericsVector4(eqUniform, 1f);
             values["UNITY_LIGHTMODEL_AMBIENT"] = new NumericsVector4(eqUniform, 1f);
-            values["_GlossyEnvironmentColor"] = new NumericsVector4(frameCtx.AmbientEquatorLinear, 1f);
-            values["glossyEnvironmentColor"] = new NumericsVector4(frameCtx.AmbientEquatorLinear, 1f);
-            values["unity_IndirectSpecColor"] = new NumericsVector4(frameCtx.AmbientEquatorLinear, 1f);
+            values["_GlossyEnvironmentColor"] = new NumericsVector4(eqUniform, 1f);
+            values["glossyEnvironmentColor"] = new NumericsVector4(eqUniform, 1f);
+            values["unity_IndirectSpecColor"] = new NumericsVector4(eqUniform, 1f);
 
             // Fog
             values["unity_FogParams"] = isLinear ? frameCtx.FogParamsLinear : frameCtx.FogParamsGamma;
@@ -279,9 +279,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 NumericsVector3.Normalize(new NumericsVector3(0.62f, 0.45f, -0.58f)));
 
             float keyScale = lighting.UsingSceneLights ? 1f : 0.55f;
-            var mainLightColor = SanitizeColor(lighting.KeyLightColor * keyScale, maxChannel: 4f);
-            var fillColor = SanitizeColor(lighting.FillLightColor * 0.55f, maxChannel: 2f);
-            var ambient = SanitizeColor(lighting.AmbientColor, maxChannel: 2f);
+            var mainLightColor = SanitizeColor(lighting.KeyLightColor * keyScale);
+            var fillColor = SanitizeColor(lighting.FillLightColor * 0.55f);
+            var ambient = SanitizeColor(lighting.AmbientColor);
 
             var skyLinear = ambient * new NumericsVector3(1.05f, 1.15f, 1.32f);
             var groundLinear = ambient * new NumericsVector3(0.55f, 0.52f, 0.48f);
@@ -312,9 +312,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             values["unity_AmbientGround"] = new NumericsVector4(groundUniform, 1f);
             values["glstate_lightmodel_ambient"] = new NumericsVector4(equatorUniform, 1f);
             values["UNITY_LIGHTMODEL_AMBIENT"] = new NumericsVector4(equatorUniform, 1f);
-            values["_GlossyEnvironmentColor"] = new NumericsVector4(equatorLinear, 1f);
-            values["glossyEnvironmentColor"] = new NumericsVector4(equatorLinear, 1f);
-            values["unity_IndirectSpecColor"] = new NumericsVector4(equatorLinear, 1f);
+            values["_GlossyEnvironmentColor"] = new NumericsVector4(equatorUniform, 1f);
+            values["glossyEnvironmentColor"] = new NumericsVector4(equatorUniform, 1f);
+            values["unity_IndirectSpecColor"] = new NumericsVector4(equatorUniform, 1f);
         }
 
         private static NumericsVector3 NormalizeDirectionOrDefault(NumericsVector3 dir, NumericsVector3 fallback)
@@ -327,15 +327,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return dir / MathF.Sqrt(lenSq);
         }
 
-        private static NumericsVector3 SanitizeColor(NumericsVector3 color, float maxChannel) => new(
+        private static NumericsVector3 SanitizeColor(NumericsVector3 color, float maxChannel = float.MaxValue) => new(
             float.IsFinite(color.X) ? Math.Clamp(color.X, 0f, maxChannel) : 0f,
             float.IsFinite(color.Y) ? Math.Clamp(color.Y, 0f, maxChannel) : 0f,
             float.IsFinite(color.Z) ? Math.Clamp(color.Z, 0f, maxChannel) : 0f);
 
         private static NumericsVector3 ToSrgbVector(NumericsVector3 linear) => new(
-            LinearToSrgbChannel(linear.X),
-            LinearToSrgbChannel(linear.Y),
-            LinearToSrgbChannel(linear.Z));
+            LinearToSrgbExtendedChannel(linear.X),
+            LinearToSrgbExtendedChannel(linear.Y),
+            LinearToSrgbExtendedChannel(linear.Z));
 
         private static void EnsureMaterialFrameValues(SceneMaterial material, SceneFrameContext frameCtx)
         {
@@ -515,7 +515,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (unified && framePatches is { Length: > 0 })
             {
-                ApplyFramePatches(dest, framePatches, frameCtx);
+                ApplyFramePatches(dest, framePatches, frameCtx, scene.LinearColorSpace);
             }
 
             ApplyTemporalAndEffectsFramePatches(dest, targetBuffer, frameCtx);

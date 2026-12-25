@@ -176,7 +176,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+            CopyTargetToOpaqueCopy();
             var cb = new HdrpDistortionApplyCb
             {
                 ScreenSize = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, 1f / frameCtx.Height)

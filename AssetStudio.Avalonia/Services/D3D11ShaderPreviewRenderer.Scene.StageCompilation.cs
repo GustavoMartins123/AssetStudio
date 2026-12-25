@@ -457,7 +457,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 throw new NotSupportedException($"pass '{draw.Pass.PassName}' reads structured buffers");
             }
 
-            bool effectiveLinear = isLinear ?? (isSrp || scene.LinearColorSpace);
+            bool effectiveLinear = isLinear ?? scene.LinearColorSpace;
             var activeCaptures = grabTextures ?? NoCapturedTextures;
             var compiledBuffers = new CompiledConstantBuffer[stage.Buffers.Length];
             var perDrawList = new List<CompiledConstantBuffer>();

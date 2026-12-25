@@ -21,9 +21,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
-        private static void ApplyFramePatches(Span<byte> dest, FramePatchSlot[] patches, SceneFrameContext frameCtx)
+        private void ApplyFramePatches(Span<byte> dest, FramePatchSlot[] patches, SceneFrameContext frameCtx, bool isLinear = true)
         {
             var packedAdd = frameCtx.PackedAdditionalLinear;
+            PackedUrpAdditionalLights? packedAddColor = isLinear ? packedAdd : null;
             var defaultPos = new NumericsVector4(0f, 1f, 0f, 0f);
             var defaultColor = NumericsVector4.Zero;
             var defaultAtten = new NumericsVector4(0f, 1f, 0f, 1f);
@@ -78,7 +79,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         WriteVectorArray(dest, p.Offset, p.Columns, p.ArraySize, packedAdd.Positions, defaultPos);
                         break;
                     case FramePatchKind.AdditionalLightsColor:
-                        WriteVectorArray(dest, p.Offset, p.Columns, p.ArraySize, packedAdd.Colors, defaultColor);
+                        packedAddColor ??= GetPackedAdditionalLights(frameCtx, isLinear: false);
+                        WriteVectorArray(dest, p.Offset, p.Columns, p.ArraySize, packedAddColor.Colors, defaultColor);
                         break;
                     case FramePatchKind.AdditionalLightsAttenuation:
                         WriteVectorArray(dest, p.Offset, p.Columns, p.ArraySize, packedAdd.Attenuations, defaultAtten);

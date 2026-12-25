@@ -270,7 +270,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             isSrp: isSrp,
                             materialTextures,
                             ownedConstantBuffers,
-                            isForwardBase: false);
+                            isForwardBase: false,
+                            isLinear: true);
                         var compiledFragment = CompileStage(
                             skyboxScene,
                             draw,
@@ -281,7 +282,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             isSrp: isSrp,
                             materialTextures,
                             ownedConstantBuffers,
-                            isForwardBase: false);
+                            isForwardBase: false,
+                            isLinear: true);
 
                         compiledPasses[drawIndex] = new CompiledPass(
                             draw,
@@ -327,7 +329,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             using (_device.EnterContextScope())
             {
                 var gpuTex = GetOrUploadSharedTexture(cubemap, "unity_SpecCube0");
-                float clampedIntensity = float.IsFinite(intensity) ? Math.Clamp(intensity, 0f, 8f) : 1f;
+                float clampedIntensity = float.IsFinite(intensity) ? MathF.Max(0f, intensity) : 1f;
                 bool resolvedIsHdr = isHdr ?? UrpRenderPipelineProvider.IsHdrTextureFormat(format);
                 _customEnvReflection = new CustomEnvReflectionEntry(gpuTex, format, clampedIntensity, resolvedIsHdr);
             }
@@ -367,7 +369,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
 
                     var gpuTex = GetOrUploadSharedTexture(probe.Cubemap, $"unity_SpecCube_Probe_{i}");
-                    float intensity = float.IsFinite(probe.Intensity) ? Math.Clamp(probe.Intensity, 0f, 8f) : 1f;
+                    float intensity = float.IsFinite(probe.Intensity) ? MathF.Max(0f, probe.Intensity) : 1f;
                     var hdrLinear = UrpRenderPipelineProvider.ComputeSpecCubeHdrParams(probe.SourceFormat, intensity, probe.IsHdr, linearColorSpace: true);
                     var hdrGamma = UrpRenderPipelineProvider.ComputeSpecCubeHdrParams(probe.SourceFormat, intensity, probe.IsHdr, linearColorSpace: false);
                     bool useRgbM = probe.IsHdr && !UrpRenderPipelineProvider.IsHdrTextureFormat(probe.SourceFormat);
@@ -465,9 +467,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var maskGpu = entry.ShadowMask != null
                     ? GetOrUploadSharedTexture(entry.ShadowMask, $"unity_ShadowMask_{entry.Index}") : default;
 
-                var hdrLinear = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, linearColorSpace: true);
-                var hdrGamma = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, linearColorSpace: false);
-                float fallbackScale = UrpRenderPipelineProvider.IsHdrTextureFormat(entry.ColorFormat) ? 1f : 2f;
+                var hdrLinear = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, entry.LightmapFormat, linearColorSpace: true);
+                var hdrGamma = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, entry.LightmapFormat, linearColorSpace: false);
+                float fallbackScale = entry.LightmapFormat == 8 || UrpRenderPipelineProvider.IsHdrTextureFormat(entry.ColorFormat) ? 1f : 2f;
                 _lightmaps[entry.Index] = new CompiledLightmap(entry.Index, colorGpu, dirGpu, maskGpu, hdrLinear, hdrGamma, fallbackScale);
             }
         }
@@ -765,14 +767,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             // Real L2 / Trilight / Flat / Studio SH
             var fallbackAmbient = lighting != null
-                ? SanitizeColor(lighting.AmbientColor, maxChannel: 2f)
+                ? SanitizeColor(lighting.AmbientColor)
                 : new NumericsVector3(0.08f, 0.09f, 0.11f);
             var mainLightForSh = new ShaderPreviewLight(frameCtx.MainLightDirLH, frameCtx.MainLightColorLinear);
             frameCtx.AmbientSh = UrpRenderPipelineProvider.ComputeSceneEnvironmentSh(env, fallbackAmbient, mainLightForSh, useSceneEnv);
 
             if (useSceneEnv && env is { HasRenderSettings: true })
             {
-                float ambIntensity = float.IsFinite(env.AmbientIntensity) ? Math.Clamp(env.AmbientIntensity, 0f, 8f) : 1f;
+                float ambIntensity = float.IsFinite(env.AmbientIntensity) ? MathF.Max(0f, env.AmbientIntensity) : 1f;
                 frameCtx.AmbientSkyLinear = SrgbVectorToLinear(env.AmbientSkyColor) * ambIntensity;
                 frameCtx.AmbientEquatorLinear = SrgbVectorToLinear(env.AmbientEquatorColor) * ambIntensity;
                 frameCtx.AmbientGroundLinear = SrgbVectorToLinear(env.AmbientGroundColor) * ambIntensity;
@@ -785,7 +787,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             float envReflIntensity = useSceneEnv && env is { HasRenderSettings: true } && float.IsFinite(env.ReflectionIntensity)
-                ? Math.Clamp(env.ReflectionIntensity, 0f, 8f)
+                ? MathF.Max(0f, env.ReflectionIntensity)
                 : 1f;
             frameCtx.ReflectionIntensity = envReflIntensity;
 

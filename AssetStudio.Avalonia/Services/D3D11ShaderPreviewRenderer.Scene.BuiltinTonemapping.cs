@@ -53,6 +53,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, default);
         }
 
+        private ShaderPreviewRenderer.GpuTexture PrepareBuiltinGammaOpaqueCopy(int width, int height, out bool ranFullscreenCopy)
+        {
+            var dst = EnsureBuiltinGammaOpaqueCopy(width, height);
+            if (_builtinGammaOpaqueCopyVersion == _opaqueCopyVersion && _builtinGammaOpaqueCopyVersion > 0)
+            {
+                ranFullscreenCopy = false;
+                return dst;
+            }
+            _device.ClearBindings();
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: dst.Image,
+                DepthTarget: default,
+                Pipeline: _linearToSrgbCopyPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: width,
+                ViewportHeight: height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, _opaqueCopy.Image);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveLinearSamplerSlot, _fallbackLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, default);
+            _builtinGammaOpaqueCopyVersion = _opaqueCopyVersion;
+            ranFullscreenCopy = true;
+            return dst;
+        }
+
         private byte[] ExecuteGpuAcesTonemapAndPresent(
             GpuTextureHandle hdrTarget,
             int width,
@@ -62,14 +89,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             SceneFrameContext frameCtx,
             Scene3DCameraColor? cameraColor,
             out nint sharedHandle,
-            out int presentSlotIndex)
+            out int presentSlotIndex,
+            bool passThroughGamma = false)
         {
             EnsureFullscreenPostPipelines();
             var parameters = cameraColor?.ShaderParameters ?? default;
-            if (parameters != _cameraColorParameters)
+            var resolveOptions = new NumericsVector4(
+                options.PreserveOutputAlpha ? 1f : 0f,
+                passThroughGamma ? 1f : 0f,
+                0f,
+                0f);
+            if (parameters != _cameraColorParameters || resolveOptions != _cameraColorOptions)
             {
-                _device.UpdateBuffer(_cameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(ref parameters, 1));
+                Span<NumericsVector4> cb = [parameters, resolveOptions];
+                _device.UpdateBuffer<NumericsVector4>(_cameraColorBuffer, cb);
                 _cameraColorParameters = parameters;
+                _cameraColorOptions = resolveOptions;
             }
             using var target = _presentTargets.Acquire(width, height, options.UseSharedPresent, frameId);
             RunAcesTonemapPass(hdrTarget, target.Texture, width, height);

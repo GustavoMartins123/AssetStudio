@@ -104,6 +104,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 PrimaryPipelineSortId = passes.Length > 0 ? passes[0].Gpu.PipelineSortId : 0;
                 PrimaryCull = passes.Length > 0 ? passes[0].Operation.Pass.State.Cull : ShaderPreviewCull.Back;
                 PrimaryTwoSided = PrimaryCull == ShaderPreviewCull.Off;
+                IsDepthPrepassAlphaTested = passes.Length > 0 && (
+                    passes[0].Operation.Pass.State.AlphaToMask
+                    || passes[0].Operation.Pass.Keywords.Contains("_ALPHATEST_ON", StringComparer.Ordinal)
+                    || ShaderPreviewRenderer.NeedsFragmentInDepthPass(passes[0].Operation.Pass.Fragment.Bytecode));
+                HasColorBlend = passes.Any(static p => HasColorBlending(p.Operation.Pass.State));
+                HasDestinationDependentBlend = passes.Any(static p => RequiresDestinationColorBlend(p.Operation.Pass.State));
                 UsesStencil = passes.Any(static p => p.Operation.Pass.State.Stencil != null)
                     || (forwardAddPass?.Operation.Pass.State.Stencil != null);
                 SmoothnessEstimate = ResolveMaterialSmoothnessEstimate(scene);
@@ -196,6 +202,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int PrimaryPipelineSortId { get; }
             public ShaderPreviewCull PrimaryCull { get; }
             public bool PrimaryTwoSided { get; }
+            public bool IsDepthPrepassAlphaTested { get; }
+            public bool HasColorBlend { get; }
+            public bool HasDestinationDependentBlend { get; }
             public bool UsesStencil { get; init; }
             public float SmoothnessEstimate { get; }
             public float DecalMeshDepthBias { get; }
@@ -411,7 +420,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 throw new NotSupportedException(extractReason);
             }
 
-            bool isLinear = isSrp || scene.LinearColorSpace;
+            bool isLinear = scene.LinearColorSpace;
             // Terrain paints extra layers additively over a surface that already wrote depth.
             bool blendedSurface = draws.Any(static d => !d.IsTerrainLayerAddPass && HasColorBlending(d.Pass.State));
             bool transparent = !isDeferredGBuffer && (blendedSurface || (isSrp ? scene.RenderQueue > 2500 : grabTextures.Count > 0));

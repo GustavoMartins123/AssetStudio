@@ -50,6 +50,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             : 1.055f * MathF.Pow(linear, 1f / 2.4f) - 0.055f;
     }
 
+    internal static float LinearToSrgbExtendedChannel(float linear)
+    {
+        if (!float.IsFinite(linear) || linear <= 0f)
+        {
+            return 0f;
+        }
+        return linear <= 0.0031308f
+            ? 12.92f * linear
+            : 1.055f * MathF.Pow(linear, 1f / 2.4f) - 0.055f;
+    }
+
     internal static float SrgbToLinearChannel(float srgb)
     {
         if (!float.IsFinite(srgb) || srgb <= 0f)
@@ -119,31 +130,40 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 destination[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
                 destination[o + 3] = 255;
             }
-            else if (a > 1e-4f)
+            else
             {
+                // Decompose premultiplied HDR into coverage-bounded straight alpha and additive excess
+                // so faint/zero alpha preserves additive radiance continuously with no discontinuity.
                 float alphaClamped = Math.Clamp(a, 0f, 1f);
-                float invA = 1f / alphaClamped;
-                float sr = LinearToSrgbChannel(AcesToneMap(r * invA)) * alphaClamped;
-                float sg = LinearToSrgbChannel(AcesToneMap(g * invA)) * alphaClamped;
-                float sb = LinearToSrgbChannel(AcesToneMap(b * invA)) * alphaClamped;
+                float rPos = r > 0f ? r : 0f;
+                float gPos = g > 0f ? g : 0f;
+                float bPos = b > 0f ? b : 0f;
+                float sr;
+                float sg;
+                float sb;
+                if (alphaClamped > 0f)
+                {
+                    float invA = 1f / alphaClamped;
+                    float covR = MathF.Min(rPos, alphaClamped);
+                    float covG = MathF.Min(gPos, alphaClamped);
+                    float covB = MathF.Min(bPos, alphaClamped);
+                    float excR = rPos - covR;
+                    float excG = gPos - covG;
+                    float excB = bPos - covB;
+                    sr = LinearToSrgbChannel(AcesToneMap(covR * invA)) * alphaClamped + LinearToSrgbChannel(AcesToneMap(excR));
+                    sg = LinearToSrgbChannel(AcesToneMap(covG * invA)) * alphaClamped + LinearToSrgbChannel(AcesToneMap(excG));
+                    sb = LinearToSrgbChannel(AcesToneMap(covB * invA)) * alphaClamped + LinearToSrgbChannel(AcesToneMap(excB));
+                }
+                else
+                {
+                    sr = LinearToSrgbChannel(AcesToneMap(rPos));
+                    sg = LinearToSrgbChannel(AcesToneMap(gPos));
+                    sb = LinearToSrgbChannel(AcesToneMap(bPos));
+                }
                 destination[o] = ToByte(sr);
                 destination[o + 1] = ToByte(sg);
                 destination[o + 2] = ToByte(sb);
                 destination[o + 3] = ToByte(alphaClamped);
-            }
-            else if (r > 1e-6f || g > 1e-6f || b > 1e-6f)
-            {
-                destination[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
-                destination[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
-                destination[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
-                destination[o + 3] = 0;
-            }
-            else
-            {
-                destination[o] = 0;
-                destination[o + 1] = 0;
-                destination[o + 2] = 0;
-                destination[o + 3] = 0;
             }
         }
 
@@ -158,12 +178,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
     internal static ShaderPreviewState AdjustTransparentOverlayBlend(ShaderPreviewState state)
     {
-        if (!state.Blend || state.Operation != ShaderPreviewBlendOp.Add)
+        if (!state.Blend)
         {
             return state;
         }
 
-        if (state.Source == ShaderPreviewBlend.SrcAlpha && state.Destination == ShaderPreviewBlend.OneMinusSrcAlpha)
+        if (state.Operation != ShaderPreviewBlendOp.Add)
+        {
+            if (state.Operation is ShaderPreviewBlendOp.Max or ShaderPreviewBlendOp.Min)
+            {
+                return state with
+                {
+                    SourceAlpha = ShaderPreviewBlend.One,
+                    DestinationAlpha = ShaderPreviewBlend.One,
+                    AlphaOperation = state.Operation
+                };
+            }
+
+            return state with
+            {
+                SourceAlpha = ShaderPreviewBlend.One,
+                DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha,
+                AlphaOperation = ShaderPreviewBlendOp.Add
+            };
+        }
+
+        if ((state.Source == ShaderPreviewBlend.SrcAlpha || state.Source == ShaderPreviewBlend.One)
+            && state.Destination == ShaderPreviewBlend.OneMinusSrcAlpha)
         {
             return state with
             {
@@ -179,6 +220,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 SourceAlpha = ShaderPreviewBlend.Zero,
                 DestinationAlpha = ShaderPreviewBlend.One,
+                AlphaOperation = ShaderPreviewBlendOp.Add
+            };
+        }
+
+        if ((state.Source == ShaderPreviewBlend.DstColor && state.Destination is ShaderPreviewBlend.Zero or ShaderPreviewBlend.OneMinusSrcAlpha)
+            || (state.Source == ShaderPreviewBlend.Zero && state.Destination == ShaderPreviewBlend.SrcColor))
+        {
+            return state with
+            {
+                SourceAlpha = ShaderPreviewBlend.One,
+                DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha,
                 AlphaOperation = ShaderPreviewBlendOp.Add
             };
         }

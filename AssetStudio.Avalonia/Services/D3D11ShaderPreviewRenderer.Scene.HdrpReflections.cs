@@ -147,6 +147,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var source = _target;
             _target = _opaqueCopy.Image;
             _opaqueCopy = _opaqueCopy with { Image = source };
+            _opaqueCopyVersion++;
             LastSsrSceneInputs = new ScreenSpaceReflectionSceneInputs(
                 targets[0], true, 0f, true, _depthTexture, new(frame.Width, frame.Height, levels.Length + 1, true),
                 default, false, 0f, default);

@@ -200,7 +200,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             SceneFrameContext frameCtx,
             bool anyUrpDepthNormalsMaterial,
             bool anyUrpSamplesCameraNormals,
-            CancellationToken token)
+            CancellationToken token,
+            List<Scene3DShaderDraw>? opaqueGamma = null)
         {
             frameCtx.UrpDepthNormalsReady = false;
             frameCtx.UrpRenderingLayersReady = false;
@@ -285,6 +286,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 SceneVisibility.ExtractFrustumPlanes6(in frameCtx.ViewProj, IsReversedZProjection(in frameCtx.RenderProjection), frustumPlanes);
                 DrawUrpDepthNormalsPrepass(opaqueLinear, frameCtx, token, writeRenderingLayers, frustumPlanes);
                 DrawUrpDepthNormalsPrepass(opaqueDeferred, frameCtx, token, writeRenderingLayers, frustumPlanes);
+                if (opaqueGamma is { Count: > 0 })
+                {
+                    DrawUrpDepthNormalsPrepass(opaqueGamma, frameCtx, token, writeRenderingLayers, frustumPlanes);
+                }
                 _device.ClearBindings();
 
                 frameCtx.UrpDepthNormalsReady = true;
@@ -297,6 +302,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 // both SSAO and DBuffer decals reconstruct depth accurately on every real opaque mesh.
                 DrawDepthPrePassForBuiltIn(opaqueLinear, frameCtx, token, skipUrpDepthNormals: needsDepthNormals);
                 DrawDepthPrePassForBuiltIn(opaqueDeferred, frameCtx, token, skipUrpDepthNormals: needsDepthNormals);
+                if (opaqueGamma is { Count: > 0 })
+                {
+                    DrawDepthPrePassForBuiltIn(opaqueGamma, frameCtx, token, skipUrpDepthNormals: needsDepthNormals);
+                }
                 _device.ClearBindings();
             }
 

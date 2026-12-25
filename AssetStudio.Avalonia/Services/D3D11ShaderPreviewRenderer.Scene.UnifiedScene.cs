@@ -560,7 +560,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
 
                         _device.ClearBindings();
-                        _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                        CopyTargetToOpaqueCopy();
                         CopyCameraDepth(depthViews);
                     }
                     else
@@ -645,7 +645,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (drawSkyboxEarly)
                     {
                         _device.ClearBindings();
-                        _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                        CopyTargetToOpaqueCopy();
                         CopyCameraDepth(depthViews);
                     }
                 }
@@ -673,7 +673,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 else
                 {
                     RenderUrpPrepass(_opaqueLinearScratch, _opaqueDeferredScratch, frameCtx,
-                        anyUrpDepthNormalsMaterial, anyUrpSamplesCameraNormals, token);
+                        anyUrpDepthNormalsMaterial, anyUrpSamplesCameraNormals, token, _opaqueGammaScratch);
                 }
 
                 bool litAo = frameCtx.HasHdrpLitDraws && IsHdrpSsaoActive(frameCtx);
@@ -885,7 +885,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (anyTransparentSamplesCamera)
                 {
                     _device.ClearBindings();
-                    _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                    CopyTargetToOpaqueCopy();
                     CopyCameraDepth(depthViews);
                 }
 
@@ -906,14 +906,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 profiler?.BeginPostProcessing();
 
                 Half[]? prePostProcessingHdrRgba = null;
+                bool capturePrePostHdr = options.CapturePrePostProcessingHdr
+                    || options.DiagnosticMode == Scene3DDiagnosticBufferMode.PrePostProcessing;
                 bool hasDiagnosticRequest = options.DiagnosticMode != Scene3DDiagnosticBufferMode.None || options.CaptureIdBuffers;
-                if (!hasDiagnosticRequest && _diagResourcesAllocated)
+                if (!hasDiagnosticRequest && !capturePrePostHdr && _diagResourcesAllocated)
                 {
                     ReleaseDiagnosticResources();
                 }
-                if (options.DiagnosticMode == Scene3DDiagnosticBufferMode.PrePostProcessing)
+                if (capturePrePostHdr)
                 {
                     prePostProcessingHdrRgba = CaptureDiagnosticPrePostProcessing(width, height, options);
+                }
+                else if (_diagPrePostTarget.IsValid)
+                {
+                    ReleaseDiagnosticPrePostTarget();
                 }
 
                 // 7.55 Optional Post-Transparent Advanced HDR PostFX: Depth of Field & Camera Motion Blur
@@ -1021,6 +1027,27 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 else
                 {
+                    bool anyLinearTransparent = false;
+                    for (int ti = 0; ti < _transparentScratch.Count; ti++)
+                    {
+                        var td = _transparentScratch[ti];
+                        if (td.IsFallbackPbr || GetMaterialByKey(td.MaterialKey).IsLinear)
+                        {
+                            anyLinearTransparent = true;
+                            break;
+                        }
+                    }
+                    bool pureGammaNoTonemap = !frameCtx.IsHdrpScene
+                        && !frameCtx.HasHdrpVolumeState
+                        && !useUrpExtendedPostFx
+                        && !anyFallbackDraw
+                        && !anyLinearTransparent
+                        && nativeLinearCount == 0
+                        && _opaqueDeferredScratch.Count == 0
+                        && _hdrpDeferredScratch.Count == 0
+                        && _opaqueGammaScratch.Count > 0
+                        && urpEvaluatedColor is not { Tonemapping: not Scene3DTonemapping.None };
+
                     presentPixels = frameCtx.HasHdrpVolumeState
                         ? ExecuteGpuHdrpTonemapAndPresent(
                             _target,
@@ -1051,7 +1078,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 frameCtx,
                                 urpEvaluatedColor,
                                 out sharedHandle,
-                                out presentSlotIndex);
+                                out presentSlotIndex,
+                                passThroughGamma: pureGammaNoTonemap);
                 }
                 var openGlPacket = openGlSlot?.Publish();
                 float[] depthBuffer = CaptureDiagnosticDepthBufferIfRequested(frameCtx, in projection, options);
@@ -1092,7 +1120,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ObjectIdBuffer: objectIdBuffer,
                     MaterialIdBuffer: materialIdBuffer,
                     PrePostProcessingHdrRgba: prePostProcessingHdrRgba,
-                    ActiveDiagnosticMode: options.DiagnosticMode)
+                    ActiveDiagnosticMode: options.DiagnosticMode,
+                    IsPreExposedHdr: frameCtx.IsHdrpScene)
                 {
                     OpenGlPresentPacket = openGlPacket
                 };

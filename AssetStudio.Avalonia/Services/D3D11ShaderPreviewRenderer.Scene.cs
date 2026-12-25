@@ -214,6 +214,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private ForwardPlusClusterCamera? _cachedAdditionalLightsClusterCamera;
         private ProbeAtlas? _cachedAdditionalLightsClusterAtlas;
         private PackedUrpAdditionalLights? _cachedPackedAdditionalLinear;
+        private PackedUrpAdditionalLights? _cachedPackedAdditionalGamma;
         private long _packedAdditionalGeneration;
         private long _drawSeq;
         private static readonly ShaderPreviewTextureDimension[] ResidentStubProbeDimensions =
@@ -287,7 +288,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int ByteLen;
             public long LastUpdatedFrameId;
         }
-        private readonly Dictionary<int, DynamicAdditionalLightsBufferEntry> _dynamicAdditionalLightsByStride = new();
+        private readonly Dictionary<(int Stride, bool IsLinear), DynamicAdditionalLightsBufferEntry> _dynamicAdditionalLightsByStride = new();
         private GpuBufferHandle _dynamicForwardPlusZBinSb;
         private int _dynamicForwardPlusZBinSbByteLen;
         private GpuBufferHandle _dynamicForwardPlusTileSb;

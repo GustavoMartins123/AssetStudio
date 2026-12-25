@@ -83,7 +83,8 @@ public sealed record Scene3DShaderFrame(
     int[]? ObjectIdBuffer = null,
     int[]? MaterialIdBuffer = null,
     Half[]? PrePostProcessingHdrRgba = null,
-    Scene3DDiagnosticBufferMode ActiveDiagnosticMode = Scene3DDiagnosticBufferMode.None)
+    Scene3DDiagnosticBufferMode ActiveDiagnosticMode = Scene3DDiagnosticBufferMode.None,
+    bool IsPreExposedHdr = false)
 {
     internal VulkanZeroCopyFramePacket? VulkanPresentPacket { get; init; }
     internal OpenGlPreviewDevice.PresentPacket? OpenGlPresentPacket { get; init; }
@@ -127,7 +128,9 @@ internal readonly record struct Scene3DShaderRenderOptions(
     bool CaptureHdrPixels = false,
     Scene3DDiagnosticBufferMode DiagnosticMode = Scene3DDiagnosticBufferMode.None,
     bool CaptureIdBuffers = false,
-    bool CaptureDepthBuffer = false)
+    bool CaptureDepthBuffer = false,
+    bool CapturePrePostProcessingHdr = false,
+    bool PreserveOutputAlpha = false)
 {
     internal static Scene3DShaderRenderOptions LegacyDefault => new(
         EnableShadows: false,
@@ -155,7 +158,8 @@ internal sealed record Scene3DLightmapGpuEntry(
     ShaderPreviewTexture? ColorLightmap,
     TextureFormat ColorFormat = TextureFormat.RGBAHalf,
     ShaderPreviewTexture? DirLightmap = null,
-    ShaderPreviewTexture? ShadowMask = null);
+    ShaderPreviewTexture? ShadowMask = null,
+    int LightmapFormat = 0);
 
 internal sealed record Scene3DReflectionProbeGpuEntry(
     NumericsVector3 WorldPositionUnity,

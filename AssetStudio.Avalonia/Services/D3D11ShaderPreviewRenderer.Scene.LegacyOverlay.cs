@@ -56,7 +56,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 var (near, far) = ResolveProjectionNearFar(in projection, cameraNear, cameraFar);
                 var renderProjection = ConvertProjectionToReversedZ(projection, near, far);
-                bool useHdrTarget = _linearTargets && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+                bool useHdrTarget = _linearTargets;
 
                 _visibleScratch.Clear();
                 _opaqueScratch.Clear();
@@ -201,11 +201,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         NumericsVector3.Normalize(new NumericsVector3(-0.45f, 0.78f, 0.42f)))
                     : NumericsVector3.Normalize(new NumericsVector3(-0.45f, 0.78f, 0.42f));
                 frameCtx.MainLightColorLinear = sceneLighting != null
-                    ? SanitizeColor(sceneLighting.KeyLightColor * (sceneLighting.UsingSceneLights ? 1f : 0.55f), maxChannel: 4f)
+                    ? SanitizeColor(sceneLighting.KeyLightColor * (sceneLighting.UsingSceneLights ? 1f : 0.55f))
                     : new NumericsVector3(1.1f, 1.06f, 0.98f);
-                frameCtx.MainLightColorGamma = ToSrgbVector(SanitizeColor(frameCtx.MainLightColorLinear, maxChannel: 1f));
+                frameCtx.MainLightColorGamma = ToSrgbVector(frameCtx.MainLightColorLinear);
                 frameCtx.AmbientEquatorLinear = sceneLighting != null
-                    ? SanitizeColor(sceneLighting.AmbientColor, maxChannel: 2f)
+                    ? SanitizeColor(sceneLighting.AmbientColor)
                     : new NumericsVector3(0.28f, 0.30f, 0.34f);
                 frameCtx.AmbientSkyLinear = frameCtx.AmbientEquatorLinear;
                 frameCtx.AmbientGroundLinear = frameCtx.AmbientEquatorLinear;
@@ -298,7 +298,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (anyOpaqueSamplesCamera)
                 {
                     _device.ClearBindings();
-                    _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                    CopyTargetToOpaqueCopy();
                     CopyCameraDepth(depthViews);
                 }
 
@@ -346,10 +346,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         if (opaqueDepth[i] < srpDepth[i] - 1e-6f)
                         {
                             int o = i * 4;
-                            float r = Math.Clamp((float)builtinHdr[o], 0f, 1f);
-                            float g = Math.Clamp((float)builtinHdr[o + 1], 0f, 1f);
-                            float b = Math.Clamp((float)builtinHdr[o + 2], 0f, 1f);
-                            float a = Math.Clamp((float)builtinHdr[o + 3], 0f, 1f);
+                            float rawR = (float)builtinHdr[o];
+                            float rawG = (float)builtinHdr[o + 1];
+                            float rawB = (float)builtinHdr[o + 2];
+                            float rawA = (float)builtinHdr[o + 3];
+                            float r = float.IsFinite(rawR) ? MathF.Max(0f, rawR) : 0f;
+                            float g = float.IsFinite(rawG) ? MathF.Max(0f, rawG) : 0f;
+                            float b = float.IsFinite(rawB) ? MathF.Max(0f, rawB) : 0f;
+                            float a = float.IsFinite(rawA) ? Math.Clamp(rawA, 0f, 1f) : 0f;
                             opaqueColors[o] = ToByte(r);
                             opaqueColors[o + 1] = ToByte(g);
                             opaqueColors[o + 2] = ToByte(b);
@@ -357,9 +361,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                             if (anyTransparentSamplesCamera)
                             {
-                                srpHdr[o] = (Half)SrgbToLinearChannel(r);
-                                srpHdr[o + 1] = (Half)SrgbToLinearChannel(g);
-                                srpHdr[o + 2] = (Half)SrgbToLinearChannel(b);
+                                srpHdr[o] = (Half)MathF.Min(SrgbToLinearChannel(r), 65504f);
+                                srpHdr[o + 1] = (Half)MathF.Min(SrgbToLinearChannel(g), 65504f);
+                                srpHdr[o + 2] = (Half)MathF.Min(SrgbToLinearChannel(b), 65504f);
                                 srpHdr[o + 3] = (Half)1f;
                             }
                         }
@@ -368,6 +372,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (anyTransparentSamplesCamera)
                     {
                         _device.UpdateTexture2D(_opaqueCopy.Image, MemoryMarshal.AsBytes(srpHdr), checked(width * 8));
+                        _opaqueCopyVersion++;
                         CopyCameraDepth(depthViews);
                     }
 
@@ -393,7 +398,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     if (anyTransparentSamplesCamera)
                     {
-                        _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                        CopyTargetToOpaqueCopy();
                         CopyCameraDepth(depthViews);
                     }
 
@@ -405,7 +410,75 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 _device.ClearBindings();
                 _device.ClearColor(_target, NumericsVector4.Zero);
-                DrawLegacyList(_transparentScratch, transparentPass: true);
+
+                bool anyLinearTransparentInList = false;
+                bool anyGammaTransparentInList = false;
+                for (int i = 0; i < _transparentScratch.Count; i++)
+                {
+                    if (GetMaterialByKey(_transparentScratch[i].MaterialKey).IsLinear)
+                        anyLinearTransparentInList = true;
+                    else
+                        anyGammaTransparentInList = true;
+                }
+
+                bool mixedTransparentColorSpaces = useHdrTarget && anyLinearTransparentInList && anyGammaTransparentInList;
+                if (mixedTransparentColorSpaces)
+                {
+                    // Render contiguous gamma and linear transparent runs in separate color spaces before merging
+                    // into linear HDR _target so gamma transparents are never double-gamma-encoded or double-tonemapped.
+                    var savedOpaqueCopy = _opaqueCopy;
+                    int runStart = 0;
+                    while (runStart < _transparentScratch.Count)
+                    {
+                        var firstMat = GetMaterialByKey(_transparentScratch[runStart].MaterialKey);
+                        var runMode = ResolveGammaTransparentRunMode(firstMat, unifiedTransparentPass: true);
+                        _legacyTransparentRunScratch.Clear();
+                        bool runNeedsCameraCopy = false;
+                        while (runStart < _transparentScratch.Count
+                            && ResolveGammaTransparentRunMode(GetMaterialByKey(_transparentScratch[runStart].MaterialKey), unifiedTransparentPass: true) == runMode)
+                        {
+                            var runDraw = _transparentScratch[runStart++];
+                            _legacyTransparentRunScratch.Add(runDraw);
+                            if (runMode != GammaTransparentRunMode.None && GetMaterialByKey(runDraw.MaterialKey).HasCameraTextures)
+                            {
+                                runNeedsCameraCopy = true;
+                            }
+                        }
+
+                        if (runMode == GammaTransparentRunMode.None)
+                        {
+                            DrawLegacyList(_legacyTransparentRunScratch, transparentPass: true);
+                        }
+                        else
+                        {
+                            EnsureBuiltinGammaTarget(width, height);
+                            try
+                            {
+                                if (runNeedsCameraCopy && savedOpaqueCopy.Image.IsValid)
+                                {
+                                    _opaqueCopy = PrepareBuiltinGammaOpaqueCopy(width, height, out _);
+                                }
+                                _device.ClearBindings();
+                                _device.ClearColor(_builtinGammaTarget, NumericsVector4.Zero);
+                                DrawLegacyListToTarget(
+                                    _builtinGammaTarget,
+                                    _legacyTransparentRunScratch,
+                                    transparentPass: true,
+                                    useOverlayTransparentBlendOverride: runMode == GammaTransparentRunMode.TransparentMerge);
+                            }
+                            finally
+                            {
+                                _opaqueCopy = savedOpaqueCopy;
+                            }
+                            FlushGammaTransparentRun(runMode, _target, width, height);
+                            _device.ClearBindings();
+                        }
+                    }
+                }
+                else
+                {
+                    DrawLegacyList(_transparentScratch, transparentPass: true);
+                }
 
                 byte[]? transparentColors = null;
                 float[]? transparentDepth = null;
@@ -423,7 +496,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         anyLinearTransparent |= entry.Material.IsLinear;
                         anyTransparentSkipsDepth |= skipsDepth;
 
-                        if (!HasColorBlending(state))
+                        if (!HasAnyBlending(state))
                         {
                             _drawnUnblendedTransparentsScratch.Add(entry);
                             anyUnblendedSkipsDepth |= skipsDepth;
@@ -467,7 +540,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     if (useHdrTarget)
                     {
-                        if (anyLinearTransparent)
+                        if (anyLinearTransparent || mixedTransparentColorSpaces)
                         {
                             transparentColors = _readback.ReadHdrColorPixels(_target, width, height, transparent: true, unblendedDepth: unblendedDepth, reuseBuffer: options.ReuseReadbackBuffer);
                         }
@@ -498,11 +571,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 return new Scene3DShaderFrame(width, height, opaqueColors, opaqueDepth, rendered, transparentColors, transparentDepth);
 
-                void DrawLegacyList(List<Scene3DShaderDraw> list, bool transparentPass)
+                void DrawLegacyList(List<Scene3DShaderDraw> list, bool transparentPass) =>
+                    DrawLegacyListToTarget(_target, list, transparentPass);
+
+                void DrawLegacyListToTarget(
+                    GpuTextureHandle target,
+                    List<Scene3DShaderDraw> list,
+                    bool transparentPass,
+                    bool? useOverlayTransparentBlendOverride = null)
                 {
                     var bindState = default(PassBindState);
                     bindState.LastLightmapIndex = int.MinValue;
                     bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
+                    bool useOverlayBlend = useOverlayTransparentBlendOverride ?? transparentPass;
 
                     for (int i = 0; i < list.Count; i++)
                     {
@@ -527,7 +608,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             try
                             {
                                 DrawRealObject(
-                                    _target,
+                                    target,
                                     material,
                                     compiledPass,
                                     in mesh,
@@ -535,7 +616,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     ref bindState,
                                     frameCtx,
                                     ref drawCtx,
-                                    useOverlayTransparentBlend: transparentPass,
+                                    useOverlayTransparentBlend: useOverlayBlend,
                                     rebindPerDrawCbSlot,
                                     drawSeq: legacyDrawSeq);
                                 drawn = true;
@@ -544,7 +625,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     _drawnTransparentsScratch.Add((item, material, compiledPass));
                                 }
                             }
-                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                            catch (Exception ex) when (IsRecoverablePassException(ex))
                             {
                                 bindState = default;
                                 bindState.LastLightmapIndex = int.MinValue;

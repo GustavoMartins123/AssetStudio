@@ -58,7 +58,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             EnsureAdvancedDofResources();
             _device.ClearBindings();
-            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+            CopyTargetToOpaqueCopy();
 
             bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
             Vec4 params0;
@@ -163,7 +163,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             EnsureAdvancedMotionBlurResources();
             _device.ClearBindings();
-            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+            CopyTargetToOpaqueCopy();
 
             var cb = new AdvancedMotionBlurCb
             {
@@ -225,15 +225,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             EnsureAdvancedSplitToningResources();
             _device.ClearBindings();
-            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+            CopyTargetToOpaqueCopy();
 
             var cb = new AdvancedSplitToningCb
             {
                 ShadowsAndBalance = new Vec4(
-                    Vec3.Clamp(st.ShadowsColor, Vec3.Zero, Vec3.One),
+                    Vec3.Max(st.ShadowsColor, Vec3.Zero),
                     Math.Clamp(st.Balance * 0.01f, -1f, 1f)),
                 HighlightsAndFlag = new Vec4(
-                    Vec3.Clamp(st.HighlightsColor, Vec3.Zero, Vec3.One),
+                    Vec3.Max(st.HighlightsColor, Vec3.Zero),
                     1f)
             };
             _device.UpdateBuffer(_advSplitToningCb, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
@@ -397,10 +397,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     EnsureFullscreenPostPipelines();
                     var parameters = urpEvaluatedColor?.ShaderParameters ?? default;
-                    if (parameters != _cameraColorParameters)
+                    var resolveOptions = new System.Numerics.Vector4(options.PreserveOutputAlpha ? 1f : 0f, 0f, 0f, 0f);
+                    if (parameters != _cameraColorParameters || resolveOptions != _cameraColorOptions)
                     {
-                        _device.UpdateBuffer(_cameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(ref parameters, 1));
+                        Span<System.Numerics.Vector4> resolveCb = [parameters, resolveOptions];
+                        _device.UpdateBuffer<System.Numerics.Vector4>(_cameraColorBuffer, resolveCb);
                         _cameraColorParameters = parameters;
+                        _cameraColorOptions = resolveOptions;
                     }
                     RunAcesTonemapPass(hdrTarget, ldrScratch, width, height);
                 }

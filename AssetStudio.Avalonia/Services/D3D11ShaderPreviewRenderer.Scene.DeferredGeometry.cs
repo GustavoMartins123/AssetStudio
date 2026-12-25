@@ -24,6 +24,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        private readonly List<Scene3DShaderDraw> _builtinDeferredPartitionScratch = new();
+
         private void DrawDeferredOpaques(
             SceneFrameContext frame,
             BitsetReadOnlySet rendered,
@@ -46,12 +48,53 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             if (builtinList.Count > 0)
             {
-                DrawDeferredGBufferList(builtinList, frame, rendered, token);
-                if (isMainCamera)
+                bool firstLinear = GetMaterialByKey(builtinList[0].MaterialKey).IsLinear;
+                bool mixedColorSpace = false;
+                for (int i = 1; i < builtinList.Count; i++)
                 {
-                    _lastDeferredGBufferLayout = DeferredGBufferLayout.BuiltInUnorm;
+                    if (GetMaterialByKey(builtinList[i].MaterialKey).IsLinear != firstLinear)
+                    {
+                        mixedColorSpace = true;
+                        break;
+                    }
                 }
-                ResolveBuiltInGBuffer(frame, builtinList);
+
+                if (!mixedColorSpace)
+                {
+                    DrawDeferredGBufferList(builtinList, frame, rendered, token);
+                    if (isMainCamera)
+                    {
+                        _lastDeferredGBufferLayout = DeferredGBufferLayout.BuiltInUnorm;
+                    }
+                    ResolveBuiltInGBuffer(frame, builtinList);
+                }
+                else
+                {
+                    var partition = _builtinDeferredPartitionScratch;
+                    for (int passIdx = 0; passIdx < 2; passIdx++)
+                    {
+                        bool wantLinear = passIdx == 0;
+                        partition.Clear();
+                        for (int i = 0; i < builtinList.Count; i++)
+                        {
+                            var draw = builtinList[i];
+                            if (GetMaterialByKey(draw.MaterialKey).IsLinear == wantLinear)
+                            {
+                                partition.Add(draw);
+                            }
+                        }
+                        if (partition.Count == 0)
+                        {
+                            continue;
+                        }
+                        DrawDeferredGBufferList(partition, frame, rendered, token);
+                        if (isMainCamera)
+                        {
+                            _lastDeferredGBufferLayout = DeferredGBufferLayout.BuiltInUnorm;
+                        }
+                        ResolveBuiltInGBuffer(frame, partition);
+                    }
+                }
             }
             if (hdrpList.Count > 0)
             {

@@ -31,6 +31,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             || state.Destination != ShaderPreviewBlend.Zero
             || state.Operation != ShaderPreviewBlendOp.Add);
 
+    internal static bool RequiresDestinationColorBlend(ShaderPreviewState state) =>
+        HasColorBlending(state) && (
+            state.Source is ShaderPreviewBlend.DstColor
+                or ShaderPreviewBlend.OneMinusDstColor
+                or ShaderPreviewBlend.DstAlpha
+                or ShaderPreviewBlend.OneMinusDstAlpha
+            || state.Destination is ShaderPreviewBlend.SrcColor
+                or ShaderPreviewBlend.OneMinusSrcColor
+            || state.Operation != ShaderPreviewBlendOp.Add);
+
+    internal static bool HasAnyBlending(ShaderPreviewState state) =>
+        HasColorBlending(state)
+        || (state.Blend && (state.SourceAlpha != ShaderPreviewBlend.One
+            || state.DestinationAlpha != ShaderPreviewBlend.Zero
+            || state.AlphaOperation != ShaderPreviewBlendOp.Add));
+
     internal static bool IsMirroredTransform(in NumericsMatrix4x4 world)
     {
         float det3 = world.M11 * (world.M22 * world.M33 - world.M23 * world.M32)

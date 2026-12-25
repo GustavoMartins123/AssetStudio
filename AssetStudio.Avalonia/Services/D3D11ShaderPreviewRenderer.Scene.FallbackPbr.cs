@@ -80,14 +80,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuGraphicsPipelineHandle _acesTonemapResolvePipeline;
         private GpuBufferHandle _cameraColorBuffer;
         private NumericsVector4 _cameraColorParameters;
+        private NumericsVector4 _cameraColorOptions;
         private GpuGraphicsPipelineHandle _builtinGammaMergePipeline;
         private GpuGraphicsPipelineHandle _builtinGammaTransparentMergePipeline;
+        private GpuGraphicsPipelineHandle _linearToSrgbCopyPipeline;
         private bool _postPipelinesInitialized;
 
         // Unified extra targets (rebuilt on resize)
         private GpuTextureHandle _builtinGammaTarget;
         private int _builtinGammaWidth;
         private int _builtinGammaHeight;
+        private ShaderPreviewRenderer.GpuTexture _builtinGammaOpaqueCopy;
+        private int _builtinGammaOpaqueCopyWidth;
+        private int _builtinGammaOpaqueCopyHeight;
+        private long _opaqueCopyVersion;
+        private long _builtinGammaOpaqueCopyVersion = -1;
+        private readonly List<Scene3DShaderDraw> _legacyTransparentRunScratch = new();
 
         public int FallbackMaterialCount => _fallbackMaterialCount;
 
@@ -211,8 +219,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             using (_device.EnterContextScope())
             {
                 EnsureFallbackPbrResources();
-                var prepared = texture.Srgb == srgb ? texture : texture with { Srgb = srgb };
-                var gpuTex = UploadFallbackTexture(prepared, srgb ? "_FallbackBaseMap" : "_FallbackLinearMap");
+                bool effectiveSrgb = srgb && texture.Srgb;
+                var prepared = texture.Srgb == effectiveSrgb ? texture : texture with { Srgb = effectiveSrgb };
+                var gpuTex = UploadFallbackTexture(prepared, effectiveSrgb ? "_FallbackBaseMap" : "_FallbackLinearMap");
                 _fallbackSceneTextures[(textureIndex, srgb)] = gpuTex;
             }
         }
@@ -273,9 +282,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return UploadFallbackTexture(inlineTexture, debugName);
             }
 
-            if (gpuTextureIndex >= 0 && _fallbackSceneTextures.TryGetValue((gpuTextureIndex, srgb), out var uploaded))
+            if (gpuTextureIndex >= 0)
             {
-                return uploaded;
+                if (_fallbackSceneTextures.TryGetValue((gpuTextureIndex, srgb), out var uploaded))
+                {
+                    return uploaded;
+                }
+                if (srgb && _fallbackSceneTextures.TryGetValue((gpuTextureIndex, false), out var linearUploaded))
+                {
+                    return linearUploaded;
+                }
             }
 
             return default;
@@ -374,7 +390,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 State: fullscreenState,
                 VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                 VertexStride: 0));
-            _cameraColorBuffer = _device.CreateBuffer<NumericsVector4>([default], PreviewBufferKind.Constant, mutable: true);
+            _cameraColorBuffer = _device.CreateBuffer<NumericsVector4>([default, default], PreviewBufferKind.Constant, mutable: true);
 
             _builtinGammaMergePipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
@@ -404,6 +420,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                 VertexStride: 0));
 
+            _linearToSrgbCopyPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.LinearToSrgbCopyPs),
+                State: fullscreenState,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+
             if (!_fallbackLinearClampSampler.IsValid)
             {
                 _fallbackLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 2, WrapMode: 1));
@@ -423,11 +446,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _builtinGammaTarget = _device.CreateTexture(new PreviewTextureDesc(
                 Width: width,
                 Height: height,
-                Format: PreviewTextureFormat.Rgba8Unorm,
+                Format: PreviewTextureFormat.Rgba16Float,
                 Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource,
                 Srgb: false));
             _builtinGammaWidth = width;
             _builtinGammaHeight = height;
+        }
+
+        private ShaderPreviewRenderer.GpuTexture EnsureBuiltinGammaOpaqueCopy(int width, int height)
+        {
+            EnsureFullscreenPostPipelines();
+            if (_builtinGammaOpaqueCopy.Image.IsValid
+                && _builtinGammaOpaqueCopyWidth == width
+                && _builtinGammaOpaqueCopyHeight == height)
+            {
+                return new ShaderPreviewRenderer.GpuTexture(_builtinGammaOpaqueCopy.Image, _fallbackLinearClampSampler);
+            }
+
+            ReleaseTexture(_builtinGammaOpaqueCopy.Image);
+            var img = _device.CreateTexture(new PreviewTextureDesc(
+                Width: width,
+                Height: height,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                Srgb: false));
+            _builtinGammaOpaqueCopy = new ShaderPreviewRenderer.GpuTexture(img, _fallbackLinearClampSampler);
+            _builtinGammaOpaqueCopyWidth = width;
+            _builtinGammaOpaqueCopyHeight = height;
+            _builtinGammaOpaqueCopyVersion = -1;
+            return _builtinGammaOpaqueCopy;
         }
 
         private ShaderPreviewRenderer.GpuTexture CreateSolidInternalTexture2D(byte r, byte g, byte b, byte a, int wrapMode)
@@ -468,6 +515,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _fallbackSceneTextures.Clear();
             _fallbackFrameRingSlice = default;
             _fallbackFrameRingValidSeq = -1;
+            ReleaseTexture(_builtinGammaTarget);
+            ReleaseTexture(_builtinGammaOpaqueCopy.Image);
+            _builtinGammaTarget = default;
+            _builtinGammaWidth = 0;
+            _builtinGammaHeight = 0;
+            _builtinGammaOpaqueCopy = default;
+            _builtinGammaOpaqueCopyWidth = 0;
+            _builtinGammaOpaqueCopyHeight = 0;
+            _builtinGammaOpaqueCopyVersion = -1;
+            _opaqueCopyVersion++;
         }
 
         private void DisposeFallbackPbrResources()
@@ -479,6 +536,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseBuffer(_cameraColorBuffer);
             _cameraColorBuffer = default;
             _cameraColorParameters = default;
+            _cameraColorOptions = default;
             ReleaseBuffer(_fallbackObjectCb);
             ReleaseBuffer(_fallbackInstanceCb);
             _fallbackInstanceCb = default;
@@ -499,6 +557,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseSampler(_fallbackDirLightmapTex.Sampler);
             ReleaseTexture(_fallbackEmptyShadowMap);
             ReleaseTexture(_builtinGammaTarget);
+            ReleaseTexture(_builtinGammaOpaqueCopy.Image);
 
             _fallbackFrameCb = default;
             _hdrpProbeBlendCb = default;
@@ -513,14 +572,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _builtinGammaTarget = default;
             _builtinGammaWidth = 0;
             _builtinGammaHeight = 0;
+            _builtinGammaOpaqueCopy = default;
+            _builtinGammaOpaqueCopyWidth = 0;
+            _builtinGammaOpaqueCopyHeight = 0;
+            _builtinGammaOpaqueCopyVersion = -1;
+            _opaqueCopyVersion = 0;
             _fallbackResourcesInitialized = false;
             _postPipelinesInitialized = false;
             ReleaseGraphicsPipeline(_acesTonemapResolvePipeline);
             ReleaseGraphicsPipeline(_builtinGammaMergePipeline);
             ReleaseGraphicsPipeline(_builtinGammaTransparentMergePipeline);
+            ReleaseGraphicsPipeline(_linearToSrgbCopyPipeline);
             _acesTonemapResolvePipeline = default;
             _builtinGammaMergePipeline = default;
             _builtinGammaTransparentMergePipeline = default;
+            _linearToSrgbCopyPipeline = default;
             Array.Clear(_denseFallbackMaterials, 0, _fallbackSlotHighWater);
             Array.Fill(_fallbackPosDirectSlots, -1);
             Array.Fill(_fallbackNegDirectSlots, -1);

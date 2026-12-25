@@ -340,7 +340,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 float invExp = float.IsFinite(frameCtx.HdrpInverseExposureMultiplier) && frameCtx.HdrpInverseExposureMultiplier > 0f
                     ? frameCtx.HdrpInverseExposureMultiplier
                     : 1f;
-                float studioScale = Math.Clamp(invExp, 0.2f, 4096f);
+                float studioScale = invExp;
                 float iblIntensity = reflectionMult * studioScale;
 
                 frameCtx.HasHdrpLightingIbl = true;
@@ -691,7 +691,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     effSunDir = Vec3.Normalize(new Vec3(effSunDir.X, 0.04f, effSunDir.Z));
                 }
-                effSunColor = Vec3.Clamp(sunColorLinear, new Vec3(0.15f), new Vec3(12f));
+                var clampedSun = Vec3.Max(sunColorLinear, Vec3.Zero);
+                float sunPeak = MathF.Max(clampedSun.X, MathF.Max(clampedSun.Y, clampedSun.Z));
+                effSunColor = sunPeak > 1f ? clampedSun / sunPeak : clampedSun;
             }
             else
             {

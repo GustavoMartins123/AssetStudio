@@ -311,7 +311,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                         if (isBuiltInDepthPrePass)
                         {
-                            if (material.Passes.Length == 0 || !material.Passes[0].Operation.Pass.State.ZWrite)
+                            if (material.Passes.Length == 0
+                                || !material.Passes[0].Operation.Pass.State.ZWrite
+                                || material.IsDepthPrepassAlphaTested)
                             {
                                 cursor++;
                                 continue;

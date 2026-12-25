@@ -120,6 +120,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private bool NeedsD3D11DepthStencil() => _stencilMaterialCount > 0;
 
+        private void CopyTargetToOpaqueCopy()
+        {
+            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+            _opaqueCopyVersion++;
+        }
+
         private void EnsureTargets(int width, int height, bool unifiedMode)
         {
             bool effectiveLinear = unifiedMode || _linearMaterials;
@@ -139,6 +145,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _transparentDepthTexture = _frameTargets.TransparentDepth;
                 _opaqueCopy = _frameTargets.OpaqueCopy;
                 _depthCopy = _frameTargets.DepthCopy;
+                _opaqueCopyVersion++;
+                _builtinGammaOpaqueCopyVersion = -1;
             }
             EnsureDecalTargets();
         }

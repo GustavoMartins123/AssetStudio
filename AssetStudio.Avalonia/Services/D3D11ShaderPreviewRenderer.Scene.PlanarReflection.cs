@@ -172,6 +172,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var savedSceneLighting = frameCtx.SceneLighting;
             var savedTarget = _target;
             var savedDepth = _depthTexture;
+            var savedOpaqueCopy = _opaqueCopy;
             var savedHdrpSsaoReady = frameCtx.HdrpSsaoReady;
             var savedUrpSsaoReady = frameCtx.UrpSsaoReady;
             var savedG0 = _gbuffer0;
@@ -197,10 +198,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
+            bool anyPlanarGammaTransparent = false;
+            for (int i = 0; i < _planarTransparentScratch.Count; i++)
+            {
+                if (!_planarTransparentScratch[i].IsFallbackPbr
+                    && !GetMaterialByKey(_planarTransparentScratch[i].MaterialKey).IsLinear)
+                {
+                    anyPlanarGammaTransparent = true;
+                    break;
+                }
+            }
+            bool swappedPlanarGammaTarget = anyGammaInPlanar || anyPlanarGammaTransparent;
+
             try
             {
                 _target = _planarReflColor;
                 _depthTexture = _planarReflDepth;
+                _opaqueCopy = default;
+                if (swappedPlanarGammaTarget)
+                {
+                    if (_planarGammaSize != _planarReflSize)
+                    {
+                        ReleaseTexture(_planarGammaTarget);
+                        _planarGammaTarget = default;
+                        _planarGammaSize = _planarReflSize;
+                    }
+                    _builtinGammaTarget = _planarGammaTarget;
+                    _builtinGammaWidth = _planarGammaTarget.IsValid ? _planarGammaSize : 0;
+                    _builtinGammaHeight = _planarGammaTarget.IsValid ? _planarGammaSize : 0;
+                }
                 frameCtx.FrameId = ++_frameId;
                 frameCtx.Width = _planarReflSize;
                 frameCtx.Height = _planarReflSize;
@@ -279,27 +305,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 if (anyGammaInPlanar)
                 {
-                    if (_planarGammaSize != _planarReflSize)
-                    {
-                        ReleaseTexture(_planarGammaTarget);
-                        _planarGammaTarget = default;
-                        _planarGammaSize = _planarReflSize;
-                    }
-                    _builtinGammaTarget = _planarGammaTarget;
-                    _builtinGammaWidth = _planarGammaTarget.IsValid ? _planarGammaSize : 0;
-                    _builtinGammaHeight = _planarGammaTarget.IsValid ? _planarGammaSize : 0;
-                    try
-                    {
-                        EnsureBuiltinGammaTarget(_planarReflSize, _planarReflSize);
-                        _device.ClearBindings();
-                        _device.ClearColor(_builtinGammaTarget, Vec4.Zero);
-                        DrawUnifiedList(_builtinGammaTarget, _planarGammaScratch, frameCtx, _planarRenderedScratch, unifiedTransparentPass: false, token);
-                        ExecuteBuiltinGammaMergePass(_planarReflColor, _planarReflSize, _planarReflSize);
-                    }
-                    finally
-                    {
-                        _planarGammaTarget = _builtinGammaTarget;
-                    }
+                    EnsureBuiltinGammaTarget(_planarReflSize, _planarReflSize);
+                    _device.ClearBindings();
+                    _device.ClearColor(_builtinGammaTarget, Vec4.Zero);
+                    DrawUnifiedList(_builtinGammaTarget, _planarGammaScratch, frameCtx, _planarRenderedScratch, unifiedTransparentPass: false, token);
+                    ExecuteBuiltinGammaMergePass(_planarReflColor, _planarReflSize, _planarReflSize);
                 }
 
                 // Draw reflected skybox into uncovered pixels with Reversed-Z depth test.
@@ -330,8 +340,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             finally
             {
+                if (swappedPlanarGammaTarget)
+                {
+                    _planarGammaTarget = _builtinGammaTarget;
+                }
                 _target = savedTarget;
                 _depthTexture = savedDepth;
+                _opaqueCopy = savedOpaqueCopy;
                 _gbuffer0 = savedG0;
                 _gbuffer1 = savedG1;
                 _gbuffer2 = savedG2;
@@ -394,7 +409,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _advPlanarInitialized = true;
             }
             _device.ClearBindings();
-            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+            CopyTargetToOpaqueCopy();
 
             var normal = probe.PlaneNormalUnity;
             float nLenSq = normal.LengthSquared();
@@ -413,7 +428,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 InvViewProj = frameCtx.InvViewProj,
                 PlanarReflViewProj = frameCtx.PlanarReflViewProj,
                 OriginAndThickness = new Vec4(probe.PlaneOriginUnity, MathF.Max(0.05f, probe.PlaneThickness)),
-                NormalAndIntensity = new Vec4(normal, Math.Clamp(probe.Intensity * probe.Weight, 0f, 4f)),
+                NormalAndIntensity = new Vec4(normal, float.IsFinite(probe.Intensity * probe.Weight) ? MathF.Max(0f, probe.Intensity * probe.Weight) : 0f),
                 RightAndExtentX = new Vec4(right, MathF.Max(0.05f, probe.HalfExtents.X)),
                 ForwardAndExtentZ = new Vec4(fwd, MathF.Max(0.05f, probe.HalfExtents.Y)),
                 CameraAndBlend = new Vec4(frameCtx.Eye, MathF.Max(0.05f, probe.BlendDistance)),

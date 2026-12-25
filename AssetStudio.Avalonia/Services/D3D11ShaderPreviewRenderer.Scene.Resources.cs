@@ -728,6 +728,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _cachedAdditionalLightsClusterCamera = null;
                 _cachedAdditionalLightsClusterAtlas = null;
                 _cachedPackedAdditionalLinear = null;
+                _cachedPackedAdditionalGamma = null;
 
                 _advancedPostFxStack = null;
                 _advancedPostFxOverride = null;
@@ -954,6 +955,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _cachedAdditionalLightsSource = null;
                 _cachedAdditionalLightsProbeCount = -1;
                 _cachedPackedAdditionalLinear = null;
+                _cachedPackedAdditionalGamma = null;
                 _namedStructuredBuffers.Clear();
                 _defaultStructuredBuffers.Clear();
                 _decalTargets.Clear();

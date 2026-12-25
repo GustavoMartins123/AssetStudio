@@ -114,7 +114,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
             geometry = desc.Geometry != null ? GetOrCreateShader(desc.Geometry.Bytecode, ShaderPreviewProgramKind.Geometry) : 0;
             hull = desc.Hull != null ? GetOrCreateShader(desc.Hull.Bytecode, ShaderPreviewProgramKind.Hull) : 0;
             domain = desc.Domain != null ? GetOrCreateShader(desc.Domain.Bytecode, ShaderPreviewProgramKind.Domain) : 0;
-            blend = desc.DepthOnly ? 0 : CreateBlend(desc.State, desc.ColorTargetBlends);
+            blend = desc.DepthOnly
+                ? (desc.State.AlphaToMask
+                    ? CreateBlend(desc.State with { Blend = false, ColorMask = 0 }, targetBlends: null)
+                    : 0)
+                : CreateBlend(desc.State, desc.ColorTargetBlends);
             depth = CreateDepth(desc.State);
             rasterizer = GetOrCreateRasterizerState(new RasterizerDesc
             {

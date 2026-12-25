@@ -87,6 +87,42 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private enum GammaTransparentRunMode : byte
+        {
+            None = 0,
+            TransparentMerge = 1,
+            OpaqueMerge = 2
+        }
+
+        private static GammaTransparentRunMode ResolveGammaTransparentRunMode(SceneMaterial material, bool unifiedTransparentPass)
+        {
+            if (!unifiedTransparentPass || material.IsLinear)
+            {
+                return GammaTransparentRunMode.None;
+            }
+            if (!material.HasColorBlend)
+            {
+                return GammaTransparentRunMode.OpaqueMerge;
+            }
+            if (material.HasDestinationDependentBlend)
+            {
+                return GammaTransparentRunMode.None;
+            }
+            return GammaTransparentRunMode.TransparentMerge;
+        }
+
+        private void FlushGammaTransparentRun(GammaTransparentRunMode mode, GpuTextureHandle colorTarget, int width, int height)
+        {
+            if (mode == GammaTransparentRunMode.OpaqueMerge)
+            {
+                ExecuteBuiltinGammaMergePass(colorTarget, width, height);
+            }
+            else if (mode == GammaTransparentRunMode.TransparentMerge)
+            {
+                ExecuteBuiltinGammaTransparentMergePass(colorTarget, width, height);
+            }
+        }
+
         private void DrawUnifiedList(
             GpuTextureHandle colorTarget,
             List<Scene3DShaderDraw> list,
@@ -154,83 +190,105 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 var material = GetMaterialByKey(item.MaterialKey);
 
-                // Built-in gamma transparent shaders output sRGB; render contiguous non-GrabPass runs into
-                // _builtinGammaTarget and merge them via premultiplied sRGB-to-linear alpha blending so they are never
-                // double-gamma-encoded. Materials that sample camera/grab textures (_opaqueCopy is linear HDR) render
-                // directly into linear colorTarget to avoid double-linearizing refracted backgrounds.
-                if (unifiedTransparentPass && !material.IsLinear && !material.HasCameraTextures)
+                // Built-in/URP gamma shaders in the transparent queue output sRGB; render contiguous runs into
+                // _builtinGammaTarget and merge them into linear HDR _target via opaque overwrite (for unblended
+                // RenderQueue > 2500 passes) or premultiplied extended sRGB-to-linear alpha blending. Destination-
+                // dependent blends (e.g. multiplicative) render directly against _target.
+                var gammaRunMode = ResolveGammaTransparentRunMode(material, unifiedTransparentPass);
+                if (gammaRunMode != GammaTransparentRunMode.None)
                 {
                     EnsureBuiltinGammaTarget(frameCtx.Width, frameCtx.Height);
+                    var savedOpaqueCopy = _opaqueCopy;
+                    bool preparedGammaOpaqueCopy = false;
                     _device.ClearBindings();
                     _device.ClearColor(_builtinGammaTarget, NumericsVector4.Zero);
                     var gammaBindState = default(PassBindState);
                     gammaBindState.LastLightmapIndex = int.MinValue;
                     gammaBindState.LastFallbackMaterialKey = int.MinValue;
+                    bool useOverlayBlend = gammaRunMode == GammaTransparentRunMode.TransparentMerge;
 
                     int runEnd = i;
-                    while (runEnd < span.Length)
+                    try
                     {
-                        token.ThrowIfCancellationRequested();
-                        var runItem = span[runEnd];
-                        if (runItem.IsFallbackPbr)
+                        while (runEnd < span.Length)
                         {
-                            break;
-                        }
-                        var runMat = GetMaterialByKey(runItem.MaterialKey);
-                        if (runMat.IsLinear || runMat.HasCameraTextures)
-                        {
-                            break;
-                        }
-
-                        ref readonly var runMesh = ref GetMeshByKey(runItem.MeshKey);
-                        var runDrawCtx = default(DrawContext);
-                        ResolvePerDrawEnvironment(in runItem, frameCtx, ref runDrawCtx);
-                        var runMatrixCache = new DrawMatrixCache
-                        {
-                            World = runItem.WorldUnity,
-                            IsMirrored = IsMirroredTransform(runItem.WorldUnity)
-                        };
-                        bool runDrawn = false;
-                        long runDrawSeq = ++_drawSeq;
-                        for (int passIdx = 0; passIdx < runMat.Passes.Length; passIdx++)
-                        {
-                            var compiledPass = runMat.Passes[passIdx];
-                            try
+                            token.ThrowIfCancellationRequested();
+                            var runItem = span[runEnd];
+                            if (runItem.IsFallbackPbr)
                             {
-                                DrawRealObject(
-                                    _builtinGammaTarget,
-                                    runMat,
-                                    compiledPass,
-                                    in runMesh,
-                                    ref runMatrixCache,
-                                    ref gammaBindState,
-                                    frameCtx,
-                                    ref runDrawCtx,
-                                    useOverlayTransparentBlend: true,
-                                    rebindPerDrawCbSlot,
-                                    drawSeq: runDrawSeq);
-                                runDrawn = true;
+                                break;
                             }
-                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                            var runMat = GetMaterialByKey(runItem.MaterialKey);
+                            if (ResolveGammaTransparentRunMode(runMat, unifiedTransparentPass) != gammaRunMode)
                             {
-                                gammaBindState = default;
-                                gammaBindState.LastLightmapIndex = int.MinValue;
-                                gammaBindState.LastFallbackMaterialKey = int.MinValue;
-                                if (_warnedPassErrors.Add((runItem.MaterialKey, compiledPass.Operation.Pass.PassName)))
+                                break;
+                            }
+                            if (runMat.HasCameraTextures && !preparedGammaOpaqueCopy && savedOpaqueCopy.Image.IsValid)
+                            {
+                                _opaqueCopy = PrepareBuiltinGammaOpaqueCopy(frameCtx.Width, frameCtx.Height, out bool ranCopy);
+                                preparedGammaOpaqueCopy = true;
+                                if (ranCopy)
                                 {
-                                    Logger.Warning($"Scene shader pass '{compiledPass.Operation.Pass.PassName}' was skipped: {ex.Message}");
+                                    gammaBindState = default;
+                                    gammaBindState.LastLightmapIndex = int.MinValue;
+                                    gammaBindState.LastFallbackMaterialKey = int.MinValue;
                                 }
                             }
-                        }
 
-                        if (runDrawn)
-                        {
-                            rendered.Add(runItem.ItemIndex);
+                            ref readonly var runMesh = ref GetMeshByKey(runItem.MeshKey);
+                            var runDrawCtx = default(DrawContext);
+                            ResolvePerDrawEnvironment(in runItem, frameCtx, ref runDrawCtx);
+                            var runMatrixCache = new DrawMatrixCache
+                            {
+                                World = runItem.WorldUnity,
+                                IsMirrored = IsMirroredTransform(runItem.WorldUnity)
+                            };
+                            bool runDrawn = false;
+                            long runDrawSeq = ++_drawSeq;
+                            for (int passIdx = 0; passIdx < runMat.Passes.Length; passIdx++)
+                            {
+                                var compiledPass = runMat.Passes[passIdx];
+                                try
+                                {
+                                    DrawRealObject(
+                                        _builtinGammaTarget,
+                                        runMat,
+                                        compiledPass,
+                                        in runMesh,
+                                        ref runMatrixCache,
+                                        ref gammaBindState,
+                                        frameCtx,
+                                        ref runDrawCtx,
+                                        useOverlayTransparentBlend: useOverlayBlend,
+                                        rebindPerDrawCbSlot,
+                                        drawSeq: runDrawSeq);
+                                    runDrawn = true;
+                                }
+                                catch (Exception ex) when (IsRecoverablePassException(ex))
+                                {
+                                    gammaBindState = default;
+                                    gammaBindState.LastLightmapIndex = int.MinValue;
+                                    gammaBindState.LastFallbackMaterialKey = int.MinValue;
+                                    if (_warnedPassErrors.Add((runItem.MaterialKey, compiledPass.Operation.Pass.PassName)))
+                                    {
+                                        Logger.Warning($"Scene shader pass '{compiledPass.Operation.Pass.PassName}' was skipped: {ex.Message}");
+                                    }
+                                }
+                            }
+
+                            if (runDrawn)
+                            {
+                                rendered.Add(runItem.ItemIndex);
+                            }
+                            runEnd++;
                         }
-                        runEnd++;
+                    }
+                    finally
+                    {
+                        _opaqueCopy = savedOpaqueCopy;
                     }
 
-                    ExecuteBuiltinGammaTransparentMergePass(colorTarget, frameCtx.Width, frameCtx.Height);
+                    FlushGammaTransparentRun(gammaRunMode, colorTarget, frameCtx.Width, frameCtx.Height);
                     bindState = default;
                     bindState.LastLightmapIndex = int.MinValue;
                     bindState.LastFallbackMaterialKey = int.MinValue;
@@ -285,7 +343,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     ref unusedSlice);
                                 batchDrawn = true;
                             }
-                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                            catch (Exception ex) when (IsRecoverablePassException(ex))
                             {
                                 bindState = default;
                                 bindState.LastLightmapIndex = int.MinValue;
@@ -342,7 +400,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             drawSeq: itemDrawSeq);
                         drawn = true;
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                    catch (Exception ex) when (IsRecoverablePassException(ex))
                     {
                         bindState = default;
                         bindState.LastLightmapIndex = int.MinValue;
@@ -395,19 +453,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int chunkRingBudget = Math.Max(CbRingMaxSliceBytes, _cbRingCapacity - frameCbHeadroomBytes);
             int totalCount = span.Length;
             int cursor = 0;
+            var activeGammaRunMode = GammaTransparentRunMode.None;
+            var gammaBindState = default(PassBindState);
+            gammaBindState.LastLightmapIndex = int.MinValue;
+            gammaBindState.LastFallbackMaterialKey = int.MinValue;
 
             while (cursor < totalCount)
             {
                 token.ThrowIfCancellationRequested();
 
-                // Check if starting a contiguous built-in gamma transparent run (renders into _builtinGammaTarget + merge).
-                bool isGammaTransparentRun = false;
+                // Check if starting a contiguous gamma run in the transparent queue (renders into _builtinGammaTarget + merge).
+                var chunkGammaRunMode = GammaTransparentRunMode.None;
                 if (unifiedTransparentPass && !span[cursor].IsFallbackPbr)
                 {
                     var firstMat = GetMaterialByKey(span[cursor].MaterialKey);
-                    isGammaTransparentRun = !firstMat.IsLinear && !firstMat.HasCameraTextures;
+                    chunkGammaRunMode = ResolveGammaTransparentRunMode(firstMat, unifiedTransparentPass);
                 }
 
+                if (activeGammaRunMode != GammaTransparentRunMode.None && activeGammaRunMode != chunkGammaRunMode)
+                {
+                    FlushGammaTransparentRun(activeGammaRunMode, colorTarget, frameCtx.Width, frameCtx.Height);
+                    activeGammaRunMode = GammaTransparentRunMode.None;
+                    bindState = default;
+                    bindState.LastLightmapIndex = int.MinValue;
+                    bindState.LastFallbackMaterialKey = int.MinValue;
+                }
+
+                bool isGammaRun = chunkGammaRunMode != GammaTransparentRunMode.None;
                 int chunkCount = 0;
                 int chunkNeededBytes = 0;
                 int chunkMdiDrawCount = 0;
@@ -415,14 +487,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 while (cursor < totalCount && chunkCount < CbRingChunkMaxDraws)
                 {
                     ref readonly var item = ref span[cursor];
-                    bool itemIsGammaTrans = false;
+                    var itemGammaRunMode = GammaTransparentRunMode.None;
                     SceneMaterial? mat = null;
                     if (!item.IsFallbackPbr)
                     {
                         mat = GetMaterialByKey(item.MaterialKey);
-                        itemIsGammaTrans = unifiedTransparentPass && !mat.IsLinear && !mat.HasCameraTextures;
+                        itemGammaRunMode = ResolveGammaTransparentRunMode(mat, unifiedTransparentPass);
                     }
-                    if (itemIsGammaTrans != isGammaTransparentRun)
+                    if (itemGammaRunMode != chunkGammaRunMode)
                     {
                         break;
                     }
@@ -542,7 +614,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     else
                     {
                         bool disableMdiForForwardAdd = !mat!.IsLinear && mat.ForwardAddPass != null && hasBuiltInAddLights;
-                        if (useVulkanMdi && allowInstancing && !disableMdiForForwardAdd
+                        bool allowRealInstancing = allowInstancing && !isGammaRun;
+                        if (useVulkanMdi && allowRealInstancing && !disableMdiForForwardAdd
                             && TryGetBatchableInstancedColorInfo(mat, out int maxMdiInstBatch)
                             && CanUseMdiForInstancedRealMaterial(mat))
                         {
@@ -609,7 +682,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             }
                         }
 
-                        if (!isVulkanMdiBatch && allowInstancing && TryGetBatchableInstancedColorInfo(mat, out int maxBatch))
+                        if (!isVulkanMdiBatch && allowRealInstancing && TryGetBatchableInstancedColorInfo(mat, out int maxBatch))
                         {
                             while (cursor + batchCount < totalCount
                                 && batchCount < maxBatch
@@ -675,7 +748,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
                                     frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx);
                             }
-                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                            catch (Exception ex) when (IsRecoverablePassException(ex))
                             {
                                 flags |= ChunkFlagSkipped;
                                 if (_warnedPassErrors.Add((item.MaterialKey, cp.Operation.Pass.PassName)))
@@ -792,70 +865,91 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 // Issue draws for this chunk.
-                if (isGammaTransparentRun)
+                if (isGammaRun)
                 {
-                    EnsureBuiltinGammaTarget(frameCtx.Width, frameCtx.Height);
-                    _device.ClearBindings();
-                    _device.ClearColor(_builtinGammaTarget, NumericsVector4.Zero);
-                    var gammaBindState = default(PassBindState);
-                    gammaBindState.LastLightmapIndex = int.MinValue;
-                    gammaBindState.LastFallbackMaterialKey = int.MinValue;
-
-                    for (int k = 0; k < chunkCount; k++)
+                    if (activeGammaRunMode != chunkGammaRunMode)
                     {
-                        token.ThrowIfCancellationRequested();
-                        if ((_chunkDrawFlags[k] & ChunkFlagSkipped) != 0) continue;
-                        ref readonly var runItem = ref span[_chunkItemIndices[k]];
-                        var runMat = GetMaterialByKey(runItem.MaterialKey);
-                        ref readonly var runMesh = ref GetMeshByKey(runItem.MeshKey);
-                        int sliceCursor = _chunkFirstSlice[k];
-                        bool runDrawn = false;
-                        long runDrawSeq = ++_drawSeq;
-                        for (int passIdx = 0; passIdx < runMat.Passes.Length; passIdx++)
+                        EnsureBuiltinGammaTarget(frameCtx.Width, frameCtx.Height);
+                        _device.ClearBindings();
+                        _device.ClearColor(_builtinGammaTarget, NumericsVector4.Zero);
+                        gammaBindState = default;
+                        gammaBindState.LastLightmapIndex = int.MinValue;
+                        gammaBindState.LastFallbackMaterialKey = int.MinValue;
+                        activeGammaRunMode = chunkGammaRunMode;
+                    }
+                    var savedOpaqueCopy = _opaqueCopy;
+                    bool preparedGammaOpaqueCopy = false;
+                    bool useOverlayBlend = chunkGammaRunMode == GammaTransparentRunMode.TransparentMerge;
+
+                    try
+                    {
+                        for (int k = 0; k < chunkCount; k++)
                         {
-                            var compiledPass = runMat.Passes[passIdx];
-                            try
+                            token.ThrowIfCancellationRequested();
+                            if ((_chunkDrawFlags[k] & ChunkFlagSkipped) != 0) continue;
+                            ref readonly var runItem = ref span[_chunkItemIndices[k]];
+                            var runMat = GetMaterialByKey(runItem.MaterialKey);
+                            if (runMat.HasCameraTextures && !preparedGammaOpaqueCopy && savedOpaqueCopy.Image.IsValid)
                             {
-                                DrawRealObjectCore(
-                                    _builtinGammaTarget,
-                                    runMat,
-                                    compiledPass,
-                                    in runMesh,
-                                    ref _chunkMatrixCaches[k],
-                                    ref gammaBindState,
-                                    frameCtx,
-                                    ref _chunkDrawContexts[k],
-                                    useOverlayTransparentBlend: true,
-                                    rebindPerDrawCbSlot,
-                                    secondaryColorTarget: default,
-                                    additionalColorTargets: null,
-                                    drawSeq: runDrawSeq,
-                                    depthOnly: false,
-                                    useRingSlices: true,
-                                    ref sliceCursor);
-                                runDrawn = true;
-                            }
-                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
-                            {
-                                gammaBindState = default;
-                                gammaBindState.LastLightmapIndex = int.MinValue;
-                                gammaBindState.LastFallbackMaterialKey = int.MinValue;
-                                if (_warnedPassErrors.Add((runItem.MaterialKey, compiledPass.Operation.Pass.PassName)))
+                                _opaqueCopy = PrepareBuiltinGammaOpaqueCopy(frameCtx.Width, frameCtx.Height, out bool ranCopy);
+                                preparedGammaOpaqueCopy = true;
+                                if (ranCopy)
                                 {
-                                    Logger.Warning($"Scene shader pass '{compiledPass.Operation.Pass.PassName}' was skipped: {ex.Message}");
+                                    gammaBindState = default;
+                                    gammaBindState.LastLightmapIndex = int.MinValue;
+                                    gammaBindState.LastFallbackMaterialKey = int.MinValue;
                                 }
                             }
-                        }
-                        if (runDrawn)
-                        {
-                            rendered.Add(runItem.ItemIndex);
+                            ref readonly var runMesh = ref GetMeshByKey(runItem.MeshKey);
+                            int sliceCursor = _chunkFirstSlice[k];
+                            bool runDrawn = false;
+                            long runDrawSeq = ++_drawSeq;
+                            for (int passIdx = 0; passIdx < runMat.Passes.Length; passIdx++)
+                            {
+                                var compiledPass = runMat.Passes[passIdx];
+                                try
+                                {
+                                    DrawRealObjectCore(
+                                        _builtinGammaTarget,
+                                        runMat,
+                                        compiledPass,
+                                        in runMesh,
+                                        ref _chunkMatrixCaches[k],
+                                        ref gammaBindState,
+                                        frameCtx,
+                                        ref _chunkDrawContexts[k],
+                                        useOverlayTransparentBlend: useOverlayBlend,
+                                        rebindPerDrawCbSlot,
+                                        secondaryColorTarget: default,
+                                        additionalColorTargets: null,
+                                        drawSeq: runDrawSeq,
+                                        depthOnly: false,
+                                        useRingSlices: true,
+                                        ref sliceCursor);
+                                    runDrawn = true;
+                                }
+                                catch (Exception ex) when (IsRecoverablePassException(ex))
+                                {
+                                    gammaBindState = default;
+                                    gammaBindState.LastLightmapIndex = int.MinValue;
+                                    gammaBindState.LastFallbackMaterialKey = int.MinValue;
+                                    if (_warnedPassErrors.Add((runItem.MaterialKey, compiledPass.Operation.Pass.PassName)))
+                                    {
+                                        Logger.Warning($"Scene shader pass '{compiledPass.Operation.Pass.PassName}' was skipped: {ex.Message}");
+                                    }
+                                }
+                            }
+                            if (runDrawn)
+                            {
+                                rendered.Add(runItem.ItemIndex);
+                            }
                         }
                     }
+                    finally
+                    {
+                        _opaqueCopy = savedOpaqueCopy;
+                    }
 
-                    ExecuteBuiltinGammaTransparentMergePass(colorTarget, frameCtx.Width, frameCtx.Height);
-                    bindState = default;
-                    bindState.LastLightmapIndex = int.MinValue;
-                    bindState.LastFallbackMaterialKey = int.MinValue;
                     continue;
                 }
 
@@ -987,7 +1081,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 }
                                 drawn = true;
                             }
-                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                            catch (Exception ex) when (IsRecoverablePassException(ex))
                             {
                                 bindState = default;
                                 bindState.LastLightmapIndex = int.MinValue;
@@ -1039,7 +1133,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 ref sliceCursor);
                             drawn = true;
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                        catch (Exception ex) when (IsRecoverablePassException(ex))
                         {
                             bindState = default;
                             bindState.LastLightmapIndex = int.MinValue;
@@ -1063,6 +1157,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
             }
+
+            if (activeGammaRunMode != GammaTransparentRunMode.None)
+            {
+                FlushGammaTransparentRun(activeGammaRunMode, colorTarget, frameCtx.Width, frameCtx.Height);
+            }
+        }
+
+        private static bool IsRecoverablePassException(Exception ex)
+        {
+            if (ex is InvalidDataException or NotSupportedException)
+            {
+                return true;
+            }
+            if (ex is InvalidOperationException ioe
+                && ex is not ObjectDisposedException
+                && ex is not D3D11SharedPresentBusyException
+                && ex is not VulkanPresentBusyException
+                && ex is not OpenGl.OpenGlPreviewDevice.OpenGlPresentBusyException)
+            {
+                string msg = ioe.Message ?? string.Empty;
+                if (msg.Contains("device", StringComparison.OrdinalIgnoreCase)
+                    || msg.Contains("removed", StringComparison.OrdinalIgnoreCase)
+                    || msg.Contains("lost", StringComparison.OrdinalIgnoreCase)
+                    || msg.Contains("context", StringComparison.OrdinalIgnoreCase)
+                    || msg.Contains("out of memory", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                return true;
+            }
+            return false;
         }
 
         private void DrawRealObject(

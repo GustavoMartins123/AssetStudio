@@ -589,6 +589,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             AddTextureId(ids, _gbuffer3);
             AddTextureId(ids, _hdrpLightLayerTarget);
             AddTextureId(ids, _builtinGammaTarget);
+            AddTextureId(ids, _builtinGammaOpaqueCopy.Image);
             AddTextureId(ids, _shadowMap);
             AddTextureId(ids, _staticShadowMap);
             AddTextureId(ids, _screenSpaceShadowTarget);

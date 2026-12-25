@@ -107,9 +107,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 float shiftY = !isOrtho && float.IsFinite(projection.M32) ? projection.M32 : 0f;
 
                 var ambientTint = sceneLighting != null
-                    ? SanitizeColor(sceneLighting.AmbientColor, maxChannel: 1.5f)
+                    ? SanitizeColor(sceneLighting.AmbientColor)
                     : new NumericsVector3(0.34f, 0.38f, 0.44f);
-                float ambientScale = Math.Clamp((ambientTint.X + ambientTint.Y + ambientTint.Z) / 1.16f, 0.55f, 1.45f);
+                float ambientScale = MathF.Max(0f, (ambientTint.X + ambientTint.Y + ambientTint.Z) / 1.16f);
                 var zenith = new NumericsVector3(0.14f, 0.30f, 0.62f) * ambientScale;
                 var horizon = new NumericsVector3(0.48f, 0.58f, 0.72f) * ambientScale;
                 var ground = new NumericsVector3(0.14f, 0.16f, 0.19f) * ambientScale;

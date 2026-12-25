@@ -113,7 +113,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             EnsureAdaptiveProbeVolumeResources(apv);
             _device.ClearBindings();
-            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+            CopyTargetToOpaqueCopy();
 
             var size = apv.WorldMaxUnity - apv.WorldMinUnity;
             var invSize = new Vec3(
@@ -184,7 +184,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             EnsureAdvancedSsrResources();
             var ssrInputs = ResolveSsrSceneInputs(frameCtx, ssr.MinSmoothness);
             _device.ClearBindings();
-            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+            CopyTargetToOpaqueCopy();
 
             bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
             float defaultSmoothness = ssrInputs.ResolvedDefaultSmoothness;

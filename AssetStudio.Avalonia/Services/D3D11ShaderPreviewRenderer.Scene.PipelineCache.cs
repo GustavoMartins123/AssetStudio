@@ -409,14 +409,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return cached;
             }
 
+            bool keepColorBlend = HasColorBlending(pass.State);
             var state = pass.State with
             {
                 ZWrite = false,
                 ZTest = ShaderPreviewDepth.LEqual,
                 Blend = true,
-                Source = HasColorBlending(pass.State) ? pass.State.Source : ShaderPreviewBlend.One,
-                Destination = HasColorBlending(pass.State) ? pass.State.Destination : ShaderPreviewBlend.One,
-                Operation = ShaderPreviewBlendOp.Add
+                Source = keepColorBlend ? pass.State.Source : ShaderPreviewBlend.One,
+                Destination = keepColorBlend ? pass.State.Destination : ShaderPreviewBlend.One,
+                Operation = ShaderPreviewBlendOp.Add,
+                SourceAlpha = ShaderPreviewBlend.Zero,
+                DestinationAlpha = ShaderPreviewBlend.One,
+                AlphaOperation = ShaderPreviewBlendOp.Add
             };
             var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, state, gpu.VertexAttributes,
                 depthOnly: false, frontCounterClockwise: frontCounterClockwise,
@@ -446,11 +450,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ZClip = pass.State.ZClip,
                 OffsetFactor = pass.State.OffsetFactor,
                 OffsetUnits = pass.State.OffsetUnits,
-                Stencil = pass.State.Stencil
+                Stencil = pass.State.Stencil,
+                AlphaToMask = false
             };
-            var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, fragment: null, depthState, gpu.VertexAttributes,
-                depthOnly: true, frontCounterClockwise: frontCounterClockwise,
-                geometry: pass.Geometry, hull: pass.Hull, domain: pass.Domain,
+            var pipeline = GetOrCreateGraphicsPipeline(
+                pass.Vertex,
+                fragment: null,
+                depthState,
+                gpu.VertexAttributes,
+                depthOnly: true,
+                frontCounterClockwise: frontCounterClockwise,
+                keepFragmentForDepthOnly: false,
+                geometry: pass.Geometry,
+                hull: pass.Hull,
+                domain: pass.Domain,
                 vertexLayout: vertexLayout);
             _depthOnlyPipelines.Add(key, pipeline);
             return pipeline;
