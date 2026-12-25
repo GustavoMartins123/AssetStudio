@@ -30,9 +30,9 @@ The read commands accept a file or folder. The editing command takes a single fi
 
 | Command | What it does |
 | --- | --- |
-| `scan <path> [--format text\|json\|jsonl\|csv]` | Lists the files AssetStudio recognizes: bundles, serialized files, resource files, encrypted files. Nothing is decompressed. |
-| `list <path> [--type <ClassID>] [--filter <text>] [--format text\|json\|jsonl\|csv]` | Lists the assets inside the files. `--type` takes a class name or number (`Texture2D`, `28`). `--filter` matches part of the asset name, container path or serialized file name, ignoring case. |
-| `inspect <path> --path-id <id> [--file <serialized file name>] [--format text\|json]` | Shows one asset: source file, container path, byte range, Unity version, `serializedFormatVersion` (`FormatVer`), `endianness`, `editCapability` (`supportLevel`, `canWrite`, `reason`), and its TypeTree dump. |
+| `scan <path> [--format text\|json\|jsonl\|ndjson\|csv] [--json]` | Lists the files AssetStudio recognizes: bundles, serialized files, resource files, encrypted files. Nothing is decompressed. |
+| `list <path> [--type <ClassID>] [--filter <text>] [--file <name or source path>] [--path-id <id>] [--exportable] [--format text\|json\|jsonl\|ndjson\|csv] [--json]` | Lists the assets inside the files. `--type` takes a class name or number (`Texture2D`, `28`). `--filter` matches part of the asset name, container path or serialized file name, ignoring case. `--exportable` restricts output to exportable types; `--json` is shorthand for `--format json`. |
+| `inspect <path> --path-id <id> [--file <name or source path>] [--format text\|json] [--json]` | Shows one asset: source file, container path, byte range, Unity version, `serializedFormatVersion` (`FormatVer`), `endianness`, `editCapability` (`supportLevel`, `canWrite`, `reason`), and its TypeTree dump. |
 | `export <path> --output <dir> [options]` | Converts and writes assets (see below). |
 | `export-scene <input> --output <dir-or-file> [options]` | Unified headless scene, prefab, additive multi-scene, Prefab Variant, UI Canvas, ParticleSystem, `PlayableDirector`/`TimelineAsset`, native/mesh `Terrain`, `.glb`/`.gltf`/`.fbx`/`.unity`/`.prefab`/`.unitypackage` exporter (`--mode`, `--additive-scene`, `--terrain-mode mesh\|native`, `--render-pipeline builtin\|auto\|urp\|hdrp`, `--script-recovery-mode`, `--no-timelines`, `--no-prefab-variants`, `--verify-unity-editor`, `--format text\|json`). |
 | `unity-roundtrip <unity-project-dir> [options]` | Verifies an exported Unity project via Unity Editor batchmode or offline integrity audit (`--unity-editor-exe`, `--report`, `--require-editor`, `--format text\|json`). |
@@ -55,7 +55,8 @@ The read commands accept a file or folder. The editing command takes a single fi
 | `profiles <list\|inspect\|validate\|test>` | Lists, inspects, validates, and tests declarative `DecryptionProfile` JSON files against target files. |
 | `recipe <validate\|run> <recipe.json> [options]` | Validates and runs multi-step headless automation recipes with dry-run and resume manifests. |
 | `tx-probe \| tx-repack \| tx-edit-field \| tx-edit-transform \| tx-verify \| tx-recover` | Structured 11-dimension container capability probing (`tx-probe <file> [--format text\|json]`), journaled transactional editing (`--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd`), independent round-trip verification (`tx-verify`), and WAL crash recovery (`tx-recover`). |
-| `diagnostics-report [--input <logFile>] --output <outFile> [--format json\|text]` | Generates redacted diagnostic reports for troubleshooting and bug triage. |
+| `diagnostics-report [--input <logFile>] --output <outFile> [--format json\|text] [--project-root <dir>] [--include-local-paths] [--include-perf] [--stdout]` | Generates redacted diagnostic reports for troubleshooting and bug triage, optionally embedding an aggregated performance snapshot (`--include-perf`). |
+| `perf-report [--output <outFile>] [--format json\|text] [--compare <baseline.json>] [--current <current.json>] [--stdout]` | Captures a sanitized performance regression report or compares two reports (`--current` requires `--compare`; format defaults to `json`, or `text` for `.txt`/`.log` output paths). |
 | `edit-text <input> [<path-id> \| --path-id <id> \| --name <text-asset-name>] <replacement-file> <new-output-directory> [--entry <serialized-entry>] [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd] [--catalog <catalog.json\|catalog.bin>] [--bundle-name <name>]` | Writes a verified TextAsset copy and an exact `.bak` of the source across legacy and modern serialized files, `UnityFS v6–v9`, `UnityWeb`/`UnityRaw`, and `.splitN`. `--name` resolves by exact or stem match; `--entry` is auto-resolved when unique. Preserves source codec by default (`preserve`). Reversible decryption profiles support streaming re-encryption. |
 | `edit-texture <input> <path-id> <image-file> <new-output-directory> [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd] [options]` | Creates a verified edited copy replacing a `Texture2D` payload (inline or `.resS`) with source-preserving or explicit bundle repacking and Addressables catalog update (`v0.21.1`). |
 | `edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd] [options]` | Creates a verified edited copy updating TypeTree-backed `MonoBehaviour` fields (supports embedded or external `--type-tree` schemas; `v0.21.1`–`v0.22.0`). |
@@ -76,6 +77,20 @@ The read commands accept a file or folder. The editing command takes a single fi
 | `--type-tree <.tpk\|.json\|dir>` | Global read/inspect/export option loading external TypeTree schemas for stripped Unity files (`v0.22.0`). |
 | `--version` | Prints the CLI version and build revision (`release` or `dev+<commit>`). |
 | `--help` | Prints the usage. |
+
+### Global options
+
+| Option | Scope | Description |
+| --- | --- | --- |
+| `--type-tree <.tpk\|.json\|dir>` | Core input commands (`list`, `inspect`, `export`, `export-object`, etc.) | Loads external TypeTree schemas for stripped Unity files. Repeatable. |
+| `--profiles <json file\|dir>` | Core input commands | Loads additional `DecryptionProfile` definitions from a JSON file or directory. Repeatable. |
+| `--no-local-profiles` | Core input commands | Skips loading profiles and plugins from the user/application folders (override user folder via `ASSETSTUDIO_DATA_DIR`). |
+| `--no-decompression-cache` | Core input commands that read bundles | Always decompresses bundles from scratch instead of using the shared disk decompression cache (override folder via `ASSETSTUDIO_DECOMPRESSION_CACHE_DIR`). |
+| `--perf-report <json file>` | Any command | Enables detailed performance collection for the duration of the command and writes a sanitized JSON report on completion. May only be specified once; cannot point to an existing directory. |
+| `--version` (`-v`) | Standalone | Prints the CLI version and build revision. |
+| `--help` (`-h`, `-?`) | Standalone or per-command | Prints top-level or command-specific usage. |
+
+> **Storage, cache, and temp directories:** Paths and budgets such as `ASSETSTUDIO_DATA_DIR`, `ASSETSTUDIO_CACHE_DIR`, `ASSETSTUDIO_DECOMPRESSION_CACHE_DIR`, `ASSETSTUDIO_DISK_CACHE_BUDGET_MB`, `ASSETSTUDIO_TEMP_DIRS`, and `ASSETSTUDIO_TEMP_DIR` are configured via environment variables or `AppSettings` rather than CLI flags. See [`docs/PROJECTS_AND_CACHE.md`](PROJECTS_AND_CACHE.md) for details.
 
 ### Examples
 
@@ -313,6 +328,26 @@ Key options shared by `middleware-scan`, `middleware-inspect`, `middleware-expor
 
 Use the GUI for interactive 3D/shader/UI/media previews, visual gallery browsing, live visual material/transform editing, C# project export, and global cross-project search. Both the GUI and CLI share the same `AssetStudioUtility` exporters — including full Unity scene/project reconstruction (`export-scene --mode unity-project`), `ComputeShader` inspection/export, Addressables v1/v2 catalog management, and external middleware inspection/extraction. The CLI additionally exposes build comparison (`compare`/`diff`), dependency/impact analysis (`deps`/`impact`), snapshot verification, transactional recipes, and automated `unity-roundtrip` checks. Opening an individual file with `list`, `inspect`, `export`, or `export-object` follows its external asset and Addressables catalog dependencies. Passing a folder selects that folder's contents.
 
+### Performance diagnostics & regression reports
+
+Detailed performance metric collection is disabled by default (zero-overhead fast path). Enable it per invocation, capture a standalone snapshot, compare two reports, or embed metrics inside a diagnostic bundle:
+
+```text
+# Capture a sanitized performance report during any command
+AssetStudio.CLI export fixture --output out --perf-report out/perf.json
+
+# Capture a standalone performance snapshot
+AssetStudio.CLI perf-report --output out/perf.json
+
+# Compare a baseline report against a current report as plain text on stdout
+AssetStudio.CLI perf-report --compare base.json --current head.json --format text --stdout
+
+# Embed an aggregated performance snapshot inside a diagnostic report
+AssetStudio.CLI diagnostics-report --output out/diag.json --include-perf
+```
+
+Reports are sanitized by default: local paths, usernames, and asset contents are omitted (secrets are always redacted even if `--include-local-paths` is passed to `diagnostics-report`). Zero external telemetry is ever sent.
+
 ## Self-update
 
 Packaged portable installations of `AssetStudio.CLI` can check for and apply updates directly from GitHub Releases:
@@ -336,7 +371,7 @@ AssetStudio.CLI update [--check | --apply] [--status] [--yes]
 
 ### Export, editing, and general commands (`CliRunner`)
 
-Used by all commands outside the structured `CliExitCode` group below — including `scan`, `list`, `inspect`, `export`, `batch-export`, `export-scene`, `export-object`, `extract-bundle`, `export-live2d`, `unity-roundtrip`, `compute`, `addressables-*`, `update-catalog`, `middleware-*`, `edit-*`, `mod-*`, `tx-*`, `diagnostics-report`, `plugins`, `plugin-worker`, `capture-keys`, and `update`:
+Used by all commands outside the structured `CliExitCode` group below — including `scan`, `list`, `inspect`, `export`, `batch-export`, `export-scene`, `export-object`, `extract-bundle`, `export-live2d`, `unity-roundtrip`, `compute`, `addressables-*`, `update-catalog`, `middleware-*`, `edit-*`, `mod-*`, `tx-*`, `diagnostics-report`, `perf-report`, `plugins`, `plugin-worker`, `capture-keys`, and `update`:
 
 | Code | Constant | Meaning |
 | --- | --- | --- |
