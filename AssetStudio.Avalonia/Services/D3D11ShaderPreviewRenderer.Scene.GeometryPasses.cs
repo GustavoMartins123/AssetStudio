@@ -1133,14 +1133,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (!bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != stencilRef)
             {
+                var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
                 _device.SetRenderPass(new PreviewRenderPassDesc(
                     ColorTarget: colorTarget,
                     DepthTarget: _depthTexture,
                     Pipeline: pipeline,
-                    ViewportX: 0,
-                    ViewportY: 0,
-                    ViewportWidth: frameCtx.Width,
-                    ViewportHeight: frameCtx.Height,
+                    ViewportX: vpX,
+                    ViewportY: vpY,
+                    ViewportWidth: vpW,
+                    ViewportHeight: vpH,
                     StencilReference: stencilRef,
                     SecondaryColorTarget: secondaryColorTarget,
                     AdditionalColorTargets: additionalColorTargets));

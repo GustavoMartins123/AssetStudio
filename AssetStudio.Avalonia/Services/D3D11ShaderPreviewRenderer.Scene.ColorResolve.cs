@@ -109,6 +109,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 continue;
             }
 
+            // unblendedDepth comes from SceneFrameReadback.ReadDepthPixels ([0 = near, 1 = far]).
             bool isUnblendedPixel = hasUnblendedMask && unblendedDepth[i] < 1f
                 && (r > 1e-6f || g > 1e-6f || b > 1e-6f || a > 1e-6f);
             if (isUnblendedPixel)
@@ -205,6 +206,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
     internal static void CullOccludedTransparentDepth(float[] transparentDepth, float[] opaqueDepth)
     {
+        // Both depth buffers come from SceneFrameReadback.ReadDepthPixels ([0 = near, 1 = far]).
         int pixelCount = Math.Min(transparentDepth.Length, opaqueDepth.Length);
         for (int i = 0; i < pixelCount; i++)
         {

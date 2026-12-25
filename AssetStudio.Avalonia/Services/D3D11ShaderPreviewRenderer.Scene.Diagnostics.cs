@@ -334,26 +334,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return depth;
             }
 
-            if (IsOrthographicProjection(in inputProjection))
-            {
-                return depth;
-            }
-
+            // ReadDepthPixels un-reverses hardware Reversed-Z (1 = near, 0 = far) to [0 = near, 1 = far];
+            // recover the raw hardware depth sample before linearizing.
+            bool isOrtho = IsOrthographicProjection(in inputProjection);
+            bool isReversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
             float near = MathF.Max(frameCtx.Near, 1e-5f);
             float far = MathF.Max(frameCtx.Far, near + 1e-4f);
-            float range = far - near;
             for (int i = 0; i < depth.Length; i++)
             {
-                float rev = 1f - depth[i];
-                if (rev <= 1e-6f)
-                {
-                    depth[i] = 1f;
-                }
-                else
-                {
-                    float denom = MathF.Max(near + rev * range, 1e-6f);
-                    depth[i] = Math.Clamp(near / denom, 0f, 1f);
-                }
+                float rawHardwareDepth = 1f - depth[i];
+                depth[i] = ReconstructLinear01Depth(rawHardwareDepth, near, far, isOrtho, isReversedZ);
             }
             return depth;
         }
@@ -419,6 +409,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.ClearColor(_diagIdTarget, NumericsVector4.Zero);
             _device.ClearDepth(_diagDepthTarget, 0f, clearStencil: false);
 
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, width, height);
             var frameCb = BuildDiagnosticSceneFrameCb(frameCtx);
             RenderDiagnosticGeometryPass(
                 frameCtx,
@@ -426,10 +417,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _diagIdTarget,
                 _diagDepthTarget,
                 rawRgba8: true,
-                viewportX: 0,
-                viewportY: 0,
-                viewportWidth: width,
-                viewportHeight: height,
+                viewportX: vpX,
+                viewportY: vpY,
+                viewportWidth: vpW,
+                viewportHeight: vpH,
                 mode: idMode,
                 flags: DiagnosticPassFlags.RawId,
                 gbufferSubMode: 0,
@@ -468,6 +459,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             int width = frameCtx.Width;
             int height = frameCtx.Height;
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, width, height);
             var mode = options.DiagnosticMode;
 
             EnsureDiagnosticResources(width, height);
@@ -566,7 +558,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.ClearColor(_diagIdTarget, new NumericsVector4(0f, 0f, 0f, 1f));
                 _device.ClearDepth(_diagDepthTarget, 0f, clearStencil: false);
                 RenderDiagnosticGeometryPass(frameCtx, in frameCb, _diagIdTarget, _diagDepthTarget, rawRgba8: true,
-                    0, 0, width, height, mode, DiagnosticPassFlags.None, 0, NumericsMatrix4x4.Identity, token);
+                    vpX, vpY, vpW, vpH, mode, DiagnosticPassFlags.None, 0, NumericsMatrix4x4.Identity, token);
                 colorSource = _diagIdTarget;
             }
             else
@@ -590,7 +582,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 RenderDiagnosticGeometryPass(frameCtx, in frameCb, _diagColorTarget, _diagDepthTarget, rawRgba8: false,
-                    0, 0, width, height, mode, surfFlags, 0, prevVp, token);
+                    vpX, vpY, vpW, vpH, mode, surfFlags, 0, prevVp, token);
 
                 if (mode == Scene3DDiagnosticBufferMode.MotionVectors)
                 {

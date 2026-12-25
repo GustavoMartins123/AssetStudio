@@ -24,6 +24,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        private GpuTextureHandle _initializedLegacyTarget;
+
         private Scene3DShaderFrame RenderLegacyOverlay(
             IReadOnlyList<Scene3DShaderDraw> draws,
             NumericsMatrix4x4 view,
@@ -44,6 +46,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 _readback.UpdateReadbackStorage(width, height, options);
                 EnsureTargets(width, height, unifiedMode: false);
+                bool legacyTargetWasUninitialized = _initializedLegacyTarget != _target;
+                _initializedLegacyTarget = _target;
+                var (vpX, vpY, vpW, vpH, isSubRect) = ResolveCameraViewport(sceneLighting, width, height);
+                var activeCam = sceneLighting?.Camera;
+                uint clearFlags = activeCam?.ClearFlags ?? Scene3DCameraInfo.ClearFlagsSkybox;
                 long frameId = ++_frameId;
                 TryRebindRestoredTextures();
 
@@ -225,17 +232,68 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 _device.ClearBindings();
-                _device.ClearDepth(_depthTexture, 0f, clearStencil: _depthTargetHasStencil);
 
                 bool drawSkyBackdrop = (anyTransparentSamplesCamera || anyOpaqueSamplesCamera)
                     && sceneLighting?.Environment?.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition;
-                if (drawSkyBackdrop)
+                if (activeCam == null)
                 {
-                    DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, _linearTargets);
+                    _device.ClearDepth(_depthTexture, 0f, clearStencil: _depthTargetHasStencil);
+                    if (drawSkyBackdrop)
+                    {
+                        DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, _linearTargets);
+                    }
+                    else
+                    {
+                        _device.ClearColor(_target, new NumericsVector4(0.20f, 0.22f, 0.26f, 0f));
+                    }
                 }
                 else
                 {
-                    _device.ClearColor(_target, new NumericsVector4(0.20f, 0.22f, 0.26f, 0f));
+                    bool shouldClearDepth = clearFlags != Scene3DCameraInfo.ClearFlagsNothing || legacyTargetWasUninitialized;
+                    if (shouldClearDepth)
+                    {
+                        _device.ClearDepth(_depthTexture, 0f, clearStencil: _depthTargetHasStencil);
+                    }
+
+                    if (clearFlags is Scene3DCameraInfo.ClearFlagsDepth or Scene3DCameraInfo.ClearFlagsNothing)
+                    {
+                        if (legacyTargetWasUninitialized)
+                        {
+                            _device.ClearColor(_target, new NumericsVector4(0f, 0f, 0f, 1f));
+                        }
+                    }
+                    else
+                    {
+                        var camClear = activeCam.ComputeClearColor(_linearTargets);
+                        bool drawCamSky = clearFlags == Scene3DCameraInfo.ClearFlagsSkybox
+                            && options.EnableSkybox
+                            && drawSkyBackdrop;
+                        if (isSubRect)
+                        {
+                            _device.ClearColor(_target, new NumericsVector4(0f, 0f, 0f, 1f));
+                            DrawSkyBackdrop(
+                                view,
+                                renderProjection,
+                                width,
+                                height,
+                                sceneLighting,
+                                _linearTargets,
+                                depthTarget: default,
+                                solidColorOverride: drawCamSky ? null : new NumericsVector4(camClear.X, camClear.Y, camClear.Z, 1f),
+                                viewportX: vpX,
+                                viewportY: vpY,
+                                viewportWidth: vpW,
+                                viewportHeight: vpH);
+                        }
+                        else if (drawCamSky)
+                        {
+                            DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, _linearTargets);
+                        }
+                        else
+                        {
+                            _device.ClearColor(_target, camClear);
+                        }
+                    }
                 }
                 if (anyOpaqueSamplesCamera)
                 {
@@ -282,6 +340,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     var builtinHdr = _readback.ReadRawHdrPixelsView(_target, width, height);
                     opaqueDepth = _readback.ReadDepthPixels(_depthTexture, width, height);
 
+                    // ReadDepthPixels un-reverses hardware Reversed-Z to [0 = near, 1 = far].
                     for (int i = 0; i < pixelCount; i++)
                     {
                         if (opaqueDepth[i] < srpDepth[i] - 1e-6f)
@@ -517,19 +576,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
                         var depthLayout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: true, compiledPass.Gpu.CanUseSplitDepth20);
                         var depthPipeline = GetDepthOnlyPipeline(pass, compiledPass.Gpu, frontCounterClockwise: !isMirrored, depthLayout);
+                        byte stencilRef = pass.State.Stencil?.Reference ?? 0;
 
-                        if (!bindState.HasPipeline || bindState.LastPipeline != depthPipeline)
+                        if (!bindState.HasPipeline || bindState.LastPipeline != depthPipeline || bindState.LastStencilRef != stencilRef)
                         {
                             _device.SetRenderPass(new PreviewRenderPassDesc(
                                 ColorTarget: default,
                                 DepthTarget: _transparentDepthTexture,
                                 Pipeline: depthPipeline,
-                                ViewportX: 0,
-                                ViewportY: 0,
-                                ViewportWidth: width,
-                                ViewportHeight: height));
+                                ViewportX: vpX,
+                                ViewportY: vpY,
+                                ViewportWidth: vpW,
+                                ViewportHeight: vpH,
+                                StencilReference: stencilRef));
                             bindState.HasPipeline = true;
                             bindState.LastPipeline = depthPipeline;
+                            bindState.LastStencilRef = stencilRef;
                         }
 
                         var topology = compiledPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;

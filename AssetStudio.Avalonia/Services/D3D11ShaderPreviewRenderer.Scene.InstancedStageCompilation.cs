@@ -229,18 +229,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             {
                                 case "_Object2World":
                                 case "unity_ObjectToWorld":
-                                case "unity_MatrixPreviousM":
                                     matKind = InstancedFieldKind.ObjectToWorld;
+                                    break;
+                                case "unity_MatrixPreviousM":
+                                    matKind = InstancedFieldKind.PreviousModel;
                                     break;
                                 case "_World2Object":
                                 case "unity_WorldToObject":
-                                case "unity_MatrixPreviousMI":
                                     matKind = InstancedFieldKind.WorldToObject;
+                                    cbNeedsInverseWorld = true;
+                                    break;
+                                case "unity_MatrixPreviousMI":
+                                    matKind = InstancedFieldKind.PreviousInverseModel;
                                     cbNeedsInverseWorld = true;
                                     break;
                                 case "glstate_matrix_modelview0":
                                 case "unity_MatrixMV":
                                     matKind = InstancedFieldKind.ModelView;
+                                    cbNeedsModelView = true;
+                                    break;
+                                case "glstate_matrix_transpose_modelview0":
+                                case "unity_MatrixT_MV":
+                                    matKind = InstancedFieldKind.TransposeModelView;
                                     cbNeedsModelView = true;
                                     break;
                                 case "glstate_matrix_mvp":

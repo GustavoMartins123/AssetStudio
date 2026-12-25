@@ -445,7 +445,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ZTest = ShaderPreviewDepth.LEqual,
                 ZClip = pass.State.ZClip,
                 OffsetFactor = pass.State.OffsetFactor,
-                OffsetUnits = pass.State.OffsetUnits
+                OffsetUnits = pass.State.OffsetUnits,
+                Stencil = pass.State.Stencil
             };
             var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, fragment: null, depthState, gpu.VertexAttributes,
                 depthOnly: true, frontCounterClockwise: frontCounterClockwise,

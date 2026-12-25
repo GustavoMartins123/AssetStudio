@@ -169,6 +169,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var savedVp = frameCtx.ViewProj;
             var savedInvVp = frameCtx.InvViewProj;
             var savedEye = frameCtx.Eye;
+            var savedSceneLighting = frameCtx.SceneLighting;
             var savedTarget = _target;
             var savedDepth = _depthTexture;
             var savedHdrpSsaoReady = frameCtx.HdrpSsaoReady;
@@ -208,6 +209,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.ViewProj = vpRefl;
                 frameCtx.InvViewProj = invVpRefl;
                 frameCtx.Eye = eyeRefl;
+                if (savedSceneLighting?.Camera is { } planarCam && planarCam.GetClampedNormalizedViewportRect().IsSubRect)
+                {
+                    frameCtx.SceneLighting = savedSceneLighting with
+                    {
+                        Camera = planarCam with { ViewportRect = new Vec4(0f, 0f, 1f, 1f) }
+                    };
+                }
                 frameCtx.HdrpSsaoReady = false;
                 frameCtx.UrpSsaoReady = false;
 
@@ -347,6 +355,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.ViewProj = savedVp;
                 frameCtx.InvViewProj = savedInvVp;
                 frameCtx.Eye = savedEye;
+                frameCtx.SceneLighting = savedSceneLighting;
                 frameCtx.HdrpSsaoReady = savedHdrpSsaoReady;
                 frameCtx.UrpSsaoReady = savedUrpSsaoReady;
             }

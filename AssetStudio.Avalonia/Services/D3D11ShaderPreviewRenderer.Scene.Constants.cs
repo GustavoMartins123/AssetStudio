@@ -68,10 +68,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Scene3DEffectiveLighting? sceneLighting,
             IReadOnlySet<string>? grabTextures = null)
         {
-            var screen = new NumericsVector4(width, height, 1f + 1f / width, 1f + 1f / height);
+            var (_, _, vpW, vpH, _) = ResolveCameraViewport(sceneLighting, width, height);
+            var screen = new NumericsVector4(vpW, vpH, 1f + 1f / vpW, 1f + 1f / vpH);
             values["_ScreenParams"] = screen;
             values["_ScaledScreenParams"] = screen;
-            values["_ScreenSize"] = new NumericsVector4(width, height, 1f / width, 1f / height);
+            values["_ScreenSize"] = new NumericsVector4(vpW, vpH, 1f / vpW, 1f / vpH);
             values["_ProjectionParams"] = new NumericsVector4(-1f, near, far, 1f / far);
             values["_ZBufferParams"] = ReversedDepthParameters(near, far);
             foreach (string name in scene.CameraTextures)
@@ -111,10 +112,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float far,
             Scene3DEffectiveLighting? sceneLighting)
         {
-            var screen = new NumericsVector4(width, height, 1f + 1f / width, 1f + 1f / height);
+            var (_, _, vpW, vpH, _) = ResolveCameraViewport(sceneLighting, width, height);
+            var screen = new NumericsVector4(vpW, vpH, 1f + 1f / vpW, 1f + 1f / vpH);
             values["_ScreenParams"] = screen;
             values["_ScaledScreenParams"] = screen;
-            values["_ScreenSize"] = new NumericsVector4(width, height, 1f / width, 1f / height);
+            values["_ScreenSize"] = new NumericsVector4(vpW, vpH, 1f / vpW, 1f / vpH);
             values["_ProjectionParams"] = new NumericsVector4(-1f, near, far, 1f / far);
             values["_ZBufferParams"] = ReversedDepthParameters(near, far);
             for (int i = 0; i < cameraAndGrabTextures.Length; i++)
@@ -145,10 +147,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             int width = frameCtx.Width;
             int height = frameCtx.Height;
-            var screen = new NumericsVector4(width, height, 1f + 1f / width, 1f + 1f / height);
+            var (_, _, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, width, height);
+            var screen = new NumericsVector4(vpW, vpH, 1f + 1f / vpW, 1f + 1f / vpH);
             values["_ScreenParams"] = screen;
             values["_ScaledScreenParams"] = screen;
-            values["_ScreenSize"] = new NumericsVector4(width, height, 1f / width, 1f / height);
+            values["_ScreenSize"] = new NumericsVector4(vpW, vpH, 1f / vpW, 1f / vpH);
             values["_ProjectionParams"] = new NumericsVector4(-1f, frameCtx.Near, frameCtx.Far, 1f / frameCtx.Far);
             values["_ZBufferParams"] = ReversedDepthParameters(frameCtx.Near, frameCtx.Far);
             for (int i = 0; i < cameraAndGrabTextures.Length; i++)

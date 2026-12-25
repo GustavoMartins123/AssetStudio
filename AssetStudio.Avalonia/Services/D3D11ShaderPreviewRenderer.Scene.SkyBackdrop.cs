@@ -80,44 +80,65 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int height,
             Scene3DEffectiveLighting? sceneLighting,
             bool linearOutput,
-            GpuTextureHandle depthTarget = default)
+            GpuTextureHandle depthTarget = default,
+            NumericsVector4? solidColorOverride = null,
+            int viewportX = 0,
+            int viewportY = 0,
+            int viewportWidth = -1,
+            int viewportHeight = -1)
         {
             EnsureSkyBackdropResources();
 
-            float invM11 = MathF.Abs(projection.M11) > 1e-5f ? 1f / projection.M11 : 1f;
-            float invM22 = MathF.Abs(projection.M22) > 1e-5f ? 1f / projection.M22 : 1f;
-
-            var ambientTint = sceneLighting != null
-                ? SanitizeColor(sceneLighting.AmbientColor, maxChannel: 1.5f)
-                : new NumericsVector3(0.34f, 0.38f, 0.44f);
-            float ambientScale = Math.Clamp((ambientTint.X + ambientTint.Y + ambientTint.Z) / 1.16f, 0.55f, 1.45f);
-            var zenith = new NumericsVector3(0.14f, 0.30f, 0.62f) * ambientScale;
-            var horizon = new NumericsVector3(0.48f, 0.58f, 0.72f) * ambientScale;
-            var ground = new NumericsVector3(0.14f, 0.16f, 0.19f) * ambientScale;
-
-            if (!linearOutput)
+            Span<NumericsVector4> cb = stackalloc NumericsVector4[5];
+            if (solidColorOverride is { } solid)
             {
-                zenith = ToSrgbVector(new NumericsVector3(AcesToneMap(zenith.X), AcesToneMap(zenith.Y), AcesToneMap(zenith.Z)));
-                horizon = ToSrgbVector(new NumericsVector3(AcesToneMap(horizon.X), AcesToneMap(horizon.Y), AcesToneMap(horizon.Z)));
-                ground = ToSrgbVector(new NumericsVector3(AcesToneMap(ground.X), AcesToneMap(ground.Y), AcesToneMap(ground.Z)));
+                cb[0] = NumericsVector4.Zero;
+                cb[1] = NumericsVector4.Zero;
+                cb[2] = new NumericsVector4(solid.X, solid.Y, solid.Z, 1f);
+                cb[3] = NumericsVector4.Zero;
+                cb[4] = NumericsVector4.Zero;
+            }
+            else
+            {
+                bool isOrtho = PipelineUniformContext.IsOrthographic(projection);
+                float invM11 = !isOrtho && MathF.Abs(projection.M11) > 1e-5f ? 1f / projection.M11 : 0f;
+                float invM22 = !isOrtho && MathF.Abs(projection.M22) > 1e-5f ? 1f / projection.M22 : 0f;
+                float shiftX = !isOrtho && float.IsFinite(projection.M31) ? projection.M31 : 0f;
+                float shiftY = !isOrtho && float.IsFinite(projection.M32) ? projection.M32 : 0f;
+
+                var ambientTint = sceneLighting != null
+                    ? SanitizeColor(sceneLighting.AmbientColor, maxChannel: 1.5f)
+                    : new NumericsVector3(0.34f, 0.38f, 0.44f);
+                float ambientScale = Math.Clamp((ambientTint.X + ambientTint.Y + ambientTint.Z) / 1.16f, 0.55f, 1.45f);
+                var zenith = new NumericsVector3(0.14f, 0.30f, 0.62f) * ambientScale;
+                var horizon = new NumericsVector3(0.48f, 0.58f, 0.72f) * ambientScale;
+                var ground = new NumericsVector3(0.14f, 0.16f, 0.19f) * ambientScale;
+
+                if (!linearOutput)
+                {
+                    zenith = ToSrgbVector(new NumericsVector3(AcesToneMap(zenith.X), AcesToneMap(zenith.Y), AcesToneMap(zenith.Z)));
+                    horizon = ToSrgbVector(new NumericsVector3(AcesToneMap(horizon.X), AcesToneMap(horizon.Y), AcesToneMap(horizon.Z)));
+                    ground = ToSrgbVector(new NumericsVector3(AcesToneMap(ground.X), AcesToneMap(ground.Y), AcesToneMap(ground.Z)));
+                }
+
+                cb[0] = new NumericsVector4(invM11, invM22, shiftX, shiftY);
+                cb[1] = new NumericsVector4(view.M21, view.M22, view.M23, 0f);
+                cb[2] = new NumericsVector4(horizon, 1f);
+                cb[3] = new NumericsVector4(zenith - horizon, 0f);
+                cb[4] = new NumericsVector4(ground - horizon, 0f);
             }
 
-            Span<NumericsVector4> cb = stackalloc NumericsVector4[5];
-            cb[0] = new NumericsVector4(invM11, invM22, 0f, 0f);
-            cb[1] = new NumericsVector4(view.M21, view.M22, view.M23, 0f);
-            cb[2] = new NumericsVector4(horizon, 1f);
-            cb[3] = new NumericsVector4(zenith - horizon, 0f);
-            cb[4] = new NumericsVector4(ground - horizon, 0f);
-
+            int vpW = viewportWidth > 0 ? viewportWidth : width;
+            int vpH = viewportHeight > 0 ? viewportHeight : height;
             _device.UpdateBuffer<NumericsVector4>(_skyConstantBuffer, cb);
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _target,
                 DepthTarget: depthTarget,
                 Pipeline: depthTarget.IsValid ? _skyDepthPipeline : _skyPipeline,
-                ViewportX: 0,
-                ViewportY: 0,
-                ViewportWidth: width,
-                ViewportHeight: height));
+                ViewportX: viewportX,
+                ViewportY: viewportY,
+                ViewportWidth: vpW,
+                ViewportHeight: vpH));
             _device.SetGeometry(_skyVertexBuffer, _skyIndexBuffer, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
             _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, _skyConstantBuffer);
             _device.DrawVertices(3);
@@ -157,7 +178,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 (3u << 24) | (2u << 11) | 98u, EncodeDst(1, 0x3), 1u,
                 (3u << 24) | 101u, EncodeDst(2, 0xF), 0u,
                 (2u << 24) | 104u, 4u,
-                (8u << 24) | 56u, EncodeDst(0, 0x3), 0u, EncodeSrc(1, 0x04), 1u, EncodeCbSrc(0x04), 0u, 0u,
+                (8u << 24) | 0u, EncodeDst(0, 0x3), 0u, EncodeSrc(1, 0x04), 1u, EncodeCbSrc(0x0E), 0u, 0u,
+                (8u << 24) | 56u, EncodeDst(0, 0x3), 0u, EncodeSrc(0, 0x04), 0u, EncodeCbSrc(0x04), 0u, 0u,
                 (5u << 24) | 54u, EncodeDst(0, 0x4), 0u, (1u << 0) | (4u << 12), negOneF,
                 (7u << 24) | 16u, EncodeDst(0, 0x1), 1u, EncodeSrc(0, 0x24), 0u, EncodeSrc(0, 0x24), 0u,
                 (5u << 24) | 68u, EncodeDst(0, 0x1), 1u, EncodeSrc(0, 0x00), 1u,

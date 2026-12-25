@@ -73,6 +73,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void DrawHdrpLitDepth(SceneFrameContext frame, CancellationToken token)
         {
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frame.SceneLighting, frame.Width, frame.Height);
             var bindings = default(PassBindState);
             foreach (ref readonly var item in CollectionsMarshal.AsSpan(_opaqueLinearScratch))
             {
@@ -86,7 +87,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var pipeline = GetFallbackShadowCasterPipeline(alphaClip, cull, !IsMirroredTransform(item.WorldUnity), layout, cameraDepth: true);
                 if (!bindings.HasPipeline || bindings.LastPipeline != pipeline)
                 {
-                    _device.SetRenderPass(new PreviewRenderPassDesc(default, _depthTexture, pipeline, 0, 0, frame.Width, frame.Height));
+                    _device.SetRenderPass(new PreviewRenderPassDesc(default, _depthTexture, pipeline, vpX, vpY, vpW, vpH));
                     bindings.HasPipeline = true;
                     bindings.LastPipeline = pipeline;
                 }

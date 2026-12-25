@@ -133,8 +133,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
         nint depthResource = depthTex != null ? depthTex.Image : 0;
         int depthMip = depthTex != null && depthTex.Desc.MipLevels <= 1 ? 0 : -1;
 
+        bool targetsChanged = false;
         if (pass.AppendTarget.IsValid)
         {
+            targetsChanged = true;
             var append = GetAppendBuffer(pass.AppendTarget);
             nint appendView = append.AppendView;
             int targetRtvCount = colorCount > 0 ? 1 : 0;
@@ -181,6 +183,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             }
             if (!targetsMatch)
             {
+                targetsChanged = true;
                 uint outputCount = checked((uint)colorCount);
                 ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, void>)Slot(_context, 33))(
                     _context, outputCount, outputCount == 0 ? null : outputs, depth);
@@ -213,8 +216,9 @@ internal sealed unsafe partial class D3D11PreviewDevice
             }
         }
 
-        if (!_hasBoundViewport || _boundVpX != pass.ViewportX || _boundVpY != pass.ViewportY ||
-            _boundVpW != pass.ViewportWidth || _boundVpH != pass.ViewportHeight)
+        bool viewportChanged = !_hasBoundViewport || _boundVpX != pass.ViewportX || _boundVpY != pass.ViewportY ||
+            _boundVpW != pass.ViewportWidth || _boundVpH != pass.ViewportHeight;
+        if (viewportChanged)
         {
             var viewport = new Viewport
             {
@@ -231,6 +235,41 @@ internal sealed unsafe partial class D3D11PreviewDevice
             _boundVpY = pass.ViewportY;
             _boundVpW = pass.ViewportWidth;
             _boundVpH = pass.ViewportHeight;
+        }
+        if (viewportChanged || targetsChanged)
+        {
+            int scissorMaxW;
+            int scissorMaxH;
+            if (colorCount > 0)
+            {
+                var primaryTex = GetTexture(colorTargets[0]);
+                int mip = pass.RenderTargetMipSlice > 0 ? pass.RenderTargetMipSlice : 0;
+                scissorMaxW = Math.Max(1, primaryTex.Desc.Width >> mip);
+                scissorMaxH = Math.Max(1, primaryTex.Desc.Height >> mip);
+            }
+            else if (depthTex != null)
+            {
+                scissorMaxW = Math.Max(1, depthTex.Desc.Width);
+                scissorMaxH = Math.Max(1, depthTex.Desc.Height);
+            }
+            else
+            {
+                scissorMaxW = Math.Max(1, pass.ViewportX + Math.Max(0, pass.ViewportWidth));
+                scissorMaxH = Math.Max(1, pass.ViewportY + Math.Max(0, pass.ViewportHeight));
+            }
+
+            int scissorLeft = Math.Clamp(pass.ViewportX, 0, scissorMaxW);
+            int scissorTop = Math.Clamp(pass.ViewportY, 0, scissorMaxH);
+            int scissorRight = Math.Clamp(pass.ViewportX + Math.Max(0, pass.ViewportWidth), scissorLeft, scissorMaxW);
+            int scissorBottom = Math.Clamp(pass.ViewportY + Math.Max(0, pass.ViewportHeight), scissorTop, scissorMaxH);
+            var scissor = new ClearRect
+            {
+                Left = scissorLeft,
+                Top = scissorTop,
+                Right = scissorRight,
+                Bottom = scissorBottom
+            };
+            ((delegate* unmanaged[Stdcall]<nint, uint, ClearRect*, void>)Slot(_context, 45))(_context, 1, &scissor);
         }
 
         if (pass.Pipeline.Id == _boundGraphicsPipelineId && _hasBoundBlend && _hasBoundDepthState && pass.StencilReference == _boundStencilRef)

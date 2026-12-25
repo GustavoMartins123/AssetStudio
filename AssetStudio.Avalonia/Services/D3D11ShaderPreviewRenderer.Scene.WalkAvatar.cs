@@ -808,6 +808,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             bool frontCcw = !isMirrored;
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, width, height);
 
             // 1. Ground contact shadow (alpha-blended, depth-tested against Reversed-Z scene depth, ZWrite off)
             if (drawContactShadow)
@@ -817,10 +818,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ColorTarget: presentTarget,
                     DepthTarget: _depthTexture,
                     Pipeline: csPipe,
-                    ViewportX: 0,
-                    ViewportY: 0,
-                    ViewportWidth: width,
-                    ViewportHeight: height));
+                    ViewportX: vpX,
+                    ViewportY: vpY,
+                    ViewportWidth: vpW,
+                    ViewportHeight: vpH));
                 _device.SetGeometry(_walkAvatarContactShadowVb, _walkAvatarContactShadowIb, WalkAvatarBuiltinShaders.ContactShadowVertexStride, PreviewPrimitiveTopology.TriangleList);
                 if (useRing)
                 {
@@ -860,10 +861,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             ColorTarget: presentTarget,
                             DepthTarget: _depthTexture,
                             Pipeline: outlinePipe,
-                            ViewportX: 0,
-                            ViewportY: 0,
-                            ViewportWidth: width,
-                            ViewportHeight: height));
+                            ViewportX: vpX,
+                            ViewportY: vpY,
+                            ViewportWidth: vpW,
+                            ViewportHeight: vpH));
                         if (useRing)
                         {
                             _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarFrameCb.Slot, _cbRingBuffer, frameSlice.ByteOffset, frameSlice.ByteSize);
@@ -917,10 +918,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             ColorTarget: presentTarget,
                             DepthTarget: _depthTexture,
                             Pipeline: pipe,
-                            ViewportX: 0,
-                            ViewportY: 0,
-                            ViewportWidth: width,
-                            ViewportHeight: height));
+                            ViewportX: vpX,
+                            ViewportY: vpY,
+                            ViewportWidth: vpW,
+                            ViewportHeight: vpH));
                         if (useRing)
                         {
                             _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarFrameCb.Slot, _cbRingBuffer, frameSlice.ByteOffset, frameSlice.ByteSize);

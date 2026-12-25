@@ -645,12 +645,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             const float skyNear = 0.05f;
             const float skyFar = 10f;
             float m11, m22;
+            float m31 = 0f, m32 = 0f;
             if (MathF.Abs(cameraProjection.M34) > 0.5f
                 && float.IsFinite(cameraProjection.M11) && MathF.Abs(cameraProjection.M11) > 1e-5f
                 && float.IsFinite(cameraProjection.M22) && MathF.Abs(cameraProjection.M22) > 1e-5f)
             {
                 m11 = cameraProjection.M11;
                 m22 = cameraProjection.M22;
+                if (float.IsFinite(cameraProjection.M31)) m31 = cameraProjection.M31;
+                if (float.IsFinite(cameraProjection.M32)) m32 = cameraProjection.M32;
             }
             else
             {
@@ -662,6 +665,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var skyProj = NumericsMatrix4x4.Identity;
             skyProj.M11 = m11;
             skyProj.M22 = m22;
+            skyProj.M31 = m31;
+            skyProj.M32 = m32;
             if (projectToReversedFarPlane)
             {
                 // Project every skybox vertex onto the Reversed-Z far plane (z_ndc = 0.0) so
@@ -1003,7 +1008,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return false;
             }
 
-            UpdateSkyboxFrameValues(skyMat, width, height, frameCtx);
+            int vpX = 0;
+            int vpY = 0;
+            int vpW = width;
+            int vpH = height;
+            if (arraySlice < 0)
+            {
+                (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, width, height);
+            }
+
+            UpdateSkyboxFrameValues(skyMat, vpW, vpH, frameCtx);
             bool anyDrawn = false;
             bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
             bool useDepthTest = depthTarget.IsValid;
@@ -1022,10 +1036,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ColorTarget: colorTarget,
                         DepthTarget: depthTarget,
                         Pipeline: pipe,
-                        ViewportX: 0,
-                        ViewportY: 0,
-                        ViewportWidth: width,
-                        ViewportHeight: height,
+                        ViewportX: vpX,
+                        ViewportY: vpY,
+                        ViewportWidth: vpW,
+                        ViewportHeight: vpH,
                         RenderTargetArraySlice: arraySlice,
                         RenderTargetMipSlice: mipSlice));
 
@@ -1049,8 +1063,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         worldView,
                         skyProj,
                         skyEye,
-                        width,
-                        height,
+                        vpW,
+                        vpH,
                         frameCtx.Time,
                         frameCtx.DeltaTime,
                         skyFrameId,
@@ -1065,8 +1079,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         worldView,
                         skyProj,
                         skyEye,
-                        width,
-                        height,
+                        vpW,
+                        vpH,
                         frameCtx.Time,
                         frameCtx.DeltaTime,
                         skyFrameId,

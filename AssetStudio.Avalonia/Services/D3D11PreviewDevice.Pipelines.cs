@@ -122,6 +122,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 CullMode = (int)desc.State.Cull,
                 FrontCounterClockwise = desc.FrontCounterClockwise ? 1 : 0,
                 DepthClipEnable = desc.State.ZClip ? 1 : 0,
+                ScissorEnable = 1,
                 DepthBias = desc.State.OffsetUnits,
                 SlopeScaledDepthBias = desc.State.OffsetFactor,
                 MultisampleEnable = desc.Multisampled ? 1 : 0

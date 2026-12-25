@@ -487,6 +487,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         cache.HasModelView = true;
                     }
                     return cache.ModelView;
+                case PerDrawMatrixKind.TransposeModelView:
+                    if (!cache.HasModelView)
+                    {
+                        cache.ModelView = cache.World * view;
+                        cache.HasModelView = true;
+                    }
+                    return NumericsMatrix4x4.Transpose(cache.ModelView);
                 case PerDrawMatrixKind.ModelViewProjection:
                     if (!cache.HasModelViewProjection)
                     {

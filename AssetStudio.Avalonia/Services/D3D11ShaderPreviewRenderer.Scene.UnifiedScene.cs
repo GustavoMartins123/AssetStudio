@@ -64,6 +64,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private bool _unifiedCacheHasHdrpDeferredDepthEqual;
         private bool _unifiedCacheHasHdrpDeferredRequiresPrepass;
         private Scene3DHdrpFrameSettings? _unifiedCacheHdrpDecalSettings;
+        private GpuTextureHandle _initializedUnifiedTarget;
 
         private void InvalidateUnifiedDrawListCache()
         {
@@ -154,6 +155,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 _readback.UpdateReadbackStorage(width, height, options);
                 EnsureTargets(width, height, unifiedMode: true);
+                bool unifiedTargetWasUninitialized = _initializedUnifiedTarget != _target;
+                _initializedUnifiedTarget = _target;
+                var (vpX, vpY, vpW, vpH, isSubRect) = ResolveCameraViewport(sceneLighting, width, height);
+                var activeCam = sceneLighting?.Camera;
+                uint clearFlags = activeCam?.ClearFlags ?? Scene3DCameraInfo.ClearFlagsSkybox;
+                bool allowSkyboxForCamera = activeCam == null || (options.EnableSkybox && clearFlags == Scene3DCameraInfo.ClearFlagsSkybox);
                 long frameId = ++_frameId;
                 TryRebindRestoredTextures();
 
@@ -523,40 +530,124 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 // 2. Clear Depth (& Color, or draw skybox early only if an opaque material samples _CameraOpaqueTexture)
-                _device.ClearDepth(_depthTexture, 0f, clearStencil: _depthTargetHasStencil);
-
                 bool drawSkyboxEarly = anyOpaqueSamplesCamera;
-                if (drawSkyboxEarly)
+                if (activeCam == null)
                 {
-                    bool skyRendered = false;
-                    if (frameCtx.IsHdrpScene)
+                    _device.ClearDepth(_depthTexture, 0f, clearStencil: _depthTargetHasStencil);
+
+                    if (drawSkyboxEarly)
                     {
-                        skyRendered = DrawHdrpSkyBackdrop(_target, default, frameCtx);
-                    }
-                    else
-                    {
-                        if (options.EnableSkybox && _skyboxMaterial != null)
+                        bool skyRendered = false;
+                        if (frameCtx.IsHdrpScene)
                         {
-                            skyRendered = DrawRealSkybox(_target, default, frameCtx, token);
+                            skyRendered = DrawHdrpSkyBackdrop(_target, default, frameCtx);
+                        }
+                        else
+                        {
+                            if (options.EnableSkybox && _skyboxMaterial != null)
+                            {
+                                skyRendered = DrawRealSkybox(_target, default, frameCtx, token);
+                            }
+                            if (!skyRendered)
+                            {
+                                DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, linearOutput: true, depthTarget: default);
+                                skyRendered = true;
+                            }
                         }
                         if (!skyRendered)
                         {
-                            DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, linearOutput: true, depthTarget: default);
-                            skyRendered = true;
+                            _device.ClearColor(_target, new NumericsVector4(0f, 0f, 0f, 1f));
                         }
+
+                        _device.ClearBindings();
+                        _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                        CopyCameraDepth(depthViews);
                     }
-                    if (!skyRendered)
+                    else
                     {
                         _device.ClearColor(_target, new NumericsVector4(0f, 0f, 0f, 1f));
                     }
-
-                    _device.ClearBindings();
-                    _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
-                    CopyCameraDepth(depthViews);
                 }
                 else
                 {
-                    _device.ClearColor(_target, new NumericsVector4(0f, 0f, 0f, 1f));
+                    bool shouldClearDepth = clearFlags != Scene3DCameraInfo.ClearFlagsNothing || unifiedTargetWasUninitialized;
+                    if (shouldClearDepth)
+                    {
+                        _device.ClearDepth(_depthTexture, 0f, clearStencil: _depthTargetHasStencil);
+                    }
+
+                    if (clearFlags is Scene3DCameraInfo.ClearFlagsDepth or Scene3DCameraInfo.ClearFlagsNothing)
+                    {
+                        if (unifiedTargetWasUninitialized)
+                        {
+                            _device.ClearColor(_target, new NumericsVector4(0f, 0f, 0f, 1f));
+                        }
+                    }
+                    else
+                    {
+                        var camClearLinear = activeCam.ComputeClearColor(linearColorSpace: true);
+                        var opaqueCamClear = new NumericsVector4(camClearLinear.X, camClearLinear.Y, camClearLinear.Z, 1f);
+                        if (isSubRect)
+                        {
+                            _device.ClearColor(_target, new NumericsVector4(0f, 0f, 0f, 1f));
+                            DrawSkyBackdrop(
+                                view,
+                                renderProjection,
+                                width,
+                                height,
+                                sceneLighting,
+                                linearOutput: true,
+                                depthTarget: default,
+                                solidColorOverride: opaqueCamClear,
+                                viewportX: vpX,
+                                viewportY: vpY,
+                                viewportWidth: vpW,
+                                viewportHeight: vpH);
+                        }
+                        else
+                        {
+                            _device.ClearColor(_target, opaqueCamClear);
+                        }
+
+                        if (drawSkyboxEarly && allowSkyboxForCamera)
+                        {
+                            bool skyRendered = false;
+                            if (frameCtx.IsHdrpScene)
+                            {
+                                skyRendered = DrawHdrpSkyBackdrop(_target, default, frameCtx);
+                            }
+                            else
+                            {
+                                if (_skyboxMaterial != null)
+                                {
+                                    skyRendered = DrawRealSkybox(_target, default, frameCtx, token);
+                                }
+                                if (!skyRendered)
+                                {
+                                    DrawSkyBackdrop(
+                                        view,
+                                        renderProjection,
+                                        width,
+                                        height,
+                                        sceneLighting,
+                                        linearOutput: true,
+                                        depthTarget: default,
+                                        solidColorOverride: null,
+                                        viewportX: vpX,
+                                        viewportY: vpY,
+                                        viewportWidth: vpW,
+                                        viewportHeight: vpH);
+                                }
+                            }
+                        }
+                    }
+
+                    if (drawSkyboxEarly)
+                    {
+                        _device.ClearBindings();
+                        _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                        CopyCameraDepth(depthViews);
+                    }
                 }
 
                 // 3. Prepare Fallback PBR Frame CB once if any fallback draw exists
@@ -708,7 +799,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 // 5.5 Render Real Scene Skybox (or gradient backdrop) AFTER opaques with Reversed-Z GEqual + ZWrite=false
                 // so hardware early-Z rejects every pixel covered by opaque geometry.
-                if (!drawSkyboxEarly)
+                if (!drawSkyboxEarly && allowSkyboxForCamera)
                 {
                     if (frameCtx.IsHdrpScene)
                     {
@@ -723,7 +814,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                         if (!skyRendered)
                         {
-                            DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, linearOutput: true, depthTarget: _depthTexture);
+                            DrawSkyBackdrop(
+                                view,
+                                renderProjection,
+                                width,
+                                height,
+                                sceneLighting,
+                                linearOutput: true,
+                                depthTarget: _depthTexture,
+                                solidColorOverride: null,
+                                viewportX: vpX,
+                                viewportY: vpY,
+                                viewportWidth: vpW,
+                                viewportHeight: vpH);
                         }
                     }
                 }

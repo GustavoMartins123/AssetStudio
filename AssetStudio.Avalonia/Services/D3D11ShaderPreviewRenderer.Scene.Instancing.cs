@@ -26,7 +26,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             ObjectToWorld,
             WorldToObject,
+            PreviousModel,
+            PreviousInverseModel,
             ModelView,
+            TransposeModelView,
             ModelViewProjection,
             InverseTransposeModelView,
             WorldTransformParams,
@@ -303,6 +306,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         int itemIdx = indexMap.IsEmpty ? startIndex + inst : indexMap[startIndex + inst];
                         ref readonly var item = ref items[itemIdx];
                         ref var matCache = ref _instancedBatchMatrixScratch[inst];
+                        bool hasPrevMatrices = false;
+                        NumericsMatrix4x4 prevM = default;
+                        NumericsMatrix4x4 prevMi = default;
 
                         for (int f = 0; f < fields.Length; f++)
                         {
@@ -319,10 +325,32 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     WriteMatrixInto(dest, fieldOff, field.Rows, field.Columns, in inv);
                                     break;
                                 }
+                                case InstancedFieldKind.PreviousModel:
+                                case InstancedFieldKind.PreviousInverseModel:
+                                {
+                                    if (!hasPrevMatrices)
+                                    {
+                                        var invW = ResolvePerDrawMatrix(PerDrawMatrixKind.WorldToObject, ref matCache, view, projection);
+                                        ulong instanceKey = Scene3DMotionHistoryTracker.ComputeInstanceKey(item.MeshKey, item.ItemIndex, item.MaterialKey);
+                                        _motionTracker.ResolveInstancePreviousMatrices(instanceKey, in matCache.World, in invW, out prevM, out prevMi);
+                                        hasPrevMatrices = true;
+                                    }
+                                    if (field.Kind == InstancedFieldKind.PreviousModel)
+                                        WriteMatrixInto(dest, fieldOff, field.Rows, field.Columns, in prevM);
+                                    else
+                                        WriteMatrixInto(dest, fieldOff, field.Rows, field.Columns, in prevMi);
+                                    break;
+                                }
                                 case InstancedFieldKind.ModelView:
                                 {
                                     var mv = ResolvePerDrawMatrix(PerDrawMatrixKind.ModelView, ref matCache, view, projection);
                                     WriteMatrixInto(dest, fieldOff, field.Rows, field.Columns, in mv);
+                                    break;
+                                }
+                                case InstancedFieldKind.TransposeModelView:
+                                {
+                                    var tmv = ResolvePerDrawMatrix(PerDrawMatrixKind.TransposeModelView, ref matCache, view, projection);
+                                    WriteMatrixInto(dest, fieldOff, field.Rows, field.Columns, in tmv);
                                     break;
                                 }
                                 case InstancedFieldKind.ModelViewProjection:
@@ -584,14 +612,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (!bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != stencilRef)
             {
+                var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
                 _device.SetRenderPass(new PreviewRenderPassDesc(
                     ColorTarget: colorTarget,
                     DepthTarget: _depthTexture,
                     Pipeline: pipeline,
-                    ViewportX: 0,
-                    ViewportY: 0,
-                    ViewportWidth: frameCtx.Width,
-                    ViewportHeight: frameCtx.Height,
+                    ViewportX: vpX,
+                    ViewportY: vpY,
+                    ViewportWidth: vpW,
+                    ViewportHeight: vpH,
                     StencilReference: stencilRef,
                     SecondaryColorTarget: secondaryColorTarget,
                     AdditionalColorTargets: additionalColorTargets));
@@ -722,14 +751,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (!bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != stencilRef)
             {
+                var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
                 _device.SetRenderPass(new PreviewRenderPassDesc(
                     ColorTarget: colorTarget,
                     DepthTarget: _depthTexture,
                     Pipeline: pipeline,
-                    ViewportX: 0,
-                    ViewportY: 0,
-                    ViewportWidth: frameCtx.Width,
-                    ViewportHeight: frameCtx.Height,
+                    ViewportX: vpX,
+                    ViewportY: vpY,
+                    ViewportWidth: vpW,
+                    ViewportHeight: vpH,
                     StencilReference: stencilRef,
                     SecondaryColorTarget: secondaryColorTarget,
                     AdditionalColorTargets: additionalColorTargets));

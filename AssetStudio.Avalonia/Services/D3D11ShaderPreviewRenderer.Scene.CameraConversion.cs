@@ -18,6 +18,7 @@ using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Vulkan;
 using BitOperations = System.Numerics.BitOperations;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector2 = System.Numerics.Vector2;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
 
@@ -38,8 +39,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         return det3 < 0f;
     }
 
-    internal static bool IsReversedZProjection(in NumericsMatrix4x4 projection) =>
-        projection.M33 >= 0f && projection.M43 > 0f;
+    internal static bool IsReversedZProjection(in NumericsMatrix4x4 projection)
+    {
+        if (PipelineUniformContext.IsOrthographic(projection))
+        {
+            return projection.M33 > 0f && !(projection.M33 == 1f && projection.M43 == 0f);
+        }
+
+        // Along any visible ray from the eye in perspective space (M34 != 0, M44 == 0),
+        // clip.W scales linearly with positive ray distance lambda > 0, so ndcZ(lambda) = const + M43 / (w0 * lambda).
+        // Therefore d(ndcZ)/d(lambda) = -M43 / (w0 * lambda^2), which is strictly negative (Reversed-Z) iff M43 > 0.
+        if (MathF.Abs(projection.M34) > 1e-6f && MathF.Abs(projection.M44) <= 1e-6f)
+        {
+            return projection.M43 > 0f;
+        }
+
+        return projection.M33 >= 0f && projection.M43 > 0f;
+    }
+
+    internal static (int X, int Y, int Width, int Height, bool IsSubRect) ResolveCameraViewport(
+        Scene3DEffectiveLighting? sceneLighting,
+        int targetWidth,
+        int targetHeight)
+    {
+        int safeW = Math.Max(1, targetWidth);
+        int safeH = Math.Max(1, targetHeight);
+        if (sceneLighting?.Camera is { } cam)
+        {
+            return cam.ComputePixelViewportTopLeft(safeW, safeH);
+        }
+        return (0, 0, safeW, safeH, false);
+    }
 
     internal static (float Near, float Far) ResolveProjectionNearFar(
         in NumericsMatrix4x4 projection,
@@ -55,14 +85,54 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         if (PipelineUniformContext.IsOrthographic(projection))
         {
+            if (MathF.Abs(projection.M33) <= 1e-9f)
+            {
+                float fallbackNear = hasExplicitNear ? explicitNear!.Value : ShaderPreviewCamera.Near;
+                float fallbackFar = hasExplicitFar ? explicitFar!.Value : MathF.Max(fallbackNear + 1f, ShaderPreviewCamera.Far);
+                return (fallbackNear, fallbackFar);
+            }
             double atZero = (double)projection.M43 / projection.M33;
             double atOne = ((double)projection.M43 - 1.0) / projection.M33;
-            return ((float)Math.Min(atZero, atOne), (float)Math.Max(atZero, atOne));
+            float orthoNear = (float)Math.Min(atZero, atOne);
+            float orthoFar = (float)Math.Max(atZero, atOne);
+            if (!float.IsFinite(orthoNear) || !float.IsFinite(orthoFar) || orthoFar <= orthoNear)
+            {
+                orthoNear = hasExplicitNear ? explicitNear!.Value : ShaderPreviewCamera.Near;
+                orthoFar = hasExplicitFar ? explicitFar!.Value : MathF.Max(orthoNear + 1f, ShaderPreviewCamera.Far);
+            }
+            return (orthoNear, orthoFar);
         }
 
         double extractedNear;
         double extractedFar;
-        if (IsReversedZProjection(in projection))
+        if (projection.M13 != 0f || projection.M23 != 0f || MathF.Abs(MathF.Abs(projection.M34) - 1f) > 1e-3f)
+        {
+            extractedNear = double.NaN;
+            extractedFar = double.NaN;
+            if (NumericsMatrix4x4.Invert(projection, out var invProj))
+            {
+                var atZero = NumericsVector4.Transform(new NumericsVector4(0f, 0f, 0f, 1f), invProj);
+                var atOne = NumericsVector4.Transform(new NumericsVector4(0f, 0f, 1f, 1f), invProj);
+                bool validZero = MathF.Abs(atZero.W) > 1e-7f;
+                bool validOne = MathF.Abs(atOne.W) > 1e-7f;
+                if (validZero && validOne)
+                {
+                    double d0 = Math.Abs((double)atZero.Z / atZero.W);
+                    double d1 = Math.Abs((double)atOne.Z / atOne.W);
+                    extractedNear = Math.Min(d0, d1);
+                    extractedFar = Math.Max(d0, d1);
+                }
+                else if (validOne)
+                {
+                    extractedNear = Math.Abs((double)atOne.Z / atOne.W);
+                }
+                else if (validZero)
+                {
+                    extractedNear = Math.Abs((double)atZero.Z / atZero.W);
+                }
+            }
+        }
+        else if (IsReversedZProjection(in projection))
         {
             double m33Plus1 = (double)projection.M33 + 1.0;
             extractedNear = Math.Abs(m33Plus1) > 1e-9
@@ -95,6 +165,88 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
 
         return (near, far);
+    }
+
+    internal static float ReconstructLinear01Depth(
+        float rawDepth,
+        float near,
+        float far,
+        bool isOrthographic,
+        bool isReversedZ,
+        bool isOpenGlMinusOneToOne = false)
+    {
+        double d = isOpenGlMinusOneToOne ? (double)rawDepth * 0.5 + 0.5 : rawDepth;
+        if (!double.IsFinite(d))
+        {
+            return isReversedZ ? 1f : 0f;
+        }
+
+        if (isOrthographic)
+        {
+            double ortho01 = isReversedZ ? 1.0 - d : d;
+            return (float)Math.Clamp(ortho01, 0.0, 1.0);
+        }
+
+        double n = Math.Max(1e-5, double.IsFinite(near) ? near : ShaderPreviewCamera.Near);
+        double f = Math.Max(n + 1e-4, double.IsFinite(far) ? far : Math.Max(n + 1.0, ShaderPreviewCamera.Far));
+        double range = f - n;
+        double denom = isReversedZ ? n + d * range : f - d * range;
+        if (denom <= 1e-9)
+        {
+            return 1f;
+        }
+        return (float)Math.Clamp(n / denom, 0.0, 1.0);
+    }
+
+    internal static float ReconstructLinearEyeDepth(
+        float rawDepth,
+        float near,
+        float far,
+        bool isOrthographic,
+        bool isReversedZ,
+        bool isOpenGlMinusOneToOne = false)
+    {
+        double d = isOpenGlMinusOneToOne ? (double)rawDepth * 0.5 + 0.5 : rawDepth;
+        double n = double.IsFinite(near) ? near : ShaderPreviewCamera.Near;
+        double f = double.IsFinite(far) && far > n ? far : n + 1.0;
+        if (!double.IsFinite(d))
+        {
+            return (float)f;
+        }
+
+        if (isOrthographic)
+        {
+            double t = isReversedZ ? 1.0 - d : d;
+            return (float)(n + t * (f - n));
+        }
+
+        double pn = Math.Max(1e-5, n);
+        double pf = Math.Max(pn + 1e-4, f);
+        double range = pf - pn;
+        double denom = isReversedZ ? pn + d * range : pf - d * range;
+        if (denom <= 1e-9)
+        {
+            return (float)pf;
+        }
+        return (float)((pn * pf) / denom);
+    }
+
+    internal static NumericsVector3 ReconstructWorldPositionFromDepth(
+        NumericsVector2 uvTopLeft,
+        float rawDepth,
+        in NumericsMatrix4x4 invViewProj,
+        bool isOpenGlMinusOneToOne = false)
+    {
+        float ndcX = uvTopLeft.X * 2f - 1f;
+        float ndcY = 1f - uvTopLeft.Y * 2f;
+        float ndcZ = isOpenGlMinusOneToOne ? rawDepth * 2f - 1f : rawDepth;
+        var world = NumericsVector4.Transform(new NumericsVector4(ndcX, ndcY, ndcZ, 1f), invViewProj);
+        if (MathF.Abs(world.W) > 1e-7f)
+        {
+            float invW = 1f / world.W;
+            return new NumericsVector3(world.X * invW, world.Y * invW, world.Z * invW);
+        }
+        return new NumericsVector3(world.X, world.Y, world.Z);
     }
 
     internal static NumericsMatrix4x4 ConvertProjectionToReversedZ(

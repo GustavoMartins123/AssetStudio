@@ -838,14 +838,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             SceneFrameContext frameCtx)
         {
             bool heightFog = frameCtx.HdrpFog.Enabled && !frameCtx.AdvancedPostFx.HasVolumetricFog;
-            if (!frameCtx.Options.EnableSkybox && !heightFog)
-            {
-                return false;
-            }
-
             var camHdrp = frameCtx.SceneLighting?.Camera?.Hdrp;
             var clearMode = camHdrp?.ClearColorMode ?? Scene3DHdrpClearColorMode.Sky;
             if (clearMode == Scene3DHdrpClearColorMode.None)
+            {
+                return false;
+            }
+            if (!frameCtx.Options.EnableSkybox && !heightFog && clearMode != Scene3DHdrpClearColorMode.Color)
             {
                 return false;
             }
@@ -856,7 +855,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && !frameCtx.HasHdrpSky
                 && frameCtx.HasHdrpLightingIbl
                 && !HasExplicitHdrpSkyNoneOverride(frameCtx.SceneLighting?.Environment?.HdrpVolumes);
-            if (!frameCtx.HasHdrpVolumeState && !studioBackdrop)
+            if (!solidColor && !frameCtx.HasHdrpVolumeState && !studioBackdrop)
             {
                 return false;
             }
@@ -892,15 +891,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var skyCube = frameCtx.HdrpSkyCube.IsValid ? frameCtx.HdrpSkyCube : EnsureHdrpBlackCube();
             var expTex = _hdrpExposureTexture.IsValid ? _hdrpExposureTexture : EnsureHdrpNeutralAutoExpTexture();
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
             _device.ClearBindings();
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: colorTarget,
                 DepthTarget: depthTarget,
                 Pipeline: depthTarget.IsValid ? _hdrpSkyBackdropDepthPipeline : _hdrpSkyBackdropPipeline,
-                ViewportX: 0,
-                ViewportY: 0,
-                ViewportWidth: frameCtx.Width,
-                ViewportHeight: frameCtx.Height));
+                ViewportX: vpX,
+                ViewportY: vpY,
+                ViewportWidth: vpW,
+                ViewportHeight: vpH));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
             _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpSkyBackdropCb.Slot, _hdrpSkyBackdropCb);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, skyCube);
@@ -933,15 +933,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var skyCube = frameCtx.HdrpSkyCube.IsValid ? frameCtx.HdrpSkyCube : EnsureHdrpBlackCube();
             var expTex = _hdrpExposureTexture.IsValid ? _hdrpExposureTexture : EnsureHdrpNeutralAutoExpTexture();
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
             _device.ClearBindings();
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: colorTarget,
                 DepthTarget: default,
                 Pipeline: _hdrpResolvePipeline,
-                ViewportX: 0,
-                ViewportY: 0,
-                ViewportWidth: frameCtx.Width,
-                ViewportHeight: frameCtx.Height));
+                ViewportX: vpX,
+                ViewportY: vpY,
+                ViewportWidth: vpW,
+                ViewportHeight: vpH));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
             _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, _hdrpResolveCb);
             ReadOnlySpan<int> unusedSlots = [0, 1, 2, 3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];

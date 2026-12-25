@@ -196,7 +196,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int PrimaryPipelineSortId { get; }
             public ShaderPreviewCull PrimaryCull { get; }
             public bool PrimaryTwoSided { get; }
-            public bool UsesStencil { get; }
+            public bool UsesStencil { get; init; }
             public float SmoothnessEstimate { get; }
             public float DecalMeshDepthBias { get; }
             public float DecalMeshViewBias { get; }
@@ -872,6 +872,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         UrpDepthNormalsPass = urpDepthNormalsPass,
                         UrpDepthNormalsWritesRenderingLayers = urpDepthNormalsWritesRenderingLayers,
                         UrpDecalEmissivePass = urpDecalEmissivePass,
+                        UsesStencil = ComputeMaterialUsesStencil(
+                            compiledPasses,
+                            forwardAddPass,
+                            hdrpDepthPass,
+                            hdrpDecalBufferDepthPass,
+                            hdrpDecalEmissivePass,
+                            urpDepthNormalsPass,
+                            urpDecalEmissivePass,
+                            hdrpDistortionPass),
                         CanUseSinglePassHdrpGBuffer = ComputeCanUseSinglePassHdrpGBuffer(
                             isDeferredGBuffer,
                             requiresHdrpDepthPrepass,
@@ -922,6 +931,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
         }
+
+        private static bool ComputeMaterialUsesStencil(
+            CompiledPass[] passes,
+            CompiledPass? forwardAddPass,
+            CompiledPass? hdrpDepthPass,
+            CompiledPass? hdrpDecalBufferDepthPass,
+            CompiledPass? hdrpDecalEmissivePass,
+            CompiledPass? urpDepthNormalsPass,
+            CompiledPass? urpDecalEmissivePass,
+            CompiledPass? hdrpDistortionPass) =>
+            passes.Any(static p => p.Operation.Pass.State.Stencil != null)
+            || forwardAddPass?.Operation.Pass.State.Stencil != null
+            || hdrpDepthPass?.Operation.Pass.State.Stencil != null
+            || hdrpDecalBufferDepthPass?.Operation.Pass.State.Stencil != null
+            || hdrpDecalEmissivePass?.Operation.Pass.State.Stencil != null
+            || urpDepthNormalsPass?.Operation.Pass.State.Stencil != null
+            || urpDecalEmissivePass?.Operation.Pass.State.Stencil != null
+            || hdrpDistortionPass?.Operation.Pass.State.Stencil != null;
 
         private static bool ComputeCanUseSinglePassHdrpGBuffer(
             bool isDeferredGBuffer,

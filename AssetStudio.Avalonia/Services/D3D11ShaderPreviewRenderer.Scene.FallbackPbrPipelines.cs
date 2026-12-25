@@ -292,7 +292,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     targets = _litSsrTargets;
             }
 
-            return new PreviewRenderPassDesc(colorTarget, _depthTexture, pipeline, 0, 0, frame.Width, frame.Height,
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frame.SceneLighting, frame.Width, frame.Height);
+            return new PreviewRenderPassDesc(colorTarget, _depthTexture, pipeline, vpX, vpY, vpW, vpH,
                 AdditionalColorTargets: targets);
         }
 

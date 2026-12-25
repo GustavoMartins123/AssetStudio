@@ -187,6 +187,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 case "unity_MatrixMV":
                     kind = PerDrawMatrixKind.ModelView;
                     return true;
+                case "glstate_matrix_transpose_modelview0":
+                case "unity_MatrixT_MV":
+                    kind = PerDrawMatrixKind.TransposeModelView;
+                    return true;
                 case "glstate_matrix_mvp":
                 case "unity_MatrixMVP":
                     kind = PerDrawMatrixKind.ModelViewProjection;

@@ -559,7 +559,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             values["_ScreenParams"] = screen;
             values["_ScaledScreenParams"] = screen;
             values["_ScreenSize"] = new NumericsVector4(ShadowMapSize, ShadowMapSize, 1f / ShadowMapSize, 1f / ShadowMapSize);
-            values["_ProjectionParams"] = new NumericsVector4(-1f, 0.5f, 1000f, 1f / 1000f);
+            var (lightNear, lightFar) = ResolveProjectionNearFar(in frameCtx.LightOrthoRev);
+            values["_ProjectionParams"] = new NumericsVector4(-1f, lightNear, lightFar, 1f / MathF.Max(lightFar, 1e-5f));
             values["_ShadowBias"] = frameCtx.ShadowBiasUrp;
             values["_LightDirection"] = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
             values["_LightPosition"] = new NumericsVector4(frameCtx.MainLightDirLH, 0f);

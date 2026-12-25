@@ -1175,10 +1175,42 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     : PipelineUniformContext.SafeInverse(ctx.View * ctx.Projection);
                 return true;
             case "unity_MatrixV":
-            case "glstate_matrix_modelview0":
             case "_ViewMatrix":
                 value = ctx.View;
                 return true;
+            case "glstate_matrix_modelview0":
+            case "unity_MatrixMV":
+            {
+                var model = ctx.Draw.Matrices != null
+                    && (ctx.Draw.Matrices.TryGetValue("unity_ObjectToWorld", out var m)
+                        || ctx.Draw.Matrices.TryGetValue("_Object2World", out m))
+                    ? m
+                    : NumericsMatrix4x4.Identity;
+                value = model * ctx.View;
+                return true;
+            }
+            case "glstate_matrix_transpose_modelview0":
+            case "unity_MatrixT_MV":
+            {
+                var model = ctx.Draw.Matrices != null
+                    && (ctx.Draw.Matrices.TryGetValue("unity_ObjectToWorld", out var m)
+                        || ctx.Draw.Matrices.TryGetValue("_Object2World", out m))
+                    ? m
+                    : NumericsMatrix4x4.Identity;
+                value = NumericsMatrix4x4.Transpose(model * ctx.View);
+                return true;
+            }
+            case "glstate_matrix_invtrans_modelview0":
+            case "unity_MatrixITMV":
+            {
+                var model = ctx.Draw.Matrices != null
+                    && (ctx.Draw.Matrices.TryGetValue("unity_ObjectToWorld", out var m)
+                        || ctx.Draw.Matrices.TryGetValue("_Object2World", out m))
+                    ? m
+                    : NumericsMatrix4x4.Identity;
+                value = NumericsMatrix4x4.Transpose(PipelineUniformContext.SafeInverse(model * ctx.View));
+                return true;
+            }
             case "unity_WorldToCamera":
                 // Unity's unity_WorldToCamera uses +Z forward (opposite of unity_MatrixV's -Z forward).
                 value = ctx.View * NumericsMatrix4x4.CreateScale(1f, 1f, -1f);
@@ -1201,9 +1233,23 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "_InvProjMatrix":
                 value = PipelineUniformContext.SafeInverse(ctx.Projection);
                 return true;
-            case "unity_MatrixVP":
             case "glstate_matrix_mvp":
             case "unity_MatrixMVP":
+            {
+                if ((ctx.Draw.Geometry ?? ctx.Scene.Geometry) == ShaderPreviewGeometry.ScreenQuad)
+                {
+                    value = NumericsMatrix4x4.Identity;
+                    return true;
+                }
+                var model = ctx.Draw.Matrices != null
+                    && (ctx.Draw.Matrices.TryGetValue("unity_ObjectToWorld", out var m)
+                        || ctx.Draw.Matrices.TryGetValue("_Object2World", out m))
+                    ? m
+                    : NumericsMatrix4x4.Identity;
+                value = model * ctx.View * ctx.Projection;
+                return true;
+            }
+            case "unity_MatrixVP":
             case "_ViewProjMatrix":
             case "_NonJitteredViewProjMatrix":
                 if (name == "_NonJitteredViewProjMatrix" && ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value))
@@ -2062,34 +2108,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 
     internal static (float Near, float Far, bool ReversedZ) ResolveProjectionParameters(in NumericsMatrix4x4 projection)
     {
-        if (PipelineUniformContext.IsOrthographic(projection))
-        {
-            var planes = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(projection);
-            return (planes.Near, planes.Far, projection.M33 > 0f);
-        }
-        if (MathF.Abs(MathF.Abs(projection.M34) - 1f) > 1e-3f)
-        {
-            return (ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, false);
-        }
-
-        bool reversedZ = projection.M33 >= 0f && projection.M43 > 0f;
-        double extractedNear;
-        double extractedFar;
-        if (reversedZ)
-        {
-            double m33Plus1 = (double)projection.M33 + 1.0;
-            extractedNear = Math.Abs(m33Plus1) > 1e-9 ? (double)projection.M43 / m33Plus1 : ShaderPreviewCamera.Near;
-            extractedFar = Math.Abs((double)projection.M33) > 1e-9 ? (double)projection.M43 / projection.M33 : ShaderPreviewCamera.Far;
-        }
-        else
-        {
-            extractedNear = Math.Abs((double)projection.M33) > 1e-9 ? (double)projection.M43 / projection.M33 : ShaderPreviewCamera.Near;
-            double m33Plus1 = (double)projection.M33 + 1.0;
-            extractedFar = Math.Abs(m33Plus1) > 1e-7 ? (double)projection.M43 / m33Plus1 : ShaderPreviewCamera.Far;
-        }
-
-        float near = double.IsFinite(extractedNear) && extractedNear > 0.0 ? (float)extractedNear : ShaderPreviewCamera.Near;
-        float far = double.IsFinite(extractedFar) && extractedFar > near ? (float)extractedFar : MathF.Max(near * 1000f, ShaderPreviewCamera.Far);
+        bool reversedZ = D3D11ShaderPreviewRenderer.IsReversedZProjection(in projection);
+        var (near, far) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in projection);
         return (near, far, reversedZ);
     }
 

@@ -256,8 +256,16 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         switch (name)
         {
             case "glstate_matrix_transpose_modelview0":
-                value = NumericsMatrix4x4.Transpose(ctx.View);
+            case "unity_MatrixT_MV":
+            {
+                var model = ctx.Draw.Matrices != null
+                    && (ctx.Draw.Matrices.TryGetValue("unity_ObjectToWorld", out var m)
+                        || ctx.Draw.Matrices.TryGetValue("_Object2World", out m))
+                    ? m
+                    : NumericsMatrix4x4.Identity;
+                value = NumericsMatrix4x4.Transpose(model * ctx.View);
                 return true;
+            }
             case "unity_CameraProjection":
                 value = BuiltInLightingPreview.DepthProjection(ctx.Projection, ctx.Scene.SerializedShader);
                 return true;

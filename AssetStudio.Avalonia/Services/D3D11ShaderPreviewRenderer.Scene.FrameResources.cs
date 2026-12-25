@@ -118,8 +118,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                 VertexStride: 0));
 
-        private bool NeedsD3D11DepthStencil() =>
-            _device.BackendKind == ShaderPreviewBackendKind.Direct3D11 && _stencilMaterialCount > 0;
+        private bool NeedsD3D11DepthStencil() => _stencilMaterialCount > 0;
 
         private void EnsureTargets(int width, int height, bool unifiedMode)
         {

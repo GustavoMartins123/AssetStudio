@@ -1609,6 +1609,17 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
                 if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value)) return true;
                 value = Matrix.Identity;
                 return true;
+            case "glstate_matrix_transpose_modelview0":
+            case "unity_MatrixT_MV":
+            {
+                var model = ctx.Draw.Matrices != null
+                    && (ctx.Draw.Matrices.TryGetValue("unity_ObjectToWorld", out var m)
+                        || ctx.Draw.Matrices.TryGetValue("_Object2World", out m))
+                    ? m
+                    : Matrix.Identity;
+                value = Matrix.Transpose(model * view);
+                return true;
+            }
             case NormalToWorldUniform: value = Matrix.Identity; return true;
             default: return false;
         }
@@ -1667,7 +1678,13 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "unity_LODFade": value = NumericsVector4.One; return true;
             case "_ShadowBias": return true;
             case "_LightDirection": value = new(ctx.Draw.Light.Direction, 0); return true;
-            case "_ProjectionParams": value = new(-1f, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, 1f / ShaderPreviewCamera.Far); return true;
+            case "_ProjectionParams":
+            {
+                var proj = ctx.Projection;
+                var (projNear, projFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in proj);
+                value = new(-1f, projNear, projFar, 1f / MathF.Max(projFar, 1e-5f));
+                return true;
+            }
             case "_InvProjParams": value = ComputeInvProjParams(ctx.Projection); return true;
             case "_ProbeExposureScale": value = NumericsVector4.One; return true;
             case "unity_LightmapST":
@@ -1768,8 +1785,20 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_NumTileClusteredX": value = new((ctx.Width + 31) / 32, 0, 0, 0); return true;
             case "_NumTileClusteredY": value = new((ctx.Height + 31) / 32, 0, 0, 0); return true;
             case "g_fClustBase": value = new(2f, 0, 0, 0); return true;
-            case "g_fNearPlane": value = new(0.1f, 0, 0, 0); return true;
-            case "g_fFarPlane": value = new(1000f, 0, 0, 0); return true;
+            case "g_fNearPlane":
+            {
+                var proj = ctx.Projection;
+                var (projNear, _) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in proj);
+                value = new(projNear, 0, 0, 0);
+                return true;
+            }
+            case "g_fFarPlane":
+            {
+                var proj = ctx.Projection;
+                var (_, projFar) = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(in proj);
+                value = new(projFar, 0, 0, 0);
+                return true;
+            }
             case "g_iLog2NumClusters": value = new(5, 0, 0, 0); return true;
             case "_PlanetaryRadius": value = new(6378100f, 0, 0, 0); return true;
             case "_RcpPlanetaryRadius": value = new(1f / 6378100f, 0, 0, 0); return true;

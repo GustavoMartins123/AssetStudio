@@ -36,7 +36,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
             {
-                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr));
+                var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
+                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr) with
+                {
+                    ViewportX = vpX,
+                    ViewportY = vpY,
+                    ViewportWidth = vpW,
+                    ViewportHeight = vpH
+                });
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
                 bindState.LastStencilRef = 0;
@@ -163,7 +170,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
             {
-                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr));
+                var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
+                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr) with
+                {
+                    ViewportX = vpX,
+                    ViewportY = vpY,
+                    ViewportWidth = vpW,
+                    ViewportHeight = vpH
+                });
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
                 bindState.LastStencilRef = 0;
@@ -312,7 +326,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
             {
-                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr));
+                var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
+                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr) with
+                {
+                    ViewportX = vpX,
+                    ViewportY = vpY,
+                    ViewportWidth = vpW,
+                    ViewportHeight = vpH
+                });
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
                 bindState.LastStencilRef = 0;
@@ -360,7 +381,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
             {
-                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr));
+                var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
+                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr) with
+                {
+                    ViewportX = vpX,
+                    ViewportY = vpY,
+                    ViewportWidth = vpW,
+                    ViewportHeight = vpH
+                });
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
                 bindState.LastStencilRef = 0;

@@ -34,6 +34,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ObjectToWorld,
             WorldToObject,
             ModelView,
+            TransposeModelView,
             ModelViewProjection,
             InverseTransposeModelView,
             WorldToLight,

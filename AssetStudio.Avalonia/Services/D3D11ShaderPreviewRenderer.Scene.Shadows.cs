@@ -553,6 +553,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             // Pass forward-Z bias (+2 / +1.5) because GetOrCreateGraphicsPipeline calls AdaptStateForReversedZ
             // which flips ZTest LEqual->GEqual and negates OffsetUnits/OffsetFactor once.
+            bool useDefaultBias = pass.State.OffsetFactor == 0f && pass.State.OffsetUnits == 0;
             var state = new ShaderPreviewState
             {
                 Cull = cullOverride,
@@ -560,8 +561,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ZWrite = true,
                 ZClip = pass.State.ZClip,
                 Blend = false,
-                OffsetFactor = pass.State.OffsetFactor != 0f ? pass.State.OffsetFactor : 1.5f,
-                OffsetUnits = pass.State.OffsetUnits != 0 ? pass.State.OffsetUnits : 2
+                OffsetFactor = useDefaultBias ? 1.5f : pass.State.OffsetFactor,
+                OffsetUnits = useDefaultBias ? 2 : pass.State.OffsetUnits
             };
             var pipeline = GetOrCreateGraphicsPipeline(
                 pass.Vertex,

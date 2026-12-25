@@ -116,8 +116,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             bool ortho = PipelineUniformContext.IsOrthographic(frame.RenderProjection);
-            float scale = 1f / (1f + ssr.ObjectThickness);
-            float bias = -frame.Near / (frame.Far - frame.Near) * (1f - scale);
+            float depthRange = MathF.Max(frame.Far - frame.Near, 1e-4f);
+            float scale = ortho ? 1f : 1f / (1f + ssr.ObjectThickness);
+            float bias = ortho
+                ? -ssr.ObjectThickness / depthRange
+                : -frame.Near / depthRange * (1f - scale);
             var cb = new AdvancedSsrCb
             {
                 InvViewProj = frame.InvViewProj,

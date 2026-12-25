@@ -33,6 +33,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
             var span = CollectionsMarshal.AsSpan(builtInOpaques);
 
             for (int i = 0; i < span.Length; i++)
@@ -63,18 +64,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         var instLayout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: true, instPass.Gpu.CanUseSplitDepth20);
                         var instDepthPipe = GetDepthOnlyPipeline(instPass.Operation.Pass, instPass.Gpu, frontCounterClockwise: !isMirrored, instLayout);
-                        if (!bindState.HasPipeline || bindState.LastPipeline != instDepthPipe)
+                        byte instStencilRef = instPass.Operation.Pass.State.Stencil?.Reference ?? 0;
+                        if (!bindState.HasPipeline || bindState.LastPipeline != instDepthPipe || bindState.LastStencilRef != instStencilRef)
                         {
                             _device.SetRenderPass(new PreviewRenderPassDesc(
                                 ColorTarget: default,
                                 DepthTarget: _depthTexture,
                                 Pipeline: instDepthPipe,
-                                ViewportX: 0,
-                                ViewportY: 0,
-                                ViewportWidth: frameCtx.Width,
-                                ViewportHeight: frameCtx.Height));
+                                ViewportX: vpX,
+                                ViewportY: vpY,
+                                ViewportWidth: vpW,
+                                ViewportHeight: vpH,
+                                StencilReference: instStencilRef));
                             bindState.HasPipeline = true;
                             bindState.LastPipeline = instDepthPipe;
+                            bindState.LastStencilRef = instStencilRef;
                         }
                         BindMeshGeometry(in mesh, instLayout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
@@ -118,19 +122,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: true, compiledPass.Gpu.CanUseSplitDepth20);
                 var depthPipe = GetDepthOnlyPipeline(pass, compiledPass.Gpu, frontCounterClockwise: !isMirrored, layout);
+                byte stencilRef = pass.State.Stencil?.Reference ?? 0;
 
-                if (!bindState.HasPipeline || bindState.LastPipeline != depthPipe)
+                if (!bindState.HasPipeline || bindState.LastPipeline != depthPipe || bindState.LastStencilRef != stencilRef)
                 {
                     _device.SetRenderPass(new PreviewRenderPassDesc(
                         ColorTarget: default,
                         DepthTarget: _depthTexture,
                         Pipeline: depthPipe,
-                        ViewportX: 0,
-                        ViewportY: 0,
-                        ViewportWidth: frameCtx.Width,
-                        ViewportHeight: frameCtx.Height));
+                        ViewportX: vpX,
+                        ViewportY: vpY,
+                        ViewportWidth: vpW,
+                        ViewportHeight: vpH,
+                        StencilReference: stencilRef));
                     bindState.HasPipeline = true;
                     bindState.LastPipeline = depthPipe;
+                    bindState.LastStencilRef = stencilRef;
                 }
 
                 var topology = compiledPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
@@ -257,19 +264,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     var addLayout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, instAddPass.Gpu.CanUseSplitDepth20);
                     var addPipe = GetForwardAddPipeline(instAddPass.Operation.Pass, instAddPass.Gpu, frontCounterClockwise: !isMirrored, addLayout);
-                    if (!bindState.HasPipeline || bindState.LastPipeline != addPipe || bindState.LastStencilRef != 0)
+                    byte addStencilRef = instAddPass.Operation.Pass.State.Stencil?.Reference ?? 0;
+                    if (!bindState.HasPipeline || bindState.LastPipeline != addPipe || bindState.LastStencilRef != addStencilRef)
                     {
+                        var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
                         _device.SetRenderPass(new PreviewRenderPassDesc(
                             ColorTarget: colorTarget,
                             DepthTarget: _depthTexture,
                             Pipeline: addPipe,
-                            ViewportX: 0,
-                            ViewportY: 0,
-                            ViewportWidth: frameCtx.Width,
-                            ViewportHeight: frameCtx.Height));
+                            ViewportX: vpX,
+                            ViewportY: vpY,
+                            ViewportWidth: vpW,
+                            ViewportHeight: vpH,
+                            StencilReference: addStencilRef));
                         bindState.HasPipeline = true;
                         bindState.LastPipeline = addPipe;
-                        bindState.LastStencilRef = 0;
+                        bindState.LastStencilRef = addStencilRef;
                     }
                     BindMeshGeometry(in mesh, addLayout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
@@ -425,19 +435,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var addLayout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, forwardAddPass.Gpu.CanUseSplitDepth20);
             var addPipe = GetForwardAddPipeline(forwardAddPass.Operation.Pass, forwardAddPass.Gpu, frontCounterClockwise: !matrixCache.IsMirrored, addLayout);
-            if (!bindState.HasPipeline || bindState.LastPipeline != addPipe || bindState.LastStencilRef != 0)
+            byte addStencilRef = forwardAddPass.Operation.Pass.State.Stencil?.Reference ?? 0;
+            if (!bindState.HasPipeline || bindState.LastPipeline != addPipe || bindState.LastStencilRef != addStencilRef)
             {
+                var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
                 _device.SetRenderPass(new PreviewRenderPassDesc(
                     ColorTarget: colorTarget,
                     DepthTarget: _depthTexture,
                     Pipeline: addPipe,
-                    ViewportX: 0,
-                    ViewportY: 0,
-                    ViewportWidth: frameCtx.Width,
-                    ViewportHeight: frameCtx.Height));
+                    ViewportX: vpX,
+                    ViewportY: vpY,
+                    ViewportWidth: vpW,
+                    ViewportHeight: vpH,
+                    StencilReference: addStencilRef));
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = addPipe;
-                bindState.LastStencilRef = 0;
+                bindState.LastStencilRef = addStencilRef;
             }
 
             var topology = forwardAddPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
