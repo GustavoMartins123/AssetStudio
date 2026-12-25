@@ -23,7 +23,7 @@ internal enum ShaderTranslationSpecializationMode
 /// </summary>
 internal static class ShaderCacheCodeFingerprint
 {
-    internal const uint CacheSchemaVersion = 1u;
+    internal const uint CacheSchemaVersion = 2u;
 
     internal static string Current { get; } = ComputeDefaultFingerprint();
 
@@ -196,7 +196,13 @@ internal readonly record struct ShaderVariantCacheKey(
     int PassIndex,
     ShaderContentDigest RenderStateDigest,
     ShaderCacheCapabilityFingerprint CapabilityFingerprint,
-    ShaderCacheHardwareFingerprint HardwareFingerprint)
+    ShaderCacheHardwareFingerprint HardwareFingerprint,
+    RenderPathKind RenderingPath = RenderPathKind.Unknown,
+    int QualityLevel = -1,
+    int RendererIndex = -1,
+    BuildTarget Platform = BuildTarget.NoTarget,
+    bool IsLwrp = false,
+    int SupportedLitShaderMode = -1)
 {
     public string TranslatorVersion { get; init; } = TranslatorVersion ?? string.Empty;
     public string ShaderModel { get; init; } = ShaderModel ?? string.Empty;
@@ -220,6 +226,12 @@ internal readonly record struct ShaderVariantCacheKey(
         builder.AppendDigest(RenderStateDigest);
         builder.AppendDigest(CapabilityFingerprint.ComputeDigest());
         builder.AppendDigest(HardwareFingerprint.ComputeDigest());
+        builder.AppendByte((byte)RenderingPath);
+        builder.AppendInt32(QualityLevel);
+        builder.AppendInt32(RendererIndex);
+        builder.AppendInt32((int)Platform);
+        builder.AppendBool(IsLwrp);
+        builder.AppendInt32(SupportedLitShaderMode);
         return builder.Finish();
     }
 }

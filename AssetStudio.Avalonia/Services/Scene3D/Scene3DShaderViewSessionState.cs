@@ -118,6 +118,13 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         get => _variants;
         private set => _variants = value;
     }
+
+    public void ResetVariants(bool preserveKeyCursor = false)
+    {
+        Variants = preserveKeyCursor
+            ? new SceneMaterialVariants(Variants.CurrentKey)
+            : new SceneMaterialVariants();
+    }
     public Dictionary<int, Scene3DShaderAssetState> MaterialStates { get; } = new();
     public HashSet<int> AnimatedMaterials { get; } = new();
     public HashSet<int> MaterialsRequiringFullMesh { get; } = new();
@@ -217,6 +224,8 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public Scene3DShaderMaterialMeshIndex? MaterialMeshIndex { get; set; }
     public int NextPrepItem { get; set; }
     public bool? PrepUses2DRenderer { get; set; }
+    public string? PrepEffectivePipelineSignature { get; set; }
+    public Scene3DCameraInfo? LastActiveCamera { get; set; }
     public bool? PrepShowInactive { get; set; }
     public bool HasAnimatedVisibleDraws { get; set; }
     public bool HasRenderedUnifiedFrame { get; set; }
@@ -577,6 +586,8 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         MaterialMeshIndex = null;
         NextPrepItem = 0;
         PrepUses2DRenderer = null;
+        PrepEffectivePipelineSignature = null;
+        LastActiveCamera = null;
         PrepShowInactive = null;
         HasAnimatedVisibleDraws = false;
         HasRenderedUnifiedFrame = false;

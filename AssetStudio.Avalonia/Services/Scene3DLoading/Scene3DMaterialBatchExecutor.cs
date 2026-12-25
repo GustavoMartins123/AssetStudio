@@ -63,7 +63,8 @@ internal sealed class Scene3DMaterialBatchExecutor
         Action<int, PreparedScene3DShaderMaterial?, Exception?> onMaterialCompleted,
         CancellationToken cancellationToken,
         int maxDegreeOfParallelism = 0,
-        Func<bool>? shouldStop = null)
+        Func<bool>? shouldStop = null,
+        Scene3DCameraInfo? activeCamera = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(requests);
@@ -100,7 +101,8 @@ internal sealed class Scene3DMaterialBatchExecutor
                 item,
                 req.PrepareOptions,
                 sceneHasShadowmask,
-                lightmapByIndex);
+                lightmapByIndex,
+                activeCamera);
 
             int slot = (uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count
                 ? Math.Max(0, snapshot.UniqueMeshes[item.MeshIndex].FirstSubMesh)

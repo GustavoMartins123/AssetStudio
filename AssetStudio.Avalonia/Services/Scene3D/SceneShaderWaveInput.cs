@@ -37,7 +37,9 @@ internal sealed record SceneShaderWaveInput(
     int Generation,
     bool MeshStreamingActive,
     bool AssetStreamingActive,
-    SceneMaterialVariants Variants);
+    SceneMaterialVariants Variants,
+    Scene3DCameraInfo? ActiveCamera = null,
+    SceneMaterialVariants.EffectiveVariantPipelineOptions PipelineOptions = default);
 
 internal sealed class SceneShaderWaveResults(Scene3DShaderMaterialMeshIndex? initialIndex, int startIndex)
 {

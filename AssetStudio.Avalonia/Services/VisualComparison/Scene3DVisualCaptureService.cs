@@ -329,6 +329,7 @@ public sealed class Scene3DVisualCaptureService
             bool hasShadowMask = false;
             if (!SceneMaterialVariants.IsSpriteFallbackRenderItem(item) && (item.MaterialPathId != 0 || item.GameObjectPathId != 0))
             {
+                var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(snapshot);
                 if (variants.TryGetRealMaterialKey(
                     item,
                     declaredLightmapsFrozen,
@@ -337,6 +338,7 @@ public sealed class Scene3DVisualCaptureService
                     variantEnableShadows,
                     variantEnableAdditionalLights,
                     device.BackendKind,
+                    pipelineOptions,
                     out int realMatKey,
                     out isLightmapped,
                     out hasDirLm,

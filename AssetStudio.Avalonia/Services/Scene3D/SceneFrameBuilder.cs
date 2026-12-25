@@ -103,6 +103,34 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         {
             HashLightInfo(ref hash, additionalLights[i]);
         }
+
+        if (lighting.Camera is { } cam)
+        {
+            hash.Add(1);
+            hash.Add(cam.Name);
+            hash.Add(cam.RendererIndex);
+            hash.Add((byte)cam.RenderingPath);
+            hash.Add(cam.RenderPostProcessing);
+            hash.Add(cam.RenderShadows);
+            hash.Add(cam.AntialiasingMode);
+            hash.Add(cam.AntialiasingQuality);
+            if (cam.Hdrp is { } ch)
+            {
+                hash.Add(1);
+                hash.Add(ch.SupportedLitShaderMode);
+                hash.Add(ch.CameraLitShaderMode);
+                hash.Add(ch.CustomRenderingSettings);
+                hash.Add(ch.SubsurfaceSampleBudget);
+            }
+            else
+            {
+                hash.Add(0);
+            }
+        }
+        else
+        {
+            hash.Add(0);
+        }
     }
 
     private static void HashLightInfo(ref HashCode hash, Scene3DLightInfo light)
@@ -347,7 +375,10 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         var items = request.Items;
         var probes = drawState.ReflectionProbes;
         var environment = request.Snapshot.Environment;
-        var denseCache = GetOrCreateItemDenseCache(request.Snapshot, drawState.DeclaredLightmaps, request.Uses2DRenderer, probes, drawState.Variants);
+        var activeCamera = request.EffectiveLighting?.Camera;
+        var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(request.Snapshot, activeCamera);
+        var denseCache = GetOrCreateItemDenseCache(
+            request.Snapshot, drawState.DeclaredLightmaps, request.Uses2DRenderer, probes, drawState.Variants, pipelineOptions.EffectivePipelineSignature);
         var liveEdited = request.LiveEditedItemIndices;
         bool hasLiveEdited = liveEdited != null && liveEdited.Count > 0;
         bool hasProbes = probes.Length > 0;
@@ -375,7 +406,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
 
             if (!TryResolveDrawMaterial(
                 item, isShadowOnly, hasLiveEdited, liveEdited, drawState, denseCache, request.Uses2DRenderer,
-                variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind, meshKey,
+                variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind, pipelineOptions, meshKey,
                 out int selectedMaterialKey, out bool isFallbackPbr, out byte matFlags))
             {
                 continue;
@@ -455,6 +486,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         bool variantEnableShadows,
         bool variantEnableAdditionalLights,
         ShaderPreviewBackendKind? variantBackendKind,
+        SceneMaterialVariants.EffectiveVariantPipelineOptions pipelineOptions,
         int meshKey,
         out int selectedMaterialKey,
         out bool isFallbackPbr,
@@ -481,7 +513,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         if (!TryGetCachedRealMaterialKey(
             item, drawState.DeclaredLightmaps, uses2DRenderer,
             variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind,
-            drawState.Variants, denseCache, out int realMatKey))
+            pipelineOptions, drawState.Variants, denseCache, out int realMatKey))
         {
             return false;
         }
@@ -514,6 +546,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         bool enableShadows,
         bool enableAdditionalLights,
         ShaderPreviewBackendKind? backendKind,
+        SceneMaterialVariants.EffectiveVariantPipelineOptions pipelineOptions,
         SceneMaterialVariants variants,
         Scene3DShaderItemDenseCache denseCache,
         out int realMatKey)
@@ -535,6 +568,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             bool resolved = variants.TryGetRealMaterialKey(
                 item, declaredLightmaps, uses2DRenderer,
                 fogMode, enableShadows, enableAdditionalLights, backendKind,
+                pipelineOptions,
                 out realMatKey, out _, out _, out _);
             denseCache.SetRealMaterialKey(item.Index, resolved ? realMatKey : -1);
             return resolved;
@@ -543,6 +577,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         return variants.TryGetRealMaterialKey(
             item, declaredLightmaps, uses2DRenderer,
             fogMode, enableShadows, enableAdditionalLights, backendKind,
+            pipelineOptions,
             out realMatKey, out _, out _, out _);
     }
 
@@ -584,7 +619,8 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
         bool uses2DRenderer,
         Scene3DReflectionProbeBounds[] reflectionProbes,
-        SceneMaterialVariants variants)
+        SceneMaterialVariants variants,
+        string effectivePipelineSignature)
     {
         var existing = _state.ItemDenseCache;
         if (existing != null
@@ -592,12 +628,14 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             && ReferenceEquals(existing.DeclaredLightmaps, declaredLightmaps)
             && existing.Uses2DRenderer == uses2DRenderer
             && ReferenceEquals(existing.ReflectionProbes, reflectionProbes)
-            && ReferenceEquals(existing.Variants, variants))
+            && ReferenceEquals(existing.Variants, variants)
+            && string.Equals(existing.EffectivePipelineSignature, effectivePipelineSignature, StringComparison.Ordinal))
         {
             return existing;
         }
 
-        var created = new Scene3DShaderItemDenseCache(snapshot, declaredLightmaps, uses2DRenderer, reflectionProbes, variants);
+        var created = new Scene3DShaderItemDenseCache(
+            snapshot, declaredLightmaps, uses2DRenderer, reflectionProbes, variants, effectivePipelineSignature);
         if (ReferenceEquals(_state.Variants, variants))
         {
             _state.ItemDenseCache = created;

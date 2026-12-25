@@ -137,10 +137,19 @@ internal sealed class Scene3DMaterialPreparer
         Scene3DRenderItem item,
         Scene3DShaderPrepareOptions? options,
         bool sceneHasShadowmask,
-        Dictionary<int, Scene3DLightmapEntry>? lightmapByIndex)
+        Dictionary<int, Scene3DLightmapEntry>? lightmapByIndex) =>
+        ResolveEffectiveOptions(snapshot, item, options, sceneHasShadowmask, lightmapByIndex, activeCamera: null);
+
+    public static Scene3DShaderPrepareOptions? ResolveEffectiveOptions(
+        Scene3DPreviewSnapshot snapshot,
+        Scene3DRenderItem item,
+        Scene3DShaderPrepareOptions? options,
+        bool sceneHasShadowmask,
+        Dictionary<int, Scene3DLightmapEntry>? lightmapByIndex,
+        Scene3DCameraInfo? activeCamera)
     {
         bool inferHdrpLightmap = options == null || ReferenceEquals(options, Scene3DShaderPrepareOptions.Default);
-        options = Scene3DShaderPrepareOptions.ForEnvironment(options, snapshot.Environment);
+        options = Scene3DShaderPrepareOptions.ForEnvironment(options, snapshot.Environment, activeCamera);
         if (options?.ScenePipeline == Pipelines.RenderPipelineKind.Hdrp && lightmapByIndex != null)
         {
             Scene3DLightmapEntry? matched = inferHdrpLightmap
@@ -157,10 +166,17 @@ internal sealed class Scene3DMaterialPreparer
     public static Scene3DShaderPrepareOptions? ResolveSingleEffectiveOptions(
         Scene3DPreviewSnapshot snapshot,
         Scene3DRenderItem item,
-        Scene3DShaderPrepareOptions? options)
+        Scene3DShaderPrepareOptions? options) =>
+        ResolveSingleEffectiveOptions(snapshot, item, options, activeCamera: null);
+
+    public static Scene3DShaderPrepareOptions? ResolveSingleEffectiveOptions(
+        Scene3DPreviewSnapshot snapshot,
+        Scene3DRenderItem item,
+        Scene3DShaderPrepareOptions? options,
+        Scene3DCameraInfo? activeCamera)
     {
         bool inferHdrpLightmap = options == null || ReferenceEquals(options, Scene3DShaderPrepareOptions.Default);
-        options = Scene3DShaderPrepareOptions.ForEnvironment(options, snapshot.Environment);
+        options = Scene3DShaderPrepareOptions.ForEnvironment(options, snapshot.Environment, activeCamera);
         if (options?.ScenePipeline == Pipelines.RenderPipelineKind.Hdrp && snapshot.Lightmaps.Count > 0)
         {
             bool sceneHasShadowmask = false;
@@ -224,14 +240,23 @@ internal sealed class Scene3DMaterialPreparer
         Scene3DRenderItem item,
         ShaderPreviewSceneCache cache,
         CancellationToken cancellationToken,
-        Scene3DShaderPrepareOptions? options = null)
+        Scene3DShaderPrepareOptions? options = null) =>
+        TryPrepareMaterial(snapshot, item, cache, cancellationToken, options, activeCamera: null);
+
+    public PreparedScene3DShaderMaterial? TryPrepareMaterial(
+        Scene3DPreviewSnapshot snapshot,
+        Scene3DRenderItem item,
+        ShaderPreviewSceneCache cache,
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options,
+        Scene3DCameraInfo? activeCamera)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(item);
         ArgumentNullException.ThrowIfNull(cache);
         cancellationToken.ThrowIfCancellationRequested();
 
-        options = ResolveSingleEffectiveOptions(snapshot, item, options);
+        options = ResolveSingleEffectiveOptions(snapshot, item, options, activeCamera);
         if (_bundleStore.IsDisposed)
         {
             return null;
@@ -1439,6 +1464,12 @@ internal sealed class Scene3DMaterialPreparer
         builder.AppendInt32(options.ReflectionProbeCount);
         builder.AppendBool(options.HasHeightFogVolumes);
         builder.AppendBool(options.HasSceneShadowmask);
+        builder.AppendInt32(options.RendererIndex);
+        builder.AppendByte((byte)options.RenderingPath);
+        builder.AppendInt32(options.QualityLevel);
+        builder.AppendInt32((int)options.Platform);
+        builder.AppendBool(options.IsLwrp);
+        builder.AppendInt32(options.SupportedLitShaderMode);
 
         if (options.HdrpSettings is { } hdrp)
         {
@@ -1460,6 +1491,7 @@ internal sealed class Scene3DMaterialPreparer
             builder.AppendInt32(hdrp.PunctualShadowResolution3);
             builder.AppendInt32(hdrp.HdrpGeneration);
             builder.AppendInt32(hdrp.SubsurfaceSampleBudget);
+            builder.AppendInt32(hdrp.SupportedLitShaderMode);
         }
         else
         {

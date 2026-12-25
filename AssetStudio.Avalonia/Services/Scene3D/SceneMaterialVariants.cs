@@ -21,15 +21,38 @@ using Vector3 = System.Numerics.Vector3;
 // A retired wave retains its own key space even while the renderer starts another scene.
 internal sealed class SceneMaterialVariants
 {
+    public readonly record struct EffectiveVariantPipelineOptions(
+        int RendererIndex = -1,
+        RenderPathKind RenderingPath = RenderPathKind.Unknown,
+        int QualityLevel = -1,
+        BuildTarget Platform = BuildTarget.NoTarget,
+        bool IsLwrp = false,
+        int SupportedLitShaderMode = -1,
+        Scene3DUrpRendererSettings? UrpSettings = null,
+        Scene3DHdrpFrameSettings? HdrpSettings = null,
+        string EffectivePipelineSignature = "")
+    {
+        public static readonly EffectiveVariantPipelineOptions Default = new();
+    }
+
     private readonly record struct VariantKey(
         Scene3DRealMaterialVariantKey BaseVariant,
         int FogMode,
         bool EnableShadows,
         bool EnableAdditionalLights,
-        ShaderPreviewBackendKind? BackendKind);
+        ShaderPreviewBackendKind? BackendKind,
+        Scene3DUrpRendererSettings? UrpSettings,
+        Scene3DHdrpFrameSettings? HdrpSettings);
 
     private readonly ConcurrentDictionary<VariantKey, int> _keys = new();
     private int _next;
+
+    public SceneMaterialVariants(int initialKey = 0)
+    {
+        _next = initialKey;
+    }
+
+    public int CurrentKey => Volatile.Read(ref _next);
 
     public int ReserveKey() => Interlocked.Increment(ref _next);
 
@@ -56,6 +79,49 @@ internal sealed class SceneMaterialVariants
             Scene3DShaderWavePlanner.CountSceneAdditionalLights(snapshot?.SceneLights) > 0,
             backendKind ?? ShaderPreviewRendererFactory.Default.PreferredBackend);
 
+    public static EffectiveVariantPipelineOptions ResolveEffectivePipelineOptions(
+        Scene3DPreviewSnapshot? snapshot,
+        Scene3DCameraInfo? activeCamera = null,
+        int? qualityLevelOverride = null)
+    {
+        var env = snapshot?.Environment;
+        if (env == null)
+        {
+            return activeCamera == null && !qualityLevelOverride.HasValue
+                ? EffectiveVariantPipelineOptions.Default
+                : new EffectiveVariantPipelineOptions(
+                    RendererIndex: activeCamera?.RendererIndex ?? -1,
+                    RenderingPath: activeCamera?.RenderingPath ?? RenderPathKind.Unknown,
+                    QualityLevel: qualityLevelOverride ?? -1,
+                    SupportedLitShaderMode: Scene3DShaderPrepareOptions.ResolveEffectiveHdrpLitShaderMode(null, activeCamera?.Hdrp));
+        }
+
+        var descriptor = env.PipelineDescriptor;
+        int rendererIndex = activeCamera is { RendererIndex: >= 0 } cam
+            ? cam.RendererIndex
+            : descriptor?.DefaultRendererIndex ?? -1;
+        var renderingPath = env.ResolveRenderingPathForCamera(activeCamera);
+        int qualityLevel = qualityLevelOverride ?? (descriptor != null ? descriptor.ActiveQualityLevelIndex : -1);
+        var platform = descriptor?.Platform ?? BuildTarget.NoTarget;
+        bool isLwrp = descriptor?.Family == RenderPipelineFamily.Lwrp
+            || string.Equals(env.ActiveRenderPipeline, PlayerRenderPipelineSettings.Lightweight, StringComparison.OrdinalIgnoreCase);
+        var urpSettings = env.ResolveUrpSettingsForCamera(activeCamera);
+        var hdrpSettings = Scene3DShaderPrepareOptions.ResolveHdrpSettingsForCamera(env.HdrpSettings, activeCamera?.Hdrp);
+        int supportedLitShaderMode = Scene3DShaderPrepareOptions.ResolveEffectiveHdrpLitShaderMode(hdrpSettings ?? env.HdrpSettings, activeCamera?.Hdrp);
+        string signature = env.ComputeEffectivePipelineSignature(activeCamera, qualityLevelOverride);
+
+        return new EffectiveVariantPipelineOptions(
+            RendererIndex: rendererIndex,
+            RenderingPath: renderingPath,
+            QualityLevel: qualityLevel,
+            Platform: platform,
+            IsLwrp: isLwrp,
+            SupportedLitShaderMode: supportedLitShaderMode,
+            UrpSettings: urpSettings,
+            HdrpSettings: hdrpSettings,
+            EffectivePipelineSignature: signature);
+    }
+
     public bool TryGetRealMaterialKey(
         Scene3DRenderItem item,
         FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
@@ -74,6 +140,7 @@ internal sealed class SceneMaterialVariants
             defaults.EnableShadows,
             defaults.EnableAdditionalLights,
             defaults.BackendKind,
+            EffectiveVariantPipelineOptions.Default,
             out key,
             out isLightmapped,
             out hasDirLightmap,
@@ -88,6 +155,33 @@ internal sealed class SceneMaterialVariants
         bool enableShadows,
         bool enableAdditionalLights,
         ShaderPreviewBackendKind? backendKind,
+        out int key,
+        out bool isLightmapped,
+        out bool hasDirLightmap,
+        out bool hasShadowMask) =>
+        TryGetRealMaterialKey(
+            item,
+            declaredLightmaps,
+            uses2DRenderer,
+            fogMode,
+            enableShadows,
+            enableAdditionalLights,
+            backendKind,
+            EffectiveVariantPipelineOptions.Default,
+            out key,
+            out isLightmapped,
+            out hasDirLightmap,
+            out hasShadowMask);
+
+    public bool TryGetRealMaterialKey(
+        Scene3DRenderItem item,
+        FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
+        bool uses2DRenderer,
+        int fogMode,
+        bool enableShadows,
+        bool enableAdditionalLights,
+        ShaderPreviewBackendKind? backendKind,
+        EffectiveVariantPipelineOptions pipelineOptions,
         out int key,
         out bool isLightmapped,
         out bool hasDirLightmap,
@@ -113,8 +207,28 @@ internal sealed class SceneMaterialVariants
         hasDirLightmap = lightmap?.DirLightmap.IsValid == true;
         hasShadowMask = lightmap?.ShadowMask.IsValid == true;
 
-        var variantKey = new Scene3DRealMaterialVariantKey(baseKey, item.TerrainDataId, uses2DRenderer, isLightmapped, hasDirLightmap, hasShadowMask);
-        var fullKey = new VariantKey(variantKey, fogMode, enableShadows, enableAdditionalLights, backendKind);
+        var variantKey = new Scene3DRealMaterialVariantKey(
+            baseKey,
+            item.TerrainDataId,
+            uses2DRenderer,
+            isLightmapped,
+            hasDirLightmap,
+            hasShadowMask,
+            pipelineOptions.RendererIndex,
+            pipelineOptions.RenderingPath,
+            pipelineOptions.QualityLevel,
+            pipelineOptions.Platform,
+            pipelineOptions.IsLwrp,
+            pipelineOptions.SupportedLitShaderMode,
+            pipelineOptions.EffectivePipelineSignature ?? string.Empty);
+        var fullKey = new VariantKey(
+            variantKey,
+            fogMode,
+            enableShadows,
+            enableAdditionalLights,
+            backendKind,
+            pipelineOptions.UrpSettings,
+            pipelineOptions.HdrpSettings);
         key = _keys.GetOrAdd(fullKey, static (_, variants) => variants.ReserveKey(), this);
         return true;
     }

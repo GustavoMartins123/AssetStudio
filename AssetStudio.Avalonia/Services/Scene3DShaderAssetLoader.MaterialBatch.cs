@@ -25,7 +25,8 @@ internal sealed partial class Scene3DShaderAssetSession
         Action<int, PreparedScene3DShaderMaterial?, Exception?> onMaterialCompleted,
         CancellationToken cancellationToken,
         int maxDegreeOfParallelism = 0,
-        Func<bool>? shouldStop = null) =>
+        Func<bool>? shouldStop = null,
+        Scene3DCameraInfo? activeCamera = null) =>
         _materialBatchExecutor.Execute(
             snapshot,
             requests,
@@ -33,5 +34,6 @@ internal sealed partial class Scene3DShaderAssetSession
             onMaterialCompleted,
             cancellationToken,
             maxDegreeOfParallelism,
-            shouldStop);
+            shouldStop,
+            activeCamera);
 }

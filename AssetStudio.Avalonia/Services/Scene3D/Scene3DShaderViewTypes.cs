@@ -152,7 +152,14 @@ internal readonly record struct Scene3DRealMaterialVariantKey(
     bool Uses2DRenderer,
     bool IsLightmapped,
     bool HasDirLightmap,
-    bool HasShadowMask);
+    bool HasShadowMask,
+    int RendererIndex = -1,
+    RenderPathKind RenderingPath = RenderPathKind.Unknown,
+    int QualityLevel = -1,
+    BuildTarget Platform = BuildTarget.NoTarget,
+    bool IsLwrp = false,
+    int SupportedLitShaderMode = -1,
+    string EffectivePipelineSignature = "");
 
 internal readonly record struct Scene3DShaderMaterialPrepWork(
     int MaterialKey,
@@ -402,13 +409,15 @@ internal sealed class Scene3DShaderItemDenseCache
         FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
         bool uses2DRenderer,
         Scene3DReflectionProbeBounds[] reflectionProbes,
-        SceneMaterialVariants variants)
+        SceneMaterialVariants variants,
+        string effectivePipelineSignature = "")
     {
         Snapshot = snapshot;
         DeclaredLightmaps = declaredLightmaps;
         Uses2DRenderer = uses2DRenderer;
         ReflectionProbes = reflectionProbes;
         Variants = variants;
+        EffectivePipelineSignature = effectivePipelineSignature ?? string.Empty;
 
         int maxIndex = -1;
         var snapshotItems = snapshot.Items;
@@ -444,6 +453,7 @@ internal sealed class Scene3DShaderItemDenseCache
     public Scene3DPreviewSnapshot Snapshot { get; }
     public FrozenDictionary<int, Scene3DLightmapEntry> DeclaredLightmaps { get; }
     public bool Uses2DRenderer { get; }
+    public string EffectivePipelineSignature { get; }
     public Scene3DReflectionProbeBounds[] ReflectionProbes { get; }
     public SceneMaterialVariants Variants { get; }
     public int[] RealMaterialKeys { get; }
@@ -1259,6 +1269,8 @@ internal interface ISceneRenderingHost
     bool IsMeshDebugModeActive { get; }
     bool ShowInactiveObjects { get; }
     bool Uses2DRenderer { get; }
+    Scene3DCameraInfo? ActiveCameraInfo => null;
+    string EffectivePipelineSignature => string.Empty;
     bool EnableShadows { get; }
     bool EnableSkybox { get; }
     bool EnableSceneFog { get; }

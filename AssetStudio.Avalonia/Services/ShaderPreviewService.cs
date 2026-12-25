@@ -115,17 +115,130 @@ public sealed record Scene3DShaderPrepareOptions(
     internal bool HasSceneShadowmask { get; init; }
     internal Scene3DUniqueMesh? TerrainMesh { get; init; }
     internal Scene3DTerrainLayerBindings? TerrainLayers { get; init; }
+    internal int RendererIndex { get; init; } = -1;
+    internal RenderPathKind RenderingPath { get; init; } = RenderPathKind.Unknown;
+    internal int QualityLevel { get; init; } = -1;
+    internal BuildTarget Platform { get; init; } = BuildTarget.NoTarget;
+    internal bool IsLwrp { get; init; }
+    internal int SupportedLitShaderMode { get; init; } = -1;
 
-    internal static Scene3DShaderPrepareOptions? ForEnvironment(Scene3DShaderPrepareOptions? options, Scene3DEnvironmentInfo? environment)
+    internal static int ResolveEffectiveHdrpLitShaderMode(
+        Scene3DHdrpFrameSettings? environmentSettings,
+        Scene3DHdrpCameraData? cameraData,
+        int fallbackMode = -1)
     {
-        if (environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
-            return (options ?? Default) with { ScenePipeline = RenderPipelineKind.Hdrp,
-                HdrpSettings = environment.HdrpSettings, ShaderVectors = environment.ShaderVectors,
-                HasHeightFogVolumes = environment.HeightFog is { Volumes.Length: > 0 } };
-        if (environment?.UsesUniversalPipeline != true) return options;
-        return (options ?? Default) with { ScenePipeline = RenderPipelineKind.Urp, UrpSettings = environment.UrpSettings,
+        if (cameraData is { CustomRenderingSettings: true, CameraLitShaderMode: >= 0 and <= 2 } customCam)
+        {
+            return customCam.CameraLitShaderMode;
+        }
+        return environmentSettings?.SupportedLitShaderMode
+            ?? cameraData?.SupportedLitShaderMode
+            ?? fallbackMode;
+    }
+
+    internal static Scene3DHdrpFrameSettings? ResolveHdrpSettingsForCamera(
+        Scene3DHdrpFrameSettings? environmentSettings,
+        Scene3DHdrpCameraData? cameraData)
+    {
+        if (environmentSettings is not { } envHdrp)
+        {
+            return null;
+        }
+
+        if (cameraData is not { } camHdrp)
+        {
+            return envHdrp;
+        }
+
+        int effectiveLitMode = ResolveEffectiveHdrpLitShaderMode(envHdrp, camHdrp, envHdrp.SupportedLitShaderMode);
+        int effectiveSubsurfaceBudget = camHdrp.SubsurfaceSampleBudget > 0
+            ? camHdrp.SubsurfaceSampleBudget
+            : envHdrp.SubsurfaceSampleBudget;
+        return envHdrp with
+        {
+            SupportedLitShaderMode = effectiveLitMode,
+            SubsurfaceSampleBudget = effectiveSubsurfaceBudget
+        };
+    }
+
+    internal static Scene3DShaderPrepareOptions? ForEnvironment(
+        Scene3DShaderPrepareOptions? options,
+        Scene3DEnvironmentInfo? environment) =>
+        ForEnvironment(options, environment, activeCamera: null);
+
+    internal static Scene3DShaderPrepareOptions? ForEnvironment(
+        Scene3DShaderPrepareOptions? options,
+        Scene3DEnvironmentInfo? environment,
+        Scene3DCameraInfo? activeCamera)
+    {
+        if (environment == null) return options;
+        var descriptor = environment.PipelineDescriptor;
+        int rendererIndex = activeCamera is { RendererIndex: >= 0 } cam
+            ? cam.RendererIndex
+            : descriptor?.DefaultRendererIndex ?? (options?.RendererIndex ?? -1);
+        var renderingPath = environment.ResolveRenderingPathForCamera(activeCamera);
+        int qualityLevel = descriptor != null
+            ? descriptor.ActiveQualityLevelIndex
+            : (options?.QualityLevel ?? -1);
+        var platform = descriptor?.Platform ?? (options?.Platform ?? BuildTarget.NoTarget);
+        bool isLwrp = descriptor?.Family == RenderPipelineFamily.Lwrp
+            || string.Equals(environment.ActiveRenderPipeline, PlayerRenderPipelineSettings.Lightweight, StringComparison.OrdinalIgnoreCase);
+
+        if (environment.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition
+            || descriptor?.Family == RenderPipelineFamily.Hdrp)
+        {
+            var resolvedHdrp = ResolveHdrpSettingsForCamera(environment.HdrpSettings, activeCamera?.Hdrp);
+            int litShaderMode = ResolveEffectiveHdrpLitShaderMode(resolvedHdrp ?? environment.HdrpSettings, activeCamera?.Hdrp, options?.SupportedLitShaderMode ?? -1);
+            return (options ?? Default) with
+            {
+                ScenePipeline = RenderPipelineKind.Hdrp,
+                HdrpSettings = resolvedHdrp,
+                ShaderVectors = environment.ShaderVectors,
+                HasHeightFogVolumes = environment.HeightFog is { Volumes.Length: > 0 },
+                RendererIndex = rendererIndex,
+                RenderingPath = renderingPath,
+                QualityLevel = qualityLevel,
+                Platform = platform,
+                IsLwrp = false,
+                SupportedLitShaderMode = litShaderMode
+            };
+        }
+
+        if (!environment.UsesUniversalPipeline && !isLwrp && descriptor?.Family != RenderPipelineFamily.Urp)
+        {
+            if (descriptor == null && activeCamera == null)
+            {
+                return options;
+            }
+
+            return (options ?? Default) with
+            {
+                RendererIndex = rendererIndex,
+                RenderingPath = renderingPath,
+                QualityLevel = qualityLevel,
+                Platform = platform,
+                IsLwrp = false,
+                SupportedLitShaderMode = options?.SupportedLitShaderMode ?? -1
+            };
+        }
+
+        var urpSettings = environment.ResolveUrpSettingsForCamera(activeCamera);
+        string resolvedRendererName = environment.ResolveRendererNameForCamera(activeCamera);
+        bool inferred2D = renderingPath == RenderPathKind.Renderer2D
+            || string.Equals(resolvedRendererName, PlayerRenderPipelineSettings.Renderer2D, StringComparison.Ordinal);
+        return (options ?? Default) with
+        {
+            ScenePipeline = RenderPipelineKind.Urp,
+            UrpSettings = urpSettings,
             ShaderVectors = environment.ShaderVectors,
-            Use2DRenderer = options?.Use2DRenderer ?? (environment.DefaultRenderer == PlayerRenderPipelineSettings.Renderer2D) };
+            Use2DRenderer = options?.Use2DRenderer ?? inferred2D,
+            RendererIndex = rendererIndex,
+            RenderingPath = renderingPath,
+            QualityLevel = qualityLevel,
+            Platform = platform,
+            IsLwrp = isLwrp,
+            SupportedLitShaderMode = options?.SupportedLitShaderMode ?? -1
+        };
     }
 }
 

@@ -73,7 +73,7 @@ internal sealed class SceneShaderWaveExecution(
         if (hasMaterials)
         {
             stageTasks.Add(Task.Run(
-                () => RunMaterialPrepStage(session, input.Snapshot, orderedMaterials, cache, matConcurrency, uploadHub, acc, prepToken),
+                () => RunMaterialPrepStage(session, input.Snapshot, orderedMaterials, cache, matConcurrency, uploadHub, acc, input.ActiveCamera, prepToken),
                 prepToken));
         }
 
@@ -102,6 +102,9 @@ internal sealed class SceneShaderWaveExecution(
         var items = input.PreparationOrder.Value;
         var (variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind) =
             SceneMaterialVariants.ResolveVariantKeyOptions(input.Snapshot, input.EffectiveFogMode, _state.WorkerBackendKind);
+        var pipelineOptions = input.PipelineOptions.Equals(default)
+            ? SceneMaterialVariants.ResolveEffectivePipelineOptions(input.Snapshot, input.ActiveCamera)
+            : input.PipelineOptions;
         acc.BuiltMaterialMeshIndex ??= Scene3DShaderWavePlanner.BuildMaterialMeshIndex(
             items,
             input.Snapshot.UniqueMeshes.Count,
@@ -110,6 +113,7 @@ internal sealed class SceneShaderWaveExecution(
                 bool ok = input.Variants.TryGetRealMaterialKey(
                     item, input.DeclaredLightmaps, input.Uses2DRenderer,
                     variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind,
+                    pipelineOptions,
                     out int key, out _, out _, out _);
                 return (ok, key);
             },
@@ -132,6 +136,7 @@ internal sealed class SceneShaderWaveExecution(
                 bool ok = input.Variants.TryGetRealMaterialKey(
                     item, input.DeclaredLightmaps, input.Uses2DRenderer,
                     variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind,
+                    pipelineOptions,
                     out int key, out bool isLm, out bool hasDir, out bool hasMask);
                 return (ok, key, isLm, hasDir, hasMask);
             },
@@ -201,6 +206,7 @@ internal sealed class SceneShaderWaveExecution(
         int matConcurrency,
         SceneShaderUploadQueue uploadHub,
         SceneShaderWaveResults acc,
+        Scene3DCameraInfo? activeCamera,
         CancellationToken prepToken)
     {
         var batchRequests = new Scene3DShaderMaterialBatchRequest[orderedMaterials.Length];
@@ -247,7 +253,8 @@ internal sealed class SceneShaderWaveExecution(
             },
             cancellationToken: prepToken,
             maxDegreeOfParallelism: matConcurrency,
-            shouldStop: () => Volatile.Read(ref acc.FatalDeviceError) != null);
+            shouldStop: () => Volatile.Read(ref acc.FatalDeviceError) != null,
+            activeCamera: activeCamera);
     }
 
     private void RunMeshPrepStage(

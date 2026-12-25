@@ -1325,6 +1325,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             SceneMaterialVariants.ResolveVariantKeyOptions(
                 request.Snapshot,
                 backendKind: _state.WorkerBackendKind);
+        var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(
+            request.Snapshot,
+            ResolveActiveCamera(request: null));
 
         for (int i = 0; i < request.Candidates.Count; i++)
         {
@@ -1353,6 +1356,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             else if (drawState.Variants.TryGetRealMaterialKey(
                 item, drawState.DeclaredLightmaps, request.Uses2DRenderer,
                 variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind,
+                pipelineOptions,
                 out int realMatKey, out _, out _, out _))
             {
                 materialKey = realMatKey;
@@ -1464,11 +1468,103 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         return false;
     }
 
+    private Scene3DCameraInfo? ResolveActiveCamera(Scene3DShaderViewRequest? request)
+    {
+        var active = _host.ActiveCameraInfo ?? request?.EffectiveLighting?.Camera;
+        if (request != null)
+        {
+            _state.LastActiveCamera = active;
+        }
+        return active ?? _state.LastActiveCamera;
+    }
+
+    private string ResolveEffectivePipelineSignature(Scene3DPreviewSnapshot? snapshot, Scene3DShaderViewRequest? request)
+    {
+        string hostSignature = _host.EffectivePipelineSignature;
+        if (!string.IsNullOrEmpty(hostSignature))
+        {
+            return hostSignature;
+        }
+
+        var activeCamera = ResolveActiveCamera(request);
+        bool uses2D = request?.Uses2DRenderer ?? _host.Uses2DRenderer;
+        var env = snapshot?.Environment;
+        if (env == null)
+        {
+            return uses2D ? "2d" : "default";
+        }
+
+        var urp = env.ResolveUrpSettingsForCamera(activeCamera);
+        return string.Concat(
+            env.ComputeEffectivePipelineSignature(activeCamera),
+            "|2d:", uses2D ? "1" : "0",
+            "|rp:", env.ActiveRenderPipeline ?? string.Empty,
+            "|camR:", activeCamera?.RendererIndex.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "-1",
+            "|camP:", ((byte)(activeCamera?.RenderingPath ?? RenderPathKind.Unknown)).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "|camHdrp:", activeCamera?.Hdrp is { } ch
+                ? $"{ch.SupportedLitShaderMode}:{ch.CameraLitShaderMode}:{(ch.CustomRenderingSettings ? 1 : 0)}:{ch.SubsurfaceSampleBudget}"
+                : "-",
+            "|urp:", urp is { } u
+                ? $"{u.RenderingMode}:{u.DecalTechnique}:{u.DBufferSurfaceData}:{(u.DecalLayers ? 1 : 0)}:{u.DecalNormalBlend}:{(u.SsaoEnabled ? 1 : 0)}"
+                : "-");
+    }
+
+    private bool HasHostPipelineSignatureMismatch()
+    {
+        string hostSignature = _host.EffectivePipelineSignature;
+        if (!string.IsNullOrEmpty(hostSignature))
+        {
+            return !string.Equals(_state.PrepEffectivePipelineSignature, hostSignature, StringComparison.Ordinal);
+        }
+
+        if (_host.ActiveCameraInfo != null)
+        {
+            return !string.Equals(
+                _state.PrepEffectivePipelineSignature,
+                ResolveEffectivePipelineSignature(_state.Snapshot, null),
+                StringComparison.Ordinal);
+        }
+
+        return false;
+    }
+
+    private bool ApplyEffectivePipelineSignatureIfChanged(string effectiveSignature, bool uses2DRenderer)
+    {
+        string? previous = _state.PrepEffectivePipelineSignature;
+        if (string.Equals(previous, effectiveSignature, StringComparison.Ordinal)
+            && _state.PrepUses2DRenderer == uses2DRenderer)
+        {
+            return false;
+        }
+
+        _state.PrepEffectivePipelineSignature = effectiveSignature;
+        _state.PrepUses2DRenderer = uses2DRenderer;
+        if (previous == null)
+        {
+            return false;
+        }
+
+        _state.ResetVariants(preserveKeyCursor: true);
+        _state.MaterialStates.Clear();
+        _state.AnimatedMaterials.Clear();
+        _state.MaterialsRequiringFullMesh.Clear();
+        _state.ItemDenseCache = null;
+        _state.MaterialMeshIndex = null;
+        _state.NextPrepItem = 0;
+        _state.HasMoreToPrepare = true;
+        _state.DrawStateDirty = true;
+        _state.AssetsChanged = true;
+        _state.NeedsFrameRefresh = true;
+        Volatile.Write(ref _state.LastRenderedSignature, 0);
+        return true;
+    }
+
     private bool ShouldSkipIdleOrDebouncedTick(long dirtyVersion, bool showInactiveObjects, bool needsAnimatedRefresh, bool needsTemporalRefresh)
     {
         bool needsMorePrep = !_state.Preparing && (_state.HasMoreToPrepare
             || _state.UrgentFullMeshUpgrades.Count > 0
             || _state.PrepUses2DRenderer != _host.Uses2DRenderer
+            || HasHostPipelineSignatureMismatch()
             || (showInactiveObjects && _state.PrepShowInactive != true));
         bool isStreamingActiveBeforeTick = _state.Preparing || needsMorePrep;
         bool streamingRedrawReady = !isStreamingActiveBeforeTick
@@ -1736,10 +1832,12 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         int generation,
         CancellationToken prepToken)
     {
+        string effectiveSignature = ResolveEffectivePipelineSignature(request.Snapshot, request);
+        bool pipelineChanged = ApplyEffectivePipelineSignatureIfChanged(effectiveSignature, request.Uses2DRenderer);
         bool shouldStartPrepWave = !_state.Preparing
             && (_state.HasMoreToPrepare
                 || _state.UrgentFullMeshUpgrades.Count > 0
-                || _state.PrepUses2DRenderer != request.Uses2DRenderer
+                || pipelineChanged
                 || (showInactiveObjects && _state.PrepShowInactive != true));
         if (shouldStartPrepWave)
         {
@@ -2511,6 +2609,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             SceneMaterialVariants.ResolveVariantKeyOptions(
                 request.Snapshot,
                 backendKind: _state.WorkerBackendKind);
+        var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(
+            request.Snapshot,
+            ResolveActiveCamera(request));
         for (int i = 0; i < items.Count; i++)
         {
             var item = items[i].Item;
@@ -2519,6 +2620,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             bool hasKey = _state.Variants.TryGetRealMaterialKey(
                 item, _state.Lightmaps, request.Uses2DRenderer,
                 variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind,
+                pipelineOptions,
                 out int matKey, out _, out _, out _);
             if (hasKey && !_state.MaterialStates.ContainsKey(matKey))
             {
@@ -2550,12 +2652,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         int generation,
         CancellationToken prepToken)
     {
-        if (_state.PrepUses2DRenderer != request.Uses2DRenderer)
-        {
-            _state.PrepUses2DRenderer = request.Uses2DRenderer;
-            _state.MaterialMeshIndex = null;
-            _state.NextPrepItem = 0;
-        }
+        string effectiveSignature = ResolveEffectivePipelineSignature(request.Snapshot, request);
+        ApplyEffectivePipelineSignatureIfChanged(effectiveSignature, request.Uses2DRenderer);
         if (_state.PrepShowInactive != showInactiveObjects)
         {
             bool enabledInactive = showInactiveObjects && _state.PrepShowInactive != true;
@@ -2580,7 +2678,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.Preparing = true;
         UpdateStatus(_state.LastRenderedCount, force: false);
         AsyncTaskObserver.Observe(
-            RunPrepWaveAsync(worker, session, waveInput, generation, prepToken, executionToken),
+            RunPrepWaveAsync(worker, session, waveInput, effectiveSignature, generation, prepToken, executionToken),
             "RunPrepWave");
     }
 
@@ -2597,6 +2695,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         int effectiveFogMode = SceneMaterialVariants.ResolveEffectiveFogMode(request.Snapshot);
+        var activeCamera = ResolveActiveCamera(request);
+        var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(request.Snapshot, activeCamera);
 
         return new SceneShaderWaveInput(
             Snapshot: request.Snapshot,
@@ -2617,13 +2717,16 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             Generation: _state.Generation,
             MeshStreamingActive: _host.IsMeshStreamingActive,
             AssetStreamingActive: _host.IsAssetStreamingActive,
-            Variants: _state.Variants);
+            Variants: _state.Variants,
+            ActiveCamera: activeCamera,
+            PipelineOptions: pipelineOptions);
     }
 
     private async Task RunPrepWaveAsync(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
         SceneShaderWaveInput input,
+        string effectivePipelineSignature,
         int generation,
         CancellationToken prepToken,
         ExecutionContextToken executionToken)
@@ -2651,13 +2754,14 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                     }
                 }
 
-                CommitPrepWaveResultsOnUi(input, acc, generation, prepToken, executionToken, wasCanceled);
+                CommitPrepWaveResultsOnUi(input, acc, effectivePipelineSignature, generation, prepToken, executionToken, wasCanceled);
             }).ConfigureAwait(false);
     }
 
     private void CommitPrepWaveResultsOnUi(
         SceneShaderWaveInput input,
         SceneShaderWaveResults acc,
+        string effectivePipelineSignature,
         int generation,
         CancellationToken prepToken,
         ExecutionContextToken executionToken,
@@ -2683,11 +2787,18 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             }
 
             _state.Preparing = false;
-            if (wasCanceled)
+            bool pipelineMatches = ReferenceEquals(_state.Variants, input.Variants)
+                && string.Equals(_state.PrepEffectivePipelineSignature, effectivePipelineSignature, StringComparison.Ordinal)
+                && _state.PrepUses2DRenderer == input.Uses2DRenderer;
+            if (wasCanceled || !pipelineMatches)
             {
                 if (!prepToken.IsCancellationRequested
-                    && (_state.HasMoreToPrepare || _state.UrgentFullMeshUpgrades.Count > 0))
+                    && (!pipelineMatches || _state.HasMoreToPrepare || _state.UrgentFullMeshUpgrades.Count > 0))
                 {
+                    if (!pipelineMatches)
+                    {
+                        _state.HasMoreToPrepare = true;
+                    }
                     Tick();
                 }
                 return;
@@ -2695,7 +2806,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
             if (capturedMatMeshIndex != null
                 && ReferenceEquals(_state.Lightmaps, input.DeclaredLightmaps)
-                && _state.PrepUses2DRenderer == input.Uses2DRenderer)
+                && ReferenceEquals(_state.Variants, input.Variants))
             {
                 _state.MaterialMeshIndex = capturedMatMeshIndex;
             }
