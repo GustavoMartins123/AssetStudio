@@ -82,7 +82,8 @@ internal sealed class ScenePlanarCamera
         Vec3 planeOrigin,
         Vec3 planeNormal,
         float clipPlaneOffset = 0.01f,
-        bool includeTransparents = true)
+        bool includeTransparents = true,
+        bool usesZeroToOneDepth = true)
     {
         float lenSq = planeNormal.LengthSquared();
         var n = float.IsFinite(lenSq) && lenSq > 1e-8f ? planeNormal / MathF.Sqrt(lenSq) : Vec3.UnitY;
@@ -100,18 +101,36 @@ internal sealed class ScenePlanarCamera
             -2f * n.Z * n.X, -2f * n.Z * n.Y, 1f - 2f * n.Z * n.Z, 0f,
             -2f * d * n.X, -2f * d * n.Y, -2f * d * n.Z, 1f);
 
-        var reflectedEye = mainEye - 2f * (Vec3.Dot(mainEye - planeOrigin, n)) * n;
+        var reflectedEye = mainEye - 2f * Vec3.Dot(mainEye - planeOrigin, n) * n;
         var reflectedView = reflectionMatrix * mainView;
         // Mirror-X in clip space preserves front-face winding without modifying every material pipeline state.
         var reflectedProjection = mainProjection * Matrix.CreateScale(-1f, 1f, 1f);
+        float bias = MathF.Max(0.005f, float.IsFinite(clipPlaneOffset) ? clipPlaneOffset : 0.01f);
+        var clipPlaneWorld = new Vec4(n, d);
+        if (float.IsFinite(lenSq) && lenSq > 1e-8f)
+        {
+            var obliquePlaneWorld = new Vec4(n, d + bias);
+            reflectedProjection = ApplyObliqueNearPlaneClip(
+                in reflectedView,
+                in reflectedProjection,
+                in obliquePlaneWorld,
+                usesZeroToOneDepth);
+        }
+
         var reflectedVp = reflectedView * reflectedProjection;
         var reflectedInvVp = Matrix.Invert(reflectedVp, out var inv) ? inv : Matrix.Identity;
-        float bias = MathF.Max(0.005f, float.IsFinite(clipPlaneOffset) ? clipPlaneOffset : 0.01f);
+        float mainVpDet = (mainView * mainProjection).GetDeterminant();
+        float reflectedVpDet = reflectedVp.GetDeterminant();
+        bool invertCulling = float.IsFinite(mainVpDet)
+            && float.IsFinite(reflectedVpDet)
+            && MathF.Abs(mainVpDet) > 0f
+            && MathF.Abs(reflectedVpDet) > 0f
+            && (reflectedVpDet < 0f) != (mainVpDet < 0f);
 
         return new ScenePlanarReflectionCamera(
             PlaneOrigin: planeOrigin,
             PlaneNormal: n,
-            ClipPlaneWorld: new Vec4(n, d),
+            ClipPlaneWorld: clipPlaneWorld,
             ReflectionMatrix: reflectionMatrix,
             ReflectedView: reflectedView,
             ReflectedProjection: reflectedProjection,
@@ -120,8 +139,83 @@ internal sealed class ScenePlanarCamera
             ReflectedEye: reflectedEye,
             ClipPlaneBias: bias,
             SupportsTransparentReflections: includeTransparents,
-            InvertCulling: true);
+            InvertCulling: invertCulling);
     }
+
+    private static Matrix ApplyObliqueNearPlaneClip(
+        in Matrix view,
+        in Matrix projection,
+        in Vec4 clipPlaneWorld,
+        bool usesZeroToOneDepth)
+    {
+        if (!Matrix.Invert(view, out var invView) || !Matrix.Invert(projection, out var invProj))
+        {
+            return projection;
+        }
+
+        var clipPlaneView = Vec4.Transform(clipPlaneWorld, Matrix.Transpose(invView));
+        if (!IsFinite(clipPlaneView) || clipPlaneView.W >= -1e-4f)
+        {
+            return projection;
+        }
+
+        bool isReversedZ = D3D11ShaderPreviewRenderer.IsReversedZProjection(in projection);
+        var r0 = new Vec4(invProj.M11, invProj.M12, invProj.M13, invProj.M14);
+        var r1 = new Vec4(invProj.M21, invProj.M22, invProj.M23, invProj.M24);
+        float qx = SignOrOne(Vec4.Dot(clipPlaneView, r0));
+        float qy = SignOrOne(Vec4.Dot(clipPlaneView, r1));
+        float qz = isReversedZ ? 0f : 1f;
+        var qView = Vec4.Transform(new Vec4(qx, qy, qz, 1f), invProj);
+
+        float denom = Vec4.Dot(clipPlaneView, qView);
+        if (!float.IsFinite(denom) || denom <= 1e-5f)
+        {
+            return projection;
+        }
+
+        float scale = (isReversedZ || usesZeroToOneDepth) ? (1f / denom) : (2f / denom);
+        var c = clipPlaneView * scale;
+        if (!IsFinite(c))
+        {
+            return projection;
+        }
+
+        var result = projection;
+        if (isReversedZ)
+        {
+            result.M13 = result.M14 - c.X;
+            result.M23 = result.M24 - c.Y;
+            result.M33 = result.M34 - c.Z;
+            result.M43 = result.M44 - c.W;
+        }
+        else if (usesZeroToOneDepth)
+        {
+            result.M13 = c.X;
+            result.M23 = c.Y;
+            result.M33 = c.Z;
+            result.M43 = c.W;
+        }
+        else
+        {
+            result.M13 = c.X - result.M14;
+            result.M23 = c.Y - result.M24;
+            result.M33 = c.Z - result.M34;
+            result.M43 = c.W - result.M44;
+        }
+
+        return IsFinite(result) ? result : projection;
+    }
+
+    private static float SignOrOne(float value) => value < 0f ? -1f : 1f;
+
+    private static bool IsFinite(in Vec4 v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z) && float.IsFinite(v.W);
+
+    private static bool IsFinite(in Matrix m) =>
+        float.IsFinite(m.M11) && float.IsFinite(m.M12) && float.IsFinite(m.M13) && float.IsFinite(m.M14)
+        && float.IsFinite(m.M21) && float.IsFinite(m.M22) && float.IsFinite(m.M23) && float.IsFinite(m.M24)
+        && float.IsFinite(m.M31) && float.IsFinite(m.M32) && float.IsFinite(m.M33) && float.IsFinite(m.M34)
+        && float.IsFinite(m.M41) && float.IsFinite(m.M42) && float.IsFinite(m.M43) && float.IsFinite(m.M44);
 
     public static void FilterReflectionDraws<T>(
         in ScenePlanarReflectionCamera camera,

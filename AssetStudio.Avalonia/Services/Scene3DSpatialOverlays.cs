@@ -666,42 +666,30 @@ public sealed class Scene3DSpatialOverlayBuffer : IDisposable
             float farRaw = float.IsFinite(cam.FarClip) && cam.FarClip > near + 0.1f ? cam.FarClip : maxVisualFar;
             float far = Math.Clamp(farRaw, near + 0.5f, maxVisualFar);
 
-            float aspect = cam.Lens is { SensorSize.X: > 1e-3f, SensorSize.Y: > 1e-3f } lens
-                ? Math.Clamp(lens.SensorSize.X / lens.SensorSize.Y, 0.4f, 3.0f)
-                : (16f / 9f);
+            float effectiveAspect = cam.GetEffectiveAspectRatio(16f, 9f);
+            float? displayOrthoSize = cam.OrthographicSize is { } orthoSize && float.IsFinite(orthoSize) && orthoSize > 1e-4f
+                ? MathF.Min(orthoSize, maxVisualFar)
+                : cam.OrthographicSize;
+            var displayCam = cam with { NearClip = near, FarClip = far, OrthographicSize = displayOrthoSize };
+            var proj = displayCam.Projection(effectiveAspect);
+            if (!Matrix4x4.Invert(proj, out var invProj))
+            {
+                continue;
+            }
+
+            if (!TryUnprojectFrustumCorner(in invProj, pos, right, up, fwd, -1f, 1f, -1f, out var ntl)
+                || !TryUnprojectFrustumCorner(in invProj, pos, right, up, fwd, 1f, 1f, -1f, out var ntr)
+                || !TryUnprojectFrustumCorner(in invProj, pos, right, up, fwd, -1f, -1f, -1f, out var nbl)
+                || !TryUnprojectFrustumCorner(in invProj, pos, right, up, fwd, 1f, -1f, -1f, out var nbr)
+                || !TryUnprojectFrustumCorner(in invProj, pos, right, up, fwd, -1f, 1f, 1f, out var ftl)
+                || !TryUnprojectFrustumCorner(in invProj, pos, right, up, fwd, 1f, 1f, 1f, out var ftr)
+                || !TryUnprojectFrustumCorner(in invProj, pos, right, up, fwd, -1f, -1f, 1f, out var fbl)
+                || !TryUnprojectFrustumCorner(in invProj, pos, right, up, fwd, 1f, -1f, 1f, out var fbr))
+            {
+                continue;
+            }
 
             var color = !cam.IsActive ? inactiveColor : (cam.IsMain ? mainColor : secondaryColor);
-
-            float nearH, nearW, farH, farW;
-            if (cam.OrthographicSize is { } orthoSize && float.IsFinite(orthoSize) && orthoSize > 1e-4f)
-            {
-                nearH = MathF.Min(orthoSize, maxVisualFar);
-                nearW = nearH * aspect;
-                farH = nearH;
-                farW = nearW;
-            }
-            else
-            {
-                float fovRad = Math.Clamp(float.IsFinite(cam.FieldOfView) ? cam.FieldOfView : 60f, 5f, 150f) * (MathF.PI / 180f);
-                float tanHalf = MathF.Tan(fovRad * 0.5f);
-                nearH = near * tanHalf;
-                nearW = nearH * aspect;
-                farH = far * tanHalf;
-                farW = farH * aspect;
-            }
-
-            var nc = pos + fwd * near;
-            var fc = pos + fwd * far;
-
-            var ntl = nc + up * nearH - right * nearW;
-            var ntr = nc + up * nearH + right * nearW;
-            var nbl = nc - up * nearH - right * nearW;
-            var nbr = nc - up * nearH + right * nearW;
-
-            var ftl = fc + up * farH - right * farW;
-            var ftr = fc + up * farH + right * farW;
-            var fbl = fc - up * farH - right * farW;
-            var fbr = fc - up * farH + right * farW;
 
             // Near plane rectangle
             AddSegment(ntl, ntr, color);
@@ -715,7 +703,7 @@ public sealed class Scene3DSpatialOverlayBuffer : IDisposable
             AddSegment(fbr, fbl, color);
             AddSegment(fbl, ftl, color);
 
-            // 4 frustum edges (origin -> near -> far)
+            // Frustum edges from origin to near and near to far
             AddSegment(pos, ntl, color * 0.7f);
             AddSegment(pos, ntr, color * 0.7f);
             AddSegment(pos, nbl, color * 0.7f);
@@ -728,7 +716,8 @@ public sealed class Scene3DSpatialOverlayBuffer : IDisposable
 
             // Up-direction triangle indicator above the far top edge
             var topMid = (ftl + ftr) * 0.5f;
-            float triSize = MathF.Max(0.15f, farH * 0.35f);
+            float farHalfHeight = (ftl - fbl).Length() * 0.5f;
+            float triSize = MathF.Max(0.15f, farHalfHeight * 0.35f);
             var triLeft = topMid - right * (triSize * 0.7f) + up * (triSize * 0.12f);
             var triRight = topMid + right * (triSize * 0.7f) + up * (triSize * 0.12f);
             var triApex = topMid + up * (triSize * 0.95f);
@@ -736,6 +725,32 @@ public sealed class Scene3DSpatialOverlayBuffer : IDisposable
             AddSegment(triRight, triApex, color);
             AddSegment(triApex, triLeft, color);
         }
+    }
+
+    private static bool TryUnprojectFrustumCorner(
+        in Matrix4x4 invProj,
+        Vector3 origin,
+        Vector3 right,
+        Vector3 up,
+        Vector3 forward,
+        float ndcX,
+        float ndcY,
+        float ndcZ,
+        out Vector3 worldPoint)
+    {
+        var viewH = System.Numerics.Vector4.Transform(new System.Numerics.Vector4(ndcX, ndcY, ndcZ, 1f), invProj);
+        if (!float.IsFinite(viewH.W) || MathF.Abs(viewH.W) <= 1e-6f)
+        {
+            worldPoint = default;
+            return false;
+        }
+
+        float invW = 1f / viewH.W;
+        float vx = viewH.X * invW;
+        float vy = viewH.Y * invW;
+        float vz = viewH.Z * invW;
+        worldPoint = origin + right * vx + up * vy - forward * vz;
+        return float.IsFinite(worldPoint.X) && float.IsFinite(worldPoint.Y) && float.IsFinite(worldPoint.Z);
     }
 
     // =========================================================================

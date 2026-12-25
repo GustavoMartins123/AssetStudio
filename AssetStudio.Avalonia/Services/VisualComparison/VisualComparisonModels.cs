@@ -72,7 +72,14 @@ public sealed record VisualCameraSettings(
     string ClearFlags,
     float[] BackgroundColor,
     bool AllowHdr,
-    bool AllowMsaa);
+    bool AllowMsaa,
+    float[]? LensShift = null,
+    bool IsPhysicalCamera = false,
+    float[]? SensorSize = null,
+    float? FocalLength = null,
+    int? GateFitMode = null,
+    float[]? ViewportRect = null,
+    uint? CullingMask = null);
 
 public sealed record VisualLightSettings(
     string Name,

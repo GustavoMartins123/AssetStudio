@@ -158,9 +158,13 @@ internal sealed class SceneViewportCamera
         Inspection.YawRadians = MathF.Atan2(forward.X, forward.Z);
         Inspection.PitchRadians = Math.Clamp(MathF.Asin(Math.Clamp(forward.Y, -1, 1)),
             -FreeFlyCameraState.MaxPitchRadians, FreeFlyCameraState.MaxPitchRadians);
-        Inspection.NearPlane = Studio.NearPlane;
-        Inspection.FarPlane = Studio.FarPlane;
+        bool hasValidClips = float.IsFinite(source.NearClip) && float.IsFinite(source.FarClip)
+            && source.NearClip > 0f && source.FarClip > source.NearClip;
+        Inspection.NearPlane = hasValidClips ? source.NearClip : Studio.NearPlane;
+        Inspection.FarPlane = hasValidClips ? source.FarClip : Studio.FarPlane;
         Inspection.FovDegrees = source.FieldOfView;
+        Inspection.PhysicalLens = source.Lens;
+        Inspection.ViewportRect = source.ViewportRect;
         var center = (snapshot.FocusBoundsMin + snapshot.FocusBoundsMax) * 0.5f;
         InspectionOrbit.Distance = MathF.Max(0.1f, System.Numerics.Vector3.Distance(center, source.PositionRH));
         InspectionOrbit.Target = source.PositionRH + forward * InspectionOrbit.Distance;
@@ -171,7 +175,7 @@ internal sealed class SceneViewportCamera
     internal System.Numerics.Matrix4x4 Projection(float aspect, bool inspecting, bool walking)
     {
         if (inspecting && inspectionSource is { NearClip: > 0 } source)
-            return source.Projection(aspect, forcePerspective: true);
+            return source.Projection(aspect, 1f, forcePerspective: true);
         var camera = inspecting ? Inspection : Studio;
         if (!walking) return camera.ComputeProjectionMatrix(aspect);
         float near = Math.Clamp(camera.NearPlane, 0.03f, 0.08f);

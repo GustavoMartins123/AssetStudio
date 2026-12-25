@@ -114,6 +114,26 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             hash.Add(cam.RenderShadows);
             hash.Add(cam.AntialiasingMode);
             hash.Add(cam.AntialiasingQuality);
+            hash.Add(cam.NearClip);
+            hash.Add(cam.FarClip);
+            hash.Add(cam.ClearFlags);
+            hash.Add(cam.BackgroundColor);
+            hash.Add(cam.ViewportRect);
+            hash.Add(cam.CullingMask);
+            hash.Add(cam.OrthographicSize.HasValue);
+            hash.Add(cam.OrthographicSize.GetValueOrDefault());
+            if (cam.Lens is { } lens)
+            {
+                hash.Add(1);
+                hash.Add(lens.FocalLength);
+                hash.Add(lens.SensorSize);
+                hash.Add(lens.Shift);
+                hash.Add(lens.GateFit);
+            }
+            else
+            {
+                hash.Add(0);
+            }
             if (cam.Hdrp is { } ch)
             {
                 hash.Add(1);

@@ -105,6 +105,15 @@ public sealed class Scene3DVisualCaptureService
         int width,
         int height)
     {
+        var sceneCam = ToSceneCameraInfo(unityCamera, width, height);
+        return (sceneCam.View, sceneCam.Projection(width, height), sceneCam.PositionRH);
+    }
+
+    private static Scene3DCameraInfo ToSceneCameraInfo(
+        VisualCameraSettings unityCamera,
+        int width,
+        int height)
+    {
         ArgumentNullException.ThrowIfNull(unityCamera);
         if (width <= 0)
         {
@@ -146,37 +155,187 @@ public sealed class Scene3DVisualCaptureService
         var forwardRh = Vector3.Normalize(new Vector3(-forwardLh.X, forwardLh.Y, forwardLh.Z));
         var upRh = Vector3.Normalize(new Vector3(-upLh.X, upLh.Y, upLh.Z));
 
-        var viewRh = Matrix4x4.CreateLookTo(eyeRh, forwardRh, upRh);
-        float aspect = (float)width / height;
         float near = float.IsFinite(unityCamera.NearClip) && unityCamera.NearClip > 0f ? unityCamera.NearClip : 0.1f;
         float far = float.IsFinite(unityCamera.FarClip) && unityCamera.FarClip > near ? unityCamera.FarClip : near + 1000f;
+        float fov = float.IsFinite(unityCamera.FieldOfView) && unityCamera.FieldOfView > 0.01f && unityCamera.FieldOfView < 179.99f
+            ? unityCamera.FieldOfView
+            : 60f;
+        float? orthoSize = unityCamera.Orthographic
+            ? (float.IsFinite(unityCamera.OrthographicSize) && unityCamera.OrthographicSize > 0f ? unityCamera.OrthographicSize : 5f)
+            : null;
+        var viewportRect = ToVector4OrDefault(unityCamera.ViewportRect, new Vector4(0f, 0f, 1f, 1f));
+        var backgroundColor = ToColorVector4OrDefault(unityCamera.BackgroundColor, new Vector4(0.19215687f, 0.3019608f, 0.4745098f, 0f));
+        var shift = ToVector2OrDefault(unityCamera.LensShift, Vector2.Zero);
 
-        Matrix4x4 openGlProjection;
-        if (unityCamera.Orthographic)
+        Scene3DPhysicalLens? lens = null;
+        bool hasSensor = unityCamera.SensorSize is { Length: >= 2 } sArr
+            && float.IsFinite(sArr[0]) && sArr[0] > 1e-6f
+            && float.IsFinite(sArr[1]) && sArr[1] > 1e-6f;
+        bool hasFocal = unityCamera.FocalLength is { } fl && float.IsFinite(fl) && fl > 1e-6f;
+        bool hasShift = MathF.Abs(shift.X) > 1e-7f || MathF.Abs(shift.Y) > 1e-7f;
+
+        if ((unityCamera.IsPhysicalCamera || (hasSensor && hasFocal)) && hasSensor && hasFocal)
         {
-            float orthoSize = float.IsFinite(unityCamera.OrthographicSize) && unityCamera.OrthographicSize > 0f
-                ? unityCamera.OrthographicSize
-                : 5f;
-            openGlProjection = Scene3DCameraInfo.OrthographicProjection(aspect, orthoSize, near, far);
+            lens = new Scene3DPhysicalLens(
+                unityCamera.FocalLength!.Value,
+                new Vector2(unityCamera.SensorSize![0], unityCamera.SensorSize[1]),
+                shift,
+                unityCamera.GateFitMode ?? 1);
         }
-        else
+        else if (hasShift && !unityCamera.Orthographic)
         {
-            float fovDegrees = float.IsFinite(unityCamera.FieldOfView) && unityCamera.FieldOfView > 0.01f && unityCamera.FieldOfView < 179.99f
-                ? unityCamera.FieldOfView
-                : 60f;
-            float fovRad = fovDegrees * (MathF.PI / 180f);
-            float yScale = 1.0f / MathF.Tan(fovRad * 0.5f);
-            float xScale = yScale / aspect;
-            float invRange = 1.0f / (near - far);
-
-            openGlProjection = new Matrix4x4(
-                xScale, 0f, 0f, 0f,
-                0f, yScale, 0f, 0f,
-                0f, 0f, (far + near) * invRange, -1f,
-                0f, 0f, (2f * far * near) * invRange, 0f);
+            float effAspect = ComputeEffectiveAspect(viewportRect, width, height);
+            float halfTanY = MathF.Tan(fov * (MathF.PI / 360f));
+            float sensorY = 24f;
+            float sensorX = sensorY * effAspect;
+            float focal = sensorY / (2f * MathF.Max(1e-6f, halfTanY));
+            lens = new Scene3DPhysicalLens(focal, new Vector2(sensorX, sensorY), shift, unityCamera.GateFitMode ?? 1);
         }
 
-        return (viewRh, openGlProjection, eyeRh);
+        return new Scene3DCameraInfo(
+            Source: Scene3DAssetRef.Empty,
+            Name: unityCamera.Name ?? string.Empty,
+            PositionRH: eyeRh,
+            ForwardRH: forwardRh,
+            UpRH: upRh,
+            NearClip: near,
+            FarClip: far,
+            FieldOfView: fov,
+            OrthographicSize: orthoSize,
+            CullingMask: unityCamera.CullingMask ?? uint.MaxValue,
+            IsActive: true,
+            IsMain: true,
+            IsOverlay: false,
+            Lens: lens,
+            Grading: null)
+        {
+            AllowHdr = unityCamera.AllowHdr,
+            AllowMsaa = unityCamera.AllowMsaa,
+            ClearFlags = MapClearFlagsFromString(unityCamera.ClearFlags),
+            BackgroundColor = backgroundColor,
+            ViewportRect = viewportRect
+        };
+    }
+
+    private static float ComputeEffectiveAspect(Vector4 viewportRect, int width, int height)
+    {
+        float rx = float.IsFinite(viewportRect.X) ? viewportRect.X : 0f;
+        float ry = float.IsFinite(viewportRect.Y) ? viewportRect.Y : 0f;
+        float rw = float.IsFinite(viewportRect.Z) ? viewportRect.Z : 1f;
+        float rh = float.IsFinite(viewportRect.W) ? viewportRect.W : 1f;
+        if (rw > 0f && rh > 0f)
+        {
+            float cw = Math.Clamp(rx + rw, 0f, 1f) - Math.Clamp(rx, 0f, 1f);
+            float ch = Math.Clamp(ry + rh, 0f, 1f) - Math.Clamp(ry, 0f, 1f);
+            if (cw > 1e-6f && ch > 1e-6f)
+            {
+                return MathF.Max(1e-4f, width * cw) / MathF.Max(1e-4f, height * ch);
+            }
+        }
+        return (float)width / height;
+    }
+
+    private static string MapClearFlagsToString(uint clearFlags) => clearFlags switch
+    {
+        Scene3DCameraInfo.ClearFlagsSkybox => "Skybox",
+        Scene3DCameraInfo.ClearFlagsSolidColor => "SolidColor",
+        Scene3DCameraInfo.ClearFlagsDepth => "Depth",
+        Scene3DCameraInfo.ClearFlagsNothing => "Nothing",
+        _ => "Skybox"
+    };
+
+    private static uint MapClearFlagsFromString(string? clearFlags) => clearFlags?.Trim().ToLowerInvariant() switch
+    {
+        "skybox" => Scene3DCameraInfo.ClearFlagsSkybox,
+        "solidcolor" or "color" => Scene3DCameraInfo.ClearFlagsSolidColor,
+        "depth" or "depthonly" => Scene3DCameraInfo.ClearFlagsDepth,
+        "nothing" or "dontclear" => Scene3DCameraInfo.ClearFlagsNothing,
+        _ => Scene3DCameraInfo.ClearFlagsSkybox
+    };
+
+    private static Scene3DCameraInfo? FindActiveSceneCamera(Scene3DPreviewSnapshot snapshot) =>
+        snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true, IsMain: true })
+        ?? snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true });
+
+    private static VisualCameraSettings BuildVisualCameraSettingsFromSceneCamera(Scene3DCameraInfo sceneCam)
+    {
+        var posLh = new Vector3(-sceneCam.PositionRH.X, sceneCam.PositionRH.Y, sceneCam.PositionRH.Z);
+        var fwdLh = Vector3.Normalize(new Vector3(-sceneCam.ForwardRH.X, sceneCam.ForwardRH.Y, sceneCam.ForwardRH.Z));
+        var upLh = Vector3.Normalize(new Vector3(-sceneCam.UpRH.X, sceneCam.UpRH.Y, sceneCam.UpRH.Z));
+        var lens = sceneCam.Lens;
+        return new VisualCameraSettings(
+            Name: sceneCam.Name,
+            Position: [posLh.X, posLh.Y, posLh.Z],
+            RotationEuler: [0f, 0f, 0f],
+            Forward: [fwdLh.X, fwdLh.Y, fwdLh.Z],
+            Up: [upLh.X, upLh.Y, upLh.Z],
+            FieldOfView: sceneCam.FieldOfView > 0f ? sceneCam.FieldOfView : 60f,
+            Orthographic: sceneCam.OrthographicSize.HasValue,
+            OrthographicSize: sceneCam.OrthographicSize ?? 5f,
+            NearClip: sceneCam.NearClip > 0f ? sceneCam.NearClip : 0.1f,
+            FarClip: sceneCam.FarClip > sceneCam.NearClip ? sceneCam.FarClip : 1000f,
+            ClearFlags: MapClearFlagsToString(sceneCam.ClearFlags),
+            BackgroundColor:
+            [
+                float.IsFinite(sceneCam.BackgroundColor.X) ? sceneCam.BackgroundColor.X : 0f,
+                float.IsFinite(sceneCam.BackgroundColor.Y) ? sceneCam.BackgroundColor.Y : 0f,
+                float.IsFinite(sceneCam.BackgroundColor.Z) ? sceneCam.BackgroundColor.Z : 0f,
+                float.IsFinite(sceneCam.BackgroundColor.W) ? sceneCam.BackgroundColor.W : 1f
+            ],
+            AllowHdr: sceneCam.AllowHdr ?? true,
+            AllowMsaa: sceneCam.AllowMsaa ?? false,
+            LensShift: lens != null ? [lens.Shift.X, lens.Shift.Y] : null,
+            IsPhysicalCamera: lens != null,
+            SensorSize: lens != null ? [lens.SensorSize.X, lens.SensorSize.Y] : null,
+            FocalLength: lens?.FocalLength,
+            GateFitMode: lens?.GateFit,
+            ViewportRect: [sceneCam.ViewportRect.X, sceneCam.ViewportRect.Y, sceneCam.ViewportRect.Z, sceneCam.ViewportRect.W],
+            CullingMask: sceneCam.CullingMask);
+    }
+
+    private static Vector2 ToVector2OrDefault(float[]? values, Vector2 fallback)
+    {
+        if (values is { Length: >= 2 }
+            && float.IsFinite(values[0])
+            && float.IsFinite(values[1]))
+        {
+            return new Vector2(values[0], values[1]);
+        }
+        return fallback;
+    }
+
+    private static Vector4 ToVector4OrDefault(float[]? values, Vector4 fallback)
+    {
+        if (values is { Length: >= 4 }
+            && float.IsFinite(values[0])
+            && float.IsFinite(values[1])
+            && float.IsFinite(values[2])
+            && float.IsFinite(values[3]))
+        {
+            return new Vector4(values[0], values[1], values[2], values[3]);
+        }
+        return fallback;
+    }
+
+    private static Vector4 ToColorVector4OrDefault(float[]? values, Vector4 fallback)
+    {
+        if (values is { Length: >= 4 })
+        {
+            return new Vector4(
+                float.IsFinite(values[0]) ? values[0] : fallback.X,
+                float.IsFinite(values[1]) ? values[1] : fallback.Y,
+                float.IsFinite(values[2]) ? values[2] : fallback.Z,
+                float.IsFinite(values[3]) ? values[3] : 1f);
+        }
+        if (values is { Length: >= 3 })
+        {
+            return new Vector4(
+                float.IsFinite(values[0]) ? values[0] : fallback.X,
+                float.IsFinite(values[1]) ? values[1] : fallback.Y,
+                float.IsFinite(values[2]) ? values[2] : fallback.Z,
+                1f);
+        }
+        return fallback;
     }
 
     public VisualCaptureResult CaptureUnityBundleScene(
@@ -206,14 +365,26 @@ public sealed class Scene3DVisualCaptureService
 
         string title = Path.GetFileName(bundleOrFolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         var snapshot = Scene3DSceneBuilder.BuildFromSerializedFiles(manager.assetsFileList, title);
-        var cameraSettings = request.Camera ?? ResolveDefaultCamera(snapshot);
-        var (viewRh, projGl, eyeRh) = BuildSceneRendererCamera(cameraSettings, request.Width, request.Height);
+        var defaultSceneCamera = FindActiveSceneCamera(snapshot);
+        bool hasExplicitOrSceneCamera = request.Camera != null || defaultSceneCamera != null;
+        var cameraSettings = request.Camera ?? (defaultSceneCamera != null
+            ? BuildVisualCameraSettingsFromSceneCamera(defaultSceneCamera)
+            : ResolveDefaultCamera(snapshot));
+        var activeCamera = request.Camera != null
+            ? ToSceneCameraInfo(request.Camera, request.Width, request.Height)
+            : (defaultSceneCamera ?? ToSceneCameraInfo(cameraSettings, request.Width, request.Height));
+        var viewRh = activeCamera.View;
+        var projGl = activeCamera.Projection(request.Width, request.Height);
+        var eyeRh = activeCamera.PositionRH;
         var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
         var effectiveLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
             snapshot.SceneLights,
             useSceneLights: snapshot.SceneLights.Count > 0,
             snapshot.Environment,
-            eyeRh);
+            eyeRh) with
+        {
+            Camera = activeCamera
+        };
 
         var diskPathsByName = BuildDiskPathLookup(manager.assetsFileList);
         using var session = new Scene3DShaderAssetSession(
@@ -279,12 +450,19 @@ public sealed class Scene3DVisualCaptureService
         bool hasTerrain = false;
         bool hasParticles = false;
         bool hasWorldSpaceUi = false;
+        uint cullingMask = activeCamera.CullingMask;
+        var forwardUnity = Vector3.Normalize(new Vector3(-activeCamera.ForwardRH.X, activeCamera.ForwardRH.Y, activeCamera.ForwardRH.Z));
+        var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(snapshot, activeCamera);
 
         for (int i = 0; i < snapshot.Items.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var item = snapshot.Items[i];
             if (item == null || item.IsCollider || !item.IsActive)
+            {
+                continue;
+            }
+            if (item.Layer is >= 0 and < 32 && (cullingMask & (1u << item.Layer)) == 0)
             {
                 continue;
             }
@@ -320,7 +498,7 @@ public sealed class Scene3DVisualCaptureService
             var centerRh = (item.WorldMin + item.WorldMax) * 0.5f;
             var worldCenterUnity = new Vector3(-centerRh.X, centerRh.Y, centerRh.Z);
             var worldBoundsExtentUnity = Vector3.Abs(item.WorldMax - item.WorldMin) * 0.5f;
-            float viewDepth = Vector3.Dot(worldCenterUnity - eyeUnity, Vector3.Normalize(ToVector3OrDefault(cameraSettings.Forward, Vector3.UnitZ)));
+            float viewDepth = Vector3.Dot(worldCenterUnity - eyeUnity, forwardUnity);
 
             bool usedRealShader = false;
             int materialKey = 0;
@@ -329,7 +507,6 @@ public sealed class Scene3DVisualCaptureService
             bool hasShadowMask = false;
             if (!SceneMaterialVariants.IsSpriteFallbackRenderItem(item) && (item.MaterialPathId != 0 || item.GameObjectPathId != 0))
             {
-                var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(snapshot);
                 if (variants.TryGetRealMaterialKey(
                     item,
                     declaredLightmapsFrozen,
@@ -353,7 +530,7 @@ public sealed class Scene3DVisualCaptureService
                             EnableDirLightmap: hasDirLm,
                             EnableShadowmask: hasShadowMask,
                             FogMode: variantFogMode);
-                        var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(basePrepOpts, environment) ?? basePrepOpts;
+                        var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(basePrepOpts, environment, activeCamera) ?? basePrepOpts;
                         try
                         {
                             var prepared = session.TryPrepareMaterial(snapshot, item, cache, cancellationToken, prepOpts);
@@ -451,10 +628,12 @@ public sealed class Scene3DVisualCaptureService
             }
         }
 
+        bool enableSkybox = request.EnableSkybox
+            && (!hasExplicitOrSceneCamera || activeCamera.ClearFlags == Scene3DCameraInfo.ClearFlagsSkybox);
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = request.EnableShadows,
-            EnableSkybox = request.EnableSkybox,
+            EnableSkybox = enableSkybox,
             EnableFog = request.EnableFog,
             RequireCpuReadback = true,
             UseSharedPresent = false,
@@ -466,13 +645,19 @@ public sealed class Scene3DVisualCaptureService
 
         if (request.PreviousCamera != null)
         {
-            var (prevViewRh, prevProjGl, prevEyeRh) = BuildSceneRendererCamera(request.PreviousCamera, request.Width, request.Height);
-            var (prevViewUnity, prevProjUnity, prevEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(prevViewRh, prevProjGl, prevEyeRh);
+            var prevCamera = ToSceneCameraInfo(request.PreviousCamera, request.Width, request.Height);
+            var (prevViewUnity, prevProjUnity, prevEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+                prevCamera.View,
+                prevCamera.Projection(request.Width, request.Height),
+                prevCamera.PositionRH);
             var prevLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
                 snapshot.SceneLights,
                 useSceneLights: snapshot.SceneLights.Count > 0,
                 snapshot.Environment,
-                prevEyeRh);
+                prevCamera.PositionRH) with
+            {
+                Camera = prevCamera
+            };
             var warmUpOptions = renderOptions with
             {
                 DiagnosticMode = request.DiagnosticMode == Scene3DDiagnosticBufferMode.MotionVectors
@@ -491,8 +676,8 @@ public sealed class Scene3DVisualCaptureService
                 cancellationToken,
                 warmUpOptions,
                 sceneLighting: prevLighting,
-                cameraNear: request.PreviousCamera.NearClip,
-                cameraFar: request.PreviousCamera.FarClip);
+                cameraNear: prevCamera.NearClip,
+                cameraFar: prevCamera.FarClip);
         }
 
         var startTimestamp = Stopwatch.GetTimestamp();
@@ -503,8 +688,8 @@ public sealed class Scene3DVisualCaptureService
             cancellationToken,
             renderOptions,
             sceneLighting: effectiveLighting,
-            cameraNear: cameraSettings.NearClip,
-            cameraFar: cameraSettings.FarClip);
+            cameraNear: activeCamera.NearClip,
+            cameraFar: activeCamera.FarClip);
         double renderDurationMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
 
         ClassifyBundleProbes(manager.assetsFileList, snapshot, animMeshes.Count > 0 || animTransforms.Count > 0, out var collectedProbes, out var uncollectedProbes);
@@ -590,8 +775,12 @@ public sealed class Scene3DVisualCaptureService
         cancellationToken.ThrowIfCancellationRequested();
 
         var cameraSettings = request.Camera ?? syntheticScene.Camera;
-        var (viewRh, projGl, eyeRh) = BuildSceneRendererCamera(cameraSettings, request.Width, request.Height);
-        var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        var activeCamera = ToSceneCameraInfo(cameraSettings, request.Width, request.Height);
+        var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            activeCamera.View,
+            activeCamera.Projection(request.Width, request.Height),
+            activeCamera.PositionRH);
+        var syntheticLighting = syntheticScene.EffectiveLighting with { Camera = activeCamera };
 
         using var device = CreateHeadlessDevice(request.Backend, request.ForceSoftware);
         using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
@@ -638,7 +827,7 @@ public sealed class Scene3DVisualCaptureService
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = request.EnableShadows,
-            EnableSkybox = request.EnableSkybox,
+            EnableSkybox = request.EnableSkybox && activeCamera.ClearFlags == Scene3DCameraInfo.ClearFlagsSkybox,
             EnableFog = request.EnableFog,
             RequireCpuReadback = true,
             UseSharedPresent = false,
@@ -650,8 +839,11 @@ public sealed class Scene3DVisualCaptureService
 
         if (request.PreviousCamera != null)
         {
-            var (prevViewRh, prevProjGl, prevEyeRh) = BuildSceneRendererCamera(request.PreviousCamera, request.Width, request.Height);
-            var (prevViewUnity, prevProjUnity, prevEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(prevViewRh, prevProjGl, prevEyeRh);
+            var prevCamera = ToSceneCameraInfo(request.PreviousCamera, request.Width, request.Height);
+            var (prevViewUnity, prevProjUnity, prevEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+                prevCamera.View,
+                prevCamera.Projection(request.Width, request.Height),
+                prevCamera.PositionRH);
             var warmUpOptions = renderOptions with
             {
                 DiagnosticMode = request.DiagnosticMode == Scene3DDiagnosticBufferMode.MotionVectors
@@ -669,9 +861,9 @@ public sealed class Scene3DVisualCaptureService
                 request.AnimationTimeSeconds,
                 cancellationToken,
                 warmUpOptions,
-                sceneLighting: syntheticScene.EffectiveLighting,
-                cameraNear: request.PreviousCamera.NearClip,
-                cameraFar: request.PreviousCamera.FarClip);
+                sceneLighting: syntheticScene.EffectiveLighting with { Camera = prevCamera },
+                cameraNear: prevCamera.NearClip,
+                cameraFar: prevCamera.FarClip);
         }
 
         var startTimestamp = Stopwatch.GetTimestamp();
@@ -681,9 +873,9 @@ public sealed class Scene3DVisualCaptureService
             request.AnimationTimeSeconds,
             cancellationToken,
             renderOptions,
-            sceneLighting: syntheticScene.EffectiveLighting,
-            cameraNear: cameraSettings.NearClip,
-            cameraFar: cameraSettings.FarClip);
+            sceneLighting: syntheticLighting,
+            cameraNear: activeCamera.NearClip,
+            cameraFar: activeCamera.FarClip);
         double renderDurationMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
 
         var environment = syntheticScene.EffectiveLighting.Environment;
@@ -1786,28 +1978,10 @@ public sealed class Scene3DVisualCaptureService
 
     private static VisualCameraSettings ResolveDefaultCamera(Scene3DPreviewSnapshot snapshot)
     {
-        var sceneCam = snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true, IsMain: true })
-            ?? snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true });
+        var sceneCam = FindActiveSceneCamera(snapshot);
         if (sceneCam != null)
         {
-            var posLh = new Vector3(-sceneCam.PositionRH.X, sceneCam.PositionRH.Y, sceneCam.PositionRH.Z);
-            var fwdLh = Vector3.Normalize(new Vector3(-sceneCam.ForwardRH.X, sceneCam.ForwardRH.Y, sceneCam.ForwardRH.Z));
-            var upLh = Vector3.Normalize(new Vector3(-sceneCam.UpRH.X, sceneCam.UpRH.Y, sceneCam.UpRH.Z));
-            return new VisualCameraSettings(
-                Name: sceneCam.Name,
-                Position: [posLh.X, posLh.Y, posLh.Z],
-                RotationEuler: [0f, 0f, 0f],
-                Forward: [fwdLh.X, fwdLh.Y, fwdLh.Z],
-                Up: [upLh.X, upLh.Y, upLh.Z],
-                FieldOfView: sceneCam.FieldOfView > 0f ? sceneCam.FieldOfView : 60f,
-                Orthographic: sceneCam.OrthographicSize.HasValue,
-                OrthographicSize: sceneCam.OrthographicSize ?? 5f,
-                NearClip: sceneCam.NearClip > 0f ? sceneCam.NearClip : 0.1f,
-                FarClip: sceneCam.FarClip > sceneCam.NearClip ? sceneCam.FarClip : 1000f,
-                ClearFlags: snapshot.Environment?.SkyboxMaterial.IsValid == true ? "Skybox" : "SolidColor",
-                BackgroundColor: [0.15f, 0.17f, 0.21f, 1f],
-                AllowHdr: true,
-                AllowMsaa: false);
+            return BuildVisualCameraSettingsFromSceneCamera(sceneCam);
         }
 
         var fMin = snapshot.FocusBoundsMin;

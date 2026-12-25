@@ -820,6 +820,8 @@ public sealed class FreeFlyCameraState
     public float FovDegrees { get; set; } = 60f;
     public float NearPlane { get; set; } = 0.1f;
     public float FarPlane { get; set; } = 5000f;
+    public Scene3DPhysicalLens? PhysicalLens { get; set; }
+    public System.Numerics.Vector4 ViewportRect { get; set; } = new(0f, 0f, 1f, 1f);
     public float MoveSpeed { get; set; } = 10f;
     public float LookSensitivity { get; set; } = 0.005f;
 
@@ -901,6 +903,55 @@ public sealed class FreeFlyCameraState
     public Matrix4x4 ComputeProjectionMatrix(float aspectRatio)
     {
         float safeAspect = float.IsFinite(aspectRatio) && aspectRatio > 0.01f ? aspectRatio : 16f / 9f;
+        float rx = float.IsFinite(ViewportRect.X) ? ViewportRect.X : 0f;
+        float ry = float.IsFinite(ViewportRect.Y) ? ViewportRect.Y : 0f;
+        float rw = float.IsFinite(ViewportRect.Z) ? ViewportRect.Z : 1f;
+        float rh = float.IsFinite(ViewportRect.W) ? ViewportRect.W : 1f;
+        if (rw > 0f && rh > 0f)
+        {
+            float x0 = Math.Clamp(rx, 0f, 1f);
+            float y0 = Math.Clamp(ry, 0f, 1f);
+            float x1 = Math.Clamp(rx + rw, 0f, 1f);
+            float y1 = Math.Clamp(ry + rh, 0f, 1f);
+            float cw = x1 - x0;
+            float ch = y1 - y0;
+            if (cw > 1e-6f && ch > 1e-6f)
+            {
+                safeAspect *= cw / ch;
+            }
+        }
+
+        if (PhysicalLens is { } lens
+            && float.IsFinite(lens.FocalLength) && lens.FocalLength > 1e-6f
+            && float.IsFinite(lens.SensorSize.X) && lens.SensorSize.X > 1e-6f
+            && float.IsFinite(lens.SensorSize.Y) && lens.SensorSize.Y > 1e-6f)
+        {
+            float lensNear = float.IsFinite(NearPlane) && NearPlane > 1e-6f ? NearPlane : 0.01f;
+            float lensFar = float.IsFinite(FarPlane) && FarPlane > lensNear + 1e-5f ? FarPlane : MathF.Max(lensNear + 1f, lensNear * 1000f);
+            var film = lens.SensorSize / (2f * lens.FocalLength);
+            bool fitWidth = lens.GateFit switch
+            {
+                2 => true,
+                3 => safeAspect >= film.X / film.Y,
+                4 => safeAspect < film.X / film.Y,
+                _ => false
+            };
+            float halfHeight = fitWidth ? film.X / safeAspect : film.Y;
+            float halfWidth = lens.GateFit == 0 ? film.X : halfHeight * safeAspect;
+            var shift = System.Numerics.Vector2.Zero;
+            if (float.IsFinite(lens.Shift.X) && float.IsFinite(lens.Shift.Y) && halfWidth > 1e-6f && halfHeight > 1e-6f)
+            {
+                shift = 2f * lens.Shift * film / new System.Numerics.Vector2(halfWidth, halfHeight);
+            }
+
+            float invRangeLens = 1.0f / (lensNear - lensFar);
+            return new Matrix4x4(
+                1f / halfWidth, 0f, 0f, 0f,
+                0f, 1f / halfHeight, 0f, 0f,
+                shift.X, shift.Y, (lensFar + lensNear) * invRangeLens, -1f,
+                0f, 0f, (2f * lensFar * lensNear) * invRangeLens, 0f);
+        }
+
         float fovRad = Math.Clamp(FovDegrees, 20f, 120f) * (MathF.PI / 180f);
         float near = Math.Max(0.02f, NearPlane);
         float far = Math.Max(near + 10f, FarPlane);
@@ -5869,7 +5920,14 @@ public static class Scene3DRayPicker
             var worldMax = item.WorldMax;
             if (worldMatrixOverride != null && worldMatrixOverride(item) is { } overriddenWorld)
             {
-                if (Matrix4x4.Invert(item.WorldMatrix, out var invOriginal))
+                var uniqueMeshes = snapshot.UniqueMeshes;
+                if ((uint)item.MeshIndex < (uint)uniqueMeshes.Count
+                    && uniqueMeshes[item.MeshIndex] is { } mesh
+                    && IsValidLocalBounds(mesh.LocalMin, mesh.LocalMax))
+                {
+                    Scene3DSceneBuilder.TransformAabb(mesh.LocalMin, mesh.LocalMax, overriddenWorld, out worldMin, out worldMax);
+                }
+                else if (Matrix4x4.Invert(item.WorldMatrix, out var invOriginal))
                 {
                     Scene3DSceneBuilder.TransformAabb(item.WorldMin, item.WorldMax, invOriginal * overriddenWorld, out worldMin, out worldMax);
                 }
@@ -5904,6 +5962,12 @@ public static class Scene3DRayPicker
 
         return candidates;
     }
+
+    private static bool IsValidLocalBounds(System.Numerics.Vector3 min, System.Numerics.Vector3 max) =>
+        float.IsFinite(min.X) && float.IsFinite(min.Y) && float.IsFinite(min.Z)
+        && float.IsFinite(max.X) && float.IsFinite(max.Y) && float.IsFinite(max.Z)
+        && max.X >= min.X && max.Y >= min.Y && max.Z >= min.Z
+        && (max - min).LengthSquared() > 0f;
 
     public static Scene3DPickHit? PickClosestItem(
         System.Numerics.Vector3 rayOrigin,
