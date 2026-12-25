@@ -9,6 +9,7 @@ namespace AssetStudio
     {
         public int m_ColorSpace;
         public int m_Format;
+        public int m_GraphicsFormat { get; set; }
         public TextureFormat m_TextureFormat;
         public int m_Width;
         public int m_Height;
@@ -193,11 +194,13 @@ namespace AssetStudio
         {
             if (version.Length > 0 && version[0] < 2019)
             {
+                m_GraphicsFormat = 0;
                 IsFormatSupported = Enum.IsDefined(typeof(TextureFormat), m_Format);
                 m_TextureFormat = IsFormatSupported ? (TextureFormat)m_Format : default;
                 return;
             }
 
+            m_GraphicsFormat = m_Format;
             if (TryMapGraphicsFormatToTextureFormat(m_Format, out var mapped))
             {
                 m_TextureFormat = mapped;
@@ -209,6 +212,26 @@ namespace AssetStudio
                 IsFormatSupported = false;
             }
         }
+
+        public static bool IsSrgbGraphicsFormat(int graphicsFormat) => graphicsFormat is
+            1 or 2 or 3 or 4 or
+            56 or 57 or 87 or
+            96 or 98 or 100 or 108 or
+            110 or 112 or 114 or 116 or
+            119 or 121 or 123 or
+            129 or 131 or 133 or 135 or 137 or 139;
+
+        public static bool IsSignedGraphicsFormat(int graphicsFormat) => graphicsFormat is
+            9 or 10 or 11 or 12 or
+            17 or 18 or 19 or 20 or
+            25 or 26 or 27 or 28 or
+            33 or 34 or 35 or 36 or
+            41 or 42 or 43 or 44 or
+            45 or 46 or 47 or 48 or
+            49 or 50 or 51 or 52 or
+            60 or 61 or 89 or
+            103 or 105 or 107 or
+            126 or 128;
 
         public static bool TryMapGraphicsFormatToTextureFormat(int graphicsFormat, out TextureFormat textureFormat)
         {

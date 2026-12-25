@@ -9,6 +9,7 @@ namespace AssetStudio
     {
         public int m_ColorSpace;
         public int m_Format;
+        public int m_GraphicsFormat { get; set; }
         public TextureFormat m_TextureFormat;
         public int m_Width;
         public int m_Height;
@@ -190,11 +191,13 @@ namespace AssetStudio
         {
             if (isExplicitTextureFormat || (version.Length > 0 && version[0] < 2019))
             {
+                m_GraphicsFormat = 0;
                 IsFormatSupported = Enum.IsDefined(typeof(TextureFormat), m_Format);
                 m_TextureFormat = IsFormatSupported ? (TextureFormat)m_Format : default;
                 return;
             }
 
+            m_GraphicsFormat = m_Format;
             if (Texture2DArray.TryMapGraphicsFormatToTextureFormat(m_Format, out var mapped))
             {
                 m_TextureFormat = mapped;
@@ -211,6 +214,12 @@ namespace AssetStudio
                 IsFormatSupported = false;
             }
         }
+
+        public static bool IsSrgbGraphicsFormat(int graphicsFormat) =>
+            Texture2DArray.IsSrgbGraphicsFormat(graphicsFormat);
+
+        public static bool IsSignedGraphicsFormat(int graphicsFormat) =>
+            Texture2DArray.IsSignedGraphicsFormat(graphicsFormat);
 
         [System.Diagnostics.CodeAnalysis.MemberNotNullWhen(true, nameof(m_TextureSettings), nameof(image_data))]
         private bool TryReadFromTypeTree()

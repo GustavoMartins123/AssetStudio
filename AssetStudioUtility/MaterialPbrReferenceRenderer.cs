@@ -697,19 +697,37 @@ namespace AssetStudio
                 Math.Clamp(num.Z / Math.Max(den.Z, 1e-5f), 0f, 1f));
         }
 
-        private static SysVec3 SrgbToLinear(SysVec3 c) => new(
-            MathF.Pow(Math.Max(0f, c.X), 2.2f),
-            MathF.Pow(Math.Max(0f, c.Y), 2.2f),
-            MathF.Pow(Math.Max(0f, c.Z), 2.2f));
-
-        private static SysVec3 LinearToSrgb(SysVec3 c)
+        private static float SrgbChannelToLinear(float c)
         {
-            const float invGamma = 1f / 2.2f;
-            return new SysVec3(
-                MathF.Pow(Math.Clamp(c.X, 0f, 1f), invGamma),
-                MathF.Pow(Math.Clamp(c.Y, 0f, 1f), invGamma),
-                MathF.Pow(Math.Clamp(c.Z, 0f, 1f), invGamma));
+            if (!float.IsFinite(c) || c <= 0f)
+            {
+                return 0f;
+            }
+            return c <= 0.04045f ? c / 12.92f : MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
         }
+
+        private static float LinearChannelToSrgb(float c)
+        {
+            if (!float.IsFinite(c) || c <= 0f)
+            {
+                return 0f;
+            }
+            if (c >= 1f)
+            {
+                return 1f;
+            }
+            return c <= 0.0031308f ? 12.92f * c : 1.055f * MathF.Pow(c, 1f / 2.4f) - 0.055f;
+        }
+
+        private static SysVec3 SrgbToLinear(SysVec3 c) => new(
+            SrgbChannelToLinear(c.X),
+            SrgbChannelToLinear(c.Y),
+            SrgbChannelToLinear(c.Z));
+
+        private static SysVec3 LinearToSrgb(SysVec3 c) => new(
+            LinearChannelToSrgb(c.X),
+            LinearChannelToSrgb(c.Y),
+            LinearChannelToSrgb(c.Z));
 
         private static SysVec3 ClampVec3(SysVec3 v, float min, float max) => new(
             Math.Clamp(v.X, min, max),

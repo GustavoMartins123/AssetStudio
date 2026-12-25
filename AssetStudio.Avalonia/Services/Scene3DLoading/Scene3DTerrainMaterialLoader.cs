@@ -318,7 +318,8 @@ internal sealed class Scene3DTerrainMaterialLoader
                 }
                 TerrainMeshConverter.ValidateLayerTiling(data, layer, layerIndex);
                 var tile = layer.TileSize;
-                bindings.Textures[$"_Splat{slot}"] = ReadTexture(layer.File, layer.Diffuse, hdrp || options.UseUniversalPipeline);
+                bool splatLinear = hdrp || (options.ProjectLinearColorSpace ?? options.UseUniversalPipeline);
+                bindings.Textures[$"_Splat{slot}"] = ReadTexture(layer.File, layer.Diffuse, splatLinear);
                 values[$"_Splat{slot}_ST"] = new(size.X / tile.X, size.Z / tile.Y, layer.TileOffset.X / tile.X, layer.TileOffset.Y / tile.Y);
                 values[$"_Metallic{slot}"] = new(layer.Metallic);
                 values[$"_Smoothness{slot}"] = new(layer.Smoothness);

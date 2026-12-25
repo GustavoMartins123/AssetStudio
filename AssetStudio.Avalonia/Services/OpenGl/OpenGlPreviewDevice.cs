@@ -1280,6 +1280,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
         FboCacheKey fboKey = keyBuilder.Build();
         BindDrawFramebuffer(GetOrCreateDrawFbo(in fboKey));
+        // OpenGL applies GL_FRAMEBUFFER_SRGB strictly to attachments whose internal format is GL_SRGB*
+        // (GL_RGBA8 / GL_RGBA16F attachments remain linear on mixed MRTs such as DBuffer).
         SetFramebufferSrgb(hasSrgbColorTarget);
         SetScissorTest(false);
         SetViewport(pass.ViewportX, pass.ViewportY, pass.ViewportWidth, pass.ViewportHeight);
@@ -3929,12 +3931,13 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _shadowMultisampleEnabled = multisample;
         }
 
-        if (!_hasShadowAlphaToCov || _shadowAlphaToCovEnabled != state.AlphaToMask)
+        bool effectiveAlphaToCov = state.AlphaToMask && multisample;
+        if (!_hasShadowAlphaToCov || _shadowAlphaToCovEnabled != effectiveAlphaToCov)
         {
-            if (state.AlphaToMask) _gl.Enable(GlDispatchTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
+            if (effectiveAlphaToCov) _gl.Enable(GlDispatchTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
             else _gl.Disable(GlDispatchTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
             _hasShadowAlphaToCov = true;
-            _shadowAlphaToCovEnabled = state.AlphaToMask;
+            _shadowAlphaToCovEnabled = effectiveAlphaToCov;
         }
 
         bool depthEnabled = state.ZWrite || state.ZTest != ShaderPreviewDepth.Off;

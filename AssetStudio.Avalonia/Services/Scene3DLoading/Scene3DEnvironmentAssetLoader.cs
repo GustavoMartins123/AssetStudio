@@ -33,9 +33,19 @@ internal sealed class Scene3DEnvironmentAssetLoader
         bool linearColorSpace,
         ShaderPreviewSceneCache? cache,
         CancellationToken cancellationToken,
-        out TextureFormat sourceFormat)
+        out TextureFormat sourceFormat) =>
+        TryPrepareTexture(textureRef, linearColorSpace, cache, cancellationToken, out sourceFormat, out _);
+
+    public ShaderPreviewTexture? TryPrepareTexture(
+        Scene3DAssetRef textureRef,
+        bool linearColorSpace,
+        ShaderPreviewSceneCache? cache,
+        CancellationToken cancellationToken,
+        out TextureFormat sourceFormat,
+        out int lightmapFormat)
     {
         sourceFormat = default;
+        lightmapFormat = 0;
         cancellationToken.ThrowIfCancellationRequested();
         if (_bundleStore.IsDisposed || !textureRef.IsValid)
         {
@@ -44,6 +54,7 @@ internal sealed class Scene3DEnvironmentAssetLoader
 
         var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
         TextureFormat resolvedFormat = default;
+        int resolvedLightmapFormat = 0;
 
         var texture = _bundleStore.ExecuteUnderReadLock<ShaderPreviewTexture?>(() =>
         {
@@ -59,7 +70,7 @@ internal sealed class Scene3DEnvironmentAssetLoader
                 textureRef.PathId,
                 ClassIDType.UnknownType,
                 indexedOriginalPath);
-            if (mainTex != null && TryDecodeSceneTexture(mainTex, linearColorSpace, effectiveCache, out var fromMain, out resolvedFormat))
+            if (mainTex != null && TryDecodeSceneTexture(mainTex, linearColorSpace, effectiveCache, out var fromMain, out resolvedFormat, out resolvedLightmapFormat))
             {
                 return fromMain;
             }
@@ -72,16 +83,18 @@ internal sealed class Scene3DEnvironmentAssetLoader
                 cancellationToken,
                 preferredDiskPath: indexedOriginalPath);
 
-            if (ephemeralTex != null && TryDecodeSceneTexture(ephemeralTex, linearColorSpace, effectiveCache, out var fromEphemeral, out resolvedFormat))
+            if (ephemeralTex != null && TryDecodeSceneTexture(ephemeralTex, linearColorSpace, effectiveCache, out var fromEphemeral, out resolvedFormat, out resolvedLightmapFormat))
             {
                 return fromEphemeral;
             }
 
             resolvedFormat = default;
+            resolvedLightmapFormat = 0;
             return null;
         }, disposedValue: null);
 
         sourceFormat = resolvedFormat;
+        lightmapFormat = resolvedLightmapFormat;
         return texture;
     }
 
@@ -127,10 +140,12 @@ internal sealed class Scene3DEnvironmentAssetLoader
         bool linearColorSpace,
         ShaderPreviewSceneCache cache,
         out ShaderPreviewTexture? decoded,
-        out TextureFormat sourceFormat)
+        out TextureFormat sourceFormat,
+        out int lightmapFormat)
     {
         decoded = null;
         sourceFormat = default;
+        lightmapFormat = 0;
 
         ShaderPreviewTextureDimension dimension;
         if (texture is Cubemap cubemap)
@@ -146,6 +161,7 @@ internal sealed class Scene3DEnvironmentAssetLoader
         {
             dimension = ShaderPreviewTextureDimension.Texture2D;
             sourceFormat = tex2d.m_TextureFormat;
+            lightmapFormat = tex2d.m_LightmapFormat;
         }
         else
         {

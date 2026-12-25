@@ -297,10 +297,19 @@ internal sealed unsafe partial class D3D11PreviewDevice
         ReadOnlySpan<byte> initialData,
         ReadOnlySpan<PreviewTextureSubresource> subresources)
     {
-        bool targetSrgb = desc.Srgb && !PreviewTextureFormatInfo.IsEac(sourceFormat);
+        PreviewTextureFormat targetFormat = sourceFormat switch
+        {
+            PreviewTextureFormat.Bc6hUf16 => PreviewTextureFormat.Rgba16Float,
+            PreviewTextureFormat.EacR11Unorm => PreviewTextureFormat.R16Unorm,
+            PreviewTextureFormat.EacR11Snorm => PreviewTextureFormat.R16Float,
+            PreviewTextureFormat.EacRg11Unorm or PreviewTextureFormat.EacRg11Snorm => PreviewTextureFormat.Rg16Float,
+            _ => PreviewTextureFormat.Bgra8Unorm
+        };
+        int targetBpp = PreviewTextureFormatInfo.GetBytesPerBlock(targetFormat);
+        bool targetSrgb = desc.Srgb && targetFormat == PreviewTextureFormat.Bgra8Unorm && !PreviewTextureFormatInfo.IsEac(sourceFormat);
         var targetDesc = desc with
         {
-            Format = PreviewTextureFormat.Bgra8Unorm,
+            Format = targetFormat,
             Srgb = targetSrgb,
             BgraOrder = false,
             GenerateMips = false
@@ -329,7 +338,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 int w = Math.Max(1, desc.Width >> mip);
                 int h = Math.Max(1, desc.Height >> mip);
                 int d = is3D ? Math.Max(1, baseDepth >> mip) : 1;
-                totalBytesLong = checked(totalBytesLong + (long)w * h * d * 4L);
+                totalBytesLong = checked(totalBytesLong + (long)w * h * d * targetBpp);
             }
         }
         if (totalBytesLong <= 0 || totalBytesLong > Array.MaxLength)
@@ -363,7 +372,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                             ? initialData.Slice(subresources[subIndex].Offset, subresources[subIndex].Length)
                             : throw new InvalidDataException($"Missing subresource descriptor at index {subIndex}.");
 
-                    int rowPitch = checked(w * 4);
+                    int rowPitch = checked(w * targetBpp);
                     int slicePitch = checked(rowPitch * h);
                     int length = checked(slicePitch * d);
                     Span<byte> dstSpan = decodedBuffer.AsSpan(dstOffset, length);
@@ -376,7 +385,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                         int srcSliceBytes = PreviewTextureFormatInfo.ComputeCompressedSliceBytes(sourceFormat, w, h);
                         for (int z = 0; z < d; z++)
                         {
-                            PreviewTextureFormatInfo.DecodeCompressedSliceToBgra8(
+                            DecodeCpuSlicePreservingPrecision(
                                 sourceFormat,
                                 srcSlice.Slice(z * srcSliceBytes, srcSliceBytes),
                                 w,
@@ -386,7 +395,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                     }
                     else
                     {
-                        PreviewTextureFormatInfo.DecodeCompressedSliceToBgra8(sourceFormat, srcSlice, w, h, dstSpan);
+                        DecodeCpuSlicePreservingPrecision(sourceFormat, srcSlice, w, h, dstSpan);
                     }
 
                     decodedSubs[subIndex] = new PreviewTextureSubresource(dstOffset, length, rowPitch, slicePitch);
@@ -403,6 +412,36 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 ArrayPool<PreviewTextureSubresource>.Shared.Return(rentedSubs);
             }
             BigArrayPool<byte>.Shared.Return(decodedBuffer);
+        }
+    }
+
+    private static void DecodeCpuSlicePreservingPrecision(
+        PreviewTextureFormat format,
+        ReadOnlySpan<byte> compressed,
+        int width,
+        int height,
+        Span<byte> destination)
+    {
+        switch (format)
+        {
+            case PreviewTextureFormat.Bc6hUf16:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeBc6hToRgba16Float(compressed, width, height, destination, isSigned: false);
+                break;
+            case PreviewTextureFormat.EacR11Unorm:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacR11ToR16Unorm(compressed, width, height, destination);
+                break;
+            case PreviewTextureFormat.EacR11Snorm:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacR11SnormToR16Float(compressed, width, height, destination);
+                break;
+            case PreviewTextureFormat.EacRg11Unorm:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacRg11ToRg16Float(compressed, width, height, destination);
+                break;
+            case PreviewTextureFormat.EacRg11Snorm:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacRg11SnormToRg16Float(compressed, width, height, destination);
+                break;
+            default:
+                PreviewTextureFormatInfo.DecodeCompressedSliceToBgra8(format, compressed, width, height, destination);
+                break;
         }
     }
 

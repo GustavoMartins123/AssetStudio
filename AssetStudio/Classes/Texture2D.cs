@@ -87,6 +87,7 @@ namespace AssetStudio
         public string m_MipmapLimitGroupName = string.Empty;
         public bool m_StreamingMipmaps;
         public int m_StreamingMipmapsPriority;
+        public int m_LightmapFormat { get; set; }
         public int m_ColorSpace;
         public GLTextureSettings m_TextureSettings;
         public ResourceReader image_data;
@@ -177,7 +178,7 @@ namespace AssetStudio
             m_TextureSettings = new GLTextureSettings(reader);
             if (version[0] >= 3) //3.0 and up
             {
-                var m_LightmapFormat = reader.ReadInt32();
+                m_LightmapFormat = reader.ReadInt32();
             }
             if (version[0] > 3 || (version[0] == 3 && version[1] >= 5)) //3.5.0 and up
             {
@@ -300,6 +301,7 @@ namespace AssetStudio
                 string mipmapLimitGroupName = string.Empty;
                 bool streamingMipmaps = false;
                 int streamingMipmapsPriority = 0;
+                int lightmapFormat = 0;
                 int colorSpace = 0;
                 GLTextureSettings? textureSettings = null;
                 StreamingInfo? streamData = null;
@@ -369,6 +371,10 @@ namespace AssetStudio
                             break;
                         case "m_StreamingMipmapsPriority":
                             if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref i, out streamingMipmapsPriority))
+                                return false;
+                            break;
+                        case "m_LightmapFormat":
+                            if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref i, out lightmapFormat))
                                 return false;
                             break;
                         case "m_ColorSpace":
@@ -465,6 +471,7 @@ namespace AssetStudio
                 m_MipmapLimitGroupName = mipmapLimitGroupName;
                 m_StreamingMipmaps = streamingMipmaps;
                 m_StreamingMipmapsPriority = streamingMipmapsPriority;
+                m_LightmapFormat = lightmapFormat;
                 m_ColorSpace = colorSpace;
                 m_TextureSettings = textureSettings ?? new GLTextureSettings();
                 m_StreamData = streamData;

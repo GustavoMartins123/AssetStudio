@@ -263,55 +263,90 @@ namespace AssetStudio
                     }
                 }
 
-                // m_VirtualRealitySplashScreen + m_HolographicTrackingLossScreen + 6 int32 display/color-space fields
-                long tailBytes = (long)pptrSize * 2 + 24;
-                if (RemainingObjectBytes(reader) < tailBytes)
+                // Unity Release PlayerSettings serializes splash/VR/holographic PPtrs after m_SplashScreenLogos:
+                // - Unity 5.5 - 2017.1: m_VirtualRealitySplashScreen, m_HolographicTrackingLossScreen (2 PPtrs)
+                // - Unity 2017.2 - 2021.x: + m_SplashScreenBackgroundLandscape, m_SplashScreenBackgroundPortrait (4 PPtrs)
+                // - Unity 2022.1+: + m_UnitySplashLogo (5 PPtrs)
+                long afterLogosPosition = reader.Position;
+                ReadOnlySpan<int> candidatePptrCounts = IsVersionAtLeast(2022, 1)
+                    ? [5, 4, 3, 2]
+                    : IsVersionAtLeast(2017, 2)
+                        ? [4, 5, 3, 2]
+                        : [2, 3, 4];
+
+                for (int c = 0; c < candidatePptrCounts.Length; c++)
                 {
-                    reader.Position = savedPosition;
-                    return;
+                    if (TryReadBinaryDisplayAndColorSpace(
+                            reader,
+                            afterLogosPosition,
+                            pptrSize,
+                            candidatePptrCounts[c],
+                            out int width,
+                            out int height,
+                            out int activeColorSpace))
+                    {
+                        defaultScreenWidth = width;
+                        defaultScreenHeight = height;
+                        HasSerializedScreenResolution = true;
+                        m_ActiveColorSpace = activeColorSpace;
+                        HasSerializedColorSpace = true;
+                        return;
+                    }
                 }
 
-                int vrSplashFileId = reader.ReadInt32();
-                if (!IsValidFileId(vrSplashFileId))
-                {
-                    reader.Position = savedPosition;
-                    return;
-                }
-                reader.Position += pptrSize - 4;
-
-                int holoSplashFileId = reader.ReadInt32();
-                if (!IsValidFileId(holoSplashFileId))
-                {
-                    reader.Position = savedPosition;
-                    return;
-                }
-                reader.Position += pptrSize - 4;
-
-                int width = reader.ReadInt32();
-                int height = reader.ReadInt32();
-                int webWidth = reader.ReadInt32();
-                int webHeight = reader.ReadInt32();
-                int stereoRenderingPath = reader.ReadInt32();
-                int activeColorSpace = reader.ReadInt32();
-
-                if (width <= 0 || height <= 0 || webWidth < 0 || webHeight < 0
-                    || stereoRenderingPath is < 0 or > 2
-                    || activeColorSpace is not (0 or 1))
-                {
-                    reader.Position = savedPosition;
-                    return;
-                }
-
-                defaultScreenWidth = width;
-                defaultScreenHeight = height;
-                HasSerializedScreenResolution = true;
-                m_ActiveColorSpace = activeColorSpace;
-                HasSerializedColorSpace = true;
+                reader.Position = savedPosition;
             }
             catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)
             {
                 reader.Position = savedPosition;
             }
+        }
+
+        private bool TryReadBinaryDisplayAndColorSpace(
+            ObjectReader reader,
+            long afterLogosPosition,
+            int pptrSize,
+            int trailingPptrCount,
+            out int width,
+            out int height,
+            out int activeColorSpace)
+        {
+            width = 0;
+            height = 0;
+            activeColorSpace = -1;
+            reader.Position = afterLogosPosition;
+
+            long tailBytes = (long)pptrSize * trailingPptrCount + 24;
+            if (RemainingObjectBytes(reader) < tailBytes)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < trailingPptrCount; i++)
+            {
+                int fileId = reader.ReadInt32();
+                if (!IsValidFileId(fileId))
+                {
+                    return false;
+                }
+                long pathId = pptrSize >= 12 ? reader.ReadInt64() : reader.ReadInt32();
+                if (fileId > 0 && pathId == 0)
+                {
+                    return false;
+                }
+            }
+
+            width = reader.ReadInt32();
+            height = reader.ReadInt32();
+            int webWidth = reader.ReadInt32();
+            int webHeight = reader.ReadInt32();
+            int stereoRenderingPath = reader.ReadInt32();
+            activeColorSpace = reader.ReadInt32();
+
+            return width > 0 && height > 0
+                && webWidth >= 0 && webHeight >= 0
+                && stereoRenderingPath is >= 0 and <= 2
+                && activeColorSpace is 0 or 1;
         }
 
         private bool IsValidFileId(int fileId)
@@ -371,9 +406,14 @@ namespace AssetStudio
                 return true;
             }
 
+            if (raw is not IConvertible convertible)
+            {
+                return false;
+            }
+
             try
             {
-                value = Convert.ToInt64(raw, CultureInfo.InvariantCulture) != 0;
+                value = Convert.ToInt64(convertible, CultureInfo.InvariantCulture) != 0;
                 return true;
             }
             catch

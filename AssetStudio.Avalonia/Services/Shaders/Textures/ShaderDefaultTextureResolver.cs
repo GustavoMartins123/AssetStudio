@@ -120,7 +120,7 @@ internal static class ShaderDefaultTextureResolver
 
         if (value == null)
         {
-            if (pipelineProvider?.TryProvideDefaultTexture(name, dimension, DefaultPreviewAmbientLinear, reversedZ) is { } pipelineDefault)
+            if (pipelineProvider?.TryProvideDefaultTexture(name, dimension, DefaultPreviewAmbientLinear, reversedZ, linearColorSpace) is { } pipelineDefault)
             {
                 return pipelineDefault;
             }

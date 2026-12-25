@@ -1460,6 +1460,7 @@ internal sealed class Scene3DMaterialPreparer
         builder.AppendInt32(options.FogMode);
         builder.AppendInt32(options.ScenePipeline.HasValue ? (int)options.ScenePipeline.Value : -1);
         builder.AppendByte(options.Use2DRenderer.HasValue ? (options.Use2DRenderer.Value ? (byte)2 : (byte)1) : (byte)0);
+        builder.AppendByte(options.ProjectLinearColorSpace.HasValue ? (options.ProjectLinearColorSpace.Value ? (byte)2 : (byte)1) : (byte)0);
         builder.AppendInt32(options.AdditionalLightCount);
         builder.AppendInt32(options.ReflectionProbeCount);
         builder.AppendBool(options.HasHeightFogVolumes);

@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Frozen;
+using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -12,6 +14,91 @@ namespace AssetStudio.Avalonia.Services.Shaders.Textures;
 /// </summary>
 internal static class ShaderTextureDecoder
 {
+    private static readonly FrozenSet<string> KnownDataTextureSlots = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "_BumpMap", "_Bump", "_BumpSpecMap", "_DetailBumpMap",
+        "_NormalMap", "_Normal", "_DetailNormalMap", "_DetailNormal", "_SecondaryNormalMap", "_BentNormalMap", "_BentNormalMapOS",
+        "_ParallaxMap", "_Parallax", "_HeightMap", "_Height", "_DisplacementMap",
+        "_MaskMap", "_DetailMask", "_CoatMaskMap", "_CoatMask", "_ClearCoatMap", "_ClearCoatMask", "_ClearCoatSmoothnessMap",
+        "_MetallicGlossMap", "_MetallicMap", "_RoughnessMap", "_SmoothnessMap", "_GlossMap",
+        "_OcclusionMap", "_AO", "_AOMap", "_AmbientOcclusion", "_AmbientOcclusionMap",
+        "_ThicknessMap", "_SubsurfaceMaskMap", "_TransmissionMaskMap", "_AnisotropyMap", "_TangentMap", "_TangentMapOS",
+        "_SheenMaskMap", "_IridescenceMaskMap", "_IridescenceThicknessMap", "_OpacityMask", "_AlphaMask", "_ClipMask",
+        "_FlowMap", "_DistortionMap", "_NoiseMap", "_DissolveMap",
+        "_Lut", "_Lut2D", "_Lut3D", "_InternalLut", "_UserLut", "_DFG", "_BRDF", "_PreIntegratedFGD", "_BlueNoise", "_Dither",
+        "_CameraDepthTexture", "_DepthTexture", "_CameraDepthAttachment", "_CameraNormalsTexture",
+        "_MotionVectorTexture", "_CameraMotionVectorsTexture", "_ScreenSpaceOcclusionTexture",
+        "_RenderingLayersTexture", "_CameraRenderingLayersTexture",
+        "_DBufferTexture1", "_DBufferTexture2",
+        "_MainLightShadowmapTexture", "_AdditionalLightsShadowmapTexture", "_ShadowMapTexture",
+        "unity_LightmapInd", "unity_ShadowMask", "_DirLightmap", "_DirLightmapTexture", "_ShadowMask", "_ShadowMaskTexture",
+        "unity_DynamicLightmapInd", "unity_DynamicDirectionality", "unity_DynamicNormal",
+        "_Control", "_Control0", "_Control1", "_Control2", "_Control3", "_SplatAlpha",
+        "_DataTex", "_IdMap", "_SdfTex", "_SignedDistanceField"
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    internal static bool IsDataTextureSlot(string? propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName))
+        {
+            return false;
+        }
+
+        if (KnownDataTextureSlots.Contains(propertyName))
+        {
+            return true;
+        }
+
+        if (propertyName.Length >= 6 && propertyName[^1] is >= '0' and <= '7')
+        {
+            ReadOnlySpan<char> prefix = propertyName.AsSpan(0, propertyName.Length - 1);
+            if (prefix.Equals("_Normal", StringComparison.OrdinalIgnoreCase)
+                || prefix.Equals("_Mask", StringComparison.OrdinalIgnoreCase)
+                || prefix.Equals("_Control", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return propertyName.EndsWith("NormalMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("BumpMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("HeightMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("ParallaxMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("DisplacementMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("MaskMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("MetallicGlossMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("MetallicMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("RoughnessMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("SmoothnessMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("OcclusionMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("DetailMask", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("ThicknessMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("AnisotropyMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("TangentMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("FlowMap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("DepthTexture", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("ShadowMask", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("LightmapInd", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("DirLightmap", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("Lut", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("Lut2D", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("Lut3D", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("_Lut", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsSrgbAuthoredTexture(Texture asset) => asset switch
+    {
+        Cubemap cubemap => cubemap.Image?.m_ColorSpace == 1,
+        Texture2D texture2D => texture2D.m_ColorSpace == 1,
+        Texture2DArray array => array.m_GraphicsFormat != 0
+            ? Texture2DArray.IsSrgbGraphicsFormat(array.m_GraphicsFormat)
+            : array.m_ColorSpace == 1,
+        Texture3D volume => volume.m_GraphicsFormat != 0
+            ? Texture2DArray.IsSrgbGraphicsFormat(volume.m_GraphicsFormat)
+            : volume.m_ColorSpace == 1,
+        _ => false
+    };
+
     internal static ShaderPreviewTexture ReadTexture(
         Texture asset,
         ShaderPreviewTextureDimension dimension,
@@ -38,7 +125,7 @@ internal static class ShaderTextureDecoder
             return false;
         }
 
-        int colorSpace;
+        bool isSrgbAuthored;
         TextureFormat unityFormat;
         bool isSwitch;
         bool is2DOrCube;
@@ -51,19 +138,25 @@ internal static class ShaderTextureDecoder
                 {
                     return false;
                 }
-                colorSpace = img.m_ColorSpace;
+                isSrgbAuthored = img.m_ColorSpace == 1;
                 unityFormat = img.m_TextureFormat;
                 isSwitch = img.platform == BuildTarget.Switch;
                 is2DOrCube = true;
                 break;
             case Texture2D texture2D:
-                colorSpace = texture2D.m_ColorSpace;
+                isSrgbAuthored = texture2D.m_ColorSpace == 1;
                 unityFormat = texture2D.m_TextureFormat;
                 isSwitch = texture2D.platform == BuildTarget.Switch;
                 is2DOrCube = true;
                 break;
             case Texture2DArray array:
-                colorSpace = array.m_ColorSpace;
+                isSrgbAuthored = array.m_GraphicsFormat != 0
+                    ? Texture2DArray.IsSrgbGraphicsFormat(array.m_GraphicsFormat)
+                    : array.m_ColorSpace == 1;
+                if (array.m_GraphicsFormat != 0 && Texture2DArray.IsSignedGraphicsFormat(array.m_GraphicsFormat))
+                {
+                    return false;
+                }
                 unityFormat = array.m_TextureFormat;
                 if (unityFormat == default && array.m_Format != 0 &&
                     Texture2DArray.TryMapGraphicsFormatToTextureFormat(array.m_Format, out var mappedArrayFormat))
@@ -74,7 +167,13 @@ internal static class ShaderTextureDecoder
                 is2DOrCube = false;
                 break;
             case Texture3D volume:
-                colorSpace = volume.m_ColorSpace;
+                isSrgbAuthored = volume.m_GraphicsFormat != 0
+                    ? Texture2DArray.IsSrgbGraphicsFormat(volume.m_GraphicsFormat)
+                    : volume.m_ColorSpace == 1;
+                if (volume.m_GraphicsFormat != 0 && Texture2DArray.IsSignedGraphicsFormat(volume.m_GraphicsFormat))
+                {
+                    return false;
+                }
                 unityFormat = volume.m_TextureFormat;
                 if (unityFormat == default && volume.m_Format != 0)
                 {
@@ -94,7 +193,7 @@ internal static class ShaderTextureDecoder
                 return false;
         }
 
-        if (colorSpace != 1)
+        if (!isSrgbAuthored)
         {
             return false;
         }
@@ -189,8 +288,7 @@ internal static class ShaderTextureDecoder
             }
         }
 
-        if (dimension == ShaderPreviewTextureDimension.Texture2D
-            && ShaderTextureFallbackDecoder.TryReadHighPrecisionFallback(texture, mips, filterMode, wrapU, wrapV, wrapW, aniso, mipBias, assetCacheKey, out var highPrecision))
+        if (ShaderTextureFallbackDecoder.TryReadHighPrecisionFallback(texture, mips, faces, dimension, filterMode, wrapU, wrapV, wrapW, aniso, mipBias, assetCacheKey, out var highPrecision))
         {
             return highPrecision;
         }
@@ -198,7 +296,7 @@ internal static class ShaderTextureDecoder
             texture, width, height, faces, dimension, filterMode, wrapU, wrapV, wrapW, aniso, mipBias, linearColorSpace, assetCacheKey);
     }
 
-    private static (int FilterMode, int WrapU, int WrapV, int WrapW, int Aniso, float MipBias) ClampTextureSettings(GLTextureSettings? settings)
+    internal static (int FilterMode, int WrapU, int WrapV, int WrapW, int Aniso, float MipBias) ClampTextureSettings(GLTextureSettings? settings)
     {
         if (settings == null)
         {
@@ -336,8 +434,13 @@ internal static class ShaderTextureDecoder
 
         var (filterMode, wrapU, wrapV, wrapW, aniso, mipBias) = ClampTextureSettings(array.m_TextureSettings);
         bool isSwitch = array.platform == BuildTarget.Switch;
+        bool isSrgbAuthored = IsSrgbAuthoredTexture(array);
+        bool isSignedBc6h = unityFormat == TextureFormat.BC6H && array.m_GraphicsFormat == 107;
+        bool isSignedSnorm8 = array.m_GraphicsFormat != 0 && ShaderTextureFallbackDecoder.IsSignedSnorm8GraphicsFormat(array.m_GraphicsFormat);
 
         if (!isSwitch
+            && !isSignedBc6h
+            && !isSignedSnorm8
             && unityFormat is not (TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched
                 or TextureFormat.ETC_RGB4Crunched or TextureFormat.ETC2_RGBA8Crunched)
             && TryMapDirectTextureFormat(unityFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out _, allowDirectMobileCompressed))
@@ -382,7 +485,7 @@ internal static class ShaderTextureDecoder
 
             if (uploadBytes != null)
             {
-                bool srgb = linearColorSpace && array.m_ColorSpace == 1 && IsSrgbCapableDirectFormat(format);
+                bool srgb = linearColorSpace && isSrgbAuthored && IsSrgbCapableDirectFormat(format);
                 return new ShaderPreviewTexture(width, height, effectiveMips, format, bytesPerBlock, blockCompressed, uploadBytes,
                     filterMode, wrapU, aniso, mipBias, ArraySize: slices, Dimension: ShaderPreviewTextureDimension.Texture2DArray, Srgb: srgb,
                     WrapV: wrapV, WrapW: wrapW)
@@ -390,6 +493,13 @@ internal static class ShaderTextureDecoder
                     AssetCacheKey = assetCacheKey
                 };
             }
+        }
+
+        if (ShaderTextureFallbackDecoder.TryReadHighPrecisionTexture2DArray(
+                array, dataReader!, unityFormat, width, height, slices, mips,
+                filterMode, wrapU, wrapV, wrapW, aniso, mipBias, assetCacheKey, out var highPrecisionArray))
+        {
+            return highPrecisionArray;
         }
 
         // Fallback CPU decode per slice and mip via Texture2DConverter -> tightly packed RGBA8 Texture2DArray.
@@ -442,7 +552,7 @@ internal static class ShaderTextureDecoder
         }
 
         Texture2DConverter.SwizzleRgbaBgra(decoded, decoded);
-        bool decodedSrgb = linearColorSpace && array.m_ColorSpace == 1 && !ShaderTextureFallbackDecoder.IsLinearOnlyTextureFormat(unityFormat);
+        bool decodedSrgb = linearColorSpace && isSrgbAuthored && !ShaderTextureFallbackDecoder.IsLinearOnlyTextureFormat(unityFormat);
         return new ShaderPreviewTexture(width, height, MipCount: mips, PreviewTextureFormat.Rgba8Unorm, BytesPerBlock: 4,
             BlockCompressed: false, decoded, filterMode, wrapU, aniso, mipBias,
             ArraySize: slices, Dimension: ShaderPreviewTextureDimension.Texture2DArray, Srgb: decodedSrgb,
@@ -500,8 +610,13 @@ internal static class ShaderTextureDecoder
 
         var (filterMode, wrapU, wrapV, wrapW, aniso, mipBias) = ClampTextureSettings(volume.m_TextureSettings);
         bool isSwitch = volume.platform == BuildTarget.Switch;
+        bool isSrgbAuthored = IsSrgbAuthoredTexture(volume);
+        bool isSignedBc6h = unityFormat == TextureFormat.BC6H && volume.m_GraphicsFormat == 107;
+        bool isSignedSnorm8 = volume.m_GraphicsFormat != 0 && ShaderTextureFallbackDecoder.IsSignedSnorm8GraphicsFormat(volume.m_GraphicsFormat);
 
         if (!isSwitch
+            && !isSignedBc6h
+            && !isSignedSnorm8
             && unityFormat is not (TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched
                 or TextureFormat.ETC_RGB4Crunched or TextureFormat.ETC2_RGBA8Crunched)
             && TryMapDirectTextureFormat(unityFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out _)
@@ -546,7 +661,7 @@ internal static class ShaderTextureDecoder
 
             if (uploadBytes != null)
             {
-                bool srgb = linearColorSpace && volume.m_ColorSpace == 1 && IsSrgbCapableDirectFormat(format);
+                bool srgb = linearColorSpace && isSrgbAuthored && IsSrgbCapableDirectFormat(format);
                 return new ShaderPreviewTexture(width, height, effectiveMips, format, bytesPerBlock, blockCompressed, uploadBytes,
                     filterMode, wrapU, aniso, mipBias, ArraySize: 1, VolumeDepth: depth,
                     Dimension: ShaderPreviewTextureDimension.Texture3D, Srgb: srgb, WrapV: wrapV, WrapW: wrapW)
@@ -556,63 +671,18 @@ internal static class ShaderTextureDecoder
             }
         }
 
-        // Fallback CPU decode per depth slice (mip 0) via Texture2DConverter -> tightly packed RGBA8 Texture3D.
-        long sliceRgbaBytesLong = (long)width * height * 4;
-        long totalRgbaBytesLong = sliceRgbaBytesLong * depth;
-        if (sliceRgbaBytesLong <= 0 || totalRgbaBytesLong > Array.MaxLength)
+        if (ShaderTextureFallbackDecoder.TryReadHighPrecisionTexture3D(
+                volume, dataReader!, unityFormat, width, height, depth, mips,
+                filterMode, wrapU, wrapV, wrapW, aniso, mipBias, assetCacheKey, out var highPrecision3D))
         {
-            throw new InvalidDataException($"Decoded Texture3D '{volume.m_Name}' exceeds the maximum managed buffer length.");
+            return highPrecision3D;
         }
 
-        byte[] raw = dataReader.GetData();
-        int mip0SliceBytes = TextureGLPreviewControl.GetMip0Size(unityFormat, width, height);
-        if (unityFormat is TextureFormat.PVRTC_RGB2 or TextureFormat.PVRTC_RGBA2 or TextureFormat.PVRTC_RGB4 or TextureFormat.PVRTC_RGBA4
-            && mip0SliceBytes > 0 && mip0SliceBytes < 32)
-        {
-            mip0SliceBytes = 32;
-        }
-        long requiredMip0Bytes = (long)mip0SliceBytes * depth;
-        if (mip0SliceBytes <= 0 || raw.Length < requiredMip0Bytes)
-        {
-            throw new InvalidDataException($"Invalid {depth}-slice Texture3D layout on '{volume.m_Name}' ({unityFormat}).");
-        }
-
-        int sliceRgbaBytes = (int)sliceRgbaBytesLong;
-        var decoded = new byte[(int)totalRgbaBytesLong];
-        var sliceBytes = new byte[mip0SliceBytes];
-
-        for (int slice = 0; slice < depth; slice++)
-        {
-            Buffer.BlockCopy(raw, slice * mip0SliceBytes, sliceBytes, 0, mip0SliceBytes);
-            var sliceTex = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));
-            sliceTex.m_Name = volume.m_Name;
-            sliceTex.m_Width = width;
-            sliceTex.m_Height = height;
-            sliceTex.m_TextureFormat = unityFormat;
-            sliceTex.version = volume.version ?? [2022, 3, 0];
-            sliceTex.platform = volume.platform;
-            sliceTex.image_data = new ResourceReader(sliceBytes);
-
-            var converter = new Texture2DConverter(sliceTex);
-            if (!converter.CanDecode())
-            {
-                throw new NotSupportedException($"Unsupported preview Texture3D format {unityFormat} on '{volume.m_Name}'.");
-            }
-            if (!ShaderTextureFallbackDecoder.TryDecodeTexture2D(converter, decoded.AsSpan(slice * sliceRgbaBytes, sliceRgbaBytes), unityFormat, volume.m_Name))
-            {
-                throw new InvalidDataException($"Failed to decode slice {slice} of {unityFormat} Texture3D '{volume.m_Name}'.");
-            }
-        }
-
-        Texture2DConverter.SwizzleRgbaBgra(decoded, decoded);
-        bool decodedSrgb = linearColorSpace && volume.m_ColorSpace == 1 && !ShaderTextureFallbackDecoder.IsLinearOnlyTextureFormat(unityFormat);
-        return new ShaderPreviewTexture(width, height, MipCount: 1, PreviewTextureFormat.Rgba8Unorm, BytesPerBlock: 4,
-            BlockCompressed: false, decoded, filterMode, wrapU, aniso, mipBias,
-            ArraySize: 1, VolumeDepth: depth, Dimension: ShaderPreviewTextureDimension.Texture3D, Srgb: decodedSrgb,
-            WrapV: wrapV, WrapW: wrapW)
-        {
-            AssetCacheKey = assetCacheKey
-        };
+        ShaderTextureFallbackDecoder.TryReadHighPrecisionTexture3DMipChainToRgba8(
+            volume, dataReader!, unityFormat, width, height, depth, mips,
+            filterMode, wrapU, wrapV, wrapW, aniso, mipBias, linearColorSpace, isSrgbAuthored, assetCacheKey,
+            out var decoded3D);
+        return decoded3D;
     }
 
     private static bool IsSrgbCapableDirectFormat(PreviewTextureFormat format) => format is

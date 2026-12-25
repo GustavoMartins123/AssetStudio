@@ -285,7 +285,7 @@ internal sealed unsafe class OpenGlTextureUploader(
                 else if (needsCpuDecode && hasData)
                 {
                     int sliceBytes = CompressedSliceBytes(desc.Format, w, h);
-                    int dstSliceBytes = checked(w * h * 4);
+                    int dstSliceBytes = checked(w * h * GetCpuDecodedBytesPerPixel(desc.Format));
                     int totalDecodedBytes = checked(dstSliceBytes * d);
                     byte[] decoded = BigArrayPool<byte>.Shared.Rent(totalDecodedBytes);
                     try
@@ -331,7 +331,7 @@ internal sealed unsafe class OpenGlTextureUploader(
         }
         else if (needsCpuDecode && !data.IsEmpty)
         {
-            int decodedBytes = checked(w * h * 4);
+            int decodedBytes = checked(w * h * GetCpuDecodedBytesPerPixel(format));
             byte[] decoded = BigArrayPool<byte>.Shared.Rent(decodedBytes);
             try
             {
@@ -373,7 +373,7 @@ internal sealed unsafe class OpenGlTextureUploader(
         }
         else if (needsCpuDecode)
         {
-            int decodedBytes = checked(w * h * 4);
+            int decodedBytes = checked(w * h * GetCpuDecodedBytesPerPixel(format));
             byte[] decoded = BigArrayPool<byte>.Shared.Rent(decodedBytes);
             try
             {
@@ -417,9 +417,38 @@ internal sealed unsafe class OpenGlTextureUploader(
     private static int CompressedSliceBytes(PreviewTextureFormat format, int w, int h) =>
         PreviewTextureFormatInfo.ComputeCompressedSliceBytes(format, w, h);
 
+    private static int GetCpuDecodedBytesPerPixel(PreviewTextureFormat format) => format switch
+    {
+        PreviewTextureFormat.Bc6hUf16 => 8,
+        PreviewTextureFormat.EacR11Unorm or PreviewTextureFormat.EacR11Snorm => 2,
+        _ => 4
+    };
+
     private static void DecodeCompressedBlockSlice(PreviewTextureFormat format, ReadOnlySpan<byte> compressed,
-        int width, int height, Span<byte> bgraOut) =>
-        PreviewTextureFormatInfo.DecodeCompressedSliceToBgra8(format, compressed, width, height, bgraOut);
+        int width, int height, Span<byte> destination)
+    {
+        switch (format)
+        {
+            case PreviewTextureFormat.Bc6hUf16:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeBc6hToRgba16Float(compressed, width, height, destination, isSigned: false);
+                break;
+            case PreviewTextureFormat.EacR11Unorm:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacR11ToR16Unorm(compressed, width, height, destination);
+                break;
+            case PreviewTextureFormat.EacR11Snorm:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacR11SnormToR16Float(compressed, width, height, destination);
+                break;
+            case PreviewTextureFormat.EacRg11Unorm:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacRg11ToRg16Float(compressed, width, height, destination);
+                break;
+            case PreviewTextureFormat.EacRg11Snorm:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacRg11SnormToRg16Float(compressed, width, height, destination);
+                break;
+            default:
+                PreviewTextureFormatInfo.DecodeCompressedSliceToBgra8(format, compressed, width, height, destination);
+                break;
+        }
+    }
 
     public void GenerateTextureMips(GpuTextureHandle texture)
     {
@@ -574,8 +603,14 @@ internal sealed unsafe class OpenGlTextureUploader(
             && (PreviewTextureFormatInfo.IsEtc2OrEac(format) || PreviewTextureFormatInfo.IsAstcLdr(format)))
         {
             needsCpuDecode = true;
-            bool useSrgb = srgb && !PreviewTextureFormatInfo.IsEac(format);
-            return new(useSrgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            return format switch
+            {
+                PreviewTextureFormat.EacR11Unorm => new(GlDispatchTable.GL_R16, GlDispatchTable.GL_RED, GlDispatchTable.GL_UNSIGNED_SHORT, false),
+                PreviewTextureFormat.EacR11Snorm => new(GlDispatchTable.GL_R16F, GlDispatchTable.GL_RED, GlDispatchTable.GL_HALF_FLOAT, false),
+                PreviewTextureFormat.EacRg11Unorm => new(GlDispatchTable.GL_RG16F, GlDispatchTable.GL_RG, GlDispatchTable.GL_HALF_FLOAT, false),
+                PreviewTextureFormat.EacRg11Snorm => new(GlDispatchTable.GL_RG16F, GlDispatchTable.GL_RG, GlDispatchTable.GL_HALF_FLOAT, false),
+                _ => new(srgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false)
+            };
         }
         switch (format)
         {
@@ -636,7 +671,7 @@ internal sealed unsafe class OpenGlTextureUploader(
             case PreviewTextureFormat.Bc6hUf16:
                 if (_caps.SupportsBptc) return new(GlDispatchTable.GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, 0, 0, true);
                 needsCpuDecode = true;
-                return new(GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+                return new(GlDispatchTable.GL_RGBA16F, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_HALF_FLOAT, false);
             case PreviewTextureFormat.Bc7Unorm:
                 if (_caps.SupportsBptc) return new(srgb ? GlDispatchTable.GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM : GlDispatchTable.GL_COMPRESSED_RGBA_BPTC_UNORM, 0, 0, true);
                 needsCpuDecode = true;
@@ -656,19 +691,19 @@ internal sealed unsafe class OpenGlTextureUploader(
             case PreviewTextureFormat.EacR11Unorm:
                 if (_caps.SupportsEtc2) return new(GlDispatchTable.GL_COMPRESSED_R11_EAC, 0, 0, true);
                 needsCpuDecode = true;
-                return new(GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+                return new(GlDispatchTable.GL_R16, GlDispatchTable.GL_RED, GlDispatchTable.GL_UNSIGNED_SHORT, false);
             case PreviewTextureFormat.EacR11Snorm:
                 if (_caps.SupportsEtc2) return new(GlDispatchTable.GL_COMPRESSED_SIGNED_R11_EAC, 0, 0, true);
                 needsCpuDecode = true;
-                return new(GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+                return new(GlDispatchTable.GL_R16F, GlDispatchTable.GL_RED, GlDispatchTable.GL_HALF_FLOAT, false);
             case PreviewTextureFormat.EacRg11Unorm:
                 if (_caps.SupportsEtc2) return new(GlDispatchTable.GL_COMPRESSED_RG11_EAC, 0, 0, true);
                 needsCpuDecode = true;
-                return new(GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+                return new(GlDispatchTable.GL_RG16F, GlDispatchTable.GL_RG, GlDispatchTable.GL_HALF_FLOAT, false);
             case PreviewTextureFormat.EacRg11Snorm:
                 if (_caps.SupportsEtc2) return new(GlDispatchTable.GL_COMPRESSED_SIGNED_RG11_EAC, 0, 0, true);
                 needsCpuDecode = true;
-                return new(GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+                return new(GlDispatchTable.GL_RG16F, GlDispatchTable.GL_RG, GlDispatchTable.GL_HALF_FLOAT, false);
             case PreviewTextureFormat.Astc4x4Unorm:
                 if (_caps.SupportsAstcLdr) return new(srgb ? GlDispatchTable.GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR : GlDispatchTable.GL_COMPRESSED_RGBA_ASTC_4x4_KHR, 0, 0, true);
                 needsCpuDecode = true;

@@ -10,6 +10,11 @@ internal enum CpuUploadTransform
 {
     None,
     DecodeBcToBgra8,
+    DecodeBc6hToRgba16Float,
+    DecodeEacR11ToR16Unorm,
+    DecodeEacR11SnormToR16Float,
+    DecodeEacRg11ToRg16Float,
+    DecodeEacRg11SnormToRg16Float,
     ExpandB5G6R5,
     ExpandB4G4R4A4
 }
@@ -33,8 +38,14 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         if (dimension == ShaderPreviewTextureDimension.Texture3D
             && (PreviewTextureFormatInfo.IsEtc2OrEac(format) || PreviewTextureFormatInfo.IsAstcLdr(format)))
         {
-            bool useSrgb = srgb && !PreviewTextureFormatInfo.IsEac(format);
-            return new(useSrgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8);
+            return format switch
+            {
+                PreviewTextureFormat.EacR11Unorm => new(VK_FORMAT_R16_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacR11ToR16Unorm),
+                PreviewTextureFormat.EacR11Snorm => new(VK_FORMAT_R16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacR11SnormToR16Float),
+                PreviewTextureFormat.EacRg11Unorm => new(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacRg11ToRg16Float),
+                PreviewTextureFormat.EacRg11Snorm => new(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacRg11SnormToRg16Float),
+                _ => new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8)
+            };
         }
 
         return format switch
@@ -85,7 +96,7 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
             : new(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
         PreviewTextureFormat.Bc6hUf16 => caps.SupportsTextureCompressionBc
             ? new(VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
-            : new(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+            : new(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBc6hToRgba16Float),
         PreviewTextureFormat.Bc7Unorm => caps.SupportsTextureCompressionBc
             ? new(srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
             : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
@@ -100,16 +111,16 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
             : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
         PreviewTextureFormat.EacR11Unorm => caps.SupportsTextureCompressionEtc2
             ? new(VK_FORMAT_EAC_R11_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
-            : new(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+            : new(VK_FORMAT_R16_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacR11ToR16Unorm),
         PreviewTextureFormat.EacR11Snorm => caps.SupportsTextureCompressionEtc2
             ? new(VK_FORMAT_EAC_R11_SNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
-            : new(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+            : new(VK_FORMAT_R16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacR11SnormToR16Float),
         PreviewTextureFormat.EacRg11Unorm => caps.SupportsTextureCompressionEtc2
             ? new(VK_FORMAT_EAC_R11G11_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
-            : new(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+            : new(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacRg11ToRg16Float),
         PreviewTextureFormat.EacRg11Snorm => caps.SupportsTextureCompressionEtc2
             ? new(VK_FORMAT_EAC_R11G11_SNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
-            : new(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+            : new(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeEacRg11SnormToRg16Float),
         PreviewTextureFormat.Astc4x4Unorm => caps.SupportsTextureCompressionAstcLdr
             ? new(srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
             : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
@@ -231,11 +242,18 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         }
     }
 
+    private static int GetPreparedBytesPerPixel(CpuUploadTransform transform) => transform switch
+    {
+        CpuUploadTransform.DecodeBc6hToRgba16Float => 8,
+        CpuUploadTransform.DecodeEacR11ToR16Unorm or CpuUploadTransform.DecodeEacR11SnormToR16Float => 2,
+        _ => 4
+    };
+
     internal static int GetPreparedByteCount2D(ResolvedVkFormat resolved, ReadOnlySpan<byte> src, int w, int h) =>
-        resolved.UploadTransform == CpuUploadTransform.None ? src.Length : checked(w * h * 4);
+        resolved.UploadTransform == CpuUploadTransform.None ? src.Length : checked(w * h * GetPreparedBytesPerPixel(resolved.UploadTransform));
 
     internal static int GetPreparedByteCount3D(ResolvedVkFormat resolved, ReadOnlySpan<byte> src, int w, int h, int d) =>
-        resolved.UploadTransform == CpuUploadTransform.None ? src.Length : checked(w * h * d * 4);
+        resolved.UploadTransform == CpuUploadTransform.None ? src.Length : checked(w * h * d * GetPreparedBytesPerPixel(resolved.UploadTransform));
 
     internal static void PrepareUploadBytes2DInto(
         PreviewTextureFormat format,
@@ -252,6 +270,21 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
                 break;
             case CpuUploadTransform.DecodeBcToBgra8:
                 DecodeCompressedBlockSlice(format, src, w, h, destination[..checked(w * h * 4)]);
+                break;
+            case CpuUploadTransform.DecodeBc6hToRgba16Float:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeBc6hToRgba16Float(src, w, h, destination[..checked(w * h * 8)], isSigned: false);
+                break;
+            case CpuUploadTransform.DecodeEacR11ToR16Unorm:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacR11ToR16Unorm(src, w, h, destination[..checked(w * h * 2)]);
+                break;
+            case CpuUploadTransform.DecodeEacR11SnormToR16Float:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacR11SnormToR16Float(src, w, h, destination[..checked(w * h * 2)]);
+                break;
+            case CpuUploadTransform.DecodeEacRg11ToRg16Float:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacRg11ToRg16Float(src, w, h, destination[..checked(w * h * 4)]);
+                break;
+            case CpuUploadTransform.DecodeEacRg11SnormToRg16Float:
+                Shaders.Textures.ShaderTextureFallbackDecoder.DecodeEacRg11SnormToRg16Float(src, w, h, destination[..checked(w * h * 4)]);
                 break;
             case CpuUploadTransform.ExpandB5G6R5:
             {
@@ -309,13 +342,18 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
             src.CopyTo(destination);
             return;
         }
-        if (resolved.UploadTransform == CpuUploadTransform.DecodeBcToBgra8)
+        if (resolved.UploadTransform is CpuUploadTransform.DecodeBcToBgra8
+            or CpuUploadTransform.DecodeBc6hToRgba16Float
+            or CpuUploadTransform.DecodeEacR11ToR16Unorm
+            or CpuUploadTransform.DecodeEacR11SnormToR16Float
+            or CpuUploadTransform.DecodeEacRg11ToRg16Float
+            or CpuUploadTransform.DecodeEacRg11SnormToRg16Float)
         {
             int sliceBytes = CompressedSliceBytes(format, w, h);
-            int dstSliceBytes = checked(w * h * 4);
+            int dstSliceBytes = checked(w * h * GetPreparedBytesPerPixel(resolved.UploadTransform));
             for (int z = 0; z < d; z++)
             {
-                DecodeCompressedBlockSlice(format, src.Slice(z * sliceBytes, sliceBytes), w, h,
+                PrepareUploadBytes2DInto(format, resolved, src.Slice(z * sliceBytes, sliceBytes), w, h,
                     destination.Slice(z * dstSliceBytes, dstSliceBytes));
             }
             return;
@@ -381,9 +419,14 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
             case CpuUploadTransform.None:
                 return src.ToArray();
             case CpuUploadTransform.DecodeBcToBgra8:
+            case CpuUploadTransform.DecodeBc6hToRgba16Float:
+            case CpuUploadTransform.DecodeEacR11ToR16Unorm:
+            case CpuUploadTransform.DecodeEacR11SnormToR16Float:
+            case CpuUploadTransform.DecodeEacRg11ToRg16Float:
+            case CpuUploadTransform.DecodeEacRg11SnormToRg16Float:
             {
-                var decoded = new byte[checked(w * h * 4)];
-                DecodeCompressedBlockSlice(format, src, w, h, decoded);
+                var decoded = new byte[checked(w * h * GetPreparedBytesPerPixel(resolved.UploadTransform))];
+                PrepareUploadBytes2DInto(format, resolved, src, w, h, decoded);
                 return decoded;
             }
             case CpuUploadTransform.ExpandB5G6R5:
@@ -425,14 +468,20 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         {
             return src.ToArray();
         }
-        if (resolved.UploadTransform == CpuUploadTransform.DecodeBcToBgra8)
+        if (resolved.UploadTransform is CpuUploadTransform.DecodeBcToBgra8
+            or CpuUploadTransform.DecodeBc6hToRgba16Float
+            or CpuUploadTransform.DecodeEacR11ToR16Unorm
+            or CpuUploadTransform.DecodeEacR11SnormToR16Float
+            or CpuUploadTransform.DecodeEacRg11ToRg16Float
+            or CpuUploadTransform.DecodeEacRg11SnormToRg16Float)
         {
             int sliceBytes = CompressedSliceBytes(format, w, h);
-            var decoded = new byte[checked(w * h * d * 4)];
+            int dstSliceBytes = checked(w * h * GetPreparedBytesPerPixel(resolved.UploadTransform));
+            var decoded = new byte[checked(dstSliceBytes * d)];
             for (int z = 0; z < d; z++)
             {
-                DecodeCompressedBlockSlice(format, src.Slice(z * sliceBytes, sliceBytes), w, h,
-                    decoded.AsSpan(z * w * h * 4, w * h * 4));
+                PrepareUploadBytes2DInto(format, resolved, src.Slice(z * sliceBytes, sliceBytes), w, h,
+                    decoded.AsSpan(z * dstSliceBytes, dstSliceBytes));
             }
             return decoded;
         }

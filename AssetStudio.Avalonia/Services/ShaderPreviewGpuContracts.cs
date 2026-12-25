@@ -371,6 +371,15 @@ internal enum PreviewTextureFormat
 
 internal static class PreviewTextureFormatInfo
 {
+    internal static bool IsUncompressedHighPrecisionFormat(PreviewTextureFormat format) =>
+        format is PreviewTextureFormat.Rgba32Float
+            or PreviewTextureFormat.R32Float
+            or PreviewTextureFormat.Rgba16Float
+            or PreviewTextureFormat.Rg16Float
+            or PreviewTextureFormat.R16Float
+            or PreviewTextureFormat.R16Unorm
+            or PreviewTextureFormat.R11G11B10Float;
+
     internal static int GetBytesPerBlock(PreviewTextureFormat format) => format switch
     {
         PreviewTextureFormat.Rgba32Float => 16,

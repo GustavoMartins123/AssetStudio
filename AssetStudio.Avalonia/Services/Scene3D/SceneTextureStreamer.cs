@@ -54,7 +54,8 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         Action<int>? onTextureFullResCompleted = null,
         Action<int>? onTextureTerminalFailed = null,
         Func<bool>? shouldReprioritize = null,
-        Action<int>? onTextureFullResDeferred = null)
+        Action<int>? onTextureFullResDeferred = null,
+        Action<IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)>>? onHighPrecisionTextureBatch = null)
     {
         if (snapshot == null || snapshot.UniqueTextures.Count == 0 || !_host.IsViewportAvailable)
         {
@@ -65,6 +66,10 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         var (baseMapTextureIndices, maskTextureIndices, prioritizedTextures, signalsByTextureIndex) =
             BuildPrioritizedTextureList(snapshot, textureIndexFilter, residencySignalSelector);
         var pendingBatch = new List<PendingTextureBatchItem>(24);
+        var pendingHighPrecisionBatch = (onHighPrecisionTextureBatch != null
+            || (onTextureBatch == null && onTextureBatchWithKind == null && _host.SupportsHighPrecisionTextureBatch))
+            ? new List<(int TextureIndex, ShaderPreviewTexture Texture)>(8)
+            : null;
         var coldMissesByDiskPath = new Dictionary<string, List<ColdTextureRequest>>(StringComparer.OrdinalIgnoreCase);
         var coldMissDiskOrder = new List<string>(32);
         var coldMissesNoDisk = new List<ColdTextureRequest>();
@@ -101,8 +106,35 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
             }
         }
 
+        void FlushHighPrecisionBatch()
+        {
+            if (pendingHighPrecisionBatch is not { Count: > 0 })
+            {
+                return;
+            }
+            var hpCopy = pendingHighPrecisionBatch.ToArray();
+            pendingHighPrecisionBatch.Clear();
+            if (onHighPrecisionTextureBatch != null)
+            {
+                onHighPrecisionTextureBatch(hpCopy);
+            }
+            else if (_host.SupportsHighPrecisionTextureBatch)
+            {
+                _host.ApplyScene3DHighPrecisionTextureBatch(snapshot, hpCopy, forceGlUpload);
+            }
+            for (int i = 0; i < hpCopy.Length; i++)
+            {
+                onTextureCompleted?.Invoke(hpCopy[i].TextureIndex);
+                onTextureFullResCompleted?.Invoke(hpCopy[i].TextureIndex);
+            }
+        }
+
         void FlushBatch(bool force, bool allowDuringReprioritize = false)
         {
+            if (pendingHighPrecisionBatch is { Count: > 0 } && (force || pendingHighPrecisionBatch.Count >= 16))
+            {
+                FlushHighPrecisionBatch();
+            }
             if (pendingBatch.Count == 0 || (!force && pendingBatch.Count < 16))
             {
                 return;
@@ -151,7 +183,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
 
         ProcessWarmAndInMemoryTexturesPass(
             snapshot, prioritizedTextures, baseMapTextureIndices, maskTextureIndices,
-            ShouldStopLoop, cancellationToken, pendingBatch, coldMissesByDiskPath, coldMissDiskOrder, coldMissesNoDisk,
+            ShouldStopLoop, cancellationToken, pendingBatch, pendingHighPrecisionBatch, coldMissesByDiskPath, coldMissDiskOrder, coldMissesNoDisk,
             f => FlushBatch(f), ref loadedTexCount, onTextureTerminalFailed);
         if (ShouldStopLoop())
         {
@@ -166,7 +198,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
 
         PrioritizeDiskBundles(coldMissDiskOrder, coldMissesByDiskPath, signalsByTextureIndex);
         StreamColdBundleTexturesPass(
-            snapshot, coldMissDiskOrder, coldMissesByDiskPath, ShouldStopLoop, cancellationToken, pendingBatch, f => FlushBatch(f), ref loadedTexCount,
+            snapshot, coldMissDiskOrder, coldMissesByDiskPath, ShouldStopLoop, cancellationToken, pendingBatch, pendingHighPrecisionBatch, f => FlushBatch(f), ref loadedTexCount,
             pendingFullResUpgrades, pendingFullResUpgradeIndices, fullResUpgradeFilter, onTextureTerminalFailed);
         if (ShouldStopLoop())
         {
@@ -178,7 +210,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         }
 
         ProcessNonDiskTexturesPass(
-            snapshot, coldMissesNoDisk, ShouldStopLoop, cancellationToken, pendingBatch, f => FlushBatch(f), ref loadedTexCount,
+            snapshot, coldMissesNoDisk, ShouldStopLoop, cancellationToken, pendingBatch, pendingHighPrecisionBatch, f => FlushBatch(f), ref loadedTexCount,
             pendingFullResUpgrades, pendingFullResUpgradeIndices, fullResUpgradeFilter, onTextureTerminalFailed);
 
         FlushBatch(
@@ -188,8 +220,13 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         if (pendingFullResUpgrades is { Count: > 0 } && !ShouldStopLoop())
         {
             StreamProgressiveFullResolutionUpgradesPass(
-                pendingFullResUpgrades, signalsByTextureIndex, ShouldStopLoop, cancellationToken, pendingBatch, f => FlushBatch(f), onTextureTerminalFailed);
+                pendingFullResUpgrades, signalsByTextureIndex, ShouldStopLoop, cancellationToken, pendingBatch, pendingHighPrecisionBatch, f => FlushBatch(f), onTextureTerminalFailed);
             FlushBatch(force: true, allowDuringReprioritize: shouldReprioritize != null && shouldReprioritize() && !shouldCancel());
+        }
+
+        if (!shouldCancel())
+        {
+            FlushHighPrecisionBatch();
         }
 
         if (_host.AssetsManager.LazyLoading && !ShouldStopLoop())
@@ -370,6 +407,11 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         }
     }
 
+    internal static bool RequiresHighPrecisionDecode(TextureFormat format) =>
+        HdrTextureExporter.IsHdrFormat(format)
+        || format is TextureFormat.R16 or TextureFormat.RG32 or TextureFormat.RGB48 or TextureFormat.RGBA64
+            or TextureFormat.EAC_R or TextureFormat.EAC_R_SIGNED or TextureFormat.EAC_RG or TextureFormat.EAC_RG_SIGNED;
+
     private void ProcessWarmAndInMemoryTexturesPass(
         Scene3DPreviewSnapshot snapshot,
         List<Scene3DTextureRef> prioritizedTextures,
@@ -378,6 +420,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         Func<bool> shouldCancel,
         CancellationToken cancellationToken,
         List<PendingTextureBatchItem> pendingBatch,
+        List<(int TextureIndex, ShaderPreviewTexture Texture)>? pendingHighPrecisionBatch,
         Dictionary<string, List<ColdTextureRequest>> coldMissesByDiskPath,
         List<string> coldMissDiskOrder,
         List<ColdTextureRequest> coldMissesNoDisk,
@@ -413,7 +456,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
             bool isMaskMap = maskTextureIndices.Contains(texRef.TextureIndex);
             bool preserveRawAlpha = texRef.PreserveAlpha || isBaseMap || isMaskMap;
 
-            if (TryDecodeWarmOrDirectTexture(snapshot, texRef, preserveRawAlpha, pendingBatch))
+            if (TryDecodeWarmOrDirectTexture(snapshot, texRef, preserveRawAlpha, pendingBatch, pendingHighPrecisionBatch))
             {
                 loadedTexCount++;
                 flushBatch(false);
@@ -428,9 +471,18 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         Scene3DPreviewSnapshot snapshot,
         Scene3DTextureRef texRef,
         bool preserveRawAlpha,
-        List<PendingTextureBatchItem> pendingBatch)
+        List<PendingTextureBatchItem> pendingBatch,
+        List<(int TextureIndex, ShaderPreviewTexture Texture)>? pendingHighPrecisionBatch)
     {
-        if (_host.AssetsManager.LazyLoading)
+        Texture2D? directTex = null;
+        bool hasDirect = snapshot.DirectTexturesByIndex != null
+            && snapshot.DirectTexturesByIndex.TryGetValue(texRef.TextureIndex, out directTex)
+            && directTex != null;
+        bool bypassThumbnail = hasDirect
+            && pendingHighPrecisionBatch != null
+            && RequiresHighPrecisionDecode(directTex!.m_TextureFormat);
+
+        if (_host.AssetsManager.LazyLoading && !bypassThumbnail)
         {
             try
             {
@@ -449,14 +501,19 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
             }
         }
 
-        if (snapshot.DirectTexturesByIndex != null
-            && snapshot.DirectTexturesByIndex.TryGetValue(texRef.TextureIndex, out var directTex)
-            && directTex != null)
+        if (hasDirect && directTex != null)
         {
             try
             {
+                if (bypassThumbnail
+                    && pendingHighPrecisionBatch != null
+                    && TryDecodeHighPrecisionTexture(directTex, out var hpTex))
+                {
+                    pendingHighPrecisionBatch.Add((texRef.TextureIndex, hpTex));
+                    return true;
+                }
                 using var previewImg = _host.LoadTexturePreviewThumbnail(
-                    directTex, _host.MaxCachedPreviewTextureDimension, texRef.IsNormalMap);
+                    directTex, bypassThumbnail ? Math.Max(directTex.m_Width, directTex.m_Height) : _host.MaxCachedPreviewTextureDimension, texRef.IsNormalMap);
                 var rgba = _host.ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, texRef.PreserveAlpha, preserveRawAlpha);
                 if (rgba != null)
                 {
@@ -537,6 +594,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         Func<bool> shouldCancel,
         CancellationToken cancellationToken,
         List<PendingTextureBatchItem> pendingBatch,
+        List<(int TextureIndex, ShaderPreviewTexture Texture)>? pendingHighPrecisionBatch,
         Action<bool> flushBatch,
         ref int loadedTexCount,
         List<ColdTextureRequest>? pendingFullResUpgrades,
@@ -587,7 +645,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
                     {
                         var tex = scope.MaterializeObject<Texture2D>(item.SfName, item.PathId, cacheInSerializedFile: false);
                         if (tex != null && TryConvertDecodedTexture(
-                                tex, item, _host.MaxCachedPreviewTextureDimension, pendingBatch, out bool wasDownscaled, isFullResUpgradePass: false))
+                                tex, item, _host.MaxCachedPreviewTextureDimension, pendingBatch, pendingHighPrecisionBatch, out bool wasDownscaled, isFullResUpgradePass: false))
                         {
                             loadedTexCount++;
                             if (pendingFullResUpgrades != null
@@ -623,6 +681,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         Func<bool> shouldCancel,
         CancellationToken cancellationToken,
         List<PendingTextureBatchItem> pendingBatch,
+        List<(int TextureIndex, ShaderPreviewTexture Texture)>? pendingHighPrecisionBatch,
         Action<bool> flushBatch,
         ref int loadedTexCount,
         List<ColdTextureRequest>? pendingFullResUpgrades,
@@ -650,7 +709,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
                     }
 
                     if (tex != null && TryConvertDecodedTexture(
-                            tex, item, _host.MaxCachedPreviewTextureDimension, pendingBatch, out bool wasDownscaled, isFullResUpgradePass: false))
+                            tex, item, _host.MaxCachedPreviewTextureDimension, pendingBatch, pendingHighPrecisionBatch, out bool wasDownscaled, isFullResUpgradePass: false))
                     {
                         loadedTexCount++;
                         if (pendingFullResUpgrades != null
@@ -689,6 +748,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         Func<bool> shouldCancel,
         CancellationToken cancellationToken,
         List<PendingTextureBatchItem> pendingBatch,
+        List<(int TextureIndex, ShaderPreviewTexture Texture)>? pendingHighPrecisionBatch,
         Action<bool> flushBatch,
         Action<int>? onTextureTerminalFailed)
     {
@@ -769,7 +829,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
                             onTextureTerminalFailed?.Invoke(item.TexIndex);
                             continue;
                         }
-                        if (TryConvertDecodedTexture(tex, item, fullDim, pendingBatch, out _, isFullResUpgradePass: true))
+                        if (TryConvertDecodedTexture(tex, item, fullDim, pendingBatch, pendingHighPrecisionBatch, out _, isFullResUpgradePass: true))
                         {
                             flushBatch(false);
                         }
@@ -821,7 +881,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
                         onTextureTerminalFailed?.Invoke(item.TexIndex);
                         continue;
                     }
-                    if (TryConvertDecodedTexture(tex, item, fullDim, pendingBatch, out _, isFullResUpgradePass: true))
+                    if (TryConvertDecodedTexture(tex, item, fullDim, pendingBatch, pendingHighPrecisionBatch, out _, isFullResUpgradePass: true))
                     {
                         flushBatch(false);
                     }
@@ -867,14 +927,100 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         (tex.m_Width > 0 && decodedWidth < tex.m_Width)
         || (tex.m_Height > 0 && decodedHeight < tex.m_Height);
 
+    internal static bool TryDecodeHighPrecisionTexture(Texture2D tex, out ShaderPreviewTexture texture)
+    {
+        try
+        {
+            var (filterMode, wrapU, wrapV, wrapW, aniso, mipBias) =
+                Shaders.Textures.ShaderTextureDecoder.ClampTextureSettings(tex.m_TextureSettings);
+
+            if (tex.m_TextureFormat == TextureFormat.BC6H && tex.m_Width > 0 && tex.m_Height > 0)
+            {
+                byte[] raw = tex.image_data.GetData();
+                int mip0Bytes = checked(((tex.m_Width + 3) / 4) * ((tex.m_Height + 3) / 4) * 16);
+                if (raw.Length >= mip0Bytes)
+                {
+                    byte[] rgba16 = new byte[checked(tex.m_Width * tex.m_Height * 8)];
+                    Shaders.Textures.ShaderTextureFallbackDecoder.DecodeBc6hToRgba16Float(
+                        raw.AsSpan(0, mip0Bytes), tex.m_Width, tex.m_Height, rgba16, isSigned: false);
+                    texture = new ShaderPreviewTexture(
+                        tex.m_Width,
+                        tex.m_Height,
+                        MipCount: 1,
+                        PreviewTextureFormat.Rgba16Float,
+                        BytesPerBlock: 8,
+                        BlockCompressed: false,
+                        Pixels: rgba16,
+                        Filter: filterMode,
+                        Wrap: wrapU,
+                        Anisotropy: aniso,
+                        MipBias: mipBias,
+                        Srgb: false,
+                        WrapV: wrapV,
+                        WrapW: wrapW);
+                    return true;
+                }
+            }
+
+            if (Shaders.Textures.ShaderTextureFallbackDecoder.TryReadHighPrecisionFallback(
+                    tex,
+                    mips: 1,
+                    faces: 1,
+                    ShaderPreviewTextureDimension.Texture2D,
+                    filterMode,
+                    wrapU,
+                    wrapV,
+                    wrapW,
+                    aniso,
+                    mipBias,
+                    assetCacheKey: null,
+                    out var fallback)
+                && fallback != null
+                && PreviewTextureFormatInfo.IsUncompressedHighPrecisionFormat(fallback.Format))
+            {
+                texture = fallback;
+                return true;
+            }
+
+            var decoded = Shaders.Textures.ShaderTextureDecoder.ReadTexture(
+                tex, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: false);
+            if (PreviewTextureFormatInfo.IsUncompressedHighPrecisionFormat(decoded.Format))
+            {
+                texture = decoded;
+                return true;
+            }
+        }
+        catch
+        {
+        }
+
+        texture = null!;
+        return false;
+    }
+
     private bool TryConvertDecodedTexture(
         Texture2D tex,
         ColdTextureRequest item,
         int maxDimension,
         List<PendingTextureBatchItem> pendingBatch,
+        List<(int TextureIndex, ShaderPreviewTexture Texture)>? pendingHighPrecisionBatch,
         out bool wasDownscaled,
         bool isFullResUpgradePass)
     {
+        bool highPrecision = RequiresHighPrecisionDecode(tex.m_TextureFormat);
+        if (highPrecision
+            && pendingHighPrecisionBatch != null
+            && TryDecodeHighPrecisionTexture(tex, out var hpTex))
+        {
+            pendingHighPrecisionBatch.Add((item.TexIndex, hpTex));
+            wasDownscaled = false;
+            return true;
+        }
+        if (highPrecision)
+        {
+            maxDimension = Math.Max(maxDimension, Math.Max(tex.m_Width, tex.m_Height));
+        }
+
         using var previewImg = _host.LoadTexturePreviewThumbnail(tex, maxDimension, item.IsNormalMap);
         var rgba = _host.ConvertPreviewImageToRgbaBytes(
             previewImg, out var tw, out var th, item.PreserveAlpha,
