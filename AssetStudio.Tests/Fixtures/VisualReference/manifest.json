@@ -1,0 +1,150 @@
+{
+    "schemaVersion":  "1",
+    "updatedUtc":  "2026-12-25T01:49:22.3501766Z",
+    "entries":  [
+                    {
+                        "referenceId":  "2022.3.62f3-BuiltIn-Linear-CloseupColorMaterials",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "CloseupColorMaterials",
+                        "metadataPath":  "2022.3.62f3-BuiltIn-Linear/CloseupColorMaterials.metadata.json",
+                        "metadataSha256":  "aa6b3cd96ef17e01f4b6d1a3aa6dfcbd3411003b7dc5dca8b63f72f331143906",
+                        "imagePath":  "2022.3.62f3-BuiltIn-Linear/CloseupColorMaterials.png",
+                        "imageSha256":  "1778b7452877f7b5f78cf5a29042a146956d73986a8eeae0cc9c91060e8e9c7b",
+                        "bundlePath":  "2022.3.62f3-BuiltIn-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "0472cd7837c31f339651bf6002c26d08a3283f9fd02489a39ffb9bff818956fc"
+                    },
+                    {
+                        "referenceId":  "2022.3.62f3-BuiltIn-Linear-CloseupTerrainParticlesChar",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "CloseupTerrainParticlesChar",
+                        "metadataPath":  "2022.3.62f3-BuiltIn-Linear/CloseupTerrainParticlesChar.metadata.json",
+                        "metadataSha256":  "703babaae08539fb97845dcc008ae93cb7d4fab74de0bb93674d483d1936656c",
+                        "imagePath":  "2022.3.62f3-BuiltIn-Linear/CloseupTerrainParticlesChar.png",
+                        "imageSha256":  "a63024005142c69b344bb4ba74dc3f63fd6b4f56ddb617ef2270e0d7e8682dd2",
+                        "bundlePath":  "2022.3.62f3-BuiltIn-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "0472cd7837c31f339651bf6002c26d08a3283f9fd02489a39ffb9bff818956fc"
+                    },
+                    {
+                        "referenceId":  "2022.3.62f3-BuiltIn-Linear-CloseupTransparencyUi",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "CloseupTransparencyUi",
+                        "metadataPath":  "2022.3.62f3-BuiltIn-Linear/CloseupTransparencyUi.metadata.json",
+                        "metadataSha256":  "8c0f87bc939346e5bcd0b5d55b9f2ddb6c38d2a9b01d14520d55129ad41b49b3",
+                        "imagePath":  "2022.3.62f3-BuiltIn-Linear/CloseupTransparencyUi.png",
+                        "imageSha256":  "b2f98a34087bf4121bd32fa0c29d00b5e6c989520a7afe4ef9361f2bcb7ee452",
+                        "bundlePath":  "2022.3.62f3-BuiltIn-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "0472cd7837c31f339651bf6002c26d08a3283f9fd02489a39ffb9bff818956fc"
+                    },
+                    {
+                        "referenceId":  "2022.3.62f3-BuiltIn-Linear-OverviewMain",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "OverviewMain",
+                        "metadataPath":  "2022.3.62f3-BuiltIn-Linear/OverviewMain.metadata.json",
+                        "metadataSha256":  "deef3d052ec919c9beec04460d9ef2aaefbd6d35e9446960ec62d78b84df17ed",
+                        "imagePath":  "2022.3.62f3-BuiltIn-Linear/OverviewMain.png",
+                        "imageSha256":  "87a509b1de4cdba5fd1ffe42e343075f16d883a6d7716901600008598d012070",
+                        "bundlePath":  "2022.3.62f3-BuiltIn-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "0472cd7837c31f339651bf6002c26d08a3283f9fd02489a39ffb9bff818956fc"
+                    },
+                    {
+                        "referenceId":  "6000.0.85f2-BuiltIn-Linear-CloseupColorMaterials",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "CloseupColorMaterials",
+                        "metadataPath":  "6000.0.85f2-BuiltIn-Linear/CloseupColorMaterials.metadata.json",
+                        "metadataSha256":  "a7e5616d5ff0a13a213c9a87fed083def9170c425634196243792d68feccfb04",
+                        "imagePath":  "6000.0.85f2-BuiltIn-Linear/CloseupColorMaterials.png",
+                        "imageSha256":  "17a4646a5fa65358aefec7d70fdc56dc156277f0918be751d7d6a40f3c9188cc",
+                        "bundlePath":  "6000.0.85f2-BuiltIn-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "6ce9dbc87cd3bd66a3505fd4806d40bc4e099440abafb93b40db89c4bba71f36"
+                    },
+                    {
+                        "referenceId":  "6000.0.85f2-BuiltIn-Linear-CloseupTerrainParticlesChar",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "CloseupTerrainParticlesChar",
+                        "metadataPath":  "6000.0.85f2-BuiltIn-Linear/CloseupTerrainParticlesChar.metadata.json",
+                        "metadataSha256":  "cccfd59f9d5cc94b240516166302400e3bbcfaa04acafe83318973e8e5849226",
+                        "imagePath":  "6000.0.85f2-BuiltIn-Linear/CloseupTerrainParticlesChar.png",
+                        "imageSha256":  "071e322b6ef3bc621c47a63c73aebb99c77f041dabe8093d44e4643e9b6afa47",
+                        "bundlePath":  "6000.0.85f2-BuiltIn-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "6ce9dbc87cd3bd66a3505fd4806d40bc4e099440abafb93b40db89c4bba71f36"
+                    },
+                    {
+                        "referenceId":  "6000.0.85f2-BuiltIn-Linear-CloseupTransparencyUi",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "CloseupTransparencyUi",
+                        "metadataPath":  "6000.0.85f2-BuiltIn-Linear/CloseupTransparencyUi.metadata.json",
+                        "metadataSha256":  "747fc291f7337debf0ca6e4fbce1e533945c311154e54effd1d524450f30d5f5",
+                        "imagePath":  "6000.0.85f2-BuiltIn-Linear/CloseupTransparencyUi.png",
+                        "imageSha256":  "f57132005b3d9e6811b9517740778ec49dc924d386c135302ad5e665dc44d913",
+                        "bundlePath":  "6000.0.85f2-BuiltIn-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "6ce9dbc87cd3bd66a3505fd4806d40bc4e099440abafb93b40db89c4bba71f36"
+                    },
+                    {
+                        "referenceId":  "6000.0.85f2-BuiltIn-Linear-OverviewMain",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "OverviewMain",
+                        "metadataPath":  "6000.0.85f2-BuiltIn-Linear/OverviewMain.metadata.json",
+                        "metadataSha256":  "6a12e96264a55a47e8b1e40f02d96abfe8708c80ea39055b5f096a6dd2e1f612",
+                        "imagePath":  "6000.0.85f2-BuiltIn-Linear/OverviewMain.png",
+                        "imageSha256":  "9fdbe490cc9ccc8220200f964f7b0a5f408a944efb274e77ef37a4bbc153cc7a",
+                        "bundlePath":  "6000.0.85f2-BuiltIn-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "6ce9dbc87cd3bd66a3505fd4806d40bc4e099440abafb93b40db89c4bba71f36"
+                    },
+                    {
+                        "referenceId":  "6000.0.85f2-Urp-Linear-CloseupColorMaterials",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "CloseupColorMaterials",
+                        "metadataPath":  "6000.0.85f2-Urp-Linear/CloseupColorMaterials.metadata.json",
+                        "metadataSha256":  "1117939cecfa142d59ea8202de23c590ecbc793b56662379bafe21c53d9c4a8c",
+                        "imagePath":  "6000.0.85f2-Urp-Linear/CloseupColorMaterials.png",
+                        "imageSha256":  "fa55bd98d6af15d41abaf35f2b36df754b7b0dc01ea2eb07fe5b62f2dc1f0613",
+                        "bundlePath":  "6000.0.85f2-Urp-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "5b47c0fd4aae91821fda129237a2529dd6a76851e40ba0f529b42ad1df3f4887"
+                    },
+                    {
+                        "referenceId":  "6000.0.85f2-Urp-Linear-CloseupTerrainParticlesChar",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "CloseupTerrainParticlesChar",
+                        "metadataPath":  "6000.0.85f2-Urp-Linear/CloseupTerrainParticlesChar.metadata.json",
+                        "metadataSha256":  "fe51884458e1e2ece6ae0c476708773613d7a9774e7fdbf937fa5c35c4c45c99",
+                        "imagePath":  "6000.0.85f2-Urp-Linear/CloseupTerrainParticlesChar.png",
+                        "imageSha256":  "aa06b829a983269902a158ee8d9ffede56c681bd5d1433b6a978e2746f2ef0b3",
+                        "bundlePath":  "6000.0.85f2-Urp-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "5b47c0fd4aae91821fda129237a2529dd6a76851e40ba0f529b42ad1df3f4887"
+                    },
+                    {
+                        "referenceId":  "6000.0.85f2-Urp-Linear-CloseupTransparencyUi",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "CloseupTransparencyUi",
+                        "metadataPath":  "6000.0.85f2-Urp-Linear/CloseupTransparencyUi.metadata.json",
+                        "metadataSha256":  "5de1e72cfcca729f91450e43826f929a0377c16b5bb3f9d1de9dfbf48f43ce8b",
+                        "imagePath":  "6000.0.85f2-Urp-Linear/CloseupTransparencyUi.png",
+                        "imageSha256":  "91287d53d30a6d6c69d5f9e53656696c8f155720480b7b9ea948c1415b4e2fb9",
+                        "bundlePath":  "6000.0.85f2-Urp-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "5b47c0fd4aae91821fda129237a2529dd6a76851e40ba0f529b42ad1df3f4887"
+                    },
+                    {
+                        "referenceId":  "6000.0.85f2-Urp-Linear-OverviewMain",
+                        "sourceKind":  "RealUnityEditor",
+                        "sceneName":  "VisualReferenceScene",
+                        "viewName":  "OverviewMain",
+                        "metadataPath":  "6000.0.85f2-Urp-Linear/OverviewMain.metadata.json",
+                        "metadataSha256":  "22152086fc0f231ac02af61e0a614c0a4613b73091e97e8b8db8763dbeb217a5",
+                        "imagePath":  "6000.0.85f2-Urp-Linear/OverviewMain.png",
+                        "imageSha256":  "9d4fd4f3d7e341cdbf631afde32918e5a9902161a35c64dd6636458a5353ee71",
+                        "bundlePath":  "6000.0.85f2-Urp-Linear/visual_reference_scene.bundle",
+                        "bundleSha256":  "5b47c0fd4aae91821fda129237a2529dd6a76851e40ba0f529b42ad1df3f4887"
+                    }
+                ]
+}
