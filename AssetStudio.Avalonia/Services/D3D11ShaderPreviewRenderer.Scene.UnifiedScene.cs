@@ -857,6 +857,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 long finalCopyStart = Stopwatch.GetTimestamp();
                 profiler?.BeginOutput();
 
+                Half[]? hdrPixels = null;
+                if (options.CaptureHdrPixels)
+                {
+                    _device.ClearBindings();
+                    hdrPixels = _readback.ReadRawHdrPixelsCopy(_target, width, height);
+                }
+
                 OpenGlPreviewDevice.PresentSlot? openGlSlot = null;
                 if (options.UseSharedPresent && _device is OpenGlPreviewDevice gl)
                 {
@@ -945,7 +952,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     TransparentDepth: null,
                     SharedPresentHandle: sharedHandle,
                     PresentSlotIndex: presentSlotIndex,
-                    IsUnifiedSceneFrame: true)
+                    IsUnifiedSceneFrame: true,
+                    HdrRgbaPixels: hdrPixels)
                 {
                     OpenGlPresentPacket = openGlPacket
                 };

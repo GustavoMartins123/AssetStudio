@@ -21,7 +21,8 @@ public sealed record Scene3DShaderFrame(
     float[]? TransparentDepth = null,
     nint SharedPresentHandle = 0,
     int PresentSlotIndex = -1,
-    bool IsUnifiedSceneFrame = false)
+    bool IsUnifiedSceneFrame = false,
+    Half[]? HdrRgbaPixels = null)
 {
     internal VulkanZeroCopyFramePacket? VulkanPresentPacket { get; init; }
     internal OpenGlPreviewDevice.PresentPacket? OpenGlPresentPacket { get; init; }
@@ -61,7 +62,8 @@ internal readonly record struct Scene3DShaderRenderOptions(
     bool UnifiedMode = false,
     bool ReuseReadbackBuffer = false,
     bool EnableGpuOcclusionCulling = false,
-    bool MeasureGpuTime = false)
+    bool MeasureGpuTime = false,
+    bool CaptureHdrPixels = false)
 {
     internal static Scene3DShaderRenderOptions LegacyDefault => new(
         EnableShadows: false,
