@@ -595,18 +595,19 @@ public sealed class ShaderEngineFidelityTests
         Assert.Equal(PreviewTextureFormat.Rgba32Float,
             ShaderPreviewService.ReadTextureUncached(rgbaFloatTex, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: true, null).Format);
 
-        // RGFloat -> decoded via Texture2DConverter to RGBA8 (verifying R and G channel placement, NOT BGRA swapped!).
+        // RGFloat -> preserves linear float precision as RGBA32Float (verifying R and G channel placement, NOT BGRA swapped!).
         byte[] rgFloatBytes = new byte[2 * 2 * 8];
-        BinaryPrimitives.WriteSingleLittleEndian(rgFloatBytes.AsSpan(0, 4), 0.25f); // pixel 0 R ~ 64
-        BinaryPrimitives.WriteSingleLittleEndian(rgFloatBytes.AsSpan(4, 4), 0.75f); // pixel 0 G ~ 191
+        BinaryPrimitives.WriteSingleLittleEndian(rgFloatBytes.AsSpan(0, 4), 0.25f);
+        BinaryPrimitives.WriteSingleLittleEndian(rgFloatBytes.AsSpan(4, 4), 0.75f);
         var rgFloatTex = CreateSyntheticTexture2D("flow_rgfloat", 2, 2, TextureFormat.RGFloat, rgFloatBytes, colorSpace: 0);
         var rgFloatPreview = ShaderPreviewService.ReadTextureUncached(rgFloatTex, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: true, null);
-        Assert.Equal(PreviewTextureFormat.Rgba8Unorm, rgFloatPreview.Format);
+        Assert.Equal(PreviewTextureFormat.Rgba32Float, rgFloatPreview.Format);
+        Assert.Equal(16, rgFloatPreview.BytesPerBlock);
         Assert.False(rgFloatPreview.Srgb);
-        Assert.InRange(rgFloatPreview.Pixels[0], 62, 66);   // R
-        Assert.InRange(rgFloatPreview.Pixels[1], 189, 193); // G
-        Assert.Equal(0, rgFloatPreview.Pixels[2]);          // B
-        Assert.Equal(255, rgFloatPreview.Pixels[3]);        // A
+        Assert.Equal(0.25f, BinaryPrimitives.ReadSingleLittleEndian(rgFloatPreview.Pixels.AsSpan(0, 4)), precision: 5);
+        Assert.Equal(0.75f, BinaryPrimitives.ReadSingleLittleEndian(rgFloatPreview.Pixels.AsSpan(4, 4)), precision: 5);
+        Assert.Equal(0.00f, BinaryPrimitives.ReadSingleLittleEndian(rgFloatPreview.Pixels.AsSpan(8, 4)), precision: 5);
+        Assert.Equal(1.00f, BinaryPrimitives.ReadSingleLittleEndian(rgFloatPreview.Pixels.AsSpan(12, 4)), precision: 5);
 
         // RGBFloat -> preserves linear HDR float precision as RGBA32Float (verifying R, G, B, A values and WrapV).
         byte[] rgbFloatBytes = new byte[2 * 2 * 12];

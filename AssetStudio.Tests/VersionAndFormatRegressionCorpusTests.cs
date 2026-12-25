@@ -187,6 +187,7 @@ namespace AssetStudio.Tests
                 string rel = Path.GetRelativePath(fixturesRoot, file).Replace('\\', '/');
                 if (rel.StartsWith("Blender/", StringComparison.OrdinalIgnoreCase)
                     || rel.StartsWith("Unity/editor-roundtrip/", StringComparison.OrdinalIgnoreCase)
+                    || rel.StartsWith("VisualReference/", StringComparison.OrdinalIgnoreCase)
                     || rel.Contains("/Truth/", StringComparison.OrdinalIgnoreCase)
                     || rel.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
                     || rel.EndsWith(".resource", StringComparison.OrdinalIgnoreCase)

@@ -667,7 +667,8 @@ public sealed class VisualComparisonInfrastructureTests(ITestOutputHelper output
                 EnableFog: metadata.VolumeSettings.FogEnabled,
                 CaptureHdrPixels: false,
                 AnimationTimeSeconds: metadata.AnimationTime.AnimationTimeSeconds,
-                ParticleSimulationTimeSeconds: metadata.AnimationTime.ParticleSimulationTimeSeconds);
+                ParticleSimulationTimeSeconds: metadata.AnimationTime.ParticleSimulationTimeSeconds,
+                ColorSpaceOverride: metadata.ColorSpace);
 
             var capture = service.CaptureUnityBundleScene(bundlePath, request);
             string? artifactDir = diffRoot != null ? Path.Combine(diffRoot, entry.ReferenceId) : null;
@@ -803,7 +804,8 @@ public sealed class VisualComparisonInfrastructureTests(ITestOutputHelper output
                 EnableFog: realMetadata.VolumeSettings.FogEnabled,
                 CaptureHdrPixels: false,
                 AnimationTimeSeconds: realMetadata.AnimationTime.AnimationTimeSeconds,
-                ParticleSimulationTimeSeconds: realMetadata.AnimationTime.ParticleSimulationTimeSeconds);
+                ParticleSimulationTimeSeconds: realMetadata.AnimationTime.ParticleSimulationTimeSeconds,
+                ColorSpaceOverride: realMetadata.ColorSpace);
             var realCandReq = realBaseReq with
             {
                 Backend = candidate.Backend,

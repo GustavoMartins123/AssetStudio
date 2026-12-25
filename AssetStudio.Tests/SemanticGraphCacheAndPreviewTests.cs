@@ -1509,7 +1509,7 @@ namespace AssetStudio.Tests
             Assert.DoesNotContain("if (asset is not AnimationClip)", routingSrc, StringComparison.Ordinal);
 
             var openGlSrc = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MeshPreviewControl.OpenGL.cs"));
-            Assert.Contains("sqrt(lightColor)", openGlSrc, StringComparison.Ordinal);
+            Assert.Contains("texLinearToSrgb(lightColor)", openGlSrc, StringComparison.Ordinal);
             Assert.Contains("normalMode == 0", openGlSrc, StringComparison.Ordinal);
         }
 

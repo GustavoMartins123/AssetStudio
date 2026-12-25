@@ -1494,14 +1494,14 @@ public sealed class TextureDecodingAndNativeSimdTests
             Assert.Equal(vkUnorm, vk2dLinear.VkFormat);
 
             var vk2dNoSupport = vkNone.ResolveTextureFormat(format, srgb: true, ShaderPreviewTextureDimension.Texture2D);
-            Assert.Equal(isEac ? VulkanApi.VK_FORMAT_B8G8R8A8_UNORM : VulkanApi.VK_FORMAT_B8G8R8A8_SRGB, vk2dNoSupport.VkFormat);
+            Assert.Equal(isEac ? VulkanApi.VK_FORMAT_R16G16_SFLOAT : VulkanApi.VK_FORMAT_B8G8R8A8_SRGB, vk2dNoSupport.VkFormat);
             Assert.False(vk2dNoSupport.IsCompressed);
-            Assert.Equal(CpuUploadTransform.DecodeBcToBgra8, vk2dNoSupport.UploadTransform);
+            Assert.Equal(isEac ? CpuUploadTransform.DecodeEacRg11ToRg16Float : CpuUploadTransform.DecodeBcToBgra8, vk2dNoSupport.UploadTransform);
 
             var vk3d = vkFull.ResolveTextureFormat(format, srgb: true, ShaderPreviewTextureDimension.Texture3D);
-            Assert.Equal(isEac ? VulkanApi.VK_FORMAT_B8G8R8A8_UNORM : VulkanApi.VK_FORMAT_B8G8R8A8_SRGB, vk3d.VkFormat);
+            Assert.Equal(isEac ? VulkanApi.VK_FORMAT_R16G16_SFLOAT : VulkanApi.VK_FORMAT_B8G8R8A8_SRGB, vk3d.VkFormat);
             Assert.False(vk3d.IsCompressed);
-            Assert.Equal(CpuUploadTransform.DecodeBcToBgra8, vk3d.UploadTransform);
+            Assert.Equal(isEac ? CpuUploadTransform.DecodeEacRg11ToRg16Float : CpuUploadTransform.DecodeBcToBgra8, vk3d.UploadTransform);
 
             var gl2d = glFull.ResolveTextureFormat(format, srgb: true, out bool gl2dCpu, ShaderPreviewTextureDimension.Texture2D);
             Assert.Equal(glSrgb, gl2d.InternalFormat);
@@ -1513,12 +1513,12 @@ public sealed class TextureDecodingAndNativeSimdTests
             Assert.False(gl2dLinCpu);
 
             var gl2dNoSupport = glNone.ResolveTextureFormat(format, srgb: true, out bool gl2dNoSupCpu, ShaderPreviewTextureDimension.Texture2D);
-            Assert.Equal(isEac ? GlDispatchTable.GL_RGBA8 : GlDispatchTable.GL_SRGB8_ALPHA8, gl2dNoSupport.InternalFormat);
+            Assert.Equal(isEac ? GlDispatchTable.GL_RG16F : GlDispatchTable.GL_SRGB8_ALPHA8, gl2dNoSupport.InternalFormat);
             Assert.False(gl2dNoSupport.IsCompressed);
             Assert.True(gl2dNoSupCpu);
 
             var gl3d = glFull.ResolveTextureFormat(format, srgb: true, out bool gl3dCpu, ShaderPreviewTextureDimension.Texture3D);
-            Assert.Equal(isEac ? GlDispatchTable.GL_RGBA8 : GlDispatchTable.GL_SRGB8_ALPHA8, gl3d.InternalFormat);
+            Assert.Equal(isEac ? GlDispatchTable.GL_RG16F : GlDispatchTable.GL_SRGB8_ALPHA8, gl3d.InternalFormat);
             Assert.False(gl3d.IsCompressed);
             Assert.True(gl3dCpu);
         }
@@ -1610,27 +1610,37 @@ public sealed class TextureDecodingAndNativeSimdTests
 
             var decoded3d = ShaderTextureDecoder.ReadTextureUncached(tex3d, ShaderPreviewTextureDimension.Texture3D, linearColorSpace: true, assetCacheKey: null);
             Assert.False(decoded3d.BlockCompressed);
-            Assert.Equal(PreviewTextureFormat.Rgba8Unorm, decoded3d.Format);
+            var expectedFormat = unityFormat == TextureFormat.EAC_RG
+                ? PreviewTextureFormat.Rg16Float
+                : PreviewTextureFormat.Rgba8Unorm;
+            Assert.Equal(expectedFormat, decoded3d.Format);
             Assert.Equal(expectedSrgb, decoded3d.Srgb);
             Assert.Equal(size * size * depth * 4, decoded3d.Pixels.Length);
 
             int sliceCompressedBytes = blocks * blocks * bytesPerBlock;
-            int sliceRgbaBytes = size * size * 4;
-            byte[] expected3d = new byte[sliceRgbaBytes * depth];
+            int sliceOutBytes = size * size * 4;
+            byte[] expected3d = new byte[sliceOutBytes * depth];
             for (int z = 0; z < depth; z++)
             {
                 ReadOnlySpan<byte> sliceSrc = raw.AsSpan(z * sliceCompressedBytes, sliceCompressedBytes);
-                Span<byte> sliceDst = expected3d.AsSpan(z * sliceRgbaBytes, sliceRgbaBytes);
+                Span<byte> sliceDst = expected3d.AsSpan(z * sliceOutBytes, sliceOutBytes);
+                if (unityFormat == TextureFormat.EAC_RG)
+                {
+                    ShaderTextureFallbackDecoder.DecodeEacRg11ToRg16Float(sliceSrc, size, size, sliceDst);
+                    continue;
+                }
                 bool ok = unityFormat switch
                 {
                     TextureFormat.ETC2_RGBA8 => TextureDecoder.DecodeETC2A8(sliceSrc, size, size, sliceDst),
-                    TextureFormat.EAC_RG => TextureDecoder.DecodeEACRG(sliceSrc, size, size, sliceDst),
                     TextureFormat.ASTC_RGBA_6x6 => TextureDecoder.DecodeASTC(sliceSrc, size, size, 6, 6, sliceDst),
                     _ => false
                 };
                 Assert.True(ok);
             }
-            Texture2DConverter.SwizzleRgbaBgra(expected3d, expected3d);
+            if (unityFormat != TextureFormat.EAC_RG)
+            {
+                Texture2DConverter.SwizzleRgbaBgra(expected3d, expected3d);
+            }
             Assert.Equal(expected3d, decoded3d.Pixels);
         }
 

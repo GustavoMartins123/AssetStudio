@@ -15,7 +15,9 @@ namespace AssetStudio.Tests
                 assets.Select(a => (a.PathId, EncodeTextAsset(a.Name, a.Script))).ToArray(), out objects);
 
         internal static byte[] BuildStrippedNativeObjects(int classId, byte[] typeHash,
-            (long PathId, byte[] Data)[] assets, out (long Start, int Size)[] objects)
+            (long PathId, byte[] Data)[] assets, out (long Start, int Size)[] objects,
+            string unityVersion = "2022.3.20f1",
+            int externalCount = 0)
         {
             const int headerSize = 48;
             if (typeHash.Length != 16) throw new ArgumentException("Expected a 16-byte type hash.", nameof(typeHash));
@@ -24,7 +26,7 @@ namespace AssetStudio.Tests
             var ms = new MemoryStream();
             var bw = new BinaryWriter(ms, Encoding.UTF8);
             bw.Write(new byte[headerSize]);
-            bw.Write(Encoding.ASCII.GetBytes("2022.3.20f1\0"));
+            bw.Write(Encoding.ASCII.GetBytes(unityVersion + "\0"));
             bw.Write((int)BuildTarget.StandaloneWindows64);
             bw.Write(false); // no TypeTrees
             bw.Write(1); // type count
@@ -47,7 +49,14 @@ namespace AssetStudio.Tests
             }
 
             bw.Write(0); // script types
-            bw.Write(0); // externals
+            bw.Write(externalCount); // externals
+            for (int e = 0; e < externalCount; e++)
+            {
+                bw.Write((byte)0); // tempEmpty
+                bw.Write(new byte[16]); // guid
+                bw.Write(0); // type
+                bw.Write(Encoding.ASCII.GetBytes($"external{e}.assets\0")); // pathName
+            }
             bw.Write(0); // ref types
             bw.Write((byte)0); // user information
             uint metadataSize = (uint)(ms.Position - headerSize);

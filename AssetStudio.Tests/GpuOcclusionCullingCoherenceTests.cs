@@ -1334,7 +1334,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
         var texDefaults = new Dictionary<string, string>(StringComparer.Ordinal) { ["_MainTex"] = "white" };
         var scene = ShaderPreviewService.PrepareFromReader(
             new SyntheticShaderPreviewReader("Synthetic/TexelSizeProbe", [sub], texDefaults: texDefaults),
-            sceneOptions: Scene3DShaderPrepareOptions.Default);
+            sceneOptions: Scene3DShaderPrepareOptions.Default with { ProjectLinearColorSpace = true });
         var textures = new Dictionary<string, ShaderPreviewTexture>(scene.Textures, StringComparer.Ordinal) { ["_MainTex"] = mainTex };
         return scene with { Textures = textures };
     }
