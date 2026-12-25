@@ -598,14 +598,14 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
     byte[]? ISceneStreamHost.ConvertPreviewImageToRgbaBytes(TexturePreviewImageResult? image, out int width, out int height, bool preserveAlpha, bool preserveRawAlpha) =>
         ConvertScene3DPreviewImageToRgbaBytes(image, out width, out height, preserveAlpha, preserveRawAlpha: preserveRawAlpha);
     void ISceneStreamHost.ConvertBgraToPreviewRgbaInPlace(byte[] bgra, bool preserveAlpha) => ConvertBgraToPreviewRgbaInPlace(bgra, preserveAlpha);
-    (bool Meshes, bool Textures) ISceneStreamHost.DeferScene3DInspectionAssets(Scene3DPreviewSnapshot snapshot, bool streamMeshes) =>
-        GLPreviewControl.DeferScene3DInspectionAssets(snapshot, streamMeshes);
-    void ISceneStreamHost.ApplyScene3DMeshBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch, bool forceGlUpload) =>
-        GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch, forceGlUpload);
+    (bool Meshes, bool Textures) ISceneStreamHost.DeferScene3DInspectionAssets(Scene3DPreviewSnapshot snapshot, bool streamMeshes) => GLPreviewControl.DeferScene3DInspectionAssets(snapshot, streamMeshes);
+    void ISceneStreamHost.ApplyScene3DMeshBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch, bool forceGlUpload) => GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch, forceGlUpload);
     long ISceneStreamHost.GetPendingScene3DMeshUploadBytes() => GLPreviewControl.GetPendingScene3DMeshUploadBytes();
     int ISceneStreamHost.GetPendingScene3DTextureUploadCount() => GLPreviewControl.GetPendingScene3DTextureUploadCount();
     void ISceneStreamHost.ApplyScene3DTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch, bool forceGlUpload) =>
         GLPreviewControl.ApplyScene3DTextureBatch(snapshot, batch, forceGlUpload);
+    bool ISceneStreamHost.SupportsHighPrecisionTextureBatch => true;
+    void ISceneStreamHost.ApplyScene3DHighPrecisionTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)> batch, bool forceGlUpload) => GLPreviewControl.ApplyScene3DHighPrecisionTextureBatch(snapshot, batch, forceGlUpload);
     void ISceneStreamHost.NotifyDeferredGlFallbackSyncCompleted(Scene3DPreviewSnapshot snapshot, bool syncedMeshes, bool syncedTextures, bool completedSuccessfully) =>
         GLPreviewControl?.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes, syncedTextures, completedSuccessfully);
     void ISceneStreamHost.OnScene3DMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot) => OnScene3DMeshStreamingCompleted(snapshot);

@@ -98,12 +98,18 @@ const float SCENE_PI = 3.14159265359;
 
 vec3 sceneSrgbToLinear(vec3 c)
 {
-	return pow(max(c, vec3(0.0)), vec3(2.2));
+	vec3 x = max(c, vec3(0.0));
+	vec3 lo = x / 12.92;
+	vec3 hi = pow(max((x + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+	return mix(lo, hi, step(vec3(0.04045), x));
 }
 
 vec3 sceneLinearToSrgb(vec3 c)
 {
-	return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+	vec3 x = clamp(c, 0.0, 1.0);
+	vec3 lo = x * 12.92;
+	vec3 hi = 1.055 * pow(max(x, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+	return mix(lo, hi, step(vec3(0.0031308), x));
 }
 
 vec3 sceneAcesToneMap(vec3 x)
@@ -184,15 +190,13 @@ void main()
 	else if (alphaMode == 2 || vTint.a < 0.99)
 	{
 		outAlpha = clamp(alpha, 0.0, 1.0);
-		if (outAlpha < 0.02) discard;
 	}
 
 	vec3 emission = max(vEmissionAndMode.rgb, vec3(0.0));
 	if (isUnlit == 1)
 	{
 		vec3 unlit = albedo + emission;
-		vec3 mappedUnlit = (unlit.r > 1.0 || unlit.g > 1.0 || unlit.b > 1.0) ? sceneAcesToneMap(unlit) : clamp(unlit, 0.0, 1.0);
-		outputColor = vec4(sceneLinearToSrgb(mappedUnlit), outAlpha);
+		outputColor = vec4(sceneLinearToSrgb(sceneAcesToneMap(unlit)), outAlpha);
 		return;
 	}
 
@@ -231,6 +235,13 @@ void main()
 in vec3 normal;
 layout(location = 0) out vec4 outputColor;
 uniform vec4 materialTint;
+vec3 simpleLinearToSrgb(vec3 c)
+{
+	vec3 x = clamp(c, 0.0, 1.0);
+	vec3 lo = x * 12.92;
+	vec3 hi = 1.055 * pow(max(x, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+	return mix(lo, hi, step(vec3(0.0031308), x));
+}
 void main()
 {
 	vec3 unitNormal = normalize(normal);
@@ -240,7 +251,7 @@ void main()
 	vec3 color = nDotProduct * vec3(1.0, 0.957, 0.839) / 3.14159;
 	color += vec3(0.779, 0.716, 0.453) * ContributionWeights.y;
 	color += vec3(0.368, 0.477, 0.735) * ContributionWeights.x;
-	outputColor = vec4(sqrt(color) * materialTint.rgb, materialTint.a);
+	outputColor = vec4(simpleLinearToSrgb(color) * materialTint.rgb, materialTint.a);
 }";
 
         private const string fsBlackSource = @"
@@ -316,6 +327,13 @@ in vec2 texCoord;
 layout(location = 0) out vec4 outputColor;
 uniform sampler2D mainTex;
 uniform vec4 materialTint;
+vec3 texLinearToSrgb(vec3 c)
+{
+	vec3 x = clamp(c, 0.0, 1.0);
+	vec3 lo = x * 12.92;
+	vec3 hi = 1.055 * pow(max(x, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+	return mix(lo, hi, step(vec3(0.0031308), x));
+}
 void main()
 {
 	vec3 unitNormal = normalize(normal);
@@ -326,9 +344,7 @@ void main()
 	lightColor += vec3(0.779, 0.716, 0.453) * ContributionWeights.y;
 	lightColor += vec3(0.368, 0.477, 0.735) * ContributionWeights.x;
 	vec4 texColor = texture(mainTex, texCoord);
-	if (texColor.a < 0.02)
-		discard;
-	outputColor = vec4(texColor.rgb * materialTint.rgb * sqrt(lightColor), texColor.a * materialTint.a);
+	outputColor = vec4(texColor.rgb * materialTint.rgb * texLinearToSrgb(lightColor), texColor.a * materialTint.a);
 }";
 
         private const string vsSkinnedPbrSource = @"
@@ -389,12 +405,18 @@ const float SKINNED_PI = 3.14159265359;
 
 vec3 skinnedSrgbToLinear(vec3 c)
 {
-	return pow(max(c, vec3(0.0)), vec3(2.2));
+	vec3 x = max(c, vec3(0.0));
+	vec3 lo = x / 12.92;
+	vec3 hi = pow(max((x + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+	return mix(lo, hi, step(vec3(0.04045), x));
 }
 
 vec3 skinnedLinearToSrgb(vec3 c)
 {
-	return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+	vec3 x = clamp(c, 0.0, 1.0);
+	vec3 lo = x * 12.92;
+	vec3 hi = 1.055 * pow(max(x, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+	return mix(lo, hi, step(vec3(0.0031308), x));
 }
 
 vec3 skinnedAcesToneMap(vec3 x)
@@ -495,7 +517,6 @@ void main()
 	else if (uAlphaMode == 2 || uTint.a < 0.99)
 	{
 		outAlpha = clamp(alpha, 0.0, 1.0);
-		if (outAlpha < 0.02) discard;
 	}
 
 	vec3 emission = max(uEmissionColor, vec3(0.0));
@@ -509,8 +530,7 @@ void main()
 	if (uIsUnlit == 1)
 	{
 		vec3 unlit = albedo + emission;
-		vec3 mappedUnlit = (unlit.r > 1.0 || unlit.g > 1.0 || unlit.b > 1.0) ? skinnedAcesToneMap(unlit) : clamp(unlit, 0.0, 1.0);
-		outputColor = vec4(skinnedLinearToSrgb(mappedUnlit), outAlpha);
+		outputColor = vec4(skinnedLinearToSrgb(skinnedAcesToneMap(unlit)), outAlpha);
 		return;
 	}
 

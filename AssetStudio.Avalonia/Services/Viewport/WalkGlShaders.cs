@@ -94,8 +94,9 @@ void main()
     vec3 baseColor = uBaseColorFactor.rgb;
     if (uHasBaseColorMap != 0)
     {
-        vec3 texSrgb = texture(uBaseColorMap, vUv).rgb;
-        baseColor *= pow(max(texSrgb, vec3(0.0)), vec3(2.2));
+        vec3 texSrgb = max(texture(uBaseColorMap, vUv).rgb, vec3(0.0));
+        vec3 texLin = mix(texSrgb / 12.92, pow(max((texSrgb + 0.055) / 1.055, vec3(0.0)), vec3(2.4)), step(vec3(0.04045), texSrgb));
+        baseColor *= texLin;
     }
 
     // Material-tinted dark ink contour: preserve hue with rich saturation and crisp ink depth.
@@ -104,7 +105,7 @@ void main()
     vec3 inkLinear = saturated * vec3(0.095, 0.095, 0.125) + vec3(0.002, 0.0025, 0.0045);
     inkLinear = clamp(inkLinear, vec3(0.0025, 0.0030, 0.0055), vec3(0.075, 0.070, 0.095));
 
-    vec3 ink = pow(clamp(inkLinear, 0.0, 1.0), vec3(1.0 / 2.2));
+    vec3 ink = mix(inkLinear * 12.92, 1.055 * pow(max(inkLinear, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), inkLinear));
     outputColor = vec4(ink, 1.0);
 }";
 
@@ -299,8 +300,8 @@ void main()
     vec3 baseColor = uBaseColorFactor.rgb;
     if (uHasBaseColorMap != 0)
     {
-        vec3 texSrgb = texture(uBaseColorMap, vUv).rgb;
-        baseColor *= pow(max(texSrgb, vec3(0.0)), vec3(2.2));
+        vec3 texSrgb = max(texture(uBaseColorMap, vUv).rgb, vec3(0.0));
+        baseColor *= mix(texSrgb / 12.92, pow(max((texSrgb + 0.055) / 1.055, vec3(0.0)), vec3(2.4)), step(vec3(0.04045), texSrgb));
     }
 
     float metallic = clamp(uMetallicRoughness.x, 0.0, 1.0);
@@ -352,7 +353,8 @@ void main()
         pbrColor += ambKd * baseColor * envAmb * 0.72 + ambF * envAmb * (0.28 * (1.0 - roughness * 0.65));
 
         pbrColor = pbrColor / (vec3(1.0) + max(pbrColor - vec3(0.85), vec3(0.0)) * 0.55);
-        pbrColor = pow(clamp(pbrColor, 0.0, 1.0), vec3(1.0 / 2.2));
+        vec3 pbrClamped = clamp(pbrColor, 0.0, 1.0);
+        pbrColor = mix(pbrClamped * 12.92, 1.055 * pow(max(pbrClamped, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), pbrClamped));
         outputColor = vec4(pbrColor, 1.0);
         return;
     }
@@ -505,7 +507,8 @@ void main()
 
     // Saturation-preserving highlight rolloff + sRGB encode (avoids ACES chalky skin blowout)
     color = color / (vec3(1.0) + max(color - vec3(0.88), vec3(0.0)) * 0.45);
-    color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+    vec3 colorClamped = clamp(color, 0.0, 1.0);
+    color = mix(colorClamped * 12.92, 1.055 * pow(max(colorClamped, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), colorClamped));
     outputColor = vec4(color, 1.0);
 }";
 

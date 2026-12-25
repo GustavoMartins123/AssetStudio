@@ -194,7 +194,7 @@ void main()
         discard;
     }
     vec4 color = texture(uColor, uv);
-    if (color.a <= 0.002 && max(max(color.r, color.g), color.b) <= 0.002)
+    if (color.a <= 0.0 && max(max(color.r, color.g), color.b) <= 0.0)
     {
         discard;
     }

@@ -4059,10 +4059,10 @@ public static class Scene3DSceneBuilder
                         var c = kv.Value;
                         if (float.IsFinite(c.R) && float.IsFinite(c.G) && float.IsFinite(c.B))
                         {
-                            float r = Math.Clamp(c.R, 0.08f, 1.0f);
-                            float g = Math.Clamp(c.G, 0.08f, 1.0f);
-                            float b = Math.Clamp(c.B, 0.08f, 1.0f);
-                            float a = float.IsFinite(c.A) ? Math.Clamp(c.A, 0.25f, 1.0f) : 1.0f;
+                            float r = MathF.Max(0f, c.R);
+                            float g = MathF.Max(0f, c.G);
+                            float b = MathF.Max(0f, c.B);
+                            float a = float.IsFinite(c.A) ? Math.Clamp(c.A, 0f, 1.0f) : 1.0f;
                             tint = new System.Numerics.Vector4(r, g, b, a);
                             cache[mat] = tint;
                             return tint;
@@ -5053,18 +5053,28 @@ public static class Scene3DSceneBuilder
         if (emission.LengthSquared() <= 1e-6f && colors != null)
         {
             Color? customCol = null;
+            bool isSrgbLdrEmission = false;
             if (colors.TryGetValue("_EmissionCol", out var c1)) customCol = c1;
             else if (colors.TryGetValue("_EmisColor", out var c2)) customCol = c2;
             else if (colors.TryGetValue("_EmmisiveColor", out var c3)) customCol = c3;
-            else if (colors.TryGetValue("_EmissiveColorLDR", out var c4)) customCol = c4;
+            else if (colors.TryGetValue("_EmissiveColorLDR", out var c4))
+            {
+                customCol = c4;
+                isSrgbLdrEmission = true;
+            }
             else if ((!isTmpShader || (keywords != null && keywords.Contains("GLOW_ON"))) && colors.TryGetValue("_GlowColor", out var c5)) customCol = c5;
 
             if (customCol.HasValue && (hasEmissionTexture || hasEmissionKeyword || (explicitToggle ?? 1f) >= 0.5f))
             {
-                emission = new System.Numerics.Vector3(
-                    MathF.Max(0f, customCol.Value.R),
-                    MathF.Max(0f, customCol.Value.G),
-                    MathF.Max(0f, customCol.Value.B));
+                float er = float.IsFinite(customCol.Value.R) ? MathF.Max(0f, customCol.Value.R) : 0f;
+                float eg = float.IsFinite(customCol.Value.G) ? MathF.Max(0f, customCol.Value.G) : 0f;
+                float eb = float.IsFinite(customCol.Value.B) ? MathF.Max(0f, customCol.Value.B) : 0f;
+                emission = isSrgbLdrEmission
+                    ? new System.Numerics.Vector3(
+                        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(er),
+                        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(eg),
+                        D3D11ShaderPreviewRenderer.SrgbToLinearChannel(eb))
+                    : new System.Numerics.Vector3(er, eg, eb);
             }
         }
 
@@ -5077,7 +5087,7 @@ public static class Scene3DSceneBuilder
             else if (floats.TryGetValue("_EmissionPower", out var i3) && float.IsFinite(i3) && i3 > 0f) intensity = i3;
             if (MathF.Abs(intensity - 1f) > 1e-4f && pbrEmission.LengthSquared() <= 1e-6f)
             {
-                emission *= Math.Clamp(intensity, 0f, 10f);
+                emission *= MathF.Max(0f, intensity);
             }
         }
 

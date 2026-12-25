@@ -286,6 +286,22 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         var srgb = new HashSet<int>();
         var linear = new HashSet<int>();
         var baseMaps = new HashSet<int>();
+        var directTextures = snapshot.DirectTexturesByIndex;
+        // Fallback PBR always shades in Linear HDR regardless of the Unity project color space,
+        // so sRGB albedo/emission sampling is governed by the texture's authored m_ColorSpace.
+        bool UseSrgbSlot(int textureIndex, bool slotRequestsSrgb)
+        {
+            if (!slotRequestsSrgb)
+            {
+                return false;
+            }
+            if (directTextures != null && directTextures.TryGetValue(textureIndex, out var tex) && tex != null)
+            {
+                return tex.m_ColorSpace == 1;
+            }
+            return true;
+        }
+
         var items = snapshot.Items;
         for (int i = 0; i < items.Count; i++)
         {
@@ -294,11 +310,11 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
             if (item.TextureIndex >= 0)
             {
                 baseMaps.Add(item.TextureIndex);
-                srgb.Add(item.TextureIndex);
+                (UseSrgbSlot(item.TextureIndex, slotRequestsSrgb: true) ? srgb : linear).Add(item.TextureIndex);
             }
             if (item.EmissionTextureIndex >= 0)
             {
-                srgb.Add(item.EmissionTextureIndex);
+                (UseSrgbSlot(item.EmissionTextureIndex, slotRequestsSrgb: true) ? srgb : linear).Add(item.EmissionTextureIndex);
             }
             if (item.NormalTextureIndex >= 0)
             {
@@ -313,7 +329,8 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
                 foreach (var map in lit.Maps)
                 {
                     if (map.TextureIndex < 0) continue;
-                    (map.Srgb ? srgb : linear).Add(map.TextureIndex);
+                    bool isSrgb = UseSrgbSlot(map.TextureIndex, map.Srgb);
+                    (isSrgb ? srgb : linear).Add(map.TextureIndex);
                     if (map.Srgb) baseMaps.Add(map.TextureIndex);
                 }
             }

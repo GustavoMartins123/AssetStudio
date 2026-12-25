@@ -357,12 +357,27 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 request.ViewRightHanded,
                 request.ProjectionOpenGl,
                 request.EyeRightHanded);
-            var frame = renderer.Render(
-                draws, view, projection, eye,
-                request.PixelWidth, request.PixelHeight, time, renderToken, renderOptions,
-                sceneLighting: request.EffectiveLighting,
-                cameraNear: request.NearPlane,
-                cameraFar: request.FarPlane);
+            Scene3DShaderFrame frame;
+            try
+            {
+                frame = renderer.Render(
+                    draws, view, projection, eye,
+                    request.PixelWidth, request.PixelHeight, time, renderToken, renderOptions,
+                    sceneLighting: request.EffectiveLighting,
+                    cameraNear: request.NearPlane,
+                    cameraFar: request.FarPlane);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException
+                and not ObjectDisposedException
+                and not OpenGl.OpenGlPreviewDevice.OpenGlPresentBusyException
+                and not Vulkan.VulkanPresentBusyException
+                and not D3D11SharedPresentBusyException
+                && !Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(ex))
+            {
+                // Suppress redundant re-renders of the exact same inputs until camera, viewport, or materials change.
+                Volatile.Write(ref _state.LastRenderedSignature, signature);
+                throw;
+            }
             bool hasUnconvergedTemporal = renderer.HasUnconvergedTemporalState;
             Volatile.Write(ref _state.LastRenderedSignature, signature);
             return new Scene3DShaderRenderOutcome(

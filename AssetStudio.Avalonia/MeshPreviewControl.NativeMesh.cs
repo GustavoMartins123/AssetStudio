@@ -702,9 +702,9 @@ public partial class MeshPreviewControl
     {
         var tint = item.Tint;
         var baseColor = new NumericsVector4(
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(Math.Clamp(tint.X, 0f, 1f)),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(Math.Clamp(tint.Y, 0f, 1f)),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(Math.Clamp(tint.Z, 0f, 1f)),
+            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.X) ? MathF.Max(0f, tint.X) : 0f),
+            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.Y) ? MathF.Max(0f, tint.Y) : 0f),
+            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.Z) ? MathF.Max(0f, tint.Z) : 0f),
             Math.Clamp(float.IsFinite(tint.W) ? tint.W : 1f, 0f, 1f));
         var emission = item.EmissionColor;
         var uv = item.UvScaleOffset;
@@ -713,6 +713,7 @@ public partial class MeshPreviewControl
             uv = new NumericsVector4(1f, 1f, 0f, 0f);
         }
         float roughness = float.IsFinite(item.Roughness) ? Math.Clamp(item.Roughness, 0f, 1f) : 0.65f;
+        // Fallback PBR shades in Linear HDR regardless of project color space; ShaderTextureDecoder respects m_ColorSpace.
         var baseMap = TryReadNativeTexture(snapshot, item.TextureIndex, srgb: true);
         var normalMap = TryReadNativeTexture(snapshot, item.NormalTextureIndex, srgb: false);
         var maskMap = TryReadNativeTexture(snapshot, item.MaskTextureIndex, srgb: false);
@@ -747,7 +748,7 @@ public partial class MeshPreviewControl
         }
         try
         {
-            return ShaderPreviewService.ReadTexture(texture, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: !srgb);
+            return ShaderPreviewService.ReadTexture(texture, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: srgb);
         }
         catch
         {

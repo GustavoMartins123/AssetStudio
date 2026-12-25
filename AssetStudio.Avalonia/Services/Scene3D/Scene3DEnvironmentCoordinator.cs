@@ -162,6 +162,43 @@ internal sealed class Scene3DEnvironmentCoordinator
         TrackTask(task);
     }
 
+    internal static bool ResolveEffectiveLinearColorSpace(Scene3DEnvironmentInfo? env)
+    {
+        if (env == null)
+        {
+            return false;
+        }
+
+        var descriptor = env.PipelineDescriptor;
+        if (descriptor?.Family == RenderPipelineFamily.Hdrp
+            || string.Equals(env.ActiveRenderPipeline, PlayerRenderPipelineSettings.HighDefinition, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(descriptor?.ColorSpace, "Linear", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (string.Equals(descriptor?.ColorSpace, "Gamma", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Match RenderPipelineIdentificationStage when PlayerSettings color space is unknown:
+        // SRP pipelines (URP/LWRP/HDRP/CustomSRP) default to Linear, Built-in defaults to Gamma.
+        if (descriptor != null && descriptor.Family != RenderPipelineFamily.Unknown)
+        {
+            return descriptor.Family != RenderPipelineFamily.BuiltIn;
+        }
+
+        return string.Equals(env.ActiveRenderPipeline, PlayerRenderPipelineSettings.Universal, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(env.ActiveRenderPipeline, PlayerRenderPipelineSettings.Lightweight, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(env.ActiveRenderPipeline, PlayerRenderPipelineSettings.HighDefinition, StringComparison.OrdinalIgnoreCase)
+            || env.UrpSettings != null
+            || env.HdrpSettings != null;
+    }
+
     public void StartDeferredLightmapsAsync(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
@@ -177,6 +214,7 @@ internal sealed class Scene3DEnvironmentCoordinator
         _state.DeferredLightmapLoading = true;
         var entries = deferredLightmaps.ToArray();
         deferredLightmaps.Clear();
+        bool effectiveLinearColorSpace = ResolveEffectiveLinearColorSpace(_state.Snapshot?.Environment);
 
         var task = Task.Run(async () =>
         {
@@ -190,6 +228,7 @@ internal sealed class Scene3DEnvironmentCoordinator
                     session,
                     cache,
                     entries,
+                    effectiveLinearColorSpace,
                     generation,
                     reclaimLohPerLightmap: false,
                     attempted,
@@ -245,6 +284,7 @@ internal sealed class Scene3DEnvironmentCoordinator
         {
             var cache = ResolveShaderSceneCache().CreateScopedView(worker.TryGetUploadedTextureStub);
             var env = snapshot.Environment;
+            bool effectiveLinearColorSpace = ResolveEffectiveLinearColorSpace(env);
 
             if (await LoadSkyboxMaterialAsync(worker, session, env, cache, prepToken, err => fatalError = err).ConfigureAwait(false))
             {
@@ -264,7 +304,7 @@ internal sealed class Scene3DEnvironmentCoordinator
             }
 
             anyEnvUploaded |= await LoadEnvironmentReflectionCubemapAsync(
-                worker, session, env, cache, prepToken, err => fatalError = err).ConfigureAwait(false);
+                worker, session, env, cache, effectiveLinearColorSpace, prepToken, err => fatalError = err).ConfigureAwait(false);
 
             if (initialLightmapQueue is { Count: > 0 })
             {
@@ -274,6 +314,7 @@ internal sealed class Scene3DEnvironmentCoordinator
                     session,
                     cache,
                     orderedLightmaps,
+                    effectiveLinearColorSpace,
                     generation,
                     reclaimLohPerLightmap: true,
                     attempted: null,
@@ -282,7 +323,7 @@ internal sealed class Scene3DEnvironmentCoordinator
             }
 
             anyEnvUploaded |= await LoadReflectionProbesAsync(
-                worker, session, snapshot.ReflectionProbes, cache, probeBoundsList, prepToken, err => fatalError = err).ConfigureAwait(false);
+                worker, session, snapshot.ReflectionProbes, cache, effectiveLinearColorSpace, probeBoundsList, prepToken, err => fatalError = err).ConfigureAwait(false);
 
             if (env?.HdrpDecalProjectors is { Count: > 0 } hdrpDecals)
             {
@@ -552,6 +593,7 @@ internal sealed class Scene3DEnvironmentCoordinator
         Scene3DShaderAssetSession session,
         Scene3DEnvironmentInfo? env,
         ShaderPreviewSceneCache cache,
+        bool linearColorSpace,
         CancellationToken prepToken,
         Action<string> setFatalError)
     {
@@ -573,7 +615,7 @@ internal sealed class Scene3DEnvironmentCoordinator
                 return false;
             }
 
-            var reflTex = session.TryPrepareTexture(reflRef, linearColorSpace: true, cache, prepToken, out var reflFormat);
+            var reflTex = session.TryPrepareTexture(reflRef, linearColorSpace: linearColorSpace, cache, prepToken, out var reflFormat);
             if (reflTex is { Dimension: ShaderPreviewTextureDimension.Cube })
             {
                 await worker.EnqueueUploadAsync(
@@ -605,6 +647,7 @@ internal sealed class Scene3DEnvironmentCoordinator
         Scene3DShaderAssetSession session,
         ShaderPreviewSceneCache cache,
         IReadOnlyList<Scene3DLightmapEntry> entries,
+        bool linearColorSpace,
         int generation,
         bool reclaimLohPerLightmap,
         HashSet<int>? attempted,
@@ -621,23 +664,23 @@ internal sealed class Scene3DEnvironmentCoordinator
                 attempted?.Add(entry.Index);
                 try
                 {
-                    var colorTex = session.TryPrepareTexture(entry.ColorLightmap, linearColorSpace: true, cache, prepToken, out var colorFormat);
+                    var colorTex = session.TryPrepareTexture(entry.ColorLightmap, linearColorSpace: linearColorSpace, cache, prepToken, out var colorFormat, out int colorLightmapFormat);
                     if (colorTex is not { Dimension: ShaderPreviewTextureDimension.Texture2D })
                         throw new InvalidDataException("Missing color lightmap texture.");
 
                     var dirTex = entry.DirLightmap.IsValid
-                        ? session.TryPrepareTexture(entry.DirLightmap, linearColorSpace: true, cache, prepToken, out _)
+                        ? session.TryPrepareTexture(entry.DirLightmap, linearColorSpace: false, cache, prepToken, out _)
                         : null;
                     if (entry.DirLightmap.IsValid && dirTex is not { Dimension: ShaderPreviewTextureDimension.Texture2D })
                         throw new InvalidDataException("Missing directional lightmap texture.");
 
                     var maskTex = entry.ShadowMask.IsValid
-                        ? session.TryPrepareTexture(entry.ShadowMask, linearColorSpace: true, cache, prepToken, out _)
+                        ? session.TryPrepareTexture(entry.ShadowMask, linearColorSpace: false, cache, prepToken, out _)
                         : null;
                     if (entry.ShadowMask.IsValid && maskTex is not { Dimension: ShaderPreviewTextureDimension.Texture2D })
                         throw new InvalidDataException("Missing shadow mask texture.");
 
-                    var gpuEntry = new Scene3DLightmapGpuEntry(entry.Index, colorTex, colorFormat, dirTex, maskTex);
+                    var gpuEntry = new Scene3DLightmapGpuEntry(entry.Index, colorTex, colorFormat, dirTex, maskTex, colorLightmapFormat);
                     await worker.EnqueueUploadAsync(r =>
                     {
                         if (generation != _state.Generation || prepToken.IsCancellationRequested || _state.IsSuspendedForHiddenTab)
@@ -701,6 +744,7 @@ internal sealed class Scene3DEnvironmentCoordinator
         Scene3DShaderAssetSession session,
         IReadOnlyList<Scene3DReflectionProbeInfo>? probes,
         ShaderPreviewSceneCache cache,
+        bool linearColorSpace,
         List<Scene3DReflectionProbeBounds> probeBoundsList,
         CancellationToken prepToken,
         Action<string> setFatalError)
@@ -725,7 +769,7 @@ internal sealed class Scene3DEnvironmentCoordinator
 
                 try
                 {
-                    var cubeTex = session.TryPrepareTexture(probe.EffectiveTexture, linearColorSpace: true, cache, prepToken, out var cubeFormat);
+                    var cubeTex = session.TryPrepareTexture(probe.EffectiveTexture, linearColorSpace: linearColorSpace, cache, prepToken, out var cubeFormat);
                     if (cubeTex is not { Dimension: ShaderPreviewTextureDimension.Cube })
                     {
                         continue;

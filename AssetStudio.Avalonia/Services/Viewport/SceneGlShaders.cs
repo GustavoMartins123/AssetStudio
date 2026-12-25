@@ -91,12 +91,18 @@ const float SCENE_PI = 3.14159265359;
 
 vec3 sceneSrgbToLinear(vec3 c)
 {
-	return pow(max(c, vec3(0.0)), vec3(2.2));
+	vec3 x = max(c, vec3(0.0));
+	vec3 lo = x / 12.92;
+	vec3 hi = pow(max((x + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+	return mix(lo, hi, step(vec3(0.04045), x));
 }
 
 vec3 sceneLinearToSrgb(vec3 c)
 {
-	return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+	vec3 x = clamp(c, 0.0, 1.0);
+	vec3 lo = x * 12.92;
+	vec3 hi = 1.055 * pow(max(x, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+	return mix(lo, hi, step(vec3(0.0031308), x));
 }
 
 vec3 sceneAcesToneMap(vec3 x)
@@ -199,7 +205,6 @@ void main()
 	else if (alphaMode == 2 || vTint.a < 0.99)
 	{
 		outAlpha = clamp(alpha, 0.0, 1.0);
-		if (outAlpha < 0.02) discard;
 	}
 
 	float ao = 1.0;
@@ -369,8 +374,7 @@ void main()
 	if (isUnlit == 1)
 	{
 		vec3 unlit = albedo + emission;
-		vec3 mappedUnlit = (unlit.r > 1.0 || unlit.g > 1.0 || unlit.b > 1.0) ? sceneAcesToneMap(unlit) : clamp(unlit, 0.0, 1.0);
-		outputColor = vec4(sceneLinearToSrgb(mappedUnlit), outAlpha);
+		outputColor = vec4(sceneLinearToSrgb(sceneAcesToneMap(unlit)), outAlpha);
 		return;
 	}
 

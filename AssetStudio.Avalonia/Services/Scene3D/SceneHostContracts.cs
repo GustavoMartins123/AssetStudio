@@ -65,6 +65,8 @@ internal interface ISceneStreamHost : ISceneViewLifetime, ISceneAssetSource
     long GetPendingScene3DMeshUploadBytes();
     int GetPendingScene3DTextureUploadCount();
     void ApplyScene3DTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch, bool forceGlUpload = false);
+    bool SupportsHighPrecisionTextureBatch => false;
+    void ApplyScene3DHighPrecisionTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)> batch, bool forceGlUpload = false) { }
     void NotifyDeferredGlFallbackSyncCompleted(Scene3DPreviewSnapshot snapshot, bool syncedMeshes, bool syncedTextures, bool completedSuccessfully);
     void OnScene3DMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot);
 }

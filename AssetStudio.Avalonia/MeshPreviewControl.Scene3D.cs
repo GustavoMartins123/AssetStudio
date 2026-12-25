@@ -2009,6 +2009,50 @@ namespace AssetStudio.Avalonia
             }
         }
 
+        internal void ApplyScene3DHighPrecisionTextureBatch(
+            Scene3DPreviewSnapshot expectedSnapshot,
+            IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)> batch,
+            bool forceGlUpload = false)
+        {
+            if (expectedSnapshot == null || batch == null || batch.Count == 0)
+            {
+                return;
+            }
+
+            bool deferGlUpload = ShouldDeferOpenGlStreamingUploads(forceGlUpload);
+            lock (scene3DUploadLock)
+            {
+                if (!IsUnifiedSceneRendererActive || !ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
+                {
+                    return;
+                }
+
+                if (deferGlUpload)
+                {
+                    scene3DGlTexturesDeferred = true;
+                    if (scene3DGlTextureSyncInFlight)
+                    {
+                        scene3DGlTextureDeferredWhileSyncing = true;
+                    }
+                }
+                else
+                {
+                    _uploads.AddHighPrecisionTexturesLocked(batch);
+                }
+            }
+
+            if (!deferGlUpload)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (IsUnifiedSceneRendererActive && ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
+                    {
+                        RequestNextFrameRendering();
+                    }
+                }, DispatcherPriority.Render);
+            }
+        }
+
         public void ResetSceneFreeCamera()
         {
             if (activeSceneSnapshot != null && activeSceneViewModel != null)

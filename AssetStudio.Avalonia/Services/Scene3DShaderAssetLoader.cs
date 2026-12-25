@@ -323,7 +323,16 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         ShaderPreviewSceneCache? cache,
         CancellationToken cancellationToken,
         out TextureFormat sourceFormat) =>
-        _environmentLoader.TryPrepareTexture(textureRef, linearColorSpace, cache, cancellationToken, out sourceFormat);
+        _environmentLoader.TryPrepareTexture(textureRef, linearColorSpace, cache, cancellationToken, out sourceFormat, out _);
+
+    public ShaderPreviewTexture? TryPrepareTexture(
+        Scene3DAssetRef textureRef,
+        bool linearColorSpace,
+        ShaderPreviewSceneCache? cache,
+        CancellationToken cancellationToken,
+        out TextureFormat sourceFormat,
+        out int lightmapFormat) =>
+        _environmentLoader.TryPrepareTexture(textureRef, linearColorSpace, cache, cancellationToken, out sourceFormat, out lightmapFormat);
 
     /// <summary>
     /// On-demand loader for Unity <see cref="LightProbes"/> assets referenced by <see cref="Scene3DEnvironmentInfo.LightProbesAsset"/>.

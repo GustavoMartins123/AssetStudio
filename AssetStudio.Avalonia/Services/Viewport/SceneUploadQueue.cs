@@ -21,7 +21,14 @@ internal readonly struct PendingScene3DMeshUpload
 
 internal readonly struct PendingScene3DTextureUpload
 {
-    public PendingScene3DTextureUpload(int loadId, int textureIndex, byte[] rgba, int width, int height, bool preserveAlpha)
+    public PendingScene3DTextureUpload(
+        int loadId,
+        int textureIndex,
+        byte[] rgba,
+        int width,
+        int height,
+        bool preserveAlpha,
+        ShaderPreviewTexture? highPrecisionTexture = null)
     {
         LoadId = loadId;
         TextureIndex = textureIndex;
@@ -29,6 +36,7 @@ internal readonly struct PendingScene3DTextureUpload
         Width = width;
         Height = height;
         PreserveAlpha = preserveAlpha;
+        HighPrecisionTexture = highPrecisionTexture;
     }
 
     public int LoadId { get; }
@@ -37,6 +45,7 @@ internal readonly struct PendingScene3DTextureUpload
     public int Width { get; }
     public int Height { get; }
     public bool PreserveAlpha { get; }
+    public ShaderPreviewTexture? HighPrecisionTexture { get; }
 }
 
 /// <summary>Bounded to one viewport. Producers publish under SyncRoot. The GL thread
@@ -139,6 +148,27 @@ internal sealed class SceneUploadQueue
                 _textures.Add(new PendingScene3DTextureUpload(_generation, item.TextureIndex, item.Rgba,
                     item.Width, item.Height, item.PreserveAlpha));
                 added += item.Rgba.LongLength;
+            }
+        }
+        if (added > 0)
+        {
+            Interlocked.Add(ref _textureBytes, added);
+        }
+    }
+
+    internal void AddHighPrecisionTexturesLocked(IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)> batch)
+    {
+        long added = 0;
+        for (int i = 0; i < batch.Count; i++)
+        {
+            var item = batch[i];
+            if (item.TextureIndex >= 0 && item.Texture is { Width: > 0, Height: > 0, Pixels.Length: > 0 })
+            {
+                bool preserveAlpha = item.Texture.Format is PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.Rgba32Float;
+                _textures.Add(new PendingScene3DTextureUpload(
+                    _generation, item.TextureIndex, Array.Empty<byte>(),
+                    item.Texture.Width, item.Texture.Height, preserveAlpha: preserveAlpha, highPrecisionTexture: item.Texture));
+                added += item.Texture.Pixels.LongLength;
             }
         }
         if (added > 0)

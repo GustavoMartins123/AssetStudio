@@ -90,7 +90,7 @@ internal sealed class SceneIncrementalUploads(
             List<(int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha, ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex)> prepared;
             try
             {
-                prepared = PrepareFallbackTextureUploads(batch, usageMap, snapshotHash, prepToken);
+                prepared = PrepareFallbackTextureUploads(snapshot, batch, usageMap, snapshotHash, prepToken);
                 if (prepared.Count == 0)
                 {
                     return;
@@ -144,11 +144,13 @@ internal sealed class SceneIncrementalUploads(
 
     private List<(int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha, ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex)>
         PrepareFallbackTextureUploads(
+            Scene3DPreviewSnapshot snapshot,
             IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch,
             Scene3DStreamTextureUsageMap usageMap,
             int snapshotHash,
             CancellationToken prepToken)
     {
+        var directTextures = snapshot.DirectTexturesByIndex;
         var prepared = new List<(int, int, int, bool, bool, ShaderPreviewTexture?, ShaderPreviewTexture?)>(batch.Count);
         for (int i = 0; i < batch.Count; i++)
         {
@@ -162,12 +164,43 @@ internal sealed class SceneIncrementalUploads(
             bool isBaseMap = usageMap.BaseMapIndices.Contains(entry.TextureIndex);
             bool needSrgb = usageMap.SrgbIndices.Contains(entry.TextureIndex);
             bool needLinear = usageMap.LinearIndices.Contains(entry.TextureIndex);
-            if (!needSrgb && !needLinear) needSrgb = true;
+
+            Texture2D? directTex = null;
+            if (directTextures != null)
+            {
+                directTextures.TryGetValue(entry.TextureIndex, out directTex);
+            }
+            bool isLinearAuthored = directTex != null && directTex.m_ColorSpace == 0;
+            if (needSrgb && isLinearAuthored)
+            {
+                needSrgb = false;
+                needLinear = true;
+            }
+            if (!needSrgb && !needLinear)
+            {
+                needLinear = true;
+            }
 
             bool hasTransparent = (entry.PreserveAlpha || isBaseMap)
                 && ScenePbrMaterials.HasTransparentPixels(entry.Rgba);
 
             string baseKey = $"scene-fb-tex:{snapshotHash}:{entry.TextureIndex}";
+            if (directTex != null && SceneTextureStreamer.RequiresHighPrecisionDecode(directTex.m_TextureFormat))
+            {
+                try
+                {
+                    var hpTex = Shaders.Textures.ShaderTextureDecoder.ReadTexture(
+                        directTex, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: false);
+                    var keyedHp = hpTex with { AssetCacheKey = $"{baseKey}:hp" };
+                    prepared.Add((entry.TextureIndex, keyedHp.Width, keyedHp.Height, hasTransparent, entry.PreserveAlpha, null, keyedHp));
+                    continue;
+                }
+                catch
+                {
+                    // Fall back to standard RGBA8 upload if high-precision decode is unsupported for this asset.
+                }
+            }
+
             byte[] bottomUp = ScenePbrMaterials.FlipRgbaRowsVertically(entry.Rgba, entry.Width, entry.Height);
             var srgbTex = needSrgb
                 ? ScenePbrMaterials.CreateShaderPreviewTextureFromBottomUpRgba(bottomUp, entry.Width, entry.Height, srgb: true, $"{baseKey}:srgb")
