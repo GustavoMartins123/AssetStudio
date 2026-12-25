@@ -9,11 +9,11 @@ AssetStudio is a cross-platform (Windows x64, Linux x64, and macOS x64/ARM64) de
 
 * [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md): Unity versions, asset families, build variants, and platform support matrix with evidence levels.
 * [`docs/EXPORT_FORMATS.md`](docs/EXPORT_FORMATS.md): what each export format preserves, approximates, or drops, plus verification steps and report contracts.
-* [`docs/CLI.md`](docs/CLI.md): headless `AssetStudio.CLI` commands, export options, JSON reports, stream separation, and exit codes.
-* [`docs/PROJECTS_AND_CACHE.md`](docs/PROJECTS_AND_CACHE.md): installation layouts, native dependencies (`Texture2DDecoderNative`, FFmpeg), Project Root vs. caches, recovery, and troubleshooting.
+* [`docs/CLI.md`](docs/CLI.md): headless `AssetStudio.CLI` commands, export options, JSON and performance regression reports, stream separation, and exit codes.
+* [`docs/PROJECTS_AND_CACHE.md`](docs/PROJECTS_AND_CACHE.md): installation layouts, native dependencies (`Texture2DDecoderNative`, FFmpeg), Project Root vs. caches, storage/temp configuration, environment variables, recovery, and troubleshooting.
 * [`docs/DECRYPTION_AND_FORMATS.md`](docs/DECRYPTION_AND_FORMATS.md): declarative decryption profile format, supported cipher modes, diagnostic categories, and out-of-scope middleware banks.
-* [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): codebase layer map, shared GUI/CLI pipelines, and lifecycle/disposal contracts.
-* [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md): reproducible synthetic benchmark methodology and runner.
+* [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): codebase layer map, shared GUI/CLI pipelines, memory/VRAM/cache/concurrency architecture, performance diagnostics, and lifecycle/disposal contracts.
+* [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md): reproducible synthetic, large-scale, and endurance benchmark methodology, reproduction conditions, and runners.
 * [`CONTRIBUTING.md`](CONTRIBUTING.md): build setup, test policy, Pure-MVVM rules, and release checklist.
 
 ## Attribution and maintenance note
@@ -117,6 +117,8 @@ There are two project-related caches:
 ```
 
   Stores decompressed bundle block data on disk as `.blocks` files when lazy or low-memory loading is active, so unchanged bundles do not need to be decompressed again.
+
+Translated shaders and pipeline caches are also stored under `ShaderCache` (in the primary cache root or `ASSETSTUDIO_SHADER_CACHE_DIR`). Cache location, multi-volume temp spillover directories, and disk cache budgets can be configured with `ASSETSTUDIO_CACHE_DIR`, `ASSETSTUDIO_TEMP_DIRS`, and `ASSETSTUDIO_DISK_CACHE_BUDGET_MB`; see [`docs/PROJECTS_AND_CACHE.md`](docs/PROJECTS_AND_CACHE.md).
 
 Deleting a project from Project Manager removes only AssetStudio's project entry, saved settings, copied icons, index cache, and decompressed cache folder for that project root. The original game or Unity project folder is not deleted.
 
