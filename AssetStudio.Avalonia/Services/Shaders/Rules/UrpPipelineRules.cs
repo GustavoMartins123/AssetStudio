@@ -188,6 +188,15 @@ internal static class UrpPipelineRules
         }
     }
 
+    internal static bool IsDeferredPath(Scene3DUrpRendererSettings? urpSettings) =>
+        urpSettings is { IsDeferred: true };
+
+    internal static bool IsDeferredPlusPath(Scene3DUrpRendererSettings? urpSettings) =>
+        urpSettings is { IsDeferredPlus: true };
+
+    internal static bool UsesClusteredLighting(Scene3DUrpRendererSettings? urpSettings) =>
+        urpSettings is { UsesClusteredLighting: true };
+
     internal static bool ShouldPreferForwardPlus(
         RenderPipelineKind pipelineKind,
         IReadOnlySet<string> passDeclared,
@@ -202,7 +211,7 @@ internal static class UrpPipelineRules
         {
             return false;
         }
-        return options.UrpSettings is { RenderingMode: 2 }
+        return options.UrpSettings is { UsesClusteredLighting: true }
             || options.AdditionalLightCount > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights
             || options.ReflectionProbeCount > 2;
     }

@@ -172,7 +172,11 @@ internal sealed partial class SceneCameraReader
 
     private SceneCameraData ReadHdrpScene(SerializedFile[] files, List<CameraSource> sources,
         Scene3DCameraInfo[] cameras, List<Scene3DLightInfo> lights, List<Scene3DReflectionProbeInfo>? reflectionProbes,
-        SerializedFile player, MonoBehaviour pipeline, MonoScript pipelineScript)
+        SerializedFile player, MonoBehaviour pipeline, MonoScript pipelineScript,
+        SettingProvenance pipelineProvenance = SettingProvenance.SerializedProven,
+        List<ResolvedPipelineConflict>? pipelineConflicts = null,
+        string? chosenSource = null,
+        PlayerSettingsMetadata playerMetadata = default)
     {
         var globalRef = PlayerRenderPipelineSettings.ReadGlobalSettings(player, typeTrees, HdrpFrameSettings.PipelineType)
             ?? PlayerRenderPipelineSettings.ReadGlobalSettings(player, typeTrees, HdrpFrameSettings.LegacyPipelineType);
@@ -197,7 +201,15 @@ internal sealed partial class SceneCameraReader
         }
         else if (TryReadHdrp8FrameSettings(pipeline, pipelineScript, out var hdrp8Defaults))
         {
-            defaults = hdrp8Defaults;
+            var (litMode8, litProv8) = ReadHdrpAssetLitShaderMode(pipeline, pipelineScript);
+            defaults = hdrp8Defaults with
+            {
+                Capabilities = hdrp8Defaults.Capabilities with
+                {
+                    SupportedLitShaderMode = litMode8,
+                    Provenance = litProv8 != SettingProvenance.Default ? litProv8 : SettingProvenance.SerializedProven
+                }
+            };
         }
         else if (TryReadHdrp10FrameSettings(pipeline, pipelineScript, out var hdrp10Defaults))
         {
@@ -207,7 +219,16 @@ internal sealed partial class SceneCameraReader
         {
             throw new InvalidDataException("The player's HDRP global settings are unavailable.");
         }
+        var conflicts = pipelineConflicts != null
+            ? new List<ResolvedPipelineConflict>(pipelineConflicts)
+            : new List<ResolvedPipelineConflict>();
+        int assetLitShaderMode = defaults.Capabilities.SupportedLitShaderMode;
+        SettingProvenance assetProvenance = defaults.Capabilities.Provenance != SettingProvenance.Default
+            ? defaults.Capabilities.Provenance
+            : pipelineProvenance;
         Scene3DHdrpFrameSettings? active = null;
+        string activeCameraName = string.Empty;
+        bool activeIsMain = false;
         uint? mainCameraVolumeMask = null;
         uint? firstActiveCameraVolumeMask = null;
         for (int i = 0; i < sources.Count; i++)
@@ -216,22 +237,77 @@ internal sealed partial class SceneCameraReader
             var (cameraFields, cameraData) = ReadHdrpCameraData(source.Owner, source.Transform);
             if (cameraData.HasValue)
             {
-                cameras[i] = source.Info with { Hdrp = cameraData.Value };
+                var resolvedCamData = cameraData.Value with
+                {
+                    SupportedLitShaderMode = assetLitShaderMode,
+                    Provenance = cameraData.Value.Provenance != SettingProvenance.Default
+                        ? cameraData.Value.Provenance
+                        : assetProvenance
+                };
+                var resolvedPath = RenderPathKindMapping.ResolveHdrpCameraPath(
+                    resolvedCamData.CameraLitShaderMode,
+                    assetLitShaderMode);
+                cameras[i] = source.Info with
+                {
+                    Hdrp = resolvedCamData,
+                    RenderingPath = resolvedPath,
+                    SettingsProvenance = CombineProvenance(source.Info.SettingsProvenance, resolvedCamData.Provenance)
+                };
                 if (source.Info.IsActive)
                 {
-                    firstActiveCameraVolumeMask ??= cameraData.Value.VolumeLayerMask;
+                    firstActiveCameraVolumeMask ??= resolvedCamData.VolumeLayerMask;
                     if (source.Info.IsMain)
-                        mainCameraVolumeMask ??= cameraData.Value.VolumeLayerMask;
+                        mainCameraVolumeMask ??= resolvedCamData.VolumeLayerMask;
                 }
+            }
+            else
+            {
+                cameras[i] = source.Info with
+                {
+                    RenderingPath = RenderPathKindMapping.FromHdrpSupportedLitShaderMode(assetLitShaderMode)
+                };
             }
 
             if (!source.Info.IsActive) continue;
-            var settings = defaults.ForCamera(cameraFields);
-            if (active.HasValue && active != settings)
-                throw new NotSupportedException("The active HDRP cameras require different material variants in the same scene.");
-            active = settings;
+            var settings = defaults.ForCamera(cameraFields) with
+            {
+                SupportedLitShaderMode = assetLitShaderMode,
+                Provenance = assetProvenance
+            };
+            if (!active.HasValue)
+            {
+                active = settings;
+                activeCameraName = source.Info.Name;
+                activeIsMain = source.Info.IsMain;
+            }
+            else if (active.Value != settings)
+            {
+                if (source.Info.IsMain && !activeIsMain)
+                {
+                    conflicts.Add(new ResolvedPipelineConflict(
+                        "HdrpCameraFrameSettings",
+                        $"Active HDRP cameras have differing frame settings; selected main camera '{source.Info.Name}' over '{activeCameraName}'.",
+                        ChosenSource: source.Info.Name,
+                        IgnoredSource: activeCameraName));
+                    active = settings;
+                    activeCameraName = source.Info.Name;
+                    activeIsMain = true;
+                }
+                else
+                {
+                    conflicts.Add(new ResolvedPipelineConflict(
+                        "HdrpCameraFrameSettings",
+                        $"Active HDRP camera '{source.Info.Name}' uses differing frame settings from '{activeCameraName}'; preserving per-camera data and using '{activeCameraName}' as scene default.",
+                        ChosenSource: activeCameraName,
+                        IgnoredSource: source.Info.Name));
+                }
+            }
         }
-        var frame = active ?? defaults.ForCamera(null);
+        var frame = active ?? (defaults.ForCamera(null) with
+        {
+            SupportedLitShaderMode = assetLitShaderMode,
+            Provenance = assetProvenance
+        });
         var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal)
         {
             ["_EnableLightLayers"] = new(frame.LightLayers ? 1 : 0, 0, 0, 0),
@@ -381,8 +457,30 @@ internal sealed partial class SceneCameraReader
         {
             Logger.Warning($"Atmospheric height fog could not be prepared: {ex.Message}");
         }
+        var hdrpDescriptor = new RenderPipelineDescriptor
+        {
+            Family = RenderPipelineFamily.Hdrp,
+            DisplayName = PlayerRenderPipelineSettings.HighDefinition,
+            Generation = frame.HdrpGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            RenderingPath = RenderPathKindMapping.FromHdrpSupportedLitShaderMode(frame.SupportedLitShaderMode),
+            ColorSpace = string.IsNullOrWhiteSpace(playerMetadata.ColorSpaceName) ? "Unknown" : playerMetadata.ColorSpaceName,
+            Platform = playerMetadata.Platform != BuildTarget.NoTarget && playerMetadata.Platform != BuildTarget.UnknownPlatform
+                ? playerMetadata.Platform
+                : player.m_TargetPlatform,
+            ActiveQualityLevelIndex = playerMetadata.ActiveQualityIndex,
+            ActiveQualityLevelName = playerMetadata.ActiveQualityName,
+            QualityOverrideActive = playerMetadata.QualityOverrideActive,
+            PipelineAssetName = pipeline.m_Name,
+            PipelineScriptClassName = pipelineScript.m_ClassName,
+            GlobalSettingsName = globals?.m_Name,
+            Conflicts = conflicts,
+            Diagnostics = chosenSource != null ? [$"Selected via {chosenSource}"] : Array.Empty<string>(),
+            SignatureFiles = CollectSignatureFiles(files, player, pipeline.assetsFile, globals?.assetsFile)
+        };
         return new(cameras, null, [], vectors, ActiveRenderPipeline: PlayerRenderPipelineSettings.HighDefinition,
-            HdrpSettings: frame, HeightFog: fog, HdrpVolumes: hdrpVolumes, HdrpDecalProjectors: decalProjectors);
+            HdrpSettings: frame, HeightFog: fog, HdrpVolumes: hdrpVolumes, HdrpDecalProjectors: decalProjectors,
+            PipelineDescriptor: hdrpDescriptor,
+            EnvironmentProvenance: pipelineProvenance);
     }
 
     private Scene3DHdrpVolumeStack ReadHdrpVolumeStack(
@@ -868,7 +966,46 @@ internal sealed partial class SceneCameraReader
             return new HdrpFrameSettings(capabilities, d1, d2);
         }
 
-        return HdrpFrameSettings.Read(pipeline, pipelineScript, globals, globalScript, behaviourFields);
+        var baseSettings = HdrpFrameSettings.Read(pipeline, pipelineScript, globals, globalScript, behaviourFields);
+        var (litMode, litProv) = ReadHdrpAssetLitShaderMode(pipeline, pipelineScript);
+        return baseSettings with
+        {
+            Capabilities = baseSettings.Capabilities with
+            {
+                SupportedLitShaderMode = litMode,
+                Provenance = litProv != SettingProvenance.Default ? litProv : SettingProvenance.SerializedProven
+            }
+        };
+    }
+
+    private (int Mode, SettingProvenance Provenance) ReadHdrpAssetLitShaderMode(MonoBehaviour pipeline, MonoScript pipelineScript)
+    {
+        if (TryReadFields(pipeline, pipelineScript, out var fields) && fields != null
+            && fields.Contains("m_RenderPipelineSettings") && fields["m_RenderPipelineSettings"] is IDictionary rps
+            && rps.Contains("supportedLitShaderMode") && rps["supportedLitShaderMode"] is int fieldMode
+            && fieldMode is >= 0 and <= 2)
+        {
+            return (fieldMode, SettingProvenance.SerializedProven);
+        }
+
+        try
+        {
+            byte[] body = ReadBinaryBody(pipeline, static (reader, end) =>
+            {
+                int remaining = checked((int)(end - reader.Position));
+                return remaining > 0 ? reader.ReadBytes(remaining) : Array.Empty<byte>();
+            });
+            if (LegacySrpStrippedDecoders.TryDecodeHdrpPipelineAsset(body, pipeline.assetsFile.version, out var decoded, out _)
+                && decoded.SupportedLitShaderMode is >= 0 and <= 2)
+            {
+                return (decoded.SupportedLitShaderMode, SettingProvenance.SerializedProven);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or OverflowException)
+        {
+        }
+
+        return (2, SettingProvenance.Default);
     }
 
     private enum Hdrp7Or9StrippedLayout
@@ -1411,7 +1548,9 @@ internal sealed partial class SceneCameraReader
         for (int i = 0; i < 8; i++)
             SkipBinaryString(reader, end);
         RequireBytes(reader, end, 9 * sizeof(int));
-        SkipBytes(reader, end, 8 * sizeof(int)); // 4 bools + colorBufferFormat + supportCustomPass + customBufferFormat + litShaderMode
+        SkipBytes(reader, end, 7 * sizeof(int)); // 4 bools + colorBufferFormat + supportCustomPass + customBufferFormat
+        int rawLitShaderMode = reader.ReadInt32();
+        bool hasLitShaderMode = rawLitShaderMode is >= 0 and <= 2;
         bool decals = ReadAlignedBool(reader, end);
 
         int decalBufferCount = decals ? 3 : 0;
@@ -1445,7 +1584,9 @@ internal sealed partial class SceneCameraReader
             DecalDrawDistance: decalDrawDistance,
             dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
             punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
-            HdrpGeneration: generation);
+            HdrpGeneration: generation,
+            SupportedLitShaderMode: hasLitShaderMode ? rawLitShaderMode : 2,
+            Provenance: hasLitShaderMode ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
     }
 
     private static Scene3DHdrpFrameSettings ReadStrippedHdrp8Capabilities(ObjectReader reader, long end, int generation = 8)
@@ -1490,7 +1631,9 @@ internal sealed partial class SceneCameraReader
             DecalDrawDistance: decalDrawDistance,
             dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
             punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
-            HdrpGeneration: generation);
+            HdrpGeneration: generation,
+            SupportedLitShaderMode: 2,
+            Provenance: SettingProvenance.Inferred);
     }
 
     private bool TryReadHdrp10FrameSettings(MonoBehaviour pipeline, MonoScript pipelineScript, out HdrpFrameSettings defaults)
@@ -1675,6 +1818,14 @@ internal sealed partial class SceneCameraReader
             punctualRes = ReadScalableIntSettingFromDict(shadowInit, "shadowResolutionPunctual", punctualRes);
         }
 
+        int supportedLitShaderMode = 2;
+        SettingProvenance provenance = SettingProvenance.Inferred;
+        if (settings.Contains("supportedLitShaderMode") && settings["supportedLitShaderMode"] is int lsm && lsm is >= 0 and <= 2)
+        {
+            supportedLitShaderMode = lsm;
+            provenance = SettingProvenance.SerializedProven;
+        }
+
         return new(
             layers,
             decals,
@@ -1685,7 +1836,9 @@ internal sealed partial class SceneCameraReader
             decalDrawDistance,
             dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
             punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
-            generation);
+            generation,
+            SupportedLitShaderMode: supportedLitShaderMode,
+            Provenance: provenance);
     }
 
     private static (int R0, int R1, int R2, int R3) ReadScalableIntSettingFromDict(
@@ -1721,7 +1874,9 @@ internal sealed partial class SceneCameraReader
         bool layers = ReadAlignedBool(reader, end);
         for (int i = 0; i < 8; i++)
             SkipBinaryString(reader, end); // lightLayerName0..7
-        SkipBytes(reader, end, 8 * sizeof(int)); // supportDistortion..supportedLitShaderMode (incl. customBufferFormat)
+        SkipBytes(reader, end, 7 * sizeof(int)); // supportDistortion..customBufferFormat
+        int rawLitShaderMode = reader.ReadInt32();
+        bool hasLitShaderMode = rawLitShaderMode is >= 0 and <= 2;
         SkipBinaryScalableSetting(reader, end); // planarReflectionResolution
         bool decals = ReadAlignedBool(reader, end);
         bool rawDecalLayers = ReadAlignedBool(reader, end);
@@ -1757,7 +1912,9 @@ internal sealed partial class SceneCameraReader
             DecalDrawDistance: decalDrawDistance,
             dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
             punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
-            HdrpGeneration: 10);
+            HdrpGeneration: 10,
+            SupportedLitShaderMode: hasLitShaderMode ? rawLitShaderMode : 2,
+            Provenance: hasLitShaderMode ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
     }
 
     private static Scene3DHdrpFrameSettings ReadStrippedHdrp10Capabilities(ObjectReader reader, long end, int generation = 10)
@@ -1766,10 +1923,14 @@ internal sealed partial class SceneCameraReader
         SkipBinaryScalableSetting(reader, end);  // sssSampleBudget
         SkipBytes(reader, end, sizeof(int));     // supportVolumetrics (no supportVolumetricClouds in HDRP 9/10)
         bool layers = ReadAlignedBool(reader, end);
-        SkipBytes(reader, end, 7 * sizeof(int)); // supportDistortion..supportedLitShaderMode
+        SkipBytes(reader, end, 6 * sizeof(int)); // supportDistortion..supportCustomPass
+        int rawLitShaderMode = reader.ReadInt32();
+        bool hasLitShaderMode = rawLitShaderMode is >= 0 and <= 2;
         bool decals = ReadAlignedBool(reader, end);
         if (reader.Position >= end)
-            return new(layers, decals, decals ? 3 : 0, HdrpGeneration: generation);
+            return new(layers, decals, decals ? 3 : 0, HdrpGeneration: generation,
+                SupportedLitShaderMode: hasLitShaderMode ? rawLitShaderMode : 2,
+                Provenance: hasLitShaderMode ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
         bool rawDecalLayers = ReadAlignedBool(reader, end);
         bool decalLayers = decals && rawDecalLayers;
 
@@ -1809,7 +1970,9 @@ internal sealed partial class SceneCameraReader
             DecalDrawDistance: decalDrawDistance,
             dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
             punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
-            HdrpGeneration: generation);
+            HdrpGeneration: generation,
+            SupportedLitShaderMode: hasLitShaderMode ? rawLitShaderMode : 2,
+            Provenance: hasLitShaderMode ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
     }
 
     private static Scene3DHdrpFrameSettings ReadStrippedHdrp17Point3Or5Capabilities(ObjectReader reader, long end, bool is17Point5)
@@ -1839,12 +2002,16 @@ internal sealed partial class SceneCameraReader
         SkipBytes(reader, end, 2 * sizeof(int)); // supportVolumetrics, supportVolumetricClouds
         bool layers = ReadAlignedBool(reader, end);
         SkipBytes(reader, end, sizeof(int)); // renderingLayerMaskBuffer
-        SkipBytes(reader, end, (is17Point5 ? 23 : 22) * sizeof(int)); // supportWater..supportedLitShaderMode
+        SkipBytes(reader, end, (is17Point5 ? 22 : 21) * sizeof(int)); // supportWater..supportCustomPass
+        int rawLitShaderMode = reader.ReadInt32();
+        bool hasLitShaderMode = rawLitShaderMode is >= 0 and <= 2;
         SkipBinaryScalableSetting(reader, end); // planarReflectionResolution
         SkipBinaryScalableSetting(reader, end); // cubeReflectionResolution
         bool decals = ReadAlignedBool(reader, end);
         if (reader.Position >= end)
-            return new(layers, decals, 0, HdrpGeneration: 17);
+            return new(layers, decals, 0, HdrpGeneration: 17,
+                SupportedLitShaderMode: hasLitShaderMode ? rawLitShaderMode : 2,
+                Provenance: hasLitShaderMode ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
         bool rawDecalLayers = ReadAlignedBool(reader, end);
         bool rawGradient = ReadAlignedBool(reader, end);
         bool rawHighPrecision = ReadAlignedBool(reader, end);
@@ -1887,7 +2054,9 @@ internal sealed partial class SceneCameraReader
                     decalDrawDistance,
                     dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
                     punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
-                    HdrpGeneration: 17);
+                    HdrpGeneration: 17,
+                    SupportedLitShaderMode: hasLitShaderMode ? rawLitShaderMode : 2,
+                    Provenance: hasLitShaderMode ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
             }
             catch (InvalidDataException) when (i + 1 < tailCandidates.Length)
             {
@@ -3727,7 +3896,29 @@ internal sealed partial class SceneCameraReader
                     var anchorPtr = Pointer<Transform>(fields["volumeAnchorOverride"], camera.assetsFile);
                     anchorUnity = ResolveVolumeAnchorUnity(camera.assetsFile, anchorPtr, transform);
                 }
-                return (fields, new Scene3DHdrpCameraData(clearMode, bgColor, volumeMask, anchorUnity, probeMask));
+                bool customRenderingSettings = fields.Contains("customRenderingSettings")
+                    && ReadOptionalFlag(fields, "customRenderingSettings", false);
+                int cameraLitShaderMode = -1;
+                if (customRenderingSettings
+                    && fields.Contains("m_RenderingPathCustomFrameSettings")
+                    && fields["m_RenderingPathCustomFrameSettings"] is IDictionary customFs
+                    && customFs.Contains("litShaderMode")
+                    && customFs["litShaderMode"] is int lsm
+                    && lsm is >= 0 and <= 2)
+                {
+                    cameraLitShaderMode = lsm;
+                }
+                return (fields, new Scene3DHdrpCameraData(
+                    clearMode,
+                    bgColor,
+                    volumeMask,
+                    anchorUnity,
+                    probeMask,
+                    SubsurfaceSampleBudget: 0,
+                    SupportedLitShaderMode: 2,
+                    Provenance: SettingProvenance.SerializedProven,
+                    CameraLitShaderMode: cameraLitShaderMode,
+                    CustomRenderingSettings: customRenderingSettings));
             }
 
             bool isCam10 = HasLayout(component, HdrpCameraDataHash10) || IsHdrp10Asset(component);
@@ -3760,6 +3951,7 @@ internal sealed partial class SceneCameraReader
                     var anchorPtr = new PPtr<Transform>(reader);
                     uint probeMask = uint.MaxValue;
                     bool customRenderingSettings = false;
+                    int cameraLitShaderMode = -1;
                     IDictionary? camOverrideDict = null;
                     bool isCam9 = isCam7To9 && IsHdrp7Or9Asset(component) && versionHeader >= 8;
                     int skipToProbe = isCam9 ? 96 : (isCam7To9 ? 76 : (isCam17 ? 116 : (isCam10 ? 96 : 108)));
@@ -3817,7 +4009,17 @@ internal sealed partial class SceneCameraReader
                         }
                     }
                     var anchorUnity = ResolveVolumeAnchorUnity(camera.assetsFile, anchorPtr, transform);
-                    return (camOverrideDict, new Scene3DHdrpCameraData(clearMode, bgColor, volumeMask, anchorUnity, probeMask));
+                    return (camOverrideDict, new Scene3DHdrpCameraData(
+                        clearMode,
+                        bgColor,
+                        volumeMask,
+                        anchorUnity,
+                        probeMask,
+                        SubsurfaceSampleBudget: 0,
+                        SupportedLitShaderMode: 2,
+                        Provenance: SettingProvenance.SerializedProven,
+                        CameraLitShaderMode: cameraLitShaderMode,
+                        CustomRenderingSettings: customRenderingSettings));
                 });
                 return (overrideFields, parsed);
             }

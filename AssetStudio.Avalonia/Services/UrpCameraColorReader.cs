@@ -20,7 +20,11 @@ internal sealed record SceneCameraData(Scene3DCameraInfo[] Cameras, Scene3DCamer
     Scene3DHeightFog? HeightFog = null, Scene3DHdrpVolumeStack? HdrpVolumes = null,
     Scene3DHdrpDecalProjectorInfo[]? HdrpDecalProjectors = null,
     Scene3DUrpRendererSettings? UrpSettings = null,
-    Scene3DHdrpDecalProjectorInfo[]? UrpDecalProjectors = null);
+    Scene3DHdrpDecalProjectorInfo[]? UrpDecalProjectors = null,
+    RenderPipelineDescriptor? PipelineDescriptor = null,
+    IReadOnlyDictionary<int, Scene3DUrpRendererSettings>? UrpRenderersByIndex = null,
+    IReadOnlyDictionary<int, string>? RendererNamesByIndex = null,
+    SettingProvenance EnvironmentProvenance = SettingProvenance.Default);
 
 /// <summary>Reads native viewpoints and dispatches the active player pipeline while its assets are open.</summary>
 internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token,
@@ -31,7 +35,41 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
 {
     private const string Universal = "UnityEngine.Rendering.Universal";
     private const string Rendering = "UnityEngine.Rendering";
+    private const string PostProcessing = "UnityEngine.Rendering.PostProcessing";
     private const ushort MainCameraTag = 5;
+
+    private readonly record struct PlayerSettingsMetadata(
+        string ColorSpaceName,
+        int ActiveQualityIndex,
+        string ActiveQualityName,
+        bool QualityOverrideActive,
+        RenderPathKind BuiltInTierPath,
+        BuildTarget Platform,
+        bool SelectedFromQualitySettings,
+        SettingProvenance Provenance);
+
+    private readonly record struct AdditionalCameraMetadata(
+        bool IsOverlay,
+        Scene3DCameraGrading? Grading,
+        bool HasData,
+        int? RendererIndex,
+        bool RenderPostProcessing = true,
+        bool RenderShadows = true,
+        int AntialiasingMode = 0,
+        int AntialiasingQuality = 1,
+        Scene3DAssetRef[]? OverlayStackCameras = null,
+        SettingProvenance Provenance = SettingProvenance.Default);
+
+    private readonly record struct PipelineAssetCandidate(
+        MonoBehaviour Asset,
+        MonoScript Script,
+        RenderPipelineFamily Family,
+        string SourceFileName);
+
+    private readonly record struct UrpRendererInspection(
+        Scene3DUrpRendererSettings Settings,
+        ResolvedRendererDescriptor Descriptor,
+        string RendererName);
 
     private readonly Dictionary<string, Scene3DEphemeralBundleScope> scopes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Scene3DEphemeralBundleScope> preopenedScopes = BuildPreopenedScopes(alreadyOpenScope);
@@ -87,6 +125,9 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         // The player's active quality level selects the render pipeline even for an additive scene
         // without a camera. A camera component alone can also be left over from a different pipeline.
         var settings = FindPlayerSettings(files[0]);
+        var playerMetadata = settings != null ? ReadPlayerSettingsMetadata(settings) : default;
+        var conflicts = new List<ResolvedPipelineConflict>();
+        var diagnostics = new List<string>();
         MonoBehaviour? pipelineAsset = null;
         MonoScript? pipelineScript = null;
         IDictionary? pipelineFields = null;
@@ -94,36 +135,144 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         int defaultIndex = 0;
         bool strippedUniversalPipeline = false;
         bool isLightweightPipeline = false;
+        SettingProvenance envProvenance = settings != null ? SettingProvenance.SerializedProven : SettingProvenance.Default;
+        string chosenSource = "Default";
         PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData = null;
         PlayerRenderPipelineSettings.StrippedLightweightPipelineData? strippedLwrpData = null;
         var rendererNames = new Dictionary<int, string>();
         var activePipelinePtr = settings != null
-            ? PlayerRenderPipelineSettings.ReadActivePipeline(settings, typeTrees)
+            ? PlayerRenderPipelineSettings.ReadActivePipeline(settings, typeTrees, playerMetadata.Platform)
             : null;
-        if (settings != null && activePipelinePtr == null && settings.version is [>= 7000, ..])
+        if (settings != null && activePipelinePtr == null)
         {
-            pipelineAsset = TryFindPipelineAssetFallback(files, settings, out pipelineScript);
+            pipelineAsset = TryFindPipelineAssetFallback(files, sources, settings, out pipelineScript, out chosenSource, conflicts);
+            if (pipelineAsset != null)
+            {
+                envProvenance = SettingProvenance.Inferred;
+                diagnostics.Add($"Inferred active pipeline via {chosenSource}.");
+            }
         }
         if (settings != null && activePipelinePtr is { } pipeline)
         {
-            if (pipeline.IsNull) return new(cameras, null, [], [], ActiveRenderPipeline: "Built-in");
+            chosenSource = playerMetadata.SelectedFromQualitySettings ? "QualitySettings" : "GraphicsSettings";
+            envProvenance = SettingProvenance.SerializedProven;
+            if (pipeline.IsNull)
+            {
+                CollectCompetingPipelineConflicts(files, settings, null, RenderPipelineFamily.BuiltIn, chosenSource, conflicts);
+                for (int i = 0; i < cameras.Length; i++)
+                {
+                    cameras[i] = cameras[i] with
+                    {
+                        RenderingPath = RenderPathKindMapping.ResolveBuiltInEffectivePath(
+                            cameras[i].RawUnityRenderingPath,
+                            playerMetadata.BuiltInTierPath)
+                    };
+                }
+                var builtInPath = ResolvePrimaryBuiltInPath(cameras, playerMetadata.BuiltInTierPath);
+                var builtInDescriptor = new RenderPipelineDescriptor
+                {
+                    Family = RenderPipelineFamily.BuiltIn,
+                    DisplayName = "Built-in",
+                    RenderingPath = builtInPath,
+                    ColorSpace = playerMetadata.ColorSpaceName,
+                    Platform = playerMetadata.Platform,
+                    ActiveQualityLevelIndex = playerMetadata.ActiveQualityIndex,
+                    ActiveQualityLevelName = playerMetadata.ActiveQualityName,
+                    QualityOverrideActive = playerMetadata.QualityOverrideActive,
+                    Conflicts = conflicts,
+                    Diagnostics = diagnostics,
+                    SignatureFiles = CollectSignatureFiles(files, settings)
+                };
+                return new(cameras, null, [], [], ActiveRenderPipeline: "Built-in",
+                    PipelineDescriptor: builtInDescriptor,
+                    EnvironmentProvenance: envProvenance);
+            }
             pipelineAsset = Resolve(settings, pipeline);
             pipelineScript = Script(pipelineAsset);
+            chosenSource = $"{chosenSource} -> {pipelineAsset.m_Name}";
+            var resolvedFamily = ClassifyPipelineFamily(pipelineScript);
+            CollectCompetingPipelineConflicts(files, settings, pipelineAsset, resolvedFamily, chosenSource, conflicts);
         }
         if (settings != null && pipelineAsset != null && pipelineScript != null)
         {
             if (PlayerRenderPipelineSettings.PipelineName(pipelineScript) == PlayerRenderPipelineSettings.HighDefinition)
-                return ReadHdrpScene(files, sources, cameras, sceneLights, reflectionProbes, settings, pipelineAsset, pipelineScript);
+                return ReadHdrpScene(files, sources, cameras, sceneLights, reflectionProbes, settings, pipelineAsset, pipelineScript,
+                    envProvenance, conflicts, chosenSource, playerMetadata);
             isLightweightPipeline = pipelineScript is { m_ClassName: "LightweightRenderPipelineAsset" }
                 && PlayerRenderPipelineSettings.IsLwrpNamespace(pipelineScript.m_Namespace);
             if (!isLightweightPipeline && pipelineScript is not { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
-                return new(cameras, null, [], [], ActiveRenderPipeline: PlayerRenderPipelineSettings.PipelineName(pipelineScript));
+            {
+                string customName = PlayerRenderPipelineSettings.PipelineName(pipelineScript);
+                RenderPathKind customPath = RenderPathKind.Custom;
+                IReadOnlyList<string> customFeatures = Array.Empty<string>();
+                var customRenderers = new List<ResolvedRendererDescriptor>();
+                if (PlayerRenderPipelineSettings.TryRecoverCustomSrpSummary(pipelineAsset, behaviourFields, pipelineScript, out var customSummary))
+                {
+                    customPath = customSummary.RenderingPath;
+                    customFeatures = customSummary.RecoveredFeatures;
+                    for (int rIdx = 0; rIdx < customSummary.RendererPointers.Count; rIdx++)
+                    {
+                        var rPtr = customSummary.RendererPointers[rIdx];
+                        if (rPtr.IsNull) continue;
+                        try
+                        {
+                            var rObj = Resolve(pipelineAsset.assetsFile, rPtr);
+                            var rScript = Script(rObj);
+                            customRenderers.Add(new ResolvedRendererDescriptor(
+                                Index: rIdx,
+                                Name: PlayerRenderPipelineSettings.RendererName(rScript),
+                                ScriptClassName: string.IsNullOrWhiteSpace(rScript.m_Namespace) ? rScript.m_ClassName : $"{rScript.m_Namespace}.{rScript.m_ClassName}",
+                                RenderingPath: customPath,
+                                Is2D: false,
+                                DecalsEnabled: false,
+                                DecalTechnique: 0,
+                                SsaoEnabled: false,
+                                AccurateGbufferNormals: false,
+                                IntermediateTextureMode: false,
+                                FeatureClassNames: customFeatures,
+                                Provenance: customSummary.Provenance));
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or IOException)
+                        {
+                        }
+                    }
+                }
+                var customDescriptor = new RenderPipelineDescriptor
+                {
+                    Family = RenderPipelineFamily.CustomSrp,
+                    DisplayName = customName,
+                    RenderingPath = customPath,
+                    ColorSpace = playerMetadata.ColorSpaceName,
+                    Platform = playerMetadata.Platform,
+                    ActiveQualityLevelIndex = playerMetadata.ActiveQualityIndex,
+                    ActiveQualityLevelName = playerMetadata.ActiveQualityName,
+                    QualityOverrideActive = playerMetadata.QualityOverrideActive,
+                    PipelineAssetName = pipelineAsset.m_Name,
+                    PipelineScriptClassName = pipelineScript.m_ClassName,
+                    Renderers = customRenderers,
+                    RecoveredCustomFeatures = customFeatures,
+                    Conflicts = conflicts,
+                    Diagnostics = diagnostics,
+                    SignatureFiles = CollectSignatureFiles(files, settings, pipelineAsset.assetsFile)
+                };
+                return new(cameras, null, [], [], ActiveRenderPipeline: customName,
+                    PipelineDescriptor: customDescriptor,
+                    EnvironmentProvenance: envProvenance);
+            }
             try
             {
                 pipelineFields = Fields(pipelineAsset, pipelineScript);
                 if (pipelineFields.Contains("m_RendererDataList"))
                 {
-                    (renderers, defaultIndex) = PlayerRenderPipelineSettings.ReadRendererList(pipelineAsset, pipelineFields);
+                    if (isLightweightPipeline && pipelineFields["m_RendererDataList"] is IList lwrpList && lwrpList.Count == 0)
+                    {
+                        renderers = [];
+                        defaultIndex = 0;
+                    }
+                    else
+                    {
+                        (renderers, defaultIndex) = PlayerRenderPipelineSettings.ReadRendererList(pipelineAsset, pipelineFields);
+                    }
                 }
                 else if (pipelineFields.Contains("m_RendererData"))
                 {
@@ -162,6 +311,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 else if (IsStrippedBehaviourWithoutSchema(pipelineAsset))
                 {
                     strippedUniversalPipeline = true;
+                    envProvenance = SettingProvenance.Inferred;
                 }
                 else
                 {
@@ -197,6 +347,66 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             return name;
         }
         string defaultRenderer = RendererAt(defaultIndex);
+        var urpRenderersByIndex = new Dictionary<int, Scene3DUrpRendererSettings>();
+        var rendererDescriptors = new List<ResolvedRendererDescriptor>();
+        if (pipelineAsset != null)
+        {
+            if (isLightweightPipeline)
+            {
+                int lwrpCount = Math.Max(1, renderers.Length);
+                for (int rIdx = 0; rIdx < lwrpCount; rIdx++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    string rName = rIdx < renderers.Length && !renderers[rIdx].IsNull ? RendererAt(rIdx, allowFallbackToDefault: true) : defaultRenderer;
+                    bool is2D = string.Equals(rName, PlayerRenderPipelineSettings.Renderer2D, StringComparison.OrdinalIgnoreCase);
+                    var lwrpSettings = new Scene3DUrpRendererSettings(
+                        RenderingMode: 0,
+                        DecalTechnique: 0,
+                        DBufferSurfaceData: 0,
+                        DecalLayers: false,
+                        DecalNormalBlend: 0,
+                        DecalMaxDrawDistance: 1000f,
+                        SsaoEnabled: false,
+                        SsaoIntensity: 0f,
+                        SsaoRadius: 0.35f,
+                        SsaoDirectLightingStrength: 0.25f,
+                        ReflectionProbeBlending: true,
+                        ReflectionProbeBoxProjection: true,
+                        ReflectionProbeAtlas: false,
+                        Provenance: strippedLwrpData.HasValue || pipelineFields != null ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
+                    urpRenderersByIndex[rIdx] = lwrpSettings;
+                    rendererNames.TryAdd(rIdx, rName);
+                    rendererDescriptors.Add(new ResolvedRendererDescriptor(
+                        Index: rIdx,
+                        Name: rName,
+                        ScriptClassName: is2D ? "Renderer2DData" : "ForwardRendererData",
+                        RenderingPath: is2D ? RenderPathKind.Renderer2D : RenderPathKind.Forward,
+                        Is2D: is2D,
+                        DecalsEnabled: false,
+                        DecalTechnique: 0,
+                        SsaoEnabled: false,
+                        AccurateGbufferNormals: false,
+                        IntermediateTextureMode: false,
+                        FeatureClassNames: Array.Empty<string>(),
+                        Provenance: lwrpSettings.Provenance));
+                }
+            }
+            else
+            {
+                for (int rIdx = 0; rIdx < renderers.Length; rIdx++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (renderers[rIdx].IsNull) continue;
+                    var inspectionResult = InspectUrpRenderer(pipelineAsset, pipelineFields, strippedPipelineData, renderers, rIdx);
+                    urpRenderersByIndex[rIdx] = inspectionResult.Settings;
+                    if (!string.IsNullOrWhiteSpace(inspectionResult.RendererName))
+                        rendererNames[rIdx] = inspectionResult.RendererName;
+                    else
+                        rendererNames.TryAdd(rIdx, RendererAt(rIdx, allowFallbackToDefault: true));
+                    rendererDescriptors.Add(inspectionResult.Descriptor with { Name = rendererNames[rIdx] });
+                }
+            }
+        }
         bool hasUrpCamera = false;
         uint layers = 0;
         bool post = false;
@@ -205,19 +415,61 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         {
             token.ThrowIfCancellationRequested();
             var source = sources[i];
-            var (overlay, grading, hasData, rendererIndex) = ReadAdditionalCameraData(source.Owner, source.Transform);
-            hasUrpCamera |= hasData;
-            cameras[i] = source.Info with { IsOverlay = overlay, Grading = grading,
-                Renderer = rendererIndex is null or -1 ? defaultRenderer : RendererAt(rendererIndex.Value, allowFallbackToDefault: true) };
-            if (source.Info.IsActive && !overlay && rendererIndex is >= 0
-                && (uint)rendererIndex.Value < (uint)renderers.Length && !renderers[rendererIndex.Value].IsNull)
+            var additional = ReadAdditionalCameraData(source.Owner, source.Transform);
+            hasUrpCamera |= additional.HasData;
+            int resolvedRendererIndex = additional.RendererIndex is >= 0 && (uint)additional.RendererIndex.Value < (uint)renderers.Length && !renderers[additional.RendererIndex.Value].IsNull
+                ? additional.RendererIndex.Value
+                : -1;
+            string camRendererName = additional.RendererIndex is null or -1
+                ? defaultRenderer
+                : RendererAt(additional.RendererIndex.Value, allowFallbackToDefault: true);
+            RenderPathKind camRenderingPath;
+            if (pipelineAsset == null)
+            {
+                camRenderingPath = RenderPathKindMapping.ResolveBuiltInEffectivePath(
+                    source.Info.RawUnityRenderingPath,
+                    playerMetadata.BuiltInTierPath);
+            }
+            else if (string.Equals(camRendererName, PlayerRenderPipelineSettings.Renderer2D, StringComparison.OrdinalIgnoreCase))
+            {
+                camRenderingPath = RenderPathKind.Renderer2D;
+            }
+            else if (isLightweightPipeline)
+            {
+                camRenderingPath = RenderPathKind.Forward;
+            }
+            else
+            {
+                int lookupIdx = resolvedRendererIndex >= 0 ? resolvedRendererIndex : defaultIndex;
+                camRenderingPath = urpRenderersByIndex.TryGetValue(lookupIdx, out var camUrp)
+                    ? camUrp.ResolvedRenderPath
+                    : RenderPathKind.Unknown;
+            }
+            var camProvenance = additional.HasData
+                ? CombineProvenance(source.Info.SettingsProvenance, additional.Provenance)
+                : source.Info.SettingsProvenance;
+            cameras[i] = source.Info with
+            {
+                IsOverlay = additional.IsOverlay,
+                Grading = additional.Grading,
+                Renderer = camRendererName,
+                RendererIndex = resolvedRendererIndex,
+                RenderingPath = camRenderingPath,
+                RenderPostProcessing = additional.RenderPostProcessing,
+                RenderShadows = additional.RenderShadows,
+                AntialiasingMode = additional.AntialiasingMode,
+                AntialiasingQuality = additional.AntialiasingQuality,
+                OverlayStackCameras = additional.OverlayStackCameras,
+                SettingsProvenance = camProvenance
+            };
+            if (source.Info.IsActive && !additional.IsOverlay && resolvedRendererIndex >= 0)
             {
                 if (source.Info.IsMain || !inspectionRendererIndex.HasValue)
-                    inspectionRendererIndex = rendererIndex.Value;
+                    inspectionRendererIndex = resolvedRendererIndex;
             }
-            if (grading.HasValue)
+            if (additional.RenderPostProcessing && additional.Grading.HasValue)
             {
-                layers |= grading.Value.LayerMask;
+                layers |= additional.Grading.Value.LayerMask;
                 post = true;
             }
         }
@@ -225,50 +477,88 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         {
             if (hasUrpCamera)
                 throw new InvalidDataException("Cannot determine the active URP pipeline from this player's QualitySettings and GraphicsSettings.");
-            return new(cameras, null, [], []);
+            var fallbackDescriptor = settings != null
+                ? new RenderPipelineDescriptor
+                {
+                    Family = RenderPipelineFamily.BuiltIn,
+                    DisplayName = "Built-in",
+                    RenderingPath = ResolvePrimaryBuiltInPath(cameras, playerMetadata.BuiltInTierPath),
+                    ColorSpace = playerMetadata.ColorSpaceName,
+                    Platform = playerMetadata.Platform,
+                    ActiveQualityLevelIndex = playerMetadata.ActiveQualityIndex,
+                    ActiveQualityLevelName = playerMetadata.ActiveQualityName,
+                    QualityOverrideActive = playerMetadata.QualityOverrideActive,
+                    Conflicts = conflicts,
+                    Diagnostics = diagnostics,
+                    SignatureFiles = CollectSignatureFiles(files, settings)
+                }
+                : null;
+            return new(cameras, null, [], [], PipelineDescriptor: fallbackDescriptor,
+                EnvironmentProvenance: settings != null ? SettingProvenance.Inferred : SettingProvenance.Default);
         }
 
         var bases = cameras.Where(c => c.IsActive && !c.IsOverlay).ToArray();
         var tagged = bases.Where(c => c.IsMain).ToArray();
         var inspection = tagged.Length == 1 ? tagged[0] : bases.Length == 1 ? bases[0] : null;
         bool hdr = post && !isLightweightPipeline && ReadHdrGrading(pipelineAsset, strippedPipelineData, strippedUniversalPipeline);
-        var urpSettings = isLightweightPipeline
-            ? new Scene3DUrpRendererSettings(
-                RenderingMode: 0,
-                DecalTechnique: 0,
-                DBufferSurfaceData: 0,
-                DecalLayers: false,
-                DecalNormalBlend: 0,
-                DecalMaxDrawDistance: 1000f,
-                SsaoEnabled: false,
-                SsaoIntensity: 0f,
-                SsaoRadius: 0.35f,
-                SsaoDirectLightingStrength: 0.25f,
-                ReflectionProbeBlending: true,
-                ReflectionProbeBoxProjection: true,
-                ReflectionProbeAtlas: false)
-            : ReadUrpRendererSettings(
-                pipelineAsset,
-                pipelineFields,
-                strippedPipelineData,
-                renderers,
-                inspectionRendererIndex ?? defaultIndex);
+        int effectiveRendererIndex = inspectionRendererIndex ?? defaultIndex;
+        var urpSettings = urpRenderersByIndex.TryGetValue(effectiveRendererIndex, out var selectedUrpSettings)
+            ? selectedUrpSettings
+            : isLightweightPipeline
+                ? new Scene3DUrpRendererSettings(
+                    RenderingMode: 0,
+                    DecalTechnique: 0,
+                    DBufferSurfaceData: 0,
+                    DecalLayers: false,
+                    DecalNormalBlend: 0,
+                    DecalMaxDrawDistance: 1000f,
+                    SsaoEnabled: false,
+                    SsaoIntensity: 0f,
+                    SsaoRadius: 0.35f,
+                    SsaoDirectLightingStrength: 0.25f,
+                    ReflectionProbeBlending: true,
+                    ReflectionProbeBoxProjection: true,
+                    ReflectionProbeAtlas: false,
+                    Provenance: strippedLwrpData.HasValue || pipelineFields != null ? SettingProvenance.SerializedProven : SettingProvenance.Inferred)
+                : ReadUrpRendererSettings(
+                    pipelineAsset,
+                    pipelineFields,
+                    strippedPipelineData,
+                    renderers,
+                    effectiveRendererIndex);
+        if (!urpRenderersByIndex.ContainsKey(effectiveRendererIndex))
+        {
+            urpRenderersByIndex[effectiveRendererIndex] = urpSettings;
+        }
+        string? defaultVolumeProfileName = null;
         var defaultVolumeProfile = isLightweightPipeline
             ? null
-            : ReadUrpDefaultVolumeProfile(settings, pipelineAsset, pipelineFields, strippedPipelineData);
+            : ReadUrpDefaultVolumeProfile(settings, pipelineAsset, pipelineFields, strippedPipelineData, out defaultVolumeProfileName);
 
         var selectors = new List<Scene3DNearestGroupSelector>();
         var volumes = new List<MonoBehaviour>();
+        var legacyPostProcessVolumes = new List<MonoBehaviour>();
         var urpDecalComponents = new List<(MonoBehaviour Component, MonoScript Script)>();
         var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal);
         foreach (var file in files)
-            CollectSceneComponents(file, layers != 0, volumes, urpDecalComponents, selectors, vectors);
-        var stack = isLightweightPipeline
-            ? null
-            : new Scene3DCameraVolumeStack(hdr, inspection?.Grading, ReadVolumes(layers, volumes))
+            CollectSceneComponents(file, layers != 0, isLightweightPipeline, volumes, legacyPostProcessVolumes, urpDecalComponents, selectors, vectors);
+        Scene3DCameraVolumeStack? stack;
+        if (isLightweightPipeline)
+        {
+            var ppVolumes = legacyPostProcessVolumes.Count > 0
+                ? ReadLegacyPostProcessVolumes(layers != 0 ? layers : uint.MaxValue, legacyPostProcessVolumes)
+                : [];
+            stack = ppVolumes.Length > 0
+                ? new Scene3DCameraVolumeStack(HdrGrading: false, inspection is { RenderPostProcessing: true } ? inspection.Grading : null, ppVolumes)
+                : null;
+        }
+        else
+        {
+            stack = new Scene3DCameraVolumeStack(hdr, inspection is { RenderPostProcessing: true } ? inspection.Grading : null, ReadVolumes(layers, volumes))
             {
                 DefaultProfile = defaultVolumeProfile
             };
+        }
         var urpDecalProjectors = urpDecalComponents.Count > 0
             ? ReadUrpDecalProjectors(urpDecalComponents)
             : null;
@@ -278,14 +568,44 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             ApplyLightGroups(grouped, files);
             for (int i = 0; i < grouped.Count; i++) sceneLights[i] = grouped[i];
         }
-        _ = strippedLwrpData;
+        var resolvedDefaultPath = string.Equals(defaultRenderer, PlayerRenderPipelineSettings.Renderer2D, StringComparison.OrdinalIgnoreCase)
+            ? RenderPathKind.Renderer2D
+            : urpRenderersByIndex.TryGetValue(defaultIndex, out var defUrp)
+                ? defUrp.ResolvedRenderPath
+                : urpSettings.ResolvedRenderPath;
+        var descriptor = new RenderPipelineDescriptor
+        {
+            Family = isLightweightPipeline ? RenderPipelineFamily.Lwrp : RenderPipelineFamily.Urp,
+            DisplayName = isLightweightPipeline ? PlayerRenderPipelineSettings.Lightweight : PlayerRenderPipelineSettings.Universal,
+            Generation = ResolveUrpOrLwrpGeneration(pipelineAsset, isLightweightPipeline, strippedLwrpData),
+            RenderingPath = resolvedDefaultPath,
+            ColorSpace = playerMetadata.ColorSpaceName,
+            Platform = playerMetadata.Platform != BuildTarget.NoTarget && playerMetadata.Platform != BuildTarget.UnknownPlatform
+                ? playerMetadata.Platform
+                : (settings?.m_TargetPlatform ?? BuildTarget.NoTarget),
+            ActiveQualityLevelIndex = playerMetadata.ActiveQualityIndex,
+            ActiveQualityLevelName = playerMetadata.ActiveQualityName,
+            QualityOverrideActive = playerMetadata.QualityOverrideActive,
+            PipelineAssetName = pipelineAsset.m_Name,
+            PipelineScriptClassName = pipelineScript?.m_ClassName,
+            DefaultVolumeProfileName = defaultVolumeProfileName,
+            DefaultRendererIndex = defaultIndex,
+            Renderers = rendererDescriptors,
+            Conflicts = conflicts,
+            Diagnostics = diagnostics,
+            SignatureFiles = CollectSignatureFiles(files, settings, pipelineAsset.assetsFile)
+        };
         return new(cameras, stack, selectors.ToArray(), vectors,
             DefaultRenderer: defaultRenderer,
             ActiveRenderPipeline: isLightweightPipeline
                 ? PlayerRenderPipelineSettings.Lightweight
                 : PlayerRenderPipelineSettings.Universal,
             UrpSettings: urpSettings,
-            UrpDecalProjectors: urpDecalProjectors);
+            UrpDecalProjectors: urpDecalProjectors,
+            PipelineDescriptor: descriptor,
+            UrpRenderersByIndex: urpRenderersByIndex,
+            RendererNamesByIndex: rendererNames,
+            EnvironmentProvenance: envProvenance);
     }
 
     private List<CameraSource> ReadCameras(SerializedFile[] files)
@@ -313,7 +633,26 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 var viewpoint = new Scene3DCameraInfo(new(file.fileName, camera.m_PathID, AssetHandle.BuildUniqueID(file, camera.m_PathID)), owner.m_Name,
                     MirrorX(position), MirrorX(forward), MirrorX(up), camera.m_NearClipPlane, camera.m_FarClipPlane, camera.m_FieldOfView,
                     camera.m_Orthographic ? camera.m_OrthographicSize : null, camera.m_CullingMask, camera.Enabled && IsActive(owner),
-                    owner.m_Tag == MainCameraTag, false, lens, null);
+                    owner.m_Tag == MainCameraTag, false, lens, null)
+                {
+                    RawUnityRenderingPath = camera.m_RenderingPath,
+                    AllowHdr = camera.HasSerializedHdr ? camera.m_HDR : null,
+                    AllowMsaa = camera.HasSerializedMsaa ? camera.m_AllowMSAA : null,
+                    ClearFlags = camera.m_ClearFlags,
+                    BackgroundColor = new Vec4(
+                        camera.m_BackGroundColor.R,
+                        camera.m_BackGroundColor.G,
+                        camera.m_BackGroundColor.B,
+                        camera.m_BackGroundColor.A),
+                    ViewportRect = new Vec4(
+                        camera.m_NormalizedViewPortRect.X,
+                        camera.m_NormalizedViewPortRect.Y,
+                        camera.m_NormalizedViewPortRect.Z,
+                        camera.m_NormalizedViewPortRect.W),
+                    CameraDepth = camera.m_Depth,
+                    TargetDisplay = camera.m_TargetDisplay,
+                    SettingsProvenance = camera.IsTruncated ? SettingProvenance.Inferred : SettingProvenance.SerializedProven
+                };
                 cameras.Add(new(owner, transform, viewpoint));
             }
         }
@@ -337,7 +676,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         throw Missing(transform, "acyclic camera hierarchy");
     }
 
-    private (bool Overlay, Scene3DCameraGrading? Grading, bool HasData, int? RendererIndex) ReadAdditionalCameraData(GameObject owner, Transform transform)
+    private AdditionalCameraMetadata ReadAdditionalCameraData(GameObject owner, Transform transform)
     {
         foreach (var ptr in owner.m_Components)
         {
@@ -361,42 +700,80 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 if (isLwrpCam)
                 {
                     if (PlayerRenderPipelineSettings.TryReadStrippedLightweightCameraData(data, script, out var lwrpCam))
-                        return (false, null, true, lwrpCam.RendererIndex);
+                        return new AdditionalCameraMetadata(
+                            IsOverlay: false,
+                            Grading: null,
+                            HasData: true,
+                            RendererIndex: lwrpCam.RendererIndex,
+                            RenderPostProcessing: false,
+                            RenderShadows: lwrpCam.RenderShadows,
+                            Provenance: SettingProvenance.SerializedProven);
                     if (IsStrippedBehaviourWithoutSchema(data))
-                        return (false, null, true, null);
+                        return new AdditionalCameraMetadata(
+                            IsOverlay: false,
+                            Grading: null,
+                            HasData: true,
+                            RendererIndex: null,
+                            RenderPostProcessing: false,
+                            Provenance: SettingProvenance.Inferred);
                     throw;
                 }
                 if (PlayerRenderPipelineSettings.TryReadStrippedUniversalCameraData(data, script, out var cameraData))
                 {
-                    Scene3DCameraGrading? strippedGrading = null;
-                    if (cameraData.RenderPostProcessing)
+                    Vec3? strippedTrigger = null;
+                    if (cameraData.VolumeTrigger is { IsNull: false } triggerPtr)
                     {
-                        Vec3? strippedTrigger = null;
-                        if (cameraData.VolumeTrigger is { IsNull: false } triggerPtr)
+                        try
                         {
-                            try
-                            {
-                                var anchor = Resolve(owner.assetsFile, triggerPtr);
-                                if (anchor.assetsFile != transform.assetsFile || anchor.m_PathID != transform.m_PathID)
-                                    strippedTrigger = World(anchor).Translation;
-                            }
-                            catch (Exception resolveEx) when (resolveEx is InvalidDataException or IOException)
-                            {
-                                strippedTrigger = null;
-                            }
+                            var anchor = Resolve(owner.assetsFile, triggerPtr);
+                            if (anchor.assetsFile != transform.assetsFile || anchor.m_PathID != transform.m_PathID)
+                                strippedTrigger = World(anchor).Translation;
                         }
-                        strippedGrading = new(cameraData.VolumeLayerMask, strippedTrigger);
+                        catch (Exception resolveEx) when (resolveEx is InvalidDataException or IOException)
+                        {
+                            strippedTrigger = null;
+                        }
                     }
-                    return (cameraData.IsOverlay, strippedGrading, true, cameraData.RendererIndex);
+                    var strippedGrading = new Scene3DCameraGrading(cameraData.VolumeLayerMask, strippedTrigger);
+                    bool renderShadows = true;
+                    int aaMode = 0;
+                    int aaQuality = 1;
+                    Scene3DAssetRef[]? overlayCameras = null;
+                    TryReadStrippedUrpCameraExtras(data, out renderShadows, out aaMode, out aaQuality, out overlayCameras);
+                    return new AdditionalCameraMetadata(
+                        IsOverlay: cameraData.IsOverlay,
+                        Grading: strippedGrading,
+                        HasData: true,
+                        RendererIndex: cameraData.RendererIndex,
+                        RenderPostProcessing: cameraData.RenderPostProcessing,
+                        RenderShadows: renderShadows,
+                        AntialiasingMode: aaMode,
+                        AntialiasingQuality: aaQuality,
+                        OverlayStackCameras: overlayCameras,
+                        Provenance: SettingProvenance.SerializedProven);
                 }
                 if (IsStrippedBehaviourWithoutSchema(data))
-                    return (false, null, true, null);
+                    return new AdditionalCameraMetadata(
+                        IsOverlay: false,
+                        Grading: null,
+                        HasData: true,
+                        RendererIndex: null,
+                        RenderPostProcessing: false,
+                        Provenance: SettingProvenance.Inferred);
                 throw;
             }
             if (isLwrpCam)
             {
                 int? lwrpRendererIndex = fields.Contains("m_RendererIndex") ? fields["m_RendererIndex"] as int? : null;
-                return (false, null, true, lwrpRendererIndex);
+                bool lwrpShadows = !fields.Contains("m_RenderShadows") || ReadOptionalFlag(fields, "m_RenderShadows", true);
+                return new AdditionalCameraMetadata(
+                    IsOverlay: false,
+                    Grading: null,
+                    HasData: true,
+                    RendererIndex: lwrpRendererIndex,
+                    RenderPostProcessing: false,
+                    RenderShadows: lwrpShadows,
+                    Provenance: SettingProvenance.SerializedProven);
             }
             int kind = 0;
             if (fields.Contains("m_CameraType"))
@@ -407,24 +784,269 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             }
             int? rendererIndex = fields["m_RendererIndex"] as int?;
             if (fields.Contains("m_RendererIndex") && rendererIndex == null) throw Missing(data, "m_RendererIndex");
-            if (!Flag(fields, "m_RenderPostProcessing")) return (kind == 1, null, true, rendererIndex);
-            var mask = EffectPreviewAssets.Fields(fields, "m_VolumeLayerMask");
-            uint layers = mask["m_Bits"] is uint bits ? bits : mask["m_Mask"] is int signed
-                ? unchecked((uint)signed) : throw Missing(data, "m_VolumeLayerMask");
-            var trigger = Pointer<Transform>(fields["m_VolumeTrigger"], owner.assetsFile);
-            Vec3? fixedTrigger = null;
-            if (!trigger.IsNull)
+            bool renderShadowsField = !fields.Contains("m_RenderShadows") || ReadOptionalFlag(fields, "m_RenderShadows", true);
+            int aaModeField = fields.Contains("m_Antialiasing") && fields["m_Antialiasing"] is int aa ? aa : 0;
+            int aaQualityField = fields.Contains("m_AntialiasingQuality") && fields["m_AntialiasingQuality"] is int aaq ? aaq : 1;
+            Scene3DAssetRef[]? stackCameras = ReadOverlayStackCameras(owner.assetsFile, fields);
+            bool renderPostProcessing = Flag(fields, "m_RenderPostProcessing");
+            Scene3DCameraGrading? grading = null;
+            if (renderPostProcessing)
             {
-                var anchor = Resolve(owner.assetsFile, trigger);
-                if (anchor.assetsFile != transform.assetsFile || anchor.m_PathID != transform.m_PathID)
-                    fixedTrigger = World(anchor).Translation;
+                var mask = EffectPreviewAssets.Fields(fields, "m_VolumeLayerMask");
+                uint layers = mask["m_Bits"] is uint bits ? bits : mask["m_Mask"] is int signed
+                    ? unchecked((uint)signed) : throw Missing(data, "m_VolumeLayerMask");
+                var trigger = Pointer<Transform>(fields["m_VolumeTrigger"], owner.assetsFile);
+                Vec3? fixedTrigger = null;
+                if (!trigger.IsNull)
+                {
+                    var anchor = Resolve(owner.assetsFile, trigger);
+                    if (anchor.assetsFile != transform.assetsFile || anchor.m_PathID != transform.m_PathID)
+                        fixedTrigger = World(anchor).Translation;
+                }
+                grading = new(layers, fixedTrigger);
             }
-            return (kind == 1, new(layers, fixedTrigger), true, rendererIndex);
+            else if (fields.Contains("m_VolumeLayerMask") && fields["m_VolumeLayerMask"] is IDictionary maskDict)
+            {
+                uint? maybeLayers = maskDict["m_Bits"] is uint bits
+                    ? bits
+                    : maskDict["m_Mask"] is int signed ? unchecked((uint)signed) : null;
+                if (maybeLayers.HasValue)
+                {
+                    Vec3? fixedTrigger = null;
+                    if (fields.Contains("m_VolumeTrigger"))
+                    {
+                        try
+                        {
+                            var trigger = Pointer<Transform>(fields["m_VolumeTrigger"], owner.assetsFile);
+                            if (!trigger.IsNull)
+                            {
+                                var anchor = Resolve(owner.assetsFile, trigger);
+                                if (anchor.assetsFile != transform.assetsFile || anchor.m_PathID != transform.m_PathID)
+                                    fixedTrigger = World(anchor).Translation;
+                            }
+                        }
+                        catch (Exception resolveEx) when (resolveEx is InvalidDataException or IOException)
+                        {
+                            fixedTrigger = null;
+                        }
+                    }
+                    grading = new(maybeLayers.Value, fixedTrigger);
+                }
+            }
+            return new AdditionalCameraMetadata(
+                IsOverlay: kind == 1,
+                Grading: grading,
+                HasData: true,
+                RendererIndex: rendererIndex,
+                RenderPostProcessing: renderPostProcessing,
+                RenderShadows: renderShadowsField,
+                AntialiasingMode: aaModeField,
+                AntialiasingQuality: aaQualityField,
+                OverlayStackCameras: stackCameras,
+                Provenance: SettingProvenance.SerializedProven);
         }
-        return default;
+        return new AdditionalCameraMetadata(false, null, false, null);
     }
 
-    private void CollectSceneComponents(SerializedFile file, bool post, List<MonoBehaviour> volumes,
+    private Scene3DAssetRef[]? ReadOverlayStackCameras(SerializedFile ownerFile, IDictionary fields)
+    {
+        if (!fields.Contains("m_Cameras") || fields["m_Cameras"] is not IList cameraList || cameraList.Count == 0)
+            return null;
+        var refs = new List<Scene3DAssetRef>(cameraList.Count);
+        foreach (var entry in cameraList)
+        {
+            try
+            {
+                var ptr = Pointer<Camera>(entry, ownerFile);
+                if (ptr.IsNull) continue;
+                var resolved = TryBuildCameraAssetRef(ownerFile, ptr);
+                if (resolved.IsValid) refs.Add(resolved);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException)
+            {
+            }
+        }
+        return refs.Count > 0 ? refs.ToArray() : null;
+    }
+
+    private Scene3DAssetRef TryBuildCameraAssetRef(SerializedFile ownerFile, PPtr<Camera> ptr)
+    {
+        if (resolveAssetRef != null)
+        {
+            var r = resolveAssetRef(ownerFile, ptr.m_FileID, ptr.m_PathID);
+            if (r.IsValid) return r;
+        }
+        try
+        {
+            var target = Target(ownerFile, ptr);
+            return new Scene3DAssetRef(target.fileName, ptr.m_PathID, AssetHandle.BuildUniqueID(target, ptr.m_PathID));
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            return new Scene3DAssetRef(ownerFile.fileName, ptr.m_PathID);
+        }
+    }
+
+    private void TryReadStrippedUrpCameraExtras(
+        MonoBehaviour data,
+        out bool renderShadows,
+        out int aaMode,
+        out int aaQuality,
+        out Scene3DAssetRef[]? overlayCameras)
+    {
+        renderShadows = true;
+        aaMode = 0;
+        aaQuality = 1;
+        overlayCameras = null;
+        try
+        {
+            var file = data.assetsFile;
+            var parsed = ReadBinaryBody(data, (reader, end) =>
+            {
+                long bodyStart = reader.Position;
+                if (end - bodyStart < 20)
+                    return (Ok: false, Shadows: true, AaMode: 0, AaQuality: 1, Cameras: (List<PPtr<Camera>>?)null);
+                int rawShadows = reader.ReadInt32();
+                int depthOpt = reader.ReadInt32();
+                int opaqueOpt = reader.ReadInt32();
+                if ((rawShadows is not (0 or 1)) || depthOpt is < 0 or > 2 || opaqueOpt is < 0 or > 2)
+                    return (Ok: false, Shadows: true, AaMode: 0, AaQuality: 1, Cameras: (List<PPtr<Camera>>?)null);
+                bool shadows = rawShadows != 0;
+                bool isUrp7To9 = file.version is { Length: >= 2 } fv && fv[0] > 0 && (fv[0] < 2020 || (fv[0] == 2020 && fv[1] < 2));
+                List<PPtr<Camera>>? cams = null;
+                int aa = 0;
+                int aaq = 1;
+                bool stackedValid = false;
+
+                // Try URP 7.2+/10+/14+/17+ camera-stacking layout first and validate every pointer and tail field.
+                if (end - reader.Position >= 8)
+                {
+                    int camType = reader.ReadInt32();
+                    int camCount = reader.ReadInt32();
+                    long minTail = isUrp7To9 ? 24 : 28;
+                    if ((camType is 0 or 1) && camCount >= 0 && (long)camCount * 12 + minTail <= end - reader.Position)
+                    {
+                        List<PPtr<Camera>>? candidateCams = camCount > 0 ? new List<PPtr<Camera>>(camCount) : null;
+                        bool ptrsValid = true;
+                        for (int i = 0; i < camCount; i++)
+                        {
+                            var cp = new PPtr<Camera>(reader);
+                            if (cp.m_FileID < 0 || cp.m_FileID > (file.m_Externals?.Count ?? 0)
+                                || (cp.m_FileID == 0 && cp.m_PathID != 0 && !file.ObjectInfoDic.ContainsKey(cp.m_PathID)))
+                            {
+                                ptrsValid = false;
+                                break;
+                            }
+                            if (!cp.IsNull) candidateCams!.Add(cp);
+                        }
+
+                        if (ptrsValid && end - reader.Position >= minTail)
+                        {
+                            int rendererIdx = reader.ReadInt32();
+                            _ = reader.ReadUInt32(); // m_VolumeLayerMask
+                            var volTrigger = new PPtr<Transform>(reader);
+                            bool triggerValid = volTrigger.m_FileID >= 0 && volTrigger.m_FileID <= (file.m_Externals?.Count ?? 0)
+                                && (volTrigger.m_FileID != 0 || volTrigger.m_PathID == 0 || file.ObjectInfoDic.ContainsKey(volTrigger.m_PathID));
+                            if (rendererIdx >= -1 && triggerValid)
+                            {
+                                // URP 10-17 tail after m_VolumeTrigger: volumeFrameworkUpdateMode(4) + renderPostProcessing(4) + antialiasing(4) + antialiasingQuality(4).
+                                if (!isUrp7To9 && end - reader.Position >= 8)
+                                {
+                                    int updateMode = reader.ReadInt32();
+                                    int postByte = reader.ReadInt32();
+                                    if ((updateMode is >= 0 and <= 2) && (postByte is 0 or 1))
+                                    {
+                                        stackedValid = true;
+                                        cams = candidateCams;
+                                        if (end - reader.Position >= 8)
+                                        {
+                                            int rawAa = reader.ReadInt32();
+                                            int rawAaq = reader.ReadInt32();
+                                            if (rawAa is >= 0 and <= 4 && rawAaq is >= 0 and <= 2)
+                                            {
+                                                aa = rawAa;
+                                                aaq = rawAaq;
+                                            }
+                                        }
+                                    }
+                                }
+                                // URP 7.2-9.x tail after m_VolumeTrigger: renderPostProcessing(4) + antialiasing(4) + antialiasingQuality(4).
+                                else if (end - reader.Position >= 4)
+                                {
+                                    int postByte = reader.ReadInt32();
+                                    if (postByte is 0 or 1)
+                                    {
+                                        stackedValid = true;
+                                        cams = candidateCams;
+                                        if (end - reader.Position >= 8)
+                                        {
+                                            int rawAa = reader.ReadInt32();
+                                            int rawAaq = reader.ReadInt32();
+                                            if (rawAa is >= 0 and <= 4 && rawAaq is >= 0 and <= 2)
+                                            {
+                                                aa = rawAa;
+                                                aaq = rawAaq;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fallback to URP 7.0-7.1 pre-camera-stacking layout (no m_CameraType or m_Cameras).
+                if (!stackedValid)
+                {
+                    cams = null;
+                    reader.Position = bodyStart + 12;
+                    if (end - reader.Position >= 24)
+                    {
+                        int rendererIdx = reader.ReadInt32();
+                        _ = reader.ReadUInt32(); // m_VolumeLayerMask
+                        var volTrigger = new PPtr<Transform>(reader);
+                        int postByte = reader.ReadInt32();
+                        if (rendererIdx >= -1
+                            && volTrigger.m_FileID >= 0 && volTrigger.m_FileID <= (file.m_Externals?.Count ?? 0)
+                            && (postByte is 0 or 1)
+                            && end - reader.Position >= 8)
+                        {
+                            int rawAa = reader.ReadInt32();
+                            int rawAaq = reader.ReadInt32();
+                            if (rawAa is >= 0 and <= 4 && rawAaq is >= 0 and <= 2)
+                            {
+                                aa = rawAa;
+                                aaq = rawAaq;
+                            }
+                        }
+                    }
+                }
+
+                return (Ok: true, Shadows: shadows, AaMode: aa, AaQuality: aaq, Cameras: cams);
+            });
+            if (!parsed.Ok) return;
+            renderShadows = parsed.Shadows;
+            aaMode = parsed.AaMode;
+            aaQuality = parsed.AaQuality;
+            if (parsed.Cameras is { Count: > 0 })
+            {
+                var refs = new List<Scene3DAssetRef>(parsed.Cameras.Count);
+                foreach (var cp in parsed.Cameras)
+                {
+                    var r = TryBuildCameraAssetRef(file, cp);
+                    if (r.IsValid) refs.Add(r);
+                }
+                if (refs.Count > 0) overlayCameras = refs.ToArray();
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+        }
+    }
+
+    private void CollectSceneComponents(SerializedFile file, bool post, bool isLightweightPipeline,
+        List<MonoBehaviour> volumes,
+        List<MonoBehaviour> legacyPostProcessVolumes,
         List<(MonoBehaviour Component, MonoScript Script)> urpDecals,
         List<Scene3DNearestGroupSelector> selectors, Dictionary<string, Vec4> vectors)
     {
@@ -436,13 +1058,17 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             var script = ComponentScript(file, info, scriptsByType, out var component);
             if (script == null) continue;
             bool isVolume = post && script is { m_Namespace: Rendering, m_ClassName: "Volume" };
+            bool isLegacyPostProcess = isLightweightPipeline
+                && script is { m_Namespace: PostProcessing, m_ClassName: "PostProcessVolume" };
             bool isUrpDecal = script is { m_Namespace: Universal, m_ClassName: "DecalProjector" };
             var (groups, bindings) = GetLayouts(file, script);
-            if (!isVolume && !isUrpDecal && groups == null && bindings.Length == 0) continue;
+            if (!isVolume && !isLegacyPostProcess && !isUrpDecal && groups == null && bindings.Length == 0) continue;
             component ??= ObjectAt<MonoBehaviour>(file, info.m_PathID);
             if (component.m_Enabled == 0 || component.m_GameObject.IsNull) continue;
             if (isVolume)
                 volumes.Add(component);
+            if (isLegacyPostProcess)
+                legacyPostProcessVolumes.Add(component);
             if (isUrpDecal && IsActive(Resolve(file, component.m_GameObject)))
                 urpDecals.Add((component, script));
             if ((groups != null || bindings.Length > 0) && IsActive(Resolve(file, component.m_GameObject)))
@@ -451,6 +1077,141 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 if (bindings.Length > 0) ReadShaderVectors(component, script, bindings, vectors);
             }
         }
+    }
+
+    private Scene3DColorVolume[] ReadLegacyPostProcessVolumes(uint layers, List<MonoBehaviour> components)
+    {
+        var volumes = new List<(float Priority, Scene3DColorVolume Volume)>();
+        foreach (var behaviour in components)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var file = behaviour.assetsFile;
+                var owner = Resolve(file, behaviour.m_GameObject);
+                if ((uint)owner.m_Layer >= 32 || (layers & (1u << owner.m_Layer)) == 0)
+                    continue;
+                var activation = ReadActivation(owner);
+                if (!activation.Active) continue;
+
+                LegacyPostProcessVolumeData ppVol;
+                var script = Script(behaviour);
+                if (TryReadFields(behaviour, script, out var fields) && fields != null)
+                {
+                    if (!LegacySrpStrippedDecoders.TryDecodeLegacyPostProcessVolume(fields, out ppVol))
+                        continue;
+                }
+                else
+                {
+                    byte[] body = ReadBinaryBody(behaviour, static (reader, end) =>
+                        reader.ReadBytes(checked((int)(end - reader.Position))));
+                    if (!LegacySrpStrippedDecoders.TryDecodeLegacyPostProcessVolume(body, out ppVol))
+                        continue;
+                }
+
+                float weight = float.IsFinite(ppVol.Weight) ? Math.Clamp(ppVol.Weight, 0f, 1f) : 0f;
+                if (weight <= 0f || ppVol.SharedProfile.IsNull)
+                    continue;
+
+                Scene3DVolumeCollider[]? colliders = null;
+                if (!ppVol.IsGlobal)
+                {
+                    colliders = ReadLocalColliders(owner);
+                    if (colliders.Length == 0)
+                        continue;
+                }
+
+                var profileObj = Resolve(file, new PPtr<MonoBehaviour>(ppVol.SharedProfile.FileId, ppVol.SharedProfile.PathId, file));
+                var volume = ReadLegacyPostProcessProfile(profileObj, weight, MathF.Max(0f, ppVol.BlendDistance));
+                if (volume == null) continue;
+                volumes.Add((float.IsFinite(ppVol.Priority) ? ppVol.Priority : 0f, volume with
+                {
+                    Colliders = colliders,
+                    Layer = owner.m_Layer,
+                    Groups = activation.Groups
+                }));
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
+            {
+                Logger.Warning($"LWRP PostProcessVolume '{behaviour.assetsFile.fileName}#{behaviour.m_PathID}' skipped: {ex.Message}");
+            }
+        }
+        return volumes.OrderBy(v => v.Priority).Select(v => v.Volume).ToArray();
+    }
+
+    private Scene3DColorVolume? ReadLegacyPostProcessProfile(MonoBehaviour profile, float weight, float blendDistance)
+    {
+        var script = Script(profile);
+        var settingPtrs = new List<SerializedPPtrRef>();
+        if (TryReadFields(profile, script, out var profileFields) && profileFields != null)
+        {
+            if (profileFields.Contains("settings") && profileFields["settings"] is IList list)
+            {
+                foreach (var item in list)
+                {
+                    var p = Pointer<MonoBehaviour>(item, profile.assetsFile);
+                    if (!p.IsNull) settingPtrs.Add(new SerializedPPtrRef(p.m_FileID, p.m_PathID));
+                }
+            }
+        }
+        else
+        {
+            byte[] profileBody = ReadBinaryBody(profile, static (reader, end) =>
+                reader.ReadBytes(checked((int)(end - reader.Position))));
+            if (!LegacySrpStrippedDecoders.TryDecodeLegacyPostProcessProfile(profileBody, out var decodedProfile))
+                return null;
+            settingPtrs.AddRange(decodedProfile.Settings);
+        }
+
+        float? exposure = null, contrast = null, saturation = null, hueShift = null;
+        Vec3? colorFilter = null;
+        Scene3DTonemapping? tonemapping = null;
+        Scene3DUrpBloomOverride? bloom = null;
+        Scene3DUrpVignetteOverride? vignette = null;
+
+        foreach (var sref in settingPtrs)
+        {
+            if (sref.IsNull) continue;
+            try
+            {
+                var comp = Resolve(profile.assetsFile, new PPtr<MonoBehaviour>(sref.FileId, sref.PathId, profile.assetsFile));
+                var compScript = Script(comp);
+                if (!TryReadFields(comp, compScript, out var fields) || fields == null) continue;
+                if (fields.Contains("active") && !ReadOptionalFlag(fields, "active", false)) continue;
+                switch (compScript.m_ClassName)
+                {
+                    case "ColorGrading":
+                        if (ReadOptionalFloatOverride(fields, "postExposure") is { } pe) exposure = pe;
+                        if (ReadOptionalFloatOverride(fields, "contrast") is { } ct) contrast = ct;
+                        if (ReadColorRgbOverride(fields, "colorFilter") is { } cf) colorFilter = cf;
+                        if (ReadOptionalFloatOverride(fields, "hueShift") is { } hs) hueShift = hs;
+                        if (ReadOptionalFloatOverride(fields, "saturation") is { } sat) saturation = sat;
+                        if (fields.Contains("tonemapper") && fields["tonemapper"] is IDictionary tm && ReadOptionalFlag(tm, "m_OverrideState", false)
+                            && tm["m_Value"] is int tmVal && Enum.IsDefined((Scene3DTonemapping)tmVal))
+                            tonemapping = (Scene3DTonemapping)tmVal;
+                        break;
+                    case "Bloom":
+                        if (ReadUrpBloom(comp, compScript) is { HasAnyOverride: true } bl) bloom = bl;
+                        break;
+                    case "Vignette":
+                        if (ReadUrpVignette(comp, compScript) is { HasAnyOverride: true } vg) vignette = vg;
+                        break;
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
+            {
+                Logger.Warning($"LWRP PostProcessEffectSettings skipped: {ex.Message}");
+            }
+        }
+
+        var vol = new Scene3DColorVolume(weight, blendDistance, null, exposure, contrast, saturation, tonemapping)
+        {
+            ColorFilter = colorFilter,
+            HueShift = hueShift,
+            Bloom = bloom,
+            Vignette = vignette
+        };
+        return vol.HasAnyOverride ? vol : null;
     }
 
     private MonoScript? ComponentScript(SerializedFile file, ObjectInfo info, Dictionary<SerializedType, MonoScript?> cache,
@@ -688,7 +1449,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 if (end - reader.Position < sizeof(int))
                     return null;
                 int count = reader.ReadInt32();
-                if (count < 0 || count > 256 || (long)count * 12 > end - reader.Position)
+                if (count < 0 || (long)count * 12 > end - reader.Position)
                     return null;
                 var list = new List<PPtr<MonoBehaviour>>(count);
                 for (int i = 0; i < count; i++)
@@ -1160,13 +1921,23 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         IDictionary? pipelineFields,
         PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData,
         PPtr<MonoBehaviour>[] renderers,
+        int activeRendererIndex) =>
+        InspectUrpRenderer(pipelineAsset, pipelineFields, strippedPipelineData, renderers, activeRendererIndex).Settings;
+
+    private UrpRendererInspection InspectUrpRenderer(
+        MonoBehaviour pipelineAsset,
+        IDictionary? pipelineFields,
+        PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData,
+        PPtr<MonoBehaviour>[] renderers,
         int activeRendererIndex)
     {
         bool probeBlending = true;
         bool probeBoxProjection = true;
         bool probeAtlas = false;
+        SettingProvenance provenance = SettingProvenance.Default;
         if (pipelineFields != null)
         {
+            provenance = SettingProvenance.SerializedProven;
             if (pipelineFields.Contains("m_ReflectionProbeBlending"))
                 probeBlending = ReadOptionalFlag(pipelineFields, "m_ReflectionProbeBlending", true);
             if (pipelineFields.Contains("m_ReflectionProbeBoxProjection"))
@@ -1176,6 +1947,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
         else if (strippedPipelineData.HasValue)
         {
+            provenance = SettingProvenance.SerializedProven;
             probeBlending = strippedPipelineData.Value.ReflectionProbeBlending;
             probeBoxProjection = strippedPipelineData.Value.ReflectionProbeBoxProjection;
             probeAtlas = strippedPipelineData.Value.ReflectionProbeAtlas;
@@ -1191,6 +1963,12 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         float ssaoIntensity = 0f;
         float ssaoRadius = 0.35f;
         float ssaoDirectLightingStrength = 0.25f;
+        bool accurateGbufferNormals = false;
+        bool intermediateTextureMode = false;
+        bool is2D = false;
+        string rendererName = string.Empty;
+        string scriptClassName = string.Empty;
+        var featureClassNames = new List<string>();
 
         if ((uint)activeRendererIndex < (uint)renderers.Length && !renderers[activeRendererIndex].IsNull)
         {
@@ -1198,12 +1976,21 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             {
                 var rendererObj = Resolve(pipelineAsset.assetsFile, renderers[activeRendererIndex]);
                 var rendererScript = Script(rendererObj);
+                scriptClassName = rendererScript.m_ClassName ?? string.Empty;
+                rendererName = PlayerRenderPipelineSettings.RendererName(rendererScript);
+                is2D = string.Equals(scriptClassName, "Renderer2DData", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(rendererName, PlayerRenderPipelineSettings.Renderer2D, StringComparison.OrdinalIgnoreCase);
                 var featurePtrs = new List<PPtr<MonoBehaviour>>();
 
                 if (TryReadFields(rendererObj, rendererScript, out var rendererFields) && rendererFields != null)
                 {
-                    if (rendererFields.Contains("m_RenderingMode") && rendererFields["m_RenderingMode"] is int mode && mode is >= 0 and <= 2)
+                    provenance = SettingProvenance.SerializedProven;
+                    if (rendererFields.Contains("m_RenderingMode") && rendererFields["m_RenderingMode"] is int mode && mode is >= 0 and <= 3)
                         renderingMode = mode;
+                    if (rendererFields.Contains("m_AccurateGbufferNormals"))
+                        accurateGbufferNormals = ReadOptionalIntOrBoolFlag(rendererFields, "m_AccurateGbufferNormals", false);
+                    if (rendererFields.Contains("m_IntermediateTextureMode"))
+                        intermediateTextureMode = ReadOptionalIntOrBoolFlag(rendererFields, "m_IntermediateTextureMode", false);
                     if (rendererFields.Contains("m_RendererFeatures") && rendererFields["m_RendererFeatures"] is IList list)
                     {
                         foreach (var item in list)
@@ -1216,14 +2003,18 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 else
                 {
                     bool decodedAny = false;
-                    if (PlayerRenderPipelineSettings.TryReadStrippedUniversalRendererData(rendererObj, rendererScript, out var strippedRenderer))
+                    if (PlayerRenderPipelineSettings.TryReadStrippedUniversalRendererDetails(rendererObj, rendererScript, out var strippedRenderer))
                     {
-                        renderingMode = strippedRenderer.RenderingMode;
+                        renderingMode = strippedRenderer.RenderingMode is >= 0 and <= 3 ? strippedRenderer.RenderingMode : 0;
+                        accurateGbufferNormals = strippedRenderer.AccurateGbufferNormals;
+                        intermediateTextureMode = strippedRenderer.IntermediateTextureMode;
+                        is2D = is2D || strippedRenderer.Is2D;
                         foreach (var ptr in strippedRenderer.RendererFeatures)
                         {
                             if (!ptr.IsNull) featurePtrs.Add(ptr);
                         }
                         decodedAny = true;
+                        provenance = SettingProvenance.SerializedProven;
                     }
 
                     // URP 17.0+ UniversalRendererData adds a 108B debugShaders + probeVolumeResources header ahead of m_RendererFeatures;
@@ -1233,8 +2024,8 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                         byte[] rendererBody = ReadBinaryBody(rendererObj, static (reader, end) => reader.ReadBytes(checked((int)(end - reader.Position))));
                         if (LegacySrpStrippedDecoders.TryDecodeLegacyForwardRendererData(rendererBody, out var decodedRenderer))
                         {
-                            if (!decodedAny || (renderingMode == 0 && decodedRenderer.RenderingMode != 0))
-                                renderingMode = decodedRenderer.RenderingMode;
+                            if (!decodedAny || (renderingMode == 0 && decodedRenderer.RenderingMode is >= 0 and <= 3 && decodedRenderer.RenderingMode != 0))
+                                renderingMode = decodedRenderer.RenderingMode is >= 0 and <= 3 ? decodedRenderer.RenderingMode : 0;
                             if (featurePtrs.Count == 0 && decodedRenderer.RendererFeatures.Count > 0)
                             {
                                 foreach (var fref in decodedRenderer.RendererFeatures)
@@ -1243,13 +2034,20 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                                         featurePtrs.Add(new PPtr<MonoBehaviour>(fref.FileId, fref.PathId, rendererObj.assetsFile));
                                 }
                             }
+                            if (!decodedAny)
+                                provenance = SettingProvenance.SerializedProven;
+                        }
+                        else if (!decodedAny)
+                        {
+                            provenance = SettingProvenance.Inferred;
                         }
                     }
                 }
 
-                if (renderingMode == 2 && !probeAtlas)
+                if (renderingMode is 2 or 3 && !probeAtlas)
                 {
                     probeAtlas = true;
+                    provenance = SettingProvenance.Inferred;
                 }
 
                 foreach (var featurePtr in featurePtrs)
@@ -1259,6 +2057,8 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                     {
                         var featureObj = Resolve(rendererObj.assetsFile, featurePtr);
                         var featureScript = Script(featureObj);
+                        if (!string.IsNullOrWhiteSpace(featureScript.m_ClassName))
+                            featureClassNames.Add(featureScript.m_ClassName);
                         if (featureScript is { m_Namespace: Universal, m_ClassName: "DecalRendererFeature" })
                         {
                             ReadUrpDecalRendererFeature(
@@ -1290,10 +2090,11 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
             {
                 Logger.Warning($"URP UniversalRendererData metadata skipped: {ex.Message}");
+                provenance = SettingProvenance.Inferred;
             }
         }
 
-        return new Scene3DUrpRendererSettings(
+        var settings = new Scene3DUrpRendererSettings(
             RenderingMode: renderingMode,
             DecalTechnique: decalTechnique,
             DBufferSurfaceData: dBufferSurfaceData,
@@ -1306,7 +2107,22 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             SsaoDirectLightingStrength: ssaoDirectLightingStrength,
             ReflectionProbeBlending: probeBlending,
             ReflectionProbeBoxProjection: probeBoxProjection,
-            ReflectionProbeAtlas: probeAtlas);
+            ReflectionProbeAtlas: probeAtlas,
+            Provenance: provenance);
+        var descriptor = new ResolvedRendererDescriptor(
+            Index: activeRendererIndex,
+            Name: rendererName,
+            ScriptClassName: scriptClassName,
+            RenderingPath: is2D ? RenderPathKind.Renderer2D : RenderPathKindMapping.FromUrpRenderingMode(renderingMode),
+            Is2D: is2D,
+            DecalsEnabled: settings.HasDecals,
+            DecalTechnique: decalTechnique,
+            SsaoEnabled: ssaoEnabled,
+            AccurateGbufferNormals: accurateGbufferNormals,
+            IntermediateTextureMode: intermediateTextureMode,
+            FeatureClassNames: featureClassNames,
+            Provenance: provenance);
+        return new UrpRendererInspection(settings, descriptor, rendererName);
     }
 
     private void ReadUrpDecalRendererFeature(
@@ -1458,53 +2274,455 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         return false;
     }
 
-    private MonoBehaviour? TryFindPipelineAssetFallback(SerializedFile[] files, SerializedFile playerSettings, out MonoScript? script)
+    private static RenderPipelineFamily ClassifyPipelineFamily(MonoScript script)
     {
-        script = null;
-        var seen = new HashSet<SerializedFile>();
-        var candidates = new List<SerializedFile>();
+        if (script is { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
+            return RenderPipelineFamily.Urp;
+        if (script is { m_ClassName: "HDRenderPipelineAsset" }
+            && script.m_Namespace is "UnityEngine.Rendering.HighDefinition" or "UnityEngine.Experimental.Rendering.HDPipeline")
+            return RenderPipelineFamily.Hdrp;
+        if (script is { m_ClassName: "LightweightRenderPipelineAsset" }
+            && PlayerRenderPipelineSettings.IsLwrpNamespace(script.m_Namespace))
+            return RenderPipelineFamily.Lwrp;
+        if (script.m_ClassName != null
+            && script.m_ClassName.EndsWith("RenderPipelineAsset", StringComparison.Ordinal)
+            && !string.Equals(script.m_ClassName, "RenderPipelineAsset", StringComparison.Ordinal))
+            return RenderPipelineFamily.CustomSrp;
+        return RenderPipelineFamily.Unknown;
+    }
+
+    private List<SerializedFile> CollectPlayerSettingsScopeFiles(SerializedFile playerSettings, SerializedFile? extraFile = null)
+    {
+        var seenFiles = new HashSet<SerializedFile>();
+        var scopeFiles = new List<SerializedFile>(3);
         void AddFile(SerializedFile? sf)
         {
-            if (sf != null && seen.Add(sf)) candidates.Add(sf);
+            if (sf != null && seenFiles.Add(sf)) scopeFiles.Add(sf);
         }
-        AddFile(playerSettings);
-        if (playerSettings.assetsManager?.assetsFileList is { } loaded)
-        {
-            foreach (var sf in loaded) AddFile(sf);
-        }
-        foreach (var sf in files) AddFile(sf);
 
-        foreach (var sf in candidates)
+        AddFile(playerSettings);
+        if (playerSettings.m_Externals != null)
         {
+            for (int i = 0; i < playerSettings.m_Externals.Count; i++)
+            {
+                string extName = playerSettings.m_Externals[i].fileName;
+                if (!string.Equals(extName, "globalgamemanagers.assets", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(extName, "mainData", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    AddFile(Target(playerSettings, new PPtr<Object>(i + 1, 1L, playerSettings)));
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException)
+                {
+                }
+            }
+        }
+        AddFile(extraFile);
+        return scopeFiles;
+    }
+
+    private List<PipelineAssetCandidate> DiscoverPipelineAssetCandidates(
+        SerializedFile playerSettings,
+        SerializedFile[]? sceneFilesForFallback,
+        SerializedFile? winnerFile = null)
+    {
+        var orderedFiles = CollectPlayerSettingsScopeFiles(playerSettings, winnerFile);
+        if (sceneFilesForFallback != null)
+        {
+            for (int i = 0; i < sceneFilesForFallback.Length; i++)
+            {
+                var sf = sceneFilesForFallback[i];
+                if (sf != null && !orderedFiles.Contains(sf))
+                    orderedFiles.Add(sf);
+            }
+        }
+
+        var results = new List<PipelineAssetCandidate>();
+        var seenAssets = new HashSet<(SerializedFile, long)>();
+        foreach (var sf in orderedFiles)
+        {
+            if (sf.m_Types?.Any(t => t.classID == (int)ClassIDType.MonoBehaviour) != true)
+                continue;
+
+            // Pre-filter via MonoScript definitions in this file so files without multiple pipeline scripts avoid decoding unrelated MonoBehaviours.
+            HashSet<long>? localPipelineScriptIds = null;
+            bool hasLocalMonoScripts = false;
+            bool hasExternalDeps = sf.m_Externals is { Count: > 0 };
+            for (int i = 0; i < sf.m_Objects.Count; i++)
+            {
+                var objInfo = sf.m_Objects[i];
+                if (objInfo.classID != (int)ClassIDType.MonoScript) continue;
+                hasLocalMonoScripts = true;
+                try
+                {
+                    var ms = ObjectAt<MonoScript>(sf, objInfo.m_PathID);
+                    if (ClassifyPipelineFamily(ms) != RenderPipelineFamily.Unknown)
+                    {
+                        localPipelineScriptIds ??= new HashSet<long>();
+                        localPipelineScriptIds.Add(objInfo.m_PathID);
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException)
+                {
+                }
+            }
+
+            if (hasLocalMonoScripts && !hasExternalDeps && localPipelineScriptIds == null)
+                continue;
+
             var scriptsByType = new Dictionary<SerializedType, MonoScript?>();
             foreach (var info in sf.m_Objects)
             {
                 if (info.classID != (int)ClassIDType.MonoBehaviour) continue;
                 token.ThrowIfCancellationRequested();
-                var candidateScript = ComponentScript(sf, info, scriptsByType, out var loadedObj);
-                if (candidateScript == null) continue;
-                bool isKnownPipeline =
-                    (candidateScript is { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
-                    || (candidateScript is { m_ClassName: "HDRenderPipelineAsset" }
-                        && candidateScript.m_Namespace is "UnityEngine.Rendering.HighDefinition" or "UnityEngine.Experimental.Rendering.HDPipeline")
-                    || (candidateScript is { m_ClassName: "LightweightRenderPipelineAsset" }
-                        && PlayerRenderPipelineSettings.IsLwrpNamespace(candidateScript.m_Namespace));
-                if (isKnownPipeline)
+
+                MonoScript? candidateScript;
+                MonoBehaviour? loadedObj;
+                try
                 {
-                    script = candidateScript;
-                    return loadedObj ?? ObjectAt<MonoBehaviour>(sf, info.m_PathID);
+                    candidateScript = ComponentScript(sf, info, scriptsByType, out loadedObj);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException)
+                {
+                    continue;
+                }
+                if (candidateScript == null) continue;
+                var family = ClassifyPipelineFamily(candidateScript);
+                if (family == RenderPipelineFamily.Unknown) continue;
+                if (!seenAssets.Add((sf, info.m_PathID))) continue;
+                var asset = loadedObj ?? ObjectAt<MonoBehaviour>(sf, info.m_PathID);
+                results.Add(new PipelineAssetCandidate(asset, candidateScript, family, sf.fileName));
+            }
+        }
+        return results;
+    }
+
+    private void CollectCompetingPipelineConflicts(
+        SerializedFile[] files,
+        SerializedFile playerSettings,
+        MonoBehaviour? winnerAsset,
+        RenderPipelineFamily winnerFamily,
+        string chosenSource,
+        List<ResolvedPipelineConflict> conflicts)
+    {
+        // Restrict authoritative conflict inspection to the player settings container (globalgamemanagers + globalgamemanagers.assets)
+        // and the winning pipeline file so scene loading never scans unrelated bundles or assets in AssetsManager.
+        var candidates = DiscoverPipelineAssetCandidates(playerSettings, sceneFilesForFallback: null, winnerFile: winnerAsset?.assetsFile);
+        foreach (var candidate in candidates)
+        {
+            bool isWinner = winnerAsset != null
+                && ReferenceEquals(candidate.Asset.assetsFile, winnerAsset.assetsFile)
+                && candidate.Asset.m_PathID == winnerAsset.m_PathID;
+            if (isWinner) continue;
+            if (winnerFamily != RenderPipelineFamily.Unknown && candidate.Family == winnerFamily && winnerAsset != null)
+            {
+                conflicts.Add(new ResolvedPipelineConflict(
+                    "CompetingPipelineAsset",
+                    $"Ignored secondary {candidate.Family} pipeline asset '{candidate.Asset.m_Name}' in '{candidate.SourceFileName}' in favor of '{chosenSource}'.",
+                    ChosenSource: chosenSource,
+                    IgnoredSource: $"{candidate.SourceFileName}#{candidate.Asset.m_PathID} ({candidate.Asset.m_Name})"));
+            }
+            else
+            {
+                conflicts.Add(new ResolvedPipelineConflict(
+                    "CompetingPipelineAsset",
+                    $"Ignored competing {candidate.Family} pipeline asset '{candidate.Asset.m_Name}' in '{candidate.SourceFileName}' in favor of '{chosenSource}'.",
+                    ChosenSource: chosenSource,
+                    IgnoredSource: $"{candidate.SourceFileName}#{candidate.Asset.m_PathID} ({candidate.Asset.m_Name})"));
+            }
+        }
+    }
+
+    private RenderPipelineFamily InferPipelineFamilyFromActiveCameras(List<CameraSource> sources)
+    {
+        foreach (var source in sources)
+        {
+            if (!source.Info.IsActive) continue;
+            foreach (var ptr in source.Owner.m_Components)
+            {
+                if (ptr.m_FileID != 0 || !source.Owner.assetsFile.ObjectInfoDic.TryGetValue(ptr.m_PathID, out var info)
+                    || info.classID != (int)ClassIDType.MonoBehaviour)
+                    continue;
+                try
+                {
+                    var mb = ObjectAt<MonoBehaviour>(source.Owner.assetsFile, info.m_PathID);
+                    if (mb.m_Enabled == 0 || mb.m_Script.IsNull) continue;
+                    var script = Script(mb);
+                    if (script is { m_Namespace: Universal, m_ClassName: "UniversalAdditionalCameraData" })
+                        return RenderPipelineFamily.Urp;
+                    if (script is { m_ClassName: "HDAdditionalCameraData" }
+                        && script.m_Namespace is "UnityEngine.Rendering.HighDefinition" or "UnityEngine.Experimental.Rendering.HDPipeline")
+                        return RenderPipelineFamily.Hdrp;
+                    if (script is { m_ClassName: "LWRPAdditionalCameraData" or "LightweightAdditionalCameraData" }
+                        && PlayerRenderPipelineSettings.IsLwrpNamespace(script.m_Namespace))
+                        return RenderPipelineFamily.Lwrp;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException)
+                {
                 }
             }
         }
-        return null;
+        return RenderPipelineFamily.Unknown;
     }
+
+    private RenderPipelineFamily InferPipelineFamilyFromRendererOrGlobalReferences(SerializedFile[] files, SerializedFile playerSettings)
+    {
+        var ordered = new List<SerializedFile> { playerSettings };
+        foreach (var f in files)
+        {
+            if (!ordered.Contains(f)) ordered.Add(f);
+        }
+        foreach (var sf in ordered)
+        {
+            if (sf.m_Types?.Any(t => t.classID == (int)ClassIDType.MonoBehaviour) != true)
+                continue;
+            var scriptsByType = new Dictionary<SerializedType, MonoScript?>();
+            foreach (var info in sf.m_Objects)
+            {
+                if (info.classID != (int)ClassIDType.MonoBehaviour) continue;
+                token.ThrowIfCancellationRequested();
+                MonoScript? script;
+                try
+                {
+                    script = ComponentScript(sf, info, scriptsByType, out _);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException)
+                {
+                    continue;
+                }
+                if (script == null) continue;
+                if (script is { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineGlobalSettings" or "UniversalRendererData" or "ForwardRendererData" or "Renderer2DData" })
+                    return RenderPipelineFamily.Urp;
+                if (script is { m_ClassName: "HDRenderPipelineGlobalSettings" }
+                    && script.m_Namespace is "UnityEngine.Rendering.HighDefinition" or "UnityEngine.Experimental.Rendering.HDPipeline")
+                    return RenderPipelineFamily.Hdrp;
+                if (script is { m_ClassName: "ForwardRendererData" or "LightweightForwardRendererData" }
+                    && PlayerRenderPipelineSettings.IsLwrpNamespace(script.m_Namespace))
+                    return RenderPipelineFamily.Lwrp;
+            }
+        }
+        return RenderPipelineFamily.Unknown;
+    }
+
+    private MonoBehaviour? TryFindPipelineAssetFallback(
+        SerializedFile[] files,
+        List<CameraSource> sources,
+        SerializedFile playerSettings,
+        out MonoScript? script,
+        out string chosenSource,
+        List<ResolvedPipelineConflict> conflicts)
+    {
+        script = null;
+        chosenSource = "Fallback";
+        var candidates = DiscoverPipelineAssetCandidates(playerSettings, sceneFilesForFallback: files);
+        if (candidates.Count == 0)
+            return null;
+
+        PipelineAssetCandidate? selected = null;
+        var cameraFamily = InferPipelineFamilyFromActiveCameras(sources);
+        if (cameraFamily != RenderPipelineFamily.Unknown)
+        {
+            selected = candidates.FirstOrDefault(c => c.Family == cameraFamily);
+            if (selected is { Asset: not null })
+                chosenSource = $"ActiveCameraAdditionalData ({cameraFamily}) -> {selected.Value.Asset.m_Name}";
+        }
+
+        if (selected is not { Asset: not null })
+        {
+            var refFamily = InferPipelineFamilyFromRendererOrGlobalReferences(files, playerSettings);
+            if (refFamily != RenderPipelineFamily.Unknown)
+            {
+                selected = candidates.FirstOrDefault(c => c.Family == refFamily);
+                if (selected is { Asset: not null })
+                    chosenSource = $"RendererOrGlobalSettings ({refFamily}) -> {selected.Value.Asset.m_Name}";
+            }
+        }
+
+        if (selected is not { Asset: not null })
+        {
+            selected = candidates.OrderBy(c => PipelineFallbackRank(c.Family)).First();
+            chosenSource = $"AssetFallback ({selected.Value.Family}) -> {selected.Value.Asset.m_Name}";
+        }
+
+        var winner = selected.Value;
+        foreach (var candidate in candidates)
+        {
+            if (ReferenceEquals(candidate.Asset.assetsFile, winner.Asset.assetsFile)
+                && candidate.Asset.m_PathID == winner.Asset.m_PathID)
+                continue;
+            conflicts.Add(new ResolvedPipelineConflict(
+                "CompetingPipelineAsset",
+                $"Ignored competing {candidate.Family} pipeline asset '{candidate.Asset.m_Name}' in '{candidate.SourceFileName}' in favor of '{chosenSource}'.",
+                ChosenSource: chosenSource,
+                IgnoredSource: $"{candidate.SourceFileName}#{candidate.Asset.m_PathID} ({candidate.Asset.m_Name})"));
+        }
+
+        script = winner.Script;
+        return winner.Asset;
+
+        static int PipelineFallbackRank(RenderPipelineFamily family) => family switch
+        {
+            RenderPipelineFamily.Urp => 0,
+            RenderPipelineFamily.Hdrp => 1,
+            RenderPipelineFamily.Lwrp => 2,
+            RenderPipelineFamily.CustomSrp => 3,
+            _ => 4
+        };
+    }
+
+    private PlayerSettingsMetadata ReadPlayerSettingsMetadata(SerializedFile playerSettings)
+    {
+        string colorSpaceName = "Unknown";
+        int activeQualityIndex = 0;
+        string activeQualityName = string.Empty;
+        bool qualityOverrideActive = false;
+        bool selectedFromQualitySettings = false;
+        RenderPathKind builtInTierPath = RenderPathKind.Unknown;
+        BuildTarget platform = playerSettings.m_TargetPlatform;
+        SettingProvenance provenance = SettingProvenance.Default;
+
+        try
+        {
+            var playerSnapshot = PlayerRenderPipelineSettings.ReadPlayerSettingsSnapshot(playerSettings);
+            colorSpaceName = playerSnapshot.ActiveColorSpaceName;
+            if (playerSnapshot.TargetPlatform != BuildTarget.NoTarget && playerSnapshot.TargetPlatform != BuildTarget.UnknownPlatform)
+            {
+                platform = playerSnapshot.TargetPlatform;
+            }
+            if (playerSnapshot.ColorSpaceProvenance == SettingProvenance.SerializedProven)
+            {
+                provenance = SettingProvenance.SerializedProven;
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+        }
+
+        try
+        {
+            var qualitySnapshot = PlayerRenderPipelineSettings.ReadQualitySettingsSnapshot(playerSettings, typeTrees, platform);
+            if (qualitySnapshot.HasSerializedObject && qualitySnapshot.Provenance != SettingProvenance.Default)
+            {
+                activeQualityIndex = qualitySnapshot.ActiveQualityIndex;
+                activeQualityName = qualitySnapshot.ActiveQualityName;
+                qualityOverrideActive = qualitySnapshot.QualityOverrideActive;
+                selectedFromQualitySettings = qualitySnapshot.QualityOverrideActive;
+                provenance = SettingProvenance.SerializedProven;
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+        }
+
+        try
+        {
+            var graphicsSnapshot = PlayerRenderPipelineSettings.ReadGraphicsSettingsSnapshot(playerSettings, typeTrees, platform);
+            var selectedTier = PlayerRenderPipelineSettings.SelectEffectiveTier(graphicsSnapshot.Tiers, platform);
+            if (selectedTier != null && selectedTier.RenderingPath != RenderPathKind.Unknown)
+            {
+                builtInTierPath = selectedTier.RenderingPath;
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+        }
+
+        return new PlayerSettingsMetadata(
+            colorSpaceName,
+            activeQualityIndex,
+            activeQualityName,
+            qualityOverrideActive,
+            builtInTierPath,
+            platform,
+            selectedFromQualitySettings,
+            provenance);
+    }
+
+    private static bool ReadOptionalIntOrBoolFlag(IDictionary fields, string key, bool fallback)
+    {
+        if (!fields.Contains(key)) return fallback;
+        return fields[key] switch
+        {
+            bool b => b,
+            byte u8 => u8 != 0,
+            sbyte s8 => s8 != 0,
+            int i32 => i32 != 0,
+            uint u32 => u32 != 0,
+            _ => fallback
+        };
+    }
+
+    private static RenderPathKind ResolvePrimaryBuiltInPath(Scene3DCameraInfo[] cameras, RenderPathKind tierPath)
+    {
+        for (int i = 0; i < cameras.Length; i++)
+        {
+            if (cameras[i].IsActive && cameras[i].IsMain && cameras[i].RenderingPath != RenderPathKind.Unknown)
+                return cameras[i].RenderingPath;
+        }
+        for (int i = 0; i < cameras.Length; i++)
+        {
+            if (cameras[i].IsActive && cameras[i].RenderingPath != RenderPathKind.Unknown)
+                return cameras[i].RenderingPath;
+        }
+        return tierPath != RenderPathKind.Unknown ? tierPath : RenderPathKind.Forward;
+    }
+
+    private static string ResolveUrpOrLwrpGeneration(
+        MonoBehaviour pipelineAsset,
+        bool isLightweightPipeline,
+        PlayerRenderPipelineSettings.StrippedLightweightPipelineData? strippedLwrpData)
+    {
+        var ver = pipelineAsset.assetsFile?.version;
+        if (isLightweightPipeline)
+        {
+            if (strippedLwrpData.HasValue)
+                return strippedLwrpData.Value.AssetVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return ver is { Length: > 0 } && ver[0] == 2018 ? "4" : "6";
+        }
+        if (ver is not { Length: > 0 } || ver[0] <= 0) return string.Empty;
+        int major = ver[0];
+        int minor = ver.Length > 1 ? ver[1] : 0;
+        if (major >= 7000) return "17.7";
+        if (major >= 6000) return minor >= 3 ? "17.3" : "17";
+        if (major == 2022) return minor >= 2 ? "14" : "13";
+        if (major == 2021) return "12";
+        if (major == 2020) return minor >= 2 ? "10" : "8";
+        return "7";
+    }
+
+    private static string[] CollectSignatureFiles(SerializedFile[] sceneFiles, params SerializedFile?[] extras)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<string>();
+        void Add(SerializedFile? sf)
+        {
+            if (sf == null) return;
+            string key = !string.IsNullOrWhiteSpace(sf.originalPath)
+                ? sf.originalPath
+                : (!string.IsNullOrWhiteSpace(sf.fullName) ? sf.fullName : sf.fileName);
+            if (!string.IsNullOrWhiteSpace(key) && seen.Add(key))
+                list.Add(key);
+        }
+        foreach (var sf in sceneFiles) Add(sf);
+        foreach (var sf in extras) Add(sf);
+        return list.ToArray();
+    }
+
+    private static SettingProvenance CombineProvenance(SettingProvenance a, SettingProvenance b) =>
+        (SettingProvenance)Math.Min((byte)a, (byte)b);
 
     private Scene3DColorVolume? ReadUrpDefaultVolumeProfile(
         SerializedFile? playerSettings,
         MonoBehaviour pipelineAsset,
         IDictionary? pipelineFields,
-        PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData)
+        PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData,
+        out string? profileName)
     {
+        profileName = null;
         Scene3DColorVolume? defaultProfile = null;
 
         // 1. Global URP 17 DefaultVolumeProfile from UniversalRenderPipelineGlobalSettings.
@@ -1544,7 +2762,9 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
 
                         if (!globalProfilePtr.IsNull)
                         {
-                            defaultProfile = ReadProfile(Resolve(globals.assetsFile, globalProfilePtr), weight: 1f, blendDistance: 0f);
+                            var globalProfileObj = Resolve(globals.assetsFile, globalProfilePtr);
+                            profileName = string.IsNullOrWhiteSpace(globalProfileObj.m_Name) ? profileName : globalProfileObj.m_Name;
+                            defaultProfile = ReadProfile(globalProfileObj, weight: 1f, blendDistance: 0f);
                         }
                     }
                 }
@@ -1570,7 +2790,10 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
 
             if (assetProfilePtr is { IsNull: false })
             {
-                var assetProfile = ReadProfile(Resolve(pipelineAsset.assetsFile, assetProfilePtr), weight: 1f, blendDistance: 0f);
+                var assetProfileObj = Resolve(pipelineAsset.assetsFile, assetProfilePtr);
+                if (!string.IsNullOrWhiteSpace(assetProfileObj.m_Name))
+                    profileName = assetProfileObj.m_Name;
+                var assetProfile = ReadProfile(assetProfileObj, weight: 1f, blendDistance: 0f);
                 if (assetProfile != null)
                 {
                     defaultProfile = defaultProfile == null

@@ -1704,10 +1704,13 @@ public static class Scene3DSceneBuilder
         if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.HdrpVolumes == null
             && cameraData.HdrpDecalProjectors is not { Length: > 0 }
             && cameraData.UrpSettings == null
+            && cameraData.UrpRenderersByIndex is not { Count: > 0 }
             && cameraData.UrpDecalProjectors is not { Length: > 0 }
             && cameraData.ShaderError == null
+            && cameraData.PipelineDescriptor is not { Conflicts.Count: > 0 }
             && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition
-            && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.Universal)
+            && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.Universal
+            && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.Lightweight)
         {
             return;
         }
@@ -1757,6 +1760,10 @@ public static class Scene3DSceneBuilder
             HdrpVolumes = cameraData.HdrpVolumes,
             HdrpDecalProjectors = cameraData.HdrpDecalProjectors ?? Array.Empty<Scene3DHdrpDecalProjectorInfo>(),
             HeightFog = cameraData.HeightFog,
+            PipelineDescriptor = cameraData.PipelineDescriptor,
+            UrpRenderersByIndex = cameraData.UrpRenderersByIndex,
+            RendererNamesByIndex = cameraData.RendererNamesByIndex,
+            EnvironmentProvenance = cameraData.EnvironmentProvenance,
             HasRenderSettings = rs != null,
             SkyboxMaterial = rs != null ? ResolveOptional(rs.assetsFile, rs.m_SkyboxMaterial) : Scene3DAssetRef.Empty,
             SunLight = rs != null ? ResolveOptional(rs.assetsFile, rs.m_Sun) : Scene3DAssetRef.Empty,

@@ -94,7 +94,10 @@ internal sealed record UrpDeferredFramePlan(
     IReadOnlyList<UrpDeferredFrameEntry> GBufferEntries,
     IReadOnlyList<UrpDeferredFrameEntry> PostDeferredForwardOnlyEntries,
     IReadOnlyList<UrpDeferredFrameEntry> ForwardEntries,
-    IReadOnlyList<UrpDeferredDiagnostic> Diagnostics);
+    IReadOnlyList<UrpDeferredDiagnostic> Diagnostics)
+{
+    internal bool UsesClusteredLighting => UrpDeferredPipelineCoordinator.UsesClusteredLighting(RendererMode);
+}
 
 /// <summary>
 /// Explicit URP 12-17.5 Deferred / DeferredPlus pass classification and routing coordinator.
@@ -118,6 +121,20 @@ internal static class UrpDeferredPipelineCoordinator
     internal static bool IsDeferredPath(int rawMode) => rawMode is 1 or 3;
 
     internal static bool IsDeferredPlusPath(int rawMode) => rawMode == 3;
+
+    internal static bool UsesClusteredLighting(UrpRenderingPathMode mode) =>
+        mode is UrpRenderingPathMode.ForwardPlus or UrpRenderingPathMode.DeferredPlus;
+
+    internal static bool UsesClusteredLighting(int rawMode) => rawMode is 2 or 3;
+
+    internal static RenderPathKind ToRenderPathKind(UrpRenderingPathMode mode) => mode switch
+    {
+        UrpRenderingPathMode.Forward => RenderPathKind.Forward,
+        UrpRenderingPathMode.Deferred => RenderPathKind.Deferred,
+        UrpRenderingPathMode.ForwardPlus => RenderPathKind.ForwardPlus,
+        UrpRenderingPathMode.DeferredPlus => RenderPathKind.DeferredPlus,
+        _ => RenderPathKind.Unknown
+    };
 
     internal static UrpPassRole ClassifyLightMode(string? lightMode)
     {

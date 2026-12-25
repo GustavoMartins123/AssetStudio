@@ -709,33 +709,59 @@ internal sealed class MaterialShaderPreviewCoordinator
         string? sceneActiveRenderPipeline,
         string? projectSessionPipeline,
         string? currentAnalysisReportPipeline,
-        string? currentAnalysisResultPipeline)
+        string? currentAnalysisResultPipeline,
+        RenderPipelineDescriptor? sceneDescriptor = null,
+        RenderPipelineDescriptor? projectDescriptor = null)
     {
+        if (projectDescriptor is { QualityOverrideActive: true, Family: not RenderPipelineFamily.Unknown }
+            && sceneDescriptor is not { QualityOverrideActive: true, Family: not RenderPipelineFamily.Unknown })
+        {
+            return MapPipelineFamily(projectDescriptor.Family);
+        }
+
+        if (sceneDescriptor is { Family: not RenderPipelineFamily.Unknown })
+        {
+            return MapPipelineFamily(sceneDescriptor.Family);
+        }
+
         if (hasSceneEnvironment)
         {
+            if (RenderPipelineDetector.TryParseProjectPipelineHint(sceneActiveRenderPipeline, out var scenePipeline))
+            {
+                return scenePipeline;
+            }
+
             if (sceneUsesUniversalPipeline)
             {
                 return RenderPipelineKind.Urp;
             }
+        }
 
-            if (RenderPipelineDetector.TryParseProjectPipelineHint(sceneActiveRenderPipeline, out var scenePipeline))
-            {
-                return scenePipeline == RenderPipelineKind.Urp ? RenderPipelineKind.Urp : null;
-            }
+        if (projectDescriptor is { Family: not RenderPipelineFamily.Unknown })
+        {
+            return MapPipelineFamily(projectDescriptor.Family);
         }
 
         string? detectedPipeline = FirstNonEmpty(
             projectSessionPipeline,
             currentAnalysisReportPipeline,
             currentAnalysisResultPipeline);
-        if (RenderPipelineDetector.TryParseProjectPipelineHint(detectedPipeline, out var projectPipeline)
-            && projectPipeline == RenderPipelineKind.Urp)
+        if (RenderPipelineDetector.TryParseProjectPipelineHint(detectedPipeline, out var projectPipeline))
         {
-            return RenderPipelineKind.Urp;
+            return projectPipeline;
         }
 
         return null;
     }
+
+    internal static RenderPipelineKind? MapPipelineFamily(RenderPipelineFamily family) => family switch
+    {
+        RenderPipelineFamily.BuiltIn => RenderPipelineKind.BuiltIn,
+        RenderPipelineFamily.Lwrp or RenderPipelineFamily.Urp => RenderPipelineKind.Urp,
+        RenderPipelineFamily.Hdrp => RenderPipelineKind.Hdrp,
+        RenderPipelineFamily.CustomSrp => RenderPipelineKind.CustomSrp,
+        _ => null
+    };
 
     internal static ShaderPreviewScene PrepareShaderScene(
         AssetsManager assetsManager,
