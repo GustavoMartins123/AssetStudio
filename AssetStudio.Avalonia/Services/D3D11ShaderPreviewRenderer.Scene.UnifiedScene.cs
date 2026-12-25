@@ -639,6 +639,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 // Deferred opaque materials share scene depth with forward opaque materials.
+                _lastDeferredGBufferLayout = DeferredGBufferLayout.None;
                 DrawDeferredOpaques(frameCtx, rendered, token);
 
                 if (IsHdrpSsaoActive(frameCtx) && !frameCtx.HdrpSsaoReady)
@@ -801,6 +802,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 long postProcessingStart = Stopwatch.GetTimestamp();
                 profiler?.BeginPostProcessing();
 
+                Half[]? prePostProcessingHdrRgba = null;
+                bool hasDiagnosticRequest = options.DiagnosticMode != Scene3DDiagnosticBufferMode.None || options.CaptureIdBuffers;
+                if (!hasDiagnosticRequest && _diagResourcesAllocated)
+                {
+                    ReleaseDiagnosticResources();
+                }
+                if (options.DiagnosticMode == Scene3DDiagnosticBufferMode.PrePostProcessing)
+                {
+                    prePostProcessingHdrRgba = CaptureDiagnosticPrePostProcessing(width, height, options);
+                }
+
                 // 7.55 Optional Post-Transparent Advanced HDR PostFX: Depth of Field & Camera Motion Blur
                 if (frameCtx.AdvancedPostFx.HasDof || frameCtx.AdvancedPostFx.HasMotionBlur)
                 {
@@ -877,7 +889,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 nint sharedHandle;
                 int presentSlotIndex;
                 byte[] presentPixels;
-                if (frameCtx.AdvancedPostFx.HasFinalUberPostFx)
+                bool presentDiagnosticOverride = options.DiagnosticMode != Scene3DDiagnosticBufferMode.None
+                    && options.DiagnosticMode != Scene3DDiagnosticBufferMode.PostPostProcessing;
+                if (presentDiagnosticOverride)
+                {
+                    presentPixels = ExecuteDiagnosticModeAndPresent(
+                        frameCtx,
+                        in projection,
+                        frameId,
+                        options,
+                        token,
+                        out sharedHandle,
+                        out presentSlotIndex);
+                }
+                else if (frameCtx.AdvancedPostFx.HasFinalUberPostFx)
                 {
                     presentPixels = ExecuteGpuTonemapWithFinalPostFxAndPresent(
                         _target,
@@ -926,6 +951,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 out presentSlotIndex);
                 }
                 var openGlPacket = openGlSlot?.Publish();
+                float[] depthBuffer = CaptureDiagnosticDepthBufferIfRequested(frameCtx, in projection, options);
+                int[]? objectIdBuffer = null;
+                int[]? materialIdBuffer = null;
+                if (hasDiagnosticRequest)
+                {
+                    CaptureDiagnosticIdBuffersIfRequested(frameCtx, options, token, out objectIdBuffer, out materialIdBuffer);
+                }
                 // Readback and shared presentation already submit the frame to the driver.
                 if (!options.RequireCpuReadback && !options.UseSharedPresent && !HasExternalPresentTarget)
                 {
@@ -946,14 +978,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Width: width,
                     Height: height,
                     RgbaPixels: presentPixels,
-                    Depth: Array.Empty<float>(),
+                    Depth: depthBuffer,
                     RenderedItemIndices: rendered,
                     TransparentRgbaPixels: null,
                     TransparentDepth: null,
                     SharedPresentHandle: sharedHandle,
                     PresentSlotIndex: presentSlotIndex,
                     IsUnifiedSceneFrame: true,
-                    HdrRgbaPixels: hdrPixels)
+                    HdrRgbaPixels: hdrPixels,
+                    ObjectIdBuffer: objectIdBuffer,
+                    MaterialIdBuffer: materialIdBuffer,
+                    PrePostProcessingHdrRgba: prePostProcessingHdrRgba,
+                    ActiveDiagnosticMode: options.DiagnosticMode)
                 {
                     OpenGlPresentPacket = openGlPacket
                 };

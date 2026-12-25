@@ -733,6 +733,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _advancedPostFxOverride = null;
                 _hasLastFrameTime = false;
                 _hasPrevFrameViewProj = false;
+                _lastDeferredGBufferLayout = DeferredGBufferLayout.None;
+                ReleaseDiagnosticResources();
 
                 for (int i = 0; i < _renderedSetRing.Length; i++)
                 {
@@ -779,6 +781,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DisposeFallbackPbrResources();
                     DisposeWalkAvatarResources();
                     DisposePickResources();
+                    ReleaseDiagnosticResources();
                     DisposeGpuCullingResources();
                     ReleaseGBufferTargets();
                     ReleaseHdrpDBuffer();

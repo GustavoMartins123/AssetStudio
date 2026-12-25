@@ -133,6 +133,37 @@ public enum Scene3DDisplayMode
     ShadingHeatmap = 4
 }
 
+public enum Scene3DDiagnosticBufferMode
+{
+    None = 0,
+    Albedo = 1,
+    BaseColor = 2,
+    Normals = 3,
+    Tangents = 4,
+    Bitangents = 5,
+    Depth = 6,
+    LinearDepth = 7,
+    ObjectId = 8,
+    MaterialId = 9,
+    Uv0 = 10,
+    Uv1 = 11,
+    Metallic = 12,
+    Roughness = 13,
+    Smoothness = 14,
+    AmbientOcclusion = 15,
+    Emission = 16,
+    Alpha = 17,
+    DirectLighting = 18,
+    IndirectLighting = 19,
+    ShadowMask = 20,
+    Lightmaps = 21,
+    ReflectionProbes = 22,
+    MotionVectors = 23,
+    GBuffer = 24,
+    PrePostProcessing = 25,
+    PostPostProcessing = 26
+}
+
 public readonly record struct Scene3DAssetRef(
     string SourceFileName,
     long PathId,

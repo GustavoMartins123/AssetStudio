@@ -35,13 +35,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var urpList = urpDeferredOverride ?? _opaqueDeferredScratch;
             var builtinList = builtinDeferredOverride ?? _builtinDeferredScratch;
             var hdrpList = hdrpDeferredOverride ?? _hdrpDeferredScratch;
+            bool isMainCamera = urpDeferredOverride == null && builtinDeferredOverride == null && hdrpDeferredOverride == null;
+            if (isMainCamera)
+            {
+                _lastDeferredGBufferLayout = DeferredGBufferLayout.None;
+            }
             if (urpList.Count > 0)
             {
-                DrawAndResolveUrpDeferredOpaques(frame, rendered, token, urpList);
+                DrawAndResolveUrpDeferredOpaques(frame, rendered, token, urpList, isMainCamera);
             }
             if (builtinList.Count > 0)
             {
                 DrawDeferredGBufferList(builtinList, frame, rendered, token);
+                if (isMainCamera)
+                {
+                    _lastDeferredGBufferLayout = DeferredGBufferLayout.BuiltInUnorm;
+                }
                 ResolveBuiltInGBuffer(frame, builtinList);
             }
             if (hdrpList.Count > 0)
@@ -49,6 +58,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool prevSsaoReady = frame.HdrpSsaoReady;
                 frame.HdrpSsaoReady = false;
                 DrawDeferredGBufferList(hdrpList, frame, rendered, token, isHdrpDeferred: true);
+                if (isMainCamera)
+                {
+                    _lastDeferredGBufferLayout = DeferredGBufferLayout.Hdrp;
+                }
                 frame.HdrpSsaoReady = prevSsaoReady;
                 if (IsHdrpSsaoActive(frame) && !frame.HdrpSsaoReady)
                 {
@@ -82,7 +95,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             SceneFrameContext frame,
             BitsetReadOnlySet rendered,
             CancellationToken token,
-            List<Scene3DShaderDraw>? urpDeferredOverride = null)
+            List<Scene3DShaderDraw>? urpDeferredOverride = null,
+            bool trackMainCameraLayout = false)
         {
             var urpList = urpDeferredOverride ?? _opaqueDeferredScratch;
             var firstKey = ClassifyUrpDeferredMaterial(GetMaterialByKey(urpList[0].MaterialKey));
@@ -99,6 +113,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (!mixed)
             {
                 DrawDeferredGBufferList(urpList, frame, rendered, token);
+                if (trackMainCameraLayout)
+                {
+                    _lastDeferredGBufferLayout = firstKey.UsesOctNormals
+                        ? DeferredGBufferLayout.UrpOctahedral
+                        : DeferredGBufferLayout.UrpRawSigned;
+                }
                 ResolveUrpGBuffer(frame, firstKey.UsesOctNormals, firstKey.NeedsFallbackIbl);
                 return;
             }
@@ -131,6 +151,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 DrawDeferredGBufferList(_urpDeferredBatchScratch, frame, rendered, token);
+                if (trackMainCameraLayout)
+                {
+                    _lastDeferredGBufferLayout = targetKey.UsesOct
+                        ? DeferredGBufferLayout.UrpOctahedral
+                        : DeferredGBufferLayout.UrpRawSigned;
+                }
                 ResolveUrpGBuffer(frame, targetKey.UsesOct, targetKey.NeedsFallback);
             }
             _urpDeferredBatchScratch.Clear();

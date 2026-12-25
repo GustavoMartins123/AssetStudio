@@ -11,6 +11,63 @@ using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
+public static class Scene3DDiagnosticIdCodec
+{
+    public const int MaxRawId = 0x00FF_FFFF;
+    public const int NegativeMaterialIdFlag = 0x0080_0000;
+    public const int MaxNonNegativeMaterialKey = 0x007F_FFFE;
+    public const int MinNegativeMaterialKey = -0x007F_FFFF;
+
+    public static uint EncodeObjectId(int itemIndex) =>
+        itemIndex >= 0 && itemIndex < MaxRawId ? (uint)(itemIndex + 1) : 0u;
+
+    public static bool TryDecodeObjectItemIndex(int objectId, out int itemIndex)
+    {
+        if (objectId > 0 && objectId <= MaxRawId)
+        {
+            itemIndex = objectId - 1;
+            return true;
+        }
+        itemIndex = -1;
+        return false;
+    }
+
+    public static uint EncodeMaterialId(int materialKey)
+    {
+        if (materialKey >= 0 && materialKey <= MaxNonNegativeMaterialKey)
+        {
+            return (uint)(materialKey + 1);
+        }
+        if (materialKey < 0 && materialKey >= MinNegativeMaterialKey)
+        {
+            return (uint)(NegativeMaterialIdFlag | (-materialKey));
+        }
+        return 0u;
+    }
+
+    public static bool TryDecodeMaterialKey(int materialId, out int materialKey)
+    {
+        if (materialId <= 0 || materialId > MaxRawId)
+        {
+            materialKey = 0;
+            return false;
+        }
+        if ((materialId & NegativeMaterialIdFlag) != 0)
+        {
+            int magnitude = materialId & 0x007F_FFFF;
+            if (magnitude == 0)
+            {
+                materialKey = 0;
+                return false;
+            }
+            materialKey = -magnitude;
+            return true;
+        }
+        materialKey = materialId - 1;
+        return true;
+    }
+}
+
 public sealed record Scene3DShaderFrame(
     int Width,
     int Height,
@@ -22,7 +79,11 @@ public sealed record Scene3DShaderFrame(
     nint SharedPresentHandle = 0,
     int PresentSlotIndex = -1,
     bool IsUnifiedSceneFrame = false,
-    Half[]? HdrRgbaPixels = null)
+    Half[]? HdrRgbaPixels = null,
+    int[]? ObjectIdBuffer = null,
+    int[]? MaterialIdBuffer = null,
+    Half[]? PrePostProcessingHdrRgba = null,
+    Scene3DDiagnosticBufferMode ActiveDiagnosticMode = Scene3DDiagnosticBufferMode.None)
 {
     internal VulkanZeroCopyFramePacket? VulkanPresentPacket { get; init; }
     internal OpenGlPreviewDevice.PresentPacket? OpenGlPresentPacket { get; init; }
@@ -63,7 +124,10 @@ internal readonly record struct Scene3DShaderRenderOptions(
     bool ReuseReadbackBuffer = false,
     bool EnableGpuOcclusionCulling = false,
     bool MeasureGpuTime = false,
-    bool CaptureHdrPixels = false)
+    bool CaptureHdrPixels = false,
+    Scene3DDiagnosticBufferMode DiagnosticMode = Scene3DDiagnosticBufferMode.None,
+    bool CaptureIdBuffers = false,
+    bool CaptureDepthBuffer = false)
 {
     internal static Scene3DShaderRenderOptions LegacyDefault => new(
         EnableShadows: false,
