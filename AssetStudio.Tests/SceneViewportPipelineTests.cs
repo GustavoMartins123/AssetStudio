@@ -179,7 +179,8 @@ public sealed class SceneViewportPipelineTests
         Assert.Equal((3, 2), counts);
         Assert.Equal(5, planner.Pack(5, null, Vec.Zero, null, [], [], null));
         Assert.Equal(2, Assert.Single(planner.Cullable).Count);
-        Assert.Single(planner.DoubleSided);
+        Assert.Single(planner.MirroredCullable);
+        Assert.Empty(planner.DoubleSided);
         Assert.Equal(1, planner.Overlays[0].Key.MeshIndex);
         Assert.Equal(0, planner.Overlays[1].Key.MeshIndex);
         var scratch = planner.InstanceData;
