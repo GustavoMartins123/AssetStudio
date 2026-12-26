@@ -772,6 +772,9 @@ internal interface IMeshPreviewHost
         Mesh? expectedPrimaryMesh,
         IReadOnlyList<AssetStudio.Models.Scene3DResolvedSurface> surfaces,
         List<(int SlotIndex, byte[]? NormalRgba, int NormalW, int NormalH, byte[]? MaskRgba, int MaskW, int MaskH, byte[]? EmissionRgba, int EmissionW, int EmissionH)>? secondaryMaps);
+    void ApplySkinnedMeshExtendedMaps(
+        Mesh? expectedMesh,
+        IReadOnlyList<(int SlotIndex, byte[]? DetailAlbedoRgba, int DetailAlbedoW, int DetailAlbedoH, byte[]? DetailNormalRgba, int DetailNormalW, int DetailNormalH, byte[]? HeightRgba, int HeightW, int HeightH)>? extendedMaps) { }
     void AttachInteractiveBlendShapes(
         AssetStudio.Models.Scene3DPreviewSnapshot snapshot,
         IReadOnlyList<UnifiedMeshPartInput> parts,

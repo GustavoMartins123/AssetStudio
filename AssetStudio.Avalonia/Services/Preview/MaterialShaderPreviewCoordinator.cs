@@ -94,7 +94,6 @@ internal sealed record ComputeShaderInspectionOutcome(
 
 internal sealed class MaterialShaderPreviewCoordinator
 {
-    internal const int MaxPbrSecondaryTextureDimension = 512;
     internal const int ShaderAnimationFrames = 120;
 
     private static readonly UTF8Encoding ComputeExportUtf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -430,7 +429,10 @@ internal sealed class MaterialShaderPreviewCoordinator
             previewData.MaskOrMetallicRoughnessTexture,
             previewData.OcclusionTexture,
             previewData.EmissionTexture,
-            previewData.SpecularTexture
+            previewData.SpecularTexture,
+            previewData.DetailAlbedoTexture,
+            previewData.DetailNormalTexture,
+            previewData.HeightTexture
         ]);
 
         var baseDecode = DecodeBaseColorTexture(previewData.PreviewTexture, cachedEntry, pbrSurface, host);
@@ -1242,14 +1244,30 @@ internal sealed class MaterialShaderPreviewCoordinator
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var normalPayload = TryLoadSecondaryPbrTexturePayload(previewData.NormalTexture, host);
+        var reconstructed = previewData.ReconstructedMaterial ?? pbrSurface.Reconstructed;
+        var normalPayload = TryLoadSecondaryPbrTexturePayload(
+            previewData.NormalTexture,
+            host,
+            isNormalMap: true,
+            normalDescriptor: reconstructed?.PrimaryNormalMap);
         cancellationToken.ThrowIfCancellationRequested();
-        var maskSourceTex = previewData.MaskOrMetallicRoughnessTexture ?? previewData.SpecularTexture;
+        var maskSourceTex = previewData.MaskOrMetallicRoughnessTexture
+            ?? (pbrSurface.Workflow == MaterialPbrWorkflow.SpecularGlossiness ? previewData.SpecularTexture : null);
         var maskPayload = TryLoadSecondaryPbrTexturePayload(maskSourceTex, host);
         cancellationToken.ThrowIfCancellationRequested();
         var occlusionPayload = TryLoadSecondaryPbrTexturePayload(previewData.OcclusionTexture, host);
         cancellationToken.ThrowIfCancellationRequested();
         var emissionPayload = TryLoadSecondaryPbrTexturePayload(previewData.EmissionTexture, host);
+        cancellationToken.ThrowIfCancellationRequested();
+        var detailAlbedoPayload = TryLoadSecondaryPbrTexturePayload(previewData.DetailAlbedoTexture, host);
+        cancellationToken.ThrowIfCancellationRequested();
+        var detailNormalPayload = TryLoadSecondaryPbrTexturePayload(
+            previewData.DetailNormalTexture,
+            host,
+            isNormalMap: true,
+            normalDescriptor: reconstructed?.DetailNormalMap);
+        cancellationToken.ThrowIfCancellationRequested();
+        var heightPayload = TryLoadSecondaryPbrTexturePayload(previewData.HeightTexture, host);
         cancellationToken.ThrowIfCancellationRequested();
 
         var hdrpMaps = LoadHdrpLitMaps(material, pbrSurface, host, cancellationToken);
@@ -1275,7 +1293,10 @@ internal sealed class MaterialShaderPreviewCoordinator
             DiffusionProfile = diffusionProfile,
             MaterialAssetId = material.assetsFile == null
                 ? string.Empty
-                : AssetHandle.BuildUniqueID(material.assetsFile, material.m_PathID)
+                : AssetHandle.BuildUniqueID(material.assetsFile, material.m_PathID),
+            DetailAlbedo = detailAlbedoPayload,
+            DetailNormal = detailNormalPayload,
+            Height = heightPayload
         };
     }
 
@@ -1308,7 +1329,9 @@ internal sealed class MaterialShaderPreviewCoordinator
 
     private static MaterialPbrTexturePayload? TryLoadSecondaryPbrTexturePayload(
         Texture2D? texture,
-        MaterialPreviewHostCallbacks host)
+        MaterialPreviewHostCallbacks host,
+        bool isNormalMap = false,
+        NormalMapDescriptor? normalDescriptor = null)
     {
         if (texture == null)
         {
@@ -1317,7 +1340,53 @@ internal sealed class MaterialShaderPreviewCoordinator
 
         try
         {
-            using var result = host.LoadTexturePreviewThumbnail(texture, MaxPbrSecondaryTextureDimension);
+            int maxDim = host.MaxCachedPreviewTextureDimension > 0
+                ? host.MaxCachedPreviewTextureDimension
+                : Math.Max(1, Math.Max(texture.m_Width, texture.m_Height));
+
+            if (isNormalMap)
+            {
+                using var rawImage = texture.ConvertToImage(flip: true, unpackNormalMap: false);
+                if (rawImage == null)
+                {
+                    return null;
+                }
+
+                if (normalDescriptor?.Space != NormalMapSpace.ObjectSpace)
+                {
+                    var effectiveDescriptor = normalDescriptor != null
+                        ? normalDescriptor with
+                        {
+                            Scale = 1f,
+                            VerticalOrientation = NormalMapVerticalOrientation.OpenGLPositiveY,
+                            SourceFormat = texture.m_TextureFormat
+                        }
+                        : NormalMapReconstruction.Classify(
+                            texture.m_TextureFormat,
+                            texture.m_Name,
+                            normalScale: 1f,
+                            explicitOrientation: NormalMapVerticalOrientation.OpenGLPositiveY);
+                    Texture2DConverter.UnpackNormalMapBgra32(
+                        rawImage.GetPixelSpan(),
+                        effectiveDescriptor,
+                        forceUnpack: true);
+                }
+
+                int maxSide = Math.Max(rawImage.Width, rawImage.Height);
+                if (maxSide > maxDim)
+                {
+                    float scale = maxDim / (float)maxSide;
+                    int width = Math.Max(1, (int)Math.Round(rawImage.Width * scale));
+                    int height = Math.Max(1, (int)Math.Round(rawImage.Height * scale));
+                    var resizedInfo = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                    using var resized = rawImage.Resize(resizedInfo, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+                    return MaterialPbrTexturePayload.FromSkBitmap(resized ?? rawImage);
+                }
+
+                return MaterialPbrTexturePayload.FromSkBitmap(rawImage);
+            }
+
+            using var result = host.LoadTexturePreviewThumbnail(texture, maxDim);
             return MaterialPbrTexturePayload.FromSkBitmap(result?.Image);
         }
         catch (OperationCanceledException)

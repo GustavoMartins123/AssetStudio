@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Editing;
 
 namespace AssetStudio.Avalonia.Services;
@@ -29,6 +30,9 @@ public static class UnifiedSingleAssetSceneBuilder
     private const string MaterialSphereNormalTextureId = "unified:material:normal";
     private const string MaterialSphereMaskTextureId = "unified:material:mask";
     private const string MaterialSphereEmissionTextureId = "unified:material:emission";
+    private const string MaterialSphereDetailAlbedoTextureId = "unified:material:detail_albedo";
+    private const string MaterialSphereDetailNormalTextureId = "unified:material:detail_normal";
+    private const string MaterialSphereHeightTextureId = "unified:material:height";
 
     public static Scene3DResolvedSurface BuildResolvedSurfaceFromPbr(
         MaterialPbrSurface pbr,
@@ -45,115 +49,34 @@ public static class UnifiedSingleAssetSceneBuilder
     {
         ArgumentNullException.ThrowIfNull(pbr);
 
-        string resolvedMaterialName = !string.IsNullOrWhiteSpace(materialName)
-            ? materialName
-            : (pbr.MaterialName ?? string.Empty);
-        string effectiveShaderName = pbr.ShaderName?.Trim() ?? string.Empty;
+        var reconstructed = pbr.Reconstructed;
+        string detailAlbedoTexAssetId = reconstructed?.GetTextureBinding("DetailAlbedo")?.HasAssignedTexture == true
+            ? $"unified:material:detail_albedo:{materialAssetId}"
+            : string.Empty;
+        string detailNormalTexAssetId = reconstructed?.GetTextureBinding("DetailNormal")?.HasAssignedTexture == true
+            ? $"unified:material:detail_normal:{materialAssetId}"
+            : string.Empty;
+        string heightTexAssetId = reconstructed?.GetTextureBinding("Height")?.HasAssignedTexture == true
+            ? $"unified:material:height:{materialAssetId}"
+            : string.Empty;
 
-        bool hasBaseTex = !string.IsNullOrWhiteSpace(baseTexAssetId);
-        bool hasNormalTex = !string.IsNullOrWhiteSpace(normalTexAssetId);
-        bool hasMaskTex = !string.IsNullOrWhiteSpace(maskTexAssetId);
-        bool hasEmissionTex = !string.IsNullOrWhiteSpace(emissionTexAssetId);
-
-        int resolvedMaskPackingKind = 0;
-        if (hasMaskTex)
-        {
-            resolvedMaskPackingKind = maskPackingKind > 0
-                ? maskPackingKind
-                : Scene3DSceneBuilder.MapMaskPackingKind(
-                    pbr.MaskPacking,
-                    pbr.MetallicRoughnessOrMaskSlot?.PropertyName ?? pbr.OcclusionSlot?.PropertyName);
-            if (resolvedMaskPackingKind == 0)
-            {
-                resolvedMaskPackingKind = pbr.OcclusionSlot != null && pbr.MetallicRoughnessOrMaskSlot == null
-                    ? 4
-                    : (pbr.Workflow == MaterialPbrWorkflow.HdrpMaskMap || MaterialPbrApproximationResolver.IsHdrpSubFamily(pbr.SubFamily) ? 2 : 1);
-            }
-        }
-
-        var baseColor = new System.Numerics.Vector4(
-            Clamp01OrFallback(pbr.BaseColor.X, 1f),
-            Clamp01OrFallback(pbr.BaseColor.Y, 1f),
-            Clamp01OrFallback(pbr.BaseColor.Z, 1f),
-            Clamp01OrFallback(pbr.BaseColor.W, 1f));
-        if (hasBaseTex && baseColor.X < 0.01f && baseColor.Y < 0.01f && baseColor.Z < 0.01f)
-        {
-            baseColor = new System.Numerics.Vector4(1f, 1f, 1f, Math.Clamp(baseColor.W, 0.2f, 1f));
-        }
-
-        var uvScaleOffset = SanitizeUvScaleOffset(
-            pbr.BaseColorScale.X,
-            pbr.BaseColorScale.Y,
-            pbr.BaseColorOffset.X,
-            pbr.BaseColorOffset.Y);
-
-        float metallic;
-        float roughness;
-        if (!hasMaskTex && pbr.MetallicRoughnessOrMaskSlot != null)
-        {
-            Scene3DSceneBuilder.ClampSceneInstancedPbrScalars(pbr, out metallic, out roughness);
-        }
-        else
-        {
-            metallic = Clamp01OrFallback(pbr.Metallic, 0f);
-            float minRoughness = ShaderConversionClassifier.IsHdrpShader(effectiveShaderName) ? 0f : 0.04f;
-            roughness = float.IsFinite(pbr.Roughness) ? Math.Clamp(pbr.Roughness, minRoughness, 1f) : 0.65f;
-        }
-
-        var alphaMode = Scene3DSceneBuilder.InferSceneAlphaMode(pbr, resolvedMaterialName, effectiveShaderName);
-        bool isUnlit = pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit;
-        bool isToon = !isUnlit && Scene3DSceneBuilder.InferIsToon(pbr, resolvedMaterialName, effectiveShaderName);
-        bool isDoubleSided = Scene3DSceneBuilder.InferIsDoubleSided(pbr, alphaMode, resolvedMaterialName, effectiveShaderName);
-
-        bool hasSecondaryMaps = hasNormalTex || hasMaskTex || hasEmissionTex;
-        bool hasMaterialOrShaderIdentity = !string.IsNullOrWhiteSpace(effectiveShaderName)
-            || (!string.IsNullOrWhiteSpace(resolvedMaterialName) && pbr.CanRenderVisualPreview);
-        var shadingMode = Scene3DSceneBuilder.ClassifyShadingMode(
-            isUnlit: isUnlit,
-            isToon: isToon,
-            hasDiffuseTexture: hasBaseTex,
-            hasSecondaryPbrMaps: hasSecondaryMaps,
-            hasMaterialOrShaderIdentity: hasMaterialOrShaderIdentity);
-
-        var emissionColor = new System.Numerics.Vector3(
-            SanitizeNonNegative(pbr.EmissionColor.X),
-            SanitizeNonNegative(pbr.EmissionColor.Y),
-            SanitizeNonNegative(pbr.EmissionColor.Z));
-        if (hasEmissionTex && emissionColor.LengthSquared() <= 1e-6f)
-        {
-            emissionColor = System.Numerics.Vector3.One;
-        }
-
-        float normalScale = float.IsFinite(pbr.NormalScale) ? Math.Clamp(pbr.NormalScale, 0f, 4f) : 1f;
-        float alphaCutoff = Clamp01OrFallback(pbr.AlphaCutoff, 0.5f);
-        bool effectivePreserveAlpha = preserveAlpha || alphaMode != MaterialPbrAlphaMode.Opaque;
-
-        return new Scene3DResolvedSurface(
-            BaseColor: baseColor,
-            TextureAssetId: hasBaseTex ? baseTexAssetId : string.Empty,
-            UvScaleOffset: uvScaleOffset,
-            PreserveAlpha: effectivePreserveAlpha,
-            MaterialName: resolvedMaterialName,
-            DirectTexture: null,
-            Metallic: metallic,
-            Roughness: roughness,
-            AlphaCutoff: alphaCutoff,
-            AlphaMode: (int)alphaMode,
-            IsUnlit: isUnlit,
-            EmissionColor: emissionColor,
-            NormalTextureAssetId: hasNormalTex ? normalTexAssetId : string.Empty,
-            NormalScale: normalScale,
-            MaskTextureAssetId: hasMaskTex ? maskTexAssetId : string.Empty,
-            MaskPackingKind: resolvedMaskPackingKind,
-            EmissionTextureAssetId: hasEmissionTex ? emissionTexAssetId : string.Empty,
-            IsDoubleSided: isDoubleSided,
-            IsToon: isToon,
-            ShadingMode: shadingMode,
-            ShaderName: effectiveShaderName,
-            MaterialAssetId: materialAssetId ?? string.Empty,
-            MaterialSourceFileName: materialSourceFileName ?? string.Empty,
-            MaterialPathId: materialPathId,
-            HdrpLit: pbr.HdrpLit);
+        return SceneMaterialResolver.BuildResolvedSurfaceFromReconstructed(
+            rootMat: null,
+            reconstructed: reconstructed,
+            pbr: pbr,
+            materialName: materialName,
+            materialSourceFileName: materialSourceFileName,
+            materialPathId: materialPathId,
+            materialAssetId: materialAssetId,
+            baseTexAssetId: baseTexAssetId,
+            normalTexAssetId: normalTexAssetId,
+            maskTexAssetId: maskTexAssetId,
+            maskPackingKind: maskPackingKind,
+            emissionTexAssetId: emissionTexAssetId,
+            detailAlbedoTexAssetId: detailAlbedoTexAssetId,
+            detailNormalTexAssetId: detailNormalTexAssetId,
+            heightTexAssetId: heightTexAssetId,
+            preserveAlpha: preserveAlpha);
     }
 
     public static Scene3DPreviewSnapshot BuildMaterialSphereSnapshot(
@@ -166,7 +89,10 @@ public static class UnifiedSingleAssetSceneBuilder
         bool hasEmissionTexture = false,
         bool baseColorHasAlpha = false,
         string materialAssetId = "",
-        Scene3DHdrpDiffusionProfile? diffusionProfile = null)
+        Scene3DHdrpDiffusionProfile? diffusionProfile = null,
+        bool hasDetailAlbedoTexture = false,
+        bool hasDetailNormalTexture = false,
+        bool hasHeightTexture = false)
     {
         ArgumentNullException.ThrowIfNull(surface);
 
@@ -174,7 +100,9 @@ public static class UnifiedSingleAssetSceneBuilder
             ? surface.MaterialName
             : "Material";
 
-        var resolved = BuildResolvedSurfaceFromPbr(
+        var resolved = SceneMaterialResolver.BuildResolvedSurfaceFromReconstructed(
+            rootMat: null,
+            reconstructed: surface.Reconstructed,
             pbr: surface,
             materialName: materialName,
             materialSourceFileName: materialSourceFileName,
@@ -184,33 +112,77 @@ public static class UnifiedSingleAssetSceneBuilder
             normalTexAssetId: hasNormalTexture ? MaterialSphereNormalTextureId : string.Empty,
             maskTexAssetId: hasMaskTexture ? MaterialSphereMaskTextureId : string.Empty,
             emissionTexAssetId: hasEmissionTexture ? MaterialSphereEmissionTextureId : string.Empty,
+            detailAlbedoTexAssetId: hasDetailAlbedoTexture ? MaterialSphereDetailAlbedoTextureId : string.Empty,
+            detailNormalTexAssetId: hasDetailNormalTexture ? MaterialSphereDetailNormalTextureId : string.Empty,
+            heightTexAssetId: hasHeightTexture ? MaterialSphereHeightTextureId : string.Empty,
             preserveAlpha: baseColorHasAlpha);
 
-        var uniqueTextures = new List<Scene3DTextureRef>(4);
+        var uniqueTextures = new List<Scene3DTextureRef>(7);
         int baseTexIdx = -1;
         int normalTexIdx = -1;
         int maskTexIdx = -1;
         int emissionTexIdx = -1;
+        int detailAlbedoTexIdx = -1;
+        int detailNormalTexIdx = -1;
+        int heightTexIdx = -1;
 
         if (hasBaseColorTexture)
         {
             baseTexIdx = uniqueTextures.Count;
-            uniqueTextures.Add(new Scene3DTextureRef(baseTexIdx, MaterialSphereBaseTextureId, resolved.PreserveAlpha));
+            uniqueTextures.Add(new Scene3DTextureRef(baseTexIdx, MaterialSphereBaseTextureId, resolved.PreserveAlpha, IsNormalMap: false)
+            {
+                Sampler = resolved.BaseSampler
+            });
         }
         if (hasNormalTexture)
         {
             normalTexIdx = uniqueTextures.Count;
-            uniqueTextures.Add(new Scene3DTextureRef(normalTexIdx, MaterialSphereNormalTextureId, PreserveAlpha: true));
+            uniqueTextures.Add(new Scene3DTextureRef(normalTexIdx, MaterialSphereNormalTextureId, PreserveAlpha: true, IsNormalMap: true)
+            {
+                Sampler = resolved.NormalSampler,
+                NormalDescriptor = resolved.NormalMapDescriptor
+            });
         }
         if (hasMaskTexture)
         {
             maskTexIdx = uniqueTextures.Count;
-            uniqueTextures.Add(new Scene3DTextureRef(maskTexIdx, MaterialSphereMaskTextureId, PreserveAlpha: true));
+            uniqueTextures.Add(new Scene3DTextureRef(maskTexIdx, MaterialSphereMaskTextureId, PreserveAlpha: true, IsNormalMap: false)
+            {
+                Sampler = resolved.MaskSampler
+            });
         }
         if (hasEmissionTexture)
         {
             emissionTexIdx = uniqueTextures.Count;
-            uniqueTextures.Add(new Scene3DTextureRef(emissionTexIdx, MaterialSphereEmissionTextureId, PreserveAlpha: false));
+            uniqueTextures.Add(new Scene3DTextureRef(emissionTexIdx, MaterialSphereEmissionTextureId, PreserveAlpha: false, IsNormalMap: false)
+            {
+                Sampler = resolved.EmissionSampler
+            });
+        }
+        if (hasDetailAlbedoTexture)
+        {
+            detailAlbedoTexIdx = uniqueTextures.Count;
+            uniqueTextures.Add(new Scene3DTextureRef(detailAlbedoTexIdx, MaterialSphereDetailAlbedoTextureId, PreserveAlpha: false, IsNormalMap: false)
+            {
+                Sampler = resolved.DetailAlbedoSampler
+            });
+        }
+        if (hasDetailNormalTexture)
+        {
+            detailNormalTexIdx = uniqueTextures.Count;
+            uniqueTextures.Add(new Scene3DTextureRef(detailNormalTexIdx, MaterialSphereDetailNormalTextureId, PreserveAlpha: true, IsNormalMap: true)
+            {
+                Sampler = resolved.DetailNormalSampler,
+                NormalDescriptor = resolved.DetailNormalMapDescriptor
+            });
+        }
+        if (hasHeightTexture)
+        {
+            heightTexIdx = uniqueTextures.Count;
+            uniqueTextures.Add(new Scene3DTextureRef(heightTexIdx, MaterialSphereHeightTextureId, PreserveAlpha: false, IsNormalMap: false)
+            {
+                Sampler = resolved.HeightSampler
+            });
         }
 
         var hdrpLit = resolved.HdrpLit?.ResolveMaps(map =>
@@ -239,10 +211,50 @@ public static class UnifiedSingleAssetSceneBuilder
             TextureIndex = baseTexIdx,
             NormalTextureIndex = normalTexIdx,
             NormalScale = resolved.NormalScale,
+            OcclusionStrength = resolved.OcclusionStrength,
             MaskTextureIndex = maskTexIdx,
             MaskPackingKind = maskTexIdx >= 0 ? resolved.MaskPackingKind : 0,
             HdrpLit = hdrpLit,
+            ReconstructedMaterial = resolved.ReconstructedMaterial,
             EmissionTextureIndex = emissionTexIdx,
+            DetailAlbedoTextureIndex = detailAlbedoTexIdx,
+            DetailNormalTextureIndex = detailNormalTexIdx,
+            HeightTextureIndex = heightTexIdx,
+            BaseSampler = resolved.BaseSampler,
+            NormalSampler = resolved.NormalSampler,
+            MaskSampler = resolved.MaskSampler,
+            EmissionSampler = resolved.EmissionSampler,
+            DetailAlbedoSampler = resolved.DetailAlbedoSampler,
+            DetailNormalSampler = resolved.DetailNormalSampler,
+            HeightSampler = resolved.HeightSampler,
+            NormalMapDescriptor = resolved.NormalMapDescriptor,
+            DetailNormalMapDescriptor = resolved.DetailNormalMapDescriptor,
+            MaskPackedLayout = resolved.MaskPackedLayout,
+            NormalUvScaleOffset = resolved.NormalUvScaleOffset,
+            MaskUvScaleOffset = resolved.MaskUvScaleOffset,
+            EmissionUvScaleOffset = resolved.EmissionUvScaleOffset,
+            DetailUvScaleOffset = resolved.DetailUvScaleOffset,
+            HeightUvScaleOffset = resolved.HeightUvScaleOffset,
+            BaseUvChannel = resolved.BaseUvChannel,
+            DetailUvChannel = resolved.DetailUvChannel,
+            SmoothnessFromAlbedoAlpha = resolved.SmoothnessFromAlbedoAlpha,
+            MetallicRemap = resolved.MetallicRemap,
+            AoRemap = resolved.AoRemap,
+            SmoothnessRemap = resolved.SmoothnessRemap,
+            IsSpecularWorkflow = resolved.IsSpecularWorkflow,
+            SpecularColor = resolved.SpecularColor,
+            DetailAlbedoScale = resolved.DetailAlbedoScale,
+            DetailNormalScale = resolved.DetailNormalScale,
+            HeightScale = resolved.HeightScale,
+            ParallaxScale = resolved.ParallaxScale,
+            ClearCoat = resolved.ClearCoat,
+            ClearCoatRoughness = resolved.ClearCoatRoughness,
+            Anisotropy = resolved.Anisotropy,
+            Transmission = resolved.Transmission,
+            Ior = resolved.Ior,
+            SubsurfaceMask = resolved.SubsurfaceMask,
+            SubsurfaceColor = resolved.SubsurfaceColor,
+            InstanceOverrides = resolved.InstanceOverrides,
             Name = materialName,
             HierarchyPath = materialName,
             Layer = 0,
@@ -269,6 +281,7 @@ public static class UnifiedSingleAssetSceneBuilder
             WorldMax = boundsMax,
             Tint = resolved.BaseColor,
             UvScaleOffset = resolved.UvScaleOffset,
+            IsVertexColorMaterial = resolved.IsVertexColorMaterial,
             SourceFileName = materialSourceFileName ?? string.Empty
         };
 
@@ -302,7 +315,7 @@ public static class UnifiedSingleAssetSceneBuilder
         var uniqueMeshes = new List<Scene3DUniqueMesh>(Math.Max(4, parts.Count));
         var uniqueMeshKeyToIndex = new Dictionary<(Mesh Mesh, int FirstSub, int SubCount), int>();
         var uniqueTextures = new List<Scene3DTextureRef>(16);
-        var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha), int>();
+        var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha, bool IsNormalMap, bool IsObjectSpaceNormal), int>();
         Dictionary<int, Texture2D>? directTextures = null;
         var items = new List<Scene3DRenderItem>(Math.Max(4, parts.Count));
 
@@ -310,18 +323,29 @@ public static class UnifiedSingleAssetSceneBuilder
         var sceneMax = new System.Numerics.Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
         bool hasBounds = false;
 
-        int InternTexture(string? assetUniqueId, bool preserveAlpha, Texture2D? directTex)
+        int InternTexture(
+            string? assetUniqueId,
+            bool preserveAlpha,
+            Texture2D? directTex,
+            bool isNormalMap = false,
+            MaterialSamplerSettings? sampler = null,
+            NormalMapDescriptor? normalDescriptor = null)
         {
             if (string.IsNullOrWhiteSpace(assetUniqueId))
             {
                 return -1;
             }
 
-            var key = (assetUniqueId!, preserveAlpha);
+            bool isObjectSpaceNormal = isNormalMap && normalDescriptor?.Space == NormalMapSpace.ObjectSpace;
+            var key = (assetUniqueId!, preserveAlpha, isNormalMap, isObjectSpaceNormal);
             if (!textureKeyToIndex.TryGetValue(key, out int texIdx))
             {
                 texIdx = uniqueTextures.Count;
-                uniqueTextures.Add(new Scene3DTextureRef(texIdx, assetUniqueId!, preserveAlpha));
+                uniqueTextures.Add(new Scene3DTextureRef(texIdx, assetUniqueId!, preserveAlpha, isNormalMap)
+                {
+                    Sampler = sampler ?? (directTex != null ? MaterialSamplerSettings.FromTexture(directTex) : null),
+                    NormalDescriptor = normalDescriptor
+                });
                 textureKeyToIndex[key] = texIdx;
             }
 
@@ -403,10 +427,13 @@ public static class UnifiedSingleAssetSceneBuilder
                     }
                 }
 
-                int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture);
-                int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, surface.DirectNormalTexture);
-                int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, surface.DirectMaskTexture);
-                int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, surface.DirectEmissionTexture);
+                int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, isNormalMap: false, surface.BaseSampler);
+                int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, surface.DirectNormalTexture, isNormalMap: true, surface.NormalSampler, surface.NormalMapDescriptor);
+                int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, surface.DirectMaskTexture, isNormalMap: false, surface.MaskSampler);
+                int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, surface.DirectEmissionTexture, isNormalMap: false, surface.EmissionSampler);
+                int detailAlbedoTexIdx = InternTexture(surface.DetailAlbedoTextureAssetId, preserveAlpha: false, surface.DirectDetailAlbedoTexture, isNormalMap: false, surface.DetailAlbedoSampler);
+                int detailNormalTexIdx = InternTexture(surface.DetailNormalTextureAssetId, preserveAlpha: true, surface.DirectDetailNormalTexture, isNormalMap: true, surface.DetailNormalSampler, surface.DetailNormalMapDescriptor);
+                int heightTexIdx = InternTexture(surface.HeightTextureAssetId, preserveAlpha: false, surface.DirectHeightTexture, isNormalMap: false, surface.HeightSampler);
 
                 var tint = surface.BaseColor;
                 if (texIdx >= 0 && tint.X < 0.08f && tint.Y < 0.08f && tint.Z < 0.08f)
@@ -426,6 +453,7 @@ public static class UnifiedSingleAssetSceneBuilder
                     TextureIndex = texIdx,
                     NormalTextureIndex = normalTexIdx,
                     NormalScale = float.IsFinite(surface.NormalScale) ? Math.Clamp(surface.NormalScale, 0f, 4f) : 1f,
+                    OcclusionStrength = surface.OcclusionStrength,
                     MaskTextureIndex = maskTexIdx,
                     MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
                     HdrpLit = surface.HdrpLit?.ResolveMaps(map => map with
@@ -433,7 +461,46 @@ public static class UnifiedSingleAssetSceneBuilder
                         TextureIndex = InternTexture(map.AssetId, true, map.Texture),
                         Texture = null
                     }),
+                    ReconstructedMaterial = surface.ReconstructedMaterial,
                     EmissionTextureIndex = emissionTexIdx,
+                    DetailAlbedoTextureIndex = detailAlbedoTexIdx,
+                    DetailNormalTextureIndex = detailNormalTexIdx,
+                    HeightTextureIndex = heightTexIdx,
+                    BaseSampler = surface.BaseSampler,
+                    NormalSampler = surface.NormalSampler,
+                    MaskSampler = surface.MaskSampler,
+                    EmissionSampler = surface.EmissionSampler,
+                    DetailAlbedoSampler = surface.DetailAlbedoSampler,
+                    DetailNormalSampler = surface.DetailNormalSampler,
+                    HeightSampler = surface.HeightSampler,
+                    NormalMapDescriptor = surface.NormalMapDescriptor,
+                    DetailNormalMapDescriptor = surface.DetailNormalMapDescriptor,
+                    MaskPackedLayout = surface.MaskPackedLayout,
+                    NormalUvScaleOffset = surface.NormalUvScaleOffset,
+                    MaskUvScaleOffset = surface.MaskUvScaleOffset,
+                    EmissionUvScaleOffset = surface.EmissionUvScaleOffset,
+                    DetailUvScaleOffset = surface.DetailUvScaleOffset,
+                    HeightUvScaleOffset = surface.HeightUvScaleOffset,
+                    BaseUvChannel = surface.BaseUvChannel,
+                    DetailUvChannel = surface.DetailUvChannel,
+                    SmoothnessFromAlbedoAlpha = surface.SmoothnessFromAlbedoAlpha,
+                    MetallicRemap = surface.MetallicRemap,
+                    AoRemap = surface.AoRemap,
+                    SmoothnessRemap = surface.SmoothnessRemap,
+                    IsSpecularWorkflow = surface.IsSpecularWorkflow,
+                    SpecularColor = surface.SpecularColor,
+                    DetailAlbedoScale = surface.DetailAlbedoScale,
+                    DetailNormalScale = surface.DetailNormalScale,
+                    HeightScale = surface.HeightScale,
+                    ParallaxScale = surface.ParallaxScale,
+                    ClearCoat = surface.ClearCoat,
+                    ClearCoatRoughness = surface.ClearCoatRoughness,
+                    Anisotropy = surface.Anisotropy,
+                    Transmission = surface.Transmission,
+                    Ior = surface.Ior,
+                    SubsurfaceMask = surface.SubsurfaceMask,
+                    SubsurfaceColor = surface.SubsurfaceColor,
+                    InstanceOverrides = surface.InstanceOverrides,
                     Name = itemName,
                     HierarchyPath = itemName,
                     Layer = 0,
@@ -462,6 +529,10 @@ public static class UnifiedSingleAssetSceneBuilder
                     WorldMax = wMax,
                     Tint = tint,
                     UvScaleOffset = surface.UvScaleOffset,
+                    IsVertexColorMaterial = surface.IsVertexColorMaterial,
+                    LightmapIndex = surface.InstanceOverrides?.LightmapIndex ?? -1,
+                    LightmapScaleOffset = surface.InstanceOverrides?.LightmapScaleOffset ?? new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                    RenderingLayerMask = surface.InstanceOverrides?.RenderingLayerMask ?? 1u,
                     GameObjectPathId = part.GameObjectPathId,
                     SourceFileName = part.SourceFileName ?? string.Empty
                 });
@@ -619,21 +690,32 @@ public static class UnifiedSingleAssetSceneBuilder
 
         var uniqueMeshes = new List<Scene3DUniqueMesh>(subMeshes.Length);
         var uniqueTextures = new List<Scene3DTextureRef>(8);
-        var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha), int>();
+        var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha, bool IsNormalMap, bool IsObjectSpaceNormal), int>();
         Dictionary<int, Texture2D>? directTextures = null;
         var items = new List<Scene3DRenderItem>(subMeshes.Length);
 
-        int InternTex(string? assetId, bool preserveAlpha, Texture2D? directTex)
+        int InternTex(
+            string? assetId,
+            bool preserveAlpha,
+            Texture2D? directTex,
+            bool isNormalMap = false,
+            MaterialSamplerSettings? sampler = null,
+            NormalMapDescriptor? normalDescriptor = null)
         {
             if (string.IsNullOrWhiteSpace(assetId))
             {
                 return -1;
             }
-            var key = (assetId!, preserveAlpha);
+            bool isObjectSpaceNormal = isNormalMap && normalDescriptor?.Space == NormalMapSpace.ObjectSpace;
+            var key = (assetId!, preserveAlpha, isNormalMap, isObjectSpaceNormal);
             if (!textureKeyToIndex.TryGetValue(key, out int idx))
             {
                 idx = uniqueTextures.Count;
-                uniqueTextures.Add(new Scene3DTextureRef(idx, assetId!, preserveAlpha));
+                uniqueTextures.Add(new Scene3DTextureRef(idx, assetId!, preserveAlpha, isNormalMap)
+                {
+                    Sampler = sampler ?? (directTex != null ? MaterialSamplerSettings.FromTexture(directTex) : null),
+                    NormalDescriptor = normalDescriptor
+                });
                 textureKeyToIndex[key] = idx;
             }
             if (directTex != null)
@@ -715,10 +797,13 @@ public static class UnifiedSingleAssetSceneBuilder
                 }
             }
 
-            int texIdx = InternTex(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture);
-            int normalTexIdx = InternTex(surface.NormalTextureAssetId, true, surface.DirectNormalTexture);
-            int maskTexIdx = InternTex(surface.MaskTextureAssetId, true, surface.DirectMaskTexture);
-            int emissionTexIdx = InternTex(surface.EmissionTextureAssetId, false, surface.DirectEmissionTexture);
+            int texIdx = InternTex(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, isNormalMap: false, surface.BaseSampler);
+            int normalTexIdx = InternTex(surface.NormalTextureAssetId, true, surface.DirectNormalTexture, isNormalMap: true, surface.NormalSampler, surface.NormalMapDescriptor);
+            int maskTexIdx = InternTex(surface.MaskTextureAssetId, true, surface.DirectMaskTexture, isNormalMap: false, surface.MaskSampler);
+            int emissionTexIdx = InternTex(surface.EmissionTextureAssetId, false, surface.DirectEmissionTexture, isNormalMap: false, surface.EmissionSampler);
+            int detailAlbedoTexIdx = InternTex(surface.DetailAlbedoTextureAssetId, false, surface.DirectDetailAlbedoTexture, isNormalMap: false, surface.DetailAlbedoSampler);
+            int detailNormalTexIdx = InternTex(surface.DetailNormalTextureAssetId, true, surface.DirectDetailNormalTexture, isNormalMap: true, surface.DetailNormalSampler, surface.DetailNormalMapDescriptor);
+            int heightTexIdx = InternTex(surface.HeightTextureAssetId, false, surface.DirectHeightTexture, isNormalMap: false, surface.HeightSampler);
 
             items.Add(new Scene3DRenderItem
             {
@@ -727,6 +812,7 @@ public static class UnifiedSingleAssetSceneBuilder
                 TextureIndex = texIdx,
                 NormalTextureIndex = normalTexIdx,
                 NormalScale = surface.NormalScale,
+                OcclusionStrength = surface.OcclusionStrength,
                 MaskTextureIndex = maskTexIdx,
                 MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
                 HdrpLit = surface.HdrpLit?.ResolveMaps(map => map with
@@ -734,7 +820,46 @@ public static class UnifiedSingleAssetSceneBuilder
                     TextureIndex = InternTex(map.AssetId, true, map.Texture),
                     Texture = null
                 }),
+                ReconstructedMaterial = surface.ReconstructedMaterial,
                 EmissionTextureIndex = emissionTexIdx,
+                DetailAlbedoTextureIndex = detailAlbedoTexIdx,
+                DetailNormalTextureIndex = detailNormalTexIdx,
+                HeightTextureIndex = heightTexIdx,
+                BaseSampler = surface.BaseSampler,
+                NormalSampler = surface.NormalSampler,
+                MaskSampler = surface.MaskSampler,
+                EmissionSampler = surface.EmissionSampler,
+                DetailAlbedoSampler = surface.DetailAlbedoSampler,
+                DetailNormalSampler = surface.DetailNormalSampler,
+                HeightSampler = surface.HeightSampler,
+                NormalMapDescriptor = surface.NormalMapDescriptor,
+                DetailNormalMapDescriptor = surface.DetailNormalMapDescriptor,
+                MaskPackedLayout = surface.MaskPackedLayout,
+                NormalUvScaleOffset = surface.NormalUvScaleOffset,
+                MaskUvScaleOffset = surface.MaskUvScaleOffset,
+                EmissionUvScaleOffset = surface.EmissionUvScaleOffset,
+                DetailUvScaleOffset = surface.DetailUvScaleOffset,
+                HeightUvScaleOffset = surface.HeightUvScaleOffset,
+                BaseUvChannel = surface.BaseUvChannel,
+                DetailUvChannel = surface.DetailUvChannel,
+                SmoothnessFromAlbedoAlpha = surface.SmoothnessFromAlbedoAlpha,
+                MetallicRemap = surface.MetallicRemap,
+                AoRemap = surface.AoRemap,
+                SmoothnessRemap = surface.SmoothnessRemap,
+                IsSpecularWorkflow = surface.IsSpecularWorkflow,
+                SpecularColor = surface.SpecularColor,
+                DetailAlbedoScale = surface.DetailAlbedoScale,
+                DetailNormalScale = surface.DetailNormalScale,
+                HeightScale = surface.HeightScale,
+                ParallaxScale = surface.ParallaxScale,
+                ClearCoat = surface.ClearCoat,
+                ClearCoatRoughness = surface.ClearCoatRoughness,
+                Anisotropy = surface.Anisotropy,
+                Transmission = surface.Transmission,
+                Ior = surface.Ior,
+                SubsurfaceMask = surface.SubsurfaceMask,
+                SubsurfaceColor = surface.SubsurfaceColor,
+                InstanceOverrides = surface.InstanceOverrides,
                 Name = subMeshes.Length > 1 ? $"{safeTitle} [{s}]" : safeTitle,
                 HierarchyPath = safeTitle,
                 Layer = 0,
@@ -760,7 +885,8 @@ public static class UnifiedSingleAssetSceneBuilder
                 WorldMin = localMin,
                 WorldMax = localMax,
                 Tint = surface.BaseColor,
-                UvScaleOffset = surface.UvScaleOffset
+                UvScaleOffset = surface.UvScaleOffset,
+                IsVertexColorMaterial = surface.IsVertexColorMaterial
             });
         }
 

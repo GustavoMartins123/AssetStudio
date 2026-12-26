@@ -14,7 +14,7 @@ namespace AssetStudio.Models
         public const int Sprite = 3;
         public const int Material = 3;
         public const int Mesh = 2;
-        public const int TexturePreviewThumbnailAlgorithmVersion = 2;
+        public const int TexturePreviewThumbnailAlgorithmVersion = 3;
 
         public static int ForClassId(ClassIDType type) => type switch
         {

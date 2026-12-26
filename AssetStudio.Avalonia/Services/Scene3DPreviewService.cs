@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Scene3D;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -1998,7 +1999,7 @@ public static class Scene3DSceneBuilder
         "portal", "invisiblewall", "inviswall", "lightprobe", "reflectionprobe"
     ];
 
-    private static readonly string[] MaterialColorPropertyNames =
+    internal static readonly string[] MaterialColorPropertyNames =
     [
         "_BaseColor", "_Color", "_MainColor", "_AlbedoColor", "_DiffuseColor", "_Diffuse_Color",
         "_MainDiffuse", "_MainCol", "_UnlitColor", "_Base_Custom_Color", "_MainTextureColor",
@@ -3031,7 +3032,7 @@ public static class Scene3DSceneBuilder
         var spriteMeshKeyToIndex = new Dictionary<SpriteMeshKey, int>(128);
         var terrainGeometry = new Scene3DTerrainGeometry();
         var uniqueTextures = new List<Scene3DTextureRef>(128);
-        var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha, bool IsNormalMap), int>();
+        var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha, bool IsNormalMap, bool IsObjectSpaceNormal), int>();
         var directTexturesByIndex = new Dictionary<int, Texture2D>();
         var items = new List<Scene3DRenderItem>(Math.Max(64, gameObjects.Count / 3));
         var transformSolver = new Scene3DFlatTransformSolver(Math.Max(64, gameObjects.Count / 2));
@@ -3059,7 +3060,13 @@ public static class Scene3DSceneBuilder
             transformSolver: transformSolver);
 
 
-        int InternTexture(string? assetUniqueId, bool preserveAlpha, Texture2D? directTexture, bool isNormalMap = false)
+        int InternTexture(
+            string? assetUniqueId,
+            bool preserveAlpha,
+            Texture2D? directTexture,
+            bool isNormalMap = false,
+            MaterialSamplerSettings? sampler = null,
+            NormalMapDescriptor? normalDescriptor = null)
         {
             var effectiveId = assetUniqueId;
             if (string.IsNullOrWhiteSpace(effectiveId) && directTexture?.assetsFile != null)
@@ -3071,11 +3078,16 @@ public static class Scene3DSceneBuilder
                 return -1;
             }
 
-            var key = (effectiveId!, preserveAlpha, isNormalMap);
+            bool isObjectSpaceNormal = isNormalMap && normalDescriptor?.Space == NormalMapSpace.ObjectSpace;
+            var key = (effectiveId!, preserveAlpha, isNormalMap, isObjectSpaceNormal);
             if (!textureKeyToIndex.TryGetValue(key, out int texIdx))
             {
                 texIdx = uniqueTextures.Count;
-                uniqueTextures.Add(new Scene3DTextureRef(texIdx, effectiveId!, preserveAlpha, isNormalMap));
+                uniqueTextures.Add(new Scene3DTextureRef(texIdx, effectiveId!, preserveAlpha, isNormalMap)
+                {
+                    Sampler = sampler ?? (directTexture != null ? MaterialSamplerSettings.FromTexture(directTexture) : null),
+                    NormalDescriptor = normalDescriptor
+                });
                 textureKeyToIndex[key] = texIdx;
             }
             if (directTexture != null && !directTexturesByIndex.ContainsKey(texIdx))
@@ -3208,7 +3220,8 @@ public static class Scene3DSceneBuilder
                     throw new InvalidDataException($"Could not resolve TerrainData for '{path}'.");
                 var placement = Scene3DTerrainPlacement.Read(terrain, go, path, effectiveActive, world, terrain.assetsFile.assetsManager);
                 var surface = terrain.m_MaterialTemplate.TryGet(out var material) ? BuildResolvedSurfaceFromMaterial(material) : null;
-                int added = terrainGeometry.Append(placement, data, surface, true, uniqueMeshes, items, uniqueTextures, InternTexture,
+                int added = terrainGeometry.Append(placement, data, surface, true, uniqueMeshes, items, uniqueTextures,
+                    (id, alpha, direct, isNormal) => InternTexture(id, alpha, direct, isNormal),
                     ref sceneMin, ref sceneMax, ref hasBounds, cancellationToken);
                 layerCounts[layer] += added;
                 rendererCount += added;
@@ -3386,12 +3399,15 @@ public static class Scene3DSceneBuilder
                             float.IsFinite(spriteRenderer.m_Color.G) ? Math.Clamp(spriteRenderer.m_Color.G, 0f, 1f) : 1f,
                             float.IsFinite(spriteRenderer.m_Color.B) ? Math.Clamp(spriteRenderer.m_Color.B, 0f, 1f) : 1f,
                             float.IsFinite(spriteRenderer.m_Color.A) ? Math.Clamp(spriteRenderer.m_Color.A, 0f, 1f) : 1f);
+                        var spriteOverrides = SceneMaterialResolver.BuildRendererInstanceOverrides(spriteRenderer, 0);
                         int texIdx = InternTexture(textureId, preserveAlpha: true, spriteTexture);
                         items.Add(new Scene3DRenderItem
                         {
                             Index = items.Count,
                             MeshIndex = uniqueIdx,
                             TextureIndex = texIdx,
+                            BaseSampler = spriteTexture != null ? MaterialSamplerSettings.FromTexture(spriteTexture) : null,
+                            InstanceOverrides = spriteOverrides,
                             Name = string.IsNullOrWhiteSpace(go.m_Name) ? sprite.m_Name ?? "Sprite" : go.m_Name,
                             HierarchyPath = path,
                             Layer = layer,
@@ -3615,10 +3631,14 @@ public static class Scene3DSceneBuilder
                         }
 
                         bool itemActive = effectiveActive && !isAuxiliary;
-                        int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture);
-                        int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, surface.DirectNormalTexture, isNormalMap: true);
-                        int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, surface.DirectMaskTexture);
-                        int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, surface.DirectEmissionTexture);
+                        var instanceOverrides = surface.InstanceOverrides ?? SceneMaterialResolver.BuildRendererInstanceOverrides(renderer, matSlot);
+                        int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, isNormalMap: false, surface.BaseSampler);
+                        int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, surface.DirectNormalTexture, isNormalMap: true, surface.NormalSampler, surface.NormalMapDescriptor);
+                        int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, surface.DirectMaskTexture, isNormalMap: false, surface.MaskSampler);
+                        int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, surface.DirectEmissionTexture, isNormalMap: false, surface.EmissionSampler);
+                        int detailAlbedoTexIdx = InternTexture(surface.DetailAlbedoTextureAssetId, preserveAlpha: false, surface.DirectDetailAlbedoTexture, isNormalMap: false, surface.DetailAlbedoSampler);
+                        int detailNormalTexIdx = InternTexture(surface.DetailNormalTextureAssetId, preserveAlpha: true, surface.DirectDetailNormalTexture, isNormalMap: true, surface.DetailNormalSampler, surface.DetailNormalMapDescriptor);
+                        int heightTexIdx = InternTexture(surface.HeightTextureAssetId, preserveAlpha: false, surface.DirectHeightTexture, isNormalMap: false, surface.HeightSampler);
 
                         var tint = itemActive
                             ? surface.BaseColor
@@ -3640,6 +3660,7 @@ public static class Scene3DSceneBuilder
                             TextureIndex = texIdx,
                             NormalTextureIndex = normalTexIdx,
                             NormalScale = float.IsFinite(surface.NormalScale) ? Math.Clamp(surface.NormalScale, 0f, 4f) : 1f,
+                            OcclusionStrength = surface.OcclusionStrength,
                             MaskTextureIndex = maskTexIdx,
                             MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
                             HdrpLit = surface.HdrpLit?.ResolveMaps(map => map with
@@ -3647,7 +3668,46 @@ public static class Scene3DSceneBuilder
                                 TextureIndex = InternTexture(map.AssetId, true, map.Texture),
                                 Texture = null
                             }),
+                            ReconstructedMaterial = surface.ReconstructedMaterial,
                             EmissionTextureIndex = emissionTexIdx,
+                            DetailAlbedoTextureIndex = detailAlbedoTexIdx,
+                            DetailNormalTextureIndex = detailNormalTexIdx,
+                            HeightTextureIndex = heightTexIdx,
+                            BaseSampler = surface.BaseSampler,
+                            NormalSampler = surface.NormalSampler,
+                            MaskSampler = surface.MaskSampler,
+                            EmissionSampler = surface.EmissionSampler,
+                            DetailAlbedoSampler = surface.DetailAlbedoSampler,
+                            DetailNormalSampler = surface.DetailNormalSampler,
+                            HeightSampler = surface.HeightSampler,
+                            NormalMapDescriptor = surface.NormalMapDescriptor,
+                            DetailNormalMapDescriptor = surface.DetailNormalMapDescriptor,
+                            MaskPackedLayout = surface.MaskPackedLayout,
+                            NormalUvScaleOffset = surface.NormalUvScaleOffset,
+                            MaskUvScaleOffset = surface.MaskUvScaleOffset,
+                            EmissionUvScaleOffset = surface.EmissionUvScaleOffset,
+                            DetailUvScaleOffset = surface.DetailUvScaleOffset,
+                            HeightUvScaleOffset = surface.HeightUvScaleOffset,
+                            BaseUvChannel = surface.BaseUvChannel,
+                            DetailUvChannel = surface.DetailUvChannel,
+                            SmoothnessFromAlbedoAlpha = surface.SmoothnessFromAlbedoAlpha,
+                            MetallicRemap = surface.MetallicRemap,
+                            AoRemap = surface.AoRemap,
+                            SmoothnessRemap = surface.SmoothnessRemap,
+                            IsSpecularWorkflow = surface.IsSpecularWorkflow,
+                            SpecularColor = surface.SpecularColor,
+                            DetailAlbedoScale = surface.DetailAlbedoScale,
+                            DetailNormalScale = surface.DetailNormalScale,
+                            HeightScale = surface.HeightScale,
+                            ParallaxScale = surface.ParallaxScale,
+                            ClearCoat = surface.ClearCoat,
+                            ClearCoatRoughness = surface.ClearCoatRoughness,
+                            Anisotropy = surface.Anisotropy,
+                            Transmission = surface.Transmission,
+                            Ior = surface.Ior,
+                            SubsurfaceMask = surface.SubsurfaceMask,
+                            SubsurfaceColor = surface.SubsurfaceColor,
+                            InstanceOverrides = instanceOverrides,
                             Name = stringPool.Intern(string.IsNullOrWhiteSpace(go.m_Name) ? resolvedMesh.m_Name : go.m_Name),
                             HierarchyPath = path,
                             Layer = layer,
@@ -4102,8 +4162,17 @@ public static class Scene3DSceneBuilder
         Texture2D? normalTex = null;
         Texture2D? maskTex = null;
         Texture2D? emissionTex = null;
+        Texture2D? detailAlbedoTex = null;
+        Texture2D? detailNormalTex = null;
+        Texture2D? heightTex = null;
+        UnityTexEnv? baseEnv = null;
+        UnityTexEnv? normalEnv = null;
+        UnityTexEnv? maskEnv = null;
+        UnityTexEnv? emissionEnv = null;
+        UnityTexEnv? detailAlbedoEnv = null;
+        UnityTexEnv? detailNormalEnv = null;
+        UnityTexEnv? heightEnv = null;
         int maskPackingKind = 0;
-        var uvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
 
         static string BuildTexId(Texture2D? tex)
             => tex?.assetsFile != null ? AssetHandle.BuildUniqueID(tex.assetsFile, tex.m_PathID) : string.Empty;
@@ -4134,26 +4203,23 @@ public static class Scene3DSceneBuilder
         // Merge child + parent Material Variant texture environments so child scale/offset overrides
         // pair cleanly with inherited ancestor textures without losing child ST or parent PPtr.
         var mergedTexEnvs = MaterialPbrApproximationResolver.CollectEffectiveTexEnvs(mat);
-        var pbr = MaterialPbrApproximationResolver.Resolve(mat, shaderNameOverride);
+        var reconstructed = UnifiedMaterialReconstructor.Reconstruct(mat, resolvedShaderName: shaderNameOverride);
+        var pbr = reconstructed.ToPbrSurface();
+        PackedChannelLayout? maskLayout = null;
 
         if (mergedTexEnvs.Count > 0)
         {
             if (!string.IsNullOrWhiteSpace(pbr.BaseColorSlot?.PropertyName))
             {
-                mainTex = TryFindDirectTexInSlot(mergedTexEnvs, pbr.BaseColorSlot!.PropertyName, out var baseEnv);
-                if (mainTex != null) uvScaleOffset = ExtractUvScaleOffset(baseEnv);
+                mainTex = TryFindDirectTexInSlot(mergedTexEnvs, pbr.BaseColorSlot!.PropertyName, out baseEnv);
             }
 
             if (mainTex == null)
             {
                 foreach (var preferredSlot in MaterialPreviewBuilder.PreferredTextureSlots)
                 {
-                    mainTex = TryFindDirectTexInSlot(mergedTexEnvs, preferredSlot, out var prefEnv);
-                    if (mainTex != null)
-                    {
-                        uvScaleOffset = ExtractUvScaleOffset(prefEnv);
-                        break;
-                    }
+                    mainTex = TryFindDirectTexInSlot(mergedTexEnvs, preferredSlot, out baseEnv);
+                    if (mainTex != null) break;
                 }
             }
 
@@ -4161,17 +4227,11 @@ public static class Scene3DSceneBuilder
             {
                 foreach (var customSlot in CustomDiffuseTextureSlotOrder)
                 {
-                    mainTex = TryFindDirectTexInSlot(mergedTexEnvs, customSlot, out var customEnv);
-                    if (mainTex != null)
-                    {
-                        uvScaleOffset = ExtractUvScaleOffset(customEnv);
-                        break;
-                    }
+                    mainTex = TryFindDirectTexInSlot(mergedTexEnvs, customSlot, out baseEnv);
+                    if (mainTex != null) break;
                 }
             }
 
-            // Packed compound diffuse slots (e.g. _Tex_ColorA_HairSpecMap carrying *_Diffuse / *_Albedo)
-            // and any other slot recognized as diffuse (Dest = 0) by ModelConverter.
             if (mainTex == null)
             {
                 foreach (var kv in mergedTexEnvs)
@@ -4189,7 +4249,7 @@ public static class Scene3DSceneBuilder
                                 && !kv.Key.Equals("_DetailAlbedoMap", StringComparison.OrdinalIgnoreCase)))
                         {
                             mainTex = t2d;
-                            uvScaleOffset = ExtractUvScaleOffset(env);
+                            baseEnv = env;
                             break;
                         }
                     }
@@ -4206,97 +4266,154 @@ public static class Scene3DSceneBuilder
                         && !ModelConverter.IsLikelyNonDiffuseTextureAssetName(t2d.m_Name))
                     {
                         mainTex = t2d;
-                        uvScaleOffset = ExtractUvScaleOffset(env);
+                        baseEnv = env;
                         break;
                     }
                 }
             }
 
-            // Secondary normal map
             if (!string.IsNullOrWhiteSpace(pbr.NormalSlot?.PropertyName))
             {
-                normalTex = TryFindDirectTexInSlot(mergedTexEnvs, pbr.NormalSlot!.PropertyName, out _);
+                normalTex = TryFindDirectTexInSlot(mergedTexEnvs, pbr.NormalSlot!.PropertyName, out normalEnv);
             }
             if (normalTex == null)
             {
-                foreach (var slot in NormalTextureSlotOrder)
+                foreach (var slot in SceneMaterialResolver.PrimaryNormalTextureSlotOrder)
                 {
-                    normalTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out _);
+                    normalTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out normalEnv);
                     if (normalTex != null) break;
                 }
             }
 
-            // Secondary mask / metallic-roughness / occlusion map
             if (!string.IsNullOrWhiteSpace(pbr.MetallicRoughnessOrMaskSlot?.PropertyName))
             {
-                maskTex = TryFindDirectTexInSlot(mergedTexEnvs, pbr.MetallicRoughnessOrMaskSlot!.PropertyName, out _);
+                maskTex = TryFindDirectTexInSlot(mergedTexEnvs, pbr.MetallicRoughnessOrMaskSlot!.PropertyName, out maskEnv);
                 if (maskTex != null)
                 {
-                    maskPackingKind = MapMaskPackingKind(pbr.MaskPacking, pbr.MetallicRoughnessOrMaskSlot!.PropertyName);
+                    maskLayout = reconstructed.GetTextureBinding("MetallicRoughness")?.PackedLayout
+                        ?? reconstructed.GetTextureBinding("MaskMap")?.PackedLayout
+                        ?? reconstructed.GetTextureBinding("Specular")?.PackedLayout;
+                    maskPackingKind = SceneMaterialResolver.MapMaskPackingKind(reconstructed.MaskPacking, pbr.MetallicRoughnessOrMaskSlot!.PropertyName, maskLayout);
                 }
             }
             if (maskTex == null)
             {
-                foreach (var slot in HdrpMaskTextureSlotOrder)
+                (string[] Slots, int Kind)[] maskOrders =
+                [
+                    (HdrpMaskTextureSlotOrder, 2),
+                    (SceneMaterialResolver.MraoMaskTextureSlotOrder, 8),
+                    (SceneMaterialResolver.RmaMaskTextureSlotOrder, 7),
+                    (SceneMaterialResolver.OrmMaskTextureSlotOrder, 5),
+                    (GltfMetallicRoughnessSlotOrder, 3),
+                    (SceneMaterialResolver.SpecGlossMaskTextureSlotOrder, 6),
+                    (UnityMetallicGlossSlotOrder, 1)
+                ];
+                for (int o = 0; o < maskOrders.Length && maskTex == null; o++)
                 {
-                    maskTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out _);
-                    if (maskTex != null) { maskPackingKind = 2; break; }
-                }
-            }
-            if (maskTex == null)
-            {
-                foreach (var slot in GltfMetallicRoughnessSlotOrder)
-                {
-                    maskTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out _);
-                    if (maskTex != null) { maskPackingKind = 3; break; }
-                }
-            }
-            if (maskTex == null)
-            {
-                foreach (var slot in UnityMetallicGlossSlotOrder)
-                {
-                    maskTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out _);
-                    if (maskTex != null) { maskPackingKind = 1; break; }
+                    foreach (var slot in maskOrders[o].Slots)
+                    {
+                        maskTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out maskEnv);
+                        if (maskTex != null)
+                        {
+                            maskPackingKind = maskOrders[o].Kind;
+                            break;
+                        }
+                    }
                 }
             }
             if (maskTex == null && !string.IsNullOrWhiteSpace(pbr.OcclusionSlot?.PropertyName))
             {
-                maskTex = TryFindDirectTexInSlot(mergedTexEnvs, pbr.OcclusionSlot!.PropertyName, out _);
-                if (maskTex != null) maskPackingKind = 4;
+                maskTex = TryFindDirectTexInSlot(mergedTexEnvs, pbr.OcclusionSlot!.PropertyName, out maskEnv);
+                if (maskTex != null)
+                {
+                    maskLayout = reconstructed.GetTextureBinding("Occlusion")?.PackedLayout;
+                    maskPackingKind = 4;
+                }
             }
             if (maskTex == null)
             {
                 foreach (var slot in OcclusionTextureSlotOrder)
                 {
-                    maskTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out _);
+                    maskTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out maskEnv);
                     if (maskTex != null) { maskPackingKind = 4; break; }
                 }
             }
 
-            // Secondary emission map
             if (!string.IsNullOrWhiteSpace(pbr.EmissionSlot?.PropertyName))
             {
-                emissionTex = TryFindDirectTexInSlot(mergedTexEnvs, pbr.EmissionSlot!.PropertyName, out _);
+                emissionTex = TryFindDirectTexInSlot(mergedTexEnvs, pbr.EmissionSlot!.PropertyName, out emissionEnv);
             }
             if (emissionTex == null)
             {
                 foreach (var slot in EmissionTextureSlotOrder)
                 {
-                    emissionTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out _);
+                    emissionTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out emissionEnv);
                     if (emissionTex != null) break;
+                }
+            }
+
+            var detailAlbedoProp = reconstructed.GetTextureBinding("DetailAlbedo")?.PropertyName;
+            if (!string.IsNullOrWhiteSpace(detailAlbedoProp))
+            {
+                detailAlbedoTex = TryFindDirectTexInSlot(mergedTexEnvs, detailAlbedoProp!, out detailAlbedoEnv);
+            }
+            if (detailAlbedoTex == null)
+            {
+                foreach (var slot in SceneMaterialResolver.DetailAlbedoTextureSlotOrder)
+                {
+                    detailAlbedoTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out detailAlbedoEnv);
+                    if (detailAlbedoTex != null) break;
+                }
+            }
+
+            var detailNormalProp = reconstructed.GetTextureBinding("DetailNormal")?.PropertyName;
+            if (!string.IsNullOrWhiteSpace(detailNormalProp))
+            {
+                detailNormalTex = TryFindDirectTexInSlot(mergedTexEnvs, detailNormalProp!, out detailNormalEnv);
+                if (detailNormalTex != null && ReferenceEquals(detailNormalTex, normalTex))
+                {
+                    detailNormalTex = null;
+                    detailNormalEnv = null;
+                }
+            }
+            if (detailNormalTex == null)
+            {
+                foreach (var slot in SceneMaterialResolver.DetailNormalTextureSlotOrder)
+                {
+                    var candidate = TryFindDirectTexInSlot(mergedTexEnvs, slot, out var candidateEnv);
+                    if (candidate != null && !ReferenceEquals(candidate, normalTex))
+                    {
+                        detailNormalTex = candidate;
+                        detailNormalEnv = candidateEnv;
+                        break;
+                    }
+                }
+            }
+
+            var heightProp = reconstructed.GetTextureBinding("Height")?.PropertyName;
+            if (!string.IsNullOrWhiteSpace(heightProp))
+            {
+                heightTex = TryFindDirectTexInSlot(mergedTexEnvs, heightProp!, out heightEnv);
+            }
+            if (heightTex == null)
+            {
+                foreach (var slot in SceneMaterialResolver.HeightTextureSlotOrder)
+                {
+                    heightTex = TryFindDirectTexInSlot(mergedTexEnvs, slot, out heightEnv);
+                    if (heightTex != null) break;
                 }
             }
         }
 
-        ClampSceneInstancedPbrScalars(pbr, out float metallic, out float roughness);
         var effectiveShaderName = !string.IsNullOrWhiteSpace(shaderNameOverride)
             ? shaderNameOverride.Trim()
-            : pbr.ShaderName;
+            : reconstructed.ShaderName;
 
         Dictionary<string, float>? floatMap = null;
         Dictionary<string, Color>? colorMap = null;
         Dictionary<string, string>? tagMap = null;
         HashSet<string>? keywordSet = null;
+        HashSet<string>? invalidKeywordSet = null;
         int customRenderQueue = -1;
         var visitedMats = new HashSet<Material>(ReferenceEqualityComparer.Instance);
         Material? curMat = mat;
@@ -4359,14 +4476,27 @@ public static class Scene3DSceneBuilder
                 }
             }
 
+            if (curMat.m_InvalidKeywords is { Length: > 0 } invKws)
+            {
+                invalidKeywordSet ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < invKws.Length; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(invKws[i]))
+                    {
+                        invalidKeywordSet.Add(invKws[i]);
+                    }
+                }
+            }
+
             if (curMat.m_ValidKeywords is { Length: > 0 } kws)
             {
                 keywordSet ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < kws.Length; i++)
                 {
-                    if (!string.IsNullOrWhiteSpace(kws[i]))
+                    var kw = kws[i];
+                    if (!string.IsNullOrWhiteSpace(kw) && (invalidKeywordSet == null || !invalidKeywordSet.Contains(kw)))
                     {
-                        keywordSet.Add(kws[i]);
+                        keywordSet.Add(kw);
                     }
                 }
             }
@@ -4381,10 +4511,9 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        // Inspect resolved Shader SubShader[0] tags and primary color pass render state (blend/cull)
-        // for full Preview 3D <-> Export parity across custom transparent, additive, cutout, and double-sided shaders.
         InspectMaterialShaderSurfaceState(
             mat,
+            resolvedShader: null,
             tagMap,
             customRenderQueue,
             out bool shaderHasCutoutTag,
@@ -4393,137 +4522,77 @@ public static class Scene3DSceneBuilder
             out bool shaderForwardPassIsAdditive,
             out bool shaderCullOff);
 
-        bool isUnlit = pbr.IsUnlit
+        bool isUnlit = reconstructed.IsUnlit
             || pbr.Workflow == MaterialPbrWorkflow.Unlit
             || shaderForwardPassIsAdditive
             || IsAdditionalUnlitShaderName(effectiveShaderName);
-        bool isToon = !isUnlit && (InferIsToon(pbr, mat.m_Name, effectiveShaderName) || HasToonMaterialProperties(colorMap, mergedTexEnvs));
+        bool hasToonProps = HasToonMaterialProperties(colorMap, mergedTexEnvs);
+        bool isToon = !isUnlit && (InferIsToon(pbr, mat.m_Name, effectiveShaderName) || hasToonProps);
 
-        // Last-resort toon shade texture fallback when no primary diffuse texture exists (parity with ModelConverter).
         if (mainTex == null && isToon && mergedTexEnvs.Count > 0)
         {
             foreach (var shadeSlot in new[] { "_1st_ShadeMap", "_ShadeTexture", "_ShadeMap" })
             {
-                mainTex = TryFindDirectTexInSlot(mergedTexEnvs, shadeSlot, out var shadeEnv);
+                mainTex = TryFindDirectTexInSlot(mergedTexEnvs, shadeSlot, out baseEnv);
                 if (mainTex != null && !ModelConverter.IsLikelyNonDiffuseTextureAssetName(mainTex.m_Name))
                 {
-                    uvScaleOffset = ExtractUvScaleOffset(shadeEnv);
                     break;
                 }
                 mainTex = null;
+                baseEnv = null;
             }
         }
 
-        var color = pbr.BaseColor;
-        if (colorMap != null
-            && !colorMap.ContainsKey("_BaseColor")
-            && !colorMap.ContainsKey("_Color")
-            && MathF.Abs(color.X - 1f) < 1e-4f
-            && MathF.Abs(color.Y - 1f) < 1e-4f
-            && MathF.Abs(color.Z - 1f) < 1e-4f)
-        {
-            foreach (var altColorKey in MaterialColorPropertyNames)
-            {
-                if (colorMap.TryGetValue(altColorKey, out var altCol))
-                {
-                    color = new System.Numerics.Vector4(altCol.R, altCol.G, altCol.B, altCol.A);
-                    break;
-                }
-            }
-            if (isToon
-                && MathF.Abs(color.X - 1f) < 1e-4f && MathF.Abs(color.Y - 1f) < 1e-4f && MathF.Abs(color.Z - 1f) < 1e-4f
-                && (colorMap.TryGetValue("_1st_ShadeColor", out var shadeCol) || colorMap.TryGetValue("_ShadeColor", out shadeCol)))
-            {
-                color = new System.Numerics.Vector4(shadeCol.R, shadeCol.G, shadeCol.B, shadeCol.A);
-            }
-        }
-
-        if (color.X < 0.01f && color.Y < 0.01f && color.Z < 0.01f && mainTex != null)
-        {
-            color = new System.Numerics.Vector4(1f, 1f, 1f, Math.Clamp(color.W, 0.2f, 1f));
-        }
-
-        var alphaMode = ResolveEffectiveSceneAlphaMode(
-            pbr,
-            mat.m_Name,
-            effectiveShaderName,
-            shaderHasCutoutTag,
-            shaderHasTransparentTag,
-            shaderForwardPassIsBlend,
-            floatMap,
-            keywordSet,
-            mergedTexEnvs.Keys);
-
-        float alphaCutoff = ResolveEffectiveAlphaCutoff(pbr.AlphaCutoff, floatMap);
-        float normalScale = ResolveEffectiveNormalScale(pbr.NormalScale, floatMap);
-
-        bool isDoubleSided = InferIsDoubleSided(
-                pbr,
-                alphaMode,
-                mat.m_Name,
-                effectiveShaderName,
-                floatMap,
-                shaderCullOff: shaderCullOff,
-                textureSlotNames: mergedTexEnvs.Keys)
-            || (keywordSet != null && keywordSet.Contains("_DOUBLESIDED_ON"));
-        bool isVertexColorMaterial = InferIsVertexColorMaterial(effectiveShaderName, floatMap, keywordSet);
-
-        bool hasSecondaryMaps = normalTex != null || maskTex != null || emissionTex != null;
-        bool hasMaterialOrShaderIdentity = !string.IsNullOrWhiteSpace(effectiveShaderName)
-            || (!string.IsNullOrWhiteSpace(mat.m_Name) && pbr.CanRenderVisualPreview);
-        var shadingMode = ClassifyShadingMode(
-            isUnlit: isUnlit,
-            isToon: isToon,
-            hasDiffuseTexture: mainTex != null,
-            hasSecondaryPbrMaps: hasSecondaryMaps,
-            hasMaterialOrShaderIdentity: hasMaterialOrShaderIdentity);
-
-        var emissionColor = ResolveEffectiveEmissionColor(
-            pbr.EmissionColor,
-            effectiveShaderName,
-            colorMap,
-            floatMap,
-            keywordSet,
-            emissionTex != null);
-
-        string texId = BuildTexId(mainTex);
         string matSfName = mat.assetsFile?.fileName ?? string.Empty;
         string matAssetId = mat.assetsFile != null ? AssetHandle.BuildUniqueID(mat.assetsFile, mat.m_PathID) : string.Empty;
+        var resolvedHdrpLit = pbr.HdrpLit?.ResolveMaps(map =>
+        {
+            var texture = TryFindDirectTexInSlot(mergedTexEnvs, map.Property, out _);
+            return map with { AssetId = BuildTexId(texture), Texture = texture };
+        });
 
-        return new Scene3DResolvedSurface(
-            BaseColor: color,
-            TextureAssetId: texId,
-            UvScaleOffset: uvScaleOffset,
-            PreserveAlpha: alphaMode != MaterialPbrAlphaMode.Opaque,
-            MaterialName: mat.m_Name ?? string.Empty,
-            DirectTexture: mainTex,
-            Metallic: metallic,
-            Roughness: roughness,
-            AlphaCutoff: alphaCutoff,
-            AlphaMode: (int)alphaMode,
-            IsUnlit: isUnlit,
-            EmissionColor: emissionColor,
-            NormalTextureAssetId: BuildTexId(normalTex),
-            NormalScale: normalScale,
-            MaskTextureAssetId: BuildTexId(maskTex),
-            MaskPackingKind: maskPackingKind,
-            EmissionTextureAssetId: BuildTexId(emissionTex),
-            IsDoubleSided: isDoubleSided,
-            IsToon: isToon,
-            ShadingMode: shadingMode,
-            ShaderName: effectiveShaderName ?? string.Empty,
-            MaterialAssetId: matAssetId,
-            MaterialSourceFileName: matSfName,
-            MaterialPathId: mat.m_PathID,
-            DirectNormalTexture: normalTex,
-            DirectMaskTexture: maskTex,
-            HdrpLit: pbr.HdrpLit?.ResolveMaps(map =>
-            {
-                var texture = TryFindDirectTexInSlot(mergedTexEnvs, map.Property, out _);
-                return map with { AssetId = BuildTexId(texture), Texture = texture };
-            }),
-            DirectEmissionTexture: emissionTex,
-            IsVertexColorMaterial: isVertexColorMaterial);
+        return SceneMaterialResolver.BuildResolvedSurfaceFromReconstructed(
+            rootMat: mat,
+            reconstructed: reconstructed,
+            pbr: pbr,
+            materialName: mat.m_Name ?? string.Empty,
+            materialSourceFileName: matSfName,
+            materialPathId: mat.m_PathID,
+            materialAssetId: matAssetId,
+            baseTexAssetId: BuildTexId(mainTex),
+            directBaseTex: mainTex,
+            normalTexAssetId: BuildTexId(normalTex),
+            directNormalTex: normalTex,
+            maskTexAssetId: BuildTexId(maskTex),
+            directMaskTex: maskTex,
+            maskPackingKind: maskPackingKind,
+            maskPackedLayoutOverride: maskLayout,
+            emissionTexAssetId: BuildTexId(emissionTex),
+            directEmissionTex: emissionTex,
+            detailAlbedoTexAssetId: BuildTexId(detailAlbedoTex),
+            directDetailAlbedoTex: detailAlbedoTex,
+            detailNormalTexAssetId: BuildTexId(detailNormalTex),
+            directDetailNormalTex: detailNormalTex,
+            heightTexAssetId: BuildTexId(heightTex),
+            directHeightTex: heightTex,
+            preserveAlpha: false,
+            shaderHasCutoutTag: shaderHasCutoutTag,
+            shaderHasTransparentTag: shaderHasTransparentTag,
+            shaderForwardPassIsBlend: shaderForwardPassIsBlend,
+            shaderForwardPassIsAdditive: shaderForwardPassIsAdditive,
+            shaderCullOff: shaderCullOff,
+            floatMap: floatMap,
+            colorMap: colorMap,
+            keywordSet: keywordSet,
+            textureSlotNames: mergedTexEnvs.Keys,
+            hasToonProps: hasToonProps,
+            baseUvOverride: baseEnv != null ? ExtractUvScaleOffset(baseEnv) : null,
+            normalUvOverride: normalEnv != null ? ExtractUvScaleOffset(normalEnv) : null,
+            maskUvOverride: maskEnv != null ? ExtractUvScaleOffset(maskEnv) : null,
+            emissionUvOverride: emissionEnv != null ? ExtractUvScaleOffset(emissionEnv) : null,
+            detailUvOverride: detailAlbedoEnv != null ? ExtractUvScaleOffset(detailAlbedoEnv) : (detailNormalEnv != null ? ExtractUvScaleOffset(detailNormalEnv) : null),
+            heightUvOverride: heightEnv != null ? ExtractUvScaleOffset(heightEnv) : null,
+            hdrpLitOverride: resolvedHdrpLit);
     }
 
     public static ShaderPreviewFallbackSummary BuildShaderFallbackSummary(Scene3DPreviewSnapshot snapshot)
@@ -4622,8 +4691,9 @@ public static class Scene3DSceneBuilder
             FallbackEntries: entries);
     }
 
-    private static void InspectMaterialShaderSurfaceState(
+    internal static void InspectMaterialShaderSurfaceState(
         Material mat,
+        Shader? resolvedShader,
         Dictionary<string, string>? materialTags,
         int customRenderQueue,
         out bool shaderHasCutoutTag,
@@ -4646,7 +4716,7 @@ public static class Scene3DSceneBuilder
             materialTags.TryGetValue("Queue", out queueTag);
         }
 
-        var shader = ShaderPropertyMetadata.ResolveMaterialShader(mat);
+        var shader = resolvedShader ?? ShaderPropertyMetadata.ResolveMaterialShader(mat);
         var subShaders = shader?.m_ParsedForm?.m_SubShaders;
         if (subShaders is { Length: > 0 } && subShaders[0] != null)
         {
@@ -4746,7 +4816,7 @@ public static class Scene3DSceneBuilder
         }
     }
 
-    private static bool IsAuxiliaryShaderPass(SerializedPass pass)
+    internal static bool IsAuxiliaryShaderPass(SerializedPass pass)
     {
         var passName = pass.m_Name ?? string.Empty;
         if (passName.Equals("ShadowCaster", StringComparison.OrdinalIgnoreCase)
@@ -4818,7 +4888,7 @@ public static class Scene3DSceneBuilder
         return baseVal.HasValue ? baseVal.Value + offset : null;
     }
 
-    private static bool IsAdditionalUnlitShaderName(string? shaderName)
+    internal static bool IsAdditionalUnlitShaderName(string? shaderName)
     {
         if (string.IsNullOrWhiteSpace(shaderName))
         {
@@ -4854,7 +4924,7 @@ public static class Scene3DSceneBuilder
             || texEnvs.ContainsKey("_ShadowRampTex");
     }
 
-    private static MaterialPbrAlphaMode ResolveEffectiveSceneAlphaMode(
+    internal static MaterialPbrAlphaMode ResolveEffectiveSceneAlphaMode(
         MaterialPbrSurface pbr,
         string? materialName,
         string? shaderName,
@@ -4936,7 +5006,7 @@ public static class Scene3DSceneBuilder
             textureSlotNames: textureSlotNames);
     }
 
-    private static float ResolveEffectiveAlphaCutoff(float pbrCutoff, IReadOnlyDictionary<string, float>? floats)
+    internal static float ResolveEffectiveAlphaCutoff(float pbrCutoff, IReadOnlyDictionary<string, float>? floats)
     {
         float resolved = float.IsFinite(pbrCutoff) ? Math.Clamp(pbrCutoff, 0f, 1f) : 0.5f;
         if (floats == null)
@@ -4981,7 +5051,7 @@ public static class Scene3DSceneBuilder
         return resolved;
     }
 
-    private static float ResolveEffectiveNormalScale(float pbrNormalScale, IReadOnlyDictionary<string, float>? floats)
+    internal static float ResolveEffectiveNormalScale(float pbrNormalScale, IReadOnlyDictionary<string, float>? floats)
     {
         float resolved = float.IsFinite(pbrNormalScale) ? Math.Clamp(pbrNormalScale, 0f, 4f) : 1f;
         if (floats == null || MathF.Abs(resolved - 1f) > 1e-4f)
@@ -5000,7 +5070,7 @@ public static class Scene3DSceneBuilder
         return resolved;
     }
 
-    private static System.Numerics.Vector3 ResolveEffectiveEmissionColor(
+    internal static System.Numerics.Vector3 ResolveEffectiveEmissionColor(
         System.Numerics.Vector3 pbrEmission,
         string? shaderName,
         IReadOnlyDictionary<string, Color>? colors,
@@ -5099,42 +5169,8 @@ public static class Scene3DSceneBuilder
         return emission;
     }
 
-    public static int MapMaskPackingKind(MaskMapPackingKind packing, string? slotName = null)
-    {
-        if (!string.IsNullOrWhiteSpace(slotName))
-        {
-            if (slotName.Contains("MaskMap", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(slotName, "_Mask0", StringComparison.OrdinalIgnoreCase))
-            {
-                return 2;
-            }
-
-            if (slotName.Contains("MetallicRoughness", StringComparison.OrdinalIgnoreCase)
-                || slotName.Contains("ORM", StringComparison.OrdinalIgnoreCase)
-                || slotName.Contains("ARM", StringComparison.OrdinalIgnoreCase)
-                || slotName.Contains("RMAO", StringComparison.OrdinalIgnoreCase))
-            {
-                return 3;
-            }
-
-            if (slotName.Contains("Occlusion", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(slotName, "_AOMap", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(slotName, "_AO", StringComparison.OrdinalIgnoreCase))
-            {
-                return 4;
-            }
-        }
-
-        return packing switch
-        {
-            MaskMapPackingKind.HdrpMaskMapRgba => 2,
-            MaskMapPackingKind.UnityMetallicAlphaSmoothness => 1,
-            MaskMapPackingKind.SpecularAlphaSmoothness => 1,
-            MaskMapPackingKind.SeparateRoughness => 3,
-            MaskMapPackingKind.SeparateMetallic => 1,
-            _ => 0
-        };
-    }
+    public static int MapMaskPackingKind(MaskMapPackingKind packing, string? slotName = null) =>
+        SceneMaterialResolver.MapMaskPackingKind(packing, slotName);
 
     public static bool InferIsToon(MaterialPbrSurface? pbr, string? materialName, string? shaderName)
     {

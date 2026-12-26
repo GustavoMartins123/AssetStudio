@@ -216,6 +216,48 @@ internal sealed record FallbackPbrMaterialData(
     public bool IsUnityStandard { get; init; }
     public HdrpLitMaterial? HdrpLit { get; init; }
     public HdrpLitTexture[] HdrpMaps { get; init; } = [];
+    public ReconstructedMaterial? ReconstructedMaterial { get; init; }
+    public MaterialSamplerSettings? BaseSampler { get; init; }
+    public MaterialSamplerSettings? NormalSampler { get; init; }
+    public MaterialSamplerSettings? MaskSampler { get; init; }
+    public MaterialSamplerSettings? EmissionSampler { get; init; }
+    public MaterialSamplerSettings? DetailAlbedoSampler { get; init; }
+    public MaterialSamplerSettings? DetailNormalSampler { get; init; }
+    public MaterialSamplerSettings? HeightSampler { get; init; }
+    public NormalMapDescriptor? NormalMapDescriptor { get; init; }
+    public NormalMapDescriptor? DetailNormalMapDescriptor { get; init; }
+    public PackedChannelLayout? MaskPackedLayout { get; init; }
+    public ShaderPreviewTexture? DetailAlbedoMap { get; init; }
+    public ShaderPreviewTexture? DetailNormalMap { get; init; }
+    public ShaderPreviewTexture? HeightMap { get; init; }
+    public int DetailAlbedoMapTextureIndex { get; init; } = -1;
+    public int DetailNormalMapTextureIndex { get; init; } = -1;
+    public int HeightMapTextureIndex { get; init; } = -1;
+    public NumericsVector4 NormalUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public NumericsVector4 MaskUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public NumericsVector4 EmissionUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public NumericsVector4 DetailUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public NumericsVector4 HeightUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public int BaseUvChannel { get; init; }
+    public int DetailUvChannel { get; init; }
+    public bool SmoothnessFromAlbedoAlpha { get; init; }
+    public System.Numerics.Vector2 MetallicRemap { get; init; } = new(0f, 1f);
+    public System.Numerics.Vector2 AoRemap { get; init; } = new(0f, 1f);
+    public System.Numerics.Vector2 SmoothnessRemap { get; init; } = new(0f, 1f);
+    public bool IsSpecularWorkflow { get; init; }
+    public NumericsVector3 SpecularColorLinear { get; init; } = new(0.04f, 0.04f, 0.04f);
+    public float DetailAlbedoScale { get; init; } = 1f;
+    public float DetailNormalScale { get; init; } = 1f;
+    public float HeightScale { get; init; }
+    public float ParallaxScale { get; init; }
+    public float ClearCoat { get; init; }
+    public float ClearCoatRoughness { get; init; } = 0.15f;
+    public float Anisotropy { get; init; }
+    public float Transmission { get; init; }
+    public float Ior { get; init; } = 1.5f;
+    public float SubsurfaceMask { get; init; }
+    public NumericsVector3 SubsurfaceColorLinear { get; init; } = NumericsVector3.One;
+    public MaterialInstanceOverrides? InstanceOverrides { get; init; }
 
     public float ResolveMetallic(bool builtIn)
     {

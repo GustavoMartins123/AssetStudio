@@ -5,6 +5,7 @@ using AssetStudio.Avalonia.Services.Viewport;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.Services.Vulkan;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -27,7 +28,12 @@ public partial class MeshPreviewControl
     private OpenTkVector3[]? nativeMeshLegacyNormalSource;
     private OpenTkVector2[]? nativeMeshLegacyUvSource;
     private Scene3DPreviewSnapshot? nativeMeshSnapshotSource;
-    private int nativeMeshSnapshotItemIndex = -1;
+    private Scene3DShaderDraw[]? nativeMeshCachedDraws;
+    private int nativeMeshCachedStateHash;
+    private Scene3DShaderDraw[]? nativeMeshCachedLegacyDraw;
+    private OpenTkMatrix4 nativeMeshCachedLegacyModelMatrix;
+    private readonly System.Collections.Generic.HashSet<int> nativeMeshUploadedMeshKeys = new();
+    private readonly System.Collections.Generic.HashSet<int> nativeMeshUploadedMaterialKeys = new();
     private int nativeMeshWidth;
     private int nativeMeshHeight;
     private (NumericsVector3 Center, NumericsVector3 Extents) nativeMeshBounds;
@@ -263,8 +269,8 @@ public partial class MeshPreviewControl
                 return;
             }
             EnsureNativeMeshRenderer(surface.AdapterLuid);
-            var draw = EnsureNativeMeshSource();
-            if (draw is not { } nativeDraw)
+            var draws = EnsureNativeMeshSources();
+            if (draws.Length == 0)
             {
                 return;
             }
@@ -306,7 +312,7 @@ public partial class MeshPreviewControl
                     nativeMeshRenderer!.SetExternalPresentTarget(targetSlot);
                     try
                     {
-                        _ = RenderNativeMeshFrame(nativeDraw, sceneView, sceneProjection, sceneEye, width, height, lighting);
+                        _ = RenderNativeMeshFrame(draws, sceneView, sceneProjection, sceneEye, width, height, lighting);
                     }
                     finally
                     {
@@ -350,7 +356,7 @@ public partial class MeshPreviewControl
             Scene3DShaderFrame d3dFrame;
             using (nativeMeshDevice?.EnterContextScope())
             {
-                d3dFrame = RenderNativeMeshFrame(nativeDraw, sceneView, sceneProjection, sceneEye, width, height, lighting);
+                d3dFrame = RenderNativeMeshFrame(draws, sceneView, sceneProjection, sceneEye, width, height, lighting);
             }
             if (d3dFrame.SharedPresentHandle == 0)
             {
@@ -465,7 +471,12 @@ public partial class MeshPreviewControl
         nativeMeshLegacyNormalSource = null;
         nativeMeshLegacyUvSource = null;
         nativeMeshSnapshotSource = null;
-        nativeMeshSnapshotItemIndex = -1;
+        nativeMeshCachedDraws = null;
+        nativeMeshCachedStateHash = 0;
+        nativeMeshCachedLegacyDraw = null;
+        nativeMeshCachedLegacyModelMatrix = default;
+        nativeMeshUploadedMeshKeys.Clear();
+        nativeMeshUploadedMaterialKeys.Clear();
         nativeMeshMaterialReady = false;
         nativeMeshBounds = default;
         try
@@ -545,80 +556,126 @@ public partial class MeshPreviewControl
         nativeMeshRenderer = renderer;
     }
 
-    private Scene3DShaderDraw? EnsureNativeMeshSource()
+    private Scene3DShaderDraw[] EnsureNativeMeshSources()
     {
         if (activeSceneSnapshot is { Items.Count: > 0 } snapshot && isUnifiedAssetPreviewMode)
         {
-            Scene3DRenderItem? item = null;
-            for (int i = 0; i < snapshot.Items.Count; i++)
+            bool snapshotChanged = !ReferenceEquals(nativeMeshSnapshotSource, snapshot);
+            if (snapshotChanged)
             {
-                var candidate = snapshot.Items[i];
-                if (candidate.IsActive && !candidate.IsCollider && candidate.MeshIndex >= 0)
-                {
-                    item = candidate;
-                    break;
-                }
-            }
-            if (item is null)
-            {
-                return null;
-            }
-            Scene3DUniqueMesh? unique = null;
-            for (int i = 0; i < snapshot.UniqueMeshes.Count; i++)
-            {
-                if (snapshot.UniqueMeshes[i].MeshIndex == item.MeshIndex)
-                {
-                    unique = snapshot.UniqueMeshes[i];
-                    break;
-                }
-            }
-            if (unique is null)
-            {
-                return null;
-            }
-            var payload = unique.PreparedGeometry ?? Scene3DMeshGeometryBuilder.BuildFromUniqueMesh(unique);
-            if (!payload.IsValid)
-            {
-                return null;
-            }
-            bool changed = !ReferenceEquals(nativeMeshSnapshotSource, snapshot)
-                || nativeMeshSnapshotItemIndex != item.Index
-                || !ReferenceEquals(nativeMeshInterleavedSource, payload.InterleavedPosNormUv)
-                || !ReferenceEquals(nativeMeshIndexSource, payload.Indices);
-            if (changed)
-            {
-                nativeMeshRenderer!.AddMesh(1, payload.InterleavedPosNormUv, payload.Indices);
-                nativeMeshInterleavedSource = payload.InterleavedPosNormUv;
-                nativeMeshIndexSource = payload.Indices;
+                nativeMeshUploadedMeshKeys.Clear();
+                nativeMeshUploadedMaterialKeys.Clear();
                 nativeMeshSnapshotSource = snapshot;
-                nativeMeshSnapshotItemIndex = item.Index;
-                nativeMeshBounds = ComputeNativeMeshBounds(payload.InterleavedPosNormUv);
+                nativeMeshCachedDraws = null;
+                nativeMeshCachedStateHash = 0;
+                nativeMeshCachedLegacyDraw = null;
+                nativeMeshInterleavedSource = null;
+                nativeMeshIndexSource = null;
                 nativeMeshMaterialReady = false;
             }
-            if (!nativeMeshMaterialReady)
+
+            var stateHasher = new HashCode();
+            stateHasher.Add(snapshot.Items.Count);
+            stateHasher.Add(snapshot.UniqueMeshes.Count);
+            for (int i = 0; i < snapshot.Items.Count; i++)
             {
-                nativeMeshRenderer!.SetFallbackMaterial(1, BuildNativePbrMaterial(snapshot, item));
-                nativeMeshMaterialReady = true;
+                var item = snapshot.Items[i];
+                if (item == null || !item.IsActive || item.IsCollider || item.MeshIndex < 0)
+                {
+                    continue;
+                }
+                stateHasher.Add(item.Index);
+                stateHasher.Add(item.MeshIndex);
+                stateHasher.Add(item.WorldMatrix);
+                stateHasher.Add(item.CastShadows);
+                stateHasher.Add(item.ReceiveShadows);
+                stateHasher.Add(item.LightmapIndex);
+                stateHasher.Add(item.RenderingLayerMask);
             }
-            return new Scene3DShaderDraw(
-                item.Index,
-                1,
-                1,
-                item.WorldMatrix,
-                0f,
-                IsFallbackPbr: true,
-                CastShadows: item.CastShadows,
-                ReceiveShadows: item.ReceiveShadows,
-                LightmapIndex: item.LightmapIndex,
-                LightmapScaleOffset: item.LightmapScaleOffset,
-                WorldCenterUnity: (item.WorldMin + item.WorldMax) * 0.5f,
-                WorldBoundsExtentUnity: NumericsVector3.Max((item.WorldMax - item.WorldMin) * 0.5f, new NumericsVector3(0.001f)),
-                RenderingLayerMask: item.RenderingLayerMask);
+            int stateHash = stateHasher.ToHashCode();
+            if (!snapshotChanged && nativeMeshCachedDraws != null && stateHash == nativeMeshCachedStateHash)
+            {
+                return nativeMeshCachedDraws;
+            }
+
+            var meshByIndex = new System.Collections.Generic.Dictionary<int, Scene3DUniqueMesh>(snapshot.UniqueMeshes.Count);
+            for (int i = 0; i < snapshot.UniqueMeshes.Count; i++)
+            {
+                var u = snapshot.UniqueMeshes[i];
+                if (u != null)
+                {
+                    meshByIndex[u.MeshIndex] = u;
+                }
+            }
+
+            var draws = new System.Collections.Generic.List<Scene3DShaderDraw>(snapshot.Items.Count);
+            var min = new NumericsVector3(float.PositiveInfinity);
+            var max = new NumericsVector3(float.NegativeInfinity);
+
+            for (int i = 0; i < snapshot.Items.Count; i++)
+            {
+                var item = snapshot.Items[i];
+                if (item == null || !item.IsActive || item.IsCollider || item.MeshIndex < 0)
+                {
+                    continue;
+                }
+                if (!meshByIndex.TryGetValue(item.MeshIndex, out var unique))
+                {
+                    continue;
+                }
+
+                int meshKey = item.MeshIndex + 1;
+                if (!nativeMeshUploadedMeshKeys.Contains(meshKey))
+                {
+                    var payload = unique.PreparedGeometry ?? Scene3DMeshGeometryBuilder.BuildFromUniqueMesh(unique);
+                    if (!payload.IsValid)
+                    {
+                        continue;
+                    }
+                    nativeMeshRenderer!.AddMesh(meshKey, payload.InterleavedPosNormUv, payload.Indices);
+                    nativeMeshUploadedMeshKeys.Add(meshKey);
+                }
+
+                int matKey = item.Index + 1;
+                if (!nativeMeshUploadedMaterialKeys.Contains(matKey))
+                {
+                    nativeMeshRenderer!.SetFallbackMaterial(matKey, BuildNativePbrMaterial(snapshot, item));
+                    nativeMeshUploadedMaterialKeys.Add(matKey);
+                }
+
+                min = NumericsVector3.Min(min, item.WorldMin);
+                max = NumericsVector3.Max(max, item.WorldMax);
+                draws.Add(new Scene3DShaderDraw(
+                    item.Index,
+                    meshKey,
+                    matKey,
+                    item.WorldMatrix,
+                    0f,
+                    IsFallbackPbr: true,
+                    CastShadows: item.CastShadows,
+                    ReceiveShadows: item.ReceiveShadows,
+                    LightmapIndex: item.LightmapIndex,
+                    LightmapScaleOffset: item.LightmapScaleOffset,
+                    WorldCenterUnity: (item.WorldMin + item.WorldMax) * 0.5f,
+                    WorldBoundsExtentUnity: NumericsVector3.Max((item.WorldMax - item.WorldMin) * 0.5f, new NumericsVector3(0.001f)),
+                    RenderingLayerMask: item.RenderingLayerMask));
+            }
+
+            if (snapshotChanged)
+            {
+                nativeMeshBounds = float.IsFinite(min.X) && float.IsFinite(max.X)
+                    ? ((min + max) * 0.5f, NumericsVector3.Max((max - min) * 0.5f, new NumericsVector3(0.001f)))
+                    : (NumericsVector3.Zero, NumericsVector3.One);
+            }
+
+            nativeMeshCachedDraws = draws.Count == 0 ? Array.Empty<Scene3DShaderDraw>() : draws.ToArray();
+            nativeMeshCachedStateHash = stateHash;
+            return nativeMeshCachedDraws;
         }
 
         if (vertexData is not { Length: > 0 } vertices || indiceData is not { Length: >= 3 } indices)
         {
-            return null;
+            return Array.Empty<Scene3DShaderDraw>();
         }
         bool changedLegacy = nativeMeshSnapshotSource != null
             || nativeMeshInterleavedSource == null
@@ -651,6 +708,11 @@ public partial class MeshPreviewControl
             nativeMeshLegacyNormalSource = normalData;
             nativeMeshLegacyUvSource = uvData;
             nativeMeshSnapshotSource = null;
+            nativeMeshCachedDraws = null;
+            nativeMeshCachedStateHash = 0;
+            nativeMeshCachedLegacyDraw = null;
+            nativeMeshUploadedMeshKeys.Clear();
+            nativeMeshUploadedMaterialKeys.Clear();
             nativeMeshBounds = ComputeNativeMeshBounds(interleaved);
             nativeMeshMaterialReady = false;
         }
@@ -666,12 +728,20 @@ public partial class MeshPreviewControl
                 OcclusionStrength: 1f));
             nativeMeshMaterialReady = true;
         }
-        return new Scene3DShaderDraw(0, 1, 1, ToNumericsMatrix(modelMatrixData), 0f, IsFallbackPbr: true,
-            WorldCenterUnity: nativeMeshBounds.Center, WorldBoundsExtentUnity: nativeMeshBounds.Extents);
+        if (nativeMeshCachedLegacyDraw == null || nativeMeshCachedLegacyModelMatrix != modelMatrixData)
+        {
+            nativeMeshCachedLegacyModelMatrix = modelMatrixData;
+            nativeMeshCachedLegacyDraw =
+            [
+                new Scene3DShaderDraw(0, 1, 1, ToNumericsMatrix(modelMatrixData), 0f, IsFallbackPbr: true,
+                    WorldCenterUnity: nativeMeshBounds.Center, WorldBoundsExtentUnity: nativeMeshBounds.Extents)
+            ];
+        }
+        return nativeMeshCachedLegacyDraw;
     }
 
     private Scene3DShaderFrame RenderNativeMeshFrame(
-        Scene3DShaderDraw draw,
+        System.Collections.Generic.IReadOnlyList<Scene3DShaderDraw> draws,
         NumericsMatrix4x4 view,
         NumericsMatrix4x4 projection,
         NumericsVector3 eye,
@@ -679,7 +749,7 @@ public partial class MeshPreviewControl
         int height,
         Scene3DEffectiveLighting? lighting) =>
         nativeMeshRenderer!.Render(
-            [draw],
+            draws,
             view,
             projection,
             eye,
@@ -700,43 +770,34 @@ public partial class MeshPreviewControl
 
     private FallbackPbrMaterialData BuildNativePbrMaterial(Scene3DPreviewSnapshot snapshot, Scene3DRenderItem item)
     {
-        var tint = item.Tint;
-        var baseColor = new NumericsVector4(
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.X) ? MathF.Max(0f, tint.X) : 0f),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.Y) ? MathF.Max(0f, tint.Y) : 0f),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(float.IsFinite(tint.Z) ? MathF.Max(0f, tint.Z) : 0f),
-            Math.Clamp(float.IsFinite(tint.W) ? tint.W : 1f, 0f, 1f));
-        var emission = item.EmissionColor;
-        var uv = item.UvScaleOffset;
-        if (!float.IsFinite(uv.X) || !float.IsFinite(uv.Y) || (uv.X == 0f && uv.Y == 0f))
-        {
-            uv = new NumericsVector4(1f, 1f, 0f, 0f);
-        }
-        float roughness = float.IsFinite(item.Roughness) ? Math.Clamp(item.Roughness, 0f, 1f) : 0.65f;
         // Fallback PBR shades in Linear HDR regardless of project color space; ShaderTextureDecoder respects m_ColorSpace.
         var baseMap = TryReadNativeTexture(snapshot, item.TextureIndex, srgb: true);
         var normalMap = TryReadNativeTexture(snapshot, item.NormalTextureIndex, srgb: false);
         var maskMap = TryReadNativeTexture(snapshot, item.MaskTextureIndex, srgb: false);
         var emissionMap = TryReadNativeTexture(snapshot, item.EmissionTextureIndex, srgb: true);
-        return new FallbackPbrMaterialData(
-            BaseColorLinear: baseColor,
-            EmissionColorLinear: new NumericsVector4(MathF.Max(0f, emission.X), MathF.Max(0f, emission.Y), MathF.Max(0f, emission.Z), 1f),
-            UvScaleOffset: uv,
-            Metallic: Math.Clamp(item.Metallic, 0f, 1f),
-            Smoothness: Math.Clamp(1f - roughness, 0.04f, 0.98f),
-            NormalScale: float.IsFinite(item.NormalScale) ? item.NormalScale : 1f,
-            OcclusionStrength: 1f,
-            AlphaCutoff: Math.Clamp(item.AlphaCutoff, 0.01f, 0.99f),
-            AlphaMode: item.AlphaMode,
-            MaskMode: maskMap != null ? (FallbackMaskPackingMode)Math.Clamp(item.MaskPackingKind, 0, (int)FallbackMaskPackingMode.OrmRoughnessMetallic) : FallbackMaskPackingMode.None,
-            IsDoubleSided: item.IsDoubleSided,
-            IsUnlit: item.IsUnlit || item.ShadingMode == Scene3DShadingMode.Unlit,
-            IsToon: item.IsToon || item.ShadingMode == Scene3DShadingMode.ToonApproximation,
-            BaseMap: baseMap,
-            NormalMap: normalMap,
-            MaskMap: maskMap,
-            EmissionMap: emissionMap,
-            UseVertexColor: item.IsVertexColorMaterial);
+        var detailAlbedoMap = TryReadNativeTexture(snapshot, item.DetailAlbedoTextureIndex, srgb: true);
+        var detailNormalMap = TryReadNativeTexture(snapshot, item.DetailNormalTextureIndex, srgb: false);
+        var heightMap = TryReadNativeTexture(snapshot, item.HeightTextureIndex, srgb: false);
+
+        var data = ScenePbrMaterials.BuildFallbackPbrMaterialData(
+            item,
+            liveOverride: null,
+            textureMeta: null,
+            sessionTextureOverrides: null);
+
+        return data with
+        {
+            BaseMap = baseMap,
+            NormalMap = normalMap,
+            MaskMap = maskMap,
+            EmissionMap = emissionMap,
+            DetailAlbedoMap = detailAlbedoMap,
+            DetailNormalMap = detailNormalMap,
+            HeightMap = heightMap,
+            MaskMode = maskMap != null
+                ? (FallbackMaskPackingMode)Math.Clamp(item.MaskPackingKind, 0, (int)FallbackMaskPackingMode.AlbedoAlphaSmoothness)
+                : FallbackMaskPackingMode.None
+        };
     }
 
     private static ShaderPreviewTexture? TryReadNativeTexture(Scene3DPreviewSnapshot snapshot, int textureIndex, bool srgb)

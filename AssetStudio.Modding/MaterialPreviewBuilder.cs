@@ -18,7 +18,11 @@ internal sealed class MaterialPreviewData
         Texture2D? maskOrMetallicRoughnessTexture = null,
         Texture2D? occlusionTexture = null,
         Texture2D? emissionTexture = null,
-        Texture2D? specularTexture = null)
+        Texture2D? specularTexture = null,
+        Texture2D? detailAlbedoTexture = null,
+        Texture2D? detailNormalTexture = null,
+        Texture2D? heightTexture = null,
+        ReconstructedMaterial? reconstructedMaterial = null)
     {
         InfoText = infoText;
         PreviewTexture = previewTexture;
@@ -29,6 +33,10 @@ internal sealed class MaterialPreviewData
         OcclusionTexture = occlusionTexture;
         EmissionTexture = emissionTexture;
         SpecularTexture = specularTexture;
+        DetailAlbedoTexture = detailAlbedoTexture;
+        DetailNormalTexture = detailNormalTexture;
+        HeightTexture = heightTexture;
+        ReconstructedMaterial = reconstructedMaterial;
     }
 
     public string InfoText { get; }
@@ -40,6 +48,10 @@ internal sealed class MaterialPreviewData
     public Texture2D? OcclusionTexture { get; }
     public Texture2D? EmissionTexture { get; }
     public Texture2D? SpecularTexture { get; }
+    public Texture2D? DetailAlbedoTexture { get; }
+    public Texture2D? DetailNormalTexture { get; }
+    public Texture2D? HeightTexture { get; }
+    public ReconstructedMaterial? ReconstructedMaterial { get; }
 }
 
 internal sealed class MaterialPreviewBuilder
@@ -140,7 +152,34 @@ internal sealed class MaterialPreviewBuilder
 
     public MaterialPreviewData Build(Material material)
     {
+        // Walk the full m_Parent variant chain so child ST overrides, m_InvalidKeywords,
+        // m_ModifiedSerializedProperties, and m_LockedProperties are never lost.
+        var chain = new List<Material>(4);
+        var seen = new HashSet<Material>(ReferenceEqualityComparer.Instance);
+        Material? cursor = material;
+        while (cursor != null && seen.Add(cursor))
+        {
+            chain.Add(cursor);
+            if (cursor.m_Parent == null || cursor.m_Parent.IsNull)
+            {
+                break;
+            }
+
+            if (cursor.m_Parent.TryGet(out var loadedParent) && loadedParent != null)
+            {
+                cursor = loadedParent;
+                continue;
+            }
+
+            break;
+        }
+
         var displayMaterial = resolveMaterialForPreview(material) ?? material;
+        if (!seen.Contains(displayMaterial))
+        {
+            chain.Add(displayMaterial);
+        }
+
         var sb = new StringBuilder();
         sb.AppendLine($"Material: {material.m_Name}");
         if (!ReferenceEquals(displayMaterial, material))
@@ -148,26 +187,68 @@ internal sealed class MaterialPreviewBuilder
             sb.AppendLine($"Parent material: {displayMaterial.m_Name}");
         }
 
-        var resolvedShaderName = AppendShaderReference(sb, displayMaterial);
+        var resolvedShaderName = string.Empty;
+        for (int m = 0; m < chain.Count; m++)
+        {
+            if (chain[m].m_Shader != null && !chain[m].m_Shader.IsNull)
+            {
+                resolvedShaderName = AppendShaderReference(sb, chain[m]);
+                break;
+            }
+        }
+        if (string.IsNullOrEmpty(resolvedShaderName) && (chain.Count == 0 || chain[0].m_Shader == null || chain[0].m_Shader.IsNull))
+        {
+            resolvedShaderName = AppendShaderReference(sb, displayMaterial);
+        }
+
         sb.AppendLine();
         sb.AppendLine("Texture slots:");
 
-        var texEnvs = displayMaterial.m_SavedProperties?.m_TexEnvs ?? Array.Empty<KeyValuePair<string, UnityTexEnv>>();
-        if (texEnvs.Length == 0)
+        var mergedTexEnvs = new Dictionary<string, (UnityTexEnv Value, Material Owner)>(StringComparer.OrdinalIgnoreCase);
+        var texEnvOrder = new List<string>();
+        for (int m = 0; m < chain.Count; m++)
+        {
+            var owner = chain[m];
+            var ownerEnvs = owner.m_SavedProperties?.m_TexEnvs;
+            if (ownerEnvs == null) continue;
+            for (int i = 0; i < ownerEnvs.Length; i++)
+            {
+                var key = ownerEnvs[i].Key;
+                var val = ownerEnvs[i].Value;
+                if (string.IsNullOrWhiteSpace(key) || val == null) continue;
+                if (!mergedTexEnvs.TryGetValue(key, out var existing))
+                {
+                    mergedTexEnvs[key] = (val, owner);
+                    texEnvOrder.Add(key);
+                }
+                else if (existing.Value.m_Texture == null || existing.Value.m_Texture.IsNull)
+                {
+                    var merged = MaterialPbrApproximationResolver.MergeTexEnvWithAncestor(existing.Value, val);
+                    var nextOwner = val.m_Texture != null && !val.m_Texture.IsNull ? owner : existing.Owner;
+                    mergedTexEnvs[key] = (merged, nextOwner);
+                }
+            }
+        }
+
+        if (texEnvOrder.Count == 0)
         {
             sb.AppendLine("  <none>");
         }
 
         var resolvedSlots = new Dictionary<string, Texture2D?>(StringComparer.OrdinalIgnoreCase);
-        foreach (var texEnv in texEnvs)
+        var nonNullResolvedSlots = new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
+        foreach (var slotName in texEnvOrder)
         {
-            sb.Append($"  {texEnv.Key}: ");
-            var texEnvValue = texEnv.Value;
+            var (texEnvValue, owner) = mergedTexEnvs[slotName];
+            sb.Append($"  {slotName}: ");
             var textureRef = texEnvValue?.m_Texture;
-            var texture = texEnvValue != null ? getMaterialTextureSlot(displayMaterial, texEnv.Key) : null;
-            if (!string.IsNullOrWhiteSpace(texEnv.Key))
+            var texture = texEnvValue != null
+                ? (getMaterialTextureSlot(owner, slotName) ?? getMaterialTextureSlot(displayMaterial, slotName))
+                : null;
+            resolvedSlots[slotName] = texture;
+            if (texture != null)
             {
-                resolvedSlots[texEnv.Key] = texture;
+                nonNullResolvedSlots[slotName] = texture;
             }
 
             if (texture != null && textureRef != null)
@@ -185,20 +266,36 @@ internal sealed class MaterialPreviewBuilder
             }
         }
 
-        AppendScalarProperties(sb, displayMaterial);
+        AppendScalarProperties(sb, material);
 
-        var previewTexture = SelectMainTexture(displayMaterial, resolvedSlots);
+        var previewTexture = SelectMainTexture(material, resolvedSlots);
         if (previewTexture == null)
         {
-            previewTexture = findTextureForMaterial(displayMaterial);
+            previewTexture = SelectMainTexture(displayMaterial, resolvedSlots);
+        }
+        if (previewTexture == null)
+        {
+            previewTexture = findTextureForMaterial(material) ?? findTextureForMaterial(displayMaterial);
         }
 
-        var pbrSurface = MaterialPbrApproximationResolver.Resolve(displayMaterial, resolvedShaderName, resolvedSlots);
-        var normalTex = ResolveSlotTexture(resolvedSlots, pbrSurface.NormalSlot);
+        var reconstructed = UnifiedMaterialReconstructor.Reconstruct(
+            material,
+            resolvedShaderName: string.IsNullOrWhiteSpace(resolvedShaderName) ? null : resolvedShaderName,
+            resolvedTextures: nonNullResolvedSlots);
+        var pbrSurface = reconstructed.ToPbrSurface();
+
+        var normalTex = ResolveBindingTexture(resolvedSlots, reconstructed.GetTextureBinding("Normal"))
+            ?? ResolveSlotTexture(resolvedSlots, pbrSurface.NormalSlot);
         var maskTex = ResolveSlotTexture(resolvedSlots, pbrSurface.MetallicRoughnessOrMaskSlot);
-        var occlusionTex = ResolveSlotTexture(resolvedSlots, pbrSurface.OcclusionSlot);
-        var emissionTex = ResolveSlotTexture(resolvedSlots, pbrSurface.EmissionSlot);
-        var specularTex = ResolveSlotTexture(resolvedSlots, pbrSurface.SpecularSlot);
+        var occlusionTex = ResolveBindingTexture(resolvedSlots, reconstructed.GetTextureBinding("Occlusion"))
+            ?? ResolveSlotTexture(resolvedSlots, pbrSurface.OcclusionSlot);
+        var emissionTex = ResolveBindingTexture(resolvedSlots, reconstructed.GetTextureBinding("Emission"))
+            ?? ResolveSlotTexture(resolvedSlots, pbrSurface.EmissionSlot);
+        var specularTex = ResolveBindingTexture(resolvedSlots, reconstructed.GetTextureBinding("Specular"))
+            ?? ResolveSlotTexture(resolvedSlots, pbrSurface.SpecularSlot);
+        var detailAlbedoTex = ResolveBindingTexture(resolvedSlots, reconstructed.GetTextureBinding("DetailAlbedo"));
+        var detailNormalTex = ResolveBindingTexture(resolvedSlots, reconstructed.GetTextureBinding("DetailNormal"));
+        var heightTex = ResolveBindingTexture(resolvedSlots, reconstructed.GetTextureBinding("Height"));
 
         if (pbrSurface.CanRenderVisualPreview)
         {
@@ -215,7 +312,23 @@ internal sealed class MaterialPreviewBuilder
             maskTex,
             occlusionTex,
             emissionTex,
-            specularTex);
+            specularTex,
+            detailAlbedoTex,
+            detailNormalTex,
+            heightTex,
+            reconstructed);
+    }
+
+    private static Texture2D? ResolveBindingTexture(
+        IReadOnlyDictionary<string, Texture2D?> resolvedSlots,
+        MaterialTextureBinding? binding)
+    {
+        if (binding == null || string.IsNullOrWhiteSpace(binding.PropertyName))
+        {
+            return null;
+        }
+
+        return TryGetSlotTexture(resolvedSlots, binding.PropertyName, out var tex) ? tex : null;
     }
 
     private static Texture2D? ResolveSlotTexture(

@@ -711,6 +711,11 @@ public partial class MainWindow : IMeshPreviewHost
         List<(int SlotIndex, byte[]? NormalRgba, int NormalW, int NormalH, byte[]? MaskRgba, int MaskW, int MaskH, byte[]? EmissionRgba, int EmissionW, int EmissionH)>? secondaryMaps) =>
         GLPreviewControl?.ApplySkinnedMeshPbrMetadata(expectedPrimaryMesh, surfaces, secondaryMaps);
 
+    void IMeshPreviewHost.ApplySkinnedMeshExtendedMaps(
+        Mesh? expectedMesh,
+        IReadOnlyList<(int SlotIndex, byte[]? DetailAlbedoRgba, int DetailAlbedoW, int DetailAlbedoH, byte[]? DetailNormalRgba, int DetailNormalW, int DetailNormalH, byte[]? HeightRgba, int HeightW, int HeightH)>? extendedMaps) =>
+        GLPreviewControl?.ApplySkinnedMeshExtendedMaps(expectedMesh, extendedMaps);
+
     void IMeshPreviewHost.AttachInteractiveBlendShapes(
         Scene3DPreviewSnapshot snapshot,
         IReadOnlyList<UnifiedMeshPartInput> parts,

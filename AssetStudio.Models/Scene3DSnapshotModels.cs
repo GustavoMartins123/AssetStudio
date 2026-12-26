@@ -1641,6 +1641,8 @@ public sealed record Scene3DTextureRef(
     Scene3DRepresentationKind RepresentationKind = Scene3DRepresentationKind.FullQuality)
 {
     public bool IsTemporaryRepresentation => Scene3DRepresentationGuard.IsTemporary(RepresentationKind);
+    public MaterialSamplerSettings? Sampler { get; init; }
+    public NormalMapDescriptor? NormalDescriptor { get; init; }
 }
 
 public sealed record Scene3DResolvedSurface(
@@ -1659,7 +1661,7 @@ public sealed record Scene3DResolvedSurface(
     string NormalTextureAssetId = "",
     float NormalScale = 1f,
     string MaskTextureAssetId = "",
-    int MaskPackingKind = 0, // 0=None, 1=UnityMetallicGlossMap(R=Metal,A=Smooth), 2=HdrpMaskMap(R=Metal,G=AO,A=Smooth), 3=GltfMetallicRoughness(G=Rough,B=Metal), 4=OcclusionOnly(G=AO)
+    int MaskPackingKind = 0, // 0=None, 1=UnityMetallicGlossMap(R=Metal,A=Smooth), 2=HdrpMaskMap(R=Metal,G=AO,A=Smooth), 3=GltfMetallicRoughness(G=Rough,B=Metal), 4=OcclusionOnly(G=AO), 5=OrmRoughnessMetallic, 6=UnitySpecGloss, 7=RmaRoughnessMetallicAo, 8=MraoMetallicRoughnessAo, 9=AlbedoAlphaSmoothness
     string EmissionTextureAssetId = "",
     bool IsDoubleSided = false,
     bool IsToon = false,
@@ -1672,20 +1674,105 @@ public sealed record Scene3DResolvedSurface(
     Texture2D? DirectMaskTexture = null,
     Texture2D? DirectEmissionTexture = null,
     bool IsVertexColorMaterial = false,
-    HdrpLitMaterial? HdrpLit = null);
+    HdrpLitMaterial? HdrpLit = null)
+{
+    public ReconstructedMaterial? ReconstructedMaterial { get; init; }
+    public float OcclusionStrength { get; init; } = 1f;
+    public MaterialSamplerSettings? BaseSampler { get; init; }
+    public MaterialSamplerSettings? NormalSampler { get; init; }
+    public MaterialSamplerSettings? MaskSampler { get; init; }
+    public MaterialSamplerSettings? EmissionSampler { get; init; }
+    public MaterialSamplerSettings? DetailAlbedoSampler { get; init; }
+    public MaterialSamplerSettings? DetailNormalSampler { get; init; }
+    public MaterialSamplerSettings? HeightSampler { get; init; }
+    public NormalMapDescriptor? NormalMapDescriptor { get; init; }
+    public NormalMapDescriptor? DetailNormalMapDescriptor { get; init; }
+    public PackedChannelLayout? MaskPackedLayout { get; init; }
+    public System.Numerics.Vector4 NormalUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public System.Numerics.Vector4 MaskUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public System.Numerics.Vector4 EmissionUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public System.Numerics.Vector4 DetailUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public System.Numerics.Vector4 HeightUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public int BaseUvChannel { get; init; }
+    public int DetailUvChannel { get; init; }
+    public bool SmoothnessFromAlbedoAlpha { get; init; }
+    public System.Numerics.Vector2 MetallicRemap { get; init; } = new(0f, 1f);
+    public System.Numerics.Vector2 AoRemap { get; init; } = new(0f, 1f);
+    public System.Numerics.Vector2 SmoothnessRemap { get; init; } = new(0f, 1f);
+    public bool IsSpecularWorkflow { get; init; }
+    public System.Numerics.Vector3 SpecularColor { get; init; } = new(0.2f, 0.2f, 0.2f);
+    public float DetailAlbedoScale { get; init; } = 1f;
+    public float DetailNormalScale { get; init; } = 1f;
+    public float HeightScale { get; init; }
+    public float ParallaxScale { get; init; }
+    public float ClearCoat { get; init; }
+    public float ClearCoatRoughness { get; init; } = 0.15f;
+    public float Anisotropy { get; init; }
+    public float Transmission { get; init; }
+    public float Ior { get; init; } = 1.5f;
+    public float SubsurfaceMask { get; init; }
+    public System.Numerics.Vector3 SubsurfaceColor { get; init; } = System.Numerics.Vector3.One;
+    public MaterialInstanceOverrides? InstanceOverrides { get; init; }
+    public string DetailAlbedoTextureAssetId { get; init; } = string.Empty;
+    public Texture2D? DirectDetailAlbedoTexture { get; init; }
+    public string DetailNormalTextureAssetId { get; init; } = string.Empty;
+    public Texture2D? DirectDetailNormalTexture { get; init; }
+    public string HeightTextureAssetId { get; init; } = string.Empty;
+    public Texture2D? DirectHeightTexture { get; init; }
+}
 
 public sealed class Scene3DRenderItem
 {
     public HdrpLitMaterial? HdrpLit { get; init; }
+    public ReconstructedMaterial? ReconstructedMaterial { get; init; }
     public string TerrainDataId { get; init; } = string.Empty;
     public int Index { get; init; }
     public int MeshIndex { get; init; } = -1;
     public int TextureIndex { get; init; } = -1;
     public int NormalTextureIndex { get; init; } = -1;
     public float NormalScale { get; init; } = 1f;
+    public float OcclusionStrength { get; init; } = 1f;
     public int MaskTextureIndex { get; init; } = -1;
     public int MaskPackingKind { get; init; }
     public int EmissionTextureIndex { get; init; } = -1;
+    public int DetailAlbedoTextureIndex { get; init; } = -1;
+    public int DetailNormalTextureIndex { get; init; } = -1;
+    public int HeightTextureIndex { get; init; } = -1;
+    public MaterialSamplerSettings? BaseSampler { get; init; }
+    public MaterialSamplerSettings? NormalSampler { get; init; }
+    public MaterialSamplerSettings? MaskSampler { get; init; }
+    public MaterialSamplerSettings? EmissionSampler { get; init; }
+    public MaterialSamplerSettings? DetailAlbedoSampler { get; init; }
+    public MaterialSamplerSettings? DetailNormalSampler { get; init; }
+    public MaterialSamplerSettings? HeightSampler { get; init; }
+    public NormalMapDescriptor? NormalMapDescriptor { get; init; }
+    public NormalMapDescriptor? DetailNormalMapDescriptor { get; init; }
+    public PackedChannelLayout? MaskPackedLayout { get; init; }
+    public System.Numerics.Vector4 NormalUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public System.Numerics.Vector4 MaskUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public System.Numerics.Vector4 EmissionUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public System.Numerics.Vector4 DetailUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public System.Numerics.Vector4 HeightUvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public int BaseUvChannel { get; init; }
+    public int DetailUvChannel { get; init; }
+    public bool SmoothnessFromAlbedoAlpha { get; init; }
+    public System.Numerics.Vector2 MetallicRemap { get; init; } = new(0f, 1f);
+    public System.Numerics.Vector2 AoRemap { get; init; } = new(0f, 1f);
+    public System.Numerics.Vector2 SmoothnessRemap { get; init; } = new(0f, 1f);
+    public bool IsSpecularWorkflow { get; init; }
+    public System.Numerics.Vector3 SpecularColor { get; init; } = new(0.2f, 0.2f, 0.2f);
+    public float DetailAlbedoScale { get; init; } = 1f;
+    public float DetailNormalScale { get; init; } = 1f;
+    public float HeightScale { get; init; }
+    public float ParallaxScale { get; init; }
+    public float ClearCoat { get; init; }
+    public float ClearCoatRoughness { get; init; } = 0.15f;
+    public float Anisotropy { get; init; }
+    public float Transmission { get; init; }
+    public float Ior { get; init; } = 1.5f;
+    public float SubsurfaceMask { get; init; }
+    public System.Numerics.Vector3 SubsurfaceColor { get; init; } = System.Numerics.Vector3.One;
+    public MaterialInstanceOverrides? InstanceOverrides { get; init; }
     public string Name { get; init; } = string.Empty;
     public string HierarchyPath { get; init; } = string.Empty;
     public int Layer { get; init; }

@@ -27,7 +27,8 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         bool IsNormalMap,
         bool IsBaseMap,
         bool IsMaskMap,
-        string DiskPath = "");
+        string DiskPath = "",
+        NormalMapDescriptor? NormalDescriptor = null);
 
     private readonly record struct PendingTextureBatchItem(
         int TextureIndex,
@@ -333,6 +334,18 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
             {
                 AccumulateTextureSignal(derivedSignals, renderItem.EmissionTextureIndex, isVisible, isNeededNextFrame: false, distSq);
             }
+            if (renderItem.DetailAlbedoTextureIndex >= 0)
+            {
+                AccumulateTextureSignal(derivedSignals, renderItem.DetailAlbedoTextureIndex, isVisible, isNeededNextFrame: false, distSq);
+            }
+            if (renderItem.DetailNormalTextureIndex >= 0)
+            {
+                AccumulateTextureSignal(derivedSignals, renderItem.DetailNormalTextureIndex, isVisible, isNeededNextFrame: false, distSq);
+            }
+            if (renderItem.HeightTextureIndex >= 0)
+            {
+                AccumulateTextureSignal(derivedSignals, renderItem.HeightTextureIndex, isVisible, isNeededNextFrame: false, distSq);
+            }
             if (renderItem.HdrpLit is { } lit)
             {
                 foreach (var map in lit.Maps)
@@ -482,12 +495,21 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
             && pendingHighPrecisionBatch != null
             && RequiresHighPrecisionDecode(directTex!.m_TextureFormat);
 
-        if (_host.AssetsManager.LazyLoading && !bypassThumbnail)
+        bool isObjectSpaceNormal = texRef.IsNormalMap && texRef.NormalDescriptor?.Space == NormalMapSpace.ObjectSpace;
+        bool isTangentNormal = texRef.IsNormalMap && !isObjectSpaceNormal;
+        var effectiveFormat = directTex?.m_TextureFormat ?? texRef.NormalDescriptor?.SourceFormat;
+        bool isPixelHeuristicFormat = isTangentNormal && effectiveFormat is { } fmt
+            && (fmt is TextureFormat.DXT5 or TextureFormat.DXT5Crunched
+                || NormalMapReconstruction.IsAstcFormat(fmt));
+        bool canUseCachedThumbnail = !bypassThumbnail
+            && texRef.NormalDescriptor?.Encoding != NormalMapEncoding.Bc5SignedRg
+            && !(isPixelHeuristicFormat && !(texRef.NormalDescriptor?.IsEncodingVerifiedFromPixels ?? false));
+        if (_host.AssetsManager.LazyLoading && canUseCachedThumbnail)
         {
             try
             {
                 using var cachedThumb = _host.TryLoadCachedTexturePreviewThumbnailByAssetId(
-                    texRef.AssetUniqueId, _host.MaxCachedPreviewTextureDimension, texRef.IsNormalMap);
+                    texRef.AssetUniqueId, _host.MaxCachedPreviewTextureDimension, isTangentNormal);
                 var rgba = _host.ConvertPreviewImageToRgbaBytes(cachedThumb, out var tw, out var th, texRef.PreserveAlpha, preserveRawAlpha);
                 if (rgba != null)
                 {
@@ -512,8 +534,13 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
                     pendingHighPrecisionBatch.Add((texRef.TextureIndex, hpTex));
                     return true;
                 }
-                using var previewImg = _host.LoadTexturePreviewThumbnail(
-                    directTex, bypassThumbnail ? Math.Max(directTex.m_Width, directTex.m_Height) : _host.MaxCachedPreviewTextureDimension, texRef.IsNormalMap);
+
+                int maxDim = bypassThumbnail
+                    ? Math.Max(directTex.m_Width, directTex.m_Height)
+                    : _host.MaxCachedPreviewTextureDimension;
+                using var previewImg = texRef.IsNormalMap
+                    ? DecodeUnpackedNormalThumbnail(directTex, maxDim, texRef.NormalDescriptor)
+                    : _host.LoadTexturePreviewThumbnail(directTex, maxDim, isNormalMap: false);
                 var rgba = _host.ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, texRef.PreserveAlpha, preserveRawAlpha);
                 if (rgba != null)
                 {
@@ -570,7 +597,8 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         bool hasDisk = !string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath);
         var request = new ColdTextureRequest(
             texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha, texRef.IsNormalMap, isBaseMap, isMaskMap,
-            hasDisk ? diskPath! : string.Empty);
+            hasDisk ? diskPath! : string.Empty,
+            texRef.NormalDescriptor);
         if (hasDisk)
         {
             if (!coldMissesByDiskPath.TryGetValue(diskPath!, out var list))
@@ -1021,7 +1049,9 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
             maxDimension = Math.Max(maxDimension, Math.Max(tex.m_Width, tex.m_Height));
         }
 
-        using var previewImg = _host.LoadTexturePreviewThumbnail(tex, maxDimension, item.IsNormalMap);
+        using var previewImg = item.IsNormalMap
+            ? DecodeUnpackedNormalThumbnail(tex, maxDimension, item.NormalDescriptor)
+            : _host.LoadTexturePreviewThumbnail(tex, maxDimension, isNormalMap: false);
         var rgba = _host.ConvertPreviewImageToRgbaBytes(
             previewImg, out var tw, out var th, item.PreserveAlpha,
             preserveRawAlpha: item.PreserveAlpha || item.IsBaseMap || item.IsMaskMap);
@@ -1036,5 +1066,75 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
             : Scene3DRepresentationKind.FullQuality;
         pendingBatch.Add(new PendingTextureBatchItem(item.TexIndex, rgba, tw, th, item.PreserveAlpha, kind, isFullResUpgradePass));
         return true;
+    }
+
+    private TexturePreviewImageResult? DecodeUnpackedNormalThumbnail(
+        Texture2D tex,
+        int maxDimension,
+        NormalMapDescriptor? descriptor)
+    {
+        if (descriptor?.Space == NormalMapSpace.ObjectSpace)
+        {
+            var objectSpaceRaw = tex.ConvertToImage(flip: true, unpackNormalMap: false);
+            return objectSpaceRaw != null ? ResizeNormalThumbnail(objectSpaceRaw, maxDimension) : null;
+        }
+
+        if (descriptor == null)
+        {
+            return _host.LoadTexturePreviewThumbnail(tex, maxDimension, isNormalMap: true);
+        }
+
+        bool isPixelHeuristicFormat = tex.m_TextureFormat is TextureFormat.DXT5 or TextureFormat.DXT5Crunched
+            || NormalMapReconstruction.IsAstcFormat(tex.m_TextureFormat);
+        bool canCacheViaHost = maxDimension <= _host.MaxCachedPreviewTextureDimension
+            && descriptor.Encoding != NormalMapEncoding.Bc5SignedRg
+            && !(isPixelHeuristicFormat && !descriptor.IsEncodingVerifiedFromPixels);
+        if (canCacheViaHost)
+        {
+            return _host.LoadTexturePreviewThumbnail(tex, maxDimension, isNormalMap: true);
+        }
+
+        var raw = tex.ConvertToImage(flip: true, unpackNormalMap: false);
+        if (raw == null)
+        {
+            return null;
+        }
+
+        var effectiveDescriptor = descriptor with
+        {
+            Scale = 1f,
+            VerticalOrientation = NormalMapVerticalOrientation.OpenGLPositiveY,
+            SourceFormat = tex.m_TextureFormat
+        };
+        Texture2DConverter.UnpackNormalMapBgra32(raw.GetPixelSpan(), effectiveDescriptor, forceUnpack: true);
+
+        return ResizeNormalThumbnail(raw, maxDimension);
+    }
+
+    private static TexturePreviewImageResult ResizeNormalThumbnail(SkiaSharp.SKBitmap raw, int maxDimension)
+    {
+        int sourceWidth = raw.Width;
+        int sourceHeight = raw.Height;
+        bool downscaled = false;
+        if (maxDimension > 0)
+        {
+            int maxSide = Math.Max(raw.Width, raw.Height);
+            if (maxSide > maxDimension)
+            {
+                float scale = maxDimension / (float)maxSide;
+                int width = Math.Max(1, (int)Math.Round(raw.Width * scale));
+                int height = Math.Max(1, (int)Math.Round(raw.Height * scale));
+                var resizedInfo = new SkiaSharp.SKImageInfo(width, height, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Unpremul);
+                var resized = raw.Resize(resizedInfo, new SkiaSharp.SKSamplingOptions(SkiaSharp.SKFilterMode.Linear, SkiaSharp.SKMipmapMode.Linear));
+                if (resized != null)
+                {
+                    raw.Dispose();
+                    raw = resized;
+                    downscaled = true;
+                }
+            }
+        }
+
+        return new TexturePreviewImageResult(raw, fromCache: false, downscaled: downscaled, sourceWidth: sourceWidth, sourceHeight: sourceHeight);
     }
 }

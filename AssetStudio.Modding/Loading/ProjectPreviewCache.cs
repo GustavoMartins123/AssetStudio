@@ -974,7 +974,7 @@ namespace AssetStudio.Modding
                 {
                     CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Thumbnail, projectKey);
                     long startTicks = Stopwatch.GetTimestamp();
-                    var decoded = texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: forceNormalMapUnpack);
+                    var decoded = DecodeTexturePreviewBitmap(texture, forceNormalMapUnpack);
                     double rebuildMs = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
                     CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Thumbnail, projectKey, rebuildMs);
                     if (decoded == null)
@@ -1025,7 +1025,7 @@ namespace AssetStudio.Modding
 
             CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Thumbnail, projectKey);
             long directStartTicks = Stopwatch.GetTimestamp();
-            var image = texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: forceNormalMapUnpack);
+            var image = DecodeTexturePreviewBitmap(texture, forceNormalMapUnpack);
             CacheCoordinatorRegistry.Default.RecordRebuild(
                 CacheCategory.Thumbnail,
                 projectKey,
@@ -1037,6 +1037,37 @@ namespace AssetStudio.Modding
 
             var downscaled = limitPreviewImage != null && limitPreviewImage(ref image, maxDimension);
             return new TexturePreviewImageResult(image, fromCache: false, downscaled, sourceWidth, sourceHeight);
+        }
+
+        private static bool IsUnambiguousRgNormalFormat(TextureFormat format)
+            => format is TextureFormat.BC5 or TextureFormat.EAC_RG or TextureFormat.EAC_RG_SIGNED;
+
+        private static bool IsPixelHeuristicNormalFormat(TextureFormat format)
+            => format is TextureFormat.DXT5 or TextureFormat.DXT5Crunched
+                || NormalMapReconstruction.IsAstcFormat(format);
+
+        private static SkiaSharp.SKBitmap? DecodeTexturePreviewBitmap(Texture2D texture, bool forceNormalMapUnpack)
+        {
+            if (forceNormalMapUnpack && IsPixelHeuristicNormalFormat(texture.m_TextureFormat))
+            {
+                var bitmap = texture.ConvertToImage(flip: true, unpackNormalMap: false);
+                if (bitmap != null)
+                {
+                    Texture2DConverter.UnpackNormalMapBgra32(
+                        bitmap.GetPixelSpan(),
+                        texture.m_TextureFormat,
+                        isNormalMap: true,
+                        forceUnpack: false);
+                }
+
+                return bitmap;
+            }
+
+            bool effectiveForceUnpack = forceNormalMapUnpack && IsUnambiguousRgNormalFormat(texture.m_TextureFormat);
+            return texture.ConvertToImage(
+                flip: true,
+                unpackNormalMap: true,
+                forceNormalMapUnpack: effectiveForceUnpack);
         }
 
         internal static string BuildMeshPreviewCacheParameters(Mesh mesh, float densityPercent)

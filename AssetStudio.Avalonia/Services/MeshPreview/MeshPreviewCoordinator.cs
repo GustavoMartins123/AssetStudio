@@ -762,7 +762,7 @@ internal sealed class MeshPreviewCoordinator : IMeshPreviewServices, IDisposable
                 return;
             }
 
-            var secondaryMaps = DecodeSecondaryPbrMapsForSurfaces(allResolvedSurfaces, expectedPreviewId, out var cancelled);
+            var secondaryMaps = DecodeSecondaryPbrMapsForSurfaces(allResolvedSurfaces, expectedPreviewId, out var extendedMaps, out var cancelled);
             if (cancelled || expectedPreviewId != Host.TexturePreviewIdCounter)
             {
                 return;
@@ -799,6 +799,9 @@ internal sealed class MeshPreviewCoordinator : IMeshPreviewServices, IDisposable
                         expectedPrimaryMesh,
                         allResolvedSurfaces,
                         secondaryMaps.Count > 0 ? secondaryMaps : null);
+                    Host.ApplySkinnedMeshExtendedMaps(
+                        expectedPrimaryMesh,
+                        extendedMaps.Count > 0 ? extendedMaps : null);
                 }
 
                 if (allResolvedSurfaces.Count > 0 && (hasAnyTexture || hasAnyNamedMaterial))
@@ -1060,13 +1063,20 @@ internal sealed class MeshPreviewCoordinator : IMeshPreviewServices, IDisposable
         DecodeSecondaryPbrMapsForSurfaces(
             List<AssetStudio.Models.Scene3DResolvedSurface> allResolvedSurfaces,
             long expectedPreviewId,
+            out List<(int SlotIndex, byte[]? DetailAlbedoRgba, int DetailAlbedoW, int DetailAlbedoH, byte[]? DetailNormalRgba, int DetailNormalW, int DetailNormalH, byte[]? HeightRgba, int HeightW, int HeightH)> extendedMaps,
             out bool cancelled)
     {
         cancelled = false;
         var secondaryMaps = new List<(int SlotIndex, byte[]? NormalRgba, int NormalW, int NormalH, byte[]? MaskRgba, int MaskW, int MaskH, byte[]? EmissionRgba, int EmissionW, int EmissionH)>();
+        extendedMaps = new List<(int SlotIndex, byte[]? DetailAlbedoRgba, int DetailAlbedoW, int DetailAlbedoH, byte[]? DetailNormalRgba, int DetailNormalW, int DetailNormalH, byte[]? HeightRgba, int HeightW, int HeightH)>();
         var secondaryRgbaCache = new Dictionary<string, (byte[]? Rgba, int W, int H)>(StringComparer.Ordinal);
 
-        (byte[]? Rgba, int W, int H) DecodeSecondaryMap(string? assetId, Texture2D? directTex, bool preserveAlpha)
+        (byte[]? Rgba, int W, int H) DecodeSecondaryMap(
+            string? assetId,
+            Texture2D? directTex,
+            bool preserveAlpha,
+            bool isNormalMap = false,
+            NormalMapDescriptor? normalDescriptor = null)
         {
             if (string.IsNullOrWhiteSpace(assetId) && directTex == null)
             {
@@ -1074,8 +1084,8 @@ internal sealed class MeshPreviewCoordinator : IMeshPreviewServices, IDisposable
             }
 
             string key = !string.IsNullOrWhiteSpace(assetId)
-                ? $"{assetId}:{(preserveAlpha ? 1 : 0)}"
-                : $"direct:{MeshPreviewGeometryHelpers.GetPreviewObjectKey(directTex)}:{(preserveAlpha ? 1 : 0)}";
+                ? $"{assetId}:{(preserveAlpha ? 1 : 0)}:{(isNormalMap ? 1 : 0)}:{normalDescriptor?.Encoding ?? 0}:{(int)(normalDescriptor?.Space ?? 0)}"
+                : $"direct:{MeshPreviewGeometryHelpers.GetPreviewObjectKey(directTex)}:{(preserveAlpha ? 1 : 0)}:{(isNormalMap ? 1 : 0)}:{normalDescriptor?.Encoding ?? 0}:{(int)(normalDescriptor?.Space ?? 0)}";
             if (secondaryRgbaCache.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -1096,11 +1106,90 @@ internal sealed class MeshPreviewCoordinator : IMeshPreviewServices, IDisposable
 
                 if (texObj != null)
                 {
-                    using var previewImg = Materials.LoadTexturePreviewThumbnail(texObj, Math.Min(Host.MaxCachedPreviewTextureDimension, 512));
-                    var rgba = MeshPreviewMaterialResolver.ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, preserveAlpha);
-                    if (rgba != null && tw > 0 && th > 0)
+                    int maxDim = Host.MaxCachedPreviewTextureDimension > 0
+                        ? Host.MaxCachedPreviewTextureDimension
+                        : Math.Max(1, Math.Max(texObj.m_Width, texObj.m_Height));
+
+                    static bool IsUnambiguousRgNormalFormat(TextureFormat format)
+                        => format is TextureFormat.BC5 or TextureFormat.EAC_RG or TextureFormat.EAC_RG_SIGNED;
+
+                    static (byte[]? Rgba, int W, int H) ResizeAndConvertBitmap(SkiaSharp.SKBitmap rawImg, int targetMaxDim, bool keepAlpha)
                     {
-                        decoded = (rgba, tw, th);
+                        var targetImg = rawImg;
+                        bool ownedResize = false;
+                        int maxSide = Math.Max(rawImg.Width, rawImg.Height);
+                        if (maxSide > targetMaxDim)
+                        {
+                            float scale = targetMaxDim / (float)maxSide;
+                            int width = Math.Max(1, (int)Math.Round(rawImg.Width * scale));
+                            int height = Math.Max(1, (int)Math.Round(rawImg.Height * scale));
+                            var resizedInfo = new SkiaSharp.SKImageInfo(width, height, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Unpremul);
+                            var resized = rawImg.Resize(resizedInfo, new SkiaSharp.SKSamplingOptions(SkiaSharp.SKFilterMode.Linear, SkiaSharp.SKMipmapMode.Linear));
+                            if (resized != null)
+                            {
+                                targetImg = resized;
+                                ownedResize = true;
+                            }
+                        }
+
+                        var resultCopy = ownedResize ? targetImg : targetImg.Copy();
+                        if (resultCopy == null)
+                        {
+                            return (null, 0, 0);
+                        }
+
+                        using var wrapped = new TexturePreviewImageResult(
+                            resultCopy,
+                            fromCache: false,
+                            downscaled: ownedResize,
+                            sourceWidth: rawImg.Width,
+                            sourceHeight: rawImg.Height);
+                        var rgba = MeshPreviewMaterialResolver.ConvertPreviewImageToRgbaBytes(wrapped, out var tw, out var th, keepAlpha);
+                        return rgba != null && tw > 0 && th > 0 ? (rgba, tw, th) : (null, 0, 0);
+                    }
+
+                    if (isNormalMap && normalDescriptor != null)
+                    {
+                        using var rawImg = texObj.ConvertToImage(flip: true, unpackNormalMap: false);
+                        if (rawImg != null)
+                        {
+                            if (normalDescriptor.Space != NormalMapSpace.ObjectSpace)
+                            {
+                                var effectiveDescriptor = normalDescriptor with
+                                {
+                                    Scale = 1f,
+                                    VerticalOrientation = NormalMapVerticalOrientation.OpenGLPositiveY,
+                                    SourceFormat = texObj.m_TextureFormat
+                                };
+                                Texture2DConverter.UnpackNormalMapBgra32(rawImg.GetPixelSpan(), effectiveDescriptor, forceUnpack: true);
+                            }
+                            decoded = ResizeAndConvertBitmap(rawImg, maxDim, preserveAlpha);
+                        }
+                    }
+                    else if (isNormalMap && NormalMapReconstruction.IsAstcFormat(texObj.m_TextureFormat))
+                    {
+                        using var rawImg = texObj.ConvertToImage(flip: true, unpackNormalMap: false);
+                        if (rawImg != null)
+                        {
+                            Texture2DConverter.UnpackNormalMapBgra32(
+                                rawImg.GetPixelSpan(),
+                                texObj.m_TextureFormat,
+                                isNormalMap: true,
+                                forceUnpack: false);
+                            decoded = ResizeAndConvertBitmap(rawImg, maxDim, preserveAlpha);
+                        }
+                    }
+                    else
+                    {
+                        using var previewImg = Materials.LoadTexturePreviewThumbnail(
+                            texObj,
+                            maxDim,
+                            forceNormalMapUnpack: isNormalMap && IsUnambiguousRgNormalFormat(texObj.m_TextureFormat));
+                        var rgba = MeshPreviewMaterialResolver.ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, preserveAlpha);
+                        if (rgba != null && tw > 0 && th > 0)
+                        {
+                            decoded = (rgba, tw, th);
+                        }
                     }
                 }
             }
@@ -1121,7 +1210,12 @@ internal sealed class MeshPreviewCoordinator : IMeshPreviewServices, IDisposable
             }
 
             var surf = allResolvedSurfaces[slotIdx];
-            var normal = DecodeSecondaryMap(surf.NormalTextureAssetId, surf.DirectNormalTexture, preserveAlpha: true);
+            var normal = DecodeSecondaryMap(
+                surf.NormalTextureAssetId,
+                surf.DirectNormalTexture,
+                preserveAlpha: true,
+                isNormalMap: true,
+                normalDescriptor: surf.NormalMapDescriptor);
             var mask = DecodeSecondaryMap(surf.MaskTextureAssetId, surf.DirectMaskTexture, preserveAlpha: true);
             var emission = DecodeSecondaryMap(surf.EmissionTextureAssetId, surf.DirectEmissionTexture, preserveAlpha: false);
             if (normal.Rgba != null || mask.Rgba != null || emission.Rgba != null)
@@ -1131,6 +1225,23 @@ internal sealed class MeshPreviewCoordinator : IMeshPreviewServices, IDisposable
                     normal.Rgba, normal.W, normal.H,
                     mask.Rgba, mask.W, mask.H,
                     emission.Rgba, emission.W, emission.H));
+            }
+
+            var detailAlbedo = DecodeSecondaryMap(surf.DetailAlbedoTextureAssetId, surf.DirectDetailAlbedoTexture, preserveAlpha: false);
+            var detailNormal = DecodeSecondaryMap(
+                surf.DetailNormalTextureAssetId,
+                surf.DirectDetailNormalTexture,
+                preserveAlpha: true,
+                isNormalMap: true,
+                normalDescriptor: surf.DetailNormalMapDescriptor);
+            var height = DecodeSecondaryMap(surf.HeightTextureAssetId, surf.DirectHeightTexture, preserveAlpha: false);
+            if (detailAlbedo.Rgba != null || detailNormal.Rgba != null || height.Rgba != null)
+            {
+                extendedMaps.Add((
+                    slotIdx,
+                    detailAlbedo.Rgba, detailAlbedo.W, detailAlbedo.H,
+                    detailNormal.Rgba, detailNormal.W, detailNormal.H,
+                    height.Rgba, height.W, height.H));
             }
         }
 
