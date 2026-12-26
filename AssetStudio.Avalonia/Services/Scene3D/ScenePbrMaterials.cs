@@ -640,6 +640,50 @@ internal static class ScenePbrMaterials
 
         bool hasTransparentQueue = (props.TryGetValue("RenderQueue", out float authoredQueue) && float.IsFinite(authoredQueue) && authoredQueue >= 2900f)
             || reconstructedRenderQueue >= 2900;
+        bool isUrpParticle = !string.IsNullOrWhiteSpace(shaderName)
+            && shaderName.Contains("/Particles/", StringComparison.OrdinalIgnoreCase)
+            && (shaderName.StartsWith("Universal Render Pipeline/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Lightweight Render Pipeline/", StringComparison.OrdinalIgnoreCase));
+        if (!explicitOpaqueOrCutoutMode && !props.ContainsKey("_Mode") && props.TryGetValue("_Surface", out float urpSurface))
+        {
+            if (urpSurface >= 0.5f)
+            {
+                alphaMode = 2;
+                int urpBlend = props.TryGetValue("_Blend", out float rawUrpBlend) ? (int)MathF.Round(rawUrpBlend) : 0;
+                bool preserveSpecular = props.TryGetValue("_BlendModePreserveSpecular", out float rawPreserve) && rawPreserve >= 0.5f;
+                switch (urpBlend)
+                {
+                    case 1:
+                        srcBlend ??= ShaderPreviewBlend.One;
+                        dstBlend ??= ShaderPreviewBlend.OneMinusSrcAlpha;
+                        isPremultiplied = true;
+                        break;
+                    case 2:
+                        srcBlend ??= ShaderPreviewBlend.SrcAlpha;
+                        dstBlend ??= ShaderPreviewBlend.One;
+                        isAdditive = blendOp is null or ShaderPreviewBlendOp.Add;
+                        break;
+                    case 3:
+                        srcBlend ??= ShaderPreviewBlend.DstColor;
+                        dstBlend ??= ShaderPreviewBlend.Zero;
+                        isMultiply = true;
+                        break;
+                    default:
+                        srcBlend ??= preserveSpecular ? ShaderPreviewBlend.One : ShaderPreviewBlend.SrcAlpha;
+                        dstBlend ??= ShaderPreviewBlend.OneMinusSrcAlpha;
+                        isPremultiplied = preserveSpecular;
+                        break;
+                }
+                zWrite ??= false;
+            }
+            else if (isUrpParticle && props.TryGetValue("_DistortionEnabled", out float rawDist) && rawDist >= 0.5f)
+            {
+                alphaMode = 2;
+                srcBlend ??= ShaderPreviewBlend.SrcAlpha;
+                dstBlend ??= ShaderPreviewBlend.OneMinusSrcAlpha;
+                zWrite ??= false;
+            }
+        }
         bool hasTransparentShaderName = !string.IsNullOrWhiteSpace(shaderName)
             && (shaderName.Contains("Transparent", StringComparison.OrdinalIgnoreCase)
                 || shaderName.Contains("Particles/", StringComparison.OrdinalIgnoreCase)

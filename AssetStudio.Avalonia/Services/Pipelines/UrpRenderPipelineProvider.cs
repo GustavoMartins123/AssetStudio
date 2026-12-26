@@ -24,7 +24,8 @@ internal readonly record struct ForwardPlusClusterCamera(
     bool FlipScreenY = true,
     int TileCountX = 16,
     int TileCountY = 9,
-    int MaxZBins = 64);
+    int MaxZBins = 64,
+    float ViewportAspect = 16f / 9f);
 
 internal readonly record struct ForwardPlusProbeBounds(
     NumericsVector3 MinLH,
@@ -233,8 +234,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         bool hasForward = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsForwardPass(p.LightMode));
         if (hasForward)
         {
-            // Prefer UniversalForward / UniversalForwardOnly / LightweightForward; avoid double-drawing
-            // UniversalForward + SRPDefaultUnlit unless the SRPDefaultUnlit pass is an explicit additive/outline pass.
+            // Render UniversalForward / UniversalForwardOnly / LightweightForward alongside explicit secondary SRPDefaultUnlit passes.
             return IsForwardPass(pass.LightMode)
                 || (IsMode(pass, "SRPDefaultUnlit") && IsExplicitSecondaryPass(pass));
         }
@@ -244,7 +244,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "SRPDefaultUnlit") && !IsExplicitSecondaryPass(p));
         if (hasGBuffer && !hasPrimarySrpUnlit)
         {
-            // Deferred-only shader (no UniversalForward): select UniversalGBuffer plus any explicit outline/additive pass.
+            // Deferred-only shader (no UniversalForward): select UniversalGBuffer plus explicit secondary SRPDefaultUnlit passes.
             return IsMode(pass, "UniversalGBuffer")
                 || (IsMode(pass, "SRPDefaultUnlit") && IsExplicitSecondaryPass(pass));
         }
@@ -477,13 +477,16 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         bool preferOctahedralNormals = true,
         bool hasMainLightShadows = false,
         bool softShadows = false,
-        bool hasLightmaps = false)
+        bool hasLightmaps = false,
+        bool isLwrp = false)
     {
         var declared = reader.GetDeclaredKeywords(pass);
         var keywords = new HashSet<string>(baseKeywords, StringComparer.Ordinal);
         var allowed = new HashSet<string>(StringComparer.Ordinal);
+        bool effectiveLwrp = isLwrp || (settings is { } s && LwrpPipelineRules.IsLwrpGeneration(s.UrpGeneration));
+        bool useOct = !effectiveLwrp && (preferOctahedralNormals || (settings?.AccurateGbufferNormals == true));
 
-        if (preferOctahedralNormals && declared.Contains("_GBUFFER_NORMALS_OCT"))
+        if (useOct && declared.Contains("_GBUFFER_NORMALS_OCT"))
         {
             keywords.Add("_GBUFFER_NORMALS_OCT");
             allowed.Add("_GBUFFER_NORMALS_OCT");
@@ -497,22 +500,42 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         keywords.Remove("_MAIN_LIGHT_SHADOWS_CASCADE");
         keywords.Remove("_MAIN_LIGHT_SHADOWS_SCREEN");
         keywords.Remove("_SHADOWS_SOFT");
+        keywords.Remove("_SHADOWS_SOFT_HIGH");
+        keywords.Remove("_SHADOWS_SOFT_MEDIUM");
+        keywords.Remove("_SHADOWS_SOFT_LOW");
         if (hasMainLightShadows)
         {
-            if (declared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
+            if (!effectiveLwrp && settings is { ScreenSpaceShadowsEnabled: true } && declared.Contains("_MAIN_LIGHT_SHADOWS_SCREEN"))
             {
-                keywords.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
-                allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                keywords.Add("_MAIN_LIGHT_SHADOWS_SCREEN");
+                allowed.Add("_MAIN_LIGHT_SHADOWS_SCREEN");
             }
             else if (declared.Contains("_MAIN_LIGHT_SHADOWS"))
             {
                 keywords.Add("_MAIN_LIGHT_SHADOWS");
                 allowed.Add("_MAIN_LIGHT_SHADOWS");
             }
-            if (softShadows && declared.Contains("_SHADOWS_SOFT"))
+            else if (declared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
             {
-                keywords.Add("_SHADOWS_SOFT");
-                allowed.Add("_SHADOWS_SOFT");
+                keywords.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+            }
+            if (softShadows)
+            {
+                string[] softOrder = ["_SHADOWS_SOFT_HIGH", "_SHADOWS_SOFT", "_SHADOWS_SOFT_MEDIUM", "_SHADOWS_SOFT_LOW"];
+                bool picked = false;
+                foreach (string softKw in softOrder)
+                {
+                    if (declared.Contains(softKw))
+                    {
+                        allowed.Add(softKw);
+                        if (!picked)
+                        {
+                            keywords.Add(softKw);
+                            picked = true;
+                        }
+                    }
+                }
             }
         }
 
@@ -533,7 +556,9 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         keywords.Remove("_DBUFFER_MRT2");
         keywords.Remove("_DBUFFER_MRT3");
         keywords.Remove("_DECAL_LAYERS");
-        if (settings is { DecalTechnique: 1 } decalSettings)
+        keywords.Remove("_WRITE_RENDERING_LAYERS");
+        keywords.Remove("_LIGHT_LAYERS");
+        if (!effectiveLwrp && settings is { DecalTechnique: 1 } decalSettings)
         {
             string mrtKw = decalSettings.DBufferSurfaceData switch
             {
@@ -550,6 +575,19 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             {
                 keywords.Add("_DECAL_LAYERS");
                 allowed.Add("_DECAL_LAYERS");
+            }
+        }
+        if (!effectiveLwrp && settings is { } layerSettings)
+        {
+            if (layerSettings.LightLayers && declared.Contains("_LIGHT_LAYERS"))
+            {
+                keywords.Add("_LIGHT_LAYERS");
+                allowed.Add("_LIGHT_LAYERS");
+            }
+            if ((layerSettings.DecalLayers || layerSettings.LightLayers) && declared.Contains("_WRITE_RENDERING_LAYERS"))
+            {
+                keywords.Add("_WRITE_RENDERING_LAYERS");
+                allowed.Add("_WRITE_RENDERING_LAYERS");
             }
         }
 
@@ -591,9 +629,36 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         Material? material = null)
     {
         bool screenSpace = settings is { DecalTechnique: 2 };
+        bool deferred = settings is { IsDeferred: true, DecalTechnique: not 1 and not 2 };
         string[] order = screenSpace
-            ? ["DecalScreenSpaceProjector", "UniversalDecalScreenSpaceProjector", "DecalProjectorForwardEmissive", "DBufferProjector", "UniversalDecalDBufferProjector"]
-            : ["DBufferProjector", "UniversalDecalDBufferProjector", "DecalProjectorForwardEmissive", "DecalScreenSpaceProjector", "UniversalDecalScreenSpaceProjector"];
+            ? [
+                "DecalScreenSpaceProjector", "UniversalDecalScreenSpaceProjector",
+                "DecalScreenSpaceMesh", "UniversalDecalScreenSpaceMesh",
+                "DecalProjectorForwardEmissive", "DecalMeshForwardEmissive",
+                "DBufferProjector", "UniversalDecalDBufferProjector",
+                "DBufferMesh", "UniversalDecalDBufferMesh",
+                "DecalGBufferProjector", "UniversalDecalGBufferProjector",
+                "DecalGBufferMesh", "UniversalDecalGBufferMesh"
+            ]
+            : deferred
+                ? [
+                    "DecalGBufferProjector", "UniversalDecalGBufferProjector",
+                    "DecalGBufferMesh", "UniversalDecalGBufferMesh",
+                    "DBufferProjector", "UniversalDecalDBufferProjector",
+                    "DBufferMesh", "UniversalDecalDBufferMesh",
+                    "DecalProjectorForwardEmissive", "DecalMeshForwardEmissive",
+                    "DecalScreenSpaceProjector", "UniversalDecalScreenSpaceProjector",
+                    "DecalScreenSpaceMesh", "UniversalDecalScreenSpaceMesh"
+                ]
+                : [
+                    "DBufferProjector", "UniversalDecalDBufferProjector",
+                    "DBufferMesh", "UniversalDecalDBufferMesh",
+                    "DecalGBufferProjector", "UniversalDecalGBufferProjector",
+                    "DecalGBufferMesh", "UniversalDecalGBufferMesh",
+                    "DecalProjectorForwardEmissive", "DecalMeshForwardEmissive",
+                    "DecalScreenSpaceProjector", "UniversalDecalScreenSpaceProjector",
+                    "DecalScreenSpaceMesh", "UniversalDecalScreenSpaceMesh"
+                ];
 
         foreach (string mode in order)
         {
@@ -617,7 +682,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         {
             if (pass.Type == PassType.Normal
                 && pass.HasGraphicsProgram
-                && IsMode(pass, "DecalProjectorForwardEmissive")
+                && (IsMode(pass, "DecalProjectorForwardEmissive") || IsMode(pass, "DecalMeshForwardEmissive"))
                 && !IsPassDisabledByMaterial(material, pass))
             {
                 return pass;
@@ -635,6 +700,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         var declared = reader.GetDeclaredKeywords(pass);
         var keywords = new HashSet<string>(baseKeywords, StringComparer.Ordinal);
         var allowed = new HashSet<string>(StringComparer.Ordinal);
+        bool isLwrp = settings is { } s && LwrpPipelineRules.IsLwrpGeneration(s.UrpGeneration);
 
         keywords.Remove("_DBUFFER_MRT1");
         keywords.Remove("_DBUFFER_MRT2");
@@ -643,8 +709,10 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         keywords.Remove("_DECAL_NORMAL_BLEND_MEDIUM");
         keywords.Remove("_DECAL_NORMAL_BLEND_HIGH");
         keywords.Remove("_DECAL_LAYERS");
+        keywords.Remove("_WRITE_RENDERING_LAYERS");
 
-        if (IsMode(pass, "DBufferProjector") || IsMode(pass, "UniversalDecalDBufferProjector"))
+        if (!isLwrp && (IsMode(pass, "DBufferProjector") || IsMode(pass, "UniversalDecalDBufferProjector")
+            || IsMode(pass, "DBufferMesh") || IsMode(pass, "UniversalDecalDBufferMesh")))
         {
             string mrtKw = (settings?.DBufferSurfaceData ?? 0) switch
             {
@@ -658,7 +726,10 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 allowed.Add(mrtKw);
             }
         }
-        else if (IsMode(pass, "DecalScreenSpaceProjector") || IsMode(pass, "UniversalDecalScreenSpaceProjector"))
+        else if (!isLwrp && (IsMode(pass, "DecalScreenSpaceProjector") || IsMode(pass, "UniversalDecalScreenSpaceProjector")
+            || IsMode(pass, "DecalScreenSpaceMesh") || IsMode(pass, "UniversalDecalScreenSpaceMesh")
+            || IsMode(pass, "DecalGBufferProjector") || IsMode(pass, "UniversalDecalGBufferProjector")
+            || IsMode(pass, "DecalGBufferMesh") || IsMode(pass, "UniversalDecalGBufferMesh")))
         {
             string normalBlendKw = (settings?.DecalNormalBlend ?? 0) switch
             {
@@ -671,7 +742,6 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 keywords.Add(normalBlendKw);
                 allowed.Add(normalBlendKw);
             }
-            // Also allow alternative normal blend variants if exact one was stripped by the build.
             foreach (string alt in new[] { "_DECAL_NORMAL_BLEND_LOW", "_DECAL_NORMAL_BLEND_MEDIUM", "_DECAL_NORMAL_BLEND_HIGH" })
             {
                 if (declared.Contains(alt))
@@ -679,10 +749,15 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             }
         }
 
-        if (settings is { DecalLayers: true } && declared.Contains("_DECAL_LAYERS"))
+        if (!isLwrp && settings is { DecalLayers: true } && declared.Contains("_DECAL_LAYERS"))
         {
             keywords.Add("_DECAL_LAYERS");
             allowed.Add("_DECAL_LAYERS");
+        }
+        if (!isLwrp && settings is { } ls && (ls.DecalLayers || ls.LightLayers) && declared.Contains("_WRITE_RENDERING_LAYERS"))
+        {
+            keywords.Add("_WRITE_RENDERING_LAYERS");
+            allowed.Add("_WRITE_RENDERING_LAYERS");
         }
 
         return (keywords, allowed);
@@ -823,6 +898,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         // URP Lit/Unlit/Shader Graph common base defaults when properties are omitted.
         values.TryAdd("_BaseColor", NumericsVector4.One);
         values.TryAdd("_Color", NumericsVector4.One);
+        values.TryAdd("_SpecColor", new NumericsVector4(0.2f, 0.2f, 0.2f, 1f));
         values.TryAdd("_Cutoff", new NumericsVector4(0.5f, 0, 0, 0));
         values.TryAdd("_Smoothness", new NumericsVector4(0.5f, 0, 0, 0));
         values.TryAdd("_Metallic", NumericsVector4.Zero);
@@ -876,6 +952,19 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         enabledKeywords.Remove("DYNAMICLIGHTMAP_ON");
         enabledKeywords.Remove("DIRLIGHTMAP_COMBINED");
 
+        if (LwrpPipelineRules.IsLwrpSubShader(subShader, reader.Name))
+        {
+            enabledKeywords.Remove("_FORWARD_PLUS");
+            enabledKeywords.Remove("_CLUSTER_LIGHT_LOOP");
+            enabledKeywords.Remove("_DBUFFER_MRT1");
+            enabledKeywords.Remove("_DBUFFER_MRT2");
+            enabledKeywords.Remove("_DBUFFER_MRT3");
+            enabledKeywords.Remove("_DECAL_LAYERS");
+            enabledKeywords.Remove("_WRITE_RENDERING_LAYERS");
+            enabledKeywords.Remove("_GBUFFER_NORMALS_OCT");
+            enabledKeywords.Remove("_LIGHT_LAYERS");
+        }
+
         enabledKeywords.Add("_MAIN_LIGHT_SHADOWS_OFF");
         enabledKeywords.Add("SHADOWS_OFF");
         enabledKeywords.Add("LIGHTMAP_OFF");
@@ -900,7 +989,10 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         {
             enabledKeywords.Add("_ALPHATEST_ON");
         }
-        if (values.TryGetValue("_WorkflowMode", out var workflow) && workflow.X < 0.5f)
+        bool isSimpleLit = reader.Name.EndsWith("/Simple Lit", StringComparison.OrdinalIgnoreCase)
+            || reader.Name.Contains("/Particles/Simple Lit", StringComparison.OrdinalIgnoreCase);
+        bool isSpecularWorkflow = isSimpleLit || (values.TryGetValue("_WorkflowMode", out var workflow) && workflow.X < 0.5f);
+        if (values.TryGetValue("_WorkflowMode", out var wfVal) && wfVal.X < 0.5f)
         {
             enabledKeywords.Add("_SPECULAR_SETUP");
         }
@@ -912,9 +1004,53 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         {
             enabledKeywords.Add("_NORMALMAP");
         }
-        if (HasBoundTexture(textureSlots, "_MetallicGlossMap") || HasBoundTexture(textureSlots, "_SpecGlossMap"))
+        if (HasBoundTexture(textureSlots, "_ParallaxMap") && SubShaderDeclaresAnyKeyword(reader, subShader, "_PARALLAXMAP"))
+        {
+            enabledKeywords.Add("_PARALLAXMAP");
+        }
+        if (HasBoundTexture(textureSlots, "_OcclusionMap") && SubShaderDeclaresAnyKeyword(reader, subShader, "_OCCLUSIONMAP"))
+        {
+            enabledKeywords.Add("_OCCLUSIONMAP");
+        }
+        if (HasBoundTexture(textureSlots, "_DetailAlbedoMap") || HasBoundTexture(textureSlots, "_DetailNormalMap"))
+        {
+            if (SubShaderDeclaresAnyKeyword(reader, subShader, "_DETAIL_MULX2"))
+            {
+                enabledKeywords.Add("_DETAIL_MULX2");
+            }
+            else if (SubShaderDeclaresAnyKeyword(reader, subShader, "_DETAIL_SCALED"))
+            {
+                enabledKeywords.Add("_DETAIL_SCALED");
+            }
+        }
+        if (HasBoundTexture(textureSlots, "_ClearCoatMap") && SubShaderDeclaresAnyKeyword(reader, subShader, "_CLEARCOATMAP"))
+        {
+            enabledKeywords.Add("_CLEARCOATMAP");
+        }
+        else if (((values.TryGetValue("_ClearCoat", out var cc) && cc.X >= 0.5f)
+                || (values.TryGetValue("_ClearCoatMask", out var ccMask) && ccMask.X > 0.001f))
+            && SubShaderDeclaresAnyKeyword(reader, subShader, "_CLEARCOAT"))
+        {
+            enabledKeywords.Add("_CLEARCOAT");
+        }
+        if (HasBoundTexture(textureSlots, "_MetallicGlossMap"))
         {
             enabledKeywords.Add("_METALLICSPECGLOSSMAP");
+        }
+        if (HasBoundTexture(textureSlots, "_SpecGlossMap"))
+        {
+            if (isSpecularWorkflow && SubShaderDeclaresAnyKeyword(reader, subShader, "_SPECGLOSSMAP"))
+            {
+                enabledKeywords.Add("_SPECGLOSSMAP");
+            }
+            else if (isSimpleLit)
+            {
+                enabledKeywords.Add("_SPECGLOSSMAP");
+            }
+            else
+            {
+                enabledKeywords.Add("_METALLICSPECGLOSSMAP");
+            }
         }
         if (HasBoundTexture(textureSlots, "_EmissionMap") ||
             (values.TryGetValue("_EmissionColor", out var emission) &&
@@ -924,6 +1060,18 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         }
     }
 
+    private static bool SubShaderDeclaresAnyKeyword(ShaderPreviewReader reader, ShaderPreviewSubShader subShader, string keyword)
+    {
+        foreach (var pass in subShader.Passes)
+        {
+            if (pass.Type == PassType.Normal && pass.HasGraphicsProgram && reader.GetDeclaredKeywords(pass).Contains(keyword))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     internal static void InferStructuralSurfaceKeywords(
         ShaderPreviewReader reader,
         ShaderPreviewSubShader subShader,
@@ -931,6 +1079,15 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         HashSet<string> enabledKeywords,
         IReadOnlyDictionary<string, NumericsVector4> values) =>
         ShaderGraphRules.InferStructuralSurfaceKeywords(reader, subShader, material, enabledKeywords, values);
+
+    internal static void InferStructuralSurfaceKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        Material? material,
+        HashSet<string> enabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        Shader? shader) =>
+        ShaderGraphRules.InferStructuralSurfaceKeywords(reader, subShader, material, enabledKeywords, values, shader);
 
     public ShaderPreviewTexture? TryProvideDefaultTexture(
         string name,
@@ -1353,10 +1510,16 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 case "urp_ZBins":
                 case "URP_ZBins":
                 case "urp_Tiles":
+                    if (ctx.Draw.TryGetVector(name, arraySize, element, out value))
+                    {
+                        return true;
+                    }
+                    value = NumericsVector4.Zero;
+                    return true;
                 case "unity_CameraWorldClipPlanes":
                 case "_UrpDeferredParams":
-                value = NumericsVector4.Zero;
-                return true;
+                    value = NumericsVector4.Zero;
+                    return true;
             case "_CascadeShadowSplitSpheres0":
                 case "_CascadeShadowSplitSpheres1":
                 case "_CascadeShadowSplitSpheres2":
@@ -1502,6 +1665,12 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "urp_ZBins":
             case "URP_ZBins":
             case "urp_Tiles":
+                if (ctx.Draw.TryGetVector(name, arraySize, element, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
+                value = NumericsVector4.Zero;
+                return true;
             case "urp_ReflProbes_Count":
                 value = NumericsVector4.Zero;
                 return true;
@@ -2081,12 +2250,48 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 
         if (!string.IsNullOrEmpty(pass.RenderState) &&
             (pass.RenderState.Contains("Cull Front", StringComparison.OrdinalIgnoreCase) ||
-             pass.RenderState.Contains("Blend One One", StringComparison.OrdinalIgnoreCase) ||
-             pass.RenderState.Contains("Blend SrcAlpha One", StringComparison.OrdinalIgnoreCase)))
+             pass.RenderState.Contains("ZWrite Off", StringComparison.OrdinalIgnoreCase) ||
+             pass.RenderState.Contains("Stencil", StringComparison.OrdinalIgnoreCase) ||
+             HasNonOpaqueBlend(pass.RenderState)))
         {
             return true;
         }
 
+        return false;
+    }
+
+    private static bool HasNonOpaqueBlend(string renderState)
+    {
+        int searchStart = 0;
+        while (searchStart < renderState.Length)
+        {
+            int idx = renderState.IndexOf("Blend ", searchStart, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                break;
+            }
+            if (idx > 0 && char.IsLetterOrDigit(renderState[idx - 1]))
+            {
+                searchStart = idx + 6;
+                continue;
+            }
+
+            int end = renderState.IndexOfAny(['\r', '\n', ';'], idx);
+            string clause = (end >= 0 ? renderState.Substring(idx + 6, end - (idx + 6)) : renderState[(idx + 6)..]).Trim();
+            if (clause.Length > 0 && char.IsDigit(clause[0]))
+            {
+                int spaceAfterRt = clause.IndexOf(' ');
+                clause = spaceAfterRt >= 0 ? clause[(spaceAfterRt + 1)..].TrimStart() : string.Empty;
+            }
+            if (clause.Length > 0
+                && !clause.Equals("Off", StringComparison.OrdinalIgnoreCase)
+                && !clause.Equals("One Zero", StringComparison.OrdinalIgnoreCase)
+                && !clause.Equals("One Zero, One Zero", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            searchStart = idx + 6;
+        }
         return false;
     }
 
@@ -2191,6 +2396,21 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             clusterCamera: null,
             probeBounds: default);
 
+    internal static PackedUrpAdditionalLights PackForwardPlusData(
+        IReadOnlyList<Scene3DLightInfo>? lights,
+        bool linearColorSpace = true,
+        int reflectionProbeCount = 0,
+        int additionalLightStride = AdditionalLightBufferStride,
+        ForwardPlusClusterCamera? clusterCamera = null,
+        ReadOnlySpan<ForwardPlusProbeBounds> probeBounds = default,
+        float viewportAspect = 16f / 9f)
+    {
+        ForwardPlusClusterCamera? effectiveCamera = clusterCamera is { } cam
+            ? cam with { ViewportAspect = float.IsFinite(viewportAspect) && viewportAspect > 0.01f ? viewportAspect : cam.ViewportAspect }
+            : null;
+        return PackAdditionalLights(lights, linearColorSpace, reflectionProbeCount, additionalLightStride, effectiveCamera, probeBounds);
+    }
+
     internal static PackedUrpAdditionalLights PackAdditionalLights(
         IReadOnlyList<Scene3DLightInfo>? lights,
         bool linearColorSpace,
@@ -2240,7 +2460,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     SoftUniformDefaults.SrgbToLinear(rawRgb.Y),
                     SoftUniformDefaults.SrgbToLinear(rawRgb.Z))
                 : rawRgb;
-            float intensity = float.IsFinite(light.Intensity) ? Math.Clamp(light.Intensity, 0f, 64f) : 0f;
+            float intensity = float.IsFinite(light.Intensity) && light.Intensity > 0f ? light.Intensity : 0f;
             var color4 = new NumericsVector4(rgb * intensity, 0f);
 
             NumericsVector4 pos4;
@@ -2406,11 +2626,18 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         int entities = punctualCount + probeCount;
         int wordsPerZBin = 2 + words;
         int maxBinsForBuffer = Math.Max(1, (ForwardPlusZBinEntries * 4) / wordsPerZBin);
-        int zBinCount = Math.Clamp(cam.MaxZBins, 1, Math.Min(64, maxBinsForBuffer));
+        int zBinCount = Math.Clamp(cam.MaxZBins, 1, maxBinsForBuffer);
 
-        int tilesX = Math.Clamp(cam.TileCountX, 1, 32);
-        int tilesY = Math.Clamp(cam.TileCountY, 1, 32);
-        while (tilesX * tilesY * words > 4096 && (tilesX > 1 || tilesY > 1))
+        int tilesX = Math.Max(1, cam.TileCountX);
+        int tilesY = Math.Max(1, cam.TileCountY);
+        if (float.IsFinite(cam.ViewportAspect) && cam.ViewportAspect > 0.01f && cam.TileCountX == 16 && cam.TileCountY == 9)
+        {
+            int baseArea = tilesX * tilesY;
+            tilesX = Math.Max(1, (int)MathF.Round(MathF.Sqrt(baseArea * cam.ViewportAspect)));
+            tilesY = Math.Max(1, (int)MathF.Round(baseArea / (float)tilesX));
+        }
+        int maxTilesForBuffer = Math.Max(1, (ForwardPlusTileEntries * 4) / Math.Max(1, words));
+        while ((long)tilesX * tilesY > maxTilesForBuffer && (tilesX > 1 || tilesY > 1))
         {
             if (tilesX >= tilesY && tilesX > 1) tilesX = Math.Max(1, tilesX / 2);
             else tilesY = Math.Max(1, tilesY / 2);
@@ -2828,7 +3055,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         NumericsVector3 worldCenterLH,
         out NumericsVector4 lightData,
         out NumericsVector4 lightIndices0,
-        out NumericsVector4 lightIndices1)
+        out NumericsVector4 lightIndices1,
+        bool isClustered = false)
     {
         ArgumentNullException.ThrowIfNull(packed);
 
@@ -2893,7 +3121,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             }
         }
 
-        lightData = new NumericsVector4(0f, filled, 1f, 0f);
+        lightData = new NumericsVector4(0f, isClustered ? count : filled, 1f, 0f);
         lightIndices0 = new NumericsVector4(
             filled > 0 ? indices[0] : 0f,
             filled > 1 ? indices[1] : 0f,

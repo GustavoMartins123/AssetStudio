@@ -71,8 +71,6 @@ internal static class KeywordResolutionStage
                     AddIfDeclared(ctx.Reader, ctx.SubShader, "_TERRAIN_NORMAL_MAP", enabled);
                 }
                 if (layerGroup.HasMasks) enabled.Add("_MASKMAP");
-                if (layerGroup.LayerCount > 4) enabled.Remove("_TERRAIN_BLEND_HEIGHT");
-                enabled.Remove("_TERRAIN_INSTANCED_PERPIXEL_NORMAL");
             }
             // The uploaded patches already contain heightmap positions and normals.
             enabled.Remove("INSTANCING_ON");

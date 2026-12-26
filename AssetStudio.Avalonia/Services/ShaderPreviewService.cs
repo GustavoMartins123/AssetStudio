@@ -238,6 +238,7 @@ public sealed record Scene3DShaderPrepareOptions(
         }
 
         var urpSettings = environment.ResolveUrpSettingsForCamera(activeCamera);
+        isLwrp = isLwrp || LwrpPipelineRules.IsLwrpGeneration(urpSettings?.UrpGeneration ?? 0);
         string resolvedRendererName = environment.ResolveRendererNameForCamera(activeCamera);
         bool inferred2D = renderingPath == RenderPathKind.Renderer2D
             || string.Equals(resolvedRendererName, PlayerRenderPipelineSettings.Renderer2D, StringComparison.Ordinal);

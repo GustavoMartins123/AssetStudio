@@ -20,7 +20,10 @@ internal static class UrpPipelineRules
         "SRPDefaultUnlit",
         "Always",
         "UniversalForward",
-        "UniversalForwardOnly"
+        "UniversalForwardOnly",
+        "LightweightForward",
+        "UniversalGBuffer",
+        "Universal2D"
     ];
 
     internal static readonly FrozenSet<string> SevereUnsupportedUniversalKeywordSet = new[]
@@ -58,6 +61,41 @@ internal static class UrpPipelineRules
     internal static bool IsDisfavoredUniversalKeyword(string keyword) =>
         UnsupportedUniversalKeywordSet.Contains(keyword)
         || RenderPipelineKeywordMatcher.IsDisfavoredRuntimeKeyword(keyword);
+
+    internal static bool IsDisfavoredUniversalKeyword(
+        string keyword,
+        Scene3DUrpRendererSettings? urpSettings,
+        bool isLwrp)
+    {
+        if (!isLwrp && urpSettings is { } s)
+        {
+            if (s.DecalTechnique == 1 && keyword is "_DBUFFER_MRT1" or "_DBUFFER_MRT2" or "_DBUFFER_MRT3")
+            {
+                return false;
+            }
+            if (s.DecalLayers && keyword == "_DECAL_LAYERS")
+            {
+                return false;
+            }
+            if ((s.DecalLayers || s.LightLayers) && keyword == "_WRITE_RENDERING_LAYERS")
+            {
+                return false;
+            }
+            if (s.LightLayers && keyword == "_LIGHT_LAYERS")
+            {
+                return false;
+            }
+            if (s.IsDeferred && s.AccurateGbufferNormals && keyword == "_GBUFFER_NORMALS_OCT")
+            {
+                return false;
+            }
+            if (s.ScreenSpaceShadowsEnabled && keyword == "_MAIN_LIGHT_SHADOWS_SCREEN")
+            {
+                return false;
+            }
+        }
+        return IsDisfavoredUniversalKeyword(keyword);
+    }
 
     internal static bool IsCameraDepthInput(string name) =>
         name is CameraDepthTexture or "_DepthTexture" or "_CameraDepthAttachment";
@@ -133,28 +171,54 @@ internal static class UrpPipelineRules
         IReadOnlySet<string> passDeclared,
         bool enableShadows,
         HashSet<string> keywords,
-        HashSet<string> allowed)
+        HashSet<string> allowed) =>
+        ApplyScene3DShadowKeywords(passDeclared, enableShadows, keywords, allowed, urpSettings: null, isLwrp: false);
+
+    internal static void ApplyScene3DShadowKeywords(
+        IReadOnlySet<string> passDeclared,
+        bool enableShadows,
+        HashSet<string> keywords,
+        HashSet<string> allowed,
+        Scene3DUrpRendererSettings? urpSettings,
+        bool isLwrp)
     {
         if (enableShadows)
         {
             keywords.Remove("_MAIN_LIGHT_SHADOWS_OFF");
             keywords.Remove("SHADOWS_OFF");
-            if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS"))
+            if (!isLwrp && urpSettings is { ScreenSpaceShadowsEnabled: true } && passDeclared.Contains("_MAIN_LIGHT_SHADOWS_SCREEN"))
             {
-                keywords.Add("_MAIN_LIGHT_SHADOWS");
-                allowed.Add("_MAIN_LIGHT_SHADOWS");
+                keywords.Add("_MAIN_LIGHT_SHADOWS_SCREEN");
+                allowed.Add("_MAIN_LIGHT_SHADOWS_SCREEN");
+                if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS"))
+                {
+                    allowed.Add("_MAIN_LIGHT_SHADOWS");
+                }
                 if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
                 {
                     allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
                 }
             }
-            else if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
+            else
             {
-                keywords.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
-                allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                keywords.Remove("_MAIN_LIGHT_SHADOWS_SCREEN");
+                if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS"))
+                {
+                    keywords.Add("_MAIN_LIGHT_SHADOWS");
+                    allowed.Add("_MAIN_LIGHT_SHADOWS");
+                    if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
+                    {
+                        allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                    }
+                }
+                else if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
+                {
+                    keywords.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                    allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                }
             }
 
-            string[] preferredSoft = ["_SHADOWS_SOFT", "_SHADOWS_SOFT_MEDIUM", "_SHADOWS_SOFT_LOW"];
+            string[] preferredSoft = ["_SHADOWS_SOFT_HIGH", "_SHADOWS_SOFT", "_SHADOWS_SOFT_MEDIUM", "_SHADOWS_SOFT_LOW"];
             bool pickedSoft = false;
             foreach (string softKw in preferredSoft)
             {
@@ -167,10 +231,6 @@ internal static class UrpPipelineRules
                         pickedSoft = true;
                     }
                 }
-            }
-            if (passDeclared.Contains("_SHADOWS_SOFT_HIGH"))
-            {
-                allowed.Add("_SHADOWS_SOFT_HIGH");
             }
         }
         else
@@ -206,14 +266,22 @@ internal static class UrpPipelineRules
         {
             return false;
         }
+        if (!LwrpPipelineRules.SupportsForwardPlus && LwrpPipelineRules.IsLwrpOptions(options))
+        {
+            return false;
+        }
         bool shaderHasForwardPlus = passDeclared.Contains("_CLUSTER_LIGHT_LOOP") || passDeclared.Contains("_FORWARD_PLUS");
         if (!shaderHasForwardPlus)
         {
             return false;
         }
-        return options.UrpSettings is { UsesClusteredLighting: true }
-            || options.AdditionalLightCount > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights
-            || options.ReflectionProbeCount > 2;
+        if (options.UrpSettings is { } urpSettings)
+        {
+            return urpSettings.UsesClusteredLighting;
+        }
+        return options.EnableAdditionalLights
+            && (options.AdditionalLightCount > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights
+                || options.ReflectionProbeCount > 2);
     }
 
     internal static void ApplyForwardPlusKeywords(
@@ -258,15 +326,57 @@ internal static class UrpPipelineRules
     internal static void ApplySrpAdditionalLightKeywords(
         IReadOnlySet<string> passDeclared,
         HashSet<string> keywords,
-        HashSet<string> allowed)
+        HashSet<string> allowed) =>
+        ApplySrpAdditionalLightKeywords(passDeclared, keywords, allowed, urpSettings: null, isLwrp: false);
+
+    internal static void ApplySrpAdditionalLightKeywords(
+        IReadOnlySet<string> passDeclared,
+        HashSet<string> keywords,
+        HashSet<string> allowed,
+        Scene3DUrpRendererSettings? urpSettings,
+        bool isLwrp)
     {
-        if (passDeclared.Contains("_FORWARD_PLUS"))
+        if (urpSettings is { AdditionalLightsRenderingMode: 0 })
         {
-            allowed.Add("_FORWARD_PLUS");
+            keywords.Remove("_ADDITIONAL_LIGHTS");
+            keywords.Remove("_ADDITIONAL_LIGHTS_VERTEX");
+            keywords.Remove("_FORWARD_PLUS");
+            keywords.Remove("_CLUSTER_LIGHT_LOOP");
+            return;
         }
-        if (passDeclared.Contains("_CLUSTER_LIGHT_LOOP"))
+
+        bool allowClustered = !isLwrp && (urpSettings is null || urpSettings.Value.UsesClusteredLighting);
+        if (!allowClustered)
         {
-            allowed.Add("_CLUSTER_LIGHT_LOOP");
+            keywords.Remove("_FORWARD_PLUS");
+            keywords.Remove("_CLUSTER_LIGHT_LOOP");
+        }
+        else
+        {
+            if (passDeclared.Contains("_FORWARD_PLUS"))
+            {
+                allowed.Add("_FORWARD_PLUS");
+            }
+            if (passDeclared.Contains("_CLUSTER_LIGHT_LOOP"))
+            {
+                allowed.Add("_CLUSTER_LIGHT_LOOP");
+            }
+        }
+
+        if (urpSettings is { AdditionalLightsRenderingMode: 2 })
+        {
+            keywords.Remove("_ADDITIONAL_LIGHTS");
+            if (passDeclared.Contains("_ADDITIONAL_LIGHTS_VERTEX"))
+            {
+                keywords.Add("_ADDITIONAL_LIGHTS_VERTEX");
+                allowed.Add("_ADDITIONAL_LIGHTS_VERTEX");
+            }
+            else if (passDeclared.Contains("_ADDITIONAL_LIGHTS"))
+            {
+                keywords.Add("_ADDITIONAL_LIGHTS");
+                allowed.Add("_ADDITIONAL_LIGHTS");
+            }
+            return;
         }
 
         if (passDeclared.Contains("_ADDITIONAL_LIGHTS"))
@@ -274,7 +384,7 @@ internal static class UrpPipelineRules
             keywords.Add("_ADDITIONAL_LIGHTS");
             allowed.Add("_ADDITIONAL_LIGHTS");
         }
-        else if (passDeclared.Contains("_CLUSTER_LIGHT_LOOP"))
+        else if (allowClustered && passDeclared.Contains("_CLUSTER_LIGHT_LOOP"))
         {
             keywords.Add("_CLUSTER_LIGHT_LOOP");
             if (passDeclared.Contains("_REFLECTION_PROBE_ATLAS"))
@@ -283,7 +393,7 @@ internal static class UrpPipelineRules
                 allowed.Add("_REFLECTION_PROBE_ATLAS");
             }
         }
-        else if (passDeclared.Contains("_FORWARD_PLUS"))
+        else if (allowClustered && passDeclared.Contains("_FORWARD_PLUS"))
         {
             keywords.Add("_FORWARD_PLUS");
         }
@@ -302,6 +412,7 @@ internal static class UrpPipelineRules
         HashSet<string> allowed)
     {
         var urpSettings = options.UrpSettings;
+        bool isLwrp = LwrpPipelineRules.IsLwrpOptions(options);
         if (!preferForwardPlus && (urpSettings.HasValue || options.ReflectionProbeCount > 0))
         {
             bool enableBlending = (urpSettings?.ReflectionProbeBlending ?? true)
@@ -318,11 +429,11 @@ internal static class UrpPipelineRules
                 EnableIfDeclared(passDeclared, "_REFLECTION_PROBE_BOX_PROJECTION", keywords, allowed);
                 EnableIfDeclared(passDeclared, "REFLECTION_PROBE_BOX_PROJECTION", keywords, allowed);
             }
-            if (options.ReflectionProbeCount > 0 || urpSettings is { ReflectionProbeAtlas: true })
+            if (options.ReflectionProbeCount > 0 || (!isLwrp && urpSettings is { ReflectionProbeAtlas: true }))
             {
                 EnableIfDeclared(passDeclared, "REFLECTION_PROBE_ROTATION", keywords, allowed);
             }
-            if (urpSettings is { ReflectionProbeAtlas: true })
+            if (!isLwrp && urpSettings is { ReflectionProbeAtlas: true })
             {
                 EnableIfDeclared(passDeclared, "_REFLECTION_PROBE_ATLAS", keywords, allowed);
             }
@@ -333,27 +444,55 @@ internal static class UrpPipelineRules
         keywords.Remove("_DBUFFER_MRT3");
         keywords.Remove("_DECAL_LAYERS");
         keywords.Remove("_WRITE_RENDERING_LAYERS");
-        if (urpSettings is { DecalTechnique: 1 } dBufferUrp)
+        keywords.Remove("_LIGHT_LAYERS");
+        if (isLwrp)
         {
-            string mrtKeyword = dBufferUrp.DBufferSurfaceData switch
-            {
-                1 => "_DBUFFER_MRT2",
-                2 => "_DBUFFER_MRT3",
-                _ => "_DBUFFER_MRT1"
-            };
-            EnableIfDeclared(passDeclared, mrtKeyword, keywords, allowed);
-            if (dBufferUrp.DecalLayers)
-            {
-                EnableIfDeclared(passDeclared, "_DECAL_LAYERS", keywords, allowed);
-                EnableIfDeclared(passDeclared, "_WRITE_RENDERING_LAYERS", keywords, allowed);
-            }
-        }
-        else if (urpSettings is { DecalTechnique: 2, DecalLayers: true })
-        {
-            EnableIfDeclared(passDeclared, "_WRITE_RENDERING_LAYERS", keywords, allowed);
+            keywords.Remove("_REFLECTION_PROBE_ATLAS");
         }
 
-        if (urpSettings is { SsaoEnabled: true })
+        if (!isLwrp && urpSettings is { } activeUrp)
+        {
+            if (activeUrp.DecalTechnique == 1)
+            {
+                string mrtKeyword = activeUrp.DBufferSurfaceData switch
+                {
+                    1 => "_DBUFFER_MRT2",
+                    2 => "_DBUFFER_MRT3",
+                    _ => "_DBUFFER_MRT1"
+                };
+                EnableIfDeclared(passDeclared, mrtKeyword, keywords, allowed);
+                if (activeUrp.DecalLayers)
+                {
+                    EnableIfDeclared(passDeclared, "_DECAL_LAYERS", keywords, allowed);
+                    EnableIfDeclared(passDeclared, "_WRITE_RENDERING_LAYERS", keywords, allowed);
+                }
+            }
+            else if (activeUrp is { DecalTechnique: 2, DecalLayers: true })
+            {
+                EnableIfDeclared(passDeclared, "_WRITE_RENDERING_LAYERS", keywords, allowed);
+            }
+
+            if (activeUrp.LightLayers)
+            {
+                EnableIfDeclared(passDeclared, "_LIGHT_LAYERS", keywords, allowed);
+                EnableIfDeclared(passDeclared, "_WRITE_RENDERING_LAYERS", keywords, allowed);
+            }
+
+            if (activeUrp.IsDeferred && activeUrp.AccurateGbufferNormals)
+            {
+                EnableIfDeclared(passDeclared, "_GBUFFER_NORMALS_OCT", keywords, allowed);
+            }
+            else if (activeUrp.IsDeferred)
+            {
+                keywords.Remove("_GBUFFER_NORMALS_OCT");
+            }
+        }
+        else if (isLwrp)
+        {
+            keywords.Remove("_GBUFFER_NORMALS_OCT");
+        }
+
+        if (!isLwrp && urpSettings is { SsaoEnabled: true })
         {
             EnableIfDeclared(passDeclared, "_SCREEN_SPACE_OCCLUSION", keywords, allowed);
         }

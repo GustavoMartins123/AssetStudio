@@ -66,6 +66,10 @@ internal static class UrpPreparationWorkflow
         UrpRenderPipelineProvider.Instance.ConfigureInitialValues(reader, subShader, material, values);
 
         var materialKeywords = new HashSet<string>(material?.m_ValidKeywords ?? [], StringComparer.Ordinal);
+        if (material?.m_InvalidKeywords is { Length: > 0 } invalidKeywords)
+        {
+            materialKeywords.ExceptWith(invalidKeywords);
+        }
         if (material == null)
         {
             materialKeywords.UnionWith(reader.DefaultKeywords);
@@ -78,7 +82,24 @@ internal static class UrpPreparationWorkflow
         {
             materialKeywords.Add("UNITY_COLORSPACE_GAMMA");
         }
-        UrpRenderPipelineProvider.InferStructuralSurfaceKeywords(reader, subShader, material, materialKeywords, values);
+        bool isLwrp = LwrpPipelineRules.IsLwrpSubShader(subShader, reader.Name);
+        if (isLwrp)
+        {
+            materialKeywords.Remove("_FORWARD_PLUS");
+            materialKeywords.Remove("_CLUSTER_LIGHT_LOOP");
+            materialKeywords.Remove("_DBUFFER_MRT1");
+            materialKeywords.Remove("_DBUFFER_MRT2");
+            materialKeywords.Remove("_DBUFFER_MRT3");
+            materialKeywords.Remove("_DECAL_LAYERS");
+            materialKeywords.Remove("_WRITE_RENDERING_LAYERS");
+            materialKeywords.Remove("_GBUFFER_NORMALS_OCT");
+            materialKeywords.Remove("_LIGHT_LAYERS");
+        }
+        UrpRenderPipelineProvider.InferStructuralSurfaceKeywords(reader, subShader, material, materialKeywords, values, shader);
+        if (material?.m_InvalidKeywords is { Length: > 0 } finalInvalidKeywords)
+        {
+            materialKeywords.ExceptWith(finalInvalidKeywords);
+        }
 
         var light = ShaderIdentificationStage.DefaultPreviewLights[0];
         var operations = new List<ShaderPreviewOperation>();
@@ -379,7 +400,8 @@ internal static class UrpPreparationWorkflow
 
     private static bool IsUniversal(ShaderPreviewSubShader subShader) =>
         subShader.Tags.TryGetValue("RenderPipeline", out string? pipeline)
-        && pipeline.Contains("Universal", StringComparison.OrdinalIgnoreCase);
+        && (pipeline.Contains("Universal", StringComparison.OrdinalIgnoreCase)
+            || pipeline.Contains("Lightweight", StringComparison.OrdinalIgnoreCase));
 
     private static ShaderPreviewTexture CreateUniversalTexture(
         string name,

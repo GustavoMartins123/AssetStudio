@@ -21,11 +21,13 @@ internal static class BytecodeExtractionStage
     [
         "UniversalForward",
         "UniversalForwardOnly",
+        "LightweightForward",
         "ForwardBase",
         "Forward",
         "ForwardOnly",
         "GBuffer",
         "UniversalGBuffer",
+        "Universal2D",
         "SRPDefaultUnlit",
         "Always"
     ];
@@ -518,7 +520,10 @@ internal static class BytecodeExtractionStage
                 {
                     return RenderPipelineKind.Hdrp;
                 }
-                if (v.Contains("Universal", StringComparison.OrdinalIgnoreCase) || v.Contains("URP", StringComparison.OrdinalIgnoreCase))
+                if (v.Contains("Universal", StringComparison.OrdinalIgnoreCase)
+                    || v.Contains("URP", StringComparison.OrdinalIgnoreCase)
+                    || v.Contains("Lightweight", StringComparison.OrdinalIgnoreCase)
+                    || v.Contains("LWRP", StringComparison.OrdinalIgnoreCase))
                 {
                     return RenderPipelineKind.Urp;
                 }

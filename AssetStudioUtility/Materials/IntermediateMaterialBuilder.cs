@@ -121,6 +121,14 @@ namespace AssetStudio
 
             // Standard Built-in / URP toggle/metadata flags
             ["_SmoothnessTextureChannel"] = new("SmoothnessChannel", MaterialFidelityLevel.Faithful),
+            ["_SmoothnessSource"] = new("SmoothnessChannel", MaterialFidelityLevel.Approximate, "URP Simple Lit smoothness source"),
+            ["_GlossinessSource"] = new("SmoothnessChannel", MaterialFidelityLevel.Approximate, "URP Simple Lit glossiness source"),
+            ["_ColorMode"] = new("ParticleColorMode", MaterialFidelityLevel.Approximate, "URP particle color blend mode approximated"),
+            ["_BlendModePreserveSpecular"] = new("PreserveSpecular", MaterialFidelityLevel.Approximate, "URP preserve specular mode approximated"),
+            ["_SoftParticlesEnabled"] = new("SoftParticles", MaterialFidelityLevel.Approximate, "URP soft particles fade not simulated"),
+            ["_CameraFadingEnabled"] = new("CameraFading", MaterialFidelityLevel.Approximate, "URP particle camera fade not simulated"),
+            ["_DistortionEnabled"] = new("Distortion", MaterialFidelityLevel.Approximate, "URP particle refraction distortion not simulated"),
+            ["_FlipbookBlending"] = new("FlipbookBlending", MaterialFidelityLevel.Approximate, "URP particle flipbook blending not simulated"),
             ["_SpecularHighlights"] = new("SpecularHighlights", MaterialFidelityLevel.Faithful),
             ["_GlossyReflections"] = new("EnvironmentReflections", MaterialFidelityLevel.Faithful),
             ["_EnvironmentReflections"] = new("EnvironmentReflections", MaterialFidelityLevel.Faithful),
@@ -154,7 +162,8 @@ namespace AssetStudio
             "_RoughnessMap", "_SmoothnessMap", "_GlossMap", "_RoughnessTex",
             "_OcclusionMap", "_AOMap", "_AmbientOcclusionMap", "_Occlusion", "_AO",
             "_ParallaxMap", "_HeightMap", "_HeightMap0",
-            "_DetailMask", "_CoatMaskMap", "_SubsurfaceMaskMap", "_ThicknessMap",
+            "_DetailMask", "_CoatMaskMap", "_ClearCoatMap", "_ClearCoatMask", "_ClearCoatSmoothnessMap", "_ClearCoatMaskMap",
+            "_SubsurfaceMaskMap", "_ThicknessMap",
             "_TransmissionMaskMap", "_AnisotropyMap", "_TangentMap", "_IridescenceMaskMap",
             "_IridescenceThicknessMap", "_LayerMaskMap"
         };
@@ -743,10 +752,8 @@ namespace AssetStudio
                 ShaderPreviewSubFamily.BuiltInUnlit or
                 ShaderPreviewSubFamily.BuiltInSpriteOrUi or
                 ShaderPreviewSubFamily.UrpLit or
-                ShaderPreviewSubFamily.UrpSimpleLit or
                 ShaderPreviewSubFamily.UrpBakedLit or
-                ShaderPreviewSubFamily.UrpUnlit or
-                ShaderPreviewSubFamily.UrpParticlesUnlit;
+                ShaderPreviewSubFamily.UrpUnlit;
 
             if (!isFaithfulSubFamily)
             {

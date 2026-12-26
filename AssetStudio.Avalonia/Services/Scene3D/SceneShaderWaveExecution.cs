@@ -245,10 +245,13 @@ internal sealed class SceneShaderWaveExecution(
 
                 if (prepared == null)
                 {
-                    logWarning(
-                        $"mat:{work.MaterialKey}",
-                        "prepared-null",
-                        $"Real shader preparation returned no executable scene for material '{work.Item.MaterialName}' (shader '{work.Item.ShaderName}').");
+                    if (ShouldLogPreparedNullWarning(session, work.Item, work.MaterialKey))
+                    {
+                        logWarning(
+                            $"mat:{work.MaterialKey}",
+                            "prepared-null",
+                            $"Real shader preparation returned no executable scene for material '{work.Item.MaterialName}' (shader '{work.Item.ShaderName}').");
+                    }
                     acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
                     return;
                 }
@@ -390,6 +393,68 @@ internal sealed class SceneShaderWaveExecution(
                 acc.UnavailableMeshes.Add(req.MeshIndex);
             }
         }
+    }
+
+    private static bool ShouldLogPreparedNullWarning(Scene3DShaderAssetSession session, Scene3DRenderItem item, int materialKey)
+    {
+        if ((item.MaterialPathId == 0 && item.TerrainDataId.Length == 0) || session.IsDisposed)
+        {
+            return false;
+        }
+
+        string failureKey = Scene3DLoading.Scene3DShaderOutcomeTracker.BuildMaterialFailureKey(item);
+        string materialSlotKey = $"mat:{materialKey}";
+        string? materialPrefix = item.MaterialPathId != 0
+            ? $"{item.MaterialSourceFileName}#{item.MaterialPathId}"
+            : null;
+        string? materialWarningPrefix = materialPrefix != null ? $"{materialPrefix}:" : null;
+        string? materialWarningKey = materialPrefix != null && !string.IsNullOrEmpty(item.MaterialName)
+            ? $"{materialPrefix}:{item.MaterialName}"
+            : null;
+
+        var diagnostics = session.GetSessionDiagnostics();
+        for (int i = 0; i < diagnostics.Count; i++)
+        {
+            var diag = diagnostics[i];
+            if (diag.Category == "missing-material"
+                && (string.Equals(diag.Key, failureKey, StringComparison.Ordinal)
+                    || string.Equals(diag.Key, materialSlotKey, StringComparison.Ordinal)))
+            {
+                return false;
+            }
+            if (diag.Category == "missing-shader"
+                && (string.Equals(diag.Key, failureKey, StringComparison.Ordinal)
+                    || string.Equals(diag.Key, materialSlotKey, StringComparison.Ordinal)
+                    || (materialPrefix != null && string.Equals(diag.Key, materialPrefix, StringComparison.Ordinal))
+                    || (materialWarningKey != null && string.Equals(diag.Key, materialWarningKey, StringComparison.Ordinal))
+                    || (materialWarningPrefix != null && diag.Key.StartsWith(materialWarningPrefix, StringComparison.Ordinal))))
+            {
+                return false;
+            }
+            if (diag.Category == "unsupported-unity-version")
+            {
+                if (string.Equals(diag.Key, failureKey, StringComparison.Ordinal)
+                    || string.Equals(diag.Key, materialSlotKey, StringComparison.Ordinal)
+                    || (materialPrefix != null && string.Equals(diag.Key, materialPrefix, StringComparison.Ordinal))
+                    || (materialWarningKey != null && string.Equals(diag.Key, materialWarningKey, StringComparison.Ordinal))
+                    || (materialWarningPrefix != null && diag.Key.StartsWith(materialWarningPrefix, StringComparison.Ordinal)))
+                {
+                    return false;
+                }
+                continue;
+            }
+            if (!string.IsNullOrEmpty(item.ShaderName)
+                && !string.IsNullOrEmpty(item.MaterialName)
+                && diag.Category != "missing-material"
+                && diag.Category != "missing-shader"
+                && string.Equals(diag.Key, item.ShaderName, StringComparison.Ordinal)
+                && diag.Message.Contains($" on '{item.MaterialName}':", StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
 }

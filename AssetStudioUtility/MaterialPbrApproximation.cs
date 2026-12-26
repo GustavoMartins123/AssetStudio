@@ -27,8 +27,11 @@ namespace AssetStudio
         UrpUnlit,
         UrpBakedLit,
         UrpParticlesLit,
+        UrpParticlesSimpleLit,
         UrpParticlesUnlit,
         UrpTerrainLit,
+        UrpDecal,
+        UrpSprite2D,
         UrpAutodeskInteractive,
         UrpOther,
         HdrpLit,
@@ -528,8 +531,17 @@ namespace AssetStudio
                     return (ShaderPreviewSubFamily.UrpComplexLit, "URP Complex Lit");
                 if (name.Contains("/Particles/Unlit", StringComparison.OrdinalIgnoreCase))
                     return (ShaderPreviewSubFamily.UrpParticlesUnlit, "URP Particles Unlit");
+                if (name.Contains("/Particles/Simple Lit", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpParticlesSimpleLit, "URP Particles Simple Lit");
                 if (name.Contains("/Particles/", StringComparison.OrdinalIgnoreCase))
                     return (ShaderPreviewSubFamily.UrpParticlesLit, "URP Particles Lit");
+                if (name.EndsWith("/Decal", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("/Decal/", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpDecal, "URP Decal");
+                if (name.Contains("Sprite-Lit", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("Sprite-Unlit", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("/2D/", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpSprite2D, "URP 2D Sprite");
                 if (name.EndsWith("/Simple Lit", StringComparison.OrdinalIgnoreCase))
                     return (ShaderPreviewSubFamily.UrpSimpleLit, "URP Simple Lit");
                 if (name.EndsWith("/Baked Lit", StringComparison.OrdinalIgnoreCase))
@@ -569,8 +581,19 @@ namespace AssetStudio
                 return (ShaderPreviewSubFamily.HdrpOther, "HDRP");
             }
 
+            if (string.Equals(name, "Sprite-Lit-Default", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Sprite-Unlit-Default", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ShaderPreviewSubFamily.UrpSprite2D, "URP 2D Sprite");
+            }
+
             if (ShaderConversionClassifier.IsShaderGraphShader(name))
             {
+                if (string.Equals(name, "Shader Graphs/Decal", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith("/Decal", StringComparison.OrdinalIgnoreCase))
+                {
+                    return (ShaderPreviewSubFamily.UrpDecal, "URP Decal");
+                }
                 return (ShaderPreviewSubFamily.ShaderGraph, "Shader Graph");
             }
 
@@ -628,8 +651,11 @@ namespace AssetStudio
             ShaderPreviewSubFamily.UrpUnlit or
             ShaderPreviewSubFamily.UrpBakedLit or
             ShaderPreviewSubFamily.UrpParticlesLit or
+            ShaderPreviewSubFamily.UrpParticlesSimpleLit or
             ShaderPreviewSubFamily.UrpParticlesUnlit or
             ShaderPreviewSubFamily.UrpTerrainLit or
+            ShaderPreviewSubFamily.UrpDecal or
+            ShaderPreviewSubFamily.UrpSprite2D or
             ShaderPreviewSubFamily.UrpAutodeskInteractive or
             ShaderPreviewSubFamily.UrpOther;
 
@@ -938,14 +964,54 @@ namespace AssetStudio
 
             bool isHdrp = IsHdrpSubFamily(subFamily);
             bool isUrp = IsUrpSubFamily(subFamily);
+            if (subFamily == ShaderPreviewSubFamily.ShaderGraph)
+            {
+                string? graphPipeline = null;
+                if (tags.TryGetValue("RenderPipeline", out var rpTag))
+                {
+                    if (rpTag.Contains("HighDefinition", StringComparison.OrdinalIgnoreCase) || rpTag.Contains("HDRP", StringComparison.OrdinalIgnoreCase))
+                    {
+                        graphPipeline = "HDRP";
+                    }
+                    else if (rpTag.Contains("Universal", StringComparison.OrdinalIgnoreCase) || rpTag.Contains("Lightweight", StringComparison.OrdinalIgnoreCase))
+                    {
+                        graphPipeline = "URP";
+                    }
+                }
+                if (graphPipeline == null)
+                {
+                    if (texEnvs.ContainsKey("_MaskMap") || texEnvs.ContainsKey("_BaseColorMap") || floats.ContainsKey("_SurfaceType") || colors.ContainsKey("_EmissiveColor"))
+                    {
+                        graphPipeline = "HDRP";
+                    }
+                    else if (texEnvs.ContainsKey("_BaseMap") || floats.ContainsKey("_Surface") || texEnvs.ContainsKey("_MetallicGlossMap") || floats.ContainsKey("_WorkflowMode"))
+                    {
+                        graphPipeline = "URP";
+                    }
+                }
+                if (graphPipeline == "HDRP")
+                {
+                    subLabel = "Shader Graph (HDRP)";
+                    shaderFamily = "Shader Graph (HDRP)";
+                    isHdrp = true;
+                }
+                else if (graphPipeline == "URP")
+                {
+                    subLabel = "Shader Graph (URP)";
+                    shaderFamily = "Shader Graph (URP)";
+                    isUrp = true;
+                }
+            }
             bool isWaterMaterial = subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass
                 && (IsWaterName(shaderName) || IsWaterName(materialName));
             bool isUnlit = subFamily is ShaderPreviewSubFamily.UrpUnlit
+                or ShaderPreviewSubFamily.UrpBakedLit
                 or ShaderPreviewSubFamily.UrpParticlesUnlit
                 or ShaderPreviewSubFamily.HdrpUnlit
                 or ShaderPreviewSubFamily.BuiltInUnlit
                 or ShaderPreviewSubFamily.BuiltInSpriteOrUi
-                or ShaderPreviewSubFamily.CustomUnlit;
+                or ShaderPreviewSubFamily.CustomUnlit
+                || (subFamily == ShaderPreviewSubFamily.UrpSprite2D && shaderName.Contains("Unlit", StringComparison.OrdinalIgnoreCase));
 
             // Resolve Base Color: prefer shader-declared [MainColor] / Shader Graph Albedo color over stale undeclared _Color
             bool hasExplicitBaseColor;
@@ -1046,7 +1112,7 @@ namespace AssetStudio
             bool hasUrpSpecularWorkflow = isUrp
                 && ((floats.TryGetValue("_WorkflowMode", out var wfMode) && wfMode < 0.5f)
                     || keywords.Contains("_SPECULAR_SETUP")
-                    || subFamily == ShaderPreviewSubFamily.UrpSimpleLit);
+                    || subFamily is ShaderPreviewSubFamily.UrpSimpleLit or ShaderPreviewSubFamily.UrpParticlesSimpleLit);
             bool hasHdrpMaskMapAssigned = HasAssignedSlot(texEnvs, resolvedTextures, HdrpMaskTexSlots);
             bool hasMetallicGlossAssigned = HasAssignedSlot(texEnvs, resolvedTextures, MetallicGlossTexSlots);
             bool hasSpecGlossAssigned = HasAssignedSlot(texEnvs, resolvedTextures, SpecularGlossTexSlots);
@@ -1377,8 +1443,16 @@ namespace AssetStudio
             float clearCoatRoughness = 0.15f;
             if (!isUnlit)
             {
+                bool supportsClearCoat = subFamily is ShaderPreviewSubFamily.UrpComplexLit
+                        or ShaderPreviewSubFamily.HdrpLit
+                        or ShaderPreviewSubFamily.HdrpLitTessellation
+                        or ShaderPreviewSubFamily.HdrpLayeredLit
+                        or ShaderPreviewSubFamily.HdrpStackLit
+                    || keywords.Contains("_CLEARCOAT")
+                    || keywords.Contains("_CLEARCOATMAP")
+                    || (floats.TryGetValue("_ClearCoat", out var ccGate) && ccGate >= 0.5f);
                 bool clearCoatDisabledExplicitly = floats.TryGetValue("_ClearCoat", out var ccToggle) && ccToggle < 0.5f;
-                if (!clearCoatDisabledExplicitly)
+                if (supportsClearCoat && !clearCoatDisabledExplicitly)
                 {
                     if (TryGetFirstFloat(floats, out var parsedCoat, "_ClearCoatMask", "_CoatMask"))
                     {
@@ -1395,7 +1469,7 @@ namespace AssetStudio
                     }
                 }
 
-                if (TryGetFirstFloat(floats, out var ccSmooth, "_ClearCoatSmoothness", "_CoatSmoothness"))
+                if (supportsClearCoat && TryGetFirstFloat(floats, out var ccSmooth, "_ClearCoatSmoothness", "_CoatSmoothness"))
                 {
                     clearCoatRoughness = Clamp01(1f - Clamp01(ccSmooth));
                 }
@@ -1596,15 +1670,26 @@ namespace AssetStudio
                     approximated.Add("URP Complex Lit approximated with Cook-Torrance GGX PBR and clearcoat lobe.");
                     break;
                 case ShaderPreviewSubFamily.UrpUnlit:
-                case ShaderPreviewSubFamily.UrpParticlesUnlit:
                     approximated.Add($"{subLabel} rendered in unlit mode (lighting bypassed).");
                     break;
+                case ShaderPreviewSubFamily.UrpParticlesUnlit:
+                    approximated.Add($"{subLabel} rendered in unlit mode; particle soft-fade, flipbook blending, distortion, and color modes are not simulated.");
+                    unsupported.Add("Particle flipbook / soft-particle depth fade / distortion / color modes");
+                    break;
                 case ShaderPreviewSubFamily.UrpBakedLit:
-                    approximated.Add("URP Baked Lit approximated with diffuse studio lighting (lightmap probes unavailable).");
+                    approximated.Add("URP Baked Lit treated as baked-only unlit shading (studio directional lights bypassed).");
                     break;
                 case ShaderPreviewSubFamily.UrpParticlesLit:
-                    approximated.Add("URP Particles Lit approximated with Cook-Torrance PBR; particle soft-fade and flipbook animation not simulated.");
-                    unsupported.Add("Particle flipbook / soft-particle depth fade");
+                case ShaderPreviewSubFamily.UrpParticlesSimpleLit:
+                    approximated.Add($"{subLabel} approximated with Cook-Torrance PBR; particle soft-fade, flipbook blending, distortion, and color modes are not simulated.");
+                    unsupported.Add("Particle flipbook / soft-particle depth fade / distortion / color modes");
+                    break;
+                case ShaderPreviewSubFamily.UrpDecal:
+                    approximated.Add("URP Decal primary albedo/normal/mask channels rendered without screen-space/DBuffer projection.");
+                    unsupported.Add("Deferred / DBuffer / screen-space decal projection");
+                    break;
+                case ShaderPreviewSubFamily.UrpSprite2D:
+                    approximated.Add($"{subLabel} approximated without 2D Light2D / shadow caster pipeline.");
                     break;
                 case ShaderPreviewSubFamily.UrpTerrainLit:
                     approximated.Add("URP Terrain Lit approximated using primary splat layer only.");
@@ -1682,9 +1767,11 @@ namespace AssetStudio
                     break;
             }
 
-            if (floats.TryGetValue("_SmoothnessTextureChannel", out var smCh) && smCh >= 0.5f)
+            if ((floats.TryGetValue("_SmoothnessTextureChannel", out var smCh) && smCh >= 0.5f)
+                || (floats.TryGetValue("_SmoothnessSource", out var smSrc) && smSrc >= 0.5f)
+                || (floats.TryGetValue("_GlossinessSource", out var glSrc) && glSrc >= 0.5f))
             {
-                approximated.Add("Smoothness source set to Albedo Alpha (_SmoothnessTextureChannel=1); preview uses scalar/mask smoothness.");
+                approximated.Add("Smoothness source set to Albedo Alpha; preview uses scalar/mask smoothness.");
             }
 
             if (floats.ContainsKey("_DiffusionProfileHash")
@@ -1694,7 +1781,10 @@ namespace AssetStudio
                 unsupported.Add("Subsurface scattering across separate surfaces");
             }
 
-            if (texEnvs.ContainsKey("_HeightMap") || keywords.Contains("_HEIGHTMAP"))
+            if (texEnvs.ContainsKey("_HeightMap")
+                || texEnvs.ContainsKey("_ParallaxMap")
+                || keywords.Contains("_HEIGHTMAP")
+                || keywords.Contains("_PARALLAXMAP"))
             {
                 unsupported.Add("Parallax / height-map displacement");
             }

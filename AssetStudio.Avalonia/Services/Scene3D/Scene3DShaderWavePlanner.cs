@@ -625,7 +625,7 @@ internal static class Scene3DShaderWavePlanner
                 continue;
             }
             anyEnabled = true;
-            if (l.ShadowType != 0)
+            if (l.Kind == LightType.Directional && l.ShadowType != 0)
             {
                 return true;
             }

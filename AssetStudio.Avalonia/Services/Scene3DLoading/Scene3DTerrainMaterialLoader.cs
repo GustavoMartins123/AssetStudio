@@ -234,7 +234,9 @@ internal sealed class Scene3DTerrainMaterialLoader
             throw new NotSupportedException($"HDRP Terrain Lit supports at most eight layers. Terrain '{data.m_Name}' declares {layers.Length}.");
         }
 
-        var scene = prepare(shader, material, options with { TerrainLayers = BindGroup(0) });
+        var holesTexture = CreateHolesTexture(data);
+        var baseBindings = BindGroup(0);
+        var scene = prepare(shader, material, options with { TerrainLayers = baseBindings });
         if (hdrp || groupCount == 1)
         {
             return scene;
@@ -243,8 +245,8 @@ internal sealed class Scene3DTerrainMaterialLoader
         string? addName = shader.m_ParsedForm?.m_Dependencies.FirstOrDefault(d => d.from == "AddPassShader")?.to;
         if (string.IsNullOrEmpty(addName))
         {
-            Logger.Warning($"Terrain shader '{scene.ShaderName}' does not declare an AddPassShader for {groupCount} layer groups; rendering primary layer group only.");
-            return scene;
+            return TryPrepareBaseMapFallback(shader, material, options, prepare, scene, groupCount, token, baseBindings,
+                $"Terrain shader '{scene.ShaderName}' does not declare an AddPassShader for {groupCount} layer groups");
         }
 
         var addShader = shader.m_Dependencies.Where(p => !p.IsNull)
@@ -252,8 +254,8 @@ internal sealed class Scene3DTerrainMaterialLoader
             .FirstOrDefault(s => ShaderPreviewReader.ReadName(s) == addName);
         if (addShader == null)
         {
-            Logger.Warning($"Terrain shader dependency '{addName}' could not be resolved for '{scene.ShaderName}'; rendering primary layer group only.");
-            return scene;
+            return TryPrepareBaseMapFallback(shader, material, options, prepare, scene, groupCount, token, baseBindings,
+                $"Terrain shader dependency '{addName}' could not be resolved for '{scene.ShaderName}'");
         }
 
         var addMaterial = CloneMaterialForShader(material, addShader);
@@ -276,7 +278,7 @@ internal sealed class Scene3DTerrainMaterialLoader
             var sources = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var (name, texture) in extra.Textures)
             {
-                if (!bindings.Textures.ContainsKey(name) && !IsLayerTexture(name))
+                if (name == "_TerrainHolesTexture" || (!bindings.Textures.ContainsKey(name) && !IsLayerTexture(name)))
                 {
                     textures.TryAdd(name, texture);
                     continue;
@@ -331,10 +333,97 @@ internal sealed class Scene3DTerrainMaterialLoader
             return clone;
         }
 
+        static string? TryReadShaderDependencyName(Shader shader)
+        {
+            if (!string.IsNullOrEmpty(shader.m_ParsedForm?.m_Name))
+            {
+                return shader.m_ParsedForm.m_Name;
+            }
+            try
+            {
+                return ShaderPreviewReader.ReadName(shader);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException)
+            {
+                return shader.m_Name;
+            }
+        }
+
+        ShaderPreviewScene TryPrepareBaseMapFallback(
+            Shader rootShader,
+            Material rootMaterial,
+            Scene3DShaderPrepareOptions rootOptions,
+            Func<Shader, Material?, Scene3DShaderPrepareOptions?, ShaderPreviewScene> prepareFn,
+            ShaderPreviewScene primaryScene,
+            int totalGroups,
+            CancellationToken ct,
+            Scene3DTerrainLayerBindings baseBindings,
+            string reason)
+        {
+            string? baseMapName = rootShader.m_ParsedForm?.m_Dependencies.FirstOrDefault(d => d.from == "BaseMapShader")?.to;
+            if (!string.IsNullOrEmpty(baseMapName))
+            {
+                var baseMapShader = rootShader.m_Dependencies.Where(p => !p.IsNull)
+                    .Select(p => ReadTerrainReference(rootShader.assetsFile, p, ClassIDType.Shader, ct))
+                    .FirstOrDefault(s => s != null && string.Equals(TryReadShaderDependencyName(s), baseMapName, StringComparison.Ordinal));
+                if (baseMapShader != null)
+                {
+                    try
+                    {
+                        Logger.Warning($"{reason}; falling back to BaseMapShader '{baseMapName}'.");
+                        return prepareFn(baseMapShader, CloneMaterialForShader(rootMaterial, baseMapShader), rootOptions with { TerrainLayers = baseBindings });
+                    }
+                    catch (Exception ex) when (ex is NotSupportedException or InvalidDataException or InvalidOperationException)
+                    {
+                        Logger.Warning($"Terrain BaseMapShader fallback '{baseMapName}' failed for '{primaryScene.ShaderName}': {ex.Message}");
+                    }
+                }
+            }
+
+            Logger.Warning($"{reason}; rendering primary layer group only.");
+            return primaryScene;
+        }
+
+        static ShaderPreviewTexture? CreateHolesTexture(TerrainData terrainData)
+        {
+            var hm = terrainData.m_Heightmap;
+            if (hm?.m_Holes is not { Length: > 0 } holes)
+            {
+                return null;
+            }
+            int cellsX = hm.EffectiveWidth - 1;
+            int cellsZ = hm.EffectiveHeight - 1;
+            if (cellsX <= 0 || cellsZ <= 0 || holes.Length != (long)cellsX * cellsZ)
+            {
+                return null;
+            }
+
+            var pixels = new byte[checked(cellsX * cellsZ * 4)];
+            for (int i = 0; i < holes.Length; i++)
+            {
+                byte v = holes[i] != 0 ? (byte)255 : (byte)0;
+                int o = i * 4;
+                pixels[o] = v;
+                pixels[o + 1] = v;
+                pixels[o + 2] = v;
+                pixels[o + 3] = 255;
+            }
+
+            return new ShaderPreviewTexture(cellsX, cellsZ, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 0, 1, 1, 0)
+            {
+                AssetCacheKey = $"__terrain_holes:{terrainData.assetsFile?.fileName ?? string.Empty}:{terrainData.m_PathID}"
+            };
+        }
+
         Scene3DTerrainLayerBindings BindGroup(int group)
         {
             var bindings = new Scene3DTerrainLayerBindings(layers.Length);
             var values = bindings.Values;
+            if (holesTexture != null)
+            {
+                bindings.Textures["_TerrainHolesTexture"] = holesTexture;
+                values["_TerrainHolesTexture_TexelSize"] = new(1f / holesTexture.Width, 1f / holesTexture.Height, holesTexture.Width, holesTexture.Height);
+            }
             int passControlCount = hdrp ? groupCount : 1;
             for (int i = 0; i < passControlCount; i++)
             {

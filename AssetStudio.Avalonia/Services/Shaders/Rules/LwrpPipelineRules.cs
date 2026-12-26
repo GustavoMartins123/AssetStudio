@@ -17,6 +17,12 @@ internal static class LwrpPipelineRules
     internal const bool SupportsDBufferDecals = false;
     internal const bool SupportsRenderingLayers = false;
 
+    internal static bool IsLwrpGeneration(int urpGeneration) => urpGeneration is >= 4 and <= 6;
+
+    internal static bool IsLwrpOptions(Scene3DShaderPrepareOptions? options) =>
+        options is { IsLwrp: true }
+        || (options?.UrpSettings is { } urpSettings && IsLwrpGeneration(urpSettings.UrpGeneration));
+
     internal static bool IsLwrpPipelineTag(string trimmedTag) =>
         trimmedTag.Equals(RenderPipelineTagValue, StringComparison.OrdinalIgnoreCase);
 

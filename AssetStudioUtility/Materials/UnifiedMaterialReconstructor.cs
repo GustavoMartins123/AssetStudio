@@ -27,7 +27,8 @@ namespace AssetStudio
             "_Cull", "_CullMode", "_CullModeForward", "_RenderFace", "_DoubleSidedEnable",
             "_ZWrite", "_TransparentZWrite", "_ZTest",
             "_SrcBlend", "_DstBlend", "_SrcBlendAlpha", "_DstBlendAlpha",
-            "_BlendOp", "_BlendOpAlpha", "_ColorMask", "_AlphaToMask", "_QueueOffset"
+            "_BlendOp", "_BlendOpAlpha", "_ColorMask", "_AlphaToMask", "_QueueOffset",
+            "_BlendModePreserveSpecular", "_DistortionEnabled"
         };
         private static readonly HashSet<string> KnownStandardNumericProperties = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -59,6 +60,7 @@ namespace AssetStudio
             "_ReceiveShadows", "_WorkflowMode", "_UVSec", "_UVBase", "_UVBase0", "_UVDetail", "_UVEmissive",
             "_UVBump", "_UVNormal", "_UVMask", "_UVSpecular", "_UVOcclusion", "_UVClearCoat", "_UVHeight",
             "_Detail", "_EnableFogOnTransparent", "_EnableBlendModePreserveSpecularLighting",
+            "_BlendModePreserveSpecular", "_DistortionEnabled",
             "_RenderQueueType", "_TransparentSortPriority", "_SupportDecals", "_ReceivesSSR", "_ReceivesSSRTransparent",
             "_LayerCount", "_UseHeightBasedBlend", "_UseMainLayerInfluence", "_VertexColorMode",
             "_IridescenceMask", "_IridescenceThickness", "_Opacity"
@@ -989,11 +991,13 @@ namespace AssetStudio
                 IsWaterMaterial = subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass
                     && (MaterialPbrApproximationResolver.IsWaterName(shaderName) || MaterialPbrApproximationResolver.IsWaterName(materialName)),
                 IsUnlit = subFamily is ShaderPreviewSubFamily.UrpUnlit
+                    or ShaderPreviewSubFamily.UrpBakedLit
                     or ShaderPreviewSubFamily.UrpParticlesUnlit
                     or ShaderPreviewSubFamily.HdrpUnlit
                     or ShaderPreviewSubFamily.BuiltInUnlit
                     or ShaderPreviewSubFamily.BuiltInSpriteOrUi
-                    or ShaderPreviewSubFamily.CustomUnlit,
+                    or ShaderPreviewSubFamily.CustomUnlit
+                    || (subFamily == ShaderPreviewSubFamily.UrpSprite2D && shaderName.Contains("Unlit", StringComparison.OrdinalIgnoreCase)),
                 ShaderMetadata = shaderMetadata,
                 ShaderDefaults = shaderDefaults,
                 Colors = colors,
@@ -1356,7 +1360,7 @@ namespace AssetStudio
             bool hasUrpSpecularWorkflow = ctx.IsUrp
                 && ((ctx.Floats.TryGetValue("_WorkflowMode", out var wfMode) && wfMode < 0.5f)
                     || ctx.ValidKeywords.Contains("_SPECULAR_SETUP")
-                    || ctx.SubFamily == ShaderPreviewSubFamily.UrpSimpleLit);
+                    || ctx.SubFamily is ShaderPreviewSubFamily.UrpSimpleLit or ShaderPreviewSubFamily.UrpParticlesSimpleLit);
             bool hasMetallicGlossAssigned = HasAnyAssigned(ctx.TexEnvs, ctx.ResolvedTextures, MetallicGlossTexSlots);
             bool hasSpecGlossAssigned = HasAnyAssigned(ctx.TexEnvs, ctx.ResolvedTextures, SpecularGlossTexSlots);
             bool hasExplicitSpecColor = ctx.Colors.ContainsKey("_SpecColor")

@@ -309,11 +309,6 @@ internal static class VariantSelectionStage
             primaryAllowed = sceneAllowed;
         }
 
-        if (pipelineProvider.Kind == RenderPipelineKind.Urp)
-        {
-            return PrepareSingleColorPass(owner, ownerSub, definition, pipelineProvider, primaryKeywords, values, primaryAllowed, isPassCompatible);
-        }
-
         LegacyShaderPreviewPass? firstCompiled = null;
         string? firstIncompatibilityReason = null;
         Exception? firstError = null;
@@ -385,12 +380,15 @@ internal static class VariantSelectionStage
             }
         }
 
-        if (sceneOptions != null && pipelineProvider.Kind != RenderPipelineKind.Urp)
+        if (sceneOptions != null)
         {
             try
             {
-                var basePass = ShaderPassFilter.WithReaderLock(owner, () => RenderPipelineKeywordMatcher.PreparePassBestMatch(
-                    owner, ownerSub, definition, basePassKeywords, values, allowRelaxed: true, allowedRuntimeKeywords: null, isPassCompatible: isPassCompatible));
+                var basePass = ShaderPassFilter.WithReaderLock(owner, () => pipelineProvider.Kind == RenderPipelineKind.Urp
+                    ? VariantPairMatcher.PrepareUniversalPassBestMatch(
+                        owner, ownerSub, definition, basePassKeywords, values, allowedRuntimeKeywords: null, isPassCompatible: isPassCompatible)
+                    : RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                        owner, ownerSub, definition, basePassKeywords, values, allowRelaxed: true, allowedRuntimeKeywords: null, isPassCompatible: isPassCompatible));
                 if (isPassCompatible == null || isPassCompatible(basePass))
                 {
                     usedFallbackVariant = true;

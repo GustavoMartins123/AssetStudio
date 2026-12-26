@@ -25,6 +25,7 @@ internal static class AuxiliaryPassesStage
         PrepareHdrpDecalEmissive(ctx);
         PrepareUrpDecalEmissive(ctx);
         PrepareUrpDepthNormals(ctx);
+        PrepareUrpDepthOnly(ctx);
         PrepareHdrpDepthAndDecalBufferDepth(ctx);
         PrepareHdrpDistortion(ctx);
         PrepareBuiltInDepthPasses(ctx);
@@ -164,7 +165,9 @@ internal static class AuxiliaryPassesStage
     private static void PrepareUrpDecalEmissive(ShaderPreparationContext ctx)
     {
         if (!ctx.UrpDecalProjector || ctx.UrpDecalPass == null
+            || LwrpPipelineRules.IsLwrpOptions(ctx.SceneOptions)
             || ShaderPassFilter.IsMode(ctx.UrpDecalPass, "DecalProjectorForwardEmissive")
+            || ShaderPassFilter.IsMode(ctx.UrpDecalPass, "DecalMeshForwardEmissive")
             || ctx.SceneOptions?.UrpSettings is { DecalTechnique: 2 }
             || (ctx.Values.TryGetValue("_AffectEmission", out var urpAffectEmission) && urpAffectEmission.X == 0f))
         {
@@ -172,7 +175,7 @@ internal static class AuxiliaryPassesStage
         }
 
         var emissiveDef = ctx.Passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasGraphicsProgram
-            && ShaderPassFilter.IsMode(p.Pass, "DecalProjectorForwardEmissive")
+            && (ShaderPassFilter.IsMode(p.Pass, "DecalProjectorForwardEmissive") || ShaderPassFilter.IsMode(p.Pass, "DecalMeshForwardEmissive"))
             && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, p.Pass.Name)
             && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, p.Pass.LightMode));
         if (emissiveDef.Pass == null)
@@ -223,10 +226,11 @@ internal static class AuxiliaryPassesStage
 
         try
         {
+            bool isLwrp = LwrpPipelineRules.IsLwrpOptions(ctx.SceneOptions);
             var dnKeywords = new HashSet<string>(ctx.EnabledKeywords, StringComparer.Ordinal);
             var dnAllowed = new HashSet<string>(StringComparer.Ordinal);
             var dnDeclared = ShaderPassFilter.WithReaderLock(depthNormalsDef.Reader, () => depthNormalsDef.Reader.GetDeclaredKeywords(depthNormalsDef.Pass));
-            if (urpPrepassSettings.DecalLayers && dnDeclared.Contains("_WRITE_RENDERING_LAYERS"))
+            if (!isLwrp && (urpPrepassSettings.DecalLayers || urpPrepassSettings.LightLayers) && dnDeclared.Contains("_WRITE_RENDERING_LAYERS"))
             {
                 dnKeywords.Add("_WRITE_RENDERING_LAYERS");
                 dnAllowed.Add("_WRITE_RENDERING_LAYERS");
@@ -251,6 +255,68 @@ internal static class AuxiliaryPassesStage
                 ShaderPreparationDiagnosticSeverity.Info,
                 depthNormalsDef.Pass.DisplayName);
             ctx.UrpDepthNormalsDraw = null;
+        }
+    }
+
+    private static void PrepareUrpDepthOnly(ShaderPreparationContext ctx)
+    {
+        if (ctx.HdrpDecalProjector || ctx.UrpDecalProjector || ctx.ForceLinearSkybox
+            || ctx.PipelineProvider.Kind != RenderPipelineKind.Urp
+            || ctx.SceneOptions == null
+            || ctx.RenderQueue > 2500
+            || ctx.Geometry is not (ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane or ShaderPreviewGeometry.Terrain or ShaderPreviewGeometry.Particles))
+        {
+            return;
+        }
+
+        var depthOnlyDef = ctx.Passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasGraphicsProgram
+            && ShaderPassFilter.IsMode(p.Pass, "DepthOnly")
+            && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, p.Pass.Name)
+            && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, p.Pass.LightMode));
+        if (depthOnlyDef.Pass == null)
+        {
+            return;
+        }
+
+        try
+        {
+            bool isLwrp = LwrpPipelineRules.IsLwrpOptions(ctx.SceneOptions);
+            var doKeywords = new HashSet<string>(ctx.EnabledKeywords, StringComparer.Ordinal);
+            doKeywords.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
+            doKeywords.ExceptWith(RenderPipelineKeywordMatcher.LightmapKeywords);
+            var doAllowed = new HashSet<string>(StringComparer.Ordinal);
+            var doDeclared = ShaderPassFilter.WithReaderLock(depthOnlyDef.Reader, () => depthOnlyDef.Reader.GetDeclaredKeywords(depthOnlyDef.Pass));
+            if (!isLwrp
+                && ctx.SceneOptions.UrpSettings is { } urpSettings
+                && (urpSettings.DecalLayers || urpSettings.LightLayers)
+                && doDeclared.Contains("_WRITE_RENDERING_LAYERS"))
+            {
+                doKeywords.Add("_WRITE_RENDERING_LAYERS");
+                doAllowed.Add("_WRITE_RENDERING_LAYERS");
+            }
+            var predicate = ctx.EffectivePassPredicate ?? CompatibilityAndFallbackStage.IsSceneCompatiblePass;
+            var doPass = ShaderPassFilter.WithReaderLock(depthOnlyDef.Reader, () =>
+                VariantPairMatcher.PrepareUniversalPassBestMatch(depthOnlyDef.Reader, depthOnlyDef.Sub, depthOnlyDef.Pass, doKeywords, ctx.Values, doAllowed, predicate));
+            if (!predicate(doPass))
+            {
+                return;
+            }
+            var instancedDoPass = VariantSelectionStage.MaterialAllowsInstancing(ctx.Material, ctx.EnabledKeywords, ctx.Values)
+                ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
+                    depthOnlyDef.Reader, depthOnlyDef.Sub, depthOnlyDef.Pass, doPass, ctx.Values, predicate,
+                    CompatibilityAndFallbackStage.IsSceneCompatiblePass)
+                : null;
+            ctx.DepthOnlyDraw = new ShaderPreviewDraw(doPass, ctx.Lights[0]) { InstancedPass = instancedDoPass };
+        }
+        catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+        {
+            ctx.Diagnostics.RecordDiagnostic(
+                "UrpDepthOnlySkipped",
+                "AuxiliaryPasses",
+                $"Skipped optional URP DepthOnly pass '{depthOnlyDef.Pass.DisplayName}': {error.Message}",
+                ShaderPreparationDiagnosticSeverity.Info,
+                depthOnlyDef.Pass.DisplayName);
+            ctx.DepthOnlyDraw = null;
         }
     }
 

@@ -71,7 +71,10 @@ internal sealed record UrpDeferredRoutingDecision(
     int PrimaryPassIndex,
     string? SelectedLightMode,
     UrpMaterialPassClassification Classification,
-    UrpDeferredDiagnostic? Diagnostic = null);
+    UrpDeferredDiagnostic? Diagnostic = null)
+{
+    internal bool UsesClusteredLighting { get; init; }
+}
 
 internal sealed record UrpDeferredMaterialInput(
     string MaterialName,
@@ -241,6 +244,7 @@ internal static class UrpDeferredPipelineCoordinator
     {
         var classification = ClassifyPasses(passes);
         bool deferredActive = IsDeferredPath(rendererMode);
+        bool clusteredActive = UsesClusteredLighting(rendererMode);
 
         // Deferred-only materials must never silently fall back to UniversalForward.
         if (classification.IsDeferredOnly)
@@ -252,7 +256,10 @@ internal static class UrpDeferredPipelineCoordinator
                     UrpDeferredRouteKind.DeferredGBuffer,
                     gbufferIndex,
                     passes[gbufferIndex].LightMode,
-                    classification);
+                    classification)
+                {
+                    UsesClusteredLighting = clusteredActive
+                };
             }
 
             return new UrpDeferredRoutingDecision(
@@ -265,7 +272,10 @@ internal static class UrpDeferredPipelineCoordinator
                     materialName,
                     shaderName,
                     "Material exposes only a UniversalGBuffer pass, and URP deferred lighting resolve is unavailable.",
-                    rendererMode));
+                    rendererMode))
+            {
+                UsesClusteredLighting = clusteredActive
+            };
         }
 
         if (deferredActive && !isTransparent)
@@ -277,7 +287,10 @@ internal static class UrpDeferredPipelineCoordinator
                     UrpDeferredRouteKind.PostDeferredForwardOnly,
                     idx,
                     passes[idx].LightMode,
-                    classification);
+                    classification)
+                {
+                    UsesClusteredLighting = clusteredActive
+                };
             }
 
             if (classification.HasEnabledGBuffer && deferredResolveAvailable)
@@ -287,7 +300,10 @@ internal static class UrpDeferredPipelineCoordinator
                     UrpDeferredRouteKind.DeferredGBuffer,
                     idx,
                     passes[idx].LightMode,
-                    classification);
+                    classification)
+                {
+                    UsesClusteredLighting = clusteredActive
+                };
             }
         }
 
@@ -298,7 +314,10 @@ internal static class UrpDeferredPipelineCoordinator
                 deferredActive && !isTransparent ? UrpDeferredRouteKind.PostDeferredForwardOnly : UrpDeferredRouteKind.Forward,
                 idx,
                 passes[idx].LightMode,
-                classification);
+                classification)
+            {
+                UsesClusteredLighting = clusteredActive
+            };
         }
 
         if (classification.HasEnabledForward)
@@ -308,7 +327,10 @@ internal static class UrpDeferredPipelineCoordinator
                 UrpDeferredRouteKind.Forward,
                 idx,
                 passes[idx].LightMode,
-                classification);
+                classification)
+            {
+                UsesClusteredLighting = clusteredActive
+            };
         }
 
         if (classification.DefaultUnlitPassIndices.Count > 0)
@@ -318,14 +340,20 @@ internal static class UrpDeferredPipelineCoordinator
                 UrpDeferredRouteKind.Forward,
                 idx,
                 string.IsNullOrWhiteSpace(passes[idx].LightMode) ? "SRPDefaultUnlit" : passes[idx].LightMode,
-                classification);
+                classification)
+            {
+                UsesClusteredLighting = clusteredActive
+            };
         }
 
         return new UrpDeferredRoutingDecision(
             UrpDeferredRouteKind.NoColorPass,
             -1,
             null,
-            classification);
+            classification)
+        {
+            UsesClusteredLighting = clusteredActive
+        };
     }
 
     internal static UrpDeferredFramePlan BuildFramePlan(

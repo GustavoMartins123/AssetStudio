@@ -36,6 +36,29 @@ internal static class ShaderGraphRules
         return false;
     }
 
+    internal static bool IsShaderGraphReader(ShaderPreviewReader reader, Shader? shader = null)
+    {
+        if (IsShaderGraphShader(reader.Name, shader))
+        {
+            return true;
+        }
+        foreach (string key in reader.TextureDefaults.Keys)
+        {
+            if (IsGuidPropertyName(key))
+            {
+                return true;
+            }
+        }
+        foreach (string key in reader.Values.Keys)
+        {
+            if (IsGuidPropertyName(key))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     internal static bool IsGuidPropertyName(string? propertyName)
     {
         if (string.IsNullOrEmpty(propertyName))
@@ -157,7 +180,16 @@ internal static class ShaderGraphRules
         ShaderPreviewSubShader subShader,
         Material? material,
         HashSet<string> enabledKeywords,
-        IReadOnlyDictionary<string, NumericsVector4> values)
+        IReadOnlyDictionary<string, NumericsVector4> values) =>
+        InferStructuralSurfaceKeywords(reader, subShader, material, enabledKeywords, values, shader: null);
+
+    internal static void InferStructuralSurfaceKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        Material? material,
+        HashSet<string> enabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        Shader? shader)
     {
         bool wantsAlphaTest =
             (values.TryGetValue("_AlphaClip", out var alphaClip) && alphaClip.X >= 0.5f)
@@ -174,9 +206,8 @@ internal static class ShaderGraphRules
             TryAddDeclaredKeyword(reader, subShader, material, enabledKeywords, "_ALPHAPREMULTIPLY_ON", true);
         }
 
-        bool isShaderGraph = IsShaderGraphShader(reader.Name);
-        bool hasAuthoredValidKeywords = material?.m_ValidKeywords is { Length: > 0 };
-        if (material != null && isShaderGraph && !hasAuthoredValidKeywords)
+        bool isShaderGraph = IsShaderGraphReader(reader, shader);
+        if (material != null && isShaderGraph)
         {
             bool hasNormalMap = HasBoundTexture(material, "_BumpMap") || HasBoundTexture(material, "_NormalMap");
             if (hasNormalMap)

@@ -64,7 +64,8 @@ internal static class Scene3DKeywordPolicy
 
         if (pipelineKind != RenderPipelineKind.BuiltIn)
         {
-            UrpPipelineRules.ApplyScene3DShadowKeywords(passDeclared, enableShadows, keywords, allowed);
+            bool isLwrp = LwrpPipelineRules.IsLwrpOptions(options);
+            UrpPipelineRules.ApplyScene3DShadowKeywords(passDeclared, enableShadows, keywords, allowed, options.UrpSettings, isLwrp);
         }
         else
         {
@@ -95,7 +96,10 @@ internal static class Scene3DKeywordPolicy
             && options.EnableLightmap
             && passDeclared.Contains("LIGHTMAP_ON");
 
-        bool preferForwardPlus = UrpPipelineRules.ShouldPreferForwardPlus(pipelineKind, passDeclared, options);
+        bool isLwrp = LwrpPipelineRules.IsLwrpOptions(options);
+        bool explicitClustered = !isLwrp && options.UrpSettings is { UsesClusteredLighting: true };
+        bool preferForwardPlus = explicitClustered
+            && UrpPipelineRules.ShouldPreferForwardPlus(pipelineKind, passDeclared, options);
         if (preferForwardPlus)
         {
             UrpPipelineRules.ApplyForwardPlusKeywords(passDeclared, options.UrpSettings, keywords, allowed);
@@ -106,7 +110,12 @@ internal static class Scene3DKeywordPolicy
         {
             if (pipelineKind != RenderPipelineKind.BuiltIn)
             {
-                UrpPipelineRules.ApplySrpAdditionalLightKeywords(passDeclared, keywords, allowed);
+                if (UrpPipelineRules.ShouldPreferForwardPlus(pipelineKind, passDeclared, options))
+                {
+                    UrpPipelineRules.ApplyForwardPlusKeywords(passDeclared, options.UrpSettings, keywords, allowed);
+                    return true;
+                }
+                UrpPipelineRules.ApplySrpAdditionalLightKeywords(passDeclared, keywords, allowed, options.UrpSettings, isLwrp);
             }
             else
             {
