@@ -263,6 +263,7 @@ internal sealed record FallbackPbrMaterialData(
     public float Ior { get; init; } = 1.5f;
     public float SubsurfaceMask { get; init; }
     public NumericsVector3 SubsurfaceColorLinear { get; init; } = NumericsVector3.One;
+    public float EmissiveExposureWeight { get; init; } = 1f;
     public MaterialInstanceOverrides? InstanceOverrides { get; init; }
     public ShaderPreviewCull? CullMode { get; init; }
     public bool? ZWrite { get; init; }

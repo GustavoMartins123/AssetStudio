@@ -19,6 +19,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private void DisposeHdrpSkyAndPostResources()
         {
             DisposeHdrpPostFxResources();
+            DisposeHdrpAuxiliaryResources();
             ClearHdrpPrefilteredProbes();
             _hdrpSkyCubemaps.Clear();
             ReleaseTexture(_hdrpExposureTexture);
@@ -29,6 +30,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_hdrpSkyCubeArray);
             ReleaseTexture(_hdrpStudioCube);
             ReleaseTexture(_hdrpStudioCubeArray);
+            ReleaseTexture(_hdrpAmbientFallbackCube);
+            ReleaseTexture(_hdrpAmbientFallbackCubeArray);
             ReleaseTexture(_hdrpSkyStripTarget);
             ReleaseBuffer(_hdrpSkyCopyCb);
             ReleaseBuffer(_hdrpSkyStripCb);
@@ -66,6 +69,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpStudioCubeArray = default;
             _hdrpStudioSh = default;
             _hdrpStudioBaked = false;
+            _hdrpAmbientFallbackCube = default;
+            _hdrpAmbientFallbackCubeArray = default;
+            _hdrpAmbientFallbackBaked = false;
             _hdrpSkyStripTarget = default;
             ReleaseGraphicsPipeline(_hdrpSkyCopyPipeline);
             ReleaseGraphicsPipeline(_hdrpSkyStripPipeline);
@@ -166,6 +172,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _anyVisibleUrpEmissiveProjector = false;
             _urpDBufferDirty = false;
             ReleaseHdrpAndUrpDecalTargets();
+            ReleaseHdrpAuxiliaryRenderTargets();
+            ClearHdrpCustomPassTracking();
         }
 
         private void ReleaseHdrpAndUrpDecalTargets()
@@ -206,6 +214,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseBuffer(_hdrpShadowDatasBuffer);
             ReleaseBuffer(_hdrpShadowDatasBuffer240);
             ReleaseHdrpAndUrpDecalTargets();
+            ReleaseHdrpAuxiliaryRenderTargets();
+            ClearHdrpCustomPassTracking();
             _urpDecalProjectors = [];
             _visibleUrpProjectorsScratch.Clear();
             _urpDepthNormalsIndicesScratch.Clear();

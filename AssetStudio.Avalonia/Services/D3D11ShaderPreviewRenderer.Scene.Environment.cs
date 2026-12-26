@@ -61,6 +61,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public GpuTextureHandle HdrpProjection;
             public HdrpProbeVolume Volume;
             public long HdrpVisibleRender = -1;
+            public uint LightLayerMask = uint.MaxValue;
             public NumericsVector4 HdrpProjectionParams;
             public int MipCount { get; } = mipCount;
             public ShaderPreviewRenderer.GpuTexture Cubemap { get; } = cubemap;
@@ -395,7 +396,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         gpuTex,
                         hdrLinear,
                         hdrGamma,
-                        hdrFallback));
+                        hdrFallback)
+                    {
+                        LightLayerMask = probe.LightLayerMask
+                    });
 
                     hdrpProbeList.Add(BuildHdrpProbeInfoForEntry(probe, i));
                 }
@@ -1188,7 +1192,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             bool hdrpLit = frameCtx.HasHdrpLitDraws && draw.IsFallbackPbr && GetFallbackMaterialByKey(draw.MaterialKey).IsLit;
-            ResolveReflectionProbes(in draw, drawCtx.WorldCenterLH, hdrpLit, out var probe0, out var probe1, out var blendWeight0);
+            bool filterHdrpLayers = frameCtx.IsHdrpScene && (frameCtx.ResolvedHdrpFrameSettings ?? frameCtx.SceneLighting?.Environment?.HdrpSettings) is { LightLayers: true };
+            uint drawLayerMask = filterHdrpLayers ? draw.RenderingLayerMask : uint.MaxValue;
+            ResolveReflectionProbes(in draw, drawCtx.WorldCenterLH, hdrpLit, out var probe0, out var probe1, out var blendWeight0, drawLayerMask);
 
             if (hdrpLit)
             {
@@ -1293,26 +1299,43 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
 
         private void ResolveReflectionProbes(in Scene3DShaderDraw draw, NumericsVector3 center, bool hdrpLit,
-            out CompiledReflectionProbe? probe0, out CompiledReflectionProbe? probe1, out float blendWeight0)
+            out CompiledReflectionProbe? probe0, out CompiledReflectionProbe? probe1, out float blendWeight0,
+            uint renderingLayerMask = uint.MaxValue)
         {
             probe0 = probe1 = null;
             blendWeight0 = 1f;
             if (draw.ReflectionProbeIndex >= 0 && draw.ReflectionProbeIndex < _reflectionProbes.Count)
             {
-                probe0 = _reflectionProbes[draw.ReflectionProbeIndex];
+                var p0 = _reflectionProbes[draw.ReflectionProbeIndex];
+                if ((p0.LightLayerMask & renderingLayerMask) != 0u)
+                {
+                    probe0 = p0;
+                }
                 if (draw.SecondaryReflectionProbeIndex >= 0
                     && draw.SecondaryReflectionProbeIndex < _reflectionProbes.Count
                     && draw.SecondaryReflectionProbeIndex != draw.ReflectionProbeIndex)
                 {
-                    probe1 = _reflectionProbes[draw.SecondaryReflectionProbeIndex];
-                    blendWeight0 = float.IsFinite(draw.ReflectionProbeBlendWeight)
-                        ? Math.Clamp(draw.ReflectionProbeBlendWeight, 0f, 1f)
-                        : 1f;
+                    var p1 = _reflectionProbes[draw.SecondaryReflectionProbeIndex];
+                    if ((p1.LightLayerMask & renderingLayerMask) != 0u)
+                    {
+                        if (probe0 == null)
+                        {
+                            probe0 = p1;
+                            blendWeight0 = 1f;
+                        }
+                        else
+                        {
+                            probe1 = p1;
+                            blendWeight0 = float.IsFinite(draw.ReflectionProbeBlendWeight)
+                                ? Math.Clamp(draw.ReflectionProbeBlendWeight, 0f, 1f)
+                                : 1f;
+                        }
+                    }
                 }
             }
-            else if (_reflectionProbes.Count > 0)
+            if (probe0 == null && _reflectionProbes.Count > 0)
             {
-                SelectDualReflectionProbesAtPoint(center, hdrpLit, out probe0, out probe1, out blendWeight0);
+                SelectDualReflectionProbesAtPoint(center, hdrpLit, out probe0, out probe1, out blendWeight0, renderingLayerMask);
             }
             if (!hdrpLit || probe1 == null)
                 return;
@@ -1333,7 +1356,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool hdrpLit,
             out CompiledReflectionProbe? primary,
             out CompiledReflectionProbe? secondary,
-            out float primaryBlendWeight)
+            out float primaryBlendWeight,
+            uint renderingLayerMask = uint.MaxValue)
         {
             primary = null;
             secondary = null;
@@ -1353,6 +1377,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 var probe = _reflectionProbes[i];
                 if (hdrpLit && probe.HdrpVisibleRender != _renderCallSeq)
+                    continue;
+                if (renderingLayerMask != uint.MaxValue && (probe.LightLayerMask & renderingLayerMask) == 0u)
                     continue;
                 var boxCenter = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
                 var point = center;

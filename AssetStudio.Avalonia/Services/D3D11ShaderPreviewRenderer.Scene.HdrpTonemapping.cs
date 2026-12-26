@@ -112,7 +112,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Vec4 smhRanges = default;
             Vec4 postFxFlags = default;
 
-            if (frameCtx.AdvancedPostFx.HasHdrpExtendedColorGrading)
+            var effectiveWb = state.WhiteBalance ?? frameCtx.AdvancedPostFx.WhiteBalance;
+            var effectiveLgg = state.LiftGammaGain ?? frameCtx.AdvancedPostFx.LiftGammaGain;
+            var effectiveSmh = state.ShadowsMidtonesHighlights ?? frameCtx.AdvancedPostFx.ShadowsMidtonesHighlights;
+            if (effectiveWb.HasValue || effectiveLgg.HasValue || effectiveSmh.HasValue)
             {
                 wbCoeffs = new Vec4(1f, 1f, 1f, 0f);
                 lggGamma = new Vec4(1f, 1f, 1f, 0f);
@@ -122,7 +125,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 smhHighlights = new Vec4(1f, 1f, 1f, 0f);
                 smhRanges = new Vec4(0f, 0.3f, 0.55f, 1f);
 
-                if (frameCtx.AdvancedPostFx.WhiteBalance is { } wb)
+                if (effectiveWb is { } wb)
                 {
                     float temp = float.IsFinite(wb.Temperature) ? Math.Clamp(wb.Temperature, -100f, 100f) : 0f;
                     float tint = float.IsFinite(wb.Tint) ? Math.Clamp(wb.Tint, -100f, 100f) : 0f;
@@ -132,7 +135,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         hasWhiteBalance = true;
                     }
                 }
-                if (frameCtx.AdvancedPostFx.LiftGammaGain is { } lgg)
+                if (effectiveLgg is { } lgg)
                 {
                     PrepareUrpLiftGammaGain(lgg, out var lift, out var invGamma, out var gain);
                     if (lift.LengthSquared() > 1e-8f
@@ -145,7 +148,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         hasLgg = true;
                     }
                 }
-                if (frameCtx.AdvancedPostFx.ShadowsMidtonesHighlights is { } smh)
+                if (effectiveSmh is { } smh)
                 {
                     PrepareUrpShadowsMidtonesHighlights(smh, out var shadows, out var midtones, out var highlights, out smhRanges);
                     if (Vec3.DistanceSquared(shadows, Vec3.One) > 1e-8f

@@ -20,6 +20,7 @@ cbuffer DirectionalCascades : register(b1)
 };
 
 Texture2D<float> ShadowAtlas : register(t0);
+Texture2D<float4> ExposureTexture : register(t1);
 SamplerState PointClamp : register(s0);
 RWTexture3D<float4> Fog : register(u0);
 
@@ -73,6 +74,7 @@ void HdrpVolumetricFog(uint3 id : SV_DispatchThreadID)
         phase = 1.5 * (1.0 - g2) * (1.0 + mu * mu) / ((2.0 + g2) * pow(max(1.0 + g2 - 2.0 * g * mu, 1e-5), 1.5));
     float3 source = LightColorAndExposure.rgb * phase;
     float3 ambient = AmbientColor.rgb * Scattering.z;
+    float expScale = LightColorAndExposure.w < 0.0 ? ExposureTexture.Load(int3(0, 0, 0)).x : LightColorAndExposure.w;
     float invLightY = rcp(max(LightDirAndShadow.y, 0.001));
     float3 radiance = 0.0;
     float visibility = 1.0;
@@ -88,7 +90,7 @@ void HdrpVolumetricFog(uint3 id : SV_DispatchThreadID)
         float sunlight = exp(-Medium.x * column * invLightY);
         if (Scattering.w > 0)
             sunlight *= ShadowVisibility(p);
-        float3 scatter = (ambient + source * sunlight) * AlbedoAndMaxDistance.xyz * LightColorAndExposure.w;
+        float3 scatter = (ambient + source * sunlight) * AlbedoAndMaxDistance.xyz * expScale;
         float halfStep = exp(-0.5 * Medium.x * density * (end - start));
         radiance += visibility * (1.0 - halfStep) * scatter;
         visibility *= halfStep;

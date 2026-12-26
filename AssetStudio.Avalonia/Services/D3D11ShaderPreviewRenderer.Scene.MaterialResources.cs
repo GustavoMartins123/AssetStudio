@@ -251,6 +251,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public CompiledPass? HdrpDepthPass { get; init; }
             public CompiledPass? HdrpDecalBufferDepthPass { get; init; }
             public CompiledPass? HdrpDecalEmissivePass { get; init; }
+            public CompiledPass? HdrpTransparentBackfacePass { get; init; }
+            public CompiledPass? HdrpTransparentDepthPrepassPass { get; init; }
+            public CompiledPass? HdrpTransparentDepthPostpassPass { get; init; }
+            public CompiledPass? HdrpMotionVectorsPass { get; init; }
             public CompiledPass? HdrpDistortionPass { get; init; }
             public CompiledPass? UrpDepthNormalsPass { get; init; }
             public bool UrpDepthNormalsWritesRenderingLayers { get; init; }
@@ -439,7 +443,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return TryGetMaterial(draw.MaterialKey, out var mat) ? mat.Scene.RenderQueue : 3000;
         }
 
-        public void AddMaterial(int key, ShaderPreviewScene scene)
+        public void AddMaterial(int key, ShaderPreviewScene scene) =>
+            AddMaterialCore(key, scene, allowScreenQuad: false);
+
+        private void AddMaterialCore(int key, ShaderPreviewScene scene, bool allowScreenQuad)
         {
             ArgumentNullException.ThrowIfNull(scene);
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -454,7 +461,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (scene.Geometry is not (ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane
                 or ShaderPreviewGeometry.Terrain or ShaderPreviewGeometry.Particles
-                or ShaderPreviewGeometry.Skybox))
+                or ShaderPreviewGeometry.Skybox)
+                && !(allowScreenQuad && scene.Geometry == ShaderPreviewGeometry.ScreenQuad))
             {
                 throw new NotSupportedException($"the shader draws {scene.Geometry} geometry");
             }
@@ -481,6 +489,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CompiledPass? hdrpDepthPass = null;
             CompiledPass? hdrpDecalBufferDepthPass = null;
             CompiledPass? hdrpDecalEmissivePass = null;
+            CompiledPass? hdrpTransparentBackfacePass = null;
+            CompiledPass? hdrpTransparentDepthPrepassPass = null;
+            CompiledPass? hdrpTransparentDepthPostpassPass = null;
+            CompiledPass? hdrpMotionVectorsPass = null;
             CompiledPass? hdrpDistortionPass = null;
             CompiledPass? urpDepthNormalsPass = null;
             bool urpDepthNormalsWritesRenderingLayers = false;
@@ -599,6 +611,50 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             hdrpDecalEmissivePass = null;
                         }
                     }
+                    if (scene.HdrpTransparentBackfaceDraw is { } transBackDraw)
+                    {
+                        try
+                        {
+                            hdrpTransparentBackfacePass = CompileCameraPass(transBackDraw, depthOnly: false, targetFormatsOverride: null, clearTargetFormats: true, deferPipelineCreation: true);
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        {
+                            hdrpTransparentBackfacePass = null;
+                        }
+                    }
+                    if (scene.HdrpTransparentDepthPrepassDraw is { } transDepthPreDraw)
+                    {
+                        try
+                        {
+                            hdrpTransparentDepthPrepassPass = CompileCameraPass(transDepthPreDraw, depthOnly: true, deferPipelineCreation: true);
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        {
+                            hdrpTransparentDepthPrepassPass = null;
+                        }
+                    }
+                    if (scene.HdrpTransparentDepthPostpassDraw is { } transDepthPostDraw)
+                    {
+                        try
+                        {
+                            hdrpTransparentDepthPostpassPass = CompileCameraPass(transDepthPostDraw, depthOnly: true, deferPipelineCreation: true);
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        {
+                            hdrpTransparentDepthPostpassPass = null;
+                        }
+                    }
+                    if (scene.HdrpMotionVectorsDraw is { } motionVecDraw)
+                    {
+                        try
+                        {
+                            hdrpMotionVectorsPass = CompileCameraPass(motionVecDraw, depthOnly: false, targetFormatsOverride: HdrpMotionVectorsFormats, deferPipelineCreation: true);
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        {
+                            hdrpMotionVectorsPass = null;
+                        }
+                    }
                     if (scene.UrpDepthNormalsDraw is { } urpDepthNormalsDraw)
                     {
                         try
@@ -646,8 +702,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     CompiledPass CompileCameraPass(ShaderPreviewDraw draw, bool depthOnly, PreviewTextureFormat[]? targetFormatsOverride = null, bool forceColorWriteMask = false, bool clearTargetFormats = false, bool deferPipelineCreation = false, bool trackScreenSpaceShadow = true)
                     {
-                        if ((!isDeferredGBuffer && draw.Output != null) || draw.Inputs?.Count > 0 || draw.ComputeBuffers?.Count > 0 || draw.Geometry != null
-                            || draw.Viewport != null || draw.ProceduralVertexCount != 0 || draw.Billboard != null
+                        if ((!isDeferredGBuffer && draw.Output != null) || draw.Inputs?.Count > 0 || draw.ComputeBuffers?.Count > 0
+                            || (draw.Geometry != null && !(allowScreenQuad && draw.Geometry == ShaderPreviewGeometry.ScreenQuad))
+                            || draw.Viewport != null
+                            || (draw.ProceduralVertexCount != 0 && !allowScreenQuad)
+                            || draw.Billboard != null
                             || draw.PointPass != ShaderPreviewPointPass.None || draw.SkyboxSide >= 0)
                         {
                             throw new NotSupportedException($"pass '{draw.Pass.PassName}' needs a special preview setup");
@@ -1077,6 +1136,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         HdrpDepthPass = hdrpDepthPass,
                         HdrpDecalBufferDepthPass = hdrpDecalBufferDepthPass,
                         HdrpDecalEmissivePass = hdrpDecalEmissivePass,
+                        HdrpTransparentBackfacePass = hdrpTransparentBackfacePass,
+                        HdrpTransparentDepthPrepassPass = hdrpTransparentDepthPrepassPass,
+                        HdrpTransparentDepthPostpassPass = hdrpTransparentDepthPostpassPass,
+                        HdrpMotionVectorsPass = hdrpMotionVectorsPass,
                         HdrpDistortionPass = hdrpDistortionPass,
                         UrpDepthNormalsPass = urpDepthNormalsPass,
                         UrpDepthNormalsWritesRenderingLayers = urpDepthNormalsWritesRenderingLayers,
@@ -1098,6 +1161,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             urpDepthNormalsPass,
                             urpDecalEmissivePass,
                             hdrpDistortionPass)
+                            || hdrpTransparentBackfacePass?.Operation.Pass.State.Stencil != null
+                            || hdrpTransparentDepthPrepassPass?.Operation.Pass.State.Stencil != null
+                            || hdrpTransparentDepthPostpassPass?.Operation.Pass.State.Stencil != null
+                            || hdrpMotionVectorsPass?.Operation.Pass.State.Stencil != null
                             || (postDeferredAddPasses != null && postDeferredAddPasses.Any(static p => p.Operation.Pass.State.Stencil != null)),
                         CanUseSinglePassHdrpGBuffer = ComputeCanUseSinglePassHdrpGBuffer(
                             isDeferredGBuffer,
@@ -1519,6 +1586,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         // Draw site passes useOverlayTransparentBlend: false.
                         if (!RunStep(() => TryPrecompileColorPass(decalEmissive, transparent: false, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                    }
+                    if (material.HdrpTransparentBackfacePass is { } transBack)
+                    {
+                        if (!RunStep(() => TryPrecompileColorPass(transBack, transparent: true, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                    }
+                    if (material.HdrpTransparentDepthPrepassPass is { } transDepthPre)
+                    {
+                        if (!RunStep(() => TryPrecompileDepthOnlyPass(transDepthPre, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                    }
+                    if (material.HdrpTransparentDepthPostpassPass is { } transDepthPost)
+                    {
+                        if (!RunStep(() => TryPrecompileDepthOnlyPass(transDepthPost, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                    }
+                    if (material.HdrpMotionVectorsPass is { } motionVec)
+                    {
+                        if (!RunStep(() => TryPrecompileColorPass(motionVec, transparent: false, defaultLayout), out int yieldAt))
                         {
                             return yieldAt;
                         }

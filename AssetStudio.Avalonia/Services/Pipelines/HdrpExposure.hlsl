@@ -45,7 +45,7 @@ float4 HdrpAutoExpDown128Ps(float4 position : SV_Position, float2 uv : TEXCOORD0
     float ev = 0.25 * (MeterEV(uv - offset, scale, 1e-4) + MeterEV(uv + offset, scale, 1e-4)
         + MeterEV(uv + float2(offset.x, -offset.y), scale, 1e-4)
         + MeterEV(uv + float2(-offset.x, offset.y), scale, 1e-4));
-    float weight = Weight(uv, 1024.0.xx);
+    float weight = Weight(uv, rcp(SourceParams.xy));
     return float4(ev * weight, weight, 0, 0);
 }
 #endif

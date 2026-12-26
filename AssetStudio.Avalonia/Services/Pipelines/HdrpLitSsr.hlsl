@@ -48,12 +48,12 @@ float ReadDepth(int2 cell, int level)
 
 float3 DecodeNormal(float3 rgb)
 {
-    uint3 bytes = (uint3)round(rgb * 255.0);
-    uint2 upper = uint2(bytes.z & 15, bytes.z >> 4);
-    float2 oct = (float2(bytes.xy | (upper << 8)) - 2048.0) / 2047.0;
+    uint3 bytes = (uint3)(rgb * 255.5);
+    uint2 code = bytes.xy | (uint2(bytes.z & 15, bytes.z >> 4) << 8);
+    float2 oct = code * (2.0 / 4095.0) - 1.0;
     float3 n = float3(oct, 1.0 - abs(oct.x) - abs(oct.y));
     float fold = saturate(-n.z);
-    n.xy += float2(n.x < 0.0 ? fold : -fold, n.y < 0.0 ? fold : -fold);
+    n.xy += float2(n.x >= 0.0 ? -fold : fold, n.y >= 0.0 ? -fold : fold);
     return normalize(n);
 }
 

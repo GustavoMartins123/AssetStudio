@@ -2185,54 +2185,61 @@ internal static class SceneRendererBuiltinShaders
         "AAIAAAAaABAAAgAAAAAAAAhCABAAAAAAABoAEIBBAAAAAAAAAAFAAAAAAIA/NwAACXIgEAAAAAAABgAQAAAAAACmChAAAAAAAFYF" +
         "EAAAAAAANgAABYIgEAAAAAAAAUAAAAAAgD8+AAAB");
 
-    // Precompiled SM 4.0 DXBC (3284 bytes)
+    // Precompiled SM 4.0 DXBC (3928 bytes)
     private static readonly byte[] _HdrpAutoExpDown128Ps = Convert.FromBase64String(
-        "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");
+        "RFhCQ7OrfOapnrGYsj+T5u8GfNEBAAAAWA8AAAUAAAA0AAAAtAEAAAwCAABAAgAA3A4AAFJERUZ4AQAAAQAAAMAAAAAEAAAAHAAA" +
+        "AAAE//8AgQAATgEAAJwAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAABAAAAqAAAAAIAAAAFAAAABAAAAP////8AAAAAAQAAAA0A" +
+        "AACuAAAAAgAAAAUAAAAEAAAA/////wEAAAABAAAADQAAALcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAABAAAATGluZWFyQ2xh" +
+        "bXAASW5wdXQARXhwb3N1cmUATWV0ZXIAq6urtwAAAAMAAADYAAAAMAAAAAAAAAAAAAAAIAEAAAAAAAAQAAAAAgAAACwBAAAAAAAA" +
+        "PAEAABAAAAAQAAAAAgAAACwBAAAAAAAASQEAACAAAAAQAAAAAgAAACwBAAAAAAAATWV0ZXJQYXJhbXMAAQADAAEABAAAAAAAAAAA" +
+        "AFNvdXJjZVBhcmFtcwBNYXNrAE1pY3Jvc29mdCAoUikgSExTTCBTaGFkZXIgQ29tcGlsZXIgMTAuMQCrq0lTR05QAAAAAgAAAAgA" +
+        "AAA4AAAAAAAAAAEAAAADAAAAAAAAAA8AAABEAAAAAAAAAAAAAAADAAAAAQAAAAMDAABTVl9Qb3NpdGlvbgBURVhDT09SRACrq6tP" +
+        "U0dOLAAAAAEAAAAIAAAAIAAAAAAAAAAAAAAAAwAAAAAAAAAPAAAAU1ZfVGFyZ2V0AKurU0hEUpQMAABAAAAAJQMAAFkAAARGjiAA" +
+        "AAAAAAMAAABaAAADAGAQAAAAAABYGAAEAHAQAAAAAABVVQAAWBgABABwEAABAAAAVVUAAGIQAAMyEBAAAQAAAGUAAAPyIBAAAAAA" +
+        "AGgAAAIDAAAALQAACvIAEAAAAAAAAkAAAAAAAAAAAAAAAAAAAAAAAABGfhAAAQAAADEAAAgSABAAAAAAAAFAAAAAAAAAKoAgAAAA" +
+        "AAAAAAAAHwAEAwoAEAAAAAAASAAAC/IAEAABAAAARhAQAAEAAABGfhAAAAAAAABgEAAAAAAAAUAAAAAAAAAQAAAKEgAQAAAAAABG" +
+        "AhAAAQAAAAJAAADQs1k+WRc3P5jdkz0AAAAAOAAABxIAEAAAAAAAGgAQAAAAAAAKABAAAAAAADQAAAcSABAAAAAAAAoAEAAAAAAA" +
+        "AUAAAP/m2y4OAAAIQgAQAAAAAAABQAAAAADIQhqAIAAAAAAAAAAAADgAAAcSABAAAAAAACoAEAAAAAAACgAQAAAAAAAvAAAFEgAQ" +
+        "AAAAAAAKABAAAAAAAAAAAApCABAAAAAAACqAIIBBAAAAAAAAAAEAAAA6gCAAAAAAAAEAAAA0AAAHQgAQAAAAAAAqABAAAAAAAAFA" +
+        "AACsxSc3AAAACRIAEAAAAAAACgAQAAAAAAAqgCCAQQAAAAAAAAABAAAADiAABxIAEAAAAAAACgAQAAAAAAAqABAAAAAAADgAAAcS" +
+        "ABAAAAAAAAoAEAAAAAAAAUAAAAAA/kJBAAAFEiAQAAAAAAAKABAAAAAAAA4AAAtSABAAAAAAAAJAAAAAAIA/AACAPwAAgD8AAIA/" +
+        "BoEgAAAAAAABAAAAAAAACjIAEAABAAAARhAQAAEAAAACQAAAAAAAvwAAAL8AAAAAAAAAADgAAAcyABAAAQAAAIYAEAAAAAAARgAQ" +
+        "AAEAAAAPAAAHggAQAAAAAABGABAAAQAAAEYAEAABAAAASwAABYIAEAAAAAAAOgAQAAAAAAAAAAAHEgAQAAAAAAAqABAAAAAAAAoA" +
+        "EAAAAAAAOAAAB0IAEAAAAAAACgAQAAAAAAABQAAAAAAAPzIAAAkSABAAAAAAAAoAEAAAAAAAAUAAAJqZGT0BQAAAAACAPwAgAAgS" +
+        "ABAAAAAAADoAEIBBAAAAAAAAAAoAEAAAAAAAOQAACBIAEAABAAAACoAgAAAAAAAAAAAAAUAAAAAAgD8OAAAHQgAQAAAAAAA6ABAA" +
+        "AAAAACoAEAAAAAAAACAACEIAEAAAAAAAKgAQgEEAAAAAAAAAAUAAAAAAgD8YAAALYgAQAAEAAAAGgCAAAAAAAAAAAAACQAAAAAAA" +
+        "AAAAAEAAAEBAAAAAAAAAAAkyABAAAgAAAEYQEAABAAAARoAggEEAAAAAAAAAAgAAAA4AAAgyABAAAgAAAEYAEAACAAAA5oogAAAA" +
+        "AAACAAAADwAAB4IAEAAAAAAARgAQAAIAAABGABAAAgAAAEsAAAWCABAAAAAAADoAEAAAAAAALwAABYIAEAAAAAAAOgAQAAAAAAA4" +
+        "AAAIggAQAAAAAAA6ABAAAAAAADqAIAAAAAAAAAAAABkAAAWCABAAAAAAADoAEAAAAAAAAAAACIIAEAAAAAAAOgAQgEEAAAAAAAAA" +
+        "AUAAAAAAgD80AAAHggAQAAAAAAA6ABAAAAAAAAFAAAAAAAAANwAACYIAEAAAAAAAKgAQAAEAAAA6ABAAAAAAAAFAAAAAAIA/NwAA" +
+        "CUIAEAAAAAAAGgAQAAEAAAAqABAAAAAAADoAEAAAAAAANwAACSIgEAAAAAAACgAQAAEAAAAqABAAAAAAAAoAEAAAAAAANgAACMIg" +
+        "EAAAAAAAAkAAAAAAAAAAAAAAAAAAAAAAAAA+AAABFQAAAQAAAAryABAAAQAAAEYUEAABAAAAAkAAAAAAALsAAAC7AAAAOwAAADtI" +
+        "AAAL8gAQAAIAAABGABAAAQAAAEZ+EAAAAAAAAGAQAAAAAAABQAAAAAAAABAAAAoSABAAAAAAAEYCEAACAAAAAkAAANCzWT5ZFzc/" +
+        "mN2TPQAAAAA4AAAHEgAQAAAAAAAaABAAAAAAAAoAEAAAAAAANAAABxIAEAAAAAAACgAQAAAAAAABQAAAF7fROA4AAAhCABAAAAAA" +
+        "AAFAAAAAAMhCGoAgAAAAAAAAAAAAOAAABxIAEAAAAAAAKgAQAAAAAAAKABAAAAAAAC8AAAUSABAAAAAAAAoAEAAAAAAASAAAC/IA" +
+        "EAABAAAA5goQAAEAAABGfhAAAAAAAABgEAAAAAAAAUAAAAAAAAAQAAAKggAQAAAAAABGAhAAAQAAAAJAAADQs1k+WRc3P5jdkz0A" +
+        "AAAAOAAAB4IAEAAAAAAAGgAQAAAAAAA6ABAAAAAAADQAAAeCABAAAAAAADoAEAAAAAAAAUAAABe30Tg4AAAHggAQAAAAAAAqABAA" +
+        "AAAAADoAEAAAAAAALwAABYIAEAAAAAAAOgAQAAAAAAAAAAAHEgAQAAAAAAA6ABAAAAAAAAoAEAAAAAAAAAAACvIAEAABAAAARhQQ" +
+        "AAEAAAACQAAAAAAAOwAAALsAAAC7AAAAO0gAAAvyABAAAgAAAEYAEAABAAAARn4QAAAAAAAAYBAAAAAAAAFAAAAAAAAAEAAACoIA" +
+        "EAAAAAAARgIQAAIAAAACQAAA0LNZPlkXNz+Y3ZM9AAAAADgAAAeCABAAAAAAABoAEAAAAAAAOgAQAAAAAAA0AAAHggAQAAAAAAA6" +
+        "ABAAAAAAAAFAAAAXt9E4OAAAB4IAEAAAAAAAKgAQAAAAAAA6ABAAAAAAAC8AAAWCABAAAAAAADoAEAAAAAAAAAAABxIAEAAAAAAA" +
+        "OgAQAAAAAAAKABAAAAAAAEgAAAvyABAAAQAAAOYKEAABAAAARn4QAAAAAAAAYBAAAAAAAAFAAAAAAAAAEAAACoIAEAAAAAAARgIQ" +
+        "AAEAAAACQAAA0LNZPlkXNz+Y3ZM9AAAAADgAAAciABAAAAAAABoAEAAAAAAAOgAQAAAAAAA0AAAHIgAQAAAAAAAaABAAAAAAAAFA" +
+        "AAAXt9E4OAAAByIAEAAAAAAAKgAQAAAAAAAaABAAAAAAAC8AAAUiABAAAAAAABoAEAAAAAAAAAAABxIAEAAAAAAAGgAQAAAAAAAK" +
+        "ABAAAAAAAA4AAAtiABAAAAAAAAJAAAAAAIA/AACAPwAAgD8AAIA/BoEgAAAAAAABAAAAAAAACjIAEAABAAAARhAQAAEAAAACQAAA" +
+        "AAAAvwAAAL8AAAAAAAAAADgAAAcyABAAAQAAAJYFEAAAAAAARgAQAAEAAAAPAAAHggAQAAAAAABGABAAAQAAAEYAEAABAAAASwAA" +
+        "BYIAEAAAAAAAOgAQAAAAAAAAAAAHIgAQAAAAAAAqABAAAAAAABoAEAAAAAAAOAAAClIAEAAAAAAABgEQAAAAAAACQAAAAACAPgAA" +
+        "AAAAAAA/AAAAADIAAAkiABAAAAAAABoAEAAAAAAAAUAAAJqZGT0BQAAAAACAPwAgAAgiABAAAAAAADoAEIBBAAAAAAAAABoAEAAA" +
+        "AAAAOQAACBIAEAABAAAACoAgAAAAAAAAAAAAAUAAAAAAgD8OAAAHQgAQAAAAAAA6ABAAAAAAACoAEAAAAAAAACAACEIAEAAAAAAA" +
+        "KgAQgEEAAAAAAAAAAUAAAAAAgD8YAAALYgAQAAEAAAAGgCAAAAAAAAAAAAACQAAAAAAAAAAAAEAAAEBAAAAAAAAAAAkyABAAAgAA" +
+        "AEYQEAABAAAARoAggEEAAAAAAAAAAgAAAA4AAAgyABAAAgAAAEYAEAACAAAA5oogAAAAAAACAAAADwAAB4IAEAAAAAAARgAQAAIA" +
+        "AABGABAAAgAAAEsAAAWCABAAAAAAADoAEAAAAAAALwAABYIAEAAAAAAAOgAQAAAAAAA4AAAIggAQAAAAAAA6ABAAAAAAADqAIAAA" +
+        "AAAAAAAAABkAAAWCABAAAAAAADoAEAAAAAAAAAAACIIAEAAAAAAAOgAQgEEAAAAAAAAAAUAAAAAAgD80AAAHggAQAAAAAAA6ABAA" +
+        "AAAAAAFAAAAAAAAANwAACYIAEAAAAAAAKgAQAAEAAAA6ABAAAAAAAAFAAAAAAIA/NwAACUIAEAAAAAAAGgAQAAEAAAAqABAAAAAA" +
+        "ADoAEAAAAAAANwAACSIAEAAAAAAACgAQAAEAAAAqABAAAAAAABoAEAAAAAAAOAAABxIgEAAAAAAAGgAQAAAAAAAKABAAAAAAADYA" +
+        "AAjCIBAAAAAAAAJAAAAAAAAAAAAAAAAAAAAAAAAANgAABSIgEAAAAAAAGgAQAAAAAAA+AAABU1RBVHQAAABnAAAAAwAAAAAAAAAC" +
+        "AAAAVAAAAAAAAAAAAAAAAgAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAwAAAAYAAAABAAAA" +
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==");
 
     // Precompiled SM 4.0 DXBC (1780 bytes)
     private static readonly byte[] _HdrpAutoExpReducePs = Convert.FromBase64String(
@@ -3013,7 +3020,6 @@ static const uint FLAG_DETAIL_USES_UV1 = 1u << 29;
 static const uint FLAG_BASE_USES_UV1 = 1u << 30;
 static const uint FLAG_LIGHTMAP_RGBM = 1u << 31;
 
-#ifndef HDRP_LIT
 static const uint EXT_FLAG_HAS_NORMAL_ST         = 1u << 0;
 static const uint EXT_FLAG_HAS_MASK_ST           = 1u << 1;
 static const uint EXT_FLAG_HAS_EMISSION_ST       = 1u << 2;
@@ -3028,7 +3034,6 @@ static const uint EXT_FLAG_CUSTOM_MASK_SAMPLER   = 1u << 10;
 static const uint EXT_FLAG_CUSTOM_EMIS_SAMPLER   = 1u << 11;
 static const uint EXT_FLAG_DETAIL_NORMAL_DXT5NM  = 1u << 12;
 static const uint EXT_FLAG_DETAIL_NORMAL_FLIP_G  = 1u << 13;
-#endif
 
 cbuffer SceneFrameCb : register(b0)
 {
@@ -3072,7 +3077,6 @@ cbuffer FallbackObjectCb : register(b1)
     float  LightmapHdrScale;
 };
 
-#ifndef HDRP_LIT
 cbuffer FallbackExtendedCb : register(b7)
 {
     float4 NormalUvScaleOffset;
@@ -3090,7 +3094,6 @@ cbuffer FallbackExtendedCb : register(b7)
     uint   ExtendedFlags;
     uint   ExtendedReserved0;
 };
-#endif
 
 Texture2D    BaseMap            : register(t0);
 Texture2D    NormalMap          : register(t1);
@@ -3101,11 +3104,9 @@ TextureCube  SpecCube0          : register(t5);
 Texture2D    LightmapTex        : register(t6);
 Texture2D    LightmapDirTex     : register(t7);
 Texture2D    ShadowMaskTex      : register(t8);
-#ifndef HDRP_LIT
 Texture2D    DetailAlbedoMap    : register(t38);
 Texture2D    DetailNormalMap    : register(t39);
 Texture2D    HeightMap          : register(t40);
-#endif
 #ifdef HDRP_LIT
 Texture2D    PreIntegratedFGD   : register(t9);
 Texture2D    HdrpReflection     : register(t11);
@@ -3260,14 +3261,12 @@ float ContactVisibility(float3 relativePos, float3 sunDir, float2 pixel)
 SamplerState           LinearSampler       : register(s0);
 SamplerComparisonState ShadowCmpSampler    : register(s1);
 SamplerState           LinearClampSampler  : register(s2);
-#ifndef HDRP_LIT
 SamplerState           NormalSampler       : register(s3);
 SamplerState           MaskSampler         : register(s4);
 SamplerState           EmissionSampler     : register(s5);
 SamplerState           DetailAlbedoSampler : register(s6);
 SamplerState           DetailNormalSampler : register(s7);
 SamplerState           HeightSampler       : register(s8);
-#endif
 
 struct VsIn
 {
@@ -3392,7 +3391,6 @@ float Pow5(float x)
     return x2 * x2 * x;
 }
 
-#ifndef HDRP_LIT
 float3 FallbackSrgbToLinear(float3 srgb)
 {
     float3 c = max(srgb, float3(0.0, 0.0, 0.0));
@@ -3400,7 +3398,6 @@ float3 FallbackSrgbToLinear(float3 srgb)
     float3 hi = pow(max((c + 0.055) / 1.055, float3(0.0, 0.0, 0.0)), 2.4);
     return (c <= 0.04045) ? lo : hi;
 }
-#endif
 
 float3 EvaluateDirectPbr(float3 N, float3 V, float3 L, float3 lightColor, float3 diffuseColor, float3 f0,
                          float perceptualRoughness, float roughness, float NdotV, float3 energy)
@@ -3716,7 +3713,6 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
     float2 uv = input.uvs.xy;
     float2 uvLm = input.uvs.zw;
 
-#ifndef HDRP_LIT
     bool baseUsesUv1 = (SurfaceFlags & FLAG_BASE_USES_UV1) != 0u;
     bool detailUsesUv1 = (SurfaceFlags & FLAG_DETAIL_USES_UV1) != 0u;
     float2 safeUvSt = float2(
@@ -3733,7 +3729,6 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
         : input.uvs.zw;
     float2 baseRawUv = baseUsesUv1 ? rawUv1 : rawUv0;
     uv = baseUsesUv1 ? (baseRawUv * UvScaleOffset.xy + UvScaleOffset.zw) : input.uvs.xy;
-#endif
 
     // Precompute screen-space gradients outside dynamic branches
     float2 uvDx = ddx(uv);
@@ -3743,7 +3738,6 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
     float3 dp1  = ddx(input.posWS);
     float3 dp2  = ddy(input.posWS);
 
-#ifndef HDRP_LIT
     float2 raw0Dx = ddx(rawUv0);
     float2 raw0Dy = ddy(rawUv0);
     float2 raw1Dx = ddx(rawUv1);
@@ -3834,7 +3828,6 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
         emissionUv += parallaxOffset;
         detailUv += parallaxOffset;
     }
-#endif
 
     float4 baseTex = BaseMap.SampleGrad(LinearSampler, uv, uvDx, uvDy);
     float4 vertexColor = ((SurfaceFlags & FLAG_USE_VERTEX_COLOR) != 0u) ? input.color : float4(1.0, 1.0, 1.0, 1.0);
@@ -3851,39 +3844,37 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
     float3 emission = max(EmissionColor.rgb, float3(0.0, 0.0, 0.0)) * max(EmissionColor.w, 0.0);
     if ((SurfaceFlags & FLAG_HAS_EMISSION) != 0u)
     {
-#ifndef HDRP_LIT
         float3 emTex = ((ExtendedFlags & EXT_FLAG_CUSTOM_EMIS_SAMPLER) != 0u)
             ? max(EmissionMap.SampleGrad(EmissionSampler, emissionUv, emissionDx, emissionDy).rgb, float3(0.0, 0.0, 0.0))
             : max(EmissionMap.SampleGrad(LinearSampler, emissionUv, emissionDx, emissionDy).rgb, float3(0.0, 0.0, 0.0));
-#else
-        float3 emTex = max(EmissionMap.SampleGrad(LinearSampler, uv, uvDx, uvDy).rgb, float3(0.0, 0.0, 0.0));
-#endif
         float emSum = emission.r + emission.g + emission.b;
         emission = (emSum > 1e-5) ? (emission * emTex) : emTex;
     }
 
-#ifndef HDRP_LIT
     if ((SurfaceFlags & FLAG_UNLIT) != 0u)
     {
-        float3 unlitHdr = ApplyFog(albedo + emission, input.posWS);
+        float3 unlitHdr = albedo + emission;
+#ifdef HDRP_SUBSURFACE
+        scatterLight = float4(0.0, 0.0, 0.0, input.posCS.z);
+        scatterData = float4(0.0, 0.0, 0.0, 0.0);
+#endif
+#ifdef HDRP_LIT_SCREEN
+        if (FogRadiance.w > 0.0)
+            unlitHdr = lerp(FogRadiance.rgb, unlitHdr, HeightFogTransmittance(input.posWS - CameraPos.xyz));
+        if (ExposureScale.x > 0.0)
+            unlitHdr *= HdrpExposure.Load(int3(0, 0, 0)).x * ExposureScale.x;
+        reflectionNormal = float4(0.0, 0.0, 0.0, 0.0);
+        reflectionResponse = float3(0.0, 0.0, 0.0);
+        reflectionEnvironment = float3(0.0, 0.0, 0.0);
+#else
+        unlitHdr = ApplyFog(unlitHdr, input.posWS);
+#endif
         return float4(max(unlitHdr, float3(0.0, 0.0, 0.0)), alpha);
     }
 
     float3 N = geomN;
     float3 baseTS = float3(0.0, 0.0, 1.0);
     bool usedObjectSpaceNormal = false;
-#else
-    float3 toCam = CameraPos.xyz - input.posWS;
-    float camDistSq = dot(toCam, toCam);
-    float3 V = (camDistSq > 1e-8) ? (toCam * rsqrt(camDistSq)) : float3(0.0, 0.0, 1.0);
-
-    float nLenSq = dot(input.normalWS, input.normalWS);
-    float3 N = (nLenSq > 1e-8) ? (input.normalWS * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0);
-    if (((SurfaceFlags & FLAG_DOUBLE_SIDED) != 0u) && !isFrontFace)
-    {
-        N = -N;
-    }
-#endif
 
     if ((SurfaceFlags & FLAG_HAS_NORMAL) != 0u
 #ifdef HDRP_ADVANCED
@@ -3891,7 +3882,6 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
 #endif
         )
     {
-#ifndef HDRP_LIT
         float4 ns = ((ExtendedFlags & EXT_FLAG_CUSTOM_NORMAL_SAMPLER) != 0u)
             ? NormalMap.SampleGrad(NormalSampler, normalUv, normalDx, normalDy)
             : NormalMap.SampleGrad(LinearSampler, normalUv, normalDx, normalDy);
@@ -3923,51 +3913,21 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
             float pLenSq = dot(perturbed, perturbed);
             N = (pLenSq > 1e-8) ? (perturbed * rsqrt(pLenSq)) : geomN;
         }
-#else
-        float4 ns = NormalMap.SampleGrad(LinearSampler, uv, uvDx, uvDy);
-        float normalScale = PbrParams.z;
-        float2 nxy = (ns.rg * 2.0 - 1.0) * normalScale;
-        float nz = sqrt(saturate(1.0 - dot(nxy, nxy)));
-        float3 tsNormal = normalize(float3(nxy, max(nz, 1e-3)));
-
-        float3 T = input.tangentWS.xyz - N * dot(N, input.tangentWS.xyz);
-        float tLenSq = dot(T, T);
-        if (tLenSq > 1e-5)
-        {
-            T *= rsqrt(tLenSq);
-            float tSign = (input.tangentWS.w < 0.0) ? -1.0 : 1.0;
-            float mSign = (WorldTransformParams.w < 0.0) ? -1.0 : 1.0;
-            float3 B = cross(N, T) * (tSign * mSign);
-            float3 perturbed = T * tsNormal.x + B * tsNormal.y + N * tsNormal.z;
-            float pLenSq = dot(perturbed, perturbed);
-            N = (pLenSq > 1e-8) ? (perturbed * rsqrt(pLenSq)) : N;
-        }
-        else
-        {
-            N = PerturbNormalCotangent(N, dp1, dp2, uvDx, uvDy, tsNormal);
-        }
-#endif
     }
 
     float metallic = saturate(PbrParams.x);
     float smoothness = saturate(PbrParams.y);
     float ao = 1.0;
-#ifndef HDRP_LIT
     float detailMask = 1.0;
     bool isSpecWorkflow = (SurfaceFlags & FLAG_SPECULAR_WORKFLOW) != 0u;
     float3 specColor = isSpecWorkflow
         ? max(SpecularColorAndParallax.rgb, float3(0.0, 0.0, 0.0))
         : float3(0.04, 0.04, 0.04);
-#endif
     if ((SurfaceFlags & FLAG_HAS_MASK) != 0u)
     {
-#ifndef HDRP_LIT
         float4 mask = ((ExtendedFlags & EXT_FLAG_CUSTOM_MASK_SAMPLER) != 0u)
             ? MaskMap.SampleGrad(MaskSampler, maskUv, maskDx, maskDy)
             : MaskMap.SampleGrad(LinearSampler, maskUv, maskDx, maskDy);
-#else
-        float4 mask = MaskMap.SampleGrad(LinearSampler, uv, uvDx, uvDy);
-#endif
         if (MaskMode == 1u)
         {
             // Standard / URP MetallicGlossMap: R = Metallic, A = Smoothness
@@ -3979,9 +3939,7 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
             // HDRP / URP MaskMap: R = Metallic, G = AO, B = DetailMask, A = Smoothness
             metallic = saturate(mask.r);
             ao = saturate(mask.g);
-#ifndef HDRP_LIT
             detailMask = saturate(mask.b);
-#endif
             smoothness = saturate(mask.a);
         }
         else if (MaskMode == 3u)
@@ -4002,7 +3960,6 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
             smoothness = saturate(1.0 - mask.g);
             metallic = saturate(mask.b);
         }
-#ifndef HDRP_LIT
         else if (MaskMode == 6u)
         {
             // Unity SpecGloss: RGB = Specular (sRGB encoded in linear mask slot), A = Smoothness
@@ -4029,7 +3986,6 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
             // Albedo alpha smoothness
             smoothness = saturate(baseTex.a);
         }
-#endif
     }
 #ifdef HDRP_ADVANCED
     if (HdrpFeatures.z > 0.0)
@@ -4037,9 +3993,19 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
     if ((SurfaceFlags & FLAG_ALPHA_CLIP) != 0u)
         clip(alpha - AlphaCutoff);
 #endif
-#ifndef HDRP_LIT
     if ((SurfaceFlags & FLAG_SMOOTHNESS_FROM_ALBEDO) != 0u)
         smoothness = saturate(baseTex.a);
+#ifdef HDRP_ADVANCED
+    if (HdrpFeatures.z == 0.0)
+    {
+        if ((ExtendedFlags & EXT_FLAG_HAS_METALLIC_REMAP) != 0u)
+            metallic = saturate(lerp(MetallicAoRemap.x, MetallicAoRemap.y, metallic));
+        if ((ExtendedFlags & EXT_FLAG_HAS_AO_REMAP) != 0u)
+            ao = saturate(lerp(MetallicAoRemap.z, MetallicAoRemap.w, ao));
+        if ((ExtendedFlags & EXT_FLAG_HAS_SMOOTHNESS_REMAP) != 0u)
+            smoothness = saturate(lerp(SmoothnessDetailParams.x, SmoothnessDetailParams.y, smoothness));
+    }
+#else
     if ((ExtendedFlags & EXT_FLAG_HAS_METALLIC_REMAP) != 0u)
         metallic = saturate(lerp(MetallicAoRemap.x, MetallicAoRemap.y, metallic));
     if ((ExtendedFlags & EXT_FLAG_HAS_AO_REMAP) != 0u)
@@ -4048,7 +4014,6 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
         smoothness = saturate(lerp(SmoothnessDetailParams.x, SmoothnessDetailParams.y, smoothness));
 #endif
     ao = lerp(1.0, ao, saturate(PbrParams.w));
-#ifndef HDRP_LIT
     float detailAlbedoScale = ((ExtendedFlags & EXT_FLAG_HAS_DETAIL_SCALES) != 0u) ? SmoothnessDetailParams.z : 1.0;
     float detailNormalScale = ((ExtendedFlags & EXT_FLAG_HAS_DETAIL_SCALES) != 0u) ? SmoothnessDetailParams.w : 1.0;
     if ((SurfaceFlags & FLAG_HAS_DETAIL_ALBEDO) != 0u)
@@ -4086,7 +4051,6 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
             N = (pLenSq > 1e-8) ? (perturbed * rsqrt(pLenSq)) : N;
         }
     }
-#endif
 
 #ifdef HDRP_LIT
     const bool isWater = false;
@@ -4270,17 +4234,23 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
     }
 #else
     float3 baseF0 = isWater ? float3(0.02, 0.02, 0.02) : float3(0.04, 0.04, 0.04);
-    float3 f0 = lerp(baseF0, albedo, metallic);
+    float3 f0 = isSpecWorkflow ? specColor : lerp(baseF0, albedo, metallic);
+    float diffuseWeight = isSpecWorkflow ? saturate(1.0 - max(specColor.r, max(specColor.g, specColor.b))) : (1.0 - metallic);
 #ifdef HDRP_ADVANCED
-    MaterialBSDF mat = BuildHdrpLitMaterial(input, N, V, albedo, metallic, perceptualRoughness, NdotV,
+    MaterialBSDF mat = BuildHdrpLitMaterial(input, N, V, albedo, isSpecWorkflow ? 0.0 : metallic, perceptualRoughness, NdotV,
         uvDx, uvDy, dp1, dp2);
+    if (isSpecWorkflow && (uint)HdrpFeatures.x == 1u)
+    {
+        mat.f0 = specColor;
+        mat.diffuse = albedo * diffuseWeight;
+    }
     f0 = mat.f0;
     perceptualRoughness = mat.perceptualRoughness;
+    diffuseWeight = isSpecWorkflow ? diffuseWeight : (1.0 - metallic);
 #endif
     float2 fgdUv = (float2(sqrt(NdotV), perceptualRoughness) * 63.0 + 0.5) / 64.0;
     float3 fgd = PreIntegratedFGD.SampleLevel(LinearClampSampler, fgdUv, 0.0).rgb;
     float3 energy = 1.0 + f0 * (rcp(fgd.y) - 1.0);
-    float diffuseWeight = 1.0 - metallic;
     float3 diffuseColor = albedo * diffuseWeight;
 #endif
 #ifdef HDRP_ADVANCED
@@ -4585,7 +4555,7 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
     float2 oct = N.xy / dot(abs(N), float3(1.0, 1.0, 1.0));
     if (N.z < 0.0)
         oct = (1.0 - abs(oct.yx)) * float2(oct.x < 0.0 ? -1.0 : 1.0, oct.y < 0.0 ? -1.0 : 1.0);
-    uint2 encoded = (uint2)round(oct * 2047.0 + 2048.0);
+    uint2 encoded = (uint2)round((oct * 0.5 + 0.5) * 4095.0);
     reflectionNormal = float4(float3(encoded & 255, (encoded.x >> 8) | ((encoded.y >> 8) << 4)) / 255.0, 1.0 - perceptualRoughness);
     reflectionResponse = specularResponse * (ao * transmission);
     reflectionEnvironment = indirectSpec * (ao * transmission);

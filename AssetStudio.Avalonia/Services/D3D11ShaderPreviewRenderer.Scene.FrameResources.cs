@@ -55,7 +55,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseGBufferTargets();
             var usage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource;
             _gbuffer0 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[0], usage));
-            _gbuffer1 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[1], usage));
+            _gbuffer1 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[1], usage | PreviewTextureUsage.CopySource));
             _gbuffer2 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[2], usage));
             _gbuffer3 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[3], usage));
             _device.TagTextureCategory(_gbuffer0, GpuMemoryCategory.RenderTargets);

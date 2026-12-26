@@ -285,6 +285,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         evictedCount++;
                         remaining = Math.Max(0L, targetBytes - reclaimedBytes);
                     }
+
+                    if (remaining > 0L && (_hdrpColorPyramid.IsValid || _hdrpColorPyramidArray.IsValid
+                        || _hdrpDepthPyramid.IsValid || _hdrpDepthPyramidArray.IsValid
+                        || _hdrpNormalBuffer.IsValid || _hdrpNormalBufferArray.IsValid
+                        || _hdrpMotionVectorsTexture.IsValid || _hdrpMotionVectorsArray.IsValid))
+                    {
+                        long auxBytes = EstimateHdrpAuxiliaryTargetBytes();
+                        ReleaseHdrpAuxiliaryRenderTargets();
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, auxBytes);
+                        evictedCount++;
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
                 }
 
                 if (!midFrame && (remaining > 0L || level >= GpuMemoryTrimLevel.Aggressive))
@@ -719,6 +731,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 _hdrpLtcLutImage = default;
                 _hdrpFgdLutImage = default;
+                _hdrpCharlieFgdLutImage = default;
                 _decalInputs.Clear();
 
                 _sharedFrameValues.Clear();
@@ -809,6 +822,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DisposeHdrpSkyAndPostResources();
                     _hdrpLtcLutImage = default;
                     _hdrpFgdLutImage = default;
+                    _hdrpCharlieFgdLutImage = default;
                     ReleaseSampler(_gbufferResolveSampler);
                     ReleaseSampler(_urpGbufferResolveSampler);
                     foreach (var pipeline in _pipelines.Values)

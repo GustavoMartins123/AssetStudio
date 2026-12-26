@@ -255,7 +255,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             var forward = light.EffectiveDirectionRH;
             forward.X = -forward.X;
-            var linearColor = SrgbVectorToLinear(light.EffectiveColorRgb) * light.Intensity;
+            var linearColor = light.EffectiveColorLinear * light.Intensity;
             int cookieMode = 0;
             Vec4 cookieRect = default;
             if (TryResolveHdrpCookieRect(light.Hdrp?.CookieTextureRef, out var resolvedRect))
@@ -482,7 +482,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var forward = light.EffectiveDirectionRH;
                 forward.X = -forward.X;
                 forward = NormalizeDirectionOrDefault(forward, new Vec3(0f, -1f, 0f));
-                var linearColorIntensity = SrgbVectorToLinear(light.EffectiveColorRgb) * light.Intensity;
+                var linearColorIntensity = light.EffectiveColorLinear * light.Intensity;
                 float layersBits = Bits(light.RenderingLayerMask & 0xFFFFu);
                 float lobesBits = Bits(HdrpLobes(light.Hdrp));
                 float radius = light.Hdrp?.Radius ?? 0f;

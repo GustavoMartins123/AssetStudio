@@ -14,7 +14,7 @@ internal static class HdrpDeferredLighting
     internal const string PassName = "HDRP Deferred Lighting";
     internal const int ConstantVectorCount = 9;
     internal const int SceneConstantVectorCount = 28;
-    internal const int DiffusionProfileConstantVectorCount = 48;
+    internal const int DiffusionProfileConstantVectorCount = 80;
 
     // Precompiled SM 4.0 DXBC (900 bytes): blits 2D light cookie (RGB or Alpha8) into 256x256 tile.
     private static readonly byte[] CookieBlit2DPsBytecode = Convert.FromBase64String(
@@ -123,8 +123,10 @@ internal static class HdrpDeferredLighting
     private static readonly Lazy<ShaderPreviewStage> Pixel = new(() => LoadFragment(false));
     private static readonly Lazy<ShaderPreviewStage> LayeredPixel = new(() => LoadFragment(true));
     private static readonly Lazy<ShaderPreviewTexture> Fgd = new(BuildPreintegratedFgd);
+    private static readonly Lazy<ShaderPreviewTexture> CharlieFgd = new(BuildPreintegratedCharlieFgd);
     internal static ShaderPreviewStage Fragment(bool lightLayers) => lightLayers ? LayeredPixel.Value : Pixel.Value;
     internal static ShaderPreviewTexture PreintegratedFgd => Fgd.Value;
+    internal static ShaderPreviewTexture PreintegratedCharlieFgd => CharlieFgd.Value;
 
     internal static NumericsMatrix RelativeView(NumericsMatrix view)
     {
@@ -286,6 +288,122 @@ internal static class HdrpDeferredLighting
                 pixels[o + 1] = (Half)(sum.Y / samples);
                 pixels[o + 2] = (Half)(sum.Z / samples - 0.5f);
                 pixels[o + 3] = (Half)1;
+            }
+        }
+        return new(size, size, 1, PreviewTextureFormat.Rgba16Float, 8, false,
+            MemoryMarshal.AsBytes(pixels.AsSpan()).ToArray(), 1, 1, 1, 0);
+    }
+
+    private static ShaderPreviewTexture BuildPreintegratedCharlieFgd()
+    {
+        const int size = 64, specularSamples = 512, diffuseSamples = 256;
+        var pixels = new Half[size * size * 4];
+        var directions = new System.Numerics.Vector2[specularSamples];
+        var uStrat = new float[specularSamples];
+        var hemisphere = new NumericsVector3[diffuseSamples];
+
+        for (int i = 0; i < specularSamples; i++)
+        {
+            uStrat[i] = (i + 0.5f) / specularSamples;
+            float v = 0f;
+            for (int bits = i, bit = 1; bits != 0; bits >>= 1, bit++)
+                v += (bits & 1) * MathF.ScaleB(1f, -bit);
+            var (sin, cos) = MathF.SinCos(MathF.Tau * v);
+            directions[i] = new(cos, sin);
+        }
+        for (int i = 0; i < diffuseSamples; i++)
+        {
+            float u = (i + 0.5f) / diffuseSamples;
+            float v = 0f;
+            for (int bits = i, bit = 1; bits != 0; bits >>= 1, bit++)
+                v += (bits & 1) * MathF.ScaleB(1f, -bit);
+            var (sin, cos) = MathF.SinCos(MathF.Tau * v);
+            float r = MathF.Sqrt(u);
+            hemisphere[i] = new(r * cos, r * sin, MathF.Sqrt(MathF.Max(0f, 1f - u)));
+        }
+
+        for (int y = 0; y < size; y++)
+        {
+            float perceptual = (float)y / (size - 1);
+            float alpha = MathF.Max(perceptual * perceptual, 0.002f);
+            float invR = 1f / alpha;
+            float invAlpha2 = 1f / (alpha * alpha);
+            float charlieExp = 1f / (2f + invR);
+            float ashNorm = 1f / (1f + 4f * alpha * alpha);
+            float tanMax = MathF.Atan(invR);
+
+            for (int x = 0; x < size; x++)
+            {
+                float nv = MathF.Max(1e-5f, MathF.Pow((float)x / (size - 1), 2f));
+                float vx = MathF.Sqrt(MathF.Max(0f, 1f - nv * nv));
+                var view = new NumericsVector3(vx, 0f, nv);
+                float charlieSum = 0f;
+                float ashikhminSum = 0f;
+
+                for (int i = 0; i < specularSamples; i++)
+                {
+                    float u = uStrat[i];
+                    var dir = directions[i];
+
+                    // Charlie closed-form CDF importance sampling: sinH = u^(1/(2+invR)).
+                    float sinHc = MathF.Pow(u, charlieExp);
+                    float nhc = MathF.Sqrt(MathF.Max(0f, 1f - sinHc * sinHc));
+                    float vhc = vx * dir.X * sinHc + nv * nhc;
+                    if (vhc > 0f && nhc > 1e-6f)
+                    {
+                        float nlc = 2f * vhc * nhc - nv;
+                        if (nlc > 0f)
+                        {
+                            charlieSum += (vhc * nlc) / (nhc * MathF.Max(nlc + nv - nlc * nv, 1e-4f));
+                        }
+                    }
+
+                    // Split Ashikhmin D: uniform nh for the constant term, Cauchy-stretched nh near grazing for the peak.
+                    float nh1 = u;
+                    float sinH1 = MathF.Sqrt(MathF.Max(0f, 1f - nh1 * nh1));
+                    float vh1 = vx * dir.X * sinH1 + nv * nh1;
+                    if (vh1 > 0f)
+                    {
+                        float nl1 = 2f * vh1 * nh1 - nv;
+                        if (nl1 > 0f)
+                        {
+                            ashikhminSum += ashNorm * (2f * vh1 * nl1 / MathF.Max(nl1 + nv - nl1 * nv, 1e-4f));
+                        }
+                    }
+
+                    float tanG = MathF.Tan(u * tanMax);
+                    float nhG = Math.Clamp(alpha * tanG, 0f, 1f);
+                    float sin2HG = MathF.Max(1e-8f, 1f - nhG * nhG);
+                    float sinHG = MathF.Sqrt(sin2HG);
+                    float gTerm = 4f * MathF.Exp(-(nhG * nhG / sin2HG) * invAlpha2) * ashNorm;
+                    if (gTerm > 1e-12f)
+                    {
+                        float vhG = vx * dir.X * sinHG + nv * nhG;
+                        if (vhG > 0f)
+                        {
+                            float nlG = 2f * vhG * nhG - nv;
+                            if (nlG > 0f)
+                            {
+                                float dnhOverPdf = tanMax * alpha * (1f + tanG * tanG);
+                                ashikhminSum += gTerm * (2f * vhG * nlG / MathF.Max(nlG + nv - nlG * nv, 1e-4f)) * dnhOverPdf;
+                            }
+                        }
+                    }
+                }
+
+                float diffuseSum = 0f;
+                for (int i = 0; i < diffuseSamples; i++)
+                {
+                    var l = hemisphere[i];
+                    float fd90MinusOne = -0.5f + perceptual * (1f + NumericsVector3.Dot(l, view));
+                    diffuseSum += (1f + fd90MinusOne * Pow5(1f - l.Z)) * (1f + fd90MinusOne * Pow5(1f - nv)) / 1.03571f;
+                }
+
+                int o = (y * size + x) * 4;
+                pixels[o] = (Half)Math.Clamp(charlieSum / specularSamples, 0f, 1f);
+                pixels[o + 1] = (Half)Math.Clamp(ashikhminSum / specularSamples, 0f, 1f);
+                pixels[o + 2] = (Half)Math.Clamp(diffuseSum / diffuseSamples, 0f, 2f);
+                pixels[o + 3] = (Half)1f;
             }
         }
         return new(size, size, 1, PreviewTextureFormat.Rgba16Float, 8, false,

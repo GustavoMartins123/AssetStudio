@@ -310,7 +310,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (sceneLighting is { UsingSceneLights: true, MainLightInfo: { IsEnabled: true, IsRealtimeContributor: true } mainInfo })
             {
                 float physIntensity = float.IsFinite(mainInfo.Intensity) ? MathF.Max(0f, mainInfo.Intensity) : 0f;
-                var linRgb = SrgbVectorToLinear(mainInfo.EffectiveColorRgb);
+                var linRgb = mainInfo.EffectiveColorLinear;
                 return SanitizeColor(linRgb * (physIntensity * hdrpExposureScale), maxChannel: float.MaxValue);
             }
 

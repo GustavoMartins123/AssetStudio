@@ -140,8 +140,6 @@ float3 DirectLightingBSDF(MaterialBSDF m, float3 V, float3 L, uint lobes, float 
     if (rawNl > 0.0 && (lobes & 2u))
     {
         float3 F = F_Schlick3(m.f0, lh);
-        if (m.hasIrid)
-            F = lerp(F, m.f0, m.iridescenceMask);
 
         float dv;
         if (m.hasAniso)

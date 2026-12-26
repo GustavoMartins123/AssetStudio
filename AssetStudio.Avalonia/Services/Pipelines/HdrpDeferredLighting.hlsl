@@ -42,8 +42,8 @@ struct HDShadowData
     float normalBias;
     float4 zBufferParam;
     float2 shadowMapSize;
+    float2 _padFilterParams0;
     float4 filterParams0;
-    float2 filterParams1;
     float3 cacheTranslationDelta;
     float isInCachedAtlas;
     float4x4 shadowToWorld;
@@ -129,6 +129,8 @@ cbuffer DiffusionProfiles : register(b1)
     float4 _DpShapeParamsAndMaxScatterDists[16];
     float4 _DpTransmissionTintsAndFresnel0[16];
     float4 _DpWorldScalesAndThicknessRemaps[16];
+    float4 _DpDualLobeAndDiffusePower[16];
+    float4 _DpBorderAttenuationColors[16];
 };
 #endif
 
@@ -1030,6 +1032,9 @@ float4 main(float4 screen : SV_Position) : SV_Target
     mat.perceptualRoughness = saturate(normalRoughness.a);
     mat.coatMask = coatMask;
     mat.hasCoat = coatMask > 0.0;
+#ifdef SCENE_LIGHTING
+    float dpDiffusePower = 0.0;
+#endif
 
     if (materialFeatureId == 1u || materialFeatureId == 2u || materialFeatureId == 3u)
     {
@@ -1056,14 +1061,20 @@ float4 main(float4 screen : SV_Position) : SV_Target
 #ifdef SCENE_LIGHTING
             uint pid = min(profileIdx, 15u);
             float4 dpTintF0 = _DpTransmissionTintsAndFresnel0[pid];
+            float4 dpDual = _DpDualLobeAndDiffusePower[pid];
+            float3 dpBorder = _DpBorderAttenuationColors[pid].rgb;
             mat.f0 = dpTintF0.aaa;
+            float baseSmoothness = 1.0 - mat.perceptualRoughness;
+            float dualSmoothness = lerp(saturate(baseSmoothness * dpDual.x), saturate(baseSmoothness * dpDual.y), saturate(dpDual.z));
+            mat.perceptualRoughness = 1.0 - dualSmoothness;
+            dpDiffusePower = dpDual.w;
             if (mat.hasTransmission)
             {
                 float2 remap = _DpWorldScalesAndThicknessRemaps[pid].zw;
                 float thickness = remap.x + remap.y * specular.g;
                 float3 S = _DpShapeParamsAndMaxScatterDists[pid].rgb;
                 float3 exp13 = exp2((-LOG2_E / 3.0) * thickness * S);
-                mat.transmittance = dpTintF0.rgb * (exp13 * (exp13 * exp13 + 3.0)) * transMask;
+                mat.transmittance = dpTintF0.rgb * dpBorder * (exp13 * (exp13 * exp13 + 3.0)) * transMask;
             }
 #else
             mat.f0 = 0.04;
@@ -1147,7 +1158,14 @@ float4 main(float4 screen : SV_Position) : SV_Target
     float3 direct = 0.0;
     if ((layers & sunLayers) && any(_LightColor0.rgb))
     {
-        float3 sunLit = DirectLightingBSDF(mat, V, _WorldSpaceLightPos0.xyz, sunLobes, _WorldSpaceLightPos0.w);
+        MaterialBSDF sunMat = mat;
+#ifdef SCENE_LIGHTING
+        if (dpDiffusePower > 0.0 && abs(dpDiffusePower - 1.0) > 1e-4)
+        {
+            sunMat.diffuse *= pow(max(saturate(dot(N, _WorldSpaceLightPos0.xyz)), 1e-4), dpDiffusePower - 1.0);
+        }
+#endif
+        float3 sunLit = DirectLightingBSDF(sunMat, V, _WorldSpaceLightPos0.xyz, sunLobes, _WorldSpaceLightPos0.w);
         if (any(sunLit))
         {
             float3 sunShadow = 1.0;
@@ -1288,7 +1306,12 @@ float4 main(float4 screen : SV_Position) : SV_Target
                 }
             }
 
-            float3 lit = DirectLightingBSDF(mat, V, L, asuint(light.attenuation.w), 0.002);
+            MaterialBSDF punctualMat = mat;
+            if (dpDiffusePower > 0.0 && abs(dpDiffusePower - 1.0) > 1e-4)
+            {
+                punctualMat.diffuse *= pow(max(saturate(dot(N, L)), 1e-4), dpDiffusePower - 1.0);
+            }
+            float3 lit = DirectLightingBSDF(punctualMat, V, L, asuint(light.attenuation.w), 0.002);
             if (any(lit))
             {
                 float3 punctualShadow = 1.0;

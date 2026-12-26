@@ -271,7 +271,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ArraySize: 1,
                     Mutable: true),
                     uploadBytes,
-                    [new PreviewTextureSubresource(0, rowPitch, rowPitch * requiredHeight, rowPitch * requiredHeight)]);
+                    [new PreviewTextureSubresource(Offset: 0, Length: rowPitch * requiredHeight, RowPitch: rowPitch, SlicePitch: rowPitch * requiredHeight)]);
             }
             else
             {
@@ -368,6 +368,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private GpuTextureHandle _hdrpLtcLutImage;
         private GpuTextureHandle _hdrpFgdLutImage;
+        private GpuTextureHandle _hdrpCharlieFgdLutImage;
 
         private GpuTextureHandle GetHdrpFgdLut()
         {
@@ -376,14 +377,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return _hdrpFgdLutImage;
         }
 
-        private void ResolveHdrpGBuffer(SceneFrameContext frame, List<Scene3DShaderDraw>? hdrpDeferredOverride = null)
+        private GpuTextureHandle GetHdrpCharlieFgdLut()
+        {
+            if (!_hdrpCharlieFgdLutImage.IsValid)
+                _hdrpCharlieFgdLutImage = GetOrUploadSharedTexture(HdrpDeferredLighting.PreintegratedCharlieFgd, "__hdrp_charlie_fgd_lut").Image;
+            return _hdrpCharlieFgdLutImage;
+        }
+
+        private void ResolveHdrpGBuffer(SceneFrameContext frame, List<Scene3DShaderDraw>? hdrpDeferredOverride = null, bool? lightLayersOverride = null)
         {
             var hdrpList = hdrpDeferredOverride ?? _hdrpDeferredScratch;
             var lightColor = frame.MainLightColorLinear;
             if (frame.SceneLighting is { UseSceneLights: true } lighting)
             {
                 lightColor = lighting.MainLightInfo is { Kind: LightType.Directional, IsRealtimeContributor: true } sun
-                    ? SrgbVectorToLinear(sun.EffectiveColorRgb) * sun.Intensity : NumericsVector3.Zero;
+                    ? sun.EffectiveColorLinear * sun.Intensity : NumericsVector3.Zero;
             }
             Span<NumericsVector4> cb = stackalloc NumericsVector4[HdrpDeferredLighting.SceneConstantVectorCount];
             cb.Clear();
@@ -391,7 +399,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frame.SceneLighting?.MainLightInfo?.Hdrp?.AngularDiameter ?? Scene3DHdrpLight.DefaultAngularDiameter));
             cb[1] = new(lightColor, 1);
             HdrpDeferredLighting.WriteCamera(cb, frame.View, frame.RenderProjection, frame.Width, frame.Height);
-            bool layers = GetMaterialByKey(hdrpList[0].MaterialKey).Scene.HdrpSettings is { LightLayers: true };
+            bool layers = lightLayersOverride ?? GetHdrpDrawUsesLightLayers(hdrpList[0], frame);
             int hdrpGen = ResolveHdrpGeneration(frame);
             if (!_hdrpResolvePipeline.IsValid)
                 _hdrpResolvePipeline = CreateDeferredResolvePipeline(HdrpDeferredLighting.SceneFragment.Value);

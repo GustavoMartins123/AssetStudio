@@ -467,6 +467,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CollectCompiledPassTextureIds(mat.HdrpDecalBufferDepthPass, ids);
             CollectCompiledPassTextureIds(mat.HdrpDecalEmissivePass, ids);
             CollectCompiledPassTextureIds(mat.HdrpDistortionPass, ids);
+            CollectCompiledPassTextureIds(mat.HdrpTransparentBackfacePass, ids);
+            CollectCompiledPassTextureIds(mat.HdrpTransparentDepthPrepassPass, ids);
+            CollectCompiledPassTextureIds(mat.HdrpTransparentDepthPostpassPass, ids);
+            CollectCompiledPassTextureIds(mat.HdrpMotionVectorsPass, ids);
             CollectCompiledPassTextureIds(mat.UrpDepthNormalsPass, ids);
             CollectCompiledPassTextureIds(mat.UrpDecalEmissivePass, ids);
         }
@@ -496,6 +500,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             RecordCompiledPassTextureDistances(mat.HdrpDecalBufferDepthPass, distSq, map);
             RecordCompiledPassTextureDistances(mat.HdrpDecalEmissivePass, distSq, map);
             RecordCompiledPassTextureDistances(mat.HdrpDistortionPass, distSq, map);
+            RecordCompiledPassTextureDistances(mat.HdrpTransparentBackfacePass, distSq, map);
+            RecordCompiledPassTextureDistances(mat.HdrpTransparentDepthPrepassPass, distSq, map);
+            RecordCompiledPassTextureDistances(mat.HdrpTransparentDepthPostpassPass, distSq, map);
+            RecordCompiledPassTextureDistances(mat.HdrpMotionVectorsPass, distSq, map);
             RecordCompiledPassTextureDistances(mat.UrpDepthNormalsPass, distSq, map);
             RecordCompiledPassTextureDistances(mat.UrpDecalEmissivePass, distSq, map);
         }
@@ -635,6 +643,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             AddTextureId(ids, _hdrpCookieScratchB);
             AddTextureId(ids, _hdrpDecalPrepassTexture);
             AddTextureId(ids, _hdrpDistortionTexture);
+            AddTextureId(ids, _hdrpColorPyramid);
+            AddTextureId(ids, _hdrpColorPyramidArray);
+            for (int i = 0; i < _hdrpColorPyramidScratch.Length; i++)
+            {
+                AddTextureId(ids, _hdrpColorPyramidScratch[i]);
+            }
+            AddTextureId(ids, _hdrpDepthPyramid);
+            AddTextureId(ids, _hdrpDepthPyramidArray);
+            for (int i = 0; i < _hdrpDepthPyramidScratch.Length; i++)
+            {
+                AddTextureId(ids, _hdrpDepthPyramidScratch[i]);
+            }
+            AddTextureId(ids, _hdrpNormalBuffer);
+            AddTextureId(ids, _hdrpNormalBufferArray);
+            AddTextureId(ids, _hdrpMotionVectorsTexture);
+            AddTextureId(ids, _hdrpMotionVectorsArray);
             AddTextureId(ids, _hdrpAoScratch);
             AddTextureId(ids, _hdrpAoTexture);
             AddTextureId(ids, _urpAoTexture);
@@ -664,6 +688,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             AddTextureId(ids, _expMeter128);
             AddTextureId(ids, _expMeter32);
             AddTextureId(ids, _expMeter8);
+            AddTextureId(ids, _hdrpAutoExpCurveTex);
         }
 
         private void CollectActiveReferencedTextureIds(HashSet<int> ids)
@@ -1197,6 +1222,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             VisitPassAndInstanced(mat.HdrpDecalBufferDepthPass, visitor);
             VisitPassAndInstanced(mat.HdrpDecalEmissivePass, visitor);
             VisitPassAndInstanced(mat.HdrpDistortionPass, visitor);
+            VisitPassAndInstanced(mat.HdrpTransparentBackfacePass, visitor);
+            VisitPassAndInstanced(mat.HdrpTransparentDepthPrepassPass, visitor);
+            VisitPassAndInstanced(mat.HdrpTransparentDepthPostpassPass, visitor);
+            VisitPassAndInstanced(mat.HdrpMotionVectorsPass, visitor);
             VisitPassAndInstanced(mat.UrpDepthNormalsPass, visitor);
             VisitPassAndInstanced(mat.UrpDecalEmissivePass, visitor);
         }

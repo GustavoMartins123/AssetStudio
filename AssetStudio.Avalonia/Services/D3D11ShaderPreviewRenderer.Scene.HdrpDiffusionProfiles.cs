@@ -21,6 +21,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly Vec4[] _hdrpDpTransmissionTints = new Vec4[HdrpRenderPipelineProvider.MaxDiffusionProfiles];
         private readonly Vec4[] _hdrpDpWorldScales = new Vec4[HdrpRenderPipelineProvider.MaxDiffusionProfiles];
         private readonly Vec4[] _hdrpDpDualLobe = new Vec4[HdrpRenderPipelineProvider.MaxDiffusionProfiles];
+        private readonly Vec4[] _hdrpDpBorders = new Vec4[HdrpRenderPipelineProvider.MaxDiffusionProfiles];
         private readonly uint[] _hdrpDpHashTable = new uint[HdrpRenderPipelineProvider.MaxDiffusionProfiles];
         private readonly Vec4[] _hdrpDpCbScratch = new Vec4[HdrpDeferredLighting.DiffusionProfileConstantVectorCount];
         private int _hdrpDpCount = 1;
@@ -45,6 +46,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _hdrpDpHashTable,
                     out _hdrpDpTexturingModeFlags,
                     out _hdrpDpTransmissionFlags);
+                HdrpRenderPipelineProvider.PackDiffusionProfileBorders(profiles, _hdrpDpBorders);
                 _hdrpDpCachedSource = profiles;
                 _hdrpLitProfileVersion++;
                 _hdrpDpInitialized = true;
@@ -52,6 +54,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpDpShapeParams.CopyTo(_hdrpDpCbScratch, 0);
                 _hdrpDpTransmissionTints.CopyTo(_hdrpDpCbScratch, 16);
                 _hdrpDpWorldScales.CopyTo(_hdrpDpCbScratch, 32);
+                _hdrpDpDualLobe.CopyTo(_hdrpDpCbScratch, 48);
+                _hdrpDpBorders.CopyTo(_hdrpDpCbScratch, 64);
                 if (!_hdrpDiffusionProfilesCb.IsValid)
                 {
                     _hdrpDiffusionProfilesCb = _device.CreateBuffer<Vec4>(_hdrpDpCbScratch, PreviewBufferKind.Constant, mutable: true);

@@ -43,7 +43,10 @@ internal sealed class HdrpLitPreviewRenderer : IShaderPreviewRenderer
 
     internal HdrpLitPreviewRenderer(HdrpLitPreview preview, IShaderPreviewDevice device)
     {
-        _renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        _renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device)
+        {
+            StrictDiffusionProfiles = true
+        };
         try
         {
             var payload = preview.Payload;

@@ -132,7 +132,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             HdrpTransmissionFlags,
             HdrpCookieAtlasSize,
             HdrpCookieAtlasData,
-            HdrpAmbientOcclusionParam
+            HdrpAmbientOcclusionParam,
+            HdrpColorPyramidScale,
+            HdrpColorPyramidUvScaleAndLimitCurrent,
+            HdrpColorPyramidUvScaleAndLimitPrev,
+            HdrpDepthPyramidScale
         }
 
         private enum DynamicTextureKind : byte
@@ -160,6 +164,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             HdrpDecalPrepass,
             HdrpCookieAtlas,
             HdrpAmbientOcclusion,
+            HdrpCharlieFgd,
+            HdrpColorPyramid,
+            HdrpColorPyramidArray,
+            HdrpDepthPyramid,
+            HdrpDepthPyramidArray,
+            HdrpNormalBuffer,
+            HdrpNormalBufferArray,
+            HdrpMotionVectors,
+            HdrpMotionVectorsArray,
             SpecCube1,
             UrpDBuffer0, UrpDBuffer1, UrpDBuffer2,
             UrpCameraNormals,

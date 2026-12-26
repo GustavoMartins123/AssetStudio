@@ -161,6 +161,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsVector4 HdrpCookieAtlasSize = NumericsVector4.One;
             public NumericsVector4 HdrpCookieAtlasData = new(1f, 1f, 0f, 0f);
             public bool HdrpSsaoReady;
+            public bool HdrpColorPyramidReady;
+            public bool HdrpDepthPyramidReady;
+            public bool HdrpNormalBufferReady;
+            public bool HdrpMotionVectorsReady;
+            public NumericsVector4 HdrpColorPyramidScale = NumericsVector4.One;
+            public NumericsVector4 HdrpColorPyramidUvScaleAndLimitCurrent = NumericsVector4.One;
+            public NumericsVector4 HdrpColorPyramidUvScaleAndLimitPrev = NumericsVector4.One;
+            public NumericsVector4 HdrpDepthPyramidScale = NumericsVector4.One;
             public bool HdrpAutoExposureActive;
             public bool HdrpAutoExposureSnapImmediate;
             public float HdrpAutoExposureDeltaTime;
@@ -174,6 +182,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool UrpDeferredPlusActive;
             public Scene3DUrpRendererSettings? ResolvedUrpSettings;
             public IReadOnlyList<Scene3DRendererFeatureDescriptor>? ResolvedUrpFeatures;
+            public Scene3DHdrpFrameSettings? ResolvedHdrpFrameSettings;
 
             public NumericsVector4 FogParamsLinear;
             public NumericsVector4 FogColorLinear;
@@ -305,7 +314,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     float intensity = float.IsFinite(mainInfo.Intensity) ? MathF.Max(0f, mainInfo.Intensity) : 1f;
                     var srgbRgb = mainInfo.EffectiveColorRgb;
-                    var linRgb = SrgbVectorToLinear(srgbRgb);
+                    var linRgb = sceneLighting.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition
+                        ? mainInfo.EffectiveColorLinear
+                        : SrgbVectorToLinear(srgbRgb);
                     ctx.MainLightColorLinear = SanitizeColor(linRgb * intensity);
                     ctx.MainLightColorGamma = SanitizeColor(srgbRgb * intensity);
                     ctx.MainLightShadowStrength = mainInfo.ShadowType != 0
@@ -356,6 +367,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ctx.ResolvedUrpSettings = urpSettings;
             ctx.ResolvedUrpFeatures = activeEnv?.GetRendererFeaturesForCamera(activeCam)
                 ?? urpSettings?.RendererFeatures;
+            ctx.ResolvedHdrpFrameSettings = activeEnv?.ResolveHdrpFrameSettingsForCamera(activeCam);
             var additionalLights = sceneLighting?.AdditionalLights;
             bool isHdrpEnv = sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
             bool isLwrpEnv = urpSettings is { UrpGeneration: >= 4 and <= 6 };
@@ -433,9 +445,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ctx.HdrpLitScreenActive = false;
             ctx.HdrpLitSsr = false;
             ctx.HdrpSubsurfaceActive = false;
-            ctx.HdrpSubsurfaceSamples = sceneLighting?.Camera?.Hdrp is { } camera
+            ctx.HdrpSubsurfaceSamples = sceneLighting?.Camera?.Hdrp is { SubsurfaceSampleBudget: > 0 } camera
                 ? camera.SubsurfaceSampleBudget
-                : sceneLighting?.Environment?.HdrpSettings?.SubsurfaceSampleBudget ?? 0;
+                : ctx.ResolvedHdrpFrameSettings?.SubsurfaceSampleBudget ?? 0;
             ctx.HdrpLitApv = false;
             ctx.HdrpLitContactShadows = false;
             ctx.HasHdrpMaterials = anyHdrpMaterial;
@@ -450,6 +462,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ctx.HdrpDirectionalShadowPenumbraTint = 0f;
             ctx.HdrpDecalPrepassActive = false;
             ctx.HdrpSsaoReady = false;
+            ctx.HdrpColorPyramidReady = false;
+            ctx.HdrpDepthPyramidReady = false;
+            ctx.HdrpNormalBufferReady = false;
+            ctx.HdrpMotionVectorsReady = false;
+            ctx.HdrpColorPyramidScale = NumericsVector4.One;
+            ctx.HdrpColorPyramidUvScaleAndLimitCurrent = NumericsVector4.One;
+            ctx.HdrpColorPyramidUvScaleAndLimitPrev = NumericsVector4.One;
+            ctx.HdrpDepthPyramidScale = NumericsVector4.One;
             ctx.HdrpAutoExposureActive = false;
             ctx.HdrpAutoExposureSnapImmediate = false;
             ctx.HdrpAutoExposureDeltaTime = 0f;
@@ -509,6 +529,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             else
             {
                 ctx.AdvancedPostFx = EvaluatedAdvancedPostFxState.Disabled;
+            }
+            if (ctx.HasHdrpVolumeState)
+            {
+                ref readonly var hState = ref ctx.HdrpVolumeState;
+                var adv = ctx.AdvancedPostFx;
+                var wb = hState.WhiteBalance ?? adv.WhiteBalance;
+                var lgg = hState.LiftGammaGain ?? adv.LiftGammaGain;
+                var smh = hState.ShadowsMidtonesHighlights ?? adv.ShadowsMidtonesHighlights;
+                var ssr = adv.ScreenSpaceReflection;
+                if (hState.ScreenSpaceReflection is { } hSsr && !adv.HasSsr)
+                {
+                    ssr = new EvaluatedAdvancedSsr(
+                        Enabled: hSsr.Enabled ?? false,
+                        MaxRaySteps: hSsr.MaxRaySteps ?? 32,
+                        MinSmoothness: hSsr.MinSmoothness ?? 0.5f,
+                        SmoothnessFadeStart: hSsr.SmoothnessFadeStart ?? 0.6f,
+                        ObjectThickness: hSsr.ObjectThickness ?? 0.05f,
+                        ScreenFadeDistance: hSsr.ScreenFadeDistance ?? 0.1f,
+                        MaxRayDistance: 30f,
+                        Intensity: 1f,
+                        ReflectSky: true);
+                }
+                ctx.AdvancedPostFx = adv with
+                {
+                    WhiteBalance = wb,
+                    LiftGammaGain = lgg,
+                    ShadowsMidtonesHighlights = smh,
+                    ScreenSpaceReflection = ssr
+                };
             }
             ctx.HasAdvancedPostFx = ctx.AdvancedPostFx.HasAnyActiveEffect;
         }

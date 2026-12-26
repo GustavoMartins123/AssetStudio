@@ -550,7 +550,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     sceneLighting, options, anyForwardPlusMaterial, anyHdrpMaterial, needsProbeAtlas, token);
                 var environment = sceneLighting?.Environment;
                 frameCtx.UseBuiltInStandard = !anySrpMaterial && environment?.UsesUniversalPipeline != true
-                    && environment?.HdrpSettings == null
+                    && frameCtx.ResolvedHdrpFrameSettings == null
                     && (string.IsNullOrWhiteSpace(environment?.ActiveRenderPipeline)
                         || (RenderPipelineDetector.TryParseProjectPipelineHint(environment.ActiveRenderPipeline, out var kind)
                             && kind == RenderPipelineKind.BuiltIn));
@@ -696,7 +696,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             _device.ClearColor(_target, opaqueCamClear);
                         }
 
-                        if (drawSkyboxEarly && allowSkyboxForCamera)
+                        bool allowHdrpEarlyBackdrop = !isOverlayPass && frameCtx.IsHdrpScene;
+                        if (drawSkyboxEarly && (allowSkyboxForCamera || allowHdrpEarlyBackdrop))
                         {
                             bool skyRendered = false;
                             if (frameCtx.IsHdrpScene)
@@ -755,6 +756,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 if (frameCtx.IsHdrpScene)
                 {
+                    ExecuteHdrpCustomPassesAtPoint(0, frameCtx, rendered, token);
                     RenderHdrpPrepass(_opaqueLinearScratch, frameCtx, rendered, token);
                 }
                 else
@@ -976,7 +978,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 // Render real scene skybox (or gradient backdrop) after opaques with Reversed-Z GEqual + ZWrite=false
-                if (!drawSkyboxEarly && allowSkyboxForCamera)
+                bool allowHdrpLateBackdrop = !isOverlayPass && frameCtx.IsHdrpScene;
+                if (!drawSkyboxEarly && (allowSkyboxForCamera || allowHdrpLateBackdrop))
                 {
                     if (frameCtx.IsHdrpScene)
                     {
@@ -1069,7 +1072,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                // Optional GPU copy for refractive transparents/water or explicit URP opaque/depth texture requirements
+                // Optional GPU copy for refractive transparents/water, HDRP pyramids/normal buffer/motion vectors, or explicit URP opaque/depth texture requirements
+                if (frameCtx.IsHdrpScene)
+                {
+                    BuildHdrpNormalBuffer(frameCtx);
+                    BuildHdrpDepthPyramid(frameCtx);
+                    RenderHdrpMotionVectors(frameCtx, token);
+                    ExecuteHdrpCustomPassesAtPoint(5, frameCtx, rendered, token);
+                    if (anyTransparentSamplesCamera || _transparentScratch.Count > 0 || _hdrpCustomPassOrdered.Count > 0)
+                    {
+                        BuildHdrpColorPyramid(frameCtx);
+                    }
+                    ExecuteHdrpCustomPassesAtPoint(7, frameCtx, rendered, token);
+                    ExecuteHdrpCustomPassesAtPoint(6, frameCtx, rendered, token);
+                    ExecuteHdrpCustomPassesAtPoint(4, frameCtx, rendered, token);
+                }
+
                 if (anyTransparentSamplesCamera || urpNeedsOpaqueTexture || urpNeedsDepthTexture)
                 {
                     _device.ClearBindings();
@@ -1083,7 +1101,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                if (!frameCtx.IsHdrpScene)
+                if (frameCtx.IsHdrpScene)
+                {
+                    ExecuteHdrpCustomPassesAtPoint(1, frameCtx, rendered, token);
+                }
+                else
                 {
                     ExecuteUrpRendererFeaturesForWindow(
                         (int)UrpRenderPassEvent.BeforeRenderingTransparents,
@@ -1097,7 +1119,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 // Unified transparent pass sorted back-to-front directly into HDR target
                 if (!skipCameraGeometry && _transparentScratch.Count > 0)
                 {
+                    if (frameCtx.IsHdrpScene)
+                    {
+                        DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 0);
+                        DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 1);
+                    }
                     DrawUnifiedList(_target, _transparentScratch, frameCtx, rendered, unifiedTransparentPass: true, token);
+                    if (frameCtx.IsHdrpScene)
+                    {
+                        DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 2);
+                    }
                 }
 
                 if (!frameCtx.IsHdrpScene)
@@ -1236,6 +1267,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 // 7.6 HDRP / URP Bloom Pyramid & GPU Auto-Exposure (HDRP)
                 Scene3DCameraColor? urpEvaluatedColor = null;
                 bool useUrpExtendedPostFx = false;
+                if (frameCtx.IsHdrpScene)
+                {
+                    ExecuteHdrpCustomPassesAtPoint(2, frameCtx, rendered, token);
+                }
                 if (frameCtx.HasHdrpVolumeState)
                 {
                     RenderHdrpAutoExposure(frameCtx);
@@ -1267,7 +1302,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     RenderAdvancedSplitToningPass(frameCtx);
                 }
 
-                if (!frameCtx.IsHdrpScene)
+                if (frameCtx.IsHdrpScene)
+                {
+                    ExecuteHdrpCustomPassesAtPoint(3, frameCtx, rendered, token);
+                }
+                else
                 {
                     ExecuteUrpRendererFeaturesForWindow(
                         (int)UrpRenderPassEvent.BeforeRenderingPostProcessing + 1,

@@ -1074,10 +1074,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float hdrpExposure = ResolveFallbackHdrpExposureScale(frameCtx);
             if (frameCtx.IsHdrpScene)
             {
+                float emissiveWeight = Math.Clamp(FindMaterialScalar(values, ["_EmissiveExposureWeight"], 1f), 0f, 1f);
+                float emissiveExposure = 1f + (hdrpExposure - 1f) * emissiveWeight;
                 emissionColor = new NumericsVector4(
-                    emissionColor.X * hdrpExposure,
-                    emissionColor.Y * hdrpExposure,
-                    emissionColor.Z * hdrpExposure,
+                    emissionColor.X * emissiveExposure,
+                    emissionColor.Y * emissiveExposure,
+                    emissionColor.Z * emissiveExposure,
                     emissionColor.W);
             }
 

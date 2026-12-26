@@ -390,12 +390,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void DrawHdrpDecalProjectorEmissive(SceneFrameContext frameCtx, CancellationToken token)
         {
-            if (_visibleHdrpProjectorsScratch.Count == 0 || !_anyVisibleHdrpEmissiveProjector)
+            bool hasProjectors = _visibleHdrpProjectorsScratch.Count > 0 && _anyVisibleHdrpEmissiveProjector;
+            bool hasMeshDecals = false;
+            for (int i = 0; i < _hdrpDecals.Count; i++)
+            {
+                var item = _hdrpDecals[i];
+                if (!item.IsFallbackPbr && TryGetMaterial(item.MaterialKey, out var mat) && mat.HdrpDecalEmissivePass != null)
+                {
+                    hasMeshDecals = true;
+                    break;
+                }
+            }
+
+            if (!hasProjectors && !hasMeshDecals)
             {
                 return;
             }
 
-            EnsureHdrpDecalCubeMesh();
             _device.ClearBindings();
             CopyCameraDepth(CameraDepthViews.Texture2DArray);
             _device.ClearBindings();
@@ -405,49 +416,103 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bindState.LastFallbackMaterialKey = int.MinValue;
             bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
 
-            for (int i = 0; i < _visibleHdrpProjectorsScratch.Count; i++)
+            if (hasProjectors)
             {
-                token.ThrowIfCancellationRequested();
-                var vis = _visibleHdrpProjectorsScratch[i];
-                if (!vis.HasEmissive) continue;
-                var material = GetMaterialByKey(vis.MaterialKey);
-                var emissivePass = material.HdrpDecalEmissivePass;
-                if (emissivePass == null) continue;
+                EnsureHdrpDecalCubeMesh();
+                for (int i = 0; i < _visibleHdrpProjectorsScratch.Count; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var vis = _visibleHdrpProjectorsScratch[i];
+                    if (!vis.HasEmissive) continue;
+                    var material = GetMaterialByKey(vis.MaterialKey);
+                    var emissivePass = material.HdrpDecalEmissivePass;
+                    if (emissivePass == null) continue;
 
-                var drawCtx = default(DrawContext);
-                drawCtx.HdrpDecalNormalToWorld = vis.NormalToWorld;
-                drawCtx.HdrpDecalLayerMask = vis.Projector.DecalLayerMask;
-                var matrixCache = new DrawMatrixCache
-                {
-                    World = vis.Projector.DecalToWorldLH,
-                    IsMirrored = IsMirroredTransform(vis.Projector.DecalToWorldLH)
-                };
-                long drawSeq = ++_drawSeq;
-
-                try
-                {
-                    DrawRealObject(
-                        _target,
-                        material,
-                        emissivePass,
-                        in _hdrpDecalCubeMesh,
-                        ref matrixCache,
-                        ref bindState,
-                        frameCtx,
-                        ref drawCtx,
-                        useOverlayTransparentBlend: false,
-                        rebindPerDrawCbSlot,
-                        drawSeq: drawSeq,
-                        depthOnly: false);
-                }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
-                {
-                    bindState = default;
-                    bindState.LastLightmapIndex = int.MinValue;
-                    bindState.LastFallbackMaterialKey = int.MinValue;
-                    if (_warnedPassErrors.Add((vis.MaterialKey, "DecalProjectorForwardEmissive")))
+                    var drawCtx = default(DrawContext);
+                    drawCtx.HdrpDecalNormalToWorld = vis.NormalToWorld;
+                    drawCtx.HdrpDecalLayerMask = vis.Projector.DecalLayerMask;
+                    var matrixCache = new DrawMatrixCache
                     {
-                        Logger.Warning($"HDRP DecalProjectorForwardEmissive pass skipped: {ex.Message}");
+                        World = vis.Projector.DecalToWorldLH,
+                        IsMirrored = IsMirroredTransform(vis.Projector.DecalToWorldLH)
+                    };
+                    long drawSeq = ++_drawSeq;
+
+                    try
+                    {
+                        DrawRealObject(
+                            _target,
+                            material,
+                            emissivePass,
+                            in _hdrpDecalCubeMesh,
+                            ref matrixCache,
+                            ref bindState,
+                            frameCtx,
+                            ref drawCtx,
+                            useOverlayTransparentBlend: false,
+                            rebindPerDrawCbSlot,
+                            drawSeq: drawSeq,
+                            depthOnly: false);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    {
+                        bindState = default;
+                        bindState.LastLightmapIndex = int.MinValue;
+                        bindState.LastFallbackMaterialKey = int.MinValue;
+                        if (_warnedPassErrors.Add((vis.MaterialKey, "DecalProjectorForwardEmissive")))
+                        {
+                            Logger.Warning($"HDRP DecalProjectorForwardEmissive pass skipped: {ex.Message}");
+                        }
+                    }
+                }
+            }
+
+            if (hasMeshDecals)
+            {
+                for (int i = 0; i < _hdrpDecals.Count; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var item = _hdrpDecals[i];
+                    if (item.IsFallbackPbr || !TryGetMaterial(item.MaterialKey, out var material) || material.HdrpDecalEmissivePass is not { } emissivePass)
+                    {
+                        continue;
+                    }
+
+                    ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                    var drawCtx = default(DrawContext);
+                    ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
+                    var matrixCache = new DrawMatrixCache
+                    {
+                        World = item.WorldUnity,
+                        IsMirrored = IsMirroredTransform(item.WorldUnity)
+                    };
+                    long drawSeq = ++_drawSeq;
+
+                    try
+                    {
+                        DrawRealObject(
+                            _target,
+                            material,
+                            emissivePass,
+                            in mesh,
+                            ref matrixCache,
+                            ref bindState,
+                            frameCtx,
+                            ref drawCtx,
+                            useOverlayTransparentBlend: false,
+                            rebindPerDrawCbSlot,
+                            drawSeq: drawSeq,
+                            depthOnly: false);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    {
+                        bindState = default;
+                        bindState.LastLightmapIndex = int.MinValue;
+                        bindState.LastFallbackMaterialKey = int.MinValue;
+                        if (_warnedPassErrors.Add((item.MaterialKey, "DecalMeshForwardEmissive")))
+                        {
+                            Logger.Warning($"HDRP DecalMeshForwardEmissive pass skipped: {ex.Message}");
+                        }
                     }
                 }
             }

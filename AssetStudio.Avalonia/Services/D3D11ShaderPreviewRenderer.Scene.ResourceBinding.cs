@@ -241,6 +241,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private GpuSamplerHandle GetDepthCopyOrPointClampSampler()
+        {
+            if (_depthCopy.Sampler.IsValid)
+            {
+                return _depthCopy.Sampler;
+            }
+            if (!_hdrpPointClampSampler.IsValid)
+            {
+                _hdrpPointClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1));
+            }
+            return _hdrpPointClampSampler;
+        }
+
         private GpuSamplerHandle EnsureFallbackLinearWrapSampler()
         {
             if (!_fallbackLinearWrapSampler.IsValid)
@@ -577,6 +590,44 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 case DynamicTextureKind.HdrpAmbientOcclusion:
                     return frameCtx.HdrpSsaoReady && _hdrpAoTexture.IsValid
                         ? new(_hdrpAoTexture, EnsureLinearClampSampler())
+                        : tex.StaticTexture;
+                case DynamicTextureKind.HdrpCharlieFgd:
+                    return new(GetHdrpCharlieFgdLut(), EnsureLinearClampSampler());
+                case DynamicTextureKind.HdrpColorPyramid:
+                    return frameCtx.HdrpColorPyramidReady && _hdrpColorPyramid.IsValid
+                        ? new(_hdrpColorPyramid, EnsureLinearClampSampler())
+                        : _opaqueCopy.Image.IsValid ? _opaqueCopy : tex.StaticTexture;
+                case DynamicTextureKind.HdrpColorPyramidArray:
+                    return frameCtx.HdrpColorPyramidReady && _hdrpColorPyramidArray.IsValid
+                        ? new(_hdrpColorPyramidArray, EnsureLinearClampSampler())
+                        : tex.StaticTexture;
+                case DynamicTextureKind.HdrpDepthPyramid:
+                    return frameCtx.HdrpDepthPyramidReady && _hdrpDepthPyramid.IsValid
+                        ? new(_hdrpDepthPyramid, GetDepthCopyOrPointClampSampler())
+                        : _depthCopy.Image.IsValid
+                            ? new(_depthCopy.Image, GetDepthCopyOrPointClampSampler())
+                            : tex.StaticTexture;
+                case DynamicTextureKind.HdrpDepthPyramidArray:
+                    return frameCtx.HdrpDepthPyramidReady && _hdrpDepthPyramidArray.IsValid
+                        ? new(_hdrpDepthPyramidArray, GetDepthCopyOrPointClampSampler())
+                        : _depthArrayCopy.IsValid
+                            ? new(_depthArrayCopy, GetDepthCopyOrPointClampSampler())
+                            : tex.StaticTexture;
+                case DynamicTextureKind.HdrpNormalBuffer:
+                    return frameCtx.HdrpNormalBufferReady && _hdrpNormalBuffer.IsValid
+                        ? new(_hdrpNormalBuffer, EnsureLinearClampSampler())
+                        : tex.StaticTexture;
+                case DynamicTextureKind.HdrpNormalBufferArray:
+                    return frameCtx.HdrpNormalBufferReady && _hdrpNormalBufferArray.IsValid
+                        ? new(_hdrpNormalBufferArray, EnsureLinearClampSampler())
+                        : tex.StaticTexture;
+                case DynamicTextureKind.HdrpMotionVectors:
+                    return frameCtx.HdrpMotionVectorsReady && _hdrpMotionVectorsTexture.IsValid
+                        ? new(_hdrpMotionVectorsTexture, EnsureLinearClampSampler())
+                        : tex.StaticTexture;
+                case DynamicTextureKind.HdrpMotionVectorsArray:
+                    return frameCtx.HdrpMotionVectorsReady && _hdrpMotionVectorsArray.IsValid
+                        ? new(_hdrpMotionVectorsArray, EnsureLinearClampSampler())
                         : tex.StaticTexture;
                 default:
                     return tex.StaticTexture;

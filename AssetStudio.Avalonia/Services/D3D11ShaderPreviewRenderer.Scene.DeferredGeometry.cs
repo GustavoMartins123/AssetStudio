@@ -25,6 +25,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     internal sealed partial class SceneRenderer
     {
         private readonly List<Scene3DShaderDraw> _builtinDeferredPartitionScratch = new();
+        private readonly List<Scene3DShaderDraw> _hdrpDeferredPartitionScratch = new();
 
         private void DrawDeferredOpaques(
             SceneFrameContext frame,
@@ -101,22 +102,91 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             if (hdrpList.Count > 0)
             {
-                bool prevSsaoReady = frame.HdrpSsaoReady;
-                frame.HdrpSsaoReady = false;
-                DrawDeferredGBufferList(hdrpList, frame, rendered, token, isHdrpDeferred: true);
-                if (isMainCamera)
+                bool firstLightLayers = GetHdrpDrawUsesLightLayers(hdrpList[0], frame);
+                bool mixedLightLayers = false;
+                for (int i = 1; i < hdrpList.Count; i++)
                 {
-                    _lastDeferredGBufferLayout = DeferredGBufferLayout.Hdrp;
-                    _lastDeferredGBufferLayouts |= DeferredGBufferLayouts.Hdrp;
+                    if (GetHdrpDrawUsesLightLayers(hdrpList[i], frame) != firstLightLayers)
+                    {
+                        mixedLightLayers = true;
+                        break;
+                    }
                 }
-                frame.HdrpSsaoReady = prevSsaoReady;
-                if (IsHdrpSsaoActive(frame) && !frame.HdrpSsaoReady)
+
+                if (!mixedLightLayers)
                 {
-                    RenderHdrpSsao(frame);
+                    bool prevSsaoReady = frame.HdrpSsaoReady;
+                    frame.HdrpSsaoReady = false;
+                    DrawDeferredGBufferList(hdrpList, frame, rendered, token, isHdrpDeferred: true, hdrpLightLayersOverride: firstLightLayers);
+                    if (isMainCamera)
+                    {
+                        _lastDeferredGBufferLayout = DeferredGBufferLayout.Hdrp;
+                        _lastDeferredGBufferLayouts |= DeferredGBufferLayouts.Hdrp;
+                    }
+                    frame.HdrpSsaoReady = prevSsaoReady;
+                    if (IsHdrpSsaoActive(frame) && !frame.HdrpSsaoReady)
+                    {
+                        RenderHdrpSsao(frame);
+                    }
+                    ResolveHdrpGBuffer(frame, hdrpList, firstLightLayers);
                 }
-                ResolveHdrpGBuffer(frame, hdrpList);
+                else
+                {
+                    if (IsHdrpSsaoActive(frame) && !frame.HdrpSsaoReady)
+                    {
+                        bool prevFullPrepass = _hdrpDecalFullPrepass;
+                        _hdrpDecalFullPrepass = true;
+                        if (IsGpuOcclusionCullingActive(frame.Options))
+                        {
+                            DrawOpaqueListGpuCulled(default, hdrpList, frame, rendered, token, depthOnly: true);
+                        }
+                        else
+                        {
+                            DrawGeometryList(hdrpList, frame, rendered, token, default, depthOnly: true);
+                        }
+                        _hdrpDecalFullPrepass = prevFullPrepass;
+                        _device.ClearBindings();
+                        RenderHdrpSsao(frame);
+                    }
+                    var partition = _hdrpDeferredPartitionScratch;
+                    for (int passIdx = 0; passIdx < 2; passIdx++)
+                    {
+                        bool wantLayers = passIdx == 0;
+                        partition.Clear();
+                        for (int i = 0; i < hdrpList.Count; i++)
+                        {
+                            var draw = hdrpList[i];
+                            if (GetHdrpDrawUsesLightLayers(draw, frame) == wantLayers)
+                            {
+                                partition.Add(draw);
+                            }
+                        }
+                        if (partition.Count == 0)
+                        {
+                            continue;
+                        }
+                        bool prevSsaoReady = frame.HdrpSsaoReady;
+                        frame.HdrpSsaoReady = false;
+                        DrawDeferredGBufferList(partition, frame, rendered, token, isHdrpDeferred: true, hdrpLightLayersOverride: wantLayers);
+                        if (isMainCamera)
+                        {
+                            _lastDeferredGBufferLayout = DeferredGBufferLayout.Hdrp;
+                            _lastDeferredGBufferLayouts |= DeferredGBufferLayouts.Hdrp;
+                        }
+                        frame.HdrpSsaoReady = prevSsaoReady;
+                        if (IsHdrpSsaoActive(frame) && !frame.HdrpSsaoReady)
+                        {
+                            RenderHdrpSsao(frame);
+                        }
+                        ResolveHdrpGBuffer(frame, partition, wantLayers);
+                    }
+                    partition.Clear();
+                }
             }
         }
+
+        private bool GetHdrpDrawUsesLightLayers(in Scene3DShaderDraw draw, SceneFrameContext frame) =>
+            (GetMaterialByKey(draw.MaterialKey).Scene.HdrpSettings ?? frame.ResolvedHdrpFrameSettings) is { LightLayers: true };
 
         private readonly record struct UrpDeferredPartitionKey(
             bool UsesOctNormals,
@@ -248,10 +318,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CancellationToken token,
             bool isHdrpDeferred = false,
             bool urpShadowmask = false,
-            bool urpRenderingLayers = false)
+            bool urpRenderingLayers = false,
+            bool? hdrpLightLayersOverride = null)
         {
-            bool layers = isHdrpDeferred &&
-                GetMaterialByKey(deferredOpaques[0].MaterialKey).Scene.HdrpSettings is { LightLayers: true };
+            bool layers = isHdrpDeferred && (hdrpLightLayersOverride ?? GetHdrpDrawUsesLightLayers(deferredOpaques[0], frameCtx));
             EnsureGBufferTargets(frameCtx.Width, frameCtx.Height, layers, urpShadowmask, urpRenderingLayers);
             _device.ClearBindings();
             _device.ClearColor(_gbuffer0, NumericsVector4.Zero);

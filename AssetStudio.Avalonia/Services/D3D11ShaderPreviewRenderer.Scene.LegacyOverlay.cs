@@ -188,6 +188,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.ResolvedUrpSettings = legacyEnv?.ResolveUrpSettingsForCamera(legacyCam);
                 frameCtx.ResolvedUrpFeatures = legacyEnv?.GetRendererFeaturesForCamera(legacyCam)
                     ?? frameCtx.ResolvedUrpSettings?.RendererFeatures;
+                frameCtx.ResolvedHdrpFrameSettings = legacyEnv?.ResolveHdrpFrameSettingsForCamera(legacyCam);
                 frameCtx.ActiveFogMode = 0;
                 frameCtx.FogColorLinear = NumericsVector4.Zero;
                 frameCtx.FogParamsLinear = NumericsVector4.Zero;

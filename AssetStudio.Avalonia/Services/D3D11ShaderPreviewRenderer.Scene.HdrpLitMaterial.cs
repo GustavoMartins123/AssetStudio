@@ -18,7 +18,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int ProfileVersion;
         }
 
+        internal bool StrictDiffusionProfiles { get; set; }
         private int _hdrpLitProfileVersion;
+        private readonly System.Collections.Generic.HashSet<uint> _warnedMissingDiffusionProfiles = new();
 
         private static bool UsesLayerMapping(HdrpLitMaterial material)
         {
@@ -51,7 +53,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             // This layout matches HdrpLitMaterialCb. Only diffusion profiles change after upload.
-            Span<Vec4> parameters = stackalloc Vec4[resources.UsesLayeredPass ? 28 : 24];
+            Span<Vec4> parameters = stackalloc Vec4[resources.UsesLayeredPass ? 28 : 32];
             parameters.Clear();
             parameters[0] = new((float)material.Feature, activeMaps, material.Layers.Length, material.VertexColorMode);
             parameters[1] = new(material.CoatMask, material.Anisotropy, material.IridescenceMask, material.IridescenceThickness);
@@ -62,28 +64,51 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 parameters[5] = new(material.LayerMaskMapping, material.LayerMaskWorldScale,
                     material.HeightBlend && (activeMaps & 0x3c00) != 0 ? Math.Max(1e-5f, material.HeightTransition) : 0,
                     material.MainLayerInfluence ? 1 : 0);
-            for (int i = 0; i < material.Layers.Length; i++)
+            if (material.Feature == HdrpLitFeature.Layered)
             {
-                var layer = material.Layers[i];
-                int start = 8 + i * 4;
-                parameters[start] = new(SrgbToLinearChannel(layer.Color.X), SrgbToLinearChannel(layer.Color.Y),
-                    SrgbToLinearChannel(layer.Color.Z), layer.Color.W);
-                parameters[start + 1] = layer.ScaleOffset;
-                parameters[start + 2] = new(layer.Metallic, layer.Smoothness, layer.NormalScale, layer.OcclusionMin);
-                parameters[start + 3] = layer.MetallicSmoothnessRemap;
-                parameters[3][i] = layer.OcclusionMax;
-                if (resources.UsesLayeredPass)
+                for (int i = 0; i < material.Layers.Length; i++)
                 {
-                    parameters[1][i] = layer.ColorMipLevel;
-                    parameters[6][i] = layer.HeightAmplitude;
-                    parameters[7][i] = layer.HeightCenter;
-                    parameters[24][i] = layer.Mapping;
-                    parameters[25][i] = layer.WorldScale;
-                    parameters[26][i] = layer.InheritColor;
-                    parameters[27][i] = layer.InheritNormal;
+                    var layer = material.Layers[i];
+                    int start = 8 + i * 4;
+                    parameters[start] = new(SrgbToLinearChannel(layer.Color.X), SrgbToLinearChannel(layer.Color.Y),
+                        SrgbToLinearChannel(layer.Color.Z), layer.Color.W);
+                    parameters[start + 1] = layer.ScaleOffset;
+                    parameters[start + 2] = new(layer.Metallic, layer.Smoothness, layer.NormalScale, layer.OcclusionMin);
+                    parameters[start + 3] = layer.MetallicSmoothnessRemap;
+                    parameters[3][i] = layer.OcclusionMax;
+                    if (resources.UsesLayeredPass)
+                    {
+                        parameters[1][i] = layer.ColorMipLevel;
+                        parameters[6][i] = layer.HeightAmplitude;
+                        parameters[7][i] = layer.HeightCenter;
+                        parameters[24][i] = layer.Mapping;
+                        parameters[25][i] = layer.WorldScale;
+                        parameters[26][i] = layer.InheritColor;
+                        parameters[27][i] = layer.InheritNormal;
+                    }
                 }
             }
-            if (material.Feature is HdrpLitFeature.Subsurface or HdrpLitFeature.Translucent)
+            else
+            {
+                parameters[24] = material.CoatMaskScaleOffset;
+                parameters[25] = material.MetallicSmoothnessRemap;
+                parameters[26] = new(material.AoRemapMin, material.AoRemapMax, material.DetailAlbedoScale, material.DetailNormalScale);
+                parameters[27] = new(
+                    SrgbToLinearChannel(material.SpecularColor.X),
+                    SrgbToLinearChannel(material.SpecularColor.Y),
+                    SrgbToLinearChannel(material.SpecularColor.Z),
+                    material.DetailSmoothnessScale);
+                parameters[28] = new(
+                    material.EmissiveExposureWeight,
+                    material.UseEmissiveIntensity ? 1f : 0f,
+                    material.EmissiveIntensity,
+                    (float)material.SpecializedKind);
+                parameters[29] = new(material.SpecializedFlags, 0f, 0f, 0f);
+                parameters[30] = material.SpecializedParams0;
+                parameters[31] = material.SpecializedParams1;
+            }
+            if (material.Feature is HdrpLitFeature.Subsurface or HdrpLitFeature.Translucent
+                || (material.SpecializedKind == HdrpSpecializedSurfaceKind.Fabric && material.DiffusionProfileHash != 0))
                 resources.ProfileConstants = parameters.ToArray();
             else
                 resources.Constants = _device.CreateBuffer<Vec4>(parameters, PreviewBufferKind.Constant, mutable: false);
@@ -101,7 +126,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     uint hash = resources.Material.DiffusionProfileHash;
                     int profile = hash == 0 ? 0 : Array.IndexOf(_hdrpDpHashTable, hash, 1, _hdrpDpCount - 1);
                     if (profile < 0)
-                        throw new InvalidOperationException($"HDRP diffusion profile {hash:X8} is not present in the scene.");
+                    {
+                        if (StrictDiffusionProfiles)
+                        {
+                            throw new InvalidOperationException($"The HDRP material references missing diffusion profile {hash:X8}.");
+                        }
+                        if (_warnedMissingDiffusionProfiles.Add(hash))
+                        {
+                            Logger.Warning($"HDRP diffusion profile {hash:X8} is not present in the scene; falling back to neutral profile slot 0.");
+                        }
+                        profile = 0;
+                    }
                     values[2].W = profile;
                     values[3].W = (_hdrpDpTexturingModeFlags >> profile) & 1u;
                     values[5] = _hdrpDpShapeParams[profile];

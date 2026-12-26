@@ -60,16 +60,28 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         if (passes.FirstOrDefault(pass => IsMode(pass, "DBufferMesh")) is { } decal)
         {
             if (frame is not { Decals: true }) throw new NotSupportedException($"'{shaderName}' requires an active HDRP decal buffer.");
-            if (values.TryGetValue("_AffectEmission", out var emission) && emission.X != 0)
+            if (values.TryGetValue("_AffectEmission", out var emission) && emission.X != 0
+                && !passes.Any(pass => IsMode(pass, "DecalMeshForwardEmissive")))
                 throw new NotSupportedException($"'{shaderName}' requires the HDRP emissive decal pass.");
             return decal;
         }
-        if (passes.FirstOrDefault(pass => IsMode(pass, "ForwardOnly")) is { } forwardOnly)
+        bool opaque = values.TryGetValue("_SurfaceType", out var surface) ? surface.X == 0 : renderQueue <= 2500;
+        var forwardOnly = passes.FirstOrDefault(pass => IsMode(pass, "ForwardOnly"));
+        var gbuffer = opaque ? passes.FirstOrDefault(pass => IsMode(pass, "GBuffer")) : null;
+        if (opaque && gbuffer != null && forwardOnly != null)
+        {
+            int mode = frame?.SupportedLitShaderMode ?? 2;
+            if (mode == 1)
+            {
+                return gbuffer;
+            }
+            return forwardOnly;
+        }
+        if (forwardOnly != null)
         {
             return forwardOnly;
         }
-        bool opaque = values.TryGetValue("_SurfaceType", out var surface) ? surface.X == 0 : renderQueue <= 2500;
-        if (opaque && passes.FirstOrDefault(pass => IsMode(pass, "GBuffer")) is { } gbuffer)
+        if (gbuffer != null)
         {
             return gbuffer;
         }
@@ -78,6 +90,9 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             ?? passes.FirstOrDefault(pass => IsMode(pass, "DistortionVectors"))
             ?? throw new NotSupportedException($"'{shaderName}' has no executable HDRP forward color pass.");
     }
+
+    internal static ShaderPreviewPassDefinition? FindDecalMeshEmissivePass(IReadOnlyList<ShaderPreviewPassDefinition> passes) =>
+        passes.FirstOrDefault(pass => IsMode(pass, "DecalMeshForwardEmissive"));
 
     internal static ShaderPreviewPassDefinition? FindDistortionVectorsPass(IReadOnlyList<ShaderPreviewPassDefinition> passes) =>
         passes.FirstOrDefault(pass => IsMode(pass, "DistortionVectors"));
@@ -226,6 +241,11 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             shapeParamsAndMaxScatterDists[slot] = new NumericsVector4(shape, maxSd);
             transmissionTintsAndFresnel0[slot] = new NumericsVector4(tint, f0);
             worldScalesAndThicknessRemaps[slot] = new NumericsVector4(worldScale, filterRadius, tMin, tMax - tMin);
+            float smA = float.IsFinite(p.SmoothnessMultiplierA) ? MathF.Max(p.SmoothnessMultiplierA, 0f) : 1f;
+            float smB = float.IsFinite(p.SmoothnessMultiplierB) ? MathF.Max(p.SmoothnessMultiplierB, 0f) : 1f;
+            float lobeMix = float.IsFinite(p.LobeMix) ? Math.Clamp(p.LobeMix, 0f, 1f) : 0.5f;
+            float diffPow = float.IsFinite(p.DiffuseShadingPower) ? MathF.Max(p.DiffuseShadingPower, 0f) : 1f;
+            dualLobeAndDiffusePower[slot] = new NumericsVector4(smA, smB, lobeMix, diffPow);
             hashTable[slot] = p.Hash;
             if (p.TexturingMode != 0u) texturingModeFlags |= 1u << slot;
             if (p.TransmissionMode != 0u) transmissionFlags |= 1u << slot;
@@ -233,6 +253,36 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         }
 
         return slot;
+    }
+
+    internal static void PackDiffusionProfileBorders(
+        IReadOnlyList<Scene3DHdrpDiffusionProfile>? profiles,
+        Span<NumericsVector4> borderAttenuationColors)
+    {
+        for (int i = 0; i < borderAttenuationColors.Length; i++)
+        {
+            borderAttenuationColors[i] = NumericsVector4.One;
+        }
+        if (profiles == null || profiles.Count == 0)
+        {
+            return;
+        }
+        int slot = 1;
+        for (int i = 0; i < profiles.Count && slot < borderAttenuationColors.Length; i++)
+        {
+            var p = profiles[i];
+            if (p.Hash == 0u)
+            {
+                continue;
+            }
+            var b = p.BorderAttenuationColor;
+            borderAttenuationColors[slot] = new NumericsVector4(
+                float.IsFinite(b.X) ? Math.Clamp(b.X, 0f, 1f) : 1f,
+                float.IsFinite(b.Y) ? Math.Clamp(b.Y, 0f, 1f) : 1f,
+                float.IsFinite(b.Z) ? Math.Clamp(b.Z, 0f, 1f) : 1f,
+                1f);
+            slot++;
+        }
     }
 
     internal readonly record struct HdrpFogShaderParams(
@@ -1212,6 +1262,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
     {
         ("_ExposureTexture" or "_PrevExposureTexture", ShaderPreviewTextureDimension.Texture2D) => SoftUniformDefaults.CreateExposureTexture(),
         ("_PreIntegratedFGD_GGXDisneyDiffuse", ShaderPreviewTextureDimension.Texture2D) => HdrpDeferredLighting.PreintegratedFgd,
+        ("_PreIntegratedFGD_CharlieAndFabric", ShaderPreviewTextureDimension.Texture2D) => HdrpDeferredLighting.PreintegratedCharlieFgd,
         ("unity_ProbeVolumeSH" or "_VBufferLighting"
             or "_APVResL0_L1Rx" or "_APVResL1G_L1Ry" or "_APVResL1B_L1Rz"
             or "_APVResValidity" or "_SkyOcclusionTexL0L1" or "_SkyShadingDirectionIndicesTex"
@@ -1572,6 +1623,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         //   76..79: float normalBias
         //   80..95: float4 zBufferParam
         //  96..103: float2 shadowMapSize (tile size in texels)
+        // 104..111: reserved padding for 16-byte alignment
         // 112..127: float4 shadowFilterParams0
         // HDRP 12/14 (208B): 128..139 cacheTranslationDelta, 140..143 isInCachedAtlas, 144..207 shadowToWorld
         // HDRP 17    (240B): 128..143 dirLightPCSSParams0, 144..159 dirLightPCSSParams1,

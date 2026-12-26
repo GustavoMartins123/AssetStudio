@@ -120,7 +120,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 1f / MathF.Max(size.X, 1e-4f),
                 1f / MathF.Max(size.Y, 1e-4f),
                 1f / MathF.Max(size.Z, 1e-4f));
-            float exposureScale = (frameCtx.IsHdrpScene ? frameCtx.HdrpExposureMultiplier : 1f) * 0.62f;
+            float exposureScale = frameCtx.IsHdrpScene ? frameCtx.HdrpExposureMultiplier : 1f;
 
             var cb = new ApvApplyCb
             {

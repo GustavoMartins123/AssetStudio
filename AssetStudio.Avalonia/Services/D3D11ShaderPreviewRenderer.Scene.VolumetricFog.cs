@@ -132,7 +132,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float heightFalloffExp = (frameCtx.IsHdrpScene ? MathF.Log(1000f) : 4.0f) / heightSpan;
             float nearD = MathF.Max(frameCtx.Near, 0.05f);
             float depthExtent = Math.Clamp(vf.DepthExtent, nearD + 0.5f, MathF.Max(frameCtx.Far, nearD + 1f));
-            float exposureScale = frameCtx.IsHdrpScene ? frameCtx.HdrpExposureMultiplier : 1f;
+            float exposureScale = frameCtx.IsHdrpScene
+                ? (frameCtx.HdrpAutoExposureActive ? -1f : frameCtx.HdrpExposureMultiplier)
+                : 1f;
             bool hasUrpShadow = !frameCtx.IsHdrpScene && frameCtx.ShadowActive && _shadowMap.IsValid;
             bool hasHdrpShadow = frameCtx.IsHdrpScene && frameCtx.HdrpDirectionalShadowActive && _hdrpCascadeShadowAtlas.IsValid;
             bool hasShadow = hasUrpShadow || hasHdrpShadow;
@@ -191,6 +193,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     BindHdrpFogCascades(frameCtx, hasHdrpShadow);
                 _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, VolumetricFogCb.Slot, _volumetricFogCb);
                 _device.SetTexture(ShaderPreviewProgramKind.Compute, 0, hasUrpShadow ? _shadowMap : hasHdrpShadow ? _hdrpCascadeShadowAtlas : EnsureHdrpBlack2D());
+                if (frameCtx.IsHdrpScene)
+                    _device.SetTexture(ShaderPreviewProgramKind.Compute, 1, _hdrpExposureTexture.IsValid ? _hdrpExposureTexture : EnsureHdrpNeutralAutoExpTexture());
                 _device.SetSampler(ShaderPreviewProgramKind.Compute, 0, _depthCopy.Sampler);
                 _device.SetComputeOutput(0, _volumetricFogFroxel3D);
                 _device.Dispatch((uint)((VolumetricFogGridW + 7) >> 3), (uint)((VolumetricFogGridH + 7) >> 3), 1u);

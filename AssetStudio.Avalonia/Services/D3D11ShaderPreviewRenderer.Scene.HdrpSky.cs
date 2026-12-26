@@ -58,6 +58,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _hdrpStudioCubeArray;
         private UnityShaderShVectors _hdrpStudioSh;
         private bool _hdrpStudioBaked;
+        private GpuTextureHandle _hdrpAmbientFallbackCube;
+        private GpuTextureHandle _hdrpAmbientFallbackCubeArray;
+        private Vec3 _hdrpAmbientFallbackSky;
+        private Vec3 _hdrpAmbientFallbackEquator;
+        private Vec3 _hdrpAmbientFallbackGround;
+        private bool _hdrpAmbientFallbackBaked;
         private Half[]? _hdrpSkyCpuFaceScratch;
 
         public void SetHdrpSkyCubemaps(IReadOnlyDictionary<string, ShaderPreviewTexture>? cubemaps)
@@ -369,11 +375,59 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     frameCtx.AmbientGroundLinear = ambient;
                 }
 
-                // The frame context is reused. Clear the previous sky before selecting local probes.
-                frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(EnsureHdrpBlackCube(), EnsureLinearClampSampler());
-                frameCtx.DefaultSpecCubeHdrLinear = default;
-                frameCtx.DefaultSpecCubeHdrGamma = default;
-                frameCtx.DefaultSpecCubeHdrFallback = default;
+                var ambTop = Vec3.Max(frameCtx.AmbientSkyLinear, Vec3.Zero);
+                var ambMid = Vec3.Max(frameCtx.AmbientEquatorLinear, Vec3.Zero);
+                var ambBot = Vec3.Max(frameCtx.AmbientGroundLinear, Vec3.Zero);
+                bool hasAmbientEnergy = ambTop.LengthSquared() > 1e-8f
+                    || ambMid.LengthSquared() > 1e-8f
+                    || ambBot.LengthSquared() > 1e-8f;
+                bool hasRenderSettingsAmbient = env is { HasRenderSettings: true } && hasAmbientEnergy;
+                bool requestedUnbakedRealSky = frameCtx.HasHdrpVolumeState
+                    && frameCtx.HdrpVolumeState.SkyType is Scene3DHdrpSkyType.Hdri or Scene3DHdrpSkyType.PhysicallyBased or Scene3DHdrpSkyType.Gradient;
+
+                if (hasRenderSettingsAmbient)
+                {
+                    EnsureHdrpAmbientFallbackIblBaked(ambTop, ambMid, ambBot, token);
+                    frameCtx.HasHdrpLightingIbl = true;
+                    frameCtx.HdrpSkyCube = _hdrpAmbientFallbackCube;
+                    frameCtx.HdrpSkyCubeArray = _hdrpAmbientFallbackCubeArray;
+                    frameCtx.HdrpDeferredIblCube = _hdrpAmbientFallbackCube;
+                    frameCtx.HdrpDeferredIblMaxMip = SkyboxCubemapMips - 1;
+                    frameCtx.HdrpDeferredIblIntensity = reflectionMult;
+                    frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(_hdrpAmbientFallbackCube, _cubemapLinearClampSampler);
+                    frameCtx.DefaultSpecCubeHdrLinear = new Vec4(reflectionMult, 1f, 0f, 0f);
+                    frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
+                    frameCtx.DefaultSpecCubeHdrFallback = new Vec4(reflectionMult, 0f, 0f, 0f);
+                }
+                else if (requestedUnbakedRealSky)
+                {
+                    var fallbackTop = hasAmbientEnergy ? ambTop : new Vec3(0.45f, 0.50f, 0.58f);
+                    var fallbackMid = hasAmbientEnergy ? ambMid : new Vec3(0.32f, 0.34f, 0.38f);
+                    var fallbackBot = hasAmbientEnergy ? ambBot : new Vec3(0.14f, 0.14f, 0.16f);
+                    EnsureHdrpAmbientFallbackIblBaked(fallbackTop, fallbackMid, fallbackBot, token);
+                    float invExp = float.IsFinite(frameCtx.HdrpInverseExposureMultiplier) && frameCtx.HdrpInverseExposureMultiplier > 0f
+                        ? frameCtx.HdrpInverseExposureMultiplier
+                        : 1f;
+                    float iblIntensity = hasAmbientEnergy ? reflectionMult : reflectionMult * invExp;
+                    frameCtx.HasHdrpLightingIbl = true;
+                    frameCtx.HdrpSkyCube = _hdrpAmbientFallbackCube;
+                    frameCtx.HdrpSkyCubeArray = _hdrpAmbientFallbackCubeArray;
+                    frameCtx.HdrpDeferredIblCube = _hdrpAmbientFallbackCube;
+                    frameCtx.HdrpDeferredIblMaxMip = SkyboxCubemapMips - 1;
+                    frameCtx.HdrpDeferredIblIntensity = iblIntensity;
+                    frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(_hdrpAmbientFallbackCube, _cubemapLinearClampSampler);
+                    frameCtx.DefaultSpecCubeHdrLinear = new Vec4(iblIntensity, 1f, 0f, 0f);
+                    frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
+                    frameCtx.DefaultSpecCubeHdrFallback = new Vec4(iblIntensity, 0f, 0f, 0f);
+                }
+                else
+                {
+                    // No sky and no ambient when UseSceneLights is true stays physically dark before local probes.
+                    frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(EnsureHdrpBlackCube(), EnsureLinearClampSampler());
+                    frameCtx.DefaultSpecCubeHdrLinear = default;
+                    frameCtx.DefaultSpecCubeHdrGamma = default;
+                    frameCtx.DefaultSpecCubeHdrFallback = default;
+                }
             }
 
             frameCtx.HdrpSceneReflection = frameCtx.DefaultSpecCube;
@@ -412,6 +466,79 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             sh.ShBg * scale,
             sh.ShBb * scale,
             sh.ShC * scale);
+
+        private void EnsureHdrpAmbientFallbackIblBaked(Vec3 skyLinear, Vec3 equatorLinear, Vec3 groundLinear, CancellationToken token)
+        {
+            if (_hdrpAmbientFallbackBaked
+                && _hdrpAmbientFallbackCube.IsValid
+                && _hdrpAmbientFallbackCubeArray.IsValid
+                && _hdrpAmbientFallbackSky == skyLinear
+                && _hdrpAmbientFallbackEquator == equatorLinear
+                && _hdrpAmbientFallbackGround == groundLinear)
+            {
+                return;
+            }
+
+            EnsureHdrpSkyResources();
+            if (!_hdrpAmbientFallbackCube.IsValid)
+            {
+                _hdrpAmbientFallbackCube = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: SkyboxCubemapSize,
+                    Height: SkyboxCubemapSize,
+                    Format: PreviewTextureFormat.Rgba16Float,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                    Dimension: ShaderPreviewTextureDimension.Cube,
+                    MipLevels: SkyboxCubemapMips,
+                    ArraySize: 6));
+            }
+            if (!_hdrpAmbientFallbackCubeArray.IsValid)
+            {
+                _hdrpAmbientFallbackCubeArray = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: SkyboxCubemapSize,
+                    Height: SkyboxCubemapSize,
+                    Format: PreviewTextureFormat.Rgba16Float,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                    Dimension: ShaderPreviewTextureDimension.TextureCubeArray,
+                    MipLevels: SkyboxCubemapMips,
+                    ArraySize: 6));
+            }
+
+            var ambSkyBase = new EvaluatedHdrpSkyBase(
+                Rotation: 0f,
+                IntensityMode: Scene3DHdrpSkyIntensityMode.Multiplier,
+                Exposure: 0f,
+                Multiplier: 1f,
+                UpperHemisphereLuxValue: 1f,
+                DesiredLuxValue: 1f,
+                IntensityMultiplier: 1f);
+            var ambState = new EvaluatedHdrpVolumeState(
+                SkyType: Scene3DHdrpSkyType.Gradient,
+                SkyAmbientMode: Scene3DHdrpSkyAmbientMode.Dynamic,
+                HdriSky: default,
+                PhysicallyBasedSky: default,
+                GradientSky: new EvaluatedHdrpGradientSky(
+                    Sky: ambSkyBase,
+                    Top: skyLinear,
+                    Middle: equatorLinear,
+                    Bottom: groundLinear,
+                    GradientDiffusion: 1.0f),
+                IndirectLighting: default,
+                Exposure: default,
+                TonemappingMode: Scene3DHdrpTonemappingMode.Neutral,
+                ColorAdjustments: default,
+                Shadows: default);
+
+            _hdrpSkyCpuFaceScratch ??= new Half[HdrpProcSkySize * HdrpProcSkySize * 4];
+            BuildProceduralHdrpSkyCubemapAndSh(ambState, default, default, _hdrpSkyCpuFaceScratch);
+
+            PrefilterCubemapToTarget(_hdrpSkyProcRawCube, HdrpProcSkySize, _hdrpAmbientFallbackCube, SkyboxCubemapSize, token);
+            PrefilterCubemapToTarget(_hdrpSkyProcRawCube, HdrpProcSkySize, _hdrpAmbientFallbackCubeArray, SkyboxCubemapSize, token);
+            _device.ClearBindings();
+            _hdrpAmbientFallbackSky = skyLinear;
+            _hdrpAmbientFallbackEquator = equatorLinear;
+            _hdrpAmbientFallbackGround = groundLinear;
+            _hdrpAmbientFallbackBaked = true;
+        }
 
         private void EnsureHdrpStudioIblBaked(CancellationToken token)
         {
@@ -692,8 +819,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     effSunDir = Vec3.Normalize(new Vec3(effSunDir.X, 0.04f, effSunDir.Z));
                 }
                 var clampedSun = Vec3.Max(sunColorLinear, Vec3.Zero);
-                float sunPeak = MathF.Max(clampedSun.X, MathF.Max(clampedSun.Y, clampedSun.Z));
-                effSunColor = sunPeak > 1f ? clampedSun / sunPeak : clampedSun;
+                if (state.ActiveSky.IntensityMode == Scene3DHdrpSkyIntensityMode.Multiplier)
+                {
+                    effSunColor = clampedSun;
+                }
+                else
+                {
+                    float sunPeak = MathF.Max(clampedSun.X, MathF.Max(clampedSun.Y, clampedSun.Z));
+                    effSunColor = sunPeak > 1f ? clampedSun / sunPeak : clampedSun;
+                }
             }
             else
             {
@@ -856,6 +990,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool studioBackdrop = !solidColor
                 && !frameCtx.HasHdrpSky
                 && frameCtx.HasHdrpLightingIbl
+                && frameCtx.SceneLighting is { UseSceneLights: false }
                 && !HasExplicitHdrpSkyNoneOverride(frameCtx.SceneLighting?.Environment?.HdrpVolumes);
             if (!solidColor && !frameCtx.HasHdrpVolumeState && !studioBackdrop)
             {
@@ -1032,6 +1167,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private int ResolveHdrpGeneration(SceneFrameContext frameCtx)
         {
+            if (frameCtx.ResolvedHdrpFrameSettings is { HdrpGeneration: > 0 } resolvedGen)
+                return resolvedGen.HdrpGeneration;
             if (frameCtx.SceneLighting?.Environment?.HdrpSettings is { HdrpGeneration: > 0 } envGen)
                 return envGen.HdrpGeneration;
             if (_hdrpDecalSettings is { HdrpGeneration: > 0 } decGen)

@@ -129,6 +129,10 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 hash.Add(lens.SensorSize);
                 hash.Add(lens.Shift);
                 hash.Add(lens.GateFit);
+                hash.Add(lens.Iso);
+                hash.Add(lens.ShutterSpeed);
+                hash.Add(lens.Aperture);
+                hash.Add(lens.HasPhysicalExposure);
             }
             else
             {
@@ -137,10 +141,34 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             if (cam.Hdrp is { } ch)
             {
                 hash.Add(1);
+                hash.Add((int)ch.ClearColorMode);
+                hash.Add(ch.BackgroundColorHdr);
+                hash.Add(ch.VolumeLayerMask);
+                hash.Add(ch.VolumeAnchorOverrideUnity.HasValue);
+                hash.Add(ch.VolumeAnchorOverrideUnity.GetValueOrDefault());
+                hash.Add(ch.ProbeLayerMask);
                 hash.Add(ch.SupportedLitShaderMode);
                 hash.Add(ch.CameraLitShaderMode);
                 hash.Add(ch.CustomRenderingSettings);
                 hash.Add(ch.SubsurfaceSampleBudget);
+                hash.Add(ch.StopNaNs);
+                hash.Add(ch.AntialiasingMode);
+                hash.Add(ch.Dithering);
+                hash.Add(ch.ClearDepth);
+                hash.Add(ch.FrameSettingsOverride.HasValue);
+                if (ch.FrameSettingsOverride is { } fso)
+                {
+                    hash.Add(fso.LightLayers);
+                    hash.Add(fso.Decals);
+                    hash.Add(fso.DecalBufferCount);
+                    hash.Add(fso.DecalSurfaceGradient);
+                    hash.Add(fso.HighPrecisionDecalNormal);
+                    hash.Add(fso.DecalLayers);
+                    hash.Add(fso.DecalDrawDistance);
+                    hash.Add(fso.SubsurfaceSampleBudget);
+                    hash.Add(fso.SupportedLitShaderMode);
+                    hash.Add(fso.HdrpGeneration);
+                }
             }
             else
             {

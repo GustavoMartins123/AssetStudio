@@ -272,7 +272,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (frameCtx.HasHdrpLitDraws)
                 PrepareHdrpLitProbes(reflectionMult * probeMult,
                     frameCtx.HdrpSceneReflectionParams.X * ResolveFallbackHdrpExposureScale(frameCtx), token);
-            if (!frameCtx.HasHdrpMaterials)
+            if (!frameCtx.HasHdrpMaterials && !frameCtx.HasHdrpLitDraws)
                 return;
 
             if (_hdrpProbeCandidatesScratch.Count > 1)
@@ -282,8 +282,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             int activeCount = Math.Min(_hdrpProbeCandidatesScratch.Count, HdrpMaxActiveProbes);
 
-            // Keep DefaultSpecCube set to the highest-priority eye-containing probe for Forward shaders.
-            if (_hdrpProbeCandidatesScratch[0].ContainsEye)
+            // Bind the highest-ranked visible probe to DefaultSpecCube for ForwardOnly shaders even outside eye volume.
+            if (_hdrpProbeCandidatesScratch.Count > 0)
             {
                 var best = _hdrpProbeCandidatesScratch[0];
                 var bestCube128 = FilterHdrpProbe(best.Compiled, octahedral: false, token);
@@ -294,7 +294,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.DefaultSpecCubeHdrFallback = new Vec4(bestInt, 0f, 0f, 0f);
             }
 
-            if (_hdrpDeferredScratch.Count == 0)
+            if (_hdrpDeferredScratch.Count == 0 && !frameCtx.HasHdrpMaterials && !frameCtx.HasHdrpLitDraws)
                 return;
 
             // Sort selected <= 8 probes into HDRP evaluation order (Importance desc, volume asc, dist asc).
@@ -507,6 +507,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 var probe = candidate.Compiled;
                 probe.HdrpVisibleRender = _renderCallSeq;
+                probe.LightLayerMask = candidate.Info.LightLayerMask;
                 probe.Volume = HdrpProbeVolume.FromCandidate(in candidate, skyIntensity);
                 float intensity = multiplier * candidate.Info.Intensity * Math.Clamp(candidate.Info.ProbeWeight, 0f, 1f);
                 probe.HdrpProjectionParams = new Vec4(intensity, 0f, (float)HdrpProbePadding / HdrpProjectionSize(probe.FaceSize), 0f);

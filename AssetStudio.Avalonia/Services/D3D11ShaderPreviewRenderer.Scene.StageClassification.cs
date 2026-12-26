@@ -85,6 +85,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     return DynamicTextureKind.HdrpAmbientOcclusion;
                 }
+                if (dimension == ShaderPreviewTextureDimension.Texture2D && name == "_PreIntegratedFGD_CharlieAndFabric")
+                {
+                    return DynamicTextureKind.HdrpCharlieFgd;
+                }
+                if (name == "_ColorPyramidTexture")
+                {
+                    return dimension == ShaderPreviewTextureDimension.Texture2DArray
+                        ? DynamicTextureKind.HdrpColorPyramidArray
+                        : DynamicTextureKind.HdrpColorPyramid;
+                }
+                if (name == "_DepthTexture")
+                {
+                    return dimension == ShaderPreviewTextureDimension.Texture2DArray
+                        ? DynamicTextureKind.HdrpDepthPyramidArray
+                        : DynamicTextureKind.HdrpDepthPyramid;
+                }
+                if (name == "_NormalBufferTexture")
+                {
+                    return dimension == ShaderPreviewTextureDimension.Texture2DArray
+                        ? DynamicTextureKind.HdrpNormalBufferArray
+                        : DynamicTextureKind.HdrpNormalBuffer;
+                }
+                if (name == "_CameraMotionVectorsTexture")
+                {
+                    return dimension == ShaderPreviewTextureDimension.Texture2DArray
+                        ? DynamicTextureKind.HdrpMotionVectorsArray
+                        : DynamicTextureKind.HdrpMotionVectors;
+                }
             }
             else if (pipelineKind == RenderPipelineKind.Urp && TryMapUrpStageTexture(name, dimension, out var urpKind))
             {
@@ -567,6 +595,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     return true;
                 case "_AmbientOcclusionParam" when scene.PipelineKind is RenderPipelineKind.Hdrp or RenderPipelineKind.Urp && param.ArraySize == 1:
                     kind = FramePatchKind.HdrpAmbientOcclusionParam;
+                    return true;
+                case "_ColorPyramidScale" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
+                    kind = FramePatchKind.HdrpColorPyramidScale;
+                    return true;
+                case "_ColorPyramidUvScaleAndLimitCurrentFrame" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
+                    kind = FramePatchKind.HdrpColorPyramidUvScaleAndLimitCurrent;
+                    return true;
+                case "_ColorPyramidUvScaleAndLimitPrevFrame" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
+                    kind = FramePatchKind.HdrpColorPyramidUvScaleAndLimitPrev;
+                    return true;
+                case "_DepthPyramidScale" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
+                    kind = FramePatchKind.HdrpDepthPyramidScale;
                     return true;
                 default:
                     return false;

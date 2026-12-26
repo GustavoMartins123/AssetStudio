@@ -28,12 +28,22 @@ cbuffer HdrpLitMaterialCb : register(b6)
     float4 TransmissionTintAndFresnel;
     float4 WorldScaleAndThickness;
 #endif
-    HdrpLayer Layers[4];
 #ifdef HDRP_LAYERED
+    HdrpLayer Layers[4];
     float4 LayerMapping;
     float4 LayerWorldScale;
     float4 LayerInheritColor;
     float4 LayerInheritNormal;
+#else
+    HdrpLayer Layers[4];
+    float4 CoatMaskScaleOffset;
+    float4 MetallicSmoothnessRemap;
+    float4 AoRemapAndDetailScales;
+    float4 SpecularColorAndDetailSmoothness;
+    float4 EmissiveAndSpecializedKind;
+    float4 SpecializedFlags;
+    float4 SpecializedParams0;
+    float4 SpecializedParams1;
 #endif
 };
 
@@ -160,11 +170,22 @@ MaterialBSDF BuildHdrpLitMaterial(VsOut input, float3 N, float3 V, float3 albedo
 #ifndef HDRP_LAYERED
     float2 uv = input.uvs.xy;
     uint feature = (uint)HdrpFeatures.x;
+    uint specializedKind = (uint)(EmissiveAndSpecializedKind.w + 0.5);
     mat.coatMask = HdrpSpecular.x;
     if (mat.coatMask > 0 && HasHdrpMap(0))
-        mat.coatMask *= LayerOrCoatMask.SampleGrad(LinearSampler, uv, dx, dy).r;
+    {
+        float2 coatUv = uv * CoatMaskScaleOffset.xy + CoatMaskScaleOffset.zw;
+        mat.coatMask *= LayerOrCoatMask.SampleGrad(LinearSampler, coatUv, dx * CoatMaskScaleOffset.xy, dy * CoatMaskScaleOffset.xy).r;
+    }
     mat.hasCoat = mat.coatMask > 0;
-    if (feature == 2u)
+    if (feature == 4u)
+    {
+        float3 specCol = max(SpecularColorAndDetailSmoothness.rgb, 0.0);
+        mat.f0 = specCol;
+        float maxSpec = max(specCol.r, max(specCol.g, specCol.b));
+        mat.diffuse = albedo * saturate(1.0 - maxSpec);
+    }
+    else if (feature == 2u)
     {
         mat.hasAniso = true;
         mat.anisotropy = HdrpSpecular.y;
@@ -212,6 +233,49 @@ MaterialBSDF BuildHdrpLitMaterial(VsOut input, float3 N, float3 V, float3 albedo
             thickness = WorldScaleAndThickness.z + WorldScaleAndThickness.w * thickness;
             float3 e = exp2((-LOG2_E / 3.0) * thickness * DiffusionShape.rgb);
             mat.transmittance = TransmissionTintAndFresnel.rgb * (e * (e * e + 3.0)) * transmission;
+        }
+    }
+    if (specializedKind == 1u)
+    {
+        mat.diffuse = albedo;
+        mat.f0 = max(SpecializedParams0.rgb, 0.04);
+    }
+    else if (specializedKind == 2u)
+    {
+        mat.f0 = max(SpecializedParams0.rgb, 0.04);
+        mat.hasAniso = true;
+        mat.anisotropy = HdrpSpecular.y;
+        if (HasHdrpMap(1)) mat.anisotropy *= Layer1ColorOrFeatureMask.SampleGrad(LinearSampler, uv, dx, dy).r;
+        float3 baseT = HdrpTangent(N, input.tangentWS.xyz, dp1, dp2, dx, dy);
+        float tangentSign = (input.tangentWS.w * WorldTransformParams.w) < 0.0 ? -1.0 : 1.0;
+        float3 baseB = cross(N, baseT) * tangentSign;
+        if (HasHdrpMap(2))
+        {
+            float2 axis = Layer1MaskOrThickness.SampleGrad(LinearSampler, uv, dx, dy).rg * 2.0 - 1.0;
+            float3 mappedT = axis.x * baseT + axis.y * baseB;
+            if (dot(mappedT, mappedT) > 1e-8)
+            {
+                baseT = normalize(mappedT);
+                baseB = cross(N, baseT) * tangentSign;
+            }
+        }
+        mat.T = normalize(baseT + N * SpecializedParams0.w);
+        mat.B = baseB;
+    }
+    else if (specializedKind == 3u)
+    {
+        float ior = max(SpecializedParams0.w, 1.0);
+        float f0r = (ior - 1.0) / (ior + 1.0);
+        mat.f0 = (f0r * f0r).xxx;
+        mat.diffuse = albedo;
+    }
+    else if (specializedKind == 4u)
+    {
+        if (HdrpSpecular.z > 0.0 && feature != 3u)
+        {
+            mat.hasIrid = true;
+            mat.iridescenceMask = HdrpSpecular.z;
+            ApplyHdrpIridescence(mat, V, nv, HdrpSpecular.w);
         }
     }
 #endif

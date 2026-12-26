@@ -324,6 +324,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         WriteVectorRaw(dest, p.Offset, p.Columns, new NumericsVector4(0f, 0f, 0f, directStrength));
                         break;
                     }
+                    case FramePatchKind.HdrpColorPyramidScale:
+                        WriteVectorRaw(dest, p.Offset, p.Columns, frameCtx.HdrpColorPyramidScale);
+                        break;
+                    case FramePatchKind.HdrpColorPyramidUvScaleAndLimitCurrent:
+                        WriteVectorRaw(dest, p.Offset, p.Columns, frameCtx.HdrpColorPyramidUvScaleAndLimitCurrent);
+                        break;
+                    case FramePatchKind.HdrpColorPyramidUvScaleAndLimitPrev:
+                        WriteVectorRaw(dest, p.Offset, p.Columns, frameCtx.HdrpColorPyramidUvScaleAndLimitPrev);
+                        break;
+                    case FramePatchKind.HdrpDepthPyramidScale:
+                        WriteVectorRaw(dest, p.Offset, p.Columns, frameCtx.HdrpDepthPyramidScale);
+                        break;
                 }
             }
         }
