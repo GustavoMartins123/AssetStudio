@@ -21,6 +21,14 @@ namespace AssetStudio
             "_BaseColorMap_ST", "_ThicknessRemap", "_IridescenceThicknessRemap"
         };
 
+        private static readonly string[] RenderStateDecisionProperties =
+        {
+            "_Mode", "_Blend", "_BlendMode", "_Surface", "_SurfaceType",
+            "_Cull", "_CullMode", "_CullModeForward", "_RenderFace", "_DoubleSidedEnable",
+            "_ZWrite", "_TransparentZWrite", "_ZTest",
+            "_SrcBlend", "_DstBlend", "_SrcBlendAlpha", "_DstBlendAlpha",
+            "_BlendOp", "_BlendOpAlpha", "_ColorMask", "_AlphaToMask", "_QueueOffset"
+        };
         private static readonly HashSet<string> KnownStandardNumericProperties = new(StringComparer.OrdinalIgnoreCase)
         {
             "_Metallic", "_Metalness", "_Metallic0",
@@ -180,7 +188,8 @@ namespace AssetStudio
             public uint ModifiedPropertiesMask { get; set; }
             public List<string> LockedProperties { get; } = new();
             public List<BuildTextureStackReference> BuildTextureStacks { get; } = new();
-            public int RenderQueue { get; set; }
+            public int RenderQueue { get; set; } = -1;
+            public bool HasCustomRenderQueue { get; set; }
             public MaterialPropertySource RenderQueueSource { get; set; } = MaterialPropertySource.FallbackDefault;
             public Shader? Shader { get; set; }
             public bool ShaderCullOff { get; set; }
@@ -380,7 +389,7 @@ namespace AssetStudio
             IReadOnlyDictionary<string, UnityTexEnv>? texEnvs = null,
             IEnumerable<string>? keywords = null,
             IReadOnlyDictionary<string, string>? tags = null,
-            int renderQueue = 0,
+            int renderQueue = -1,
             Shader? shader = null,
             IReadOnlyDictionary<string, Texture?>? resolvedTextures = null,
             int[]? unityVersion = null,
@@ -518,7 +527,7 @@ namespace AssetStudio
                 buildTextureStacks: Array.Empty<BuildTextureStackReference>(),
                 variantChainLength: instanceOverrides?.VariantParentChainLength ?? 0,
                 renderQueue: renderQueue,
-                renderQueueSource: renderQueue > 0 ? MaterialPropertySource.Authored : MaterialPropertySource.FallbackDefault,
+                renderQueueSource: renderQueue >= 0 ? MaterialPropertySource.Authored : MaterialPropertySource.FallbackDefault,
                 shaderCullOff: shaderCullOff,
                 isFromShaderDefaults: isFromShaderDefaults,
                 instanceOverrides: instanceOverrides,
@@ -561,9 +570,10 @@ namespace AssetStudio
                     }
                 }
 
-                if (state.RenderQueue == 0 && current.m_CustomRenderQueue > 0)
+                if (!state.HasCustomRenderQueue && current.m_CustomRenderQueue >= 0)
                 {
                     state.RenderQueue = current.m_CustomRenderQueue;
+                    state.HasCustomRenderQueue = true;
                     state.RenderQueueSource = origin;
                 }
 
@@ -1097,6 +1107,7 @@ namespace AssetStudio
                 || hasFoliageLeafSlot);
 
             CollectAllAndUnknownProperties(ctx);
+            RecordRenderStateDecisions(ctx, renderQueue, renderQueueSource);
 
             var hdrpLit = MaterialPbrApproximationResolver.ResolveHdrpLit(
                 subFamily, colors, floats, texEnvs, BuildResolvedTexture2DMap(resolvedTextures), validKeywords, ctx.ConsumedSlotNames);
@@ -1348,10 +1359,15 @@ namespace AssetStudio
                     || ctx.SubFamily == ShaderPreviewSubFamily.UrpSimpleLit);
             bool hasMetallicGlossAssigned = HasAnyAssigned(ctx.TexEnvs, ctx.ResolvedTextures, MetallicGlossTexSlots);
             bool hasSpecGlossAssigned = HasAnyAssigned(ctx.TexEnvs, ctx.ResolvedTextures, SpecularGlossTexSlots);
+            bool hasExplicitSpecColor = ctx.Colors.ContainsKey("_SpecColor")
+                || ctx.Colors.ContainsKey("_SpecularColor")
+                || ctx.ShaderDefaults.ContainsKey("_SpecColor")
+                || ctx.ShaderDefaults.ContainsKey("_SpecularColor");
 
             if (ctx.SubFamily == ShaderPreviewSubFamily.BuiltInStandardSpecular
                 || hasUrpSpecularWorkflow
-                || (hasSpecGlossAssigned && !hasMetallicGlossAssigned && ctx.SubFamily != ShaderPreviewSubFamily.BuiltInStandardRoughness))
+                || (hasSpecGlossAssigned && !hasMetallicGlossAssigned && ctx.SubFamily != ShaderPreviewSubFamily.BuiltInStandardRoughness)
+                || (hasExplicitSpecColor && MaterialPbrApproximationResolver.IsLegacySpecularShaderName(ctx.ShaderName)))
             {
                 return MaterialPbrWorkflow.SpecularGlossiness;
             }
@@ -1396,12 +1412,22 @@ namespace AssetStudio
             }
             else if (TryResolveFloatWithShaderDefault(ctx.Floats, ctx.FloatSources, ctx.ShaderDefaults, new[] { "_Shininess" }, out var rawShininess, out var shinProp, out var shinSrc))
             {
-                float s = Math.Clamp(SanitizeFinite(rawShininess, 20f), 0f, 128f);
-                roughness = Clamp01(1f - MathF.Sqrt(s / 128f));
+                float safeShininess = SanitizeFinite(rawShininess, 0.5f);
+                float exponent = safeShininess <= 1f
+                    ? Math.Clamp(safeShininess, 0.03f, 1f) * 128f
+                    : Math.Clamp(safeShininess, 1f, 128f);
+                roughness = Clamp01(1f - MathF.Sqrt(exponent / 128f));
                 smoothness = 1f - roughness;
                 ctx.HasPbrScalar = true;
-                ctx.Decisions.Add(new MaterialPropertyDecision("Smoothness", "Smoothness", shinSrc, shinProp, FormatFloat(smoothness), $"Converted legacy '{shinProp}' ({s:0.###}) to smoothness."));
-                ctx.Decisions.Add(new MaterialPropertyDecision("Roughness", "Roughness", shinSrc, shinProp, FormatFloat(roughness), $"Converted legacy '{shinProp}' ({s:0.###}) to roughness."));
+                ctx.Decisions.Add(new MaterialPropertyDecision("Smoothness", "Smoothness", shinSrc, shinProp, FormatFloat(smoothness), $"Converted legacy '{shinProp}' ({safeShininess:0.###}) to smoothness."));
+                ctx.Decisions.Add(new MaterialPropertyDecision("Roughness", "Roughness", shinSrc, shinProp, FormatFloat(roughness), $"Converted legacy '{shinProp}' ({safeShininess:0.###}) to roughness."));
+            }
+            else if (MaterialPbrApproximationResolver.IsLegacyDiffuseMatteShaderName(ctx.ShaderName))
+            {
+                roughness = 1f;
+                smoothness = 0f;
+                ctx.Decisions.Add(new MaterialPropertyDecision("Roughness", "Roughness", MaterialPropertySource.InferredFromPipelineVersion, string.Empty, "1", "Inferred matte roughness for legacy diffuse shader."));
+                ctx.Decisions.Add(new MaterialPropertyDecision("Smoothness", "Smoothness", MaterialPropertySource.InferredFromPipelineVersion, string.Empty, "0", "Inferred matte smoothness for legacy diffuse shader."));
             }
             else if (ctx.SubFamily == ShaderPreviewSubFamily.CustomWaterOrGlass)
             {
@@ -1771,6 +1797,41 @@ namespace AssetStudio
             return new ExtendedSurfaceValues(
                 height, parallax, detailAlbedo, detailNormalScale, detailNormalMap,
                 clearCoat, clearCoatRoughness, anisotropy, transmission, sss, ior);
+        }
+
+        private static void RecordRenderStateDecisions(
+            ReconstructionContext ctx,
+            int renderQueue,
+            MaterialPropertySource renderQueueSource)
+        {
+            if (renderQueueSource != MaterialPropertySource.FallbackDefault && renderQueue >= 0)
+            {
+                ctx.Decisions.Add(new MaterialPropertyDecision(
+                    "RenderQueue",
+                    "RenderState",
+                    renderQueueSource,
+                    "m_CustomRenderQueue",
+                    renderQueue.ToString(CultureInfo.InvariantCulture),
+                    "Preserved authored custom render queue."));
+            }
+
+            for (int i = 0; i < RenderStateDecisionProperties.Length; i++)
+            {
+                string propName = RenderStateDecisionProperties[i];
+                if (!ctx.Floats.TryGetValue(propName, out float value) || !float.IsFinite(value))
+                {
+                    continue;
+                }
+
+                var source = ctx.FloatSources.TryGetValue(propName, out var s) ? s : MaterialPropertySource.Authored;
+                ctx.Decisions.Add(new MaterialPropertyDecision(
+                    propName,
+                    "RenderState",
+                    source,
+                    propName,
+                    FormatFloat(value),
+                    $"Preserved authored render state property '{propName}'."));
+            }
         }
 
         private static void CollectAllAndUnknownProperties(ReconstructionContext ctx)

@@ -162,7 +162,7 @@ namespace AssetStudio
                 UvOffset = baseBinding != null ? new[] { baseBinding.Offset.X, baseBinding.Offset.Y } : new[] { 0f, 0f },
                 UvChannel = baseBinding?.UvChannel ?? 0,
                 PrimarySampler = baseBinding?.Sampler,
-                RenderQueue = reconstructed.RenderQueue > 0 ? reconstructed.RenderQueue : 2000,
+                RenderQueue = reconstructed.RenderQueue >= 0 ? reconstructed.RenderQueue : 2000,
                 CullSummary = reconstructed.IsDoubleSided ? "Off" : "Back",
                 UnknownProperties = reconstructed.UnknownProperties,
                 TextureHints = hints,

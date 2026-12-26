@@ -148,7 +148,7 @@ namespace AssetStudio
 
         public int[] UnityVersion { get; init; } = Array.Empty<int>();
         public string UnityVersionLabel { get; init; } = "unknown";
-        public int RenderQueue { get; init; }
+        public int RenderQueue { get; init; } = -1;
         public IReadOnlyDictionary<string, string> Tags { get; init; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public IReadOnlyList<string> ValidKeywords { get; init; } = Array.Empty<string>();
         public IReadOnlyList<string> InvalidKeywords { get; init; } = Array.Empty<string>();

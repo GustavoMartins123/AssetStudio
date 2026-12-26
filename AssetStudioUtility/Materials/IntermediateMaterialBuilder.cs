@@ -226,7 +226,7 @@ namespace AssetStudio
             IReadOnlyDictionary<string, UnityTexEnv>? texEnvs = null,
             IEnumerable<string>? keywords = null,
             IReadOnlyDictionary<string, string>? tags = null,
-            int customRenderQueue = 0,
+            int customRenderQueue = -1,
             Shader? shader = null,
             IReadOnlyDictionary<string, Texture?>? resolvedTextures = null,
             string sourceFile = "",
@@ -264,6 +264,8 @@ namespace AssetStudio
                 ? new Dictionary<string, string>(tags, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+            int effectiveQueue = customRenderQueue >= 0 ? customRenderQueue : -1;
+
             var reconstructed = UnifiedMaterialReconstructor.ReconstructFromMergedProperties(
                 materialName: materialName ?? string.Empty,
                 shaderName: resolvedShaderName,
@@ -287,7 +289,7 @@ namespace AssetStudio
                 texEnvs: texEnvDict,
                 keywords: keywordSet,
                 tags: tagDict,
-                renderQueue: customRenderQueue);
+                renderQueue: effectiveQueue);
 
             return BuildCore(
                 materialName: materialName ?? string.Empty,
@@ -303,7 +305,7 @@ namespace AssetStudio
                 texEnvs: texEnvDict,
                 keywords: keywordSet,
                 tags: tagDict,
-                customRenderQueue: customRenderQueue,
+                customRenderQueue: effectiveQueue,
                 resolvedTextures: resolvedTextures);
         }
 
@@ -770,6 +772,11 @@ namespace AssetStudio
                 return false;
             }
 
+            if (shaderName.StartsWith("Skybox/", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
             return shaderName.Contains("Compute", StringComparison.OrdinalIgnoreCase)
                 || shaderName.Contains("RayTracing", StringComparison.OrdinalIgnoreCase)
                 || shaderName.Contains("Procedural", StringComparison.OrdinalIgnoreCase)
@@ -1144,7 +1151,7 @@ namespace AssetStudio
             }
 
             // Render queue resolution
-            if (customRenderQueue > 0)
+            if (customRenderQueue >= 0)
             {
                 renderQueue = customRenderQueue;
                 hasMaterialOverride = true;
@@ -1810,7 +1817,7 @@ namespace AssetStudio
             Material? current = mat;
             while (current != null && visited.Add(current))
             {
-                if (current.m_CustomRenderQueue > 0)
+                if (current.m_CustomRenderQueue >= 0)
                 {
                     return current.m_CustomRenderQueue;
                 }
@@ -1819,7 +1826,7 @@ namespace AssetStudio
                     break;
                 }
             }
-            return 0;
+            return -1;
         }
 
         private static Dictionary<string, float> BuildCombinedNumericLookup(

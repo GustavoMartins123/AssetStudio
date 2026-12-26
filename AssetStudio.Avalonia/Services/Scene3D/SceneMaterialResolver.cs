@@ -1201,6 +1201,7 @@ internal sealed class SceneMaterialResolver(ISceneSurfaceHost _host)
             AlphaMode = effectiveAlpha,
             IsUnlit = isUnlit,
             IsDoubleSided = isDoubleSided,
+            RenderQueue = -1,
             BaseColor = baseColor,
             Albedo = baseColor,
             Emission = !string.IsNullOrEmpty(cached.EmissionTexId) ? Vector3.One : Vector3.Zero,

@@ -199,9 +199,19 @@ internal static class ScenePbrMaterials
             liveOverride, heightBinding?.PropertyName, item.HeightTextureIndex,
             srgb: false, textureMeta, sessionTextureOverrides);
 
+        var renderStateProps = CollectRenderStateProperties(reconstructed, liveOverride);
+        string effectiveShaderName = !string.IsNullOrWhiteSpace(liveSurface?.ShaderName)
+            ? liveSurface.ShaderName
+            : item.ShaderName;
+        var (resolvedCull, resolvedZWrite, resolvedZTest, resolvedSrcBlend, resolvedDstBlend, resolvedBlendOp,
+            resolvedColorMask, resolvedAlphaToMask, isPremultipliedAlpha, isAdditiveBlend, isMultiplyBlend, resolvedAlphaMode, resolvedDoubleSided) =
+            ResolveFallbackRenderState(renderStateProps, effectiveShaderName, alphaMode, isDoubleSided, reconstructed?.RenderQueue ?? -1);
+        alphaMode = resolvedAlphaMode;
+        isDoubleSided = resolvedDoubleSided;
+
         bool hasMaskTexture = maskMap != null || maskMapIdx >= 0;
         bool autoAlphaClip = ResolveFallbackAutoAlphaClip(item, liveOverride, alphaMode, isDoubleSided, textureMeta, sessionTextureOverrides);
-        int renderQueue = alphaMode == 2 ? 3000 : ((alphaMode == 1 || autoAlphaClip) ? 2450 : 2000);
+        int renderQueue = ResolveFallbackRenderQueue(renderStateProps, reconstructed, alphaMode, autoAlphaClip);
 
         var baseSampler = ResolveSampler(liveOverride?.BaseColorTextureMode, item.BaseSampler, baseBinding);
         var normalSampler = ResolveSampler(liveOverride?.NormalTextureMode, item.NormalSampler, normalBinding);
@@ -371,7 +381,366 @@ internal static class ScenePbrMaterials
             Ior = ior,
             SubsurfaceMask = subsurfaceMask,
             SubsurfaceColorLinear = subsurfaceColorLinear,
-            InstanceOverrides = item.InstanceOverrides ?? reconstructed?.InstanceOverrides
+            InstanceOverrides = item.InstanceOverrides ?? reconstructed?.InstanceOverrides,
+            CullMode = resolvedCull,
+            ZWrite = resolvedZWrite,
+            ZTest = resolvedZTest,
+            SrcBlend = resolvedSrcBlend,
+            DstBlend = resolvedDstBlend,
+            BlendOp = resolvedBlendOp,
+            ColorMask = resolvedColorMask,
+            AlphaToMask = resolvedAlphaToMask,
+            IsPremultipliedAlpha = isPremultipliedAlpha,
+            IsAdditiveBlend = isAdditiveBlend,
+            IsMultiplyBlend = isMultiplyBlend
+        };
+    }
+
+    private static Dictionary<string, float> CollectRenderStateProperties(
+        ReconstructedMaterial? reconstructed,
+        MaterialLivePreviewOverride? liveOverride)
+    {
+        var props = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+        if (reconstructed?.Decisions is { Count: > 0 } decisions)
+        {
+            for (int i = 0; i < decisions.Count; i++)
+            {
+                var d = decisions[i];
+                if (!string.Equals(d.TargetSlot, "RenderState", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (float.TryParse(d.ValueSummary, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float parsed)
+                    && float.IsFinite(parsed))
+                {
+                    props[d.PropertyKey] = parsed;
+                }
+            }
+        }
+
+        if (liveOverride?.ShaderPropertyFloats is { Count: > 0 } liveFloats)
+        {
+            foreach (var kv in liveFloats)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && float.IsFinite(kv.Value))
+                {
+                    props[kv.Key] = kv.Value;
+                }
+            }
+        }
+
+        return props;
+    }
+
+    private static int ResolveFallbackRenderQueue(
+        IReadOnlyDictionary<string, float> renderStateProps,
+        ReconstructedMaterial? reconstructed,
+        int alphaMode,
+        bool autoAlphaClip)
+    {
+        if (renderStateProps.TryGetValue("RenderQueue", out float authoredQueue) && float.IsFinite(authoredQueue) && authoredQueue >= 0f)
+        {
+            return (int)MathF.Round(authoredQueue);
+        }
+
+        if (reconstructed != null && reconstructed.RenderQueue >= 0)
+        {
+            return reconstructed.RenderQueue;
+        }
+
+        int baseQueue = alphaMode == 2 ? 3000 : ((alphaMode == 1 || autoAlphaClip) ? 2450 : 2000);
+        if (renderStateProps.TryGetValue("_QueueOffset", out float queueOffset) && float.IsFinite(queueOffset))
+        {
+            return baseQueue + (int)MathF.Round(queueOffset);
+        }
+
+        return baseQueue;
+    }
+
+    private static (
+        ShaderPreviewCull? CullMode,
+        bool? ZWrite,
+        ShaderPreviewDepth? ZTest,
+        ShaderPreviewBlend? SrcBlend,
+        ShaderPreviewBlend? DstBlend,
+        ShaderPreviewBlendOp? BlendOp,
+        byte? ColorMask,
+        bool AlphaToMask,
+        bool IsPremultipliedAlpha,
+        bool IsAdditiveBlend,
+        bool IsMultiplyBlend,
+        int AlphaMode,
+        bool IsDoubleSided) ResolveFallbackRenderState(
+        IReadOnlyDictionary<string, float> props,
+        string? shaderName,
+        int initialAlphaMode,
+        bool initialDoubleSided,
+        int reconstructedRenderQueue = -1)
+    {
+        int alphaMode = initialAlphaMode;
+        bool isDoubleSided = initialDoubleSided;
+        ShaderPreviewCull? cullMode = null;
+        if (props.TryGetValue("_DoubleSidedEnable", out float dsEnable) && float.IsFinite(dsEnable) && dsEnable >= 0.5f)
+        {
+            cullMode = ShaderPreviewCull.Off;
+            isDoubleSided = true;
+        }
+        else if (TryGetFirst(props, out float cullVal, "_Cull", "_CullMode", "_CullModeForward", "_RenderFace"))
+        {
+            cullMode = (int)MathF.Round(cullVal) switch
+            {
+                0 => ShaderPreviewCull.Off,
+                1 => ShaderPreviewCull.Front,
+                2 => ShaderPreviewCull.Back,
+                _ => null
+            };
+            if (cullMode == ShaderPreviewCull.Off)
+            {
+                isDoubleSided = true;
+            }
+            else if (cullMode is ShaderPreviewCull.Back or ShaderPreviewCull.Front)
+            {
+                isDoubleSided = false;
+            }
+        }
+        else if (isDoubleSided)
+        {
+            cullMode = ShaderPreviewCull.Off;
+        }
+
+        ShaderPreviewBlendOp? blendOp = null;
+        if (props.TryGetValue("_BlendOp", out float rawBlendOp))
+        {
+            blendOp = (int)MathF.Round(rawBlendOp) switch
+            {
+                0 => ShaderPreviewBlendOp.Add,
+                1 => ShaderPreviewBlendOp.Sub,
+                2 => ShaderPreviewBlendOp.RevSub,
+                3 => ShaderPreviewBlendOp.Min,
+                4 => ShaderPreviewBlendOp.Max,
+                _ => null
+            };
+        }
+
+        ShaderPreviewBlend? srcBlend = null;
+        ShaderPreviewBlend? dstBlend = null;
+        bool? zWrite = null;
+        bool isPremultiplied = false;
+        bool isAdditive = false;
+        bool isMultiply = false;
+        bool explicitOpaqueOrCutoutMode = false;
+
+        if (props.TryGetValue("_Mode", out float modeRaw))
+        {
+            switch ((int)MathF.Round(modeRaw))
+            {
+                case 0:
+                    alphaMode = 0;
+                    srcBlend = ShaderPreviewBlend.One;
+                    dstBlend = ShaderPreviewBlend.Zero;
+                    zWrite = true;
+                    explicitOpaqueOrCutoutMode = true;
+                    break;
+                case 1:
+                    alphaMode = 1;
+                    srcBlend = ShaderPreviewBlend.One;
+                    dstBlend = ShaderPreviewBlend.Zero;
+                    zWrite = true;
+                    explicitOpaqueOrCutoutMode = true;
+                    break;
+                case 2:
+                    alphaMode = 2;
+                    srcBlend = ShaderPreviewBlend.SrcAlpha;
+                    dstBlend = ShaderPreviewBlend.OneMinusSrcAlpha;
+                    zWrite = false;
+                    break;
+                case 3:
+                    alphaMode = 2;
+                    srcBlend = ShaderPreviewBlend.One;
+                    dstBlend = ShaderPreviewBlend.OneMinusSrcAlpha;
+                    zWrite = false;
+                    isPremultiplied = true;
+                    break;
+                case 4:
+                    alphaMode = 2;
+                    srcBlend = ShaderPreviewBlend.SrcAlpha;
+                    dstBlend = ShaderPreviewBlend.One;
+                    zWrite = false;
+                    isAdditive = blendOp is null or ShaderPreviewBlendOp.Add;
+                    break;
+                case 5:
+                    alphaMode = 2;
+                    srcBlend = ShaderPreviewBlend.SrcAlpha;
+                    dstBlend = ShaderPreviewBlend.One;
+                    blendOp ??= ShaderPreviewBlendOp.RevSub;
+                    zWrite = false;
+                    break;
+                case 6:
+                    alphaMode = 2;
+                    srcBlend = ShaderPreviewBlend.DstColor;
+                    dstBlend = ShaderPreviewBlend.Zero;
+                    zWrite = false;
+                    isMultiply = true;
+                    break;
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(shaderName))
+        {
+            if (shaderName.Contains("Particles/Additive (Soft)", StringComparison.OrdinalIgnoreCase))
+            {
+                alphaMode = 2;
+                srcBlend = ShaderPreviewBlend.OneMinusDstColor;
+                dstBlend = ShaderPreviewBlend.One;
+                zWrite = false;
+                isAdditive = blendOp is null or ShaderPreviewBlendOp.Add;
+            }
+            else if (shaderName.Contains("Particles/Additive", StringComparison.OrdinalIgnoreCase))
+            {
+                alphaMode = 2;
+                srcBlend = ShaderPreviewBlend.SrcAlpha;
+                dstBlend = ShaderPreviewBlend.One;
+                zWrite = false;
+                isAdditive = blendOp is null or ShaderPreviewBlendOp.Add;
+            }
+            else if (shaderName.Contains("Particles/Multiply (Double)", StringComparison.OrdinalIgnoreCase))
+            {
+                alphaMode = 2;
+                srcBlend = ShaderPreviewBlend.DstColor;
+                dstBlend = ShaderPreviewBlend.SrcColor;
+                zWrite = false;
+                isMultiply = true;
+            }
+            else if (shaderName.Contains("Particles/Multiply", StringComparison.OrdinalIgnoreCase))
+            {
+                alphaMode = 2;
+                srcBlend = ShaderPreviewBlend.DstColor;
+                dstBlend = ShaderPreviewBlend.Zero;
+                zWrite = false;
+                isMultiply = true;
+            }
+            else if (shaderName.Contains("Particles/Alpha Blended Premultiply", StringComparison.OrdinalIgnoreCase))
+            {
+                alphaMode = 2;
+                srcBlend = ShaderPreviewBlend.One;
+                dstBlend = ShaderPreviewBlend.OneMinusSrcAlpha;
+                zWrite = false;
+                isPremultiplied = true;
+            }
+            else if (shaderName.Contains("Particles/VertexLit Blended", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Particles/Anim Alpha Blended", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Particles/Alpha Blended", StringComparison.OrdinalIgnoreCase))
+            {
+                alphaMode = 2;
+                srcBlend = ShaderPreviewBlend.SrcAlpha;
+                dstBlend = ShaderPreviewBlend.OneMinusSrcAlpha;
+                zWrite = false;
+            }
+        }
+
+        bool hasTransparentQueue = (props.TryGetValue("RenderQueue", out float authoredQueue) && float.IsFinite(authoredQueue) && authoredQueue >= 2900f)
+            || reconstructedRenderQueue >= 2900;
+        bool hasTransparentShaderName = !string.IsNullOrWhiteSpace(shaderName)
+            && (shaderName.Contains("Transparent", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Particles/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Fade", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Additive", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Multiply", StringComparison.OrdinalIgnoreCase));
+        bool allowBlendProps = !explicitOpaqueOrCutoutMode && (alphaMode == 2 || hasTransparentQueue || hasTransparentShaderName);
+
+        if (allowBlendProps)
+        {
+            if (props.TryGetValue("_SrcBlend", out float rawSrc) && MapUnityBlend(rawSrc) is { } mappedSrc)
+            {
+                srcBlend = mappedSrc;
+            }
+            if (props.TryGetValue("_DstBlend", out float rawDst) && MapUnityBlend(rawDst) is { } mappedDst)
+            {
+                dstBlend = mappedDst;
+            }
+
+            if (srcBlend.HasValue && dstBlend.HasValue)
+            {
+                isAdditive = (blendOp is null or ShaderPreviewBlendOp.Add)
+                    && dstBlend.Value == ShaderPreviewBlend.One
+                    && srcBlend.Value is ShaderPreviewBlend.One or ShaderPreviewBlend.SrcAlpha or ShaderPreviewBlend.OneMinusDstColor;
+                isMultiply = (srcBlend.Value == ShaderPreviewBlend.DstColor
+                        && dstBlend.Value is ShaderPreviewBlend.Zero or ShaderPreviewBlend.SrcColor or ShaderPreviewBlend.OneMinusSrcAlpha)
+                    || (srcBlend.Value == ShaderPreviewBlend.Zero && dstBlend.Value == ShaderPreviewBlend.SrcColor);
+                isPremultiplied = srcBlend.Value == ShaderPreviewBlend.One && dstBlend.Value == ShaderPreviewBlend.OneMinusSrcAlpha;
+            }
+            else if (alphaMode == 2)
+            {
+                srcBlend ??= ShaderPreviewBlend.SrcAlpha;
+                dstBlend ??= ShaderPreviewBlend.OneMinusSrcAlpha;
+            }
+        }
+
+        if (TryGetFirst(props, out float zWriteVal, "_ZWrite", "_TransparentZWrite"))
+        {
+            zWrite = zWriteVal >= 0.5f;
+        }
+        else if (!zWrite.HasValue)
+        {
+            zWrite = !(alphaMode == 2 || isAdditive || isMultiply || isPremultiplied);
+        }
+
+        ShaderPreviewDepth? zTest = null;
+        if (TryGetFirst(props, out float zTestVal, "_ZTest", "_ZTestTransparent"))
+        {
+            zTest = (int)MathF.Round(zTestVal) switch
+            {
+                0 => ShaderPreviewDepth.Off,
+                1 => ShaderPreviewDepth.Never,
+                2 => ShaderPreviewDepth.Less,
+                3 => ShaderPreviewDepth.Equal,
+                4 => ShaderPreviewDepth.LEqual,
+                5 => ShaderPreviewDepth.Greater,
+                6 => ShaderPreviewDepth.NotEqual,
+                7 => ShaderPreviewDepth.GEqual,
+                8 => ShaderPreviewDepth.Always,
+                _ => null
+            };
+        }
+
+        byte? colorMask = null;
+        if (props.TryGetValue("_ColorMask", out float rawColorMask))
+        {
+            colorMask = (byte)Math.Clamp((int)MathF.Round(rawColorMask), 0, 15);
+        }
+
+        bool alphaToMask = props.TryGetValue("_AlphaToMask", out float rawAtm) && rawAtm >= 0.5f;
+
+        return (cullMode, zWrite, zTest, srcBlend, dstBlend, blendOp, colorMask, alphaToMask,
+            isPremultiplied, isAdditive, isMultiply, alphaMode, isDoubleSided);
+
+        static bool TryGetFirst(IReadOnlyDictionary<string, float> dict, out float value, params string[] keys)
+        {
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (dict.TryGetValue(keys[i], out value) && float.IsFinite(value))
+                {
+                    return true;
+                }
+            }
+            value = 0f;
+            return false;
+        }
+
+        static ShaderPreviewBlend? MapUnityBlend(float raw) => (int)MathF.Round(raw) switch
+        {
+            0 => ShaderPreviewBlend.Zero,
+            1 => ShaderPreviewBlend.One,
+            2 => ShaderPreviewBlend.DstColor,
+            3 => ShaderPreviewBlend.SrcColor,
+            4 => ShaderPreviewBlend.OneMinusDstColor,
+            5 => ShaderPreviewBlend.SrcAlpha,
+            6 => ShaderPreviewBlend.OneMinusSrcColor,
+            7 => ShaderPreviewBlend.DstAlpha,
+            8 => ShaderPreviewBlend.OneMinusDstAlpha,
+            9 => ShaderPreviewBlend.SrcAlphaSaturate,
+            10 => ShaderPreviewBlend.OneMinusSrcAlpha,
+            _ => null
         };
     }
 

@@ -574,7 +574,8 @@ namespace AssetStudio
                 return (ShaderPreviewSubFamily.ShaderGraph, "Shader Graph");
             }
 
-            if (name.StartsWith("Unlit/", StringComparison.OrdinalIgnoreCase))
+            if (name.StartsWith("Unlit/", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("Mobile/Unlit", StringComparison.OrdinalIgnoreCase))
             {
                 return (ShaderPreviewSubFamily.BuiltInUnlit, "Built-in Unlit");
             }
@@ -583,9 +584,15 @@ namespace AssetStudio
             {
                 return (ShaderPreviewSubFamily.BuiltInSpriteOrUi, "Built-in Sprite / UI");
             }
-            if (name.StartsWith("Particles/", StringComparison.OrdinalIgnoreCase))
+            if (name.StartsWith("Particles/", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("Legacy Shaders/Particles/", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("Mobile/Particles/", StringComparison.OrdinalIgnoreCase))
             {
                 return (ShaderPreviewSubFamily.BuiltInParticles, "Built-in Particles");
+            }
+            if (name.StartsWith("Skybox/", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ShaderPreviewSubFamily.CustomUnlit, "Built-in Skybox");
             }
             if (name.StartsWith("Legacy Shaders/", StringComparison.OrdinalIgnoreCase)
                 || name.StartsWith("Mobile/", StringComparison.OrdinalIgnoreCase)
@@ -879,7 +886,7 @@ namespace AssetStudio
                 resolvedTextures: null,
                 keywords: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                 tags: tags,
-                renderQueue: 0,
+                renderQueue: -1,
                 isFromShaderDefaults: true,
                 declaredTexturePropertyCount: declaredTexCount,
                 hasAnySurfaceDefaultProp: hasSurfaceProp);
@@ -1050,6 +1057,15 @@ namespace AssetStudio
                 || texEnvs.ContainsKey("_ToonRamp")
                 || texEnvs.ContainsKey("_RampMap");
 
+            bool hasExplicitPbrScalar = false;
+            SysVec3 specularColor = new(0.2f, 0.2f, 0.2f);
+            bool hasExplicitSpecColor = TryGetFirstColor(colors, new[] { "_SpecColor", "_SpecularColor" }, out var rawSpecColor, out _);
+            if (hasExplicitSpecColor)
+            {
+                specularColor = new SysVec3(Clamp01(rawSpecColor.R), Clamp01(rawSpecColor.G), Clamp01(rawSpecColor.B));
+                hasExplicitPbrScalar = true;
+            }
+
             MaterialPbrWorkflow workflow;
             if (isUnlit)
             {
@@ -1066,7 +1082,8 @@ namespace AssetStudio
             }
             else if (subFamily == ShaderPreviewSubFamily.BuiltInStandardSpecular
                 || hasUrpSpecularWorkflow
-                || (hasSpecGlossAssigned && !hasMetallicGlossAssigned && subFamily != ShaderPreviewSubFamily.BuiltInStandardRoughness))
+                || (hasSpecGlossAssigned && !hasMetallicGlossAssigned && subFamily != ShaderPreviewSubFamily.BuiltInStandardRoughness)
+                || (hasExplicitSpecColor && IsLegacySpecularShaderName(shaderName)))
             {
                 workflow = MaterialPbrWorkflow.SpecularGlossiness;
             }
@@ -1096,7 +1113,6 @@ namespace AssetStudio
             }
 
             // Resolve Metallic, Smoothness, Roughness, Mask/Specular maps
-            bool hasExplicitPbrScalar = false;
             float metallic = 0f;
             if (TryGetFirstFloat(floats, out var parsedMetallic, "_Metallic", "_Metalness", "_Metallic0"))
             {
@@ -1127,10 +1143,18 @@ namespace AssetStudio
             }
             else if (TryGetFirstFloat(floats, out var parsedShininess, "_Shininess"))
             {
-                float s = Math.Clamp(Sanitize(parsedShininess, 20f), 0f, 128f);
-                roughness = Clamp01(1f - MathF.Sqrt(s / 128f));
+                float rawShininess = Sanitize(parsedShininess, 0.5f);
+                float exponent = rawShininess <= 1f
+                    ? Math.Clamp(rawShininess, 0.03f, 1f) * 128f
+                    : Math.Clamp(rawShininess, 1f, 128f);
+                roughness = Clamp01(1f - MathF.Sqrt(exponent / 128f));
                 smoothness = Clamp01(1f - roughness);
                 hasExplicitPbrScalar = true;
+            }
+            else if (IsLegacyDiffuseMatteShaderName(shaderName))
+            {
+                roughness = 1f;
+                smoothness = 0f;
             }
             else if (subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass)
             {
@@ -1152,14 +1176,6 @@ namespace AssetStudio
             {
                 roughness = 0.22f;
                 smoothness = 0.78f;
-            }
-
-            SysVec3 specularColor = new(0.2f, 0.2f, 0.2f);
-            bool hasExplicitSpecColor = TryGetFirstColor(colors, new[] { "_SpecColor", "_SpecularColor" }, out var rawSpecColor, out _);
-            if (hasExplicitSpecColor)
-            {
-                specularColor = new SysVec3(Clamp01(rawSpecColor.R), Clamp01(rawSpecColor.G), Clamp01(rawSpecColor.B));
-                hasExplicitPbrScalar = true;
             }
 
             MaterialPbrTextureSlot? maskSlot = null;
@@ -1678,7 +1694,7 @@ namespace AssetStudio
                 unsupported.Add("Subsurface scattering across separate surfaces");
             }
 
-            if (texEnvs.ContainsKey("_HeightMap") || texEnvs.ContainsKey("_ParallaxMap") || keywords.Contains("_HEIGHTMAP"))
+            if (texEnvs.ContainsKey("_HeightMap") || keywords.Contains("_HEIGHTMAP"))
             {
                 unsupported.Add("Parallax / height-map displacement");
             }
@@ -2456,7 +2472,7 @@ namespace AssetStudio
             Material? current = mat;
             while (current != null && visited.Add(current))
             {
-                if (current.m_CustomRenderQueue > 0)
+                if (current.m_CustomRenderQueue >= 0)
                 {
                     return current.m_CustomRenderQueue;
                 }
@@ -2466,7 +2482,45 @@ namespace AssetStudio
                 }
                 else break;
             }
-            return 0;
+            return -1;
+        }
+
+        internal static bool IsLegacySpecularShaderName(string? shaderName)
+        {
+            if (string.IsNullOrWhiteSpace(shaderName))
+            {
+                return false;
+            }
+
+            return shaderName.StartsWith("Legacy Shaders/", StringComparison.OrdinalIgnoreCase)
+                && shaderName.Contains("Specular", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Mobile/Bumped Specular", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Specular", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Bumped Specular", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Parallax Specular", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsLegacyDiffuseMatteShaderName(string? shaderName)
+        {
+            if (string.IsNullOrWhiteSpace(shaderName))
+            {
+                return false;
+            }
+
+            if (shaderName.Contains("Specular", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Glossy", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Reflective", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return (shaderName.StartsWith("Legacy Shaders/", StringComparison.OrdinalIgnoreCase)
+                    && shaderName.Contains("Diffuse", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(shaderName, "Mobile/Diffuse", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Mobile/Bumped Diffuse", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Diffuse", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Bumped Diffuse", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Parallax Diffuse", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool TryGetFirstWaterColor(
