@@ -440,6 +440,26 @@ public sealed class Scene3DVisualCaptureService
 
         string title = Path.GetFileName(bundleOrFolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         var snapshot = Scene3DSceneBuilder.BuildFromSerializedFiles(manager.assetsFileList, title);
+        return CaptureLoadedSnapshot(manager, snapshot, request, cancellationToken: cancellationToken);
+    }
+
+    public VisualCaptureResult CaptureLoadedSnapshot(
+        AssetsManager manager,
+        Scene3DPreviewSnapshot snapshot,
+        VisualCaptureRequest request,
+        Func<string, string?>? resolveDiskPath = null,
+        IReadOnlySet<int>? itemIndexFilter = null,
+        bool includeInactive = false,
+        bool useRealShaders = true,
+        bool? useSceneLightsOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(manager);
+        ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentNullException.ThrowIfNull(request);
+        ValidateDimensions(request.Width, request.Height);
+        cancellationToken.ThrowIfCancellationRequested();
+
         var defaultSceneCamera = FindActiveSceneCamera(snapshot);
         bool hasExplicitOrSceneCamera = request.Camera != null || defaultSceneCamera != null;
         var cameraSettings = request.Camera ?? (defaultSceneCamera != null
@@ -452,19 +472,20 @@ public sealed class Scene3DVisualCaptureService
         var projGl = activeCamera.Projection(request.Width, request.Height);
         var eyeRh = activeCamera.PositionRH;
         var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
+        bool useSceneLights = useSceneLightsOverride ?? (snapshot.SceneLights.Count > 0);
         var effectiveLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
             snapshot.SceneLights,
-            useSceneLights: snapshot.SceneLights.Count > 0,
+            useSceneLights: useSceneLights,
             snapshot.Environment,
             eyeRh) with
         {
             Camera = activeCamera
         };
 
-        var diskPathsByName = BuildDiskPathLookup(manager.assetsFileList);
+        var diskPathsByName = resolveDiskPath == null ? BuildDiskPathLookup(manager.assetsFileList) : null;
         using var session = new Scene3DShaderAssetSession(
             manager,
-            fileName => diskPathsByName.TryGetValue(fileName, out var diskPath) ? diskPath : null);
+            resolveDiskPath ?? (fileName => diskPathsByName!.TryGetValue(fileName, out var diskPath) ? diskPath : null));
         using var device = CreateHeadlessDevice(request.Backend, request.ForceSoftware);
         using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
 
@@ -551,7 +572,11 @@ public sealed class Scene3DVisualCaptureService
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var item = snapshot.Items[i];
-                if (item == null || item.IsCollider || !item.IsActive)
+                if (item == null || item.IsCollider || (!includeInactive && !item.IsActive))
+                {
+                    continue;
+                }
+                if (itemIndexFilter != null && !itemIndexFilter.Contains(item.Index))
                 {
                     continue;
                 }
@@ -601,7 +626,7 @@ public sealed class Scene3DVisualCaptureService
                 bool hasRealKey = false;
                 int candidateRealMatKey = 0;
                 bool enableCamShadows = request.EnableShadows && targetCamera.RenderShadows && variantEnableShadows;
-                if (!SceneMaterialVariants.IsSpriteFallbackRenderItem(item) && (item.MaterialPathId != 0 || item.GameObjectPathId != 0))
+                if (useRealShaders && !SceneMaterialVariants.IsSpriteFallbackRenderItem(item) && (item.MaterialPathId != 0 || item.GameObjectPathId != 0))
                 {
                     if (variants.TryGetRealMaterialKey(
                         item,
@@ -721,6 +746,10 @@ public sealed class Scene3DVisualCaptureService
                             uploadedFallbackTextures, uploadedFallbackFormats, fallbackTextureMeta, fallbackTextureSamplers, fallbackNormalDescriptors,
                             cancellationToken);
                         var fallbackData = ScenePbrMaterials.BuildFallbackPbrMaterialData(item, liveOverride: null, fallbackTextureMeta, sessionTextureOverrides: null);
+                        if (fallbackData.HdrpLit != null && fallbackData.HdrpMaps.Any(static m => m.Texture == null && m.TextureIndex < 0))
+                        {
+                            fallbackData = fallbackData with { HdrpLit = null, HdrpMaps = [] };
+                        }
                         fallbackData = EnrichFallbackMaterialData(fallbackData, item, fallbackTextureSamplers, fallbackNormalDescriptors);
                         renderer.SetFallbackMaterial(materialKey, fallbackData);
                         if (fallbackAttributionData != null)
@@ -831,6 +860,9 @@ public sealed class Scene3DVisualCaptureService
         var appliedFeatureList = activeCameraFeatures;
         ApplyUrpFeatureMaterials(
             renderer, session, snapshot, environment, activeCameraFeatures, cache,
+            preparedFeatureMaterials, projectLinearColorSpace, baseEnableShadows, activeCamera, cancellationToken);
+        ApplyHdrpCustomPassMaterials(
+            renderer, session, snapshot, environment, environment?.HdrpCustomPasses, cache,
             preparedFeatureMaterials, projectLinearColorSpace, baseEnableShadows, activeCamera, cancellationToken);
 
         bool enableSkybox = request.EnableSkybox
@@ -955,14 +987,20 @@ public sealed class Scene3DVisualCaptureService
                     CapturePrePostProcessingHdr = isFinalPass && request.CapturePrePostProcessingHdr
                 };
                 var overlayFeatures = environment?.GetRendererFeaturesForCamera(overlayCamera);
+                bool overlayEnableShadows = request.EnableShadows && overlayCamera.RenderShadows && variantEnableShadows;
                 if (!ReferenceEquals(overlayFeatures, appliedFeatureList))
                 {
                     renderer.ClearUrpFeatureMaterials();
-                    bool overlayEnableShadows = request.EnableShadows && overlayCamera.RenderShadows && variantEnableShadows;
                     ApplyUrpFeatureMaterials(
                         renderer, session, snapshot, environment, overlayFeatures, cache,
                         preparedFeatureMaterials, projectLinearColorSpace, overlayEnableShadows, overlayCamera, cancellationToken);
                     appliedFeatureList = overlayFeatures;
+                }
+                if (environment?.HdrpCustomPasses is { Count: > 0 } overlayHdrpPasses)
+                {
+                    ApplyHdrpCustomPassMaterials(
+                        renderer, session, snapshot, environment, overlayHdrpPasses, cache,
+                        preparedFeatureMaterials, projectLinearColorSpace, overlayEnableShadows, overlayCamera, cancellationToken);
                 }
                 frame = renderer.Render(
                     overlayDraws, overlayViewUnity, overlayProjUnity, overlayEyeUnity,
@@ -1046,7 +1084,8 @@ public sealed class Scene3DVisualCaptureService
             originalNativeDrawCount: originalNativeDrawCount,
             compatibleTranslationDrawCount: compatibleTranslationDrawCount,
             incompatibilities: sceneIncompatibilities.Count > 0 ? sceneIncompatibilities : null,
-            rendererFeatures: activeCameraFeatures);
+            rendererFeatures: activeCameraFeatures,
+            hdrpCustomPasses: environment?.HdrpCustomPasses);
 
         var conditions = new VisualCaptureConditions(
             BackendKind: device.BackendKind,
@@ -1104,6 +1143,14 @@ public sealed class Scene3DVisualCaptureService
 
         var cameraSettings = request.Camera ?? syntheticScene.Camera;
         var activeCamera = ToSceneCameraInfo(cameraSettings, request.Width, request.Height);
+        if (request.Camera == null && syntheticScene.EffectiveLighting.Camera is { } baseCam)
+        {
+            activeCamera = activeCamera with
+            {
+                Lens = baseCam.Lens ?? activeCamera.Lens,
+                Hdrp = baseCam.Hdrp ?? activeCamera.Hdrp
+            };
+        }
         var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
             activeCamera.View,
             activeCamera.Projection(request.Width, request.Height),
@@ -1115,7 +1162,11 @@ public sealed class Scene3DVisualCaptureService
 
         if (syntheticScene.EnvironmentCubemap != null)
         {
-            renderer.SetEnvironmentReflection(syntheticScene.EnvironmentCubemap, syntheticScene.EnvironmentCubemapFormat, intensity: 1.0f, isHdr: false);
+            renderer.SetEnvironmentReflection(
+                syntheticScene.EnvironmentCubemap,
+                syntheticScene.EnvironmentCubemapFormat,
+                intensity: 1.0f,
+                isHdr: syntheticScene.EnvironmentCubemapIsHdr);
         }
         if (syntheticScene.ReflectionProbes.Count > 0)
         {
@@ -1155,7 +1206,7 @@ public sealed class Scene3DVisualCaptureService
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = request.EnableShadows,
-            EnableSkybox = request.EnableSkybox && activeCamera.ClearFlags == Scene3DCameraInfo.ClearFlagsSkybox,
+            EnableSkybox = request.EnableSkybox && (syntheticLighting.Environment?.HdrpSettings != null || activeCamera.ClearFlags == Scene3DCameraInfo.ClearFlagsSkybox),
             EnableFog = request.EnableFog,
             RequireCpuReadback = true,
             UseSharedPresent = false,
@@ -1235,7 +1286,8 @@ public sealed class Scene3DVisualCaptureService
             hasActiveTerrain: hasTerrain,
             hasActiveWorldSpaceUi: hasWorldSpaceUi,
             hasActivePostProcessing: syntheticScene.Metadata.VolumeSettings.HasVolume,
-            tonemappingMode: tonemapMode);
+            tonemappingMode: tonemapMode,
+            hdrpCustomPasses: environment?.HdrpCustomPasses);
 
         bool hdrCaptureEnabled = request.CaptureHdrPixels || request.CapturePrePostProcessingHdr;
         var conditions = new VisualCaptureConditions(
@@ -2170,6 +2222,93 @@ public sealed class Scene3DVisualCaptureService
         }
     }
 
+    private static void ApplyHdrpCustomPassMaterials(
+        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        Scene3DShaderAssetSession session,
+        Scene3DPreviewSnapshot snapshot,
+        Scene3DEnvironmentInfo? environment,
+        IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? customPasses,
+        ShaderPreviewSceneCache cache,
+        Dictionary<(string MaterialId, bool EnableShadows), ShaderPreviewScene?> preparedFeatureMaterials,
+        bool? projectLinearColorSpace,
+        bool enableShadows,
+        Scene3DCameraInfo targetCamera,
+        CancellationToken cancellationToken)
+    {
+        renderer.ClearHdrpCustomPassMaterials();
+        if (customPasses == null || customPasses.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < customPasses.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var pass = customPasses[i];
+            if (pass == null
+                || !pass.IsActive
+                || pass.SupportKind != Scene3DRendererFeatureSupportKind.Supported
+                || !pass.FullScreenMaterial.IsValid)
+            {
+                continue;
+            }
+
+            var matRef = pass.FullScreenMaterial;
+            var cacheKey = (matRef.EffectiveUniqueId, enableShadows);
+            if (!preparedFeatureMaterials.TryGetValue(cacheKey, out var passScene))
+            {
+                try
+                {
+                    var basePrepOpts = new Scene3DShaderPrepareOptions(EnableShadows: enableShadows)
+                    {
+                        ProjectLinearColorSpace = projectLinearColorSpace
+                    };
+                    var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(basePrepOpts, environment, targetCamera) ?? basePrepOpts;
+                    var passItem = new Scene3DRenderItem
+                    {
+                        Name = pass.Name,
+                        MaterialName = pass.Name,
+                        SourceFileName = matRef.SourceFileName,
+                        MaterialSourceFileName = matRef.SourceFileName,
+                        MaterialPathId = matRef.PathId,
+                        MaterialAssetId = matRef.AssetUniqueId,
+                        MeshIndex = -1
+                    };
+                    var prepared = session.TryPrepareMaterial(snapshot, passItem, cache, cancellationToken, prepOpts);
+                    if (prepared == null)
+                    {
+                        Logger.Warning($"HDRP custom pass '{pass.Name}' material '{matRef.EffectiveUniqueId}' returned no prepared shader scene.");
+                    }
+                    else if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
+                    {
+                        Logger.Warning($"HDRP custom pass '{pass.Name}' shader '{prepared.Scene.ShaderName}' is incompatible with scene rendering: {unsupportedReason}");
+                    }
+                    else
+                    {
+                        passScene = prepared.Scene;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Logger.Warning($"HDRP custom pass '{pass.Name}' material preparation failed for '{matRef.EffectiveUniqueId}': {ex.GetType().Name}: {ex.Message}");
+                }
+                preparedFeatureMaterials[cacheKey] = passScene;
+            }
+
+            if (passScene != null)
+            {
+                try
+                {
+                    renderer.SetHdrpCustomPassMaterial(pass.InjectionPoint, pass.OrderIndex, passScene);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Logger.Warning($"HDRP custom pass '{pass.Name}' failed to bind material '{matRef.EffectiveUniqueId}': {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+        }
+    }
+
     private static void UploadDecalProjectors(
         D3D11ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
@@ -2271,9 +2410,9 @@ public sealed class Scene3DVisualCaptureService
         {
             var unique = snapshot.UniqueMeshes[meshIndex];
             var prepared = session.TryPrepareSplitMesh(snapshot, meshIndex, unique.PreparedGeometry, cancellationToken);
-            if (prepared is { Vertices.Length: > 0, Indices.Length: >= 3 })
+            if (prepared != null && (prepared.PrepackedSplit != null || (prepared.Vertices.Length > 0 && prepared.Indices.Length >= 3)))
             {
-                renderer.AddMesh(key, prepared.Vertices, prepared.Indices);
+                SceneMeshPacking.UploadPreparedMesh(renderer, key, prepared);
                 uploadedMeshKeys[meshIndex] = key;
                 meshKey = key;
                 return true;
@@ -2319,6 +2458,16 @@ public sealed class Scene3DVisualCaptureService
         UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, item.DetailAlbedoTextureIndex, srgb: true, preserveAlpha: false, isNormalMap: false, propertyName: "_DetailAlbedoMap", shaderName: item.ShaderName, normalScale: 1f, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
         UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, item.DetailNormalTextureIndex, srgb: false, preserveAlpha: false, isNormalMap: true, propertyName: "_DetailNormalMap", shaderName: item.ShaderName, normalScale: item.DetailNormalScale, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
         UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, item.HeightTextureIndex, srgb: false, preserveAlpha: false, isNormalMap: false, propertyName: "_HeightMap", shaderName: item.ShaderName, normalScale: 1f, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
+        if (item.HdrpLit is { Maps.Length: > 0 } hdrpLit)
+        {
+            for (int i = 0; i < hdrpLit.Maps.Length; i++)
+            {
+                var map = hdrpLit.Maps[i];
+                bool isNormal = map.Property.Contains("Normal", StringComparison.OrdinalIgnoreCase)
+                    || map.Property.Contains("Bump", StringComparison.OrdinalIgnoreCase);
+                UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, map.TextureIndex, srgb: map.Srgb, preserveAlpha: true, isNormalMap: isNormal, propertyName: map.Property, shaderName: item.ShaderName, normalScale: 1f, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
+            }
+        }
     }
 
     private static Texture2D? TryResolveSourceTexture2D(

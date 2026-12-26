@@ -49,6 +49,7 @@ public sealed record SyntheticVisualReferenceScene
     internal IReadOnlyList<SyntheticSceneDraw> Draws { get; init; } = Array.Empty<SyntheticSceneDraw>();
     internal ShaderPreviewTexture? EnvironmentCubemap { get; init; }
     internal TextureFormat EnvironmentCubemapFormat { get; init; } = TextureFormat.RGBA32;
+    internal bool EnvironmentCubemapIsHdr { get; init; }
     internal IReadOnlyList<Scene3DReflectionProbeGpuEntry> ReflectionProbes { get; init; } = Array.Empty<Scene3DReflectionProbeGpuEntry>();
 }
 
@@ -953,7 +954,7 @@ public static class SyntheticVisualReferenceBuilder
         DrawPart(boxMesh, legMat, new Vector3(0.10f, -0.08f, 0f), oppStride * 0.58f, 0f, new Vector3(0.13f, 0.42f, 0.13f), new Vector3(0f, -0.21f, 0f));
     }
 
-    private static VisualRegionOfInterest ProjectBoxToRoi(
+    internal static VisualRegionOfInterest ProjectBoxToRoi(
         string name,
         VisualReferenceProbeKind probe,
         Vector3 minUnity,
@@ -1012,9 +1013,9 @@ public static class SyntheticVisualReferenceBuilder
         return new VisualRegionOfInterest(name, probe, x0, y0, x1 - x0, y1 - y0);
     }
 
-    private static readonly uint[] QuadIndices = [0u, 1u, 2u, 0u, 2u, 3u];
+    internal static readonly uint[] QuadIndices = [0u, 1u, 2u, 0u, 2u, 3u];
 
-    private static ShaderPreviewRenderer.Vertex[] CreateQuadVertices(float halfW, float halfH, float tangentSign)
+    internal static ShaderPreviewRenderer.Vertex[] CreateQuadVertices(float halfW, float halfH, float tangentSign)
     {
         var normal = new Vector4(0f, 0f, -1f, 0f);
         var tangent = new Vector4(1f, 0f, 0f, tangentSign);
@@ -1027,7 +1028,7 @@ public static class SyntheticVisualReferenceBuilder
         ];
     }
 
-    private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateUvSphere(float radius, int latSegments, int lonSegments)
+    internal static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateUvSphere(float radius, int latSegments, int lonSegments)
     {
         int vertCount = (latSegments + 1) * (lonSegments + 1);
         var vertices = new ShaderPreviewRenderer.Vertex[vertCount];
@@ -1154,7 +1155,7 @@ public static class SyntheticVisualReferenceBuilder
         return (vertices, indices);
     }
 
-    private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateUnitBox()
+    internal static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateUnitBox()
     {
         const float h = 0.5f;
         var vertices = new List<ShaderPreviewRenderer.Vertex>(24);
@@ -1583,17 +1584,17 @@ public static class SyntheticVisualReferenceBuilder
         };
     }
 
-    private static Vector4 SrgbToLinearVec4(Vector3 srgb, float alpha) =>
+    internal static Vector4 SrgbToLinearVec4(Vector3 srgb, float alpha) =>
         new(
             D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgb.X),
             D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgb.Y),
             D3D11ShaderPreviewRenderer.SrgbToLinearChannel(srgb.Z),
             alpha);
 
-    private static byte ToByte(float value) =>
+    internal static byte ToByte(float value) =>
         (byte)Math.Clamp((int)MathF.Round(value * 255f), 0, 255);
 
-    private sealed class SceneAssembly
+    internal sealed class SceneAssembly
     {
         private readonly Vector3 _cameraPos;
         private readonly Vector3 _cameraForward;

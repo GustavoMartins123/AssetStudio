@@ -41,23 +41,44 @@ public sealed record RendererPipelineTraceReport(
     IReadOnlyList<ShaderVariantIncompatibility>? Incompatibilities = null,
     IReadOnlyList<Scene3DRendererFeatureDescriptor>? RendererFeatures = null)
 {
+    public IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? HdrpCustomPasses { get; init; }
+
     public IReadOnlyList<Scene3DRendererFeatureDescriptor> UnavailableCustomFeatures
     {
         get
         {
-            if (RendererFeatures == null || RendererFeatures.Count == 0)
-            {
-                return Array.Empty<Scene3DRendererFeatureDescriptor>();
-            }
-
             List<Scene3DRendererFeatureDescriptor>? unavailable = null;
-            for (int i = 0; i < RendererFeatures.Count; i++)
+            if (RendererFeatures is { Count: > 0 })
             {
-                var feature = RendererFeatures[i];
-                if (feature != null && feature.SupportKind == Scene3DRendererFeatureSupportKind.UnavailableCustomLogic)
+                for (int i = 0; i < RendererFeatures.Count; i++)
                 {
-                    unavailable ??= new List<Scene3DRendererFeatureDescriptor>();
-                    unavailable.Add(feature);
+                    var feature = RendererFeatures[i];
+                    if (feature != null && feature.SupportKind == Scene3DRendererFeatureSupportKind.UnavailableCustomLogic)
+                    {
+                        unavailable ??= new List<Scene3DRendererFeatureDescriptor>();
+                        unavailable.Add(feature);
+                    }
+                }
+            }
+            if (HdrpCustomPasses is { Count: > 0 })
+            {
+                for (int i = 0; i < HdrpCustomPasses.Count; i++)
+                {
+                    var pass = HdrpCustomPasses[i];
+                    if (pass != null && pass.SupportKind == Scene3DRendererFeatureSupportKind.UnavailableCustomLogic)
+                    {
+                        unavailable ??= new List<Scene3DRendererFeatureDescriptor>();
+                        unavailable.Add(new Scene3DRendererFeatureDescriptor(
+                            Name: pass.Name,
+                            ClassName: pass.ClassName,
+                            AssemblyName: pass.AssemblyName,
+                            Kind: Scene3DUrpFeatureKind.UnknownCustom,
+                            RenderPassEvent: pass.InjectionPoint,
+                            OrderIndex: pass.OrderIndex,
+                            IsActive: pass.IsActive,
+                            SupportKind: pass.SupportKind,
+                            Detail: pass.Detail));
+                    }
                 }
             }
             return unavailable ?? (IReadOnlyList<Scene3DRendererFeatureDescriptor>)Array.Empty<Scene3DRendererFeatureDescriptor>();
@@ -93,7 +114,121 @@ public static class RendererPipelineTracer
         int originalNativeDrawCount = 0,
         int compatibleTranslationDrawCount = 0,
         IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities = null,
-        IReadOnlyList<Scene3DRendererFeatureDescriptor>? rendererFeatures = null)
+        IReadOnlyList<Scene3DRendererFeatureDescriptor>? rendererFeatures = null) =>
+        CaptureSceneTraceCore(
+            backendKind: backendKind,
+            deviceName: deviceName,
+            isSoftwareBackend: isSoftwareBackend,
+            sceneLighting: sceneLighting,
+            enableShadows: enableShadows,
+            enableSkybox: enableSkybox,
+            enableFog: enableFog,
+            unifiedMode: unifiedMode,
+            captureHdrPixels: captureHdrPixels,
+            colorSpace: colorSpace,
+            renderPipeline: renderPipeline,
+            realShaderDrawCount: realShaderDrawCount,
+            fallbackPbrDrawCount: fallbackPbrDrawCount,
+            hasActiveReflections: hasActiveReflections,
+            hasPlanarReflections: hasPlanarReflections,
+            shadowCascades: shadowCascades,
+            hasActiveParticles: hasActiveParticles,
+            hasActiveTerrain: hasActiveTerrain,
+            hasActiveWorldSpaceUi: hasActiveWorldSpaceUi,
+            hasActivePostProcessing: hasActivePostProcessing,
+            tonemappingMode: tonemappingMode,
+            executionMode: executionMode,
+            originalNativeDrawCount: originalNativeDrawCount,
+            compatibleTranslationDrawCount: compatibleTranslationDrawCount,
+            incompatibilities: incompatibilities,
+            rendererFeatures: rendererFeatures,
+            hdrpCustomPasses: null);
+
+    public static RendererPipelineTraceReport CaptureSceneTrace(
+        ShaderPreviewBackendKind backendKind,
+        string deviceName,
+        bool isSoftwareBackend,
+        Scene3DEffectiveLighting? sceneLighting,
+        bool enableShadows,
+        bool enableSkybox,
+        bool enableFog,
+        bool unifiedMode,
+        bool captureHdrPixels,
+        IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? hdrpCustomPasses,
+        string colorSpace = "Linear",
+        string? renderPipeline = null,
+        int realShaderDrawCount = 0,
+        int fallbackPbrDrawCount = 0,
+        bool hasActiveReflections = false,
+        bool hasPlanarReflections = false,
+        int shadowCascades = 1,
+        bool hasActiveParticles = false,
+        bool hasActiveTerrain = false,
+        bool hasActiveWorldSpaceUi = false,
+        bool hasActivePostProcessing = false,
+        string? tonemappingMode = null,
+        ShaderExecutionMode? executionMode = null,
+        int originalNativeDrawCount = 0,
+        int compatibleTranslationDrawCount = 0,
+        IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities = null,
+        IReadOnlyList<Scene3DRendererFeatureDescriptor>? rendererFeatures = null) =>
+        CaptureSceneTraceCore(
+            backendKind: backendKind,
+            deviceName: deviceName,
+            isSoftwareBackend: isSoftwareBackend,
+            sceneLighting: sceneLighting,
+            enableShadows: enableShadows,
+            enableSkybox: enableSkybox,
+            enableFog: enableFog,
+            unifiedMode: unifiedMode,
+            captureHdrPixels: captureHdrPixels,
+            colorSpace: colorSpace,
+            renderPipeline: renderPipeline,
+            realShaderDrawCount: realShaderDrawCount,
+            fallbackPbrDrawCount: fallbackPbrDrawCount,
+            hasActiveReflections: hasActiveReflections,
+            hasPlanarReflections: hasPlanarReflections,
+            shadowCascades: shadowCascades,
+            hasActiveParticles: hasActiveParticles,
+            hasActiveTerrain: hasActiveTerrain,
+            hasActiveWorldSpaceUi: hasActiveWorldSpaceUi,
+            hasActivePostProcessing: hasActivePostProcessing,
+            tonemappingMode: tonemappingMode,
+            executionMode: executionMode,
+            originalNativeDrawCount: originalNativeDrawCount,
+            compatibleTranslationDrawCount: compatibleTranslationDrawCount,
+            incompatibilities: incompatibilities,
+            rendererFeatures: rendererFeatures,
+            hdrpCustomPasses: hdrpCustomPasses);
+
+    private static RendererPipelineTraceReport CaptureSceneTraceCore(
+        ShaderPreviewBackendKind backendKind,
+        string deviceName,
+        bool isSoftwareBackend,
+        Scene3DEffectiveLighting? sceneLighting,
+        bool enableShadows,
+        bool enableSkybox,
+        bool enableFog,
+        bool unifiedMode,
+        bool captureHdrPixels,
+        string colorSpace,
+        string? renderPipeline,
+        int realShaderDrawCount,
+        int fallbackPbrDrawCount,
+        bool hasActiveReflections,
+        bool hasPlanarReflections,
+        int shadowCascades,
+        bool hasActiveParticles,
+        bool hasActiveTerrain,
+        bool hasActiveWorldSpaceUi,
+        bool hasActivePostProcessing,
+        string? tonemappingMode,
+        ShaderExecutionMode? executionMode,
+        int originalNativeDrawCount,
+        int compatibleTranslationDrawCount,
+        IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities,
+        IReadOnlyList<Scene3DRendererFeatureDescriptor>? rendererFeatures,
+        IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? hdrpCustomPasses)
     {
         string resolvedPipeline = ResolvePipelineLabel(renderPipeline, sceneLighting);
         bool isHdrp = resolvedPipeline.Contains("HDRP", StringComparison.OrdinalIgnoreCase);
@@ -106,6 +241,7 @@ public static class RendererPipelineTracer
         var effectiveFeatures = MergeRendererFeatures(
             rendererFeatures ?? sceneLighting?.Environment?.GetRendererFeaturesForCamera(sceneLighting.Camera),
             sceneLighting?.Environment?.GetUnavailableCustomFeatures());
+        var effectiveHdrpCustomPasses = hdrpCustomPasses ?? sceneLighting?.Environment?.HdrpCustomPasses;
         string backendDisplay = string.IsNullOrWhiteSpace(deviceName)
             ? backendKind.ToString()
             : $"{backendKind} ({deviceName})";
@@ -136,7 +272,7 @@ public static class RendererPipelineTracer
             BuildShadowsStage(resolvedPipeline, enableShadows, isHdrp, shadowCascades, sceneLighting),
             BuildReflectionsStage(resolvedPipeline, enableSkybox, hasSkyMaterial, hasActiveReflections, hasPlanarReflections, isHdrp),
             BuildPostProcessingStage(resolvedPipeline, hasActivePostProcessing, hasFogSetting, resolvedTonemap, isHdrp),
-            BuildCompositionStage(unifiedMode, hasActiveParticles, hasActiveTerrain, hasActiveWorldSpaceUi, isHdrp, isUrp, effectiveFeatures),
+            BuildCompositionStage(unifiedMode, hasActiveParticles, hasActiveTerrain, hasActiveWorldSpaceUi, isHdrp, isUrp, effectiveFeatures, effectiveHdrpCustomPasses),
             BuildPresentationStage(backendKind, isSoftwareBackend, captureHdrPixels)
         };
 
@@ -151,7 +287,10 @@ public static class RendererPipelineTracer
             OriginalNativeDrawCount: originalNativeDrawCount,
             CompatibleTranslationDrawCount: compatibleTranslationDrawCount,
             Incompatibilities: incompatibilities,
-            RendererFeatures: effectiveFeatures);
+            RendererFeatures: effectiveFeatures)
+        {
+            HdrpCustomPasses = effectiveHdrpCustomPasses
+        };
     }
 
     internal static RendererPipelineTraceReport CaptureSceneTrace(
@@ -177,7 +316,7 @@ public static class RendererPipelineTracer
         int compatibleTranslationDrawCount = 0,
         IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities = null,
         IReadOnlyList<Scene3DRendererFeatureDescriptor>? rendererFeatures = null) =>
-        CaptureSceneTrace(
+        CaptureSceneTraceCore(
             backendKind: backendKind,
             deviceName: deviceName,
             isSoftwareBackend: isSoftwareBackend,
@@ -203,7 +342,61 @@ public static class RendererPipelineTracer
             originalNativeDrawCount: originalNativeDrawCount,
             compatibleTranslationDrawCount: compatibleTranslationDrawCount,
             incompatibilities: incompatibilities,
-            rendererFeatures: rendererFeatures);
+            rendererFeatures: rendererFeatures,
+            hdrpCustomPasses: null);
+
+    internal static RendererPipelineTraceReport CaptureSceneTrace(
+        ShaderPreviewBackendKind backendKind,
+        string deviceName,
+        bool isSoftwareBackend,
+        Scene3DEffectiveLighting? sceneLighting,
+        Scene3DShaderRenderOptions renderOptions,
+        IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? hdrpCustomPasses,
+        string colorSpace = "Linear",
+        string? renderPipeline = null,
+        int realShaderDrawCount = 0,
+        int fallbackPbrDrawCount = 0,
+        bool hasActiveReflections = false,
+        bool hasPlanarReflections = false,
+        int shadowCascades = 1,
+        bool hasActiveParticles = false,
+        bool hasActiveTerrain = false,
+        bool hasActiveWorldSpaceUi = false,
+        bool hasActivePostProcessing = false,
+        string? tonemappingMode = null,
+        ShaderExecutionMode? executionMode = null,
+        int originalNativeDrawCount = 0,
+        int compatibleTranslationDrawCount = 0,
+        IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities = null,
+        IReadOnlyList<Scene3DRendererFeatureDescriptor>? rendererFeatures = null) =>
+        CaptureSceneTraceCore(
+            backendKind: backendKind,
+            deviceName: deviceName,
+            isSoftwareBackend: isSoftwareBackend,
+            sceneLighting: sceneLighting,
+            enableShadows: renderOptions.EnableShadows,
+            enableSkybox: renderOptions.EnableSkybox,
+            enableFog: renderOptions.EnableFog,
+            unifiedMode: renderOptions.UnifiedMode,
+            captureHdrPixels: renderOptions.CaptureHdrPixels,
+            colorSpace: colorSpace,
+            renderPipeline: renderPipeline,
+            realShaderDrawCount: realShaderDrawCount,
+            fallbackPbrDrawCount: fallbackPbrDrawCount,
+            hasActiveReflections: hasActiveReflections,
+            hasPlanarReflections: hasPlanarReflections,
+            shadowCascades: shadowCascades,
+            hasActiveParticles: hasActiveParticles,
+            hasActiveTerrain: hasActiveTerrain,
+            hasActiveWorldSpaceUi: hasActiveWorldSpaceUi,
+            hasActivePostProcessing: hasActivePostProcessing,
+            tonemappingMode: tonemappingMode,
+            executionMode: executionMode,
+            originalNativeDrawCount: originalNativeDrawCount,
+            compatibleTranslationDrawCount: compatibleTranslationDrawCount,
+            incompatibilities: incompatibilities,
+            rendererFeatures: rendererFeatures,
+            hdrpCustomPasses: hdrpCustomPasses);
 
     private static IReadOnlyList<Scene3DRendererFeatureDescriptor> MergeRendererFeatures(
         IReadOnlyList<Scene3DRendererFeatureDescriptor>? primary,
@@ -519,7 +712,8 @@ public static class RendererPipelineTracer
         bool hasActiveWorldSpaceUi,
         bool isHdrp,
         bool isUrp,
-        IReadOnlyList<Scene3DRendererFeatureDescriptor> rendererFeatures)
+        IReadOnlyList<Scene3DRendererFeatureDescriptor> rendererFeatures,
+        IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? hdrpCustomPasses)
     {
         var divergences = new List<string>();
         if (!isHdrp && !isUrp)
@@ -554,9 +748,29 @@ public static class RendererPipelineTracer
                 }
             }
         }
+        if (hdrpCustomPasses is { Count: > 0 })
+        {
+            for (int i = 0; i < hdrpCustomPasses.Count; i++)
+            {
+                var pass = hdrpCustomPasses[i];
+                if (pass == null) continue;
+                switch (pass.SupportKind)
+                {
+                    case Scene3DRendererFeatureSupportKind.UnavailableCustomLogic:
+                        divergences.Add($"[UnavailableCustomLogic] HDRP CustomPass '{pass.Name}' ({pass.ClassName}, assembly={pass.AssemblyName}, injection={pass.InjectionPoint}, order={pass.OrderIndex}): {pass.Detail}");
+                        break;
+                    case Scene3DRendererFeatureSupportKind.MissingResource:
+                        divergences.Add($"[MissingResource] HDRP CustomPass '{pass.Name}' ({pass.ClassName}, injection={pass.InjectionPoint}, order={pass.OrderIndex}): {pass.Detail}");
+                        break;
+                    case Scene3DRendererFeatureSupportKind.PartiallySupported:
+                        divergences.Add($"[PartiallySupported] HDRP CustomPass '{pass.Name}' ({pass.ClassName}, injection={pass.InjectionPoint}, order={pass.OrderIndex}): {pass.Detail}");
+                        break;
+                }
+            }
+        }
 
-        string inputsSummary = rendererFeatures.Count > 0
-            ? $"particles={hasActiveParticles}, terrain={hasActiveTerrain}, worldSpaceUi={hasActiveWorldSpaceUi}, rendererFeatures={rendererFeatures.Count}."
+        string inputsSummary = rendererFeatures.Count > 0 || hdrpCustomPasses is { Count: > 0 }
+            ? $"particles={hasActiveParticles}, terrain={hasActiveTerrain}, worldSpaceUi={hasActiveWorldSpaceUi}, rendererFeatures={rendererFeatures.Count}, hdrpCustomPasses={hdrpCustomPasses?.Count ?? 0}."
             : $"particles={hasActiveParticles}, terrain={hasActiveTerrain}, worldSpaceUi={hasActiveWorldSpaceUi}.";
 
         return new RendererPipelineStageRecord(
