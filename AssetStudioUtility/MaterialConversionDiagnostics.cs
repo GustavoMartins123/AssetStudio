@@ -225,7 +225,9 @@ namespace AssetStudio
             }
 
             return shaderName.StartsWith("HDRP/", StringComparison.OrdinalIgnoreCase)
-                || shaderName.StartsWith("High Definition Render Pipeline/", StringComparison.OrdinalIgnoreCase);
+                || shaderName.StartsWith("High Definition Render Pipeline/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Hidden/HDRP/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Hidden/High Definition Render Pipeline/", StringComparison.OrdinalIgnoreCase);
         }
 
         public static bool IsShaderGraphShader(string? shaderName)

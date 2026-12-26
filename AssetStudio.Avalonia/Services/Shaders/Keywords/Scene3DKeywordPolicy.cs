@@ -62,6 +62,11 @@ internal static class Scene3DKeywordPolicy
             || (values.TryGetValue("_ReceiveShadows", out var recv) && recv.X < 0.5f);
         bool enableShadows = options.EnableShadows && !materialDisablesReceiveShadows;
 
+        if (pipelineKind == RenderPipelineKind.Hdrp)
+        {
+            return;
+        }
+
         if (pipelineKind != RenderPipelineKind.BuiltIn)
         {
             bool isLwrp = LwrpPipelineRules.IsLwrpOptions(options);
@@ -95,6 +100,11 @@ internal static class Scene3DKeywordPolicy
         bool builtInLightmapActive = pipelineKind == RenderPipelineKind.BuiltIn
             && options.EnableLightmap
             && passDeclared.Contains("LIGHTMAP_ON");
+
+        if (pipelineKind == RenderPipelineKind.Hdrp)
+        {
+            return false;
+        }
 
         bool isLwrp = LwrpPipelineRules.IsLwrpOptions(options);
         bool explicitClustered = !isLwrp && options.UrpSettings is { UsesClusteredLighting: true };

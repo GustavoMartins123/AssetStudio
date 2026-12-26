@@ -24,11 +24,12 @@ namespace AssetStudio
         private static readonly string[] RenderStateDecisionProperties =
         {
             "_Mode", "_Blend", "_BlendMode", "_Surface", "_SurfaceType",
+            "_AlphaCutoffEnable", "_TransparentDepthPrepassEnable", "_TransparentDepthPostpassEnable", "_TransparentBackfaceEnable",
             "_Cull", "_CullMode", "_CullModeForward", "_RenderFace", "_DoubleSidedEnable",
             "_ZWrite", "_TransparentZWrite", "_ZTest",
             "_SrcBlend", "_DstBlend", "_SrcBlendAlpha", "_DstBlendAlpha",
             "_BlendOp", "_BlendOpAlpha", "_ColorMask", "_AlphaToMask", "_QueueOffset",
-            "_BlendModePreserveSpecular", "_DistortionEnabled"
+            "_BlendModePreserveSpecular", "_EnableBlendModePreserveSpecularLighting", "_DistortionEnabled"
         };
         private static readonly HashSet<string> KnownStandardNumericProperties = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -42,12 +43,13 @@ namespace AssetStudio
             "_AORemapMin", "_AORemapMax",
             "_CoatMask", "_ClearCoatMask", "_ClearCoatSmoothness", "_CoatSmoothness", "_ClearCoat",
             "_Parallax", "_HeightAmplitude", "_Height", "_HeightCenter", "_HeightTransition",
-            "_DetailNormalMapScale", "_DetailAlbedoScale", "_DetailSmoothnessScale",
+            "_DetailNormalMapScale", "_DetailNormalScale", "_DetailAlbedoScale", "_DetailSmoothnessScale",
             "_Anisotropy",
             "_SubsurfaceMask", "_DiffusionProfileHash",
             "_Thickness", "_Transmission", "_TransmissionFactor", "_TransmissionMask", "_TransmissionEnable",
             "_IOR", "_Ior", "_IndexOfRefraction", "_RefractionIndex",
-            "_EmissiveIntensity", "_EmissionIntensity", "_EmissionStrength", "_EmissiveExposureWeight", "_UseEmissiveIntensity",
+            "_EmissiveIntensity", "_EmissiveIntensityUnit", "_EmissionIntensity", "_EmissionStrength", "_EmissiveExposureWeight", "_UseEmissiveIntensity",
+            "_RefractionModel", "_TransparentDepthPrepassEnable", "_TransparentDepthPostpassEnable", "_TransparentBackfaceEnable",
             "_MaterialID", "_Mode", "_Surface", "_SurfaceType", "_Blend", "_BlendMode",
             "_SrcBlend", "_DstBlend", "_SrcBlendAlpha", "_DstBlendAlpha", "_AlphaSrcBlend", "_AlphaDstBlend",
             "_BlendOp", "_BlendOpAlpha",
@@ -1175,6 +1177,9 @@ namespace AssetStudio
                 Anisotropy = extended.Anisotropy,
                 Transmission = extended.Transmission,
                 SubsurfaceScattering = extended.SubsurfaceScattering,
+                EmissiveExposureWeight = floats.TryGetValue("_EmissiveExposureWeight", out float emExpWeight) && float.IsFinite(emExpWeight)
+                    ? Clamp01(emExpWeight)
+                    : (hdrpLit?.EmissiveExposureWeight ?? 1f),
                 ClearCoatRoughness = extended.ClearCoatRoughness,
                 Ior = extended.Ior,
                 MetallicRemapMin = mMin,

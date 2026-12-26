@@ -202,7 +202,8 @@ internal static class VariantSelectionStage
                         && sceneOptions.TerrainLayers == null
                         && MaterialAllowsInstancing(material, enabled, values)
                         && !InstancedVariantSelector.IsPassTransparentForInstancing(pass, values, ctx.RenderQueue)
-                        && (ctx.HdrpColorPass == null || !HdrpPipelineRules.IsNonInstancedOrNonShadowPassMode(ctx.HdrpColorPass.LightMode));
+                        && (ctx.HdrpColorPass == null || !HdrpPipelineRules.IsNonInstancedOrNonShadowPassMode(ctx.HdrpColorPass.LightMode))
+                        && !pass.LightMode.Equals("MotionVectors", StringComparison.OrdinalIgnoreCase);
                     if (eligibleForInstancing)
                     {
                         instancedPass = InstancedVariantSelector.TryPrepareInstancedPassVariant(

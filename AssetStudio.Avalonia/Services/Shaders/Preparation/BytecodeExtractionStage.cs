@@ -142,9 +142,13 @@ internal static class BytecodeExtractionStage
                 }
                 bool slotLinear = linearColorSpace && !ShaderTextureDecoder.IsDataTextureSlot(binding.Name);
                 bool hasBoundSlot = material != null && textureSlots.TryGetValue(binding.Name, out var bound) && !bound.m_Texture.IsNull;
-                if (sceneCameraTextures && detectedPipeline != RenderPipelineKind.BuiltIn
-                    && binding.Dimension == ShaderPreviewTextureDimension.Texture2D && !hasBoundSlot
-                    && (UrpPipelineRules.IsCameraDepthInput(binding.Name) || binding.Name is "_CameraOpaqueTexture" or "_ColorPyramidTexture"))
+                bool isHdrpCameraInput = detectedPipeline == RenderPipelineKind.Hdrp
+                    && binding.Dimension is ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Texture2DArray
+                    && HdrpPipelineRules.IsHdrpCameraResourceInput(binding.Name);
+                bool isUrpCameraInput = detectedPipeline == RenderPipelineKind.Urp
+                    && binding.Dimension == ShaderPreviewTextureDimension.Texture2D
+                    && (UrpPipelineRules.IsCameraDepthInput(binding.Name) || binding.Name is "_CameraOpaqueTexture" or "_ColorPyramidTexture");
+                if (sceneCameraTextures && !hasBoundSlot && (isHdrpCameraInput || isUrpCameraInput))
                 {
                     cameraTextures.Add(binding.Name);
                     continue;

@@ -296,6 +296,10 @@ internal sealed class Scene3DMaterialPreparer
         {
             _outcomes.RecordRendererFeatures(urpFeatures);
         }
+        if (snapshot.Environment?.HdrpCustomPasses is { Count: > 0 } hdrpCustomPasses)
+        {
+            _outcomes.RecordHdrpCustomPasses(hdrpCustomPasses);
+        }
         int slot = (uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count
             ? Math.Max(0, snapshot.UniqueMeshes[item.MeshIndex].FirstSubMesh)
             : 0;

@@ -641,6 +641,9 @@ internal sealed class SceneMaterialResolver(ISceneSurfaceHost _host)
             ? effectiveReconstructed.Ior
             : (float.IsFinite(effectivePbr.Ior) && effectivePbr.Ior > 0f ? effectivePbr.Ior : 1.5f);
         float subsurfaceMask = Clamp01OrFallback(effectiveReconstructed?.SubsurfaceScattering ?? 0f, 0f);
+        float emissiveExposureWeight = floatMap != null && floatMap.TryGetValue("_EmissiveExposureWeight", out float rawEmExpWeight) && float.IsFinite(rawEmExpWeight)
+            ? Math.Clamp(rawEmExpWeight, 0f, 1f)
+            : Clamp01OrFallback(effectiveReconstructed?.EmissiveExposureWeight ?? effectivePbr.EmissiveExposureWeight, 1f);
 
         return new Scene3DResolvedSurface(
             BaseColor: baseColor,
@@ -709,6 +712,7 @@ internal sealed class SceneMaterialResolver(ISceneSurfaceHost _host)
             Ior = ior,
             SubsurfaceMask = subsurfaceMask,
             SubsurfaceColor = subsurfaceColor,
+            EmissiveExposureWeight = emissiveExposureWeight,
             InstanceOverrides = effectiveOverrides,
             DetailAlbedoTextureAssetId = hasDetailAlbedoTex ? detailAlbedoTexAssetId : string.Empty,
             DirectDetailAlbedoTexture = directDetailAlbedoTex,

@@ -27,6 +27,7 @@ internal static class AuxiliaryPassesStage
         PrepareUrpDepthNormals(ctx);
         PrepareUrpDepthOnly(ctx);
         PrepareHdrpDepthAndDecalBufferDepth(ctx);
+        PrepareHdrpTransparentAndMotionVectorPasses(ctx);
         PrepareHdrpDistortion(ctx);
         PrepareBuiltInDepthPasses(ctx);
         PrepareShadowCasterAndForwardAdd(ctx);
@@ -140,13 +141,18 @@ internal static class AuxiliaryPassesStage
 
     private static void PrepareHdrpDecalEmissive(ShaderPreparationContext ctx)
     {
-        if (!ctx.HdrpDecalProjector || !ctx.Values.TryGetValue("_AffectEmission", out var affectEmission) || affectEmission.X == 0f)
+        bool isMeshDecal = !ctx.HdrpDecalProjector && ctx.HdrpColorPass != null && ShaderPassFilter.IsMode(ctx.HdrpColorPass, "DBufferMesh");
+        if ((!ctx.HdrpDecalProjector && !isMeshDecal)
+            || !ctx.Values.TryGetValue("_AffectEmission", out var affectEmission)
+            || affectEmission.X == 0f)
         {
             return;
         }
 
         var emissiveDef = ctx.Passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasGraphicsProgram
-            && ShaderPassFilter.IsMode(p.Pass, "DecalProjectorForwardEmissive")
+            && (isMeshDecal
+                ? ShaderPassFilter.IsMode(p.Pass, "DecalMeshForwardEmissive")
+                : (ShaderPassFilter.IsMode(p.Pass, "DecalProjectorForwardEmissive") || ShaderPassFilter.IsMode(p.Pass, "DecalMeshForwardEmissive")))
             && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, p.Pass.Name)
             && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, p.Pass.LightMode));
         if (emissiveDef.Pass == null)
@@ -413,6 +419,95 @@ internal static class AuxiliaryPassesStage
             && p.Pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase)
             && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, p.Pass.Name)
             && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, p.Pass.LightMode));
+
+    private static void PrepareHdrpTransparentAndMotionVectorPasses(ShaderPreparationContext ctx)
+    {
+        if (ctx.HdrpDecalProjector || ctx.IsHdrpDistortionOnly
+            || ctx.PipelineProvider.Kind != RenderPipelineKind.Hdrp
+            || ctx.SceneOptions?.ScenePipeline != RenderPipelineKind.Hdrp)
+        {
+            return;
+        }
+
+        bool isTransparent = ctx.RenderQueue > 2500 || ctx.EnabledKeywords.Contains("_SURFACE_TYPE_TRANSPARENT");
+        if (isTransparent)
+        {
+            ctx.HdrpTransparentBackfaceDraw = TryPrepareOptionalHdrpAuxiliaryPass(ctx, "TransparentBackface", "_TransparentBackfaceEnable", requireFlagIfPresent: true, "HdrpTransparentBackface");
+            ctx.HdrpTransparentDepthPrepassDraw = TryPrepareOptionalHdrpAuxiliaryPass(ctx, "TransparentDepthPrepass", "_TransparentDepthPrepassEnable", requireFlagIfPresent: true, "HdrpTransparentDepthPrepass");
+            ctx.HdrpTransparentDepthPostpassDraw = TryPrepareOptionalHdrpAuxiliaryPass(ctx, "TransparentDepthPostpass", "_TransparentDepthPostpassEnable", requireFlagIfPresent: true, "HdrpTransparentDepthPostpass");
+        }
+
+        ctx.HdrpMotionVectorsDraw = TryPrepareOptionalHdrpAuxiliaryPass(ctx, "MotionVectors", enableProperty: null, requireFlagIfPresent: false, "HdrpMotionVectors");
+
+        if (ctx.HdrpColorPass is { LightMode: not ("DBufferMesh" or "DBufferProjector") }
+            && ctx.HdrpDepthDraw == null
+            && !isTransparent)
+        {
+            bool preferForwardDepth = ctx.HdrpColorPass.LightMode.Equals("ForwardOnly", StringComparison.OrdinalIgnoreCase);
+            string primaryDepthMode = preferForwardDepth ? "DepthForwardOnly" : "DepthOnly";
+            string fallbackDepthMode = preferForwardDepth ? "DepthOnly" : "DepthForwardOnly";
+            var depthDef = FindDepthPass(ctx, primaryDepthMode);
+            if (depthDef.Pass == null)
+            {
+                depthDef = FindDepthPass(ctx, fallbackDepthMode);
+            }
+            if (depthDef.Pass != null)
+            {
+                ctx.HdrpDepthDraw = TryPrepareOptionalHdrpAuxiliaryPass(ctx, depthDef.Pass.LightMode, enableProperty: null, requireFlagIfPresent: false, "HdrpDepthPass");
+            }
+        }
+    }
+
+    private static ShaderPreviewDraw? TryPrepareOptionalHdrpAuxiliaryPass(
+        ShaderPreparationContext ctx,
+        string lightMode,
+        string? enableProperty,
+        bool requireFlagIfPresent,
+        string diagnosticPrefix)
+    {
+        if (requireFlagIfPresent
+            && enableProperty != null
+            && ctx.Values.TryGetValue(enableProperty, out var flag)
+            && flag.X < 0.5f)
+        {
+            return null;
+        }
+
+        var passDef = ctx.Passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasGraphicsProgram
+            && ShaderPassFilter.IsMode(p.Pass, lightMode)
+            && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, p.Pass.Name)
+            && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, p.Pass.LightMode));
+        if (passDef.Pass == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var pass = ShaderPassFilter.WithReaderLock(passDef.Reader, () => HdrpRenderPipelineProvider.PreparePass(
+                passDef.Reader, passDef.Sub, passDef.Pass, ctx.EnabledKeywords, ctx.Values, ctx.EffectivePassPredicate,
+                ctx.SceneOptions?.HdrpSettings, ctx.SceneOptions, ctx.RenderQueue));
+            var draw = new ShaderPreviewDraw(pass, ctx.Lights[0]);
+            ResourceAndBindingValidationStage.PrepareInputs(ctx, draw, output: null);
+            ctx.Diagnostics.RecordDiagnostic(
+                $"{diagnosticPrefix}Prepared",
+                "AuxiliaryPasses",
+                $"Prepared HDRP {lightMode} pass '{passDef.Pass.DisplayName}'.",
+                ShaderPreparationDiagnosticSeverity.Info,
+                passDef.Pass.DisplayName);
+            return draw;
+        }
+        catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+        {
+            ctx.Diagnostics.RecordDiagnostic(
+                $"{diagnosticPrefix}Skipped",
+                "AuxiliaryPasses",
+                $"Skipped optional HDRP {lightMode} pass '{passDef.Pass.DisplayName}': {error.Message}",
+                ShaderPreparationDiagnosticSeverity.Info,
+                passDef.Pass.DisplayName);
+            return null;
+        }
+    }
 
     private static void PrepareHdrpDistortion(ShaderPreparationContext ctx)
     {

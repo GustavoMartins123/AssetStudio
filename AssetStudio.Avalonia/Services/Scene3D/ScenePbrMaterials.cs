@@ -210,7 +210,8 @@ internal static class ScenePbrMaterials
         isDoubleSided = resolvedDoubleSided;
 
         bool hasMaskTexture = maskMap != null || maskMapIdx >= 0;
-        bool autoAlphaClip = ResolveFallbackAutoAlphaClip(item, liveOverride, alphaMode, isDoubleSided, textureMeta, sessionTextureOverrides);
+        bool autoAlphaClip = ResolveFallbackAutoAlphaClip(item, liveOverride, alphaMode, isDoubleSided, textureMeta, sessionTextureOverrides)
+            || (alphaMode == 2 && renderStateProps.TryGetValue("_AlphaCutoffEnable", out float transparentCutoff) && transparentCutoff >= 0.5f);
         int renderQueue = ResolveFallbackRenderQueue(renderStateProps, reconstructed, alphaMode, autoAlphaClip);
 
         var baseSampler = ResolveSampler(liveOverride?.BaseColorTextureMode, item.BaseSampler, baseBinding);
@@ -301,6 +302,14 @@ internal static class ScenePbrMaterials
             TryGetLiveFloat(liveOverride, "_SubsurfaceMask"),
             item.SubsurfaceMask != 0f || reconstructed == null ? item.SubsurfaceMask : reconstructed.SubsurfaceScattering,
             0f);
+        float emissiveExposureWeight = ResolveFiniteFloat(
+            TryGetLiveFloat(liveOverride, "_EmissiveExposureWeight") ?? liveSurface?.EmissiveExposureWeight,
+            item.EmissiveExposureWeight != 1f
+                ? item.EmissiveExposureWeight
+                : item.HdrpLit?.EmissiveExposureWeight
+                  ?? reconstructed?.EmissiveExposureWeight
+                  ?? 1f,
+            1f);
 
         return new FallbackPbrMaterialData(
             BaseColorLinear: baseColorLinear,
@@ -381,6 +390,7 @@ internal static class ScenePbrMaterials
             Ior = ior,
             SubsurfaceMask = subsurfaceMask,
             SubsurfaceColorLinear = subsurfaceColorLinear,
+            EmissiveExposureWeight = Math.Clamp(emissiveExposureWeight, 0f, 1f),
             InstanceOverrides = item.InstanceOverrides ?? reconstructed?.InstanceOverrides,
             CullMode = resolvedCull,
             ZWrite = resolvedZWrite,
@@ -644,7 +654,44 @@ internal static class ScenePbrMaterials
             && shaderName.Contains("/Particles/", StringComparison.OrdinalIgnoreCase)
             && (shaderName.StartsWith("Universal Render Pipeline/", StringComparison.OrdinalIgnoreCase)
                 || shaderName.StartsWith("Lightweight Render Pipeline/", StringComparison.OrdinalIgnoreCase));
-        if (!explicitOpaqueOrCutoutMode && !props.ContainsKey("_Mode") && props.TryGetValue("_Surface", out float urpSurface))
+        if (!explicitOpaqueOrCutoutMode && !props.ContainsKey("_Mode") && props.TryGetValue("_SurfaceType", out float hdrpSurface))
+        {
+            bool hdrpAlphaClip = props.TryGetValue("_AlphaCutoffEnable", out float rawHdrpClip) && rawHdrpClip >= 0.5f;
+            if (hdrpSurface >= 0.5f)
+            {
+                alphaMode = 2;
+                int hdrpBlend = props.TryGetValue("_BlendMode", out float rawHdrpBlend) ? (int)MathF.Round(rawHdrpBlend) : 0;
+                bool preserveSpecular = props.TryGetValue("_EnableBlendModePreserveSpecularLighting", out float rawHdrpPreserve) && rawHdrpPreserve >= 0.5f;
+                switch (hdrpBlend)
+                {
+                    case 1:
+                        srcBlend ??= ShaderPreviewBlend.SrcAlpha;
+                        dstBlend ??= ShaderPreviewBlend.One;
+                        isAdditive = blendOp is null or ShaderPreviewBlendOp.Add;
+                        break;
+                    case 4:
+                        srcBlend ??= ShaderPreviewBlend.One;
+                        dstBlend ??= ShaderPreviewBlend.OneMinusSrcAlpha;
+                        isPremultiplied = true;
+                        break;
+                    default:
+                        srcBlend ??= preserveSpecular ? ShaderPreviewBlend.One : ShaderPreviewBlend.SrcAlpha;
+                        dstBlend ??= ShaderPreviewBlend.OneMinusSrcAlpha;
+                        isPremultiplied = preserveSpecular;
+                        break;
+                }
+                zWrite ??= false;
+            }
+            else if (hdrpAlphaClip)
+            {
+                alphaMode = 1;
+                srcBlend = ShaderPreviewBlend.One;
+                dstBlend = ShaderPreviewBlend.Zero;
+                zWrite = true;
+                explicitOpaqueOrCutoutMode = true;
+            }
+        }
+        else if (!explicitOpaqueOrCutoutMode && !props.ContainsKey("_Mode") && props.TryGetValue("_Surface", out float urpSurface))
         {
             if (urpSurface >= 0.5f)
             {

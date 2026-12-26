@@ -359,6 +359,10 @@ internal sealed record ShaderPreviewScene(
     internal ShaderPreviewDraw? HdrpDepthDraw { get; init; }
     internal ShaderPreviewDraw? HdrpDecalBufferDepthDraw { get; init; }
     internal ShaderPreviewDraw? HdrpDecalEmissiveDraw { get; init; }
+    internal ShaderPreviewDraw? HdrpTransparentBackfaceDraw { get; init; }
+    internal ShaderPreviewDraw? HdrpTransparentDepthPrepassDraw { get; init; }
+    internal ShaderPreviewDraw? HdrpTransparentDepthPostpassDraw { get; init; }
+    internal ShaderPreviewDraw? HdrpMotionVectorsDraw { get; init; }
     internal ShaderPreviewDraw? UrpDepthNormalsDraw { get; init; }
     internal LegacyShaderPreviewPass? UrpDepthNormalsPass => UrpDepthNormalsDraw?.Pass;
     internal ShaderPreviewDraw? UrpDecalEmissiveDraw { get; init; }

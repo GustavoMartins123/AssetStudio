@@ -146,6 +146,10 @@ internal sealed class ShaderPreparationContext
     internal ShaderPreviewDraw? HdrpDepthDraw { get; set; }
     internal ShaderPreviewDraw? HdrpDecalBufferDepthDraw { get; set; }
     internal ShaderPreviewDraw? HdrpDecalEmissiveDraw { get; set; }
+    internal ShaderPreviewDraw? HdrpTransparentBackfaceDraw { get; set; }
+    internal ShaderPreviewDraw? HdrpTransparentDepthPrepassDraw { get; set; }
+    internal ShaderPreviewDraw? HdrpTransparentDepthPostpassDraw { get; set; }
+    internal ShaderPreviewDraw? HdrpMotionVectorsDraw { get; set; }
     internal ShaderPreviewDraw? UrpDepthNormalsDraw { get; set; }
     internal ShaderPreviewDraw? UrpDecalEmissiveDraw { get; set; }
     internal bool IsHdrpDistortionOnly { get; set; }

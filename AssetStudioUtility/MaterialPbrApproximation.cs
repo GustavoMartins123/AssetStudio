@@ -43,6 +43,8 @@ namespace AssetStudio
         HdrpFabric,
         HdrpEye,
         HdrpStackLit,
+        HdrpTerrainLit,
+        HdrpAxF,
         HdrpOther,
         ShaderGraph,
         CustomPbr,
@@ -123,6 +125,7 @@ namespace AssetStudio
         public float NormalScale { get; init; } = 1f;
         public float OcclusionStrength { get; init; } = 1f;
         public SysVec3 EmissionColor { get; init; } = SysVec3.Zero;
+        public float EmissiveExposureWeight { get; init; } = 1f;
         public float AlphaCutoff { get; init; } = 0.5f;
         public float ClearCoat { get; init; }
         public float ClearCoatRoughness { get; init; } = 0.15f;
@@ -574,8 +577,16 @@ namespace AssetStudio
                     return (ShaderPreviewSubFamily.HdrpHair, "HDRP Hair");
                 if (name.Contains("/Fabric", StringComparison.OrdinalIgnoreCase))
                     return (ShaderPreviewSubFamily.HdrpFabric, "HDRP Fabric");
-                if (name.Contains("/Eye", StringComparison.OrdinalIgnoreCase))
+                if (name.EndsWith("/Eye", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("/Eye/", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, "HDRP/Eye", StringComparison.OrdinalIgnoreCase))
                     return (ShaderPreviewSubFamily.HdrpEye, "HDRP Eye");
+                if (name.Contains("TerrainLit", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("/Terrain/", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpTerrainLit, "HDRP Terrain Lit");
+                if (name.EndsWith("/AxF", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("/AxF/", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpAxF, "HDRP AxF");
                 if (name.EndsWith("/Lit", StringComparison.OrdinalIgnoreCase))
                     return (ShaderPreviewSubFamily.HdrpLit, "HDRP Lit");
                 return (ShaderPreviewSubFamily.HdrpOther, "HDRP");
@@ -669,6 +680,8 @@ namespace AssetStudio
             ShaderPreviewSubFamily.HdrpFabric or
             ShaderPreviewSubFamily.HdrpEye or
             ShaderPreviewSubFamily.HdrpStackLit or
+            ShaderPreviewSubFamily.HdrpTerrainLit or
+            ShaderPreviewSubFamily.HdrpAxF or
             ShaderPreviewSubFamily.HdrpOther;
 
         public static MaterialPbrSurface Resolve(
@@ -700,6 +713,8 @@ namespace AssetStudio
 
             var colors = CollectEffectiveColors(material);
             var floats = CollectEffectiveFloatsAndInts(material);
+            var ints = CollectEffectiveInts(material);
+            uint? effectiveDiffusionProfileHash = ResolveEffectiveDiffusionProfileHash(material);
             var texEnvs = CollectEffectiveTexEnvs(material);
             var keywords = CollectEffectiveKeywords(material);
             var tags = CollectEffectiveTags(material);
@@ -739,7 +754,9 @@ namespace AssetStudio
                 mainTextureProperty: shaderMeta?.DeclaredMainTextureProperty ?? GetDeclaredMainTexture(shader),
                 shaderMetadata: shaderMeta,
                 composite: composite,
-                reconstructed: reconstructed);
+                reconstructed: reconstructed,
+                ints: ints,
+                effectiveDiffusionProfileHash: effectiveDiffusionProfileHash);
         }
 
         /// <summary>
@@ -935,7 +952,9 @@ namespace AssetStudio
             string? mainTextureProperty = null,
             ShaderPropertyMetadata? shaderMetadata = null,
             ShaderCompositeClassification? composite = null,
-            ReconstructedMaterial? reconstructed = null)
+            ReconstructedMaterial? reconstructed = null,
+            Dictionary<string, int>? ints = null,
+            uint? effectiveDiffusionProfileHash = null)
         {
             var (subFamily, subLabel) = ClassifySubFamily(shaderName, materialName);
             var shaderFamily = ShaderConversionClassifier.DescribeShaderFamily(shaderName);
@@ -964,6 +983,7 @@ namespace AssetStudio
 
             bool isHdrp = IsHdrpSubFamily(subFamily);
             bool isUrp = IsUrpSubFamily(subFamily);
+            bool isHdrpShaderGraph = false;
             if (subFamily == ShaderPreviewSubFamily.ShaderGraph)
             {
                 string? graphPipeline = null;
@@ -994,6 +1014,7 @@ namespace AssetStudio
                     subLabel = "Shader Graph (HDRP)";
                     shaderFamily = "Shader Graph (HDRP)";
                     isHdrp = true;
+                    isHdrpShaderGraph = true;
                 }
                 else if (graphPipeline == "URP")
                 {
@@ -1389,32 +1410,45 @@ namespace AssetStudio
                 }
             }
 
-            // Resolve Emission (supports HDR > 1)
+            // Resolve Emission (supports unbounded HDR intensities)
             MaterialPbrTextureSlot? emissionSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, EmissionTexSlots, MaskMapPackingKind.None, consumedSlotNames, shaderMetadata, rejectNormalMapAssets: true);
             if (emissionSlot == null && shaderMetadata != null)
             {
                 emissionSlot = FindFirstAssignedSlotBySemanticRole(texEnvs, resolvedTextures, shaderMetadata, ShaderTextureSemanticRole.Emission, MaskMapPackingKind.None, consumedSlotNames, rejectNormalMapAssets: true);
             }
             SysVec3 emissionColor = SysVec3.Zero;
+            float emissiveExposureWeight = TryGetFirstFloat(floats, out var rawExpWeight, "_EmissiveExposureWeight")
+                ? Clamp01(rawExpWeight)
+                : 1f;
             bool hasEmissionKeyword = keywords.Contains("_EMISSION") || keywords.Contains("_EMISSIVE_COLOR_MAP");
-            if (TryGetFirstColor(colors, new[] { "_EmissiveColor", "_EmissionColor", "_EmissiveColorLDR", "_GlowColor" }, out var rawEmission, out var emPropName))
+            bool hasUseEmissiveIntensity = floats.TryGetValue("_UseEmissiveIntensity", out var useEmissiveIntensityVal);
+            bool useEmissiveIntensity = hasUseEmissiveIntensity && useEmissiveIntensityVal >= 0.5f;
+            string[] emissionColorOrder = isHdrp && hasUseEmissiveIntensity
+                ? (useEmissiveIntensity
+                    ? new[] { "_EmissiveColorLDR", "_EmissiveColor", "_EmissionColor", "_GlowColor" }
+                    : new[] { "_EmissiveColor", "_EmissionColor", "_EmissiveColorLDR", "_GlowColor" })
+                : new[] { "_EmissiveColor", "_EmissionColor", "_EmissiveColorLDR", "_GlowColor" };
+            if (TryGetFirstColor(colors, emissionColorOrder, out var rawEmission, out var emPropName))
             {
-                var candidate = new SysVec3(
-                    Math.Max(0f, Sanitize(rawEmission.R, 0f)),
-                    Math.Max(0f, Sanitize(rawEmission.G, 0f)),
-                    Math.Max(0f, Sanitize(rawEmission.B, 0f)));
+                bool isSrgbLdrEmission = string.Equals(emPropName, "_EmissiveColorLDR", StringComparison.OrdinalIgnoreCase);
+                float rawR = Math.Max(0f, Sanitize(rawEmission.R, 0f));
+                float rawG = Math.Max(0f, Sanitize(rawEmission.G, 0f));
+                float rawB = Math.Max(0f, Sanitize(rawEmission.B, 0f));
+                var candidate = isSrgbLdrEmission
+                    ? new SysVec3(SrgbToLinearChannel(rawR), SrgbToLinearChannel(rawG), SrgbToLinearChannel(rawB))
+                    : new SysVec3(rawR, rawG, rawB);
 
                 if (isHdrp
-                    && string.Equals(emPropName, "_EmissiveColorLDR", StringComparison.OrdinalIgnoreCase)
+                    && isSrgbLdrEmission
+                    && (!hasUseEmissiveIntensity || useEmissiveIntensity)
                     && TryGetFirstFloat(floats, out var hdrpIntensity, "_EmissiveIntensity")
                     && hdrpIntensity > 0f)
                 {
-                    float scaled = Math.Clamp(Sanitize(hdrpIntensity, 1f), 0f, 10f);
-                    candidate *= scaled;
+                    candidate *= MathF.Max(0f, Sanitize(hdrpIntensity, 1f));
                 }
                 else if (TryGetFirstFloat(floats, out var emIntensity, "_EmissionIntensity", "_EmissionStrength") && emIntensity > 0f)
                 {
-                    candidate *= Math.Clamp(Sanitize(emIntensity, 1f), 0f, 10f);
+                    candidate *= MathF.Max(0f, Sanitize(emIntensity, 1f));
                 }
 
                 if (candidate.LengthSquared() > 1e-6f)
@@ -1534,7 +1568,9 @@ namespace AssetStudio
                 preserved.Add("doubleSided");
             }
 
-            var hdrpLit = ResolveHdrpLit(subFamily, colors, floats, texEnvs, resolvedTextures, keywords, consumedSlotNames);
+            var hdrpLit = ResolveHdrpLit(
+                subFamily, colors, floats, texEnvs, resolvedTextures, keywords, consumedSlotNames,
+                ints, isHdrpShaderGraph, effectiveDiffusionProfileHash);
 
             // Record unmapped assigned texture slots
             foreach (var kv in texEnvs)
@@ -1615,6 +1651,7 @@ namespace AssetStudio
                 NormalScale = normalScale,
                 OcclusionStrength = occlusionStrength,
                 EmissionColor = emissionColor,
+                EmissiveExposureWeight = emissiveExposureWeight,
                 AlphaCutoff = alphaCutoff,
                 ClearCoat = clearCoat,
                 HdrpLit = hdrpLit,
@@ -1733,6 +1770,14 @@ namespace AssetStudio
                     approximated.Add("HDRP StackLit primary PBR and coat mask approximated with single-lobe GGX + clearcoat.");
                     unsupported.Add("Dual-lobe specular, anisotropy, and iridescence stack");
                     break;
+                case ShaderPreviewSubFamily.HdrpTerrainLit:
+                    approximated.Add("HDRP Terrain Lit surface channels approximated with Cook-Torrance GGX PBR.");
+                    unsupported.Add("Multi-layer terrain splatting");
+                    break;
+                case ShaderPreviewSubFamily.HdrpAxF:
+                    approximated.Add("HDRP AxF measured SVBRDF primary channels approximated with Cook-Torrance GGX + clearcoat.");
+                    unsupported.Add("Full BTF / car-paint flake BRDF");
+                    break;
                 case ShaderPreviewSubFamily.HdrpOther:
                     approximated.Add("HDRP shader approximated with Cook-Torrance GGX PBR.");
                     break;
@@ -1774,11 +1819,15 @@ namespace AssetStudio
                 approximated.Add("Smoothness source set to Albedo Alpha; preview uses scalar/mask smoothness.");
             }
 
+            bool handlesHdrpLitSurface = subFamily is ShaderPreviewSubFamily.HdrpLit
+                or ShaderPreviewSubFamily.HdrpLitTessellation
+                or ShaderPreviewSubFamily.HdrpLayeredLit;
+
             if (floats.ContainsKey("_DiffusionProfileHash")
                 || texEnvs.ContainsKey("_SubsurfaceMaskMap")
                 || keywords.Contains("_MATERIAL_FEATURE_SUBSURFACE_SCATTERING"))
             {
-                unsupported.Add("Subsurface scattering across separate surfaces");
+                unsupported.Add("Subsurface scattering (HDRP Diffusion Profile)");
             }
 
             if (texEnvs.ContainsKey("_HeightMap")
@@ -1789,7 +1838,9 @@ namespace AssetStudio
                 unsupported.Add("Parallax / height-map displacement");
             }
 
-            if (texEnvs.ContainsKey("_DetailAlbedoMap") || texEnvs.ContainsKey("_DetailNormalMap") || texEnvs.ContainsKey("_DetailMap"))
+            if (texEnvs.ContainsKey("_DetailAlbedoMap")
+                || texEnvs.ContainsKey("_DetailNormalMap")
+                || (!handlesHdrpLitSurface && texEnvs.ContainsKey("_DetailMap")))
             {
                 unsupported.Add("Secondary detail map blending");
             }
@@ -2432,6 +2483,70 @@ namespace AssetStudio
             return result;
         }
 
+        private static uint? ResolveEffectiveDiffusionProfileHash(Material mat)
+        {
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
+            Material? current = mat;
+            while (current != null && visited.Add(current))
+            {
+                var ints = current.m_SavedProperties?.m_Ints;
+                if (ints != null)
+                {
+                    foreach (var kv in ints)
+                    {
+                        if (string.Equals(kv.Key, "_DiffusionProfileHash", StringComparison.OrdinalIgnoreCase) && kv.Value != 0)
+                        {
+                            return unchecked((uint)kv.Value);
+                        }
+                    }
+                }
+                var floats = current.m_SavedProperties?.m_Floats;
+                if (floats != null)
+                {
+                    foreach (var kv in floats)
+                    {
+                        if (string.Equals(kv.Key, "_DiffusionProfileHash", StringComparison.OrdinalIgnoreCase) && float.IsFinite(kv.Value))
+                        {
+                            return BitConverter.SingleToUInt32Bits(kv.Value);
+                        }
+                    }
+                }
+                if (TryGetPPtrSafe(current.m_Parent, out var parent))
+                {
+                    current = parent;
+                }
+                else break;
+            }
+            return null;
+        }
+
+        private static Dictionary<string, int> CollectEffectiveInts(Material mat)
+        {
+            var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
+            Material? current = mat;
+            while (current != null && visited.Add(current))
+            {
+                var ints = current.m_SavedProperties?.m_Ints;
+                if (ints != null)
+                {
+                    foreach (var kv in ints)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kv.Key) && !result.ContainsKey(kv.Key))
+                        {
+                            result[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+                if (TryGetPPtrSafe(current.m_Parent, out var parent))
+                {
+                    current = parent;
+                }
+                else break;
+            }
+            return result;
+        }
+
         private static Dictionary<string, float> CollectEffectiveFloatsAndInts(Material mat)
         {
             var result = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
@@ -2704,6 +2819,13 @@ namespace AssetStudio
         }
 
         private static float Sanitize(float value, float fallback) => float.IsFinite(value) ? value : fallback;
+
+        private static float SrgbToLinearChannel(float c)
+        {
+            if (c <= 0f) return 0f;
+            if (c <= 0.04045f) return c / 12.92f;
+            return MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
+        }
 
         private static float Clamp01(float value) => float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
     }

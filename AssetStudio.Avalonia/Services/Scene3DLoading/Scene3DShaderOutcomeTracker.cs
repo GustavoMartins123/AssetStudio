@@ -284,6 +284,58 @@ internal sealed class Scene3DShaderOutcomeTracker
         }
     }
 
+    public void RecordHdrpCustomPasses(IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? customPasses)
+    {
+        if (customPasses == null || customPasses.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < customPasses.Count; i++)
+        {
+            var pass = customPasses[i];
+            if (pass == null)
+            {
+                continue;
+            }
+
+            if (pass.SupportKind is Scene3DRendererFeatureSupportKind.Supported or Scene3DRendererFeatureSupportKind.Disabled)
+            {
+                continue;
+            }
+
+            string key = string.IsNullOrWhiteSpace(pass.AssemblyName)
+                ? $"hdrp:{pass.ClassName}@{pass.InjectionPoint}#{pass.OrderIndex}:{pass.Name}"
+                : $"hdrp:{pass.AssemblyName}:{pass.ClassName}@{pass.InjectionPoint}#{pass.OrderIndex}:{pass.Name}";
+            if (!_recordedRendererFeatures.TryAdd(key, 0))
+            {
+                continue;
+            }
+
+            switch (pass.SupportKind)
+            {
+                case Scene3DRendererFeatureSupportKind.UnavailableCustomLogic:
+                    LogWarningOnce(
+                        key,
+                        "unavailable-custom-pass",
+                        $"HDRP custom pass '{pass.Name}' ({pass.ClassName}, assembly '{pass.AssemblyName}', injection {pass.InjectionPoint}, order {pass.OrderIndex}): {pass.Detail}");
+                    break;
+                case Scene3DRendererFeatureSupportKind.MissingResource:
+                    LogWarningOnce(
+                        key,
+                        "missing-custom-pass-resource",
+                        $"HDRP custom pass '{pass.Name}' ({pass.ClassName}, injection {pass.InjectionPoint}, order {pass.OrderIndex}): {pass.Detail}");
+                    break;
+                case Scene3DRendererFeatureSupportKind.PartiallySupported:
+                    RecordDiagnostic(
+                        key,
+                        "partial-custom-pass",
+                        $"HDRP custom pass '{pass.Name}' ({pass.ClassName}, injection {pass.InjectionPoint}, order {pass.OrderIndex}): {pass.Detail}");
+                    break;
+            }
+        }
+    }
+
     public void RecordDiagnostic(string key, string category, string message)
     {
         string safeKey = key ?? string.Empty;

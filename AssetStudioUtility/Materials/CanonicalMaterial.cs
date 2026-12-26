@@ -178,6 +178,7 @@ namespace AssetStudio
         public float Anisotropy { get; init; }
         public float Transmission { get; init; }
         public float SubsurfaceScattering { get; init; }
+        public float EmissiveExposureWeight { get; init; } = 1f;
 
         public float ClearCoatRoughness { get; init; } = 0.15f;
         public float Ior { get; init; } = 1.5f;
@@ -280,6 +281,7 @@ namespace AssetStudio
                 NormalScale = NormalStrength,
                 OcclusionStrength = AmbientOcclusion,
                 EmissionColor = Emission,
+                EmissiveExposureWeight = EmissiveExposureWeight,
                 AlphaCutoff = AlphaCutoff,
                 ClearCoat = ClearCoat,
                 ClearCoatRoughness = ClearCoatRoughness,

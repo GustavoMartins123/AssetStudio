@@ -140,8 +140,9 @@ internal static class ResourceAndBindingValidationStage
             }
         }
 
-        if (ctx.SceneCameraTextures && !ctx.IsBuiltInPipeline && ctx.PipelineProvider.Kind != RenderPipelineKind.Hdrp)
+        if (ctx.SceneCameraTextures && !ctx.IsBuiltInPipeline)
         {
+            bool isHdrp = ctx.PipelineProvider.Kind == RenderPipelineKind.Hdrp;
             for (int opIndex = 0; opIndex < operations.Count; opIndex++)
             {
                 if (operations[opIndex] is not ShaderPreviewDraw draw)
@@ -154,13 +155,26 @@ internal static class ResourceAndBindingValidationStage
                     for (int t = 0; t < stageTextures.Length; t++)
                     {
                         var binding = stageTextures[t];
-                        if (binding.Dimension != ShaderPreviewTextureDimension.Texture2D || draw.Inputs?.ContainsKey(binding.Name) == true)
+                        if (draw.Inputs?.ContainsKey(binding.Name) == true)
                         {
                             continue;
                         }
 
                         string name = draw.TextureSource(binding.Name);
-                        if (!ctx.Textures.ContainsKey(name)
+                        if (ctx.Textures.ContainsKey(name))
+                        {
+                            continue;
+                        }
+
+                        if (isHdrp)
+                        {
+                            if (binding.Dimension is ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Texture2DArray
+                                && IsHdrpSceneCameraResource(name))
+                            {
+                                cameraTextures.Add(name);
+                            }
+                        }
+                        else if (binding.Dimension == ShaderPreviewTextureDimension.Texture2D
                             && (UrpPipelineRules.IsCameraDepthInput(name) || UrpPipelineRules.IsCameraColorInput(name, ctx.TextureSlots, ctx.Reader)))
                         {
                             cameraTextures.Add(name);
@@ -324,12 +338,12 @@ internal static class ResourceAndBindingValidationStage
         var textures = ctx.Textures;
         var textureSlots = ctx.TextureSlots;
 
-        if (ctx.SceneCameraTextures && pipelineProvider.Kind == RenderPipelineKind.Hdrp && name == UrpPipelineRules.CameraDepthTexture)
+        if (ctx.SceneCameraTextures && pipelineProvider.Kind == RenderPipelineKind.Hdrp && IsHdrpSceneCameraResource(name))
         {
             // TEXTURE2D_X can be a single-slice texture array even in a mono player.
             if (!image && dimension != ShaderPreviewTextureDimension.Texture2DArray)
             {
-                throw new NotSupportedException($"HDRP camera depth cannot bind to a {dimension} texture.");
+                throw new NotSupportedException($"HDRP camera resource '{name}' cannot bind to a {dimension} texture.");
             }
             cameraTextures.Add(name);
             return;
@@ -479,4 +493,7 @@ internal static class ResourceAndBindingValidationStage
 
         textures.Add(name, texture);
     }
+
+    private static bool IsHdrpSceneCameraResource(string name) =>
+        HdrpPipelineRules.IsHdrpCameraResourceInput(name) || name == "_DepthPyramidTexture";
 }
