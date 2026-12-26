@@ -193,7 +193,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         if (canCache)
         {
-            ulong stageMask = _boundSrvStageMask[stageIndex];
+            UInt128 stageMask = _boundSrvStageMask[stageIndex];
             for (int i = 0; i < textures.Length; i++)
             {
                 nint view = views[i];
@@ -204,7 +204,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                     UnbindConflictingWriteOutputsForSrv(resources[i], mips[i]);
                 }
                 _boundSrvs[idx] = view != 0 ? new BoundSrvSlot(view, resources[i], mips[i], kinds[i], sampleCmps[i]) : default;
-                ulong bit = 1UL << (startSlot + i);
+                UInt128 bit = UInt128.One << (startSlot + i);
                 if (view != 0)
                 {
                     stageMask |= bit;
@@ -407,7 +407,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 UnbindConflictingWriteOutputsForSrv(resource, mipLevel);
             }
             _boundSrvs[cacheIndex] = view != 0 ? new BoundSrvSlot(view, resource, mipLevel, kind, supportsSampleCmp) : default;
-            ulong bit = 1UL << slot;
+            UInt128 bit = UInt128.One << slot;
             if (view != 0)
             {
                 _boundSrvStageMask[stageIndex] |= bit;

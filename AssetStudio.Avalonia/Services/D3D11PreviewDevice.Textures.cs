@@ -949,7 +949,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         for (int stage = 0; stage < StageCount; stage++)
         {
-            ulong mask = _boundSrvStageMask[stage];
+            UInt128 mask = _boundSrvStageMask[stage];
             if (mask == 0)
             {
                 continue;
@@ -958,8 +958,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
             int method = GetShaderResourceMethodSlot((ShaderPreviewProgramKind)stage);
             while (mask != 0)
             {
-                int slot = BitOperations.TrailingZeroCount(mask);
-                ulong bit = 1UL << slot;
+                int slot = (int)UInt128.TrailingZeroCount(mask);
+                UInt128 bit = UInt128.One << slot;
                 mask &= ~bit;
                 int idx = stageBase + slot;
                 if (_boundSrvs[idx].View == view)

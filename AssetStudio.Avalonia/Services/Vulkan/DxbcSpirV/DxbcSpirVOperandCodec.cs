@@ -185,6 +185,19 @@ internal sealed class DxbcSpirVOperandCodec(DxbcSpirVTranslationContext ctx)
                 SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, v, _ctx.HsInvocationIdVar);
                 return PlaceScalarUintAtComponent(v, 0u);
             }
+            case DxbcOperandType.InputCoverageMask:
+            {
+                if (_ctx.PsCoverageInVar == 0)
+                {
+                    uint arr = _ctx.GetArrayType(_ctx.TUint, 1u);
+                    _ctx.PsCoverageInVar = DxbcSpirVStageIoEmitter.DeclareBuiltInInput(_ctx, arr, SpirVBuiltIn.SampleMask);
+                }
+                uint ptr = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.GetPointerType(SpirVStorageClass.Input, _ctx.TUint), ptr, _ctx.PsCoverageInVar, _ctx.CInt0);
+                uint v = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, v, ptr);
+                return PlaceScalarUintAtComponent(v, 0u);
+            }
             case DxbcOperandType.InputPrimitiveId:
             {
                 uint primVar = _ctx.StagePrimIdVar != 0 ? _ctx.StagePrimIdVar : _ctx.PsPrimIdVar;
@@ -207,7 +220,7 @@ internal sealed class DxbcSpirVOperandCodec(DxbcSpirVTranslationContext ctx)
                 }
                 uint v = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, v, primVar);
-                return PlaceScalarUintAtComponent(v, 0u);
+                return PlaceScalarUintAtComponent(v, _ctx.Program.Stage == DxbcShaderStage.Pixel ? _ctx.PsPrimIdComp : 0u);
             }
             case DxbcOperandType.InputForkInstanceId:
             case DxbcOperandType.InputJoinInstanceId:
@@ -377,6 +390,11 @@ internal sealed class DxbcSpirVOperandCodec(DxbcSpirVTranslationContext ctx)
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, _ctx.PsDepthVar, s);
             return;
         }
+        if (dst.Type == DxbcOperandType.OutputCoverageMask && _ctx.PsCoverageOutShadowVar != 0)
+        {
+            StoreMaskedVec4(_ctx.PsCoverageOutShadowVar, _ctx.TVec4, valVec4, 0x1);
+            return;
+        }
 
         byte mask = dst.WriteMask == 0 ? (byte)0xF : dst.WriteMask;
         if (dst.Type == DxbcOperandType.Temp)
@@ -446,6 +464,16 @@ internal sealed class DxbcSpirVOperandCodec(DxbcSpirVTranslationContext ctx)
                 if (reg == _ctx.OutViewportReg && _ctx.OutViewportShadowVar != 0)
                 {
                     StoreMaskedVec4(_ctx.OutViewportShadowVar, _ctx.TVec4, valVec4, mask);
+                    return;
+                }
+                if (_ctx.ClipDistOutRegs.TryGetValue(reg, out var clipInfo))
+                {
+                    StoreMaskedVec4(clipInfo.ShadowVarId, _ctx.TVec4, valVec4, mask);
+                    return;
+                }
+                if (_ctx.CullDistOutRegs.TryGetValue(reg, out var cullInfo))
+                {
+                    StoreMaskedVec4(cullInfo.ShadowVarId, _ctx.TVec4, valVec4, mask);
                     return;
                 }
             }
@@ -588,19 +616,19 @@ internal sealed class DxbcSpirVOperandCodec(DxbcSpirVTranslationContext ctx)
                 SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TBool, b, _ctx.PsFrontFacingVar);
                 uint u = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(body, SpirVOp.Select, _ctx.TUint, u, b, _ctx.CUintAllOnes, _ctx.CUint0);
-                return PlaceScalarUintAtComponent(u, 0u);
+                return PlaceScalarUintAtComponent(u, _ctx.PsFrontFacingComp);
             }
             if (reg == _ctx.PsSampleIdReg && _ctx.PsSampleIdVar != 0)
             {
                 uint v = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, v, _ctx.PsSampleIdVar);
-                return PlaceScalarUintAtComponent(v, 0u);
+                return PlaceScalarUintAtComponent(v, _ctx.PsSampleIdComp);
             }
             if (reg == _ctx.PsPrimIdReg && _ctx.PsPrimIdVar != 0)
             {
                 uint v = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, v, _ctx.PsPrimIdVar);
-                return PlaceScalarUintAtComponent(v, 0u);
+                return PlaceScalarUintAtComponent(v, _ctx.PsPrimIdComp);
             }
         }
 

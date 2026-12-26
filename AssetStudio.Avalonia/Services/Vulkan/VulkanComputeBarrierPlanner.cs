@@ -39,6 +39,10 @@ internal readonly record struct VulkanPlannedSemaphoreHandoff(
     uint WaitDstStageMask,
     int SemaphoreId);
 
+internal readonly record struct VulkanPlannedSemaphoreWait(
+    int SemaphoreId,
+    uint WaitDstStageMask);
+
 internal readonly record struct VulkanPlannedQueueBatch(
     int BatchIndex,
     bool IsAsyncComputeQueue,
@@ -48,7 +52,11 @@ internal readonly record struct VulkanPlannedQueueBatch(
     int PassCount,
     int WaitSemaphoreId,
     uint WaitDstStageMask,
-    int SignalSemaphoreId);
+    int SignalSemaphoreId,
+    int WaitSemaphoreStart = 0,
+    int WaitSemaphoreCount = 0,
+    int SignalSemaphoreStart = 0,
+    int SignalSemaphoreCount = 0);
 
 internal sealed class VulkanAsyncComputeSubmissionPlan
 {
@@ -57,6 +65,8 @@ internal sealed class VulkanAsyncComputeSubmissionPlan
     private readonly System.Collections.Generic.List<VulkanPlannedPipelineBarrier> _qfotAcquires = new(16);
     private readonly System.Collections.Generic.List<VulkanPlannedSemaphoreHandoff> _semaphores = new(16);
     private readonly System.Collections.Generic.List<VulkanPlannedQueueBatch> _batches = new(16);
+    private readonly System.Collections.Generic.List<VulkanPlannedSemaphoreWait> _batchWaitSemaphores = new(32);
+    private readonly System.Collections.Generic.List<int> _batchSignalSemaphores = new(32);
 
     internal VulkanComputeQueueTopology Topology { get; private set; }
     internal bool UsesAsyncComputeQueue { get; private set; }
@@ -68,9 +78,23 @@ internal sealed class VulkanAsyncComputeSubmissionPlan
     internal System.Collections.Generic.IReadOnlyList<VulkanPlannedPipelineBarrier> QfotAcquireBarriers => _qfotAcquires;
     internal System.Collections.Generic.IReadOnlyList<VulkanPlannedSemaphoreHandoff> SemaphoreHandoffs => _semaphores;
     internal System.Collections.Generic.IReadOnlyList<VulkanPlannedQueueBatch> QueueBatches => _batches;
+    internal int BatchWaitSemaphoreCount => _batchWaitSemaphores.Count;
+    internal int BatchSignalSemaphoreCount => _batchSignalSemaphores.Count;
 
     internal ReadOnlySpan<VulkanPlannedPipelineBarrier> BarriersSpan =>
         System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_barriers);
+
+    internal ReadOnlySpan<VulkanPlannedSemaphoreWait> GetBatchWaitSemaphores(int batchIndex) =>
+        GetBatchWaitSemaphores(_batches[batchIndex]);
+
+    internal ReadOnlySpan<VulkanPlannedSemaphoreWait> GetBatchWaitSemaphores(scoped in VulkanPlannedQueueBatch batch) =>
+        System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_batchWaitSemaphores).Slice(batch.WaitSemaphoreStart, batch.WaitSemaphoreCount);
+
+    internal ReadOnlySpan<int> GetBatchSignalSemaphores(int batchIndex) =>
+        GetBatchSignalSemaphores(_batches[batchIndex]);
+
+    internal ReadOnlySpan<int> GetBatchSignalSemaphores(scoped in VulkanPlannedQueueBatch batch) =>
+        System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_batchSignalSemaphores).Slice(batch.SignalSemaphoreStart, batch.SignalSemaphoreCount);
 
     internal void Reset(VulkanComputeQueueTopology topology, bool usesAsyncCompute, bool usesQfot, bool fellBackToSingleQueue)
     {
@@ -83,6 +107,8 @@ internal sealed class VulkanAsyncComputeSubmissionPlan
         _qfotAcquires.Clear();
         _semaphores.Clear();
         _batches.Clear();
+        _batchWaitSemaphores.Clear();
+        _batchSignalSemaphores.Clear();
     }
 
     internal void AddBarrier(in VulkanPlannedPipelineBarrier barrier)
@@ -100,6 +126,32 @@ internal sealed class VulkanAsyncComputeSubmissionPlan
 
     internal void AddSemaphoreHandoff(in VulkanPlannedSemaphoreHandoff handoff) => _semaphores.Add(handoff);
     internal void AddQueueBatch(in VulkanPlannedQueueBatch batch) => _batches.Add(batch);
+
+    internal void AppendOrMergeBatchWaitSemaphore(int batchWaitStart, int semaphoreId, uint waitDstStageMask)
+    {
+        for (int i = batchWaitStart; i < _batchWaitSemaphores.Count; i++)
+        {
+            var existing = _batchWaitSemaphores[i];
+            if (existing.SemaphoreId == semaphoreId)
+            {
+                _batchWaitSemaphores[i] = new VulkanPlannedSemaphoreWait(semaphoreId, existing.WaitDstStageMask | waitDstStageMask);
+                return;
+            }
+        }
+        _batchWaitSemaphores.Add(new VulkanPlannedSemaphoreWait(semaphoreId, waitDstStageMask));
+    }
+
+    internal void AppendUniqueBatchSignalSemaphore(int batchSignalStart, int semaphoreId)
+    {
+        for (int i = batchSignalStart; i < _batchSignalSemaphores.Count; i++)
+        {
+            if (_batchSignalSemaphores[i] == semaphoreId)
+            {
+                return;
+            }
+        }
+        _batchSignalSemaphores.Add(semaphoreId);
+    }
 }
 
 internal static unsafe class VulkanComputeBarrierPlanner
@@ -419,6 +471,8 @@ internal static unsafe class VulkanComputeBarrierPlanner
         void FlushBatch()
         {
             if (batchCount <= 0) return;
+            int waitStart = plan.BatchWaitSemaphoreCount;
+            int signalStart = plan.BatchSignalSemaphoreCount;
             int waitSem = -1;
             uint waitStage = 0u;
             int signalSem = -1;
@@ -430,12 +484,20 @@ internal static unsafe class VulkanComputeBarrierPlanner
                     var h = handoffs[s];
                     if (h.WaitPassIndex >= batchStart && h.WaitPassIndex <= batchLast)
                     {
-                        waitSem = h.SemaphoreId;
+                        if (waitSem < 0)
+                        {
+                            waitSem = h.SemaphoreId;
+                        }
                         waitStage |= h.WaitDstStageMask;
+                        plan.AppendOrMergeBatchWaitSemaphore(waitStart, h.SemaphoreId, h.WaitDstStageMask);
                     }
                     if (h.SignalPassIndex >= batchStart && h.SignalPassIndex <= batchLast)
                     {
-                        signalSem = h.SemaphoreId;
+                        if (signalSem < 0)
+                        {
+                            signalSem = h.SemaphoreId;
+                        }
+                        plan.AppendUniqueBatchSignalSemaphore(signalStart, h.SemaphoreId);
                     }
                 }
             }
@@ -449,7 +511,11 @@ internal static unsafe class VulkanComputeBarrierPlanner
                 PassCount: batchCount,
                 WaitSemaphoreId: waitSem,
                 WaitDstStageMask: waitStage,
-                SignalSemaphoreId: signalSem));
+                SignalSemaphoreId: signalSem,
+                WaitSemaphoreStart: waitStart,
+                WaitSemaphoreCount: plan.BatchWaitSemaphoreCount - waitStart,
+                SignalSemaphoreStart: signalStart,
+                SignalSemaphoreCount: plan.BatchSignalSemaphoreCount - signalStart));
             batchStart = -1;
             batchLast = -1;
             batchCount = 0;

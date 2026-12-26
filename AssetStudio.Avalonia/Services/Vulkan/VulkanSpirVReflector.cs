@@ -21,6 +21,46 @@ internal readonly record struct SpirVEntryPoint(uint ExecutionModel, string Name
 
 internal readonly record struct SpirVVertexInput(int Location, string Name, int ComponentCount, VertexComponentKind ComponentKind);
 
+internal readonly record struct SpirVStageIoVariable(
+    int Location,
+    string Name,
+    int ComponentCount,
+    VertexComponentKind ComponentKind,
+    bool IsOutput,
+    uint BuiltIn = uint.MaxValue);
+
+internal readonly record struct SpirVStructMemberLayout(
+    int Index,
+    string Name,
+    uint TypeId,
+    int ByteOffset,
+    int MatrixStride,
+    bool IsRowMajor,
+    bool IsColMajor,
+    int ArrayStride,
+    int MatrixColumns,
+    int MatrixRows,
+    bool IsMatrix,
+    bool IsRuntimeArray);
+
+internal readonly record struct SpirVStructLayout(
+    uint TypeId,
+    string Name,
+    bool IsBlock,
+    bool IsBufferBlock,
+    IReadOnlyList<SpirVStructMemberLayout> Members);
+
+internal readonly record struct SpirVPushConstantInfo(
+    string Name,
+    uint TypeId,
+    SpirVStructLayout? Layout);
+
+internal readonly record struct SpirVLocalWorkgroupSize(
+    uint X,
+    uint Y,
+    uint Z,
+    bool UsesSpecializationOrId);
+
 internal readonly record struct SpirVDescriptorBinding(
     int Set,
     int Binding,
@@ -28,14 +68,28 @@ internal readonly record struct SpirVDescriptorBinding(
     int DescriptorCount,
     ShaderPreviewTextureDimension TextureDimension,
     string Name,
-    bool IsRuntimeArray = false);
+    bool IsRuntimeArray = false)
+{
+    public uint ImageDim { get; init; } = SpirVDim.Dim2D;
+    public uint ImageDepth { get; init; } = 0u;
+    public bool IsArrayed { get; init; } = false;
+    public bool IsMultisampled { get; init; } = false;
+    public uint ImageFormat { get; init; } = SpirVImageFormat.Unknown;
+}
 
 internal sealed record SpirVReflection(
     IReadOnlyList<SpirVEntryPoint> EntryPoints,
     IReadOnlyList<SpirVVertexInput> VertexInputs,
     IReadOnlyList<SpirVDescriptorBinding> DescriptorBindings,
     int OutputVertices,
-    IReadOnlyList<PreviewSpecializationConstantMetadata> SpecializationConstants);
+    IReadOnlyList<PreviewSpecializationConstantMetadata> SpecializationConstants)
+{
+    public IReadOnlyList<SpirVStageIoVariable> StageInputs { get; init; } = Array.Empty<SpirVStageIoVariable>();
+    public IReadOnlyList<SpirVStageIoVariable> StageOutputs { get; init; } = Array.Empty<SpirVStageIoVariable>();
+    public IReadOnlyList<SpirVStructLayout> StructLayouts { get; init; } = Array.Empty<SpirVStructLayout>();
+    public IReadOnlyList<SpirVPushConstantInfo> PushConstants { get; init; } = Array.Empty<SpirVPushConstantInfo>();
+    public SpirVLocalWorkgroupSize? LocalWorkgroupSize { get; init; }
+}
 
 /// <summary>Validates native SPIR-V against the selected device without owning a shader module.</summary>
 internal sealed unsafe class VulkanSpirVReflector(
@@ -45,7 +99,7 @@ internal sealed unsafe class VulkanSpirVReflector(
     PreviewDeviceCapabilities capabilities,
     IShaderArtifactShareHub? artifactHub = null)
 {
-    internal const string ReflectorVersion = "spirv-reflect-v1";
+    internal const string ReflectorVersion = "spirv-reflect-v2";
     private const string ReflectionCacheSlot = "spirv.reflection";
 
     private readonly IShaderArtifactShareHub _artifactHub = artifactHub ?? ShaderArtifactShareHub.Default;
@@ -98,7 +152,14 @@ internal sealed unsafe class VulkanSpirVReflector(
             reflection.VertexInputs.ToImmutableArray(),
             reflection.DescriptorBindings.ToImmutableArray(),
             reflection.OutputVertices,
-            reflection.SpecializationConstants.ToImmutableArray());
+            reflection.SpecializationConstants.ToImmutableArray())
+        {
+            StageInputs = reflection.StageInputs.ToImmutableArray(),
+            StageOutputs = reflection.StageOutputs.ToImmutableArray(),
+            StructLayouts = reflection.StructLayouts.ToImmutableArray(),
+            PushConstants = reflection.PushConstants.ToImmutableArray(),
+            LocalWorkgroupSize = reflection.LocalWorkgroupSize
+        };
 
     private SpirVReflection ReflectSpirVUncached(byte[] spirvBytes, ShaderPreviewProgramKind programKind, int runtimeTextureCount)
     {
@@ -118,18 +179,27 @@ internal sealed unsafe class VulkanSpirVReflector(
 
         var entryPoints = new List<SpirVEntryPoint>();
         var names = new Dictionary<uint, string>();
+        var memberNames = new Dictionary<(uint StructId, uint MemberIdx), string>();
         var locations = new Dictionary<uint, uint>();
         var bindings = new Dictionary<uint, uint>();
         var descriptorSets = new Dictionary<uint, uint>();
         var specIds = new Dictionary<uint, uint>();
-        var builtIns = new HashSet<uint>();
+        var builtIns = new Dictionary<uint, uint>();
+        var blockTypes = new HashSet<uint>();
         var bufferBlockTypes = new HashSet<uint>();
+        var arrayStrides = new Dictionary<uint, uint>();
+        var memberOffsets = new Dictionary<(uint StructId, uint MemberIdx), uint>();
+        var memberMatrixStrides = new Dictionary<(uint StructId, uint MemberIdx), uint>();
+        var memberRowMajor = new HashSet<(uint StructId, uint MemberIdx)>();
+        var memberColMajor = new HashSet<(uint StructId, uint MemberIdx)>();
 
         var boolTypes = new HashSet<uint>();
         var intTypes = new Dictionary<uint, (uint Width, uint Signedness)>();
         var floatTypes = new Dictionary<uint, uint>();
         var vectorTypes = new Dictionary<uint, (uint ComponentType, uint Count)>();
-        var imageTypes = new Dictionary<uint, (uint Dim, uint Arrayed, uint Sampled)>();
+        var matrixTypes = new Dictionary<uint, (uint ColumnType, uint ColumnCount)>();
+        var structTypes = new Dictionary<uint, uint[]>();
+        var imageTypes = new Dictionary<uint, (uint SampledType, uint Dim, uint Depth, uint Arrayed, uint Ms, uint Sampled, uint Format)>();
         var samplerTypes = new HashSet<uint>();
         var sampledImageTypes = new Dictionary<uint, uint>();
         var runtimeArrays = new Dictionary<uint, uint>();
@@ -139,6 +209,8 @@ internal sealed unsafe class VulkanSpirVReflector(
         var specConstDecls = new List<(uint ResultId, uint TypeId, ulong DefaultBits, bool IsBoolConst)>();
         var variables = new List<(uint ResultType, uint ResultId, uint StorageClass)>();
         int outputVertices = 0;
+        SpirVLocalWorkgroupSize? localWorkgroupSize = null;
+        (uint XId, uint YId, uint ZId)? localSizeIds = null;
 
         int pos = SpirVConstants.HeaderWordCount;
         while (pos < words.Length)
@@ -159,6 +231,11 @@ internal sealed unsafe class VulkanSpirVReflector(
                     names[target] = ReadSpirVString(words.Slice(pos + 2, wordCount - 2));
                     break;
                 }
+                case SpirVOp.MemberName when wordCount >= 4:
+                {
+                    memberNames[(words[pos + 1], words[pos + 2])] = ReadSpirVString(words.Slice(pos + 3, wordCount - 3));
+                    break;
+                }
                 case SpirVOp.EntryPoint when wordCount >= 4:
                 {
                     uint execModel = words[pos + 1];
@@ -172,6 +249,18 @@ internal sealed unsafe class VulkanSpirVReflector(
                     if (mode == SpirVExecutionMode.OutputVertices)
                     {
                         outputVertices = (int)words[pos + 3];
+                    }
+                    else if (mode == SpirVExecutionMode.LocalSize && wordCount >= 6)
+                    {
+                        localWorkgroupSize = new SpirVLocalWorkgroupSize(words[pos + 3], words[pos + 4], words[pos + 5], false);
+                    }
+                    break;
+                }
+                case SpirVOp.ExecutionModeId when wordCount >= 6:
+                {
+                    if (words[pos + 2] == SpirVExecutionMode.LocalSizeId)
+                    {
+                        localSizeIds = (words[pos + 3], words[pos + 4], words[pos + 5]);
                     }
                     break;
                 }
@@ -195,9 +284,27 @@ internal sealed unsafe class VulkanSpirVReflector(
                     vectorTypes[words[pos + 1]] = (words[pos + 2], words[pos + 3]);
                     break;
                 }
+                case SpirVOp.TypeMatrix when wordCount >= 4:
+                {
+                    matrixTypes[words[pos + 1]] = (words[pos + 2], words[pos + 3]);
+                    break;
+                }
+                case SpirVOp.TypeStruct when wordCount >= 2:
+                {
+                    int memberCount = wordCount - 2;
+                    structTypes[words[pos + 1]] = memberCount > 0 ? words.Slice(pos + 2, memberCount).ToArray() : Array.Empty<uint>();
+                    break;
+                }
                 case SpirVOp.TypeImage when wordCount >= 9:
                 {
-                    imageTypes[words[pos + 1]] = (words[pos + 3], words[pos + 5], words[pos + 7]);
+                    imageTypes[words[pos + 1]] = (
+                        words[pos + 2],
+                        words[pos + 3],
+                        words[pos + 4],
+                        words[pos + 5],
+                        words[pos + 6],
+                        words[pos + 7],
+                        words[pos + 8]);
                     break;
                 }
                 case SpirVOp.TypeSampler when wordCount >= 2:
@@ -248,7 +355,10 @@ internal sealed unsafe class VulkanSpirVReflector(
                 }
                 case SpirVOp.Constant when wordCount >= 4:
                 {
-                    uintConstants[words[pos + 2]] = words[pos + 3];
+                    if (intTypes.TryGetValue(words[pos + 1], out var intInfo) && intInfo.Width == 32u)
+                    {
+                        uintConstants[words[pos + 2]] = words[pos + 3];
+                    }
                     break;
                 }
                 case SpirVOp.SpecConstantTrue when wordCount >= 3:
@@ -284,13 +394,21 @@ internal sealed unsafe class VulkanSpirVReflector(
                     {
                         specIds[target] = words[pos + 3];
                     }
+                    else if (decoration == SpirVDecoration.Block)
+                    {
+                        blockTypes.Add(target);
+                    }
                     else if (decoration == SpirVDecoration.BufferBlock)
                     {
                         bufferBlockTypes.Add(target);
                     }
-                    else if (decoration == SpirVDecoration.BuiltIn)
+                    else if (decoration == SpirVDecoration.BuiltIn && wordCount >= 4)
                     {
-                        builtIns.Add(target);
+                        builtIns[target] = words[pos + 3];
+                    }
+                    else if (decoration == SpirVDecoration.ArrayStride && wordCount >= 4)
+                    {
+                        arrayStrides[target] = words[pos + 3];
                     }
                     else if (decoration == SpirVDecoration.Location && wordCount >= 4)
                     {
@@ -306,13 +424,53 @@ internal sealed unsafe class VulkanSpirVReflector(
                     }
                     break;
                 }
+                case SpirVOp.MemberDecorate when wordCount >= 4:
+                {
+                    var key = (words[pos + 1], words[pos + 2]);
+                    uint decoration = words[pos + 3];
+                    if (decoration == SpirVDecoration.Offset && wordCount >= 5)
+                    {
+                        memberOffsets[key] = words[pos + 4];
+                    }
+                    else if (decoration == SpirVDecoration.MatrixStride && wordCount >= 5)
+                    {
+                        memberMatrixStrides[key] = words[pos + 4];
+                    }
+                    else if (decoration == SpirVDecoration.RowMajor)
+                    {
+                        memberRowMajor.Add(key);
+                    }
+                    else if (decoration == SpirVDecoration.ColMajor)
+                    {
+                        memberColMajor.Add(key);
+                    }
+                    break;
+                }
             }
 
             pos += wordCount;
         }
 
+        if (localSizeIds.HasValue && !localWorkgroupSize.HasValue)
+        {
+            var ids = localSizeIds.Value;
+            bool xOk = uintConstants.TryGetValue(ids.XId, out uint lx);
+            bool yOk = uintConstants.TryGetValue(ids.YId, out uint ly);
+            bool zOk = uintConstants.TryGetValue(ids.ZId, out uint lz);
+            localWorkgroupSize = new SpirVLocalWorkgroupSize(
+                xOk ? lx : 0u,
+                yOk ? ly : 0u,
+                zOk ? lz : 0u,
+                UsesSpecializationOrId: !(xOk && yOk && zOk));
+        }
+
         var reflectedInputs = new List<SpirVVertexInput>();
+        var stageInputs = new List<SpirVStageIoVariable>();
+        var stageOutputs = new List<SpirVStageIoVariable>();
         var reflectedBindings = new List<SpirVDescriptorBinding>();
+        var pushConstants = new List<SpirVPushConstantInfo>();
+        var layoutStructIds = new HashSet<uint>(blockTypes);
+        layoutStructIds.UnionWith(bufferBlockTypes);
 
         foreach (var (ptrTypeId, varId, storageClass) in variables)
         {
@@ -324,22 +482,46 @@ internal sealed unsafe class VulkanSpirVReflector(
             uint pointeeType = ptrInfo.PointeeType;
             string name = names.GetValueOrDefault(varId, string.Empty);
 
-            if (programKind == ShaderPreviewProgramKind.Vertex && storageClass == SpirVStorageClass.Input &&
-                !builtIns.Contains(varId) && locations.TryGetValue(varId, out uint loc))
+            if (storageClass is SpirVStorageClass.Input or SpirVStorageClass.Output)
             {
-                int compCount = 4;
-                VertexComponentKind compKind = VertexComponentKind.Float;
-                if (vectorTypes.TryGetValue(pointeeType, out var vec))
+                bool isOutput = storageClass == SpirVStorageClass.Output;
+                bool hasBuiltIn = builtIns.TryGetValue(varId, out uint builtInVal);
+                bool hasLocation = locations.TryGetValue(varId, out uint loc);
+                if (hasLocation || hasBuiltIn)
                 {
-                    compCount = (int)vec.Count;
-                    compKind = ClassifyScalar(vec.ComponentType, floatTypes, intTypes);
+                    var (compCount, compKind) = ClassifyIoType(pointeeType, vectorTypes, matrixTypes, arrayTypes, floatTypes, intTypes);
+                    var ioVar = new SpirVStageIoVariable(
+                        hasLocation ? (int)loc : -1,
+                        name,
+                        compCount,
+                        compKind,
+                        isOutput,
+                        hasBuiltIn ? builtInVal : uint.MaxValue);
+                    if (isOutput)
+                    {
+                        stageOutputs.Add(ioVar);
+                    }
+                    else
+                    {
+                        stageInputs.Add(ioVar);
+                    }
+
+                    if (programKind == ShaderPreviewProgramKind.Vertex && !isOutput && !hasBuiltIn && hasLocation)
+                    {
+                        reflectedInputs.Add(new SpirVVertexInput((int)loc, name, compCount, compKind));
+                    }
                 }
-                else
+                continue;
+            }
+
+            if (storageClass == SpirVStorageClass.PushConstant)
+            {
+                uint pcBaseType = UnwrapArrayElementType(pointeeType, arrayTypes, runtimeArrays);
+                if (structTypes.ContainsKey(pcBaseType))
                 {
-                    compCount = 1;
-                    compKind = ClassifyScalar(pointeeType, floatTypes, intTypes);
+                    layoutStructIds.Add(pcBaseType);
                 }
-                reflectedInputs.Add(new SpirVVertexInput((int)loc, name, compCount, compKind));
+                pushConstants.Add(new SpirVPushConstantInfo(name, pcBaseType, null));
                 continue;
             }
 
@@ -351,9 +533,9 @@ internal sealed unsafe class VulkanSpirVReflector(
             }
             if (!descriptorSets.TryGetValue(varId, out uint rawSet))
                 throw new InvalidDataException($"SPIR-V resource {varId} has no descriptor set.");
-            if (rawSet >= 32u)
+            if (limits.MaxBoundDescriptorSets > 0u && rawSet >= limits.MaxBoundDescriptorSets)
             {
-                throw new InvalidDataException($"SPIR-V variable declares descriptor set {rawSet} exceeding supported maximum 31.");
+                throw new InvalidDataException($"SPIR-V variable declares descriptor set {rawSet} exceeding maxBoundDescriptorSets ({limits.MaxBoundDescriptorSets}).");
             }
             int setNum = (int)rawSet;
 
@@ -364,7 +546,7 @@ internal sealed unsafe class VulkanSpirVReflector(
             {
                 if (!capabilities.SupportsBindlessTextures || storageClass != SpirVStorageClass.UniformConstant ||
                     !(sampledImageTypes.ContainsKey(elementType) ||
-                      imageTypes.TryGetValue(elementType, out var image) && image.Sampled == 1))
+                      imageTypes.TryGetValue(elementType, out var image) && image.Sampled == 1u && image.Dim != SpirVDim.Buffer))
                     throw new NotSupportedException("Runtime arrays require enabled sampled image descriptor indexing.");
                 if (runtimeTextureCount <= 0 || runtimeTextureCount > capabilities.MaxBindlessTextures)
                     throw new InvalidDataException($"RuntimeTextureCount must be between 1 and {capabilities.MaxBindlessTextures}.");
@@ -385,7 +567,7 @@ internal sealed unsafe class VulkanSpirVReflector(
                 }
                 else throw new InvalidDataException("Descriptor array length is unresolved.");
             }
-            if (bindingNum > 65536 - descriptorCount)
+            if ((ulong)bindingNum + (ulong)descriptorCount > 65536UL)
                 throw new InvalidDataException("Descriptor range exceeds the packed binding space.");
 
             if (storageClass == SpirVStorageClass.UniformConstant)
@@ -397,20 +579,44 @@ internal sealed unsafe class VulkanSpirVReflector(
                 }
                 else if (sampledImageTypes.TryGetValue(baseType, out uint imgTypeId))
                 {
-                    var texDim = ResolveImageDimension(imageTypes, imgTypeId);
-                    reflectedBindings.Add(new SpirVDescriptorBinding(setNum, (int)bindingNum, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        descriptorCount, texDim, name, runtime));
+                    imageTypes.TryGetValue(imgTypeId, out var imgInfo);
+                    var texDim = ResolveImageDimension(imgInfo);
+                    uint descType = imgInfo.Dim == SpirVDim.Buffer
+                        ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                        : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    reflectedBindings.Add(new SpirVDescriptorBinding(setNum, (int)bindingNum, descType,
+                        descriptorCount, texDim, name, runtime)
+                    {
+                        ImageDim = imgInfo.Dim,
+                        ImageDepth = imgInfo.Depth,
+                        IsArrayed = imgInfo.Arrayed != 0u,
+                        IsMultisampled = imgInfo.Ms != 0u,
+                        ImageFormat = imgInfo.Format
+                    });
                 }
                 else if (imageTypes.TryGetValue(baseType, out var imgInfo))
                 {
                     var texDim = ResolveImageDimension(imgInfo);
-                    uint descType = imgInfo.Sampled == 2u ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                    uint descType = imgInfo.Dim == SpirVDim.Buffer
+                        ? (imgInfo.Sampled == 2u ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)
+                        : (imgInfo.Sampled == 2u ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
                     reflectedBindings.Add(new SpirVDescriptorBinding(setNum, (int)bindingNum, descType,
-                        descriptorCount, texDim, name, runtime));
+                        descriptorCount, texDim, name, runtime)
+                    {
+                        ImageDim = imgInfo.Dim,
+                        ImageDepth = imgInfo.Depth,
+                        IsArrayed = imgInfo.Arrayed != 0u,
+                        IsMultisampled = imgInfo.Ms != 0u,
+                        ImageFormat = imgInfo.Format
+                    });
                 }
             }
             else if (storageClass == SpirVStorageClass.Uniform)
             {
+                if (structTypes.ContainsKey(baseType))
+                {
+                    layoutStructIds.Add(baseType);
+                }
                 uint descType = bufferBlockTypes.Contains(baseType)
                     ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
                     : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -419,8 +625,73 @@ internal sealed unsafe class VulkanSpirVReflector(
             }
             else if (storageClass == SpirVStorageClass.StorageBuffer)
             {
+                if (structTypes.ContainsKey(baseType))
+                {
+                    layoutStructIds.Add(baseType);
+                }
                 reflectedBindings.Add(new SpirVDescriptorBinding(setNum, (int)bindingNum, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     descriptorCount, ShaderPreviewTextureDimension.Texture2D, name));
+            }
+        }
+
+        var structLayoutsById = new Dictionary<uint, SpirVStructLayout>();
+        var pendingStructs = new Stack<uint>(layoutStructIds);
+        while (pendingStructs.Count > 0)
+        {
+            uint structId = pendingStructs.Pop();
+            if (structLayoutsById.ContainsKey(structId) || !structTypes.TryGetValue(structId, out uint[]? memberTypes))
+            {
+                continue;
+            }
+
+            var reflectedMembers = new SpirVStructMemberLayout[memberTypes.Length];
+            for (int m = 0; m < memberTypes.Length; m++)
+            {
+                uint memberIdx = (uint)m;
+                uint memberType = memberTypes[m];
+                bool isRuntimeArray = runtimeArrays.ContainsKey(memberType);
+                int arrayStride = arrayStrides.TryGetValue(memberType, out uint strideVal) ? (int)strideVal : 0;
+                uint elemType = UnwrapArrayElementType(memberType, arrayTypes, runtimeArrays);
+                bool isMatrix = matrixTypes.TryGetValue(elemType, out var matInfo);
+                int matCols = isMatrix ? (int)matInfo.ColumnCount : 0;
+                int matRows = isMatrix && vectorTypes.TryGetValue(matInfo.ColumnType, out var colVec) ? (int)colVec.Count : 0;
+                if (structTypes.ContainsKey(elemType) && !structLayoutsById.ContainsKey(elemType))
+                {
+                    pendingStructs.Push(elemType);
+                }
+
+                var key = (structId, memberIdx);
+                int byteOffset = memberOffsets.TryGetValue(key, out uint offVal) ? (int)offVal : -1;
+                int matStride = memberMatrixStrides.TryGetValue(key, out uint msVal) ? (int)msVal : 0;
+                reflectedMembers[m] = new SpirVStructMemberLayout(
+                    m,
+                    memberNames.GetValueOrDefault(key, string.Empty),
+                    memberType,
+                    byteOffset,
+                    matStride,
+                    memberRowMajor.Contains(key),
+                    memberColMajor.Contains(key),
+                    arrayStride,
+                    matCols,
+                    matRows,
+                    isMatrix,
+                    isRuntimeArray);
+            }
+
+            structLayoutsById[structId] = new SpirVStructLayout(
+                structId,
+                names.GetValueOrDefault(structId, string.Empty),
+                blockTypes.Contains(structId),
+                bufferBlockTypes.Contains(structId),
+                reflectedMembers);
+        }
+
+        for (int i = 0; i < pushConstants.Count; i++)
+        {
+            var pc = pushConstants[i];
+            if (structLayoutsById.TryGetValue(pc.TypeId, out var pcLayout))
+            {
+                pushConstants[i] = pc with { Layout = pcLayout };
             }
         }
 
@@ -448,6 +719,8 @@ internal sealed unsafe class VulkanSpirVReflector(
         if (images > maxStageImages || samplers > maxStageSamplers || resources > maxStageResources)
             throw new NotSupportedException($"{programKind} shader exceeds per-stage Vulkan descriptor limits.");
         reflectedInputs.Sort(static (a, b) => a.Location.CompareTo(b.Location));
+        stageInputs.Sort(static (a, b) => a.Location.CompareTo(b.Location));
+        stageOutputs.Sort(static (a, b) => a.Location.CompareTo(b.Location));
         var specConstants = VulkanShaderSpecialization.BuildSpecializationMetadata(
             names,
             specIds,
@@ -455,7 +728,61 @@ internal sealed unsafe class VulkanSpirVReflector(
             intTypes,
             floatTypes,
             specConstDecls);
-        return new SpirVReflection(entryPoints, reflectedInputs, reflectedBindings, outputVertices, specConstants);
+        return new SpirVReflection(entryPoints, reflectedInputs, reflectedBindings, outputVertices, specConstants)
+        {
+            StageInputs = stageInputs,
+            StageOutputs = stageOutputs,
+            StructLayouts = new List<SpirVStructLayout>(structLayoutsById.Values),
+            PushConstants = pushConstants,
+            LocalWorkgroupSize = localWorkgroupSize
+        };
+    }
+
+    private static uint UnwrapArrayElementType(
+        uint typeId,
+        Dictionary<uint, (uint ElementType, uint LengthId)> arrayTypes,
+        Dictionary<uint, uint> runtimeArrays)
+    {
+        uint current = typeId;
+        while (true)
+        {
+            if (arrayTypes.TryGetValue(current, out var arr))
+            {
+                current = arr.ElementType;
+            }
+            else if (runtimeArrays.TryGetValue(current, out uint elem))
+            {
+                current = elem;
+            }
+            else
+            {
+                return current;
+            }
+        }
+    }
+
+    private static (int ComponentCount, VertexComponentKind ComponentKind) ClassifyIoType(
+        uint pointeeType,
+        Dictionary<uint, (uint ComponentType, uint Count)> vectorTypes,
+        Dictionary<uint, (uint ColumnType, uint ColumnCount)> matrixTypes,
+        Dictionary<uint, (uint ElementType, uint LengthId)> arrayTypes,
+        Dictionary<uint, uint> floatTypes,
+        Dictionary<uint, (uint Width, uint Signedness)> intTypes)
+    {
+        uint baseType = pointeeType;
+        while (arrayTypes.TryGetValue(baseType, out var arr))
+        {
+            baseType = arr.ElementType;
+        }
+        if (matrixTypes.TryGetValue(baseType, out var mat))
+        {
+            baseType = mat.ColumnType;
+        }
+        if (vectorTypes.TryGetValue(baseType, out var vec))
+        {
+            return ((int)vec.Count, ClassifyScalar(vec.ComponentType, floatTypes, intTypes));
+        }
+        return (1, ClassifyScalar(baseType, floatTypes, intTypes));
     }
 
     private static VertexComponentKind ClassifyScalar(
@@ -472,15 +799,13 @@ internal sealed unsafe class VulkanSpirVReflector(
     }
 
     private static ShaderPreviewTextureDimension ResolveImageDimension(
-        Dictionary<uint, (uint Dim, uint Arrayed, uint Sampled)> imageTypes, uint imgTypeId) =>
-        imageTypes.TryGetValue(imgTypeId, out var info) ? ResolveImageDimension(info) : ShaderPreviewTextureDimension.Texture2D;
-
-    private static ShaderPreviewTextureDimension ResolveImageDimension((uint Dim, uint Arrayed, uint Sampled) info) => info.Dim switch
+        (uint SampledType, uint Dim, uint Depth, uint Arrayed, uint Ms, uint Sampled, uint Format) info) => info.Dim switch
     {
         SpirVDim.Dim3D => ShaderPreviewTextureDimension.Texture3D,
         SpirVDim.Cube when info.Arrayed != 0 => ShaderPreviewTextureDimension.TextureCubeArray,
         SpirVDim.Cube => ShaderPreviewTextureDimension.Cube,
         SpirVDim.Dim2D when info.Arrayed != 0 => ShaderPreviewTextureDimension.Texture2DArray,
+        SpirVDim.Dim1D when info.Arrayed != 0 => ShaderPreviewTextureDimension.Texture2DArray,
         _ => ShaderPreviewTextureDimension.Texture2D
     };
 

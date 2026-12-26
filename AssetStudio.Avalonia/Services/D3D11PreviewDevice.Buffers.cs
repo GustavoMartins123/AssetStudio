@@ -804,6 +804,58 @@ internal sealed unsafe partial class D3D11PreviewDevice
         return CreateView(7, buffer, "create a structured buffer view", &desc);
     }
 
+    internal GpuBufferHandle CreateRawShaderResourceBuffer(ReadOnlySpan<byte> initialData, bool mutable = false)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (initialData.IsEmpty || (initialData.Length & 3) != 0)
+        {
+            throw new InvalidDataException("Raw shader resource buffer requires a non-empty 4-byte-aligned byte length.");
+        }
+        ActiveProfiler?.RecordUpload(initialData.Length);
+        uint usage = mutable ? 2u : 1u;
+        uint cpuAccess = mutable ? 0x10000u : 0u;
+        const uint miscAllowRawViews = 0x20u;
+        uint byteWidth = checked((uint)initialData.Length);
+        var desc = new BufferDesc
+        {
+            ByteWidth = byteWidth,
+            Usage = usage,
+            BindFlags = BindShaderResource,
+            CpuAccess = cpuAccess,
+            StructureStride = 0u,
+            MiscFlags = miscAllowRawViews
+        };
+        nint buffer;
+        fixed (byte* data = initialData)
+        {
+            var initial = new SubresourceData { Data = data };
+            buffer = CreateRawBuffer(desc, &initial);
+        }
+        nint shaderView = 0;
+        int id;
+        try
+        {
+            var srvDesc = new ShaderViewDesc
+            {
+                Format = DxgiR32Typeless,
+                Dimension = 11, // D3D11_SRV_DIMENSION_BUFFEREX
+                MostDetailedMip = 0u,
+                MipLevels = byteWidth >> 2,
+                Reserved0 = 1u // D3D11_BUFFEREX_SRV_FLAG_RAW
+            };
+            shaderView = CreateView(7, buffer, "create a raw buffer shader resource view", &srvDesc);
+            id = _buffers.Add(new BufferResource(buffer, shaderView, initialData.Length, mutable, PreviewBufferKind.StructuredShaderResource, GpuMemoryCategory.StorageBuffers, poolKey: null));
+        }
+        catch
+        {
+            _lifetime.ReleaseTracked(shaderView);
+            _lifetime.ReleaseTracked(buffer);
+            throw;
+        }
+        _lifetime.TrackCategory(GpuMemoryCategory.StorageBuffers, initialData.Length);
+        return new GpuBufferHandle(id);
+    }
+
     private nint CreateRawBuffer(BufferDesc desc, SubresourceData* initialData = null)
     {
         long requestedBytes = desc.ByteWidth;

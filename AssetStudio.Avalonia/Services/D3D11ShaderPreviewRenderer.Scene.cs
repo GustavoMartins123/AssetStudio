@@ -198,7 +198,46 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly Dictionary<(LegacyShaderPreviewPass Pass, ColorTargetFormatsKey ColorTargetFormats, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _forwardAddPipelines = new();
         private readonly Dictionary<(int Length, ShaderContentDigest Digest), GpuBufferHandle> _sharedStaticConstantBuffers = new();
         private GpuBufferHandle _defaultVertexStreamBuffer;
-        private readonly Dictionary<(int Filter, int Wrap, bool Comparison), GpuSamplerHandle> _inlineSamplers = new();
+        private sealed class InlineSamplerCache
+        {
+            private readonly Dictionary<(int Filter, int Wrap, bool Comparison), GpuSamplerHandle> _legacy = new();
+            private readonly Dictionary<(int Filter, int Wrap, bool Comparison, ShaderPreviewDepth ComparisonFunc, bool BorderZero), GpuSamplerHandle> _detailed = new();
+
+            public bool TryGetValue((int Filter, int Wrap, bool Comparison) key, out GpuSamplerHandle value) =>
+                _legacy.TryGetValue(key, out value);
+
+            public void Add((int Filter, int Wrap, bool Comparison) key, GpuSamplerHandle value) =>
+                _legacy.Add(key, value);
+
+            public bool TryGetValue((int Filter, int Wrap, bool Comparison, ShaderPreviewDepth ComparisonFunc, bool BorderZero) key, out GpuSamplerHandle value) =>
+                _detailed.TryGetValue(key, out value);
+
+            public void Add((int Filter, int Wrap, bool Comparison, ShaderPreviewDepth ComparisonFunc, bool BorderZero) key, GpuSamplerHandle value) =>
+                _detailed.Add(key, value);
+
+            public IEnumerable<GpuSamplerHandle> Values
+            {
+                get
+                {
+                    foreach (var sampler in _legacy.Values)
+                    {
+                        yield return sampler;
+                    }
+                    foreach (var sampler in _detailed.Values)
+                    {
+                        yield return sampler;
+                    }
+                }
+            }
+
+            public void Clear()
+            {
+                _legacy.Clear();
+                _detailed.Clear();
+            }
+        }
+
+        private readonly InlineSamplerCache _inlineSamplers = new();
         private readonly Dictionary<string, GpuBufferHandle> _namedStructuredBuffers = new(StringComparer.Ordinal);
         private readonly Dictionary<int, GpuBufferHandle> _defaultStructuredBuffers = new();
         private readonly Dictionary<SharedPerFrameBufferKey, SharedPerFrameBufferEntry> _sharedPerFrameBuffers = new();

@@ -167,6 +167,10 @@ internal sealed class GlTextureResource
     internal uint GlTexture { get; }
     internal Dictionary<int, ulong>? ResidentHandles { get; set; }
     internal bool IsLayerView { get; init; }
+    internal bool? IsImmutableStorage { get; set; }
+    internal bool HasMutableMipClamp { get; set; }
+    internal int MutableBaseMip { get; set; }
+    internal int MutableMaxMip { get; set; }
     internal uint Target { get; }
     internal PreviewTextureDesc Desc { get; }
     internal GlTextureFormatInfo Format { get; }
@@ -174,6 +178,7 @@ internal sealed class GlTextureResource
     internal uint ShadowDepthMirror { get; set; }
     internal long ShadowDepthMirrorBytes { get; set; }
     internal bool ShadowDepthMirrorDirty { get; set; }
+    internal Dictionary<int, uint>? PerMipViews { get; set; }
 }
 
 internal sealed record GlSamplerResource(uint GlSampler, PreviewSamplerDesc Desc)
@@ -275,8 +280,9 @@ internal sealed class GlComputePipelineResource
     }
 
     internal PreviewComputePipelineDesc Desc { get; }
-    internal DxbcProgram ParsedProgram { get; }
+    internal DxbcProgram? ParsedProgram { get; }
     internal ShaderContentDigest ComputeDigest { get; }
+    internal bool IsNativeGlsl => Desc.NativeCompute is { IrFormat: PreviewShaderIrFormat.GlslCore or PreviewShaderIrFormat.GlslEs };
     internal List<GlCompiledComputeVariant> CompiledVariants { get; } = new();
     internal GlCompiledComputeVariant? LastVariant { get; set; }
 }

@@ -12,7 +12,9 @@ internal readonly record struct VulkanDescriptorCounts(
     uint CombinedImageSamplers,
     uint StorageBuffers,
     uint StorageImages,
-    uint DynamicUniformBuffers = 0u);
+    uint DynamicUniformBuffers = 0u,
+    uint UniformTexelBuffers = 0u,
+    uint StorageTexelBuffers = 0u);
 
 /// <summary>Owns persistent, update-after-bind and per-command-slot descriptor pools.</summary>
 internal sealed unsafe class VulkanDescriptorPools : IDisposable
@@ -233,7 +235,7 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
 
     private ulong CreateDescriptorPoolWithFlags(uint flags, uint maxSets, VulkanDescriptorCounts required)
     {
-        VkDescriptorPoolSize* sizes = stackalloc VkDescriptorPoolSize[7];
+        VkDescriptorPoolSize* sizes = stackalloc VkDescriptorPoolSize[9];
         sizes[0] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DescriptorCount = Math.Max(2048u, required.UniformBuffers) };
         sizes[1] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, DescriptorCount = Math.Max(2048u, required.DynamicUniformBuffers) };
         sizes[2] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DescriptorCount = Math.Max(2048u, required.SampledImages) };
@@ -241,13 +243,15 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
         sizes[4] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DescriptorCount = Math.Max(2048u, required.CombinedImageSamplers) };
         sizes[5] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DescriptorCount = Math.Max(1024u, required.StorageBuffers) };
         sizes[6] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DescriptorCount = Math.Max(1024u, required.StorageImages) };
+        sizes[7] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, DescriptorCount = Math.Max(256u, required.UniformTexelBuffers) };
+        sizes[8] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, DescriptorCount = Math.Max(256u, required.StorageTexelBuffers) };
 
         var poolInfo = new VkDescriptorPoolCreateInfo
         {
             SType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             Flags = flags,
             MaxSets = maxSets,
-            PoolSizeCount = 7,
+            PoolSizeCount = 9,
             PPoolSizes = sizes
         };
 

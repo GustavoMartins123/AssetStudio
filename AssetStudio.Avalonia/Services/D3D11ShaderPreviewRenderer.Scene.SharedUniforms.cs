@@ -43,7 +43,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int Columns,
             bool IsMatrix,
             int ArraySize,
-            bool IsCameraOrGrabTexParam);
+            bool IsCameraOrGrabTexParam,
+            bool IsRowMajor = false,
+            int ElementStrideBytes = 0);
 
         private sealed class SharedPerFrameBufferKey : IEquatable<SharedPerFrameBufferKey>
         {
@@ -503,8 +505,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (spec.IsMatrix)
             {
-                int strideBytes = spec.Rows * 16;
-                long lastByte = (long)start + (long)strideBytes * (spec.ArraySize - 1) + (spec.Rows - 1) * 16L + spec.Columns * 4L;
+                bool columnPacked = !spec.IsRowMajor
+                    && spec.ElementStrideBytes > 0
+                    && spec.Rows != spec.Columns
+                    && spec.ElementStrideBytes >= (spec.Columns - 1) * 16 + spec.Rows * 4;
+                int majorDim = columnPacked ? spec.Columns : spec.Rows;
+                int minorDim = columnPacked ? spec.Rows : spec.Columns;
+                int strideBytes = spec.ElementStrideBytes > 0 ? spec.ElementStrideBytes : majorDim * 16;
+                long lastByte = (long)start + (long)strideBytes * (spec.ArraySize - 1) + (majorDim - 1) * 16L + minorDim * 4L;
                 if (lastByte > alignedSize)
                 {
                     end = alignedSize;
@@ -619,7 +627,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     param.Columns,
                     param.IsMatrix,
                     param.ArraySize,
-                    isCamOrGrabTexParam));
+                    isCamOrGrabTexParam,
+                    param.IsRowMajor,
+                    param.ElementStrideBytes));
             }
 
             specs = specList.ToArray();

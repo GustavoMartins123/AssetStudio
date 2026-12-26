@@ -20,7 +20,6 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     private void DispatchCore(uint groupsX, uint groupsY, uint groupsZ, bool asynchronous)
     {
-        WaitForCompute();
         var pipeline = _activeComputePipeline ?? throw new InvalidOperationException("No active compute pipeline for Dispatch.");
         if (groupsX == 0 || groupsY == 0 || groupsZ == 0)
         {
@@ -29,7 +28,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         if (asynchronous)
         {
-            FlushPendingCommands();
+            // Single async lane tracks one in-flight compute submission; submit pending graphics without CPU stall.
+            WaitForCompute();
+            SubmitOffscreenFrame();
         }
 
         var asyncAllocatedSets = asynchronous ? _compute.AllocatedSets : null;
@@ -54,6 +55,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 _descriptors.ScratchStorageTextures,
                 allowPerSetReuse: false,
                 out _);
+
+            if (!asynchronous)
+            {
+                WaitForComputeIfDispatchResourcesInUse();
+            }
 
             for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++) MaterializePendingClear(_descriptors.ScratchSampledTextures[i]);
             for (int i = 0; i < _descriptors.ScratchStorageTextures.Count; i++) MaterializePendingClear(_descriptors.ScratchStorageTextures[i]);
@@ -112,12 +118,22 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 {
                     SType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                     SrcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                    DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
-                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT
+                    DstAccessMask = asynchronous
+                        ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+                        : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                            VK_ACCESS_UNIFORM_READ_BIT
                 };
+                uint dstStages = asynchronous
+                    ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
+                    : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
                 _dev.CmdPipelineBarrier(cmd,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    dstStages,
                     0, 1, &memBarrier, 0, null, 0, null);
             }
 
@@ -140,6 +156,64 @@ internal sealed unsafe partial class VulkanPreviewDevice
         finally
         {
             if (asynchronous) _compute.ReleaseUnsubmittedSets();
+        }
+    }
+
+    private void WaitForComputeIfDispatchResourcesInUse()
+    {
+        ulong pendingCompute = _compute.PendingBufferSequence;
+        if (pendingCompute == 0)
+        {
+            return;
+        }
+        for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++)
+        {
+            if (_descriptors.ScratchSampledTextures[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        for (int i = 0; i < _descriptors.ScratchStorageTextures.Count; i++)
+        {
+            if (_descriptors.ScratchStorageTextures[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        for (int i = 0; i < _descriptors.ScratchComputeBuffers.Count; i++)
+        {
+            if (_descriptors.ScratchComputeBuffers[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        for (int i = 0; i < _descriptors.ScratchAppendBuffers.Count; i++)
+        {
+            if (_descriptors.ScratchAppendBuffers[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        for (int i = 0; i < _descriptors.ScratchIndirectBuffers.Count; i++)
+        {
+            if (_descriptors.ScratchIndirectBuffers[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        for (int i = 0; i < _descriptors.ScratchBuffers.Count; i++)
+        {
+            var (buf, backing) = _descriptors.ScratchBuffers[i];
+            if (buf.IsReadByCompute(backing, pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
         }
     }
 }

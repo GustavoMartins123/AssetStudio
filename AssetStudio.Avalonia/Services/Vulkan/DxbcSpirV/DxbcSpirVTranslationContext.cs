@@ -113,7 +113,11 @@ internal sealed class DxbcSpirVTranslationContext
     internal uint PsFragCoordReg = uint.MaxValue;
     internal uint PsFrontFacingVar;
     internal uint PsFrontFacingReg = uint.MaxValue;
+    internal uint PsFrontFacingComp;
     internal uint PsDepthVar;
+    internal uint PsCoverageInVar;
+    internal uint PsCoverageOutVar;
+    internal uint PsCoverageOutShadowVar;
     internal uint VsVertexIndexVar;
     internal uint VsVertexIndexReg = uint.MaxValue;
     internal uint VsVertexIndexComp;
@@ -126,8 +130,16 @@ internal sealed class DxbcSpirVTranslationContext
     internal uint CsLocalIndexVar;
     internal uint PsSampleIdVar;
     internal uint PsSampleIdReg = uint.MaxValue;
+    internal uint PsSampleIdComp;
     internal uint PsPrimIdVar;
     internal uint PsPrimIdReg = uint.MaxValue;
+    internal uint PsPrimIdComp;
+    internal uint OutClipDistVar;
+    internal uint OutClipDistCount;
+    internal uint OutCullDistVar;
+    internal uint OutCullDistCount;
+    internal Dictionary<uint, (uint ShadowVarId, uint BaseIndex, byte Mask)> ClipDistOutRegs { get; } = new();
+    internal Dictionary<uint, (uint ShadowVarId, uint BaseIndex, byte Mask)> CullDistOutRegs { get; } = new();
 
     // Geometry / Hull / Domain stage I/O
     internal uint InPerVertexArrayVar;

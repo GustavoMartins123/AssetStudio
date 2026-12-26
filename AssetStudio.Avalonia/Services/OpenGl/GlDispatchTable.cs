@@ -287,6 +287,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal const uint GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
     internal const uint GL_COLOR_ATTACHMENT0 = 0x8CE0;
     internal const uint GL_COLOR_ATTACHMENT1 = 0x8CE1;
+    internal const uint GL_MAX_COLOR_ATTACHMENTS = 0x8CDF;
     internal const uint GL_DEPTH_ATTACHMENT = 0x8D00;
     internal const uint GL_DEPTH_STENCIL_ATTACHMENT = 0x821A;
     internal const uint GL_FRAMEBUFFER = 0x8D40;
@@ -389,6 +390,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal readonly delegate* unmanaged<uint, int, uint, int, void*, void> VertexAttribIPointer;
     internal readonly delegate* unmanaged<uint, uint, void> VertexAttribDivisor;
     internal readonly delegate* unmanaged<uint, float*, void> VertexAttrib4fv;
+    internal readonly delegate* unmanaged<uint, int*, void> VertexAttribI4iv;
     internal readonly delegate* unmanaged<uint, uint*, void> VertexAttribI4uiv;
 
     // Textures & Samplers
@@ -409,6 +411,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal readonly delegate* unmanaged<uint, int, int, int, int, int, int, int, uint, int, void*, void> CompressedTexSubImage3D;
     internal readonly delegate* unmanaged<uint, int, uint, int, int, byte, void> TexImage2DMultisample;
     internal readonly delegate* unmanaged<uint, uint, uint, void> TexBuffer;
+    internal readonly delegate* unmanaged<uint, uint, uint, uint, uint, uint, uint, uint, void> TextureView;
     internal readonly delegate* unmanaged<uint, void> GenerateMipmap;
     internal readonly delegate* unmanaged<uint, int, uint, uint, void*, void> GetTexImage;
     internal readonly delegate* unmanaged<uint, uint, int, int, int, int, uint, uint, int, int, int, int, int, int, int, void> CopyImageSubData;
@@ -552,6 +555,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
         VertexAttribIPointer = (delegate* unmanaged<uint, int, uint, int, void*, void>)LoadRequired("glVertexAttribIPointer");
         VertexAttribDivisor = (delegate* unmanaged<uint, uint, void>)LoadRequired("glVertexAttribDivisor");
         VertexAttrib4fv = (delegate* unmanaged<uint, float*, void>)LoadRequired("glVertexAttrib4fv");
+        VertexAttribI4iv = (delegate* unmanaged<uint, int*, void>)LoadRequired("glVertexAttribI4iv");
         VertexAttribI4uiv = (delegate* unmanaged<uint, uint*, void>)LoadRequired("glVertexAttribI4uiv");
 
         GenTextures = (delegate* unmanaged<int, uint*, void>)LoadRequired("glGenTextures");
@@ -571,6 +575,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
         CompressedTexSubImage3D = (delegate* unmanaged<uint, int, int, int, int, int, int, int, uint, int, void*, void>)LoadRequired("glCompressedTexSubImage3D");
         TexImage2DMultisample = (delegate* unmanaged<uint, int, uint, int, int, byte, void>)LoadRequired("glTexImage2DMultisample");
         TexBuffer = (delegate* unmanaged<uint, uint, uint, void>)LoadRequired("glTexBuffer");
+        TextureView = (delegate* unmanaged<uint, uint, uint, uint, uint, uint, uint, uint, void>)LoadOptional("glTextureView");
         GenerateMipmap = (delegate* unmanaged<uint, void>)LoadRequired("glGenerateMipmap");
         GetTexImage = (delegate* unmanaged<uint, int, uint, uint, void*, void>)LoadRequired("glGetTexImage");
         CopyImageSubData = (delegate* unmanaged<uint, uint, int, int, int, int, uint, uint, int, int, int, int, int, int, int, void>)LoadOptional("glCopyImageSubData");

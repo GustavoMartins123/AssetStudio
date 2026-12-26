@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.SpirV;
 
@@ -21,6 +24,102 @@ internal sealed class DxbcSpirVBufferEmitter(
         uint q = ctx.AllocId();
         SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.UDiv, ctx.TUint, q, dividend, ctx.ConstU32(divisor));
         return q;
+    }
+
+    private static readonly ConditionalWeakTable<DxbcProgram, ConcurrentDictionary<(DxbcOperandType Type, int Slot), bool>> ScalarTypedBufferCache = new();
+
+    internal static bool IsScalarIntegerTypedBuffer(
+        DxbcSpirVTranslationContext ctx,
+        DxbcOperandType targetType,
+        int slot,
+        DxbcReturnType returnType)
+    {
+        if (returnType is not (DxbcReturnType.UInt or DxbcReturnType.SInt))
+        {
+            return false;
+        }
+
+        var perProgram = ScalarTypedBufferCache.GetOrCreateValue(ctx.Program);
+        var key = (targetType, slot);
+        return perProgram.GetOrAdd(
+            key,
+            static (k, program) => ComputeIsScalarIntegerTypedBuffer(program, k.Type, k.Slot),
+            ctx.Program);
+    }
+
+    private static bool ComputeIsScalarIntegerTypedBuffer(DxbcProgram program, DxbcOperandType targetType, int slot)
+    {
+        bool isScalar = true;
+        var instructions = program.Instructions;
+        for (int i = 0; i < instructions.Count && isScalar; i++)
+        {
+            var inst = instructions[i];
+            if (inst.Opcode == DxbcOpcode.StoreUavTyped && inst.Operands.Length > 0)
+            {
+                var dst = inst.Operands[0];
+                if (dst.Type == targetType && dst.Indices.Length > 0 && (int)dst.Indices[0].Immediate == slot)
+                {
+                    byte mask = dst.WriteMask == 0 ? (byte)0xF : dst.WriteMask;
+                    if ((mask & 0xE) != 0)
+                    {
+                        isScalar = false;
+                    }
+                }
+                continue;
+            }
+
+            if (inst.Opcode is DxbcOpcode.Ld or DxbcOpcode.LdUavTyped && inst.Operands.Length >= 3)
+            {
+                var src = inst.Operands[2];
+                if (src.Type == targetType && src.Indices.Length > 0 && (int)src.Indices[0].Immediate == slot)
+                {
+                    if (src.SelectionMode == DxbcOperandSelectionMode.Select1)
+                    {
+                        if (src.SwizzleX != 0)
+                        {
+                            isScalar = false;
+                        }
+                    }
+                    else if (src.SelectionMode == DxbcOperandSelectionMode.Swizzle)
+                    {
+                        byte dstMask = inst.Operands[0].WriteMask == 0 ? (byte)0xF : inst.Operands[0].WriteMask;
+                        if (((dstMask & 0x1) != 0 && src.SwizzleX != 0)
+                            || ((dstMask & 0x2) != 0 && src.SwizzleY != 0)
+                            || ((dstMask & 0x4) != 0 && src.SwizzleZ != 0)
+                            || ((dstMask & 0x8) != 0 && src.SwizzleW != 0))
+                        {
+                            isScalar = false;
+                        }
+                    }
+                    else
+                    {
+                        byte mask = src.WriteMask == 0 ? (byte)0xF : src.WriteMask;
+                        if ((mask & 0xE) != 0)
+                        {
+                            isScalar = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        return isScalar;
+    }
+
+    internal static uint LoadSsboScalarSplat(
+        DxbcSpirVTranslationContext ctx,
+        DxbcSpirVOperandCodec codec,
+        uint varId,
+        uint wordIndex)
+    {
+        var body = ctx.FuncBody;
+        uint ptr = ctx.AllocId();
+        SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, ctx.TPtrSsboUint, ptr, varId, ctx.CInt0, wordIndex);
+        uint scalar = ctx.AllocId();
+        SpirVModuleBuilder.Emit(body, SpirVOp.Load, ctx.TUint, scalar, ptr);
+        uint uv4 = ctx.AllocId();
+        SpirVModuleBuilder.Emit(body, SpirVOp.CompositeConstruct, ctx.TUvec4, uv4, scalar, scalar, scalar, scalar);
+        return codec.Bitcast(ctx.TVec4, uv4);
     }
 
     internal static uint LoadSsboVec4(
@@ -264,13 +363,20 @@ internal sealed class DxbcSpirVBufferEmitter(
         if (uav.IsBufferSsbo)
         {
             uint elemIdx = _codec.LoadScalarUint(inst.Operands[1]);
-            uint ptr = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, uav.VarId, _ctx.CInt0, elemIdx);
-            uint word = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, word, ptr);
-            uint uv4 = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.CompositeConstruct, _ctx.TUvec4, uv4, word, word, word, word);
-            _codec.StoreUint4(inst.Operands[0], uv4);
+            bool isScalar = uav.Dimension == DxbcResourceDimension.Buffer
+                && IsScalarIntegerTypedBuffer(_ctx, DxbcOperandType.UnorderedAccessView, slot, uav.ReturnType);
+            uint loaded;
+            if (isScalar)
+            {
+                loaded = LoadSsboScalarSplat(_ctx, _codec, uav.VarId, elemIdx);
+            }
+            else
+            {
+                uint wordBase = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(body, SpirVOp.ShiftLeftLogical, _ctx.TUint, wordBase, elemIdx, _ctx.ConstU32(2u));
+                loaded = LoadSsboVec4(_ctx, _codec, uav.VarId, wordBase);
+            }
+            _codec.StoreFloat4(inst.Operands[0], _codec.ApplySwizzle(loaded, inst.Operands[2]), inst.Saturate);
             return;
         }
         uint coordI = _codec.LoadInt4(inst.Operands[1]);
@@ -300,10 +406,32 @@ internal sealed class DxbcSpirVBufferEmitter(
         if (uav.IsBufferSsbo)
         {
             uint elemIdx = _codec.LoadScalarUint(inst.Operands[1]);
-            uint valU = _codec.LoadScalarUint(inst.Operands[2]);
-            uint ptr = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, uav.VarId, _ctx.CInt0, elemIdx);
-            SpirVModuleBuilder.Emit(body, SpirVOp.Store, ptr, valU);
+            uint valU = _codec.LoadUint4(inst.Operands[2]);
+            bool isScalar = uav.Dimension == DxbcResourceDimension.Buffer
+                && IsScalarIntegerTypedBuffer(_ctx, DxbcOperandType.UnorderedAccessView, slot, uav.ReturnType);
+            if (isScalar)
+            {
+                uint ptr = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, uav.VarId, _ctx.CInt0, elemIdx);
+                uint elem = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(body, SpirVOp.CompositeExtract, _ctx.TUint, elem, valU, 0u);
+                SpirVModuleBuilder.Emit(body, SpirVOp.Store, ptr, elem);
+                return;
+            }
+            uint wordBase = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.ShiftLeftLogical, _ctx.TUint, wordBase, elemIdx, _ctx.ConstU32(2u));
+            byte mask = inst.Operands[0].WriteMask == 0 ? (byte)0xF : inst.Operands[0].WriteMask;
+            for (uint comp = 0; comp < 4; comp++)
+            {
+                if ((mask & (1 << (int)comp)) == 0) continue;
+                uint wIdx = comp == 0 ? wordBase : _ctx.AllocId();
+                if (comp > 0) SpirVModuleBuilder.Emit(body, SpirVOp.IAdd, _ctx.TUint, wIdx, wordBase, _ctx.ConstU32(comp));
+                uint ptr = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, uav.VarId, _ctx.CInt0, wIdx);
+                uint elem = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(body, SpirVOp.CompositeExtract, _ctx.TUint, elem, valU, comp);
+                SpirVModuleBuilder.Emit(body, SpirVOp.Store, ptr, elem);
+            }
             return;
         }
         uint coordI = _codec.LoadInt4(inst.Operands[1]);

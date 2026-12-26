@@ -354,6 +354,8 @@ internal static unsafe class VulkanApi
     internal const uint VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER = 1;
     internal const uint VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE = 2;
     internal const uint VK_DESCRIPTOR_TYPE_STORAGE_IMAGE = 3;
+    internal const uint VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER = 4;
+    internal const uint VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER = 5;
     internal const uint VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER = 6;
     internal const uint VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7;
     internal const uint VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC = 8;

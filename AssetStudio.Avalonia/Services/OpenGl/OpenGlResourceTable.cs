@@ -745,6 +745,14 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                 return;
             }
             QueueTextureBindlessHandlesLocked(resource);
+            if (resource.PerMipViews != null)
+            {
+                foreach (uint mipView in resource.PerMipViews.Values)
+                {
+                    if (mipView != 0) _pendingRawTextures.Add(mipView);
+                }
+                resource.PerMipViews.Clear();
+            }
             if (resource.ShadowDepthMirror != 0)
             {
                 invalidatedMirror = resource.ShadowDepthMirror;
@@ -1605,6 +1613,14 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                         }
                     }
                     t.ResidentHandles = null;
+                }
+                if (t.PerMipViews != null)
+                {
+                    foreach (uint mipView in t.PerMipViews.Values)
+                    {
+                        if (mipView != 0) _gl.DeleteTexture(mipView);
+                    }
+                    t.PerMipViews.Clear();
                 }
                 if (t.ShadowDepthMirror != 0) _gl.DeleteTexture(t.ShadowDepthMirror);
                 _gl.DeleteTexture(t.GlTexture);

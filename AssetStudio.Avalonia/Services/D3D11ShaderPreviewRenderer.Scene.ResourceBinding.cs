@@ -2,6 +2,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -324,48 +325,84 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private static readonly ConditionalWeakTable<SceneRenderer, ConcurrentDictionary<(int Slot, DynamicStructuredKind Kind, int DeclaredStride), byte>> ReportedStrideMismatches = new();
+
+        private void ReportStructuredStrideMismatch(in CompiledStructuredBinding sb, string expectedStrides)
+        {
+            var seen = ReportedStrideMismatches.GetValue(this, static _ => new());
+            if (seen.TryAdd((sb.Slot, sb.DynamicKind, sb.DeclaredStride), 0))
+            {
+                Logger.Warning(
+                    $"Structured buffer slot {sb.Slot} ({sb.DynamicKind}) declared stride {sb.DeclaredStride} does not match expected runtime stride [{expectedStrides}]; falling back to static buffer.");
+            }
+        }
+
         private GpuBufferHandle ResolveStructuredBuffer(in CompiledStructuredBinding sb, SceneFrameContext frameCtx, bool isLinear = true)
         {
-            if (sb.DynamicKind == DynamicStructuredKind.HdrpDirectionalLights
-                && _hdrpDirectionalLightsBuffer.IsValid
-                && sb.DeclaredStride is 0 or HdrpRenderPipelineProvider.DirectionalLightDataStride or HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17)
+            if (sb.DynamicKind == DynamicStructuredKind.HdrpDirectionalLights && _hdrpDirectionalLightsBuffer.IsValid)
             {
-                return GetOrUpdateHdrpDirectionalLightsBuffer(sb.DeclaredStride);
+                if (sb.DeclaredStride is 0 or HdrpRenderPipelineProvider.DirectionalLightDataStride or HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17)
+                {
+                    return GetOrUpdateHdrpDirectionalLightsBuffer(sb.DeclaredStride);
+                }
+                ReportStructuredStrideMismatch(in sb, $"{HdrpRenderPipelineProvider.DirectionalLightDataStride}/{HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17}");
             }
-            if (sb.DynamicKind == DynamicStructuredKind.HdrpDirectionalShadowData
-                && _hdrpDirectionalShadowDataBuffer.IsValid
-                && sb.DeclaredStride is 0 or HdrpRenderPipelineProvider.DirectionalShadowDataStride or HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14)
+            if (sb.DynamicKind == DynamicStructuredKind.HdrpDirectionalShadowData && _hdrpDirectionalShadowDataBuffer.IsValid)
             {
-                return GetOrUpdateHdrpDirectionalShadowDataBuffer(sb.DeclaredStride);
+                if (sb.DeclaredStride is 0 or HdrpRenderPipelineProvider.DirectionalShadowDataStride or HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14)
+                {
+                    return GetOrUpdateHdrpDirectionalShadowDataBuffer(sb.DeclaredStride);
+                }
+                ReportStructuredStrideMismatch(in sb, $"{HdrpRenderPipelineProvider.DirectionalShadowDataStride}/{HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14}");
             }
-            if (sb.DynamicKind == DynamicStructuredKind.HdrpShadowDatas
-                && _hdrpShadowDatasBuffer.IsValid
-                && sb.DeclaredStride is 0 or HdrpRenderPipelineProvider.HdShadowDataStride or HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17)
+            if (sb.DynamicKind == DynamicStructuredKind.HdrpShadowDatas && _hdrpShadowDatasBuffer.IsValid)
             {
-                return GetOrUpdateHdrpShadowDatasBuffer(sb.DeclaredStride);
+                if (sb.DeclaredStride is 0 or HdrpRenderPipelineProvider.HdShadowDataStride or HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17)
+                {
+                    return GetOrUpdateHdrpShadowDatasBuffer(sb.DeclaredStride);
+                }
+                ReportStructuredStrideMismatch(in sb, $"{HdrpRenderPipelineProvider.HdShadowDataStride}/{HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17}");
             }
-            if (sb.DynamicKind == DynamicStructuredKind.HdrpPunctualLights
-                && frameCtx.IsHdrpScene
-                && sb.DeclaredStride is 0 or HdrpRenderPipelineProvider.PunctualLightDataStride)
+            if (sb.DynamicKind == DynamicStructuredKind.HdrpPunctualLights && frameCtx.IsHdrpScene)
             {
-                return GetOrUpdateHdrpForwardLightDatasBuffer(frameCtx);
+                if (sb.DeclaredStride is 0 or HdrpRenderPipelineProvider.PunctualLightDataStride)
+                {
+                    return GetOrUpdateHdrpForwardLightDatasBuffer(frameCtx);
+                }
+                ReportStructuredStrideMismatch(in sb, $"{HdrpRenderPipelineProvider.PunctualLightDataStride}");
             }
 
             if (frameCtx.Options.UnifiedMode || frameCtx.HasDynamicAdditionalLights)
             {
                 switch (sb.DynamicKind)
                 {
-                    case DynamicStructuredKind.AdditionalLights
-                        when sb.DeclaredStride == 0 || sb.DeclaredStride >= UrpRenderPipelineProvider.AdditionalLightBufferStride:
-                        return GetOrUpdateDynamicAdditionalLightsBuffer(frameCtx, sb.DeclaredStride, isLinear);
-                    case DynamicStructuredKind.ForwardPlusZBins
-                        when _dynamicForwardPlusZBinSb.IsValid
-                             && (sb.DeclaredStride == 0 || sb.DeclaredStride == 16):
-                        return _dynamicForwardPlusZBinSb;
-                    case DynamicStructuredKind.ForwardPlusTiles
-                        when _dynamicForwardPlusTileSb.IsValid
-                             && (sb.DeclaredStride == 0 || sb.DeclaredStride == 16):
-                        return _dynamicForwardPlusTileSb;
+                    case DynamicStructuredKind.AdditionalLights:
+                        if (sb.DeclaredStride == 0 || sb.DeclaredStride >= UrpRenderPipelineProvider.AdditionalLightBufferStride)
+                        {
+                            return GetOrUpdateDynamicAdditionalLightsBuffer(frameCtx, sb.DeclaredStride, isLinear);
+                        }
+                        ReportStructuredStrideMismatch(in sb, $">={UrpRenderPipelineProvider.AdditionalLightBufferStride}");
+                        break;
+                    case DynamicStructuredKind.ForwardPlusZBins:
+                        if (_dynamicForwardPlusZBinSb.IsValid)
+                        {
+                            if (sb.DeclaredStride == 0 || sb.DeclaredStride == 16)
+                            {
+                                return _dynamicForwardPlusZBinSb;
+                            }
+                            ReportStructuredStrideMismatch(in sb, "16");
+                        }
+                        break;
+                    case DynamicStructuredKind.ForwardPlusTiles:
+                        if (_dynamicForwardPlusTileSb.IsValid)
+                        {
+                            if (sb.DeclaredStride == 0 || sb.DeclaredStride == 16)
+                            {
+                                return _dynamicForwardPlusTileSb;
+                            }
+                            ReportStructuredStrideMismatch(in sb, "16");
+                        }
+                        break;
                 }
             }
 

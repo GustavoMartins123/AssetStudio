@@ -27,6 +27,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private const uint GL_RGBA_INTEGER = 0x8D99;
     private const uint GL_RGBA8UI = 0x8D7C;
     private const uint GL_RGBA8I = 0x8D8E;
+    private const uint GL_TEXTURE_IMMUTABLE_FORMAT = 0x912F;
     private const int ZeroFallbackBufferBytes = 65536;
 
     private readonly OpenGlOffscreenContext _context;
@@ -128,6 +129,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private readonly delegate* unmanaged<uint, uint, uint, void> _glBlendEquationSeparatei;
     private readonly delegate* unmanaged<uint, int, int, int, int, uint, uint, void*, void> _glTexImage1D;
     private readonly delegate* unmanaged<uint, int, uint, int, int, int, byte, void> _glTexImage3DMultisample;
+    private readonly delegate* unmanaged<uint, uint, int*, void> _glGetTexParameteriv;
     private readonly bool _supportsPerTargetBlend;
 
     private uint _zeroFallbackBuffer;
@@ -148,10 +150,12 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), BoundConstantBuffer> _boundConstantBuffers = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), GpuTextureHandle> _boundTextures = new();
+    private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), int> _boundTextureMips = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), GpuSamplerHandle> _boundSamplers = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), BoundStructuredSource> _boundStructuredBuffers = new();
     private readonly Dictionary<int, GpuComputeBufferHandle> _boundComputeOutputBuffers = new();
     private readonly Dictionary<int, GpuTextureHandle> _boundComputeOutputTextures = new();
+    private readonly Dictionary<int, int> _boundComputeOutputTextureMips = new();
 
     private bool _disposed;
 
@@ -556,6 +560,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 _glBlendEquationSeparatei = (delegate* unmanaged<uint, uint, uint, void>)_context.GetProcAddress("glBlendEquationSeparatei");
                 _glTexImage1D = (delegate* unmanaged<uint, int, int, int, int, uint, uint, void*, void>)_context.GetProcAddress("glTexImage1D");
                 _glTexImage3DMultisample = (delegate* unmanaged<uint, int, uint, int, int, int, byte, void>)_context.GetProcAddress("glTexImage3DMultisample");
+                _glGetTexParameteriv = (delegate* unmanaged<uint, uint, int*, void>)_context.GetProcAddress("glGetTexParameteriv");
                 _supportsPerTargetBlend = _glEnablei != null && _glDisablei != null && _glColorMaski != null &&
                     _glBlendFuncSeparatei != null && _glBlendEquationSeparatei != null;
 
@@ -566,6 +571,12 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             Dispose();
             throw;
+        }
+
+        int maxColorAttachments = _gl.GetInteger(GlDispatchTable.GL_MAX_COLOR_ATTACHMENTS);
+        if (maxColorAttachments <= 0)
+        {
+            maxColorAttachments = 8;
         }
 
         Capabilities = new PreviewDeviceCapabilities(
@@ -583,7 +594,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             SupportsNativeSpirV: false,
             SupportsNativeDxil: false,
             SupportsSeparateSamplers: false,
-            MaxColorAttachments: 8,
+            MaxColorAttachments: maxColorAttachments,
             SupportsConstantBufferRange: true,
             ConstantBufferOffsetAlignment: uboAlignment,
             SupportsMapNoOverwriteCb: true,
@@ -1040,10 +1051,12 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         _boundConstantBuffers.Clear();
         _boundTextures.Clear();
+        _boundTextureMips.Clear();
         _boundSamplers.Clear();
         _boundStructuredBuffers.Clear();
         _boundComputeOutputBuffers.Clear();
         _boundComputeOutputTextures.Clear();
+        _boundComputeOutputTextureMips.Clear();
         _activeAppendTarget = default;
         Array.Clear(_boundVertexStreams);
         _boundVertexStreamCount = 0;
@@ -1425,15 +1438,38 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         if (!texture.IsValid)
         {
-            if (_boundTextures.Remove((stage, slot)))
+            bool removedMip = _boundTextureMips.Remove((stage, slot));
+            if (_boundTextures.Remove((stage, slot)) || removedMip)
             {
                 _bindingDirty |= GlBindingDirtyFlags.Samplers;
             }
             return;
         }
-        if (!_boundTextures.TryGetValue((stage, slot), out var prev) || prev != texture)
+        bool clearedMip = _boundTextureMips.Remove((stage, slot));
+        if (!_boundTextures.TryGetValue((stage, slot), out var prev) || prev != texture || clearedMip)
         {
             _boundTextures[(stage, slot)] = texture;
+            _bindingDirty |= GlBindingDirtyFlags.Samplers;
+        }
+    }
+
+    public void SetTextureMip(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture, int mipLevel)
+    {
+        if (!texture.IsValid)
+        {
+            SetTexture(stage, slot, texture);
+            return;
+        }
+        if (mipLevel < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(mipLevel), mipLevel, "Mip level must be non-negative.");
+        }
+        bool texChanged = !_boundTextures.TryGetValue((stage, slot), out var prevTex) || prevTex != texture;
+        bool mipChanged = !_boundTextureMips.TryGetValue((stage, slot), out int prevMip) || prevMip != mipLevel;
+        if (texChanged || mipChanged)
+        {
+            _boundTextures[(stage, slot)] = texture;
+            _boundTextureMips[(stage, slot)] = mipLevel;
             _bindingDirty |= GlBindingDirtyFlags.Samplers;
         }
     }
@@ -1530,15 +1566,38 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         if (!texture.IsValid)
         {
-            if (_boundComputeOutputTextures.Remove(slot))
+            bool removedMip = _boundComputeOutputTextureMips.Remove(slot);
+            if (_boundComputeOutputTextures.Remove(slot) || removedMip)
             {
                 _bindingDirty |= GlBindingDirtyFlags.Storage;
             }
             return;
         }
-        if (!_boundComputeOutputTextures.TryGetValue(slot, out var prev) || prev != texture)
+        bool clearedMip = _boundComputeOutputTextureMips.Remove(slot);
+        if (!_boundComputeOutputTextures.TryGetValue(slot, out var prev) || prev != texture || clearedMip)
         {
             _boundComputeOutputTextures[slot] = texture;
+            _bindingDirty |= GlBindingDirtyFlags.Storage;
+        }
+    }
+
+    public void SetComputeOutputMip(int slot, GpuTextureHandle texture, int mipLevel)
+    {
+        if (!texture.IsValid)
+        {
+            SetComputeOutput(slot, texture);
+            return;
+        }
+        if (mipLevel < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(mipLevel), mipLevel, "Mip level must be non-negative.");
+        }
+        bool texChanged = !_boundComputeOutputTextures.TryGetValue(slot, out var prevTex) || prevTex != texture;
+        bool mipChanged = !_boundComputeOutputTextureMips.TryGetValue(slot, out int prevMip) || prevMip != mipLevel;
+        if (texChanged || mipChanged)
+        {
+            _boundComputeOutputTextures[slot] = texture;
+            _boundComputeOutputTextureMips[slot] = mipLevel;
             _bindingDirty |= GlBindingDirtyFlags.Storage;
         }
     }
@@ -1656,6 +1715,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             DispatchNativeGlCompute(pipeline, groupsX, groupsY, groupsZ);
         }
+        else if (pipeline.IsNativeGlsl)
+        {
+            throw new NotSupportedException("Native GLSL compute shaders require OpenGL 4.3+ compute shader support.");
+        }
         else
         {
             DispatchCpuComputeFallback(pipeline, groupsX, groupsY, groupsZ);
@@ -1699,7 +1762,14 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 ? (byte)1
                 : (byte)0;
             uint access = img.IsReadWrite ? GlDispatchTable.GL_READ_WRITE : GlDispatchTable.GL_WRITE_ONLY;
-            _gl.BindImageTexture((uint)img.ImageUnit, tex.GlTexture, 0, layered, 0, access, MapImageInternalFormat(img.Format));
+            int mipLevel = _boundComputeOutputTextureMips.TryGetValue(img.DxbcUavSlot, out int boundMip) ? boundMip : 0;
+            if (mipLevel < 0 || mipLevel >= Math.Max(1, tex.Desc.MipLevels))
+            {
+                throw new ArgumentOutOfRangeException(nameof(mipLevel), mipLevel,
+                    $"Compute UAV mip level {mipLevel} is outside texture mip range [0, {Math.Max(1, tex.Desc.MipLevels) - 1}].");
+            }
+            _gl.BindImageTexture((uint)img.ImageUnit, tex.GlTexture, mipLevel, layered, 0, access,
+                MapImageInternalFormat(img.Format, img.ReturnType, img.ExplicitGlslFormat));
         }
 
         _gl.DispatchCompute(groupsX, groupsY, groupsZ);
@@ -1752,7 +1822,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private void DispatchCpuComputeFallback(GlComputePipelineResource pipeline, uint groupsX, uint groupsY, uint groupsZ)
     {
         var scratch = _cpuComputeScratch ??= new CpuComputeFallbackScratch();
-        var program = pipeline.ParsedProgram;
+        var program = pipeline.ParsedProgram ?? throw new InvalidOperationException("CPU compute fallback requires DXBC bytecode.");
         try
         {
             var cbDecls = program.ConstantBuffers;
@@ -2117,6 +2187,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             var cs = bindings[i];
             if (cs.IsBindless) continue;
+            uint unit = (uint)cs.TextureUnit;
             var stage = MapFromDxbcStage(cs.Stage);
             uint expectedTarget = MapSamplerTarget(cs.Dimension, cs.IsMultisampled);
             bool boundFallback = false;
@@ -2162,7 +2233,27 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 else
                 {
                     finalTarget = tex.Target;
-                    finalTexture = tex.GlTexture;
+                    int boundMip = _boundTextureMips.TryGetValue((stage, cs.TextureSlot), out int m) ? m : 0;
+                    if (boundMip > 0)
+                    {
+                        if (TryEnsurePerMipTextureView(tex, boundMip, unit, out uint mipView))
+                        {
+                            finalTexture = mipView;
+                        }
+                        else
+                        {
+                            finalTexture = tex.GlTexture;
+                            ApplyMutableMipRange(tex, boundMip, boundMip, unit);
+                        }
+                    }
+                    else
+                    {
+                        if (tex.HasMutableMipClamp)
+                        {
+                            ApplyMutableMipRange(tex, 0, Math.Max(0, tex.Desc.MipLevels - 1), unit);
+                        }
+                        finalTexture = tex.GlTexture;
+                    }
                 }
             }
             else
@@ -2172,7 +2263,6 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 boundFallback = true;
             }
 
-            uint unit = (uint)cs.TextureUnit;
             BindTextureOnUnit(unit, finalTarget, finalTexture);
             uint finalSampler = 0;
             if (!boundFallback && cs.SamplerSlot >= 0 && _boundSamplers.TryGetValue((stage, cs.SamplerSlot), out var samplerHandle) && samplerHandle.IsValid)
@@ -2254,7 +2344,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             }
             else
             {
-                BindStorageBufferBase((uint)sb.BindingPoint, EnsureZeroFallbackBuffer());
+                BindStorageBufferBase((uint)sb.BindingPoint, EnsureZeroFallbackUavBuffer());
             }
         }
     }
@@ -2664,7 +2754,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             void* offsetPtr = (void*)(nuint)(stream.Offset + attr.ByteOffset);
             if (attr.Format == PreviewVertexAttributeFormat.Unorm8)
             {
-                _gl.VertexAttribPointer((uint)attr.Location, 4, GlDispatchTable.GL_UNSIGNED_BYTE, 1,
+                _gl.VertexAttribPointer((uint)attr.Location, attr.ComponentCount, GlDispatchTable.GL_UNSIGNED_BYTE, 1,
                     stream.Stride, offsetPtr);
             }
             else if (attr.Format == PreviewVertexAttributeFormat.UInt32 ||
@@ -2682,6 +2772,87 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
+    private bool IsTextureImmutable(GlTextureResource tex, uint scratchUnit)
+    {
+        if (tex.IsImmutableStorage.HasValue)
+        {
+            return tex.IsImmutableStorage.Value;
+        }
+        bool immutable = false;
+        if (_glGetTexParameteriv != null)
+        {
+            BindTextureOnUnit(scratchUnit, tex.Target, tex.GlTexture);
+            int value = 0;
+            _glGetTexParameteriv(tex.Target, GL_TEXTURE_IMMUTABLE_FORMAT, &value);
+            immutable = value != 0;
+        }
+        tex.IsImmutableStorage = immutable;
+        return immutable;
+    }
+
+    private void ApplyMutableMipRange(GlTextureResource tex, int baseLevel, int maxLevel, uint scratchUnit)
+    {
+        if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_MULTISAMPLE or GL_TEXTURE_2D_MULTISAMPLE_ARRAY)
+        {
+            return;
+        }
+        int defaultMax = Math.Max(0, tex.Desc.MipLevels - 1);
+        if (tex.HasMutableMipClamp && tex.MutableBaseMip == baseLevel && tex.MutableMaxMip == maxLevel)
+        {
+            return;
+        }
+        if (!tex.HasMutableMipClamp && baseLevel == 0 && maxLevel == defaultMax)
+        {
+            return;
+        }
+        BindTextureOnUnit(scratchUnit, tex.Target, tex.GlTexture);
+        _gl.TexParameteri(tex.Target, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, baseLevel);
+        _gl.TexParameteri(tex.Target, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, maxLevel);
+        tex.MutableBaseMip = baseLevel;
+        tex.MutableMaxMip = maxLevel;
+        tex.HasMutableMipClamp = baseLevel != 0 || maxLevel != defaultMax;
+    }
+
+    private bool TryEnsurePerMipTextureView(GlTextureResource tex, int mipLevel, uint scratchUnit, out uint view)
+    {
+        if (mipLevel < 0 || mipLevel >= Math.Max(1, tex.Desc.MipLevels))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mipLevel), mipLevel,
+                $"Sampled texture mip level {mipLevel} is outside range [0, {Math.Max(1, tex.Desc.MipLevels) - 1}].");
+        }
+        if (tex.PerMipViews != null && tex.PerMipViews.TryGetValue(mipLevel, out uint cached))
+        {
+            view = cached;
+            return true;
+        }
+        if (_gl.TextureView == null || !IsTextureImmutable(tex, scratchUnit))
+        {
+            view = 0;
+            return false;
+        }
+        uint created = _gl.GenTexture();
+        try
+        {
+            uint layerCount = tex.Target switch
+            {
+                GlDispatchTable.GL_TEXTURE_CUBE_MAP => 6u,
+                GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY => (uint)Math.Max(6, tex.Desc.ArraySize),
+                GL_TEXTURE_1D_ARRAY or GlDispatchTable.GL_TEXTURE_2D_ARRAY => (uint)Math.Max(1, tex.Desc.ArraySize),
+                _ => 1u
+            };
+            _gl.TextureView(created, tex.Target, tex.GlTexture, tex.Format.InternalFormat, (uint)mipLevel, 1u, 0u, layerCount);
+            _gl.CheckError("EnsurePerMipTextureView");
+            (tex.PerMipViews ??= new Dictionary<int, uint>())[mipLevel] = created;
+            view = created;
+            return true;
+        }
+        catch
+        {
+            if (created != 0) _gl.DeleteTexture(created);
+            throw;
+        }
+    }
+
     private void BindConstantVertexAttribute(VertexAttributeSlot attr, GlBufferResource buffer, int byteOffset)
     {
         _gl.DisableVertexAttribArray((uint)attr.Location);
@@ -2689,6 +2860,19 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         if (attr.Format == PreviewVertexAttributeFormat.UInt32 ||
             attr.ComponentType is DxbcComponentType.SInt32 or DxbcComponentType.UInt32)
         {
+            if (attr.ComponentType == DxbcComponentType.SInt32)
+            {
+                int* svals = stackalloc int[4];
+                for (int c = 0; c < 4; c++)
+                {
+                    int pos = byteOffset + c * 4;
+                    svals[c] = pos >= 0 && pos + 4 <= bytes.Length
+                        ? System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(pos, 4))
+                        : 0;
+                }
+                _gl.VertexAttribI4iv((uint)attr.Location, svals);
+                return;
+            }
             uint* vals = stackalloc uint[4];
             for (int c = 0; c < 4; c++)
             {
@@ -3048,9 +3232,17 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             if (_disposed) return;
             foreach (var (slot, texture) in _boundTextures)
-                if (texture == handle) _boundTextures.Remove(slot);
+                if (texture == handle)
+                {
+                    _boundTextures.Remove(slot);
+                    _boundTextureMips.Remove(slot);
+                }
             foreach (var (slot, texture) in _boundComputeOutputTextures)
-                if (texture == handle) _boundComputeOutputTextures.Remove(slot);
+                if (texture == handle)
+                {
+                    _boundComputeOutputTextures.Remove(slot);
+                    _boundComputeOutputTextureMips.Remove(slot);
+                }
             _resources.DestroyTexture(handle);
         }
     }
@@ -3153,6 +3345,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _boundStructuredBuffers.Clear();
             _boundComputeOutputBuffers.Clear();
             _boundComputeOutputTextures.Clear();
+            _boundComputeOutputTextureMips.Clear();
+            _boundTextureMips.Clear();
             _zeroFallbackTbo = 0;
             _zeroFallbackTextures.Clear();
             _zeroFallbackTextureBytes = 0L;

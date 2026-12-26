@@ -38,7 +38,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     private readonly BoundCbSlot[] _boundCbs = new BoundCbSlot[StageCount * ConstantBufferSlots];
     private readonly BoundSrvSlot[] _boundSrvs = new BoundSrvSlot[StageCount * ShaderResourceSlots];
-    private readonly ulong[] _boundSrvStageMask = new ulong[StageCount];
+    private readonly UInt128[] _boundSrvStageMask = new UInt128[StageCount];
     private readonly Dictionary<int, bool> _formatSampleCmpSupport = new();
     private readonly Dictionary<nint, D3D11ShaderSrvSignature?> _shaderSrvSignatures = new();
     private readonly D3D11ShaderSrvSignature?[] _activeShaderSrvSigs = new D3D11ShaderSrvSignature?[StageCount];
@@ -174,7 +174,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         for (int stage = 0; stage < StageCount; stage++)
         {
-            ulong mask = _boundSrvStageMask[stage];
+            UInt128 mask = _boundSrvStageMask[stage];
             if (mask == 0)
             {
                 continue;
@@ -182,8 +182,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
             int stageBase = stage * ShaderResourceSlots;
             while (mask != 0)
             {
-                int slot = BitOperations.TrailingZeroCount(mask);
-                ulong bit = 1UL << slot;
+                int slot = (int)UInt128.TrailingZeroCount(mask);
+                UInt128 bit = UInt128.One << slot;
                 mask &= ~bit;
                 int idx = stageBase + slot;
                 ref var bound = ref _boundSrvs[idx];
@@ -306,7 +306,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         for (int stage = 0; stage < StageCount; stage++)
         {
-            ulong mask = _boundSrvStageMask[stage];
+            UInt128 mask = _boundSrvStageMask[stage];
             if (mask == 0)
             {
                 continue;
@@ -314,8 +314,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
             int stageBase = stage * ShaderResourceSlots;
             while (mask != 0)
             {
-                int slot = BitOperations.TrailingZeroCount(mask);
-                ulong bit = 1UL << slot;
+                int slot = (int)UInt128.TrailingZeroCount(mask);
+                UInt128 bit = UInt128.One << slot;
                 mask &= ~bit;
                 int idx = stageBase + slot;
                 if (_boundSrvs[idx].View == view)
@@ -387,7 +387,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             return;
         }
-        ulong overlap = _boundSrvStageMask[stage] & sig.DeclaredSrvMask;
+        UInt128 overlap = _boundSrvStageMask[stage] & sig.DeclaredSrvMask;
         if (overlap == 0)
         {
             return;
@@ -395,11 +395,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
         int stageBase = stage * ShaderResourceSlots;
         int method = 0;
         var expectedKinds = sig.ExpectedKinds;
-        ulong sampleCmpMask = sig.SampleCmpMask;
+        UInt128 sampleCmpMask = sig.SampleCmpMask;
         while (overlap != 0)
         {
-            int slot = BitOperations.TrailingZeroCount(overlap);
-            ulong bit = 1UL << slot;
+            int slot = (int)UInt128.TrailingZeroCount(overlap);
+            UInt128 bit = UInt128.One << slot;
             overlap &= ~bit;
             int idx = stageBase + slot;
             ref var bound = ref _boundSrvs[idx];
@@ -444,7 +444,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
 
         var expectedKinds = new D3D11SrvKind[maxSlot + 1];
-        ulong declaredSrvMask = 0;
+        UInt128 declaredSrvMask = UInt128.Zero;
         for (int i = 0; i < resources.Count; i++)
         {
             var res = resources[i];
@@ -457,11 +457,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 continue;
             }
-            declaredSrvMask |= 1UL << res.Slot;
+            declaredSrvMask |= UInt128.One << res.Slot;
             expectedKinds[res.Slot] = kind;
         }
 
-        ulong sampleCmpMask = 0;
+        UInt128 sampleCmpMask = UInt128.Zero;
         var instructions = program.Instructions;
         for (int i = 0; i < instructions.Count; i++)
         {
@@ -481,7 +481,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 uint slot = op.Indices[0].Immediate;
                 if (slot < ShaderResourceSlots)
                 {
-                    sampleCmpMask |= 1UL << (int)slot;
+                    sampleCmpMask |= UInt128.One << (int)slot;
                 }
             }
         }
@@ -561,11 +561,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
         TextureCubeArray = 10
     }
 
-    private sealed class D3D11ShaderSrvSignature(ulong declaredSrvMask, D3D11SrvKind[] expectedKinds, ulong sampleCmpMask)
+    private sealed class D3D11ShaderSrvSignature(UInt128 declaredSrvMask, D3D11SrvKind[] expectedKinds, UInt128 sampleCmpMask)
     {
-        public ulong DeclaredSrvMask { get; } = declaredSrvMask;
+        public UInt128 DeclaredSrvMask { get; } = declaredSrvMask;
         public D3D11SrvKind[] ExpectedKinds { get; } = expectedKinds;
-        public ulong SampleCmpMask { get; } = sampleCmpMask;
+        public UInt128 SampleCmpMask { get; } = sampleCmpMask;
     }
 
     private readonly record struct BoundCbSlot(nint Buffer, uint FirstConstant, uint NumConstants);

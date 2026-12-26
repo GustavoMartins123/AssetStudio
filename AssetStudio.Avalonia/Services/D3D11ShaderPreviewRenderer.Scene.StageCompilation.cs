@@ -86,6 +86,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 builder.AppendBool(p.IsMatrix);
                 builder.AppendInt32(p.ArraySize);
                 builder.AppendInt32(p.Offset);
+                builder.AppendBool(p.IsRowMajor);
+                builder.AppendInt32(p.ElementStrideBytes);
             }
             var instArrays = buffer.InstancedArrays;
             if (instArrays != null && instArrays.Length > 0)
@@ -428,7 +430,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool allowSoft,
             IReadOnlySet<string>? grabTextures)
         {
-            var buffers = stage.Buffers;
+            var buffers = GetRdefEnrichedBuffers(stage);
             for (int i = 0; i < buffers.Length; i++)
             {
                 _ = GetOrBuildBufferBindingPlan(buffers[i], scene, draw, unusedVertexParameter, isSrp, isForwardBase, isForwardAdd, allowSoft, grabTextures);
@@ -459,7 +461,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool effectiveLinear = isLinear ?? scene.LinearColorSpace;
             var activeCaptures = grabTextures ?? NoCapturedTextures;
-            var compiledBuffers = new CompiledConstantBuffer[stage.Buffers.Length];
+            var stageBuffers = GetRdefEnrichedBuffers(stage);
+            var compiledBuffers = new CompiledConstantBuffer[stageBuffers.Length];
             var perDrawList = new List<CompiledConstantBuffer>();
             bool anyNeedsFrameRefresh = false;
             bool anyNeedsInverseWorld = false;
@@ -467,9 +470,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool anyNeedsItmv = false;
             bool allowSoft = scene.PipelineProvider?.AllowSoftUniformFallbacks == true || scene.UniversalPipeline;
 
-            for (int i = 0; i < stage.Buffers.Length; i++)
+            for (int i = 0; i < stageBuffers.Length; i++)
             {
-                var buffer = stage.Buffers[i];
+                var buffer = stageBuffers[i];
                 var plan = GetOrBuildBufferBindingPlan(
                     buffer,
                     scene,
@@ -990,20 +993,50 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
+            bool sceneReversedZ = scene.SerializedShader
+                || scene.UniversalPipeline
+                || scene.PipelineKind is RenderPipelineKind.Urp or RenderPipelineKind.Hdrp;
             var compiledSamplers = new CompiledSamplerBinding[stage.InlineSamplers.Length];
             for (int i = 0; i < stage.InlineSamplers.Length; i++)
             {
                 var binding = stage.InlineSamplers[i];
-                var settings = (binding.Filter, binding.Wrap, binding.IsComparison);
+                ShaderPreviewDepth comparisonFunc = ShaderPreviewDepth.LEqual;
+                bool borderZero = false;
+                if (binding.IsComparison)
+                {
+                    if (sceneReversedZ)
+                    {
+                        comparisonFunc = binding.CompareMode switch
+                        {
+                            (int)ShaderPreviewDepth.Greater => ShaderPreviewDepth.Greater,
+                            (int)ShaderPreviewDepth.GEqual => ShaderPreviewDepth.GEqual,
+                            (int)ShaderPreviewDepth.Less => ShaderPreviewDepth.Greater,
+                            1 or (int)ShaderPreviewDepth.LEqual => ShaderPreviewDepth.GEqual,
+                            (int)ShaderPreviewDepth.Equal or (int)ShaderPreviewDepth.NotEqual or (int)ShaderPreviewDepth.Always => (ShaderPreviewDepth)binding.CompareMode,
+                            _ => ShaderPreviewDepth.GEqual
+                        };
+                        borderZero = true;
+                    }
+                    else
+                    {
+                        comparisonFunc = binding.CompareMode switch
+                        {
+                            1 => ShaderPreviewDepth.LEqual,
+                            >= 2 and <= 8 => (ShaderPreviewDepth)binding.CompareMode,
+                            _ => ShaderPreviewDepth.LEqual
+                        };
+                        borderZero = false;
+                    }
+                }
+                var settings = (binding.Filter, binding.Wrap, binding.IsComparison, comparisonFunc, borderZero);
                 if (!_inlineSamplers.TryGetValue(settings, out var sampler))
                 {
-                    // Reversed-Z scene rendering requires GEqual + BorderZero for shadow comparison samplers.
                     sampler = _device.CreateSampler(new PreviewSamplerDesc(
                         binding.Filter,
                         binding.Wrap,
                         Comparison: binding.IsComparison,
-                        ComparisonFunc: binding.IsComparison ? ShaderPreviewDepth.GEqual : ShaderPreviewDepth.LEqual,
-                        BorderZero: binding.IsComparison));
+                        ComparisonFunc: comparisonFunc,
+                        BorderZero: borderZero));
                     _inlineSamplers.Add(settings, sampler);
                 }
                 compiledSamplers[i] = new CompiledSamplerBinding(binding.Slot, sampler);

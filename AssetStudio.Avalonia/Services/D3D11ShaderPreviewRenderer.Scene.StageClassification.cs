@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -153,12 +154,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 return false;
             }
+            if (param.IsRowMajor || (param.ElementStrideBytes > 0 && param.ElementStrideBytes != param.Rows * 16))
+            {
+                return false;
+            }
             if (param.Rows is < 1 or > 4 || param.Columns is < 1 or > 4 ||
                 (!allowSoft && (param.Rows != 4 || param.Columns != 4)))
             {
                 return false;
             }
-            int strideBytes = param.Rows * 16;
+            int strideBytes = param.ElementStrideBytes > 0 ? param.ElementStrideBytes : param.Rows * 16;
             if (param.Offset < 0 || param.Offset > alignedBufferSize - strideBytes)
             {
                 return false;
@@ -560,6 +565,163 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 default:
                     return false;
             }
+        }
+
+        private static readonly ConditionalWeakTable<ShaderPreviewStage, ShaderPreviewBuffer[]> RdefEnrichedBuffersCache = new();
+
+        private static ShaderPreviewBuffer[] GetRdefEnrichedBuffers(ShaderPreviewStage stage)
+        {
+            if (stage.Buffers.Length == 0 || stage.Bytecode == null || stage.Bytecode.Length < 32)
+            {
+                return stage.Buffers;
+            }
+            if (RdefEnrichedBuffersCache.TryGetValue(stage, out var cached))
+            {
+                return cached;
+            }
+
+            var enriched = TryEnrichBuffersFromDxbcRdef(stage.Bytecode, stage.Buffers) ?? stage.Buffers;
+            RdefEnrichedBuffersCache.AddOrUpdate(stage, enriched);
+            return enriched;
+        }
+
+        private static ShaderPreviewBuffer[]? TryEnrichBuffersFromDxbcRdef(ReadOnlySpan<byte> bytecode, ShaderPreviewBuffer[] buffers)
+        {
+            if (bytecode.Length < 32 || !bytecode[..4].SequenceEqual("DXBC"u8))
+            {
+                return null;
+            }
+            uint totalSize = BinaryPrimitives.ReadUInt32LittleEndian(bytecode[24..]);
+            if (totalSize != (uint)bytecode.Length)
+            {
+                return null;
+            }
+            uint chunkCount = BinaryPrimitives.ReadUInt32LittleEndian(bytecode[28..]);
+            if (chunkCount == 0 || (ulong)chunkCount * 4UL > (ulong)(bytecode.Length - 32))
+            {
+                return null;
+            }
+
+            DxbcRdefInfo? rdef = null;
+            ulong minOffset = 32UL + (ulong)chunkCount * 4UL;
+            for (uint i = 0; i < chunkCount; i++)
+            {
+                uint offset = BinaryPrimitives.ReadUInt32LittleEndian(bytecode[(int)(32 + i * 4)..]);
+                if (offset < minOffset || offset > (uint)(bytecode.Length - 8))
+                {
+                    return null;
+                }
+                var chunk = bytecode[(int)offset..];
+                uint len = BinaryPrimitives.ReadUInt32LittleEndian(chunk[4..]);
+                if (len > (uint)(chunk.Length - 8))
+                {
+                    return null;
+                }
+                if (chunk[..4].SequenceEqual("RDEF"u8))
+                {
+                    try
+                    {
+                        rdef = DxbcRdefParser.TryParse(chunk.Slice(8, (int)len));
+                    }
+                    catch (InvalidDataException)
+                    {
+                        return null;
+                    }
+                    break;
+                }
+            }
+
+            if (rdef == null || rdef.ConstantBuffers.Count == 0)
+            {
+                return null;
+            }
+
+            ShaderPreviewBuffer[]? updatedBuffers = null;
+            for (int b = 0; b < buffers.Length; b++)
+            {
+                var buffer = buffers[b];
+                DxbcRdefConstantBuffer? rdefCb = null;
+                for (int r = 0; r < rdef.ConstantBuffers.Count; r++)
+                {
+                    if (string.Equals(rdef.ConstantBuffers[r].Name, buffer.Name, StringComparison.Ordinal))
+                    {
+                        rdefCb = rdef.ConstantBuffers[r];
+                        break;
+                    }
+                }
+                if (rdefCb == null || rdefCb.Fields.Count == 0)
+                {
+                    continue;
+                }
+
+                ShaderPreviewParameter[]? updatedParams = null;
+                for (int p = 0; p < buffer.Parameters.Length; p++)
+                {
+                    var param = buffer.Parameters[p];
+                    if (param.ElementStrideBytes > 0 && param.IsMatrix)
+                    {
+                        continue;
+                    }
+
+                    DxbcRdefConstantBufferField? matchedField = null;
+                    for (int f = 0; f < rdefCb.Fields.Count; f++)
+                    {
+                        var field = rdefCb.Fields[f];
+                        if (field.ByteOffset == param.Offset && string.Equals(field.Name, param.Name, StringComparison.Ordinal))
+                        {
+                            matchedField = field;
+                            break;
+                        }
+                    }
+                    if (matchedField == null || !matchedField.IsMatrix)
+                    {
+                        continue;
+                    }
+
+                    int elemCount = Math.Max(1, matchedField.ElementCount);
+                    int elemStride;
+                    if (elemCount > 1)
+                    {
+                        int majorRegs = matchedField.IsRowMajor ? matchedField.Rows : matchedField.Columns;
+                        int alignedRegStride = majorRegs * 16;
+                        if (matchedField.ByteSize > 0)
+                        {
+                            int roundedStride = ((matchedField.ByteSize / elemCount) + 15) & ~15;
+                            elemStride = roundedStride == alignedRegStride ? alignedRegStride : roundedStride;
+                        }
+                        else
+                        {
+                            elemStride = alignedRegStride;
+                        }
+                    }
+                    else
+                    {
+                        elemStride = matchedField.ByteSize > 0 ? matchedField.ByteSize : param.ElementStrideBytes;
+                    }
+                    if (matchedField.Rows != param.Rows
+                        || matchedField.Columns != param.Columns
+                        || (elemStride > 0 && elemStride != param.ElementStrideBytes)
+                        || elemCount != param.ArraySize)
+                    {
+                        updatedParams ??= (ShaderPreviewParameter[])buffer.Parameters.Clone();
+                        updatedParams[p] = param with
+                        {
+                            Rows = matchedField.Rows,
+                            Columns = matchedField.Columns,
+                            ElementStrideBytes = elemStride,
+                            ArraySize = elemCount
+                        };
+                    }
+                }
+
+                if (updatedParams != null)
+                {
+                    updatedBuffers ??= (ShaderPreviewBuffer[])buffers.Clone();
+                    updatedBuffers[b] = buffer with { Parameters = updatedParams };
+                }
+            }
+
+            return updatedBuffers;
         }
 
         internal static bool IsFrameDependentParameter(

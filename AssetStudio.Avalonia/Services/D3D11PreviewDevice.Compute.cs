@@ -71,23 +71,28 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     private void SetComputeOutputRaw(nint view, nint resource, int mipLevel, int slot)
     {
-        if ((uint)slot < CsUavSlots)
+        int maxSlots = _context1 != 0 ? CsUavSlots : 8;
+        if ((uint)slot >= (uint)maxSlots)
         {
-            if (_boundCsUavs[slot] == view)
-            {
-                return;
-            }
-            _boundCsUavs[slot] = view;
-            _boundCsUavResources[slot] = view != 0 ? resource : 0;
-            _boundCsUavMips[slot] = view != 0 ? mipLevel : -1;
-            if (view != 0)
-            {
-                _boundCsUavMask |= 1UL << slot;
-            }
-            else
-            {
-                _boundCsUavMask &= ~(1UL << slot);
-            }
+            throw new ArgumentOutOfRangeException(
+                nameof(slot),
+                slot,
+                $"Direct3D 11 compute UAV slot {slot} is outside the supported range [0, {maxSlots - 1}].");
+        }
+        if (_boundCsUavs[slot] == view)
+        {
+            return;
+        }
+        _boundCsUavs[slot] = view;
+        _boundCsUavResources[slot] = view != 0 ? resource : 0;
+        _boundCsUavMips[slot] = view != 0 ? mipLevel : -1;
+        if (view != 0)
+        {
+            _boundCsUavMask |= 1UL << slot;
+        }
+        else
+        {
+            _boundCsUavMask &= ~(1UL << slot);
         }
         if (view != 0)
         {

@@ -13,10 +13,15 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal sealed record CachedDxilModule(DxilProgram Program, DxilReflectionInfo Reflection);
 
+internal readonly record struct SpirVExternalValidationCacheKey(ShaderContentDigest SpirVDigest, string TargetEnv);
+
+internal readonly record struct SpirVExternalValidationOutcome(bool ToolAvailable, bool IsValid, string? Diagnostics);
+
 internal static class VulkanShaderArtifactCache
 {
     private const string DxilCacheSlot = "dxil.modules";
     private const string SpirVValidationCacheSlot = "spirv.validation";
+    private const string ExternalSpirVValCacheSlot = "spirv.external_val";
 
     internal static CachedDxilModule GetOrParseDxil(
         IShaderArtifactShareHub hub,
@@ -76,6 +81,34 @@ internal static class VulkanShaderArtifactCache
         return result;
     }
 
+    internal static SpirVExternalValidationOutcome GetOrValidateWithSpirVVal(
+        IShaderArtifactShareHub hub,
+        ReadOnlySpan<byte> spirvBytes,
+        string targetEnv,
+        ShaderContentDigest digest = default)
+    {
+        ArgumentNullException.ThrowIfNull(hub);
+        ShaderContentDigest resolvedDigest = digest.IsZero ? ShaderContentDigest.Compute(spirvBytes) : digest;
+        string normalizedEnv = string.IsNullOrWhiteSpace(targetEnv) ? string.Empty : targetEnv.Trim();
+        var key = new SpirVExternalValidationCacheKey(resolvedDigest, normalizedEnv);
+        var cache = hub.GetOrCreateCache<SpirVExternalValidationCacheKey, SpirVExternalValidationOutcome>(ExternalSpirVValCacheSlot);
+        if (cache.TryGet(key, out SpirVExternalValidationOutcome cached))
+        {
+            return cached;
+        }
+
+        byte[] copy = spirvBytes.ToArray();
+        return cache.GetOrAdd(
+            key,
+            k =>
+            {
+                bool ok = SpirVExternalValidator.TryValidateWithSpirVVal(copy, k.TargetEnv, out string? diagnostics, out bool toolAvailable);
+                return new SpirVExternalValidationOutcome(toolAvailable, ok, diagnostics);
+            },
+            out _,
+            out _);
+    }
+
     internal static ShaderContentDigest ComputeVulkanCapabilityDigest(
         VulkanShaderTargetProfile profile,
         bool enableDynamicDescriptorIndexing = false,
@@ -99,7 +132,9 @@ internal static class VulkanShaderArtifactCache
             TextureLimitsDigest: ShaderContentDigest.Zero,
             EnableDynamicDescriptorIndexing: enableDynamicDescriptorIndexing,
             EnableTypedBuffers: enableTypedBuffers,
-            AllowNonRasterStages: false).ComputeDigest();
+            AllowNonRasterStages: false,
+            SupportsShaderOutputViewportIndex: profile.SupportsShaderOutputViewportIndex,
+            MaxBoundDescriptorSets: profile.MaxBoundDescriptorSets).ComputeDigest();
 
     private static SpirVValidationResult MakeImmutableValidationResult(SpirVValidationResult result) =>
         new(
@@ -128,6 +163,46 @@ internal readonly record struct VulkanShaderTargetProfile(
     bool SupportsImageCubeArray,
     bool SupportsShaderOutputLayer = true)
 {
+    private readonly bool? _supportsShaderOutputViewportIndex;
+
+    public bool SupportsShaderOutputViewportIndex
+    {
+        get => _supportsShaderOutputViewportIndex ?? SupportsShaderOutputLayer;
+        init => _supportsShaderOutputViewportIndex = value;
+    }
+
+    public uint MaxBoundDescriptorSets { get; init; } = 0u;
+
+    public bool Equals(VulkanShaderTargetProfile other) =>
+        TargetApiVersion == other.TargetApiVersion &&
+        MaxSpirVVersion == other.MaxSpirVVersion &&
+        SupportsBindlessTextures == other.SupportsBindlessTextures &&
+        SupportsClipControlZeroToOne == other.SupportsClipControlZeroToOne &&
+        SupportsGeometryShader == other.SupportsGeometryShader &&
+        SupportsTessellationShader == other.SupportsTessellationShader &&
+        SupportsFragmentStoresAndAtomics == other.SupportsFragmentStoresAndAtomics &&
+        SupportsImageCubeArray == other.SupportsImageCubeArray &&
+        SupportsShaderOutputLayer == other.SupportsShaderOutputLayer &&
+        SupportsShaderOutputViewportIndex == other.SupportsShaderOutputViewportIndex &&
+        MaxBoundDescriptorSets == other.MaxBoundDescriptorSets;
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(TargetApiVersion);
+        hash.Add(MaxSpirVVersion);
+        hash.Add(SupportsBindlessTextures);
+        hash.Add(SupportsClipControlZeroToOne);
+        hash.Add(SupportsGeometryShader);
+        hash.Add(SupportsTessellationShader);
+        hash.Add(SupportsFragmentStoresAndAtomics);
+        hash.Add(SupportsImageCubeArray);
+        hash.Add(SupportsShaderOutputLayer);
+        hash.Add(SupportsShaderOutputViewportIndex);
+        hash.Add(MaxBoundDescriptorSets);
+        return hash.ToHashCode();
+    }
+
     internal static VulkanShaderTargetProfile DefaultVulkan11 => new(
         TargetApiVersion: VulkanApi.VK_API_VERSION_1_1,
         MaxSpirVVersion: SpirVConstants.Version13,
@@ -151,7 +226,11 @@ internal readonly record struct VulkanShaderTargetProfile(
             SupportsTessellationShader: caps.SupportsTessellationShader,
             SupportsFragmentStoresAndAtomics: caps.SupportsFragmentStoresAndAtomics,
             SupportsImageCubeArray: supportsImageCubeArray,
-            SupportsShaderOutputLayer: caps.SupportsShaderOutputLayer);
+            SupportsShaderOutputLayer: caps.SupportsShaderOutputLayer)
+        {
+            SupportsShaderOutputViewportIndex = caps.SupportsShaderOutputViewportIndex,
+            MaxBoundDescriptorSets = caps.MaxBoundDescriptorSets
+        };
     }
 
     internal string GlslangTargetEnv =>
@@ -189,6 +268,7 @@ internal sealed class VulkanShaderTranslator
     private long _inFlightCoalescedCount;
 
     internal IShaderArtifactShareHub ArtifactShareHub => _artifactHub;
+    public bool ValidateWithExternalSpirVVal { get; init; }
     internal long NativeSpirVCount => Interlocked.Read(ref _nativeSpirVCount);
     internal long TranslationCount => Interlocked.Read(ref _translationCount);
     internal long CacheHitCount => Interlocked.Read(ref _cacheHitCount);
@@ -278,6 +358,7 @@ internal sealed class VulkanShaderTranslator
         {
             var validation = VulkanShaderArtifactCache.GetOrValidateSpirV(_artifactHub, source, sourceDigest);
             ValidateSpirVMetadata(in validation, stage, entry, profile.MaxSpirVVersion);
+            RunExternalSpirVValIfEnabled(source, stage, profile, sourceDigest);
             Interlocked.Increment(ref _nativeSpirVCount);
             return new VulkanResolvedShader(source, PreviewShaderIrFormat.SpirV, WasTranslated: false, FromCache: false);
         }
@@ -383,6 +464,7 @@ internal sealed class VulkanShaderTranslator
 
                         byte[] customCompiled = TranslateCustom(source, format, stage, customDxbc, profile);
                         ValidateSpirV(customCompiled, stage, entry, profile.MaxSpirVVersion);
+                        RunExternalSpirVValIfEnabled(customCompiled, stage, profile);
                         return customCompiled;
                     }
 
@@ -416,6 +498,7 @@ internal sealed class VulkanShaderTranslator
                         {
                             byte[] produced = TranslateBuiltInOrExternal(source, format, stage, dxbc, dxil, profile, resolvedExternalToolPath);
                             ValidateSpirV(produced, stage, entry, profile.MaxSpirVVersion);
+                            RunExternalSpirVValIfEnabled(produced, stage, profile);
                             return produced;
                         },
                         bytes => TryValidateSpirVForCache(bytes, stage, entry, profile.MaxSpirVVersion),
@@ -465,6 +548,7 @@ internal sealed class VulkanShaderTranslator
                             byte[] compiled = VulkanExternalShaderCompiler.CompileExternal(source, format, stage, profile, resolvedVkd3dPath);
                             VulkanExternalShaderCompiler.MapDxbcRegisters(compiled, fallbackDxbc);
                             ValidateSpirV(compiled, stage, entry, profile.MaxSpirVVersion);
+                            RunExternalSpirVValIfEnabled(compiled, stage, profile);
                             return compiled;
                         },
                         bytes => TryValidateSpirVForCache(bytes, stage, entry, profile.MaxSpirVVersion),
@@ -554,6 +638,36 @@ internal sealed class VulkanShaderTranslator
         {
             Logger.Warning($"Cached SPIR-V failed validation and will be re-translated: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return false;
+        }
+    }
+
+    internal SpirVExternalValidationOutcome ValidateWithExternalSpirVValIfAvailable(
+        ReadOnlySpan<byte> spirv,
+        string targetEnv,
+        ShaderContentDigest digest = default) =>
+        VulkanShaderArtifactCache.GetOrValidateWithSpirVVal(_artifactHub, spirv, targetEnv, digest);
+
+    private void RunExternalSpirVValIfEnabled(
+        ReadOnlySpan<byte> spirv,
+        ShaderPreviewProgramKind stage,
+        VulkanShaderTargetProfile profile,
+        ShaderContentDigest digest = default)
+    {
+        if (!ValidateWithExternalSpirVVal)
+        {
+            return;
+        }
+
+        string targetEnv = profile.GlslangTargetEnv;
+        SpirVExternalValidationOutcome outcome = VulkanShaderArtifactCache.GetOrValidateWithSpirVVal(_artifactHub, spirv, targetEnv, digest);
+        if (!outcome.ToolAvailable)
+        {
+            Logger.Warning($"Optional spirv-val validation requested for {stage} ({targetEnv}), but spirv-val was not found.");
+            return;
+        }
+        if (!outcome.IsValid)
+        {
+            throw new InvalidDataException($"spirv-val validation failed for {stage} ({targetEnv}): {outcome.Diagnostics}");
         }
     }
 

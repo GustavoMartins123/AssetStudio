@@ -326,6 +326,7 @@ internal static unsafe class VulkanDeviceFactory
                 {
                     enabledDeviceExts.Add(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
                     shaderOutputLayer = true;
+                    shaderOutputViewportIndex = true;
                 }
                 if (!options.DisableDrawIndirectCount && hasDrawIndirectCountExt &&
                     enabledFeatures.MultiDrawIndirect != 0 && selectedProps.Limits.MaxDrawIndirectCount > 1)
@@ -475,7 +476,7 @@ internal static unsafe class VulkanDeviceFactory
             var caps = VulkanPhysicalDeviceProbe.BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue,
                 supportsMirrorClamp, bindless, counted && dev.CmdDrawIndexedIndirectCount != null, asyncCompute,
                 partiallyBound, updateAfterBind, variableCount, indexingProps, hasIndexingProps, shaderOutputLayer,
-                zeroCopyCaps, supportsMemoryBudget, memProps);
+                zeroCopyCaps, supportsMemoryBudget, memProps, shaderOutputViewportIndex);
 
             IShaderArtifactShareHub artifactHub = options.ArtifactShareHub ?? ShaderArtifactShareHub.Default;
             if (!string.IsNullOrWhiteSpace(options.PipelineCacheDirectory))

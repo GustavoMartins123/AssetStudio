@@ -5,9 +5,123 @@ using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
+internal enum VulkanFallbackResourceKind : byte
+{
+    DummyUniformBuffer = 0,
+    DummyStorageBuffer = 1,
+    DummySampledTexture = 2,
+    DefaultSampler = 3,
+    DummyStorageTexture = 4
+}
+
+internal readonly record struct VulkanDescriptorFallbackDiagnostic(
+    VulkanFallbackResourceKind ResourceKind,
+    int DescriptorSet,
+    int BindingSlot,
+    int SourceSlot,
+    bool IsCompute,
+    bool FromDxbc,
+    string Reason,
+    long HitCount = 1);
+
 internal sealed unsafe partial class VulkanPreviewDevice
 {
+    private readonly record struct DescriptorFallbackKey(
+        VulkanFallbackResourceKind ResourceKind,
+        int DescriptorSet,
+        int BindingSlot,
+        int SourceSlot,
+        bool IsCompute,
+        bool FromDxbc,
+        string Reason);
+
     private bool[] _scratchReusedSets = Array.Empty<bool>();
+    private readonly List<VulkanDescriptorFallbackDiagnostic> _descriptorFallbackDiagnostics = new();
+    private readonly Dictionary<DescriptorFallbackKey, int> _descriptorFallbackDiagnosticIndices = new();
+    private readonly object _descriptorFallbackDiagnosticsLock = new();
+
+    internal int DescriptorFallbackDiagnosticCount
+    {
+        get
+        {
+            lock (_descriptorFallbackDiagnosticsLock)
+            {
+                return _descriptorFallbackDiagnostics.Count;
+            }
+        }
+    }
+
+    internal IReadOnlyList<VulkanDescriptorFallbackDiagnostic> GetDescriptorFallbackDiagnostics()
+    {
+        lock (_descriptorFallbackDiagnosticsLock)
+        {
+            return _descriptorFallbackDiagnostics.Count == 0
+                ? Array.Empty<VulkanDescriptorFallbackDiagnostic>()
+                : _descriptorFallbackDiagnostics.ToArray();
+        }
+    }
+
+    internal void ClearDescriptorFallbackDiagnostics()
+    {
+        lock (_descriptorFallbackDiagnosticsLock)
+        {
+            _descriptorFallbackDiagnostics.Clear();
+            _descriptorFallbackDiagnosticIndices.Clear();
+        }
+    }
+
+    private void RecordDescriptorFallback(
+        VulkanFallbackResourceKind resourceKind,
+        MergedDescriptorBinding binding,
+        int sourceSlot,
+        bool isCompute,
+        string reason)
+    {
+        var key = new DescriptorFallbackKey(
+            resourceKind,
+            binding.Set,
+            binding.Binding,
+            sourceSlot,
+            isCompute,
+            binding.FromDxbc,
+            reason);
+        lock (_descriptorFallbackDiagnosticsLock)
+        {
+            if (_descriptorFallbackDiagnosticIndices.TryGetValue(key, out int existingIndex))
+            {
+                var existing = _descriptorFallbackDiagnostics[existingIndex];
+                _descriptorFallbackDiagnostics[existingIndex] = existing with { HitCount = existing.HitCount + 1L };
+                return;
+            }
+            _descriptorFallbackDiagnosticIndices[key] = _descriptorFallbackDiagnostics.Count;
+            _descriptorFallbackDiagnostics.Add(new VulkanDescriptorFallbackDiagnostic(
+                resourceKind,
+                binding.Set,
+                binding.Binding,
+                sourceSlot,
+                isCompute,
+                binding.FromDxbc,
+                reason,
+                HitCount: 1L));
+        }
+    }
+
+    private static string GetSampledTextureFallbackReason(ShaderPreviewTextureDimension dimension, bool matchedDimension)
+    {
+        if (!matchedDimension)
+        {
+            return "Unbound sampled texture (missing dimension dummy; fell back to Texture2D dummy)";
+        }
+        return dimension switch
+        {
+            ShaderPreviewTextureDimension.Texture2D => "Unbound sampled texture (Texture2D)",
+            ShaderPreviewTextureDimension.Texture2DArray => "Unbound sampled texture (Texture2DArray)",
+            ShaderPreviewTextureDimension.Cube => "Unbound sampled texture (Cube)",
+            ShaderPreviewTextureDimension.TextureCubeArray => "Unbound sampled texture (TextureCubeArray)",
+            ShaderPreviewTextureDimension.Texture3D => "Unbound sampled texture (Texture3D)",
+            _ => "Unbound sampled texture"
+        };
+    }
 
     private void CommitResolvedDescriptorUses(ulong graphicsSequence, ulong computeSequence)
     {
@@ -248,7 +362,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             int start = bufCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask);
+                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask, isCompute);
                                 _descriptors.ScratchBufInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
                                 _descriptors.BatchDescriptorKeyScratch.Add(buf); _descriptors.BatchDescriptorKeyScratch.Add(offset); _descriptors.BatchDescriptorKeyScratch.Add(range);
                             }
@@ -260,7 +374,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             int start = bufCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask);
+                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask, isCompute);
                                 if (dynamicOffsetCount >= outDynamicOffsets.Length)
                                 {
                                     Array.Resize(ref outDynamicOffsets, outDynamicOffsets.Length * 2);
@@ -313,7 +427,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             int start = imgCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                var tex = ResolveSampledTextureView(binding, arr, out ulong imgView, ref unpackedFallbackMask);
+                                var tex = ResolveSampledTextureView(binding, arr, out ulong imgView, ref unpackedFallbackMask, isCompute);
                                 sampledTextures.Add(tex);
                                 uint layout = (isCompute && IsBoundAsComputeStorageTexture(tex))
                                     ? VK_IMAGE_LAYOUT_GENERAL
@@ -329,7 +443,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             int start = imgCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                var tex = ResolveSampledTextureView(binding, arr, out ulong imgView, ref unpackedFallbackMask);
+                                var tex = ResolveSampledTextureView(binding, arr, out ulong imgView, ref unpackedFallbackMask, isCompute);
                                 ulong sampler = ResolveSamplerForCombined(binding, arr, isCompute, ref unpackedFallbackMask);
                                 sampledTextures.Add(tex);
                                 uint layout = (isCompute && IsBoundAsComputeStorageTexture(tex))
@@ -354,6 +468,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             write.PImageInfo = pImgInfos + start;
                             break;
                         }
+                        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                            throw new NotSupportedException($"Vulkan descriptor type {binding.DescriptorType} at set {binding.Set}, binding {binding.Binding} is not yet supported by descriptor binding.");
                     }
 
                     _descriptors.ScratchWrites[writeCount++] = write;
@@ -550,7 +667,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         baseOffset = 0UL;
     }
 
-    private void ResolveUniformBuffer(MergedDescriptorBinding binding, int arrayIndex, out ulong buffer, out ulong offset, out ulong range, ref byte unpackedFallbackMask)
+    private void ResolveUniformBuffer(MergedDescriptorBinding binding, int arrayIndex, out ulong buffer, out ulong offset, out ulong range, ref byte unpackedFallbackMask, bool isCompute = false)
     {
         int slot = binding.SourceSlot + arrayIndex;
         BoundConstantBuffer bound = default;
@@ -578,6 +695,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             unpackedFallbackMask |= UnpackedFallbackBuffer;
         }
+        RecordDescriptorFallback(
+            VulkanFallbackResourceKind.DummyUniformBuffer,
+            binding,
+            slot,
+            isCompute,
+            binding.FromDxbc ? "Unbound DXBC uniform buffer (cross-stage fallback disabled)" : "Unbound uniform buffer");
         buffer = _resources.DummyBuffer;
         offset = 0;
         range = DummyBufferBytes;
@@ -617,20 +740,30 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 }
                 if (!isCompute && _activeRenderPass.AppendTarget.IsValid)
                 {
-                    var append = _resources.GetAppendBuffer(_activeRenderPass.AppendTarget);
-                    _descriptors.ScratchAppendBuffers.Add(append);
-                    if (slot >= 128)
+                    int appendDataSlot = ResolveActiveDxbcAppendDataSlot();
+                    if (appendDataSlot >= 0 && (slot == appendDataSlot || slot == 128 + appendDataSlot))
                     {
-                        buffer = append.CounterBuffer;
-                        range = sizeof(uint);
+                        var append = _resources.GetAppendBuffer(_activeRenderPass.AppendTarget);
+                        _descriptors.ScratchAppendBuffers.Add(append);
+                        if (slot >= 128)
+                        {
+                            buffer = append.CounterBuffer;
+                            range = sizeof(uint);
+                        }
+                        else
+                        {
+                            buffer = append.DataBuffer;
+                            range = (ulong)(append.Capacity * append.ElementStride);
+                        }
+                        return;
                     }
-                    else
-                    {
-                        buffer = append.DataBuffer;
-                        range = (ulong)(append.Capacity * append.ElementStride);
-                    }
-                    return;
                 }
+                RecordDescriptorFallback(
+                    VulkanFallbackResourceKind.DummyStorageBuffer,
+                    binding,
+                    slot,
+                    isCompute,
+                    isCompute ? "Unbound DXBC compute UAV storage buffer" : "Unbound DXBC non-compute UAV storage buffer");
                 buffer = _resources.DummyBuffer;
                 range = DummyBufferBytes;
                 return;
@@ -646,6 +779,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
             {
                 unpackedFallbackMask |= UnpackedFallbackBuffer;
             }
+            RecordDescriptorFallback(
+                VulkanFallbackResourceKind.DummyStorageBuffer,
+                binding,
+                slot,
+                isCompute,
+                "Unbound DXBC SRV storage buffer");
             buffer = _resources.DummyBuffer;
             range = DummyBufferBytes;
             return;
@@ -769,8 +908,45 @@ internal sealed unsafe partial class VulkanPreviewDevice
             unpackedFallbackMask |= UnpackedFallbackBuffer;
             MarkBufferSetIndex(binding.Set);
         }
+        RecordDescriptorFallback(
+            VulkanFallbackResourceKind.DummyStorageBuffer,
+            binding,
+            slot,
+            isCompute,
+            "Unbound storage buffer");
         buffer = _resources.DummyBuffer;
         range = DummyBufferBytes;
+    }
+
+    private int ResolveActiveDxbcAppendDataSlot()
+    {
+        var sets = _activeGraphicsPipeline?.SetsByIndex;
+        if (sets == null)
+        {
+            return -1;
+        }
+
+        int firstDataSlot = -1;
+        for (int s = 0; s < sets.Length; s++)
+        {
+            var mergedSet = sets[s];
+            if (mergedSet == null) continue;
+            var bindings = mergedSet.Bindings;
+            for (int i = 0; i < bindings.Length; i++)
+            {
+                var b = bindings[i];
+                if (!b.FromDxbc || !b.IsDxbcUav) continue;
+                if (b.SourceSlot >= 128)
+                {
+                    return b.SourceSlot - 128;
+                }
+                if (firstDataSlot < 0 || b.SourceSlot < firstDataSlot)
+                {
+                    firstDataSlot = b.SourceSlot;
+                }
+            }
+        }
+        return firstDataSlot;
     }
 
     private void ResolveStructuredVkBuffer(BoundStructuredSource src, out ulong buffer, out ulong offset, out ulong range)
@@ -781,7 +957,14 @@ internal sealed unsafe partial class VulkanPreviewDevice
             var b = _resources.GetBuffer(src.Buffer);
             ResolveActiveBufferAndBaseOffset(b, out buffer, out offset);
             _descriptors.ScratchBuffers.Add((b, buffer));
-            range = (ulong)b.ByteSize;
+            if (b.RingActiveBuffer != 0 && buffer == b.RingActiveBuffer && b.RingDataBytes > 0)
+            {
+                range = (ulong)b.RingDataBytes;
+            }
+            else
+            {
+                range = offset < (ulong)b.ByteSize ? (ulong)b.ByteSize - offset : 0UL;
+            }
             return;
         }
         if (src.ComputeBuffer.IsValid)
@@ -823,10 +1006,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
     private static bool IsBoundAsComputeStorageTexture(VkTextureResource tex) =>
         tex.ComputeStorageBindCount > 0;
 
-    private VkTextureResource ResolveSampledTextureView(MergedDescriptorBinding binding, int arrayIndex, out ulong view, ref byte unpackedFallbackMask)
+    private VkTextureResource ResolveSampledTextureView(MergedDescriptorBinding binding, int arrayIndex, out ulong view, ref byte unpackedFallbackMask, bool isCompute = false)
     {
         int slot = binding.SourceSlot + arrayIndex;
-        VkTextureResource tex = ResolveSampledTexture(binding, arrayIndex, ref unpackedFallbackMask);
+        VkTextureResource tex = ResolveSampledTexture(binding, arrayIndex, ref unpackedFallbackMask, isCompute);
         int packed = PackDescriptorSlot(binding.Set, slot);
         for (int i = 0; i < binding.Stages.Length; i++)
         {
@@ -913,7 +1096,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         return view;
     }
 
-    private VkTextureResource ResolveSampledTexture(MergedDescriptorBinding binding, int arrayIndex, ref byte unpackedFallbackMask)
+    private VkTextureResource ResolveSampledTexture(MergedDescriptorBinding binding, int arrayIndex, ref byte unpackedFallbackMask, bool isCompute = false)
     {
         int slot = binding.SourceSlot + arrayIndex;
         if (binding.Strict)
@@ -927,8 +1110,15 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             unpackedFallbackMask |= UnpackedFallbackTexture;
         }
-        return _resources.DummyTextures.TryGetValue(binding.TextureDimension, out var dummy)
-            ? dummy
+        bool matchedDimension = _resources.DummyTextures.TryGetValue(binding.TextureDimension, out var dummy);
+        RecordDescriptorFallback(
+            VulkanFallbackResourceKind.DummySampledTexture,
+            binding,
+            slot,
+            isCompute,
+            GetSampledTextureFallbackReason(binding.TextureDimension, matchedDimension));
+        return matchedDimension
+            ? dummy!
             : _resources.DummyTextures[ShaderPreviewTextureDimension.Texture2D];
     }
 
@@ -952,6 +1142,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             unpackedFallbackMask |= UnpackedFallbackSampler;
         }
+        RecordDescriptorFallback(
+            VulkanFallbackResourceKind.DefaultSampler,
+            binding,
+            slot,
+            isCompute,
+            "Unbound sampler");
         return _resources.DefaultSampler;
     }
 
@@ -990,6 +1186,14 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             unpackedFallbackMask |= UnpackedFallbackSampler;
         }
+        RecordDescriptorFallback(
+            VulkanFallbackResourceKind.DefaultSampler,
+            binding,
+            explicitSamplerSlot,
+            isCompute,
+            explicitSamplerSlot != slot
+                ? "Unbound combined image sampler (associated sampler and texture slots unbound)"
+                : "Unbound combined image sampler");
         return _resources.DefaultSampler;
     }
 
@@ -1007,10 +1211,26 @@ internal sealed unsafe partial class VulkanPreviewDevice
             {
                 return _resources.GetTexture(dxOut);
             }
+            RecordDescriptorFallback(
+                VulkanFallbackResourceKind.DummyStorageTexture,
+                binding,
+                slot,
+                isCompute,
+                "Unbound DXBC UAV storage texture");
             return _resources.DummyStorageTexture!;
         }
         if (binding.Strict)
-            return _resources.GetTexture(isCompute ? _boundComputeOutputTextures[packed] : RequireBinding(_boundTextures, binding, slot));
+        {
+            if (isCompute)
+            {
+                if (!_boundComputeOutputTextures.TryGetValue(packed, out var computeHandle) || !computeHandle.IsValid)
+                {
+                    throw new InvalidOperationException($"Missing compute output storage texture at set {binding.Set}, binding {binding.Binding} (slot {slot}, packed {packed}).");
+                }
+                return _resources.GetTexture(computeHandle);
+            }
+            return _resources.GetTexture(RequireBinding(_boundTextures, binding, slot));
+        }
         if (packed != slot && _boundComputeOutputTextures.TryGetValue(packed, out var packedHandle) && packedHandle.IsValid)
         {
             return _resources.GetTexture(packedHandle);
@@ -1032,6 +1252,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             unpackedFallbackMask |= UnpackedFallbackTexture;
         }
+        RecordDescriptorFallback(
+            VulkanFallbackResourceKind.DummyStorageTexture,
+            binding,
+            slot,
+            isCompute,
+            "Unbound storage texture");
         return _resources.DummyStorageTexture!;
     }
 }

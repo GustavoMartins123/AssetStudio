@@ -20,6 +20,12 @@ internal sealed class DxbcSpirVControlFlowEmitter(
     private readonly Stack<LoopFrame> _loopStack = new();
     private readonly Stack<SwitchFrame> _switchStack = new();
     private readonly Stack<uint> _breakTargets = new();
+    private uint _activeHullPhaseContinue;
+    private uint _hullPhaseDoneVar;
+    private int _hullPhaseBaseLoop;
+    private int _hullPhaseBaseSwitch;
+    private uint _hullConstFalse;
+    private uint _hullConstTrue;
 
     private sealed class IfFrame(uint elseLabel, uint mergeLabel)
     {
@@ -147,8 +153,15 @@ internal sealed class DxbcSpirVControlFlowEmitter(
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, afterLabel, SpirVSelectionControl.None);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, cond, retLabel, afterLabel);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, retLabel);
-        DxbcSpirVStageIoEmitter.FlushOutputs(_ctx, _codec);
-        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Return);
+        if (_activeHullPhaseContinue != 0)
+        {
+            EmitHullPhaseEarlyExitBranch();
+        }
+        else
+        {
+            DxbcSpirVStageIoEmitter.FlushOutputs(_ctx, _codec);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Return);
+        }
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, afterLabel);
         _ctx.BlockTerminated = false;
     }
@@ -468,12 +481,11 @@ internal sealed class DxbcSpirVControlFlowEmitter(
         if (cpStart >= 0)
         {
             _ctx.BlockTerminated = false;
-            for (int i = cpStart; i < cpEnd; i++)
+            EmitHullPhaseInstructions(cpStart, cpEnd, emitInstruction);
+            if (!_ctx.BlockTerminated)
             {
-                if (instructions[i].Opcode == DxbcOpcode.Ret) break;
-                emitInstruction(instructions[i]);
+                DxbcSpirVStageIoEmitter.FlushOutputs(_ctx, _codec);
             }
-            DxbcSpirVStageIoEmitter.FlushOutputs(_ctx, _codec);
         }
         else
         {
@@ -516,19 +528,185 @@ internal sealed class DxbcSpirVControlFlowEmitter(
             foreach (var (start, end) in patchPhases)
             {
                 _ctx.BlockTerminated = false;
-                for (int i = start; i < end; i++)
-                {
-                    if (instructions[i].Opcode == DxbcOpcode.Ret) break;
-                    emitInstruction(instructions[i]);
-                }
+                EmitHullPhaseInstructions(start, end, emitInstruction);
             }
-            DxbcSpirVStageIoEmitter.FlushOutputs(_ctx, _codec);
+            if (!_ctx.BlockTerminated)
+            {
+                DxbcSpirVStageIoEmitter.FlushOutputs(_ctx, _codec);
+            }
             _ctx.InHullPatchConstantPhase = false;
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, mergeLabel);
+            if (!_ctx.BlockTerminated)
+            {
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, mergeLabel);
+            }
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, mergeLabel);
         }
 
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Return);
         _ctx.BlockTerminated = true;
+    }
+
+    private uint GetHullConstFalse()
+    {
+        if (_hullConstFalse == 0)
+        {
+            _hullConstFalse = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.ConstantFalse, _ctx.TBool, _hullConstFalse);
+        }
+        return _hullConstFalse;
+    }
+
+    private uint GetHullConstTrue()
+    {
+        if (_hullConstTrue == 0)
+        {
+            _hullConstTrue = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.ConstantTrue, _ctx.TBool, _hullConstTrue);
+        }
+        return _hullConstTrue;
+    }
+
+    private void EmitHullPhaseEarlyExitBranch()
+    {
+        if (_loopStack.Count > _hullPhaseBaseLoop || _switchStack.Count > _hullPhaseBaseSwitch)
+        {
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, _hullPhaseDoneVar, GetHullConstTrue());
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, _breakTargets.Peek());
+        }
+        else
+        {
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, _activeHullPhaseContinue);
+        }
+    }
+
+    private void EmitHullPhaseInstructions(int start, int end, Action<DxbcInstruction> emitInstruction)
+    {
+        var instructions = _ctx.Program.Instructions;
+        int baseIf = _ifStack.Count;
+        int baseLoop = _loopStack.Count;
+        int baseSwitch = _switchStack.Count;
+
+        bool needsPhaseExit = false;
+        bool needsDoneFlag = false;
+        int scanIf = 0;
+        int scanLoopOrSwitch = 0;
+        for (int i = start; i < end; i++)
+        {
+            uint op = instructions[i].Opcode;
+            if (op == DxbcOpcode.If) scanIf++;
+            else if (op == DxbcOpcode.EndIf && scanIf > 0) scanIf--;
+            else if (op is DxbcOpcode.Loop or DxbcOpcode.Switch) scanLoopOrSwitch++;
+            else if (op is DxbcOpcode.EndLoop or DxbcOpcode.EndSwitch && scanLoopOrSwitch > 0) scanLoopOrSwitch--;
+            else if (op == DxbcOpcode.RetC)
+            {
+                needsPhaseExit = true;
+                if (scanLoopOrSwitch > 0) needsDoneFlag = true;
+            }
+            else if (op == DxbcOpcode.Ret && (scanIf > 0 || scanLoopOrSwitch > 0))
+            {
+                needsPhaseExit = true;
+                if (scanLoopOrSwitch > 0) needsDoneFlag = true;
+            }
+        }
+
+        if (!needsPhaseExit)
+        {
+            for (int i = start; i < end; i++)
+            {
+                var inst = instructions[i];
+                bool atPhaseRoot = _ifStack.Count == baseIf && _loopStack.Count == baseLoop && _switchStack.Count == baseSwitch;
+                if (inst.Opcode == DxbcOpcode.Ret && atPhaseRoot)
+                {
+                    break;
+                }
+                emitInstruction(inst);
+            }
+            return;
+        }
+
+        uint prevContinue = _activeHullPhaseContinue;
+        uint prevDoneVar = _hullPhaseDoneVar;
+        int prevBaseLoop = _hullPhaseBaseLoop;
+        int prevBaseSwitch = _hullPhaseBaseSwitch;
+
+        uint headerLabel = _ctx.AllocId();
+        uint bodyLabel = _ctx.AllocId();
+        uint continueLabel = _ctx.AllocId();
+        uint mergeLabel = _ctx.AllocId();
+        uint doneVar = 0;
+        if (needsDoneFlag)
+        {
+            uint ptrFuncBool = _ctx.GetPointerType(SpirVStorageClass.Function, _ctx.TBool);
+            doneVar = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(_ctx.FuncVars, SpirVOp.Variable, ptrFuncBool, doneVar, SpirVStorageClass.Function, GetHullConstFalse());
+        }
+
+        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, headerLabel);
+        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, headerLabel);
+        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.LoopMerge, mergeLabel, continueLabel, SpirVLoopControl.None);
+        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, bodyLabel);
+        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, bodyLabel);
+        _ctx.BlockTerminated = false;
+
+        _activeHullPhaseContinue = continueLabel;
+        _hullPhaseDoneVar = doneVar;
+        _hullPhaseBaseLoop = baseLoop;
+        _hullPhaseBaseSwitch = baseSwitch;
+        try
+        {
+            for (int i = start; i < end; i++)
+            {
+                var inst = instructions[i];
+                bool atPhaseRoot = _ifStack.Count == baseIf && _loopStack.Count == baseLoop && _switchStack.Count == baseSwitch;
+                if (inst.Opcode == DxbcOpcode.Ret && atPhaseRoot)
+                {
+                    if (!_ctx.BlockTerminated)
+                    {
+                        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, continueLabel);
+                        _ctx.BlockTerminated = true;
+                    }
+                    break;
+                }
+                if (inst.Opcode == DxbcOpcode.Ret)
+                {
+                    if (!_ctx.BlockTerminated)
+                    {
+                        EmitHullPhaseEarlyExitBranch();
+                        _ctx.BlockTerminated = true;
+                    }
+                    continue;
+                }
+                emitInstruction(inst);
+                if (doneVar != 0 && !_ctx.BlockTerminated && inst.Opcode is DxbcOpcode.EndLoop or DxbcOpcode.EndSwitch)
+                {
+                    uint doneVal = _ctx.AllocId();
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Load, _ctx.TBool, doneVal, doneVar);
+                    uint exitLabel = _ctx.AllocId();
+                    uint resumeLabel = _ctx.AllocId();
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, resumeLabel, SpirVSelectionControl.None);
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, doneVal, exitLabel, resumeLabel);
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, exitLabel);
+                    EmitHullPhaseEarlyExitBranch();
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, resumeLabel);
+                    _ctx.BlockTerminated = false;
+                }
+            }
+        }
+        finally
+        {
+            _activeHullPhaseContinue = prevContinue;
+            _hullPhaseDoneVar = prevDoneVar;
+            _hullPhaseBaseLoop = prevBaseLoop;
+            _hullPhaseBaseSwitch = prevBaseSwitch;
+        }
+
+        if (!_ctx.BlockTerminated)
+        {
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, continueLabel);
+        }
+        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, continueLabel);
+        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, GetHullConstFalse(), headerLabel, mergeLabel);
+        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, mergeLabel);
+        _ctx.BlockTerminated = false;
     }
 }

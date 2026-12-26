@@ -78,9 +78,7 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                 {
                     if (other == binding || other.Binding >= binding.Binding + binding.DescriptorCount ||
                         binding.Binding >= other.Binding + other.DescriptorCount) continue;
-                    if (other.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                        binding.DescriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && other.DescriptorType == VK_DESCRIPTOR_TYPE_SAMPLER)
-                        throw new InvalidDataException($"Runtime descriptor slots overlap at set {set.SetIndex}, binding {binding.Binding}.");
+                    throw new InvalidDataException($"Runtime descriptor slots overlap at set {set.SetIndex}, binding {binding.Binding} with binding {other.Binding} (type {other.DescriptorType}).");
                 }
             }
         }
@@ -116,7 +114,7 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                 bool hasRuntime = false;
                 bool useUpdateAfterBind = false;
                 int totalEntries = 0;
-                uint uboCount = 0, dynUboCount = 0, sampledCount = 0, samplerCount = 0, combinedCount = 0, ssboCount = 0, storageImgCount = 0;
+                uint uboCount = 0, dynUboCount = 0, sampledCount = 0, samplerCount = 0, combinedCount = 0, ssboCount = 0, storageImgCount = 0, uniformTexelCount = 0, storageTexelCount = 0;
 
                 for (int i = 0; i < mergedSet.Bindings.Length; i++)
                 {
@@ -175,6 +173,8 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: combinedCount += (uint)descCount; break;
                         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: ssboCount += (uint)descCount; break;
                         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: storageImgCount += (uint)descCount; break;
+                        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: uniformTexelCount += (uint)descCount; break;
+                        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: storageTexelCount += (uint)descCount; break;
                     }
                     vkBindings[i] = new VkDescriptorSetLayoutBinding
                     {
@@ -210,7 +210,7 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
                 }
 
                 entriesPerSet[setIdx] = totalEntries;
-                requiredCountsPerSet[setIdx] = new VulkanDescriptorCounts(uboCount, sampledCount, samplerCount, combinedCount, ssboCount, storageImgCount, dynUboCount);
+                requiredCountsPerSet[setIdx] = new VulkanDescriptorCounts(uboCount, sampledCount, samplerCount, combinedCount, ssboCount, storageImgCount, dynUboCount, uniformTexelCount, storageTexelCount);
                 setHasRuntimeArray[setIdx] = hasRuntime;
                 setUsesUpdateAfterBind[setIdx] = useUpdateAfterBind;
 

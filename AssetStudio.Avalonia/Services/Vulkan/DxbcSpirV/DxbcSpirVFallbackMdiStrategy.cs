@@ -119,7 +119,7 @@ internal sealed class DxbcSpirVFallbackMdiStrategy(bool bindless)
         if (slot == 1 && MdiDrawDataSsboVar != 0)
         {
             uint drawIdx = ctx.AllocId();
-            uint drawIdxVar = ctx.Program.Stage == DxbcShaderStage.Vertex ? ctx.VsInstanceIndexVar : MdiDrawIndexInVar;
+            uint drawIdxVar = ctx.Program.Stage is DxbcShaderStage.Vertex or DxbcShaderStage.Domain ? ctx.VsInstanceIndexVar : MdiDrawIndexInVar;
             SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.Load, ctx.TUint, drawIdx, drawIdxVar);
             uint elemIdx = codec.EvalIndexUint(elementIndex);
             uint drawBase = ctx.AllocId();

@@ -69,17 +69,19 @@ internal static class VulkanExternalShaderCompiler
     // independently, so its sequential bindings can collide when linking VS and PS.
     internal static void MapDxbcRegisters(byte[] module, DxbcProgram program)
     {
-        var registers = new Dictionary<string, int>(StringComparer.Ordinal);
-        void Register(string name, int bank, int slot)
+        var registers = new Dictionary<(string Name, uint Space), int>();
+        void Register(string name, uint space, int bank, int slot)
         {
-            registers.Add(name, VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(program.Stage, bank, slot));
+            registers[(name, space)] = VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(program.Stage, bank, slot);
         }
-        foreach (var cb in program.ConstantBuffers) Register($"cb{cb.Slot}_0", SpirVDescriptorBindings.CbvBank, cb.Slot);
-        foreach (var t in program.Resources) Register($"t{t.Slot}", SpirVDescriptorBindings.SrvBank, t.Slot);
-        foreach (var s in program.Samplers) Register($"s{s.Slot}", SpirVDescriptorBindings.SamplerBank, s.Slot);
-        foreach (var u in program.UnorderedAccessViews) Register($"u{u.Slot}", SpirVDescriptorBindings.UavBank, u.Slot);
+        foreach (var cb in program.ConstantBuffers) Register($"cb{cb.Slot}_{cb.Space}", cb.Space, SpirVDescriptorBindings.CbvBank, cb.Slot);
+        foreach (var t in program.Resources) Register($"t{t.Slot}", t.Space, SpirVDescriptorBindings.SrvBank, t.Slot);
+        foreach (var s in program.Samplers) Register($"s{s.Slot}", s.Space, SpirVDescriptorBindings.SamplerBank, s.Slot);
+        foreach (var u in program.UnorderedAccessViews) Register($"u{u.Slot}", u.Space, SpirVDescriptorBindings.UavBank, u.Slot);
 
         var names = new Dictionary<uint, string>();
+        var descriptorSets = new Dictionary<uint, uint>();
+        var bindingDecorateOffsets = new List<int>();
         var words = MemoryMarshal.Cast<byte, uint>(module.AsSpan());
         for (int pos = SpirVConstants.HeaderWordCount; pos < words.Length;)
         {
@@ -97,15 +99,36 @@ internal static class VulkanExternalShaderCompiler
                 }
                 names[words[pos + 1]] = decodedName;
             }
-            if (op == SpirVOp.Decorate && size == 4 && words[pos + 2] == SpirVDecoration.Binding)
+            else if (op == SpirVOp.Decorate && size == 4 && words[pos + 2] == SpirVDecoration.DescriptorSet)
             {
-                if (!names.TryGetValue(words[pos + 1], out string? name) || !registers.Remove(name, out int binding))
-                {
-                    throw new InvalidDataException($"Cannot map translated descriptor '{name}' to a declared {program.Stage} register.");
-                }
-                words[pos + 3] = (uint)binding;
+                descriptorSets[words[pos + 1]] = words[pos + 3];
+            }
+            else if (op == SpirVOp.Decorate && size == 4 && words[pos + 2] == SpirVDecoration.Binding)
+            {
+                bindingDecorateOffsets.Add(pos);
             }
             pos += size;
+        }
+
+        for (int i = 0; i < bindingDecorateOffsets.Count; i++)
+        {
+            int pos = bindingDecorateOffsets[i];
+            uint varId = words[pos + 1];
+            uint space = descriptorSets.TryGetValue(varId, out uint ds) ? ds : 0u;
+            if (!names.TryGetValue(varId, out string? name))
+            {
+                throw new InvalidDataException($"Cannot map unnamed translated descriptor %{varId} (space {space}) to a declared {program.Stage} register.");
+            }
+            if (!registers.Remove((name, space), out int binding))
+            {
+                if (!(space != 0u
+                    && name.EndsWith("_0", StringComparison.Ordinal)
+                    && registers.Remove(($"{name[..^2]}_{space}", space), out binding)))
+                {
+                    throw new InvalidDataException($"Cannot map translated descriptor '{name}' (space {space}) to a declared {program.Stage} register.");
+                }
+            }
+            words[pos + 3] = (uint)binding;
         }
     }
 
@@ -133,7 +156,10 @@ internal static class VulkanExternalShaderCompiler
         }
 
         string? probed = ProbeExecutable(baseName, pathEnv, sdkEnv);
-        ExecutableLookupCache[key] = probed;
+        if (probed != null)
+        {
+            ExecutableLookupCache[key] = probed;
+        }
         fullPath = probed;
         return probed != null;
     }
@@ -201,7 +227,7 @@ internal static class VulkanExternalShaderCompiler
             };
             string[] options = dxbc
                 ? ["-x", "dxbc-tpf", "-b", "spirv-binary"]
-                : ["-V", "--target-env", profile.GlslangTargetEnv, "-S", suffix];
+                : ["-V", "--target-env", profile.GlslangTargetEnv, "--auto-map-bindings", "--auto-map-locations", "-S", suffix];
             foreach (string arg in options) start.ArgumentList.Add(arg);
             start.ArgumentList.Add("-o");
             start.ArgumentList.Add(output);

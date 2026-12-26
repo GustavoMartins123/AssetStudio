@@ -51,7 +51,9 @@ internal readonly record struct VulkanContextCapabilities(
     bool SupportsTextureCompressionAstcLdr = false,
     bool SupportsMemoryBudget = false,
     bool IsUnifiedMemory = false,
-    GpuMemoryArchitecture MemoryArchitecture = GpuMemoryArchitecture.Unknown);
+    GpuMemoryArchitecture MemoryArchitecture = GpuMemoryArchitecture.Unknown,
+    bool SupportsShaderOutputViewportIndex = false,
+    uint MaxBoundDescriptorSets = 0u);
 
 internal static unsafe class VulkanPhysicalDeviceProbe
 {
@@ -214,7 +216,8 @@ internal static unsafe class VulkanPhysicalDeviceProbe
         bool supportsShaderOutputLayer,
         VulkanZeroCopyCapabilities zeroCopyCaps,
         bool supportsMemoryBudget = false,
-        VkPhysicalDeviceMemoryProperties? memoryProperties = null)
+        VkPhysicalDeviceMemoryProperties? memoryProperties = null,
+        bool supportsShaderOutputViewportIndex = false)
     {
         string deviceName = ReadFixedUtf8(props.DeviceName, 256);
         bool isSoftware = IsSoftwareDevice(props.DeviceType, deviceName);
@@ -286,7 +289,9 @@ internal static unsafe class VulkanPhysicalDeviceProbe
             SupportsTextureCompressionAstcLdr: enabledFeatures.TextureCompressionASTC_LDR != 0,
             SupportsMemoryBudget: supportsMemoryBudget,
             IsUnifiedMemory: isUnifiedMemory,
-            MemoryArchitecture: architecture);
+            MemoryArchitecture: architecture,
+            SupportsShaderOutputViewportIndex: supportsShaderOutputViewportIndex,
+            MaxBoundDescriptorSets: props.Limits.MaxBoundDescriptorSets);
     }
 
     internal static (GpuMemoryArchitecture Architecture, bool IsUnifiedMemory) ClassifyMemoryArchitecture(
