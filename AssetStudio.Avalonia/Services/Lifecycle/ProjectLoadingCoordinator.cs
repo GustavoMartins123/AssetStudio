@@ -2512,10 +2512,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(host);
         if (host.ShouldSkipPreloadWindowForVideo(currentItem))
         {
-            lock (host.PreloaderLock)
-            {
-                preloaderCts?.Cancel();
-            }
+            ProjectLoadingService.CancelPreloadWindow(host.PreloaderLock, ref preloaderCts);
             return;
         }
 

@@ -1482,15 +1482,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         _animationPreviewCoordinator.CancelCurrent();
     }
     void IResourceLifetimeNavigationHost.CancelPreloader()
-    {
-        lock (preloaderLock)
-        {
-            preloaderCts?.Cancel();
-            preloaderCts?.Dispose();
-            preloaderCts = null;
-            preloadedUniqueIds.Clear();
-        }
-    }
+        => AssetStudio.Modding.ProjectLoadingService.CancelPreloadWindow(preloaderLock, ref preloaderCts, preloadedUniqueIds, clearPreloadedIds: true);
     void IResourceLifetimeNavigationHost.StopMediaAndTimersForNavigation()
     {
         Stop2DAnimation();

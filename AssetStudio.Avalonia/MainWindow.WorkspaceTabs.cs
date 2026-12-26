@@ -191,11 +191,11 @@ public partial class MainWindow : IWorkspaceTabHost
 
     void IWorkspaceTabHost.SetSearchBoxText(string text, bool cancelDebounce)
     {
-        if (cancelDebounce) listSearchDebounce?.Cancel();
+        if (cancelDebounce) _assetSelectionCoordinator?.CancelSearchDebounce();
         if (listSearch != null && !string.Equals(listSearch.Text ?? string.Empty, text, StringComparison.Ordinal))
         {
             listSearch.Text = text;
-            if (cancelDebounce) listSearchDebounce?.Cancel();
+            if (cancelDebounce) _assetSelectionCoordinator?.CancelSearchDebounce();
         }
     }
 

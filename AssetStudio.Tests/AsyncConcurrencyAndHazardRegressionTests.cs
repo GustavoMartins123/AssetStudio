@@ -795,6 +795,206 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
         Assert.Equal(0, GetPreloadWindowActiveWorkerCount(preloaderLock));
     }
 
+    private sealed class DelegateNavigationHost : IResourceLifetimeNavigationHost
+    {
+        private readonly Action _onCancelPreloader;
+
+        public DelegateNavigationHost(AssetLoadingService loadingService, Action onCancelPreloader)
+        {
+            LoadingService = loadingService;
+            _onCancelPreloader = onCancelPreloader;
+        }
+
+        public AssetLoadingService LoadingService { get; }
+        public void SnapshotAndSaveWorkspaceTabsIfReady() { }
+        public void TeardownActiveProjectSession() { }
+        public void CancelLazySceneHierarchyOperations() { }
+        public void CancelProgressiveScan() { }
+        public void CancelProjectAnalysis() { }
+        public void CancelPendingArenaCoalescedSort() { }
+        public void CancelPendingPreview() { }
+        public void CancelRequestCoordinators() { }
+        public void CancelPreloader() => _onCancelPreloader();
+        public void StopMediaAndTimersForNavigation() { }
+        public void FlushAvatarPreviewSettingsSave() { }
+    }
+
+    [Fact]
+    public async Task ReturnToProjects_AfterPreloadWorkerCompletesAndDisposesCts_NavigatesCleanlyWithoutObjectDisposedException()
+    {
+        using var temp = new TempTestDir("return-to-projects-disposed-cts");
+        using var am = new AssetsManager { LazyLoading = true };
+        var preloaderLock = new object();
+        var preloadedIds = new HashSet<string>(StringComparer.Ordinal) { "nav-uid-0" };
+        CancellationTokenSource? preloaderCts = null;
+
+        var items = Enumerable.Range(0, 6).Select(i =>
+        {
+            var handle = new AssetHandle
+            {
+                UniqueID = $"nav-uid-{i}",
+                Name = $"NavTex_{i}",
+                Type = ClassIDType.Texture2D,
+                PathID = i + 1
+            };
+            return new AssetItem(handle) { TypeString = "Texture2D" };
+        }).ToList();
+
+        ProjectLoadingService.UpdatePreloadWindow(
+            assetsManager: am,
+            isProgressiveIndexingActive: false,
+            visibleAssetItems: items,
+            currentItem: items[0],
+            preloaderLock: preloaderLock,
+            preloadedUniqueIds: preloadedIds,
+            preloaderCts: ref preloaderCts,
+            ensureLazyAssetReadyForPreview: static _ => { },
+            maxWindowSize: 3,
+            delayMilliseconds: 0);
+
+        await ProjectPreloadWindow.WaitForIdleAsync(preloaderLock).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotNull(preloaderCts);
+        Assert.Throws<ObjectDisposedException>(() => _ = preloaderCts!.Token);
+
+        using var root = new ApplicationCompositionRoot(new ApplicationCompositionOptions
+        {
+            UiDispatcher = ImmediateUiDispatcher.Instance,
+            ProjectManagerStore = new ProjectManagerStore(Path.Combine(temp.Root, "projects.json")),
+            ProductivityStore = new WorkspaceProductivityStore(Path.Combine(temp.Root, "workspace-productivity.json")),
+            SessionRecovery = new SessionRecoveryService(Path.Combine(temp.Root, "session-recovery.json")),
+            ModHistory = new ModHistoryStore(Path.Combine(temp.Root, "mod-history.json")),
+            ProjectAnalysis = new AssetStudio.Analysis.ProjectAnalysisService(Path.Combine(temp.Root, "analysis"))
+        });
+        using var lifecycle = new ApplicationLifecycleCoordinator(root.Scope);
+        using var lifetime = new ResourceLifetimeCoordinator(ImmediateUiDispatcher.Instance);
+        using var vm = new MainWindowViewModel(
+            dialogService: HeadlessDialogService.Instance,
+            dispatchToUi: static a => a(),
+            productivityStore: root.ProductivityStore,
+            sessionRecoveryService: root.SessionRecovery);
+
+        var navHost = new DelegateNavigationHost(
+            vm.LoadingService,
+            () => ProjectLoadingService.CancelPreloadWindow(preloaderLock, ref preloaderCts, preloadedIds, clearPreloadedIds: true));
+
+        var navigatedToProjects = false;
+        vm.CommandHandlers.OpenProjectManagerAsync = async () =>
+        {
+            navigatedToProjects = await lifecycle.ExecuteReturnToProjectManagerAsync(
+                isWindowClosingOrClosed: static () => false,
+                confirmLeaveScene3DSessionAsync: static () => Task.FromResult(true),
+                stopBackgroundWorkForNavigationAsync: () => lifetime.StopActiveBackgroundWorkForNavigationAsync(navHost),
+                resolveCurrentProjectId: static () => "project-1",
+                navigateToProjectManager: static _ => true);
+        };
+
+        await vm.OpenProjectManagerCommand.ExecuteAsync();
+
+        Assert.True(navigatedToProjects);
+        Assert.Null(preloaderCts);
+        Assert.Empty(preloadedIds);
+        Assert.DoesNotContain("Error:", vm.StatusText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ProjectPreloadWindow_CancelWhileWorkerActive_ClearsReferenceWithoutPrematureDispose()
+    {
+        using var am = new AssetsManager { LazyLoading = true };
+        var preloaderLock = new object();
+        var preloadedIds = new HashSet<string>(StringComparer.Ordinal) { "active-preload-id" };
+        CancellationTokenSource? preloaderCts = null;
+        using var workerStarted = new ManualResetEventSlim(false);
+        using var releaseWorker = new ManualResetEventSlim(false);
+
+        var items = Enumerable.Range(0, 4).Select(i =>
+        {
+            var handle = new AssetHandle
+            {
+                UniqueID = $"active-uid-{i}",
+                Name = $"ActiveTex_{i}",
+                Type = ClassIDType.Texture2D,
+                PathID = i + 1
+            };
+            return new AssetItem(handle) { TypeString = "Texture2D" };
+        }).ToList();
+
+        try
+        {
+            ProjectLoadingService.UpdatePreloadWindow(
+                assetsManager: am,
+                isProgressiveIndexingActive: false,
+                visibleAssetItems: items,
+                currentItem: items[0],
+                preloaderLock: preloaderLock,
+                preloadedUniqueIds: preloadedIds,
+                preloaderCts: ref preloaderCts,
+                ensureLazyAssetReadyForPreview: _ =>
+                {
+                    workerStarted.Set();
+                    releaseWorker.Wait(TimeSpan.FromSeconds(10));
+                },
+                maxWindowSize: 2,
+                delayMilliseconds: 0);
+
+            Assert.True(workerStarted.Wait(TimeSpan.FromSeconds(10)));
+            var activeCts = preloaderCts;
+            Assert.NotNull(activeCts);
+
+            ProjectLoadingService.CancelPreloadWindow(preloaderLock, ref preloaderCts, preloadedIds, clearPreloadedIds: true);
+
+            Assert.Null(preloaderCts);
+            Assert.Empty(preloadedIds);
+            Assert.True(activeCts!.IsCancellationRequested);
+            _ = activeCts.Token;
+
+            releaseWorker.Set();
+            await ProjectPreloadWindow.WaitForIdleAsync(preloaderLock).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(0, GetPreloadWindowActiveWorkerCount(preloaderLock));
+            Assert.Throws<ObjectDisposedException>(() => _ = activeCts.Token);
+        }
+        finally
+        {
+            releaseWorker.Set();
+        }
+    }
+
+    [Fact]
+    public async Task Scene3DShaderViewSessionState_ConcurrentPrepTokenAccessAndTeardown_NeverThrowsObjectDisposedException()
+    {
+        using var state = new Scene3DShaderViewSessionState();
+        var tasks = new List<Task>(4);
+        for (var worker = 0; worker < 4; worker++)
+        {
+            var id = worker;
+            tasks.Add(Task.Run(() =>
+            {
+                for (var i = 0; i < 500; i++)
+                {
+                    if ((i + id) % 3 == 0)
+                    {
+                        state.ReplacePrepCts(null);
+                    }
+                    else if ((i + id) % 3 == 1)
+                    {
+                        _ = state.ResetPrepToken();
+                    }
+                    else
+                    {
+                        _ = state.GetOrCreatePrepToken();
+                    }
+                }
+            }));
+        }
+
+        await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
+        state.Dispose();
+
+        Assert.True(state.GetOrCreatePrepToken().IsCancellationRequested);
+        Assert.True(state.ResetPrepToken().IsCancellationRequested);
+        Assert.Null(state.ReplacePrepCts(new CancellationTokenSource()));
+    }
+
     [Fact]
     public void AssetFileRegistry_ClearLoadedFilesKeepIndexPreservesRetainedEventsReadersAndStreams()
     {

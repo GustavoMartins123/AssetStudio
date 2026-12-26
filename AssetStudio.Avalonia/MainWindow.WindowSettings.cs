@@ -59,13 +59,7 @@ public partial class MainWindow
         assetsManager.InstanceCacheDirectory = string.Empty;
         var hasOtherSessions = ActiveSessionRegistry.HasOtherActiveSessions(_projectSessionScope);
         _projectSessionScope?.ShaderSceneCache.Clear(clearSharedSegmentCache: !hasOtherSessions);
-        lock (preloaderLock)
-        {
-            preloaderCts?.Cancel();
-            preloaderCts?.Dispose();
-            preloaderCts = null;
-            preloadedUniqueIds.Clear();
-        }
+        AssetStudio.Modding.ProjectLoadingService.CancelPreloadWindow(preloaderLock, ref preloaderCts, preloadedUniqueIds, clearPreloadedIds: true);
         ResetPreviewRelationCaches();
         Volatile.Write(ref _spriteDependenciesLoadedFor, null);
         if (!hasOtherSessions)

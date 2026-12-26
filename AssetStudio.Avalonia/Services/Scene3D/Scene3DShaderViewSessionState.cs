@@ -109,6 +109,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public long LatestVulkanPresentSeq;
     public bool DeferredPresentRetry { get; set; }
 
+    private readonly object _prepCtsLock = new();
     public CancellationTokenSource? PrepCts;
     public Scene3DPreviewSnapshot? Snapshot { get; set; }
 
@@ -272,13 +273,79 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
 
     public CancellationTokenSource? ReplacePrepCts(CancellationTokenSource? next)
     {
-        var previous = Interlocked.Exchange(ref PrepCts, next);
-        if (previous != null)
+        CancellationTokenSource? previous;
+        CancellationTokenSource? rejected = null;
+        lock (_prepCtsLock)
         {
-            try { previous.Cancel(); } catch (ObjectDisposedException) { }
-            previous.Dispose();
+            previous = PrepCts;
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                PrepCts = null;
+                rejected = next;
+            }
+            else
+            {
+                PrepCts = next;
+            }
         }
+
+        CancelAndDisposeCtsQuietly(previous);
+        if (rejected != null)
+        {
+            CancelAndDisposeCtsQuietly(rejected);
+            return null;
+        }
+
         return next;
+    }
+
+    public CancellationToken GetOrCreatePrepToken()
+    {
+        lock (_prepCtsLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return new CancellationToken(canceled: true);
+            }
+
+            PrepCts ??= new CancellationTokenSource();
+            return PrepCts.Token;
+        }
+    }
+
+    public CancellationToken ResetPrepToken()
+    {
+        CancellationTokenSource? previous;
+        CancellationToken token;
+        lock (_prepCtsLock)
+        {
+            previous = PrepCts;
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                PrepCts = null;
+                token = new CancellationToken(canceled: true);
+            }
+            else
+            {
+                var next = new CancellationTokenSource();
+                PrepCts = next;
+                token = next.Token;
+            }
+        }
+
+        CancelAndDisposeCtsQuietly(previous);
+        return token;
+    }
+
+    private static void CancelAndDisposeCtsQuietly(CancellationTokenSource? cts)
+    {
+        if (cts == null)
+        {
+            return;
+        }
+
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        try { cts.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     public static Scene3DStreamTextureUsageMap BuildStreamTextureUsageMap(Scene3DPreviewSnapshot snapshot)

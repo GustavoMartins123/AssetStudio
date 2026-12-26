@@ -250,6 +250,9 @@ public sealed class AssetSelectionCoordinator : IDisposable
         }
     }
 
+    public void CancelSearchDebounce()
+        => CancelQuietly(Volatile.Read(ref _listSearchDebounce));
+
     public void CancelAndDisposeSearchDebounce()
     {
         var previous = Interlocked.Exchange(ref _listSearchDebounce, null);

@@ -134,7 +134,7 @@ public partial class MainWindow
             }
         }
 
-        public void CancelListSearchDebounce() => window.listSearchDebounce?.Cancel();
+        public void CancelListSearchDebounce() => window._assetSelectionCoordinator?.CancelSearchDebounce();
 
         public void ResetFilterTypeMenuAndSearchBox()
         {

@@ -831,12 +831,16 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     private void EnsurePrepCtsAndResumeEnvironmentIfNeeded()
     {
-        if (_state.Worker == null || _state.Snapshot == null || _state.PrepCts != null)
+        if (_state.Worker == null || _state.Snapshot == null || Volatile.Read(ref _state.PrepCts) != null)
         {
             return;
         }
 
-        var prepToken = _state.ReplacePrepCts(new CancellationTokenSource())!.Token;
+        var prepToken = _state.ResetPrepToken();
+        if (prepToken.IsCancellationRequested)
+        {
+            return;
+        }
         if (_state.AssetSession != null && !_state.EnvironmentLoadCompleted)
         {
             var freshReq = _host.CaptureViewRequest();
@@ -1199,7 +1203,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 }
             }
 
-            var prepToken = (_state.PrepCts ?? _state.ReplacePrepCts(new CancellationTokenSource()))!.Token;
+            var prepToken = _state.GetOrCreatePrepToken();
             _uploads.DispatchFastFallbackMeshUploads(
                 _state.Worker,
                 toUpload,
@@ -1423,7 +1427,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         bool dirtyChanged = isNewSnapshot || dirtyVersion != _state.LastCapturedDirtyVersion;
         bool isImmediateInput = RecordCapturedFrameState(request, dirtyVersion, isNewSnapshot, dirtyChanged, worker);
-        var prepToken = (_state.PrepCts ?? _state.ReplacePrepCts(new CancellationTokenSource()))!.Token;
+        var prepToken = _state.GetOrCreatePrepToken();
         int generation = _state.Generation;
 
         _uploads.SyncLiveOverrideFallbackMaterials(worker, request, generation, prepToken);
@@ -2265,7 +2269,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _host.CancelDeferredPresentRetry();
         _host.InvalidatePendingSurfacePresents();
 
-        var prepToken = _state.ReplacePrepCts(new CancellationTokenSource())!.Token;
+        var prepToken = _state.ResetPrepToken();
         _host.SetShaderFrame(null);
 
         var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;

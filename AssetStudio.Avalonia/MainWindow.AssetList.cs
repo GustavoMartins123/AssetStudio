@@ -458,7 +458,7 @@ public partial class MainWindow
 
             var newSelectedItem = AssetListDataGrid.SelectedItem as AssetItem;
             if (newSelectedItem != null) UpdatePreloadWindow(newSelectedItem);
-            else lock (preloaderLock) { preloaderCts?.Cancel(); }
+            else AssetStudio.Modding.ProjectLoadingService.CancelPreloadWindow(preloaderLock, ref preloaderCts);
 
             AssetListViewModel.TryGetAssetSelectionKey(newSelectedItem, out var newSelectedKey);
             if (newSelectedKey != oldSelectedKey)

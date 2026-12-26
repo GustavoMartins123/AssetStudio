@@ -218,6 +218,42 @@ namespace AssetStudio.Modding
             return (sortedItemsToLoad, toUnload);
         }
 
+        internal static void CancelPreloadWindow(
+            object preloaderLock,
+            ref CancellationTokenSource? preloaderCts,
+            HashSet<string>? preloadedUniqueIds = null,
+            bool clearPreloadedIds = false)
+        {
+            if (preloaderLock == null)
+            {
+                return;
+            }
+
+            CtsLease? priorLeaseToCancel;
+            CancellationTokenSource? unmanagedPriorCts;
+
+            lock (preloaderLock)
+            {
+                if (States.TryGetValue(preloaderLock, out var state))
+                {
+                    CapturePriorCtsLocked(state, ref preloaderCts, out priorLeaseToCancel, out unmanagedPriorCts);
+                }
+                else
+                {
+                    priorLeaseToCancel = null;
+                    unmanagedPriorCts = preloaderCts;
+                    preloaderCts = null;
+                }
+
+                if (clearPreloadedIds)
+                {
+                    preloadedUniqueIds?.Clear();
+                }
+            }
+
+            CancelPrior(priorLeaseToCancel, unmanagedPriorCts);
+        }
+
         internal static void UpdatePreloadWindow(
             AssetsManager assetsManager,
             bool isProgressiveIndexingActive,

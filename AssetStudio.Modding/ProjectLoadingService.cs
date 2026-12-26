@@ -746,5 +746,16 @@ namespace AssetStudio.Modding
                 shouldPausePreload,
                 maxTotalPreloadBytes,
                 maxSingleItemPreloadBytes);
+
+        public static void CancelPreloadWindow(
+            object preloaderLock,
+            ref CancellationTokenSource? preloaderCts,
+            HashSet<string>? preloadedUniqueIds = null,
+            bool clearPreloadedIds = false) =>
+            ProjectPreloadWindow.CancelPreloadWindow(
+                preloaderLock,
+                ref preloaderCts,
+                preloadedUniqueIds,
+                clearPreloadedIds);
     }
 }

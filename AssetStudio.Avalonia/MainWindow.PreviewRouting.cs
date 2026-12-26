@@ -396,7 +396,7 @@ public partial class MainWindow : Window
                 ClearPreview("Preview Panel");
             else if (!ViewModel.Scene3DPreview.IsLoading)
                 ScheduleLazyLruEviction(keepAtLeastOne: false);
-            lock (preloaderLock) { preloaderCts?.Cancel(); }
+            AssetStudio.Modding.ProjectLoadingService.CancelPreloadWindow(preloaderLock, ref preloaderCts);
         }, "MainWindow.AssetListDataGrid_SelectionChanged");
     }
 

@@ -116,6 +116,7 @@ internal sealed class SceneStreamState
         if (old != null)
         {
             try { old.Cancel(); }
+            catch (ObjectDisposedException) { }
             finally { old.Dispose(); }
         }
         return next;
