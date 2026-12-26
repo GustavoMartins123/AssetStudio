@@ -188,6 +188,11 @@ namespace AssetStudio
             var customRenderQueue = ResolveEffectiveRenderQueue(material);
 
             var resolvedTex2Ds = BuildTexture2DMap(texEnvs, resolvedTextures);
+            var reconstructed = UnifiedMaterialReconstructor.ReconstructWithTextures(
+                material,
+                instanceOverrides: null,
+                resolvedShaderName: resolvedShaderName,
+                resolvedTextures: resolvedTextures);
             var pbrSurface = MaterialPbrApproximationResolver.Resolve(material, resolvedShaderName, resolvedTex2Ds);
 
             return BuildCore(
@@ -197,6 +202,7 @@ namespace AssetStudio
                 shader: shader,
                 shaderName: resolvedShaderName,
                 pbrSurface: pbrSurface,
+                reconstructed: reconstructed,
                 colors: colors,
                 floats: floats,
                 ints: ints,
@@ -258,6 +264,21 @@ namespace AssetStudio
                 ? new Dictionary<string, string>(tags, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+            var reconstructed = UnifiedMaterialReconstructor.ReconstructFromMergedProperties(
+                materialName: materialName ?? string.Empty,
+                shaderName: resolvedShaderName,
+                colors: colorDict,
+                floats: floatDict,
+                ints: intDict,
+                texEnvs: texEnvDict,
+                keywords: keywordSet,
+                tags: tagDict,
+                renderQueue: customRenderQueue,
+                shader: shader,
+                resolvedTextures: resolvedTextures,
+                sourceFile: sourceFile ?? string.Empty,
+                pathId: pathId);
+
             var pbrSurface = MaterialPbrApproximationResolver.ResolveFromMergedProperties(
                 materialName: materialName ?? string.Empty,
                 shaderName: resolvedShaderName,
@@ -275,6 +296,7 @@ namespace AssetStudio
                 shader: shader,
                 shaderName: resolvedShaderName,
                 pbrSurface: pbrSurface,
+                reconstructed: reconstructed,
                 colors: colorDict,
                 floats: floatDict,
                 ints: intDict,
@@ -335,6 +357,7 @@ namespace AssetStudio
             Shader? shader,
             string shaderName,
             MaterialPbrSurface pbrSurface,
+            ReconstructedMaterial reconstructed,
             Dictionary<string, Color> colors,
             Dictionary<string, float> floats,
             Dictionary<string, int> ints,
@@ -390,6 +413,7 @@ namespace AssetStudio
                     mappedSlot,
                     propDecl,
                     pbrSurface,
+                    reconstructed,
                     resolvedTextures);
 
                 textureSlots.Add(slotRecord);
@@ -645,7 +669,8 @@ namespace AssetStudio
                 UnknownProperties = unknownProps,
                 TextureSlots = textureSlots,
                 Diagnostics = diagnostics,
-                ConversionDiagnostic = conversionDiagnostic
+                ConversionDiagnostic = conversionDiagnostic,
+                Reconstructed = reconstructed
             };
         }
 
@@ -1194,6 +1219,7 @@ namespace AssetStudio
             string? mappedSlot,
             SerializedProperty? shaderPropDecl,
             MaterialPbrSurface pbrSurface,
+            ReconstructedMaterial reconstructed,
             IReadOnlyDictionary<string, Texture?>? resolvedTextures)
         {
             Texture? texture = null;
@@ -1330,6 +1356,9 @@ namespace AssetStudio
             float sy = SanitizeFinite(texEnv.m_Scale.Y, 1f);
             float ox = SanitizeFinite(texEnv.m_Offset.X, 0f);
             float oy = SanitizeFinite(texEnv.m_Offset.Y, 0f);
+            var binding = reconstructed.AllTextureBindings.FirstOrDefault(b => string.Equals(b.PropertyName, propertyName, StringComparison.OrdinalIgnoreCase));
+            var sampler = binding?.Sampler ?? MaterialSamplerSettings.FromTexture(texture);
+            int uvChannel = binding?.UvChannel ?? 0;
 
             return new MaterialTextureSlotRecord
             {
@@ -1351,6 +1380,8 @@ namespace AssetStudio
                 MipCount = mipCount,
                 Scale = new[] { sx, sy },
                 Offset = new[] { ox, oy },
+                UvChannel = uvChannel,
+                Sampler = sampler,
                 Fidelity = fidelity,
                 IsUnknownSlot = isUnknownSlot,
                 Notes = notes
@@ -1385,19 +1416,8 @@ namespace AssetStudio
         {
             if (isNormalMap)
             {
-                if (format is TextureFormat.BC5 or TextureFormat.EAC_RG or TextureFormat.EAC_RG_SIGNED)
-                {
-                    return "BC5_RG_ReconstructZ";
-                }
-                if (format is TextureFormat.DXT5 or TextureFormat.DXT5Crunched)
-                {
-                    return "DXT5nm_AG_To_RG";
-                }
-                if (format.HasValue && format.Value.ToString().StartsWith("ASTC_", StringComparison.Ordinal))
-                {
-                    return "ASTC_Normal_AG";
-                }
-                return "RGB_TangentSpace";
+                var descriptor = NormalMapReconstruction.Classify(format ?? 0, propertyName: propertyName);
+                return descriptor.SwizzleHint;
             }
 
             if (string.Equals(mappedSlot, "MaskMap", StringComparison.Ordinal)
@@ -1640,10 +1660,9 @@ namespace AssetStudio
 
         private static Shader? ResolveMaterialShader(Material mat)
         {
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 if (TryGetPPtrSafe(current.m_Shader, out var shader) && shader != null)
                 {
@@ -1660,10 +1679,9 @@ namespace AssetStudio
         private static Dictionary<string, Color> CollectEffectiveColors(Material mat)
         {
             var result = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 var arr = current.m_SavedProperties?.m_Colors;
                 if (arr != null)
@@ -1687,10 +1705,9 @@ namespace AssetStudio
         private static Dictionary<string, float> CollectEffectiveFloats(Material mat)
         {
             var result = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 var arr = current.m_SavedProperties?.m_Floats;
                 if (arr != null)
@@ -1714,10 +1731,9 @@ namespace AssetStudio
         private static Dictionary<string, int> CollectEffectiveInts(Material mat)
         {
             var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 var arr = current.m_SavedProperties?.m_Ints;
                 if (arr != null)
@@ -1741,10 +1757,9 @@ namespace AssetStudio
         private static HashSet<string> CollectEffectiveKeywords(Material mat)
         {
             var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 if (current.m_ValidKeywords != null)
                 {
@@ -1767,10 +1782,9 @@ namespace AssetStudio
         private static Dictionary<string, string> CollectEffectiveTags(Material mat)
         {
             var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 if (current.stringTagMap != null)
                 {
@@ -1792,10 +1806,9 @@ namespace AssetStudio
 
         private static int ResolveEffectiveRenderQueue(Material mat)
         {
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 if (current.m_CustomRenderQueue > 0)
                 {

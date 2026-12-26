@@ -1551,9 +1551,12 @@ namespace AssetStudio
                 && (long)alphaInterior * 100L >= (long)sampled * 15L;
         }
 
+        public static bool IsLikelyAstcAgNormalMap(ReadOnlySpan<byte> bgra)
+            => NormalMapReconstruction.IsLikelyAstcAgNormalMap(bgra);
+
         /// <summary>
-        /// Unpacks Unity DXT5nm or BC5 normal map data in-place (BGRA32 layout) into standard
-        /// tangent-space RGB normal maps with reconstructed blue (Z) channel and opaque alpha (255).
+        /// Unpacks Unity DXT5nm, BC5, EAC_RG, EAC_RG_SIGNED, or ASTC AG normal map data in-place (BGRA32 layout)
+        /// into standard tangent-space RGB normal maps with reconstructed blue (Z) channel and opaque alpha (255).
         /// </summary>
         /// <returns><c>true</c> if the buffer was unpacked; <c>false</c> if left unchanged.</returns>
         public static bool UnpackNormalMapBgra32(Span<byte> bgra, TextureFormat format, bool forceUnpack = false)
@@ -1561,6 +1564,47 @@ namespace AssetStudio
 
         internal static bool UnpackNormalMapBgra32(Span<byte> bgra, TextureFormat format, bool forceUnpack, bool forceScalar)
             => TextureSimdKernels.UnpackNormalMapBgra32(bgra, format, forceUnpack, forceScalar);
+
+        public static bool UnpackNormalMapBgra32(
+            Span<byte> bgra,
+            TextureFormat format,
+            bool isNormalMap,
+            bool forceUnpack,
+            float normalScale = 1f,
+            bool flipGreen = false,
+            NormalMapEncoding? explicitEncoding = null)
+            => TextureSimdKernels.UnpackNormalMapBgra32(bgra, format, isNormalMap, forceUnpack, normalScale, flipGreen, explicitEncoding, forceScalar: false);
+
+        internal static bool UnpackNormalMapBgra32(
+            Span<byte> bgra,
+            TextureFormat format,
+            bool isNormalMap,
+            bool forceUnpack,
+            float normalScale,
+            bool flipGreen,
+            NormalMapEncoding? explicitEncoding,
+            bool forceScalar)
+            => TextureSimdKernels.UnpackNormalMapBgra32(bgra, format, isNormalMap, forceUnpack, normalScale, flipGreen, explicitEncoding, forceScalar);
+
+        public static bool UnpackNormalMapBgra32(
+            Span<byte> bgra,
+            NormalMapDescriptor descriptor,
+            bool forceUnpack = false,
+            bool forceScalar = false)
+        {
+            ArgumentNullException.ThrowIfNull(descriptor);
+            bool flipGreen = descriptor.VerticalOrientation == NormalMapVerticalOrientation.DirectXNegativeY;
+            return TextureSimdKernels.UnpackNormalMapBgra32(
+                bgra,
+                descriptor.SourceFormat ?? 0,
+                isNormalMap: true,
+                forceUnpack: forceUnpack,
+                normalScale: descriptor.Scale,
+                flipGreen: flipGreen,
+                explicitEncoding: descriptor.Encoding == NormalMapEncoding.Unknown ? null : descriptor.Encoding,
+                forceScalar: forceScalar,
+                verifyEncodingFromPixels: !descriptor.IsEncodingVerifiedFromPixels);
+        }
 
         private bool DecodeYUY2(ReadOnlySpan<byte> image_data, Span<byte> buff, bool forceScalar)
             => TextureSimdKernels.DecodeYUY2(image_data, buff, m_Width, m_Height, forceScalar);

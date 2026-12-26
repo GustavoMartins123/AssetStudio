@@ -137,6 +137,8 @@ namespace AssetStudio
         public int MipCount { get; init; }
         public float[] Scale { get; init; } = new[] { 1f, 1f };
         public float[] Offset { get; init; } = new[] { 0f, 0f };
+        public int UvChannel { get; init; }
+        public MaterialSamplerSettings? Sampler { get; init; }
         public MaterialFidelityLevel Fidelity { get; init; } = MaterialFidelityLevel.Unsupported;
         public bool IsUnknownSlot { get; init; }
         public string? Notes { get; init; }
@@ -167,6 +169,9 @@ namespace AssetStudio
         public IReadOnlyList<MaterialTextureSlotRecord> TextureSlots { get; init; } = Array.Empty<MaterialTextureSlotRecord>();
         public IReadOnlyList<string> Diagnostics { get; init; } = Array.Empty<string>();
         public MaterialConversionDiagnostic? ConversionDiagnostic { get; init; }
+
+        [JsonIgnore]
+        public ReconstructedMaterial? Reconstructed { get; init; }
 
         /// <summary>
         /// Serializes this document to deterministic UTF-8 JSON with stable property ordering.

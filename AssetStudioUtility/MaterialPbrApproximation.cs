@@ -90,6 +90,7 @@ namespace AssetStudio
 
     public sealed class MaterialPbrSurface
     {
+        public ReconstructedMaterial? Reconstructed { get; init; }
         public HdrpLitMaterial? HdrpLit { get; init; }
         public string MaterialName { get; init; } = string.Empty;
         public string ShaderName { get; init; } = string.Empty;
@@ -672,6 +673,21 @@ namespace AssetStudio
             var renderQueue = ResolveEffectiveRenderQueue(material);
             var shaderCullOff = ResolveShaderCullOffFromMaterial(material);
             var composite = shaderMeta?.ClassifyComposite(material) ?? ShaderCompositeClassification.None;
+            IReadOnlyDictionary<string, Texture?>? widenedTextures = null;
+            if (resolvedTextures is { Count: > 0 })
+            {
+                var texMap = new Dictionary<string, Texture?>(resolvedTextures.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in resolvedTextures)
+                {
+                    texMap[kv.Key] = kv.Value;
+                }
+                widenedTextures = texMap;
+            }
+            var reconstructed = UnifiedMaterialReconstructor.ReconstructWithTextures(
+                material,
+                instanceOverrides: null,
+                resolvedShaderName: resolvedShaderName,
+                resolvedTextures: widenedTextures);
 
             return ResolveCore(
                 materialName: material.m_Name ?? string.Empty,
@@ -689,7 +705,8 @@ namespace AssetStudio
                 shaderCullOff: shaderCullOff,
                 mainTextureProperty: shaderMeta?.DeclaredMainTextureProperty ?? GetDeclaredMainTexture(shader),
                 shaderMetadata: shaderMeta,
-                composite: composite);
+                composite: composite,
+                reconstructed: reconstructed);
         }
 
         /// <summary>
@@ -707,7 +724,8 @@ namespace AssetStudio
             int renderQueue,
             string? mainTextureProperty = null,
             ShaderPropertyMetadata? shaderMetadata = null,
-            ShaderCompositeClassification? composite = null)
+            ShaderCompositeClassification? composite = null,
+            ReconstructedMaterial? reconstructed = null)
         {
             return ResolveCore(
                 materialName: materialName ?? string.Empty,
@@ -883,7 +901,8 @@ namespace AssetStudio
             bool shaderCullOff = false,
             string? mainTextureProperty = null,
             ShaderPropertyMetadata? shaderMetadata = null,
-            ShaderCompositeClassification? composite = null)
+            ShaderCompositeClassification? composite = null,
+            ReconstructedMaterial? reconstructed = null)
         {
             var (subFamily, subLabel) = ClassifySubFamily(shaderName, materialName);
             var shaderFamily = ShaderConversionClassifier.DescribeShaderFamily(shaderName);
@@ -1478,6 +1497,7 @@ namespace AssetStudio
 
             return new MaterialPbrSurface
             {
+                Reconstructed = reconstructed,
                 MaterialName = materialName,
                 ShaderName = shaderName,
                 ShaderFamily = shaderFamily,
@@ -2172,10 +2192,9 @@ namespace AssetStudio
 
         private static bool ResolveShaderCullOffFromMaterial(Material mat)
         {
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 if (TryGetPPtrSafe(current.m_Shader, out var shader) && shader != null)
                 {
@@ -2229,10 +2248,9 @@ namespace AssetStudio
 
         private static Shader? ResolveMaterialShader(Material mat)
         {
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 if (TryGetPPtrSafe(current.m_Shader, out var shader) && shader != null)
                 {
@@ -2284,10 +2302,9 @@ namespace AssetStudio
         private static Dictionary<string, Color> CollectEffectiveColors(Material mat)
         {
             var result = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 var arr = current.m_SavedProperties?.m_Colors;
                 if (arr != null)
@@ -2312,10 +2329,9 @@ namespace AssetStudio
         private static Dictionary<string, float> CollectEffectiveFloatsAndInts(Material mat)
         {
             var result = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 var floats = current.m_SavedProperties?.m_Floats;
                 if (floats != null)
@@ -2351,10 +2367,9 @@ namespace AssetStudio
         public static Dictionary<string, UnityTexEnv> CollectEffectiveTexEnvs(Material mat)
         {
             var result = new Dictionary<string, UnityTexEnv>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 var texEnvs = current.m_SavedProperties?.m_TexEnvs;
                 if (texEnvs != null)
@@ -2386,10 +2401,9 @@ namespace AssetStudio
         private static HashSet<string> CollectEffectiveKeywords(Material mat)
         {
             var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 if (current.m_ValidKeywords != null)
                 {
@@ -2413,10 +2427,9 @@ namespace AssetStudio
         private static Dictionary<string, string> CollectEffectiveTags(Material mat)
         {
             var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 if (current.stringTagMap != null)
                 {
@@ -2439,10 +2452,9 @@ namespace AssetStudio
 
         private static int ResolveEffectiveRenderQueue(Material mat)
         {
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = mat;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 if (current.m_CustomRenderQueue > 0)
                 {

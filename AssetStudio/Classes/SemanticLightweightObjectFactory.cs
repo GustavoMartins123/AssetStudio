@@ -118,6 +118,8 @@ namespace AssetStudio
                 mat.m_Parent = parent;
                 mat.m_ValidKeywords = Array.Empty<string>();
                 mat.m_InvalidKeywords = Array.Empty<string>();
+                mat.m_ModifiedSerializedProperties = Array.Empty<string>();
+                mat.m_LockedProperties = Array.Empty<string>();
                 mat.stringTagMap = Array.Empty<KeyValuePair<string, string>>();
                 mat.disabledShaderPasses = Array.Empty<string>();
                 mat.m_BuildTextureStacks = Array.Empty<BuildTextureStackReference>();

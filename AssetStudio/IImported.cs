@@ -991,6 +991,7 @@ namespace AssetStudio
         public Dictionary<string, float> FloatProperties { get; set; } = new Dictionary<string, float>(StringComparer.Ordinal);
         public Dictionary<string, float[]> ColorProperties { get; set; } = new Dictionary<string, float[]>(StringComparer.Ordinal);
         public Dictionary<string, string> TextureProperties { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
+        public Dictionary<string, float[]> TextureTransforms { get; set; } = new Dictionary<string, float[]>(StringComparer.Ordinal);
         public Dictionary<string, string> Tags { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
     }
 
@@ -1025,6 +1026,12 @@ namespace AssetStudio
         public int Dest { get; set; }
         public Vector2 Offset { get; set; }
         public Vector2 Scale { get; set; }
+        public int UvChannel { get; set; }
+        public int? WrapU { get; set; }
+        public int? WrapV { get; set; }
+        public int? FilterMode { get; set; }
+        public int? AnisoLevel { get; set; }
+        public float? MipBias { get; set; }
     }
 
     public class ImportedTexture

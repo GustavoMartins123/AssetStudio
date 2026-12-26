@@ -47,7 +47,7 @@ public sealed record HdrpLitMaterial
 
 public static partial class MaterialPbrApproximationResolver
 {
-    private static HdrpLitMaterial? ResolveHdrpLit(
+    internal static HdrpLitMaterial? ResolveHdrpLit(
         ShaderPreviewSubFamily family, Dictionary<string, Color> colors, Dictionary<string, float> floats,
         Dictionary<string, UnityTexEnv> textures, IReadOnlyDictionary<string, Texture2D?>? resolved,
         HashSet<string> keywords, HashSet<string> consumed)

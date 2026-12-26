@@ -80,6 +80,12 @@ namespace AssetStudio
         public string groupName;
         public string itemName;
 
+        public BuildTextureStackReference(string groupName, string itemName)
+        {
+            this.groupName = groupName;
+            this.itemName = itemName;
+        }
+
         public BuildTextureStackReference(ObjectReader reader)
         {
             groupName = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
@@ -93,6 +99,9 @@ namespace AssetStudio
         public PPtr<Material> m_Parent;
         public string[] m_ValidKeywords = Array.Empty<string>();
         public string[] m_InvalidKeywords = Array.Empty<string>();
+        public string[] m_ModifiedSerializedProperties = Array.Empty<string>();
+        public uint m_ModifiedSerializedPropertiesMask;
+        public string[] m_LockedProperties = Array.Empty<string>();
         public uint m_LightmapFlags;
         public bool m_EnableInstancingVariants;
         public bool m_DoubleSidedGI;
@@ -112,6 +121,8 @@ namespace AssetStudio
             reader.Position = position;
 
             m_Shader = new PPtr<Shader>(reader);
+            // Stripped runtime player binaries omit m_Parent, m_ModifiedSerializedProperties, and m_LockedProperties;
+            // those fields are serialized when TypeTree/editor metadata is present.
             m_Parent = new PPtr<Material>(0, 0, reader.assetsFile);
             if (version[0] == 4 && version[1] >= 1) //4.x
             {
@@ -206,6 +217,10 @@ namespace AssetStudio
                 PPtr<Material>? parent = null;
                 string[] validKeywords = Array.Empty<string>();
                 string[] invalidKeywords = Array.Empty<string>();
+                string[] modifiedSerializedProperties = Array.Empty<string>();
+                uint modifiedSerializedPropertiesMask = 0;
+                string[] lockedProperties = Array.Empty<string>();
+                BuildTextureStackReference[] buildTextureStacks = Array.Empty<BuildTextureStackReference>();
                 uint lightmapFlags = 0;
                 bool enableInstancingVariants = false;
                 bool doubleSidedGI = false;
@@ -223,6 +238,58 @@ namespace AssetStudio
                             break;
                         case "m_Parent":
                             parent = ReadPPtrStreaming<Material>(nodes, nextSibling, reader, ref i, reader.assetsFile, depth: 0);
+                            break;
+                        case "m_ModifiedSerializedProperties":
+                            if (nodes[i].m_Type == "string")
+                            {
+                                if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref i, out string rawModified, depth: 0))
+                                {
+                                    throw new InvalidDataException("Invalid Material.m_ModifiedSerializedProperties node.");
+                                }
+                                modifiedSerializedProperties = SplitPropertyList(rawModified, reader);
+                            }
+                            else if (nodes[i].m_Type is "int" or "SInt32" or "unsigned int" or "UInt32")
+                            {
+                                modifiedSerializedPropertiesMask = reader.ReadUInt32();
+                                if ((nodes[i].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
+                                i = nextSibling[i] - 1;
+                            }
+                            else if (nodes[i].m_Type is "vector" or "Array")
+                            {
+                                modifiedSerializedProperties = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i, SessionStringCategory.PropertyName);
+                            }
+                            else
+                            {
+                                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 0);
+                            }
+                            break;
+                        case "m_LockedProperties":
+                            if (nodes[i].m_Type == "string")
+                            {
+                                if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref i, out string rawLocked, depth: 0))
+                                {
+                                    throw new InvalidDataException("Invalid Material.m_LockedProperties node.");
+                                }
+                                lockedProperties = SplitPropertyList(rawLocked, reader);
+                            }
+                            else if (nodes[i].m_Type is "vector" or "Array")
+                            {
+                                lockedProperties = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i, SessionStringCategory.PropertyName);
+                            }
+                            else if (nodes[i].m_Type is "int" or "SInt32" or "unsigned int" or "UInt32")
+                            {
+                                uint lockedMask = reader.ReadUInt32();
+                                if (lockedMask != 0)
+                                {
+                                    lockedProperties = new[] { lockedMask.ToString(System.Globalization.CultureInfo.InvariantCulture) };
+                                }
+                                if ((nodes[i].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
+                                i = nextSibling[i] - 1;
+                            }
+                            else
+                            {
+                                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 0);
+                            }
                             break;
                         case "m_ShaderKeywords" when nodes[i].m_Type == "string":
                             if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref i, out string keywords, depth: 0))
@@ -269,6 +336,9 @@ namespace AssetStudio
                         case "m_SavedProperties":
                             savedProperties = ReadUnityPropertySheetStreaming(nodes, nextSibling, reader, ref i, reader.assetsFile);
                             break;
+                        case "m_BuildTextureStacks":
+                            buildTextureStacks = ReadBuildTextureStacksStreaming(nodes, nextSibling, reader, ref i);
+                            break;
                         default:
                             TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 0);
                             break;
@@ -284,6 +354,10 @@ namespace AssetStudio
                 m_Parent = parent ?? new PPtr<Material>(0, 0, reader.assetsFile);
                 m_ValidKeywords = validKeywords;
                 m_InvalidKeywords = invalidKeywords;
+                m_ModifiedSerializedProperties = modifiedSerializedProperties;
+                m_ModifiedSerializedPropertiesMask = modifiedSerializedPropertiesMask;
+                m_LockedProperties = lockedProperties;
+                m_BuildTextureStacks = buildTextureStacks;
                 m_LightmapFlags = lightmapFlags;
                 m_EnableInstancingVariants = enableInstancingVariants;
                 m_DoubleSidedGI = doubleSidedGI;
@@ -332,6 +406,124 @@ namespace AssetStudio
             }
 
             return result;
+        }
+
+        private static BuildTextureStackReference[] ReadBuildTextureStacksStreaming(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = (nodes[index].m_MetaFlag & 0x4000) != 0;
+            int childEnd = nextSibling[index];
+            int arrayNodeIndex = nodes[index].m_Type == "Array" ? index : index + 1;
+            index = childEnd - 1;
+
+            if (arrayNodeIndex >= childEnd || nodes[arrayNodeIndex].m_Type != "Array")
+            {
+                throw new InvalidDataException("Invalid Material.m_BuildTextureStacks node.");
+            }
+
+            bool arrayAlign = (nodes[arrayNodeIndex].m_MetaFlag & 0x4000) != 0;
+            int elemIndex = arrayNodeIndex + 2;
+            int count = reader.ReadInt32();
+            reader.CheckArrayLength(count);
+            if (count == 0)
+            {
+                if (arrayAlign || outerAlign)
+                {
+                    reader.AlignStream();
+                }
+                return Array.Empty<BuildTextureStackReference>();
+            }
+
+            if (elemIndex >= childEnd || !TypeTreeHelper.IsClassNode(nodes, elemIndex))
+            {
+                throw new InvalidDataException("Invalid Material.m_BuildTextureStacks element node.");
+            }
+
+            bool elemAlign = (nodes[elemIndex].m_MetaFlag & 0x4000) != 0;
+            int elemStart = elemIndex + 1;
+            int elemEnd = nextSibling[elemIndex];
+            var result = new BuildTextureStackReference[count];
+            for (int k = 0; k < count; k++)
+            {
+                string groupName = string.Empty;
+                string itemName = string.Empty;
+                for (int j = elemStart; j < elemEnd; j++)
+                {
+                    switch (nodes[j].m_Name)
+                    {
+                        case "groupName":
+                            if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref j, out groupName, depth: 2, SessionStringCategory.PropertyName))
+                            {
+                                throw new InvalidDataException("Invalid BuildTextureStackReference.groupName node.");
+                            }
+                            break;
+                        case "itemName":
+                            if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref j, out itemName, depth: 2, SessionStringCategory.PropertyName))
+                            {
+                                throw new InvalidDataException("Invalid BuildTextureStackReference.itemName node.");
+                            }
+                            break;
+                        default:
+                            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref j, depth: 2);
+                            break;
+                    }
+                }
+
+                if (elemAlign)
+                {
+                    reader.AlignStream();
+                }
+
+                result[k] = new BuildTextureStackReference(groupName, itemName);
+            }
+
+            if (arrayAlign || outerAlign)
+            {
+                reader.AlignStream();
+            }
+
+            return result;
+        }
+
+        private static string[] SplitPropertyList(string raw, ObjectReader? reader = null)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return Array.Empty<string>();
+            }
+
+            var pool = reader?.assetsFile?.assetsManager?.SessionStrings;
+            ReadOnlySpan<char> span = raw.AsSpan();
+            var list = new List<string>();
+            int idx = 0;
+            while (idx < span.Length)
+            {
+                while (idx < span.Length && (char.IsWhiteSpace(span[idx]) || span[idx] == ',' || span[idx] == ';'))
+                {
+                    idx++;
+                }
+
+                if (idx >= span.Length)
+                {
+                    break;
+                }
+
+                int start = idx;
+                while (idx < span.Length && !char.IsWhiteSpace(span[idx]) && span[idx] != ',' && span[idx] != ';')
+                {
+                    idx++;
+                }
+
+                var token = span.Slice(start, idx - start);
+                list.Add(pool != null
+                    ? pool.Intern(token, SessionStringCategory.PropertyName)
+                    : token.ToString());
+            }
+
+            return list.Count == 0 ? Array.Empty<string>() : list.ToArray();
         }
 
         private static string[] SplitShaderKeywords(string keywords, ObjectReader? reader = null)

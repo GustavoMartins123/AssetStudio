@@ -612,7 +612,11 @@ namespace AssetStudio
             float mipBias = 0f;
             int wrapMode = 0;
             int wrapU = 0;
+            int wrapV = 0;
+            int wrapW = 0;
             bool hasWrapMode = false;
+            bool hasWrapV = false;
+            bool hasWrapW = false;
 
             for (int j = childStart; j < childEnd; j++)
             {
@@ -639,6 +643,16 @@ namespace AssetStudio
                         if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out wrapU, depth: 1))
                             throw new InvalidDataException("Invalid m_WrapU node.");
                         break;
+                    case "m_WrapV":
+                        if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out wrapV, depth: 1))
+                            throw new InvalidDataException("Invalid m_WrapV node.");
+                        hasWrapV = true;
+                        break;
+                    case "m_WrapW":
+                        if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out wrapW, depth: 1))
+                            throw new InvalidDataException("Invalid m_WrapW node.");
+                        hasWrapW = true;
+                        break;
                     default:
                         TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref j, depth: 1);
                         break;
@@ -650,12 +664,15 @@ namespace AssetStudio
                 reader.AlignStream();
             }
 
+            int effectiveWrapU = hasWrapMode ? wrapMode : wrapU;
             return new GLTextureSettings
             {
                 m_FilterMode = filterMode,
                 m_Aniso = aniso,
                 m_MipBias = mipBias,
-                m_WrapMode = hasWrapMode ? wrapMode : wrapU
+                m_WrapMode = effectiveWrapU,
+                m_WrapV = hasWrapV ? wrapV : effectiveWrapU,
+                m_WrapW = hasWrapW ? wrapW : effectiveWrapU
             };
         }
 

@@ -2221,6 +2221,67 @@ namespace AssetStudio
         }
 
         public static bool UnpackNormalMapBgra32(Span<byte> bgra, TextureFormat format, bool forceUnpack = false, bool forceScalar = false)
+            => UnpackNormalMapBgra32Core(
+                bgra,
+                format,
+                isNormalMap: false,
+                forceUnpack: forceUnpack,
+                normalScale: 1f,
+                flipGreen: false,
+                explicitEncoding: null,
+                forceScalar: forceScalar);
+
+        public static bool UnpackNormalMapBgra32(
+            Span<byte> bgra,
+            TextureFormat format,
+            bool isNormalMap,
+            bool forceUnpack,
+            float normalScale = 1f,
+            bool flipGreen = false,
+            NormalMapEncoding? explicitEncoding = null,
+            bool forceScalar = false)
+            => UnpackNormalMapBgra32Core(
+                bgra,
+                format,
+                isNormalMap: isNormalMap,
+                forceUnpack: forceUnpack,
+                normalScale: normalScale,
+                flipGreen: flipGreen,
+                explicitEncoding: explicitEncoding,
+                forceScalar: forceScalar,
+                verifyEncodingFromPixels: false);
+
+        internal static bool UnpackNormalMapBgra32(
+            Span<byte> bgra,
+            TextureFormat format,
+            bool isNormalMap,
+            bool forceUnpack,
+            float normalScale,
+            bool flipGreen,
+            NormalMapEncoding? explicitEncoding,
+            bool forceScalar,
+            bool verifyEncodingFromPixels)
+            => UnpackNormalMapBgra32Core(
+                bgra,
+                format,
+                isNormalMap: isNormalMap,
+                forceUnpack: forceUnpack,
+                normalScale: normalScale,
+                flipGreen: flipGreen,
+                explicitEncoding: explicitEncoding,
+                forceScalar: forceScalar,
+                verifyEncodingFromPixels: verifyEncodingFromPixels);
+
+        private static bool UnpackNormalMapBgra32Core(
+            Span<byte> bgra,
+            TextureFormat format,
+            bool isNormalMap,
+            bool forceUnpack,
+            float normalScale,
+            bool flipGreen,
+            NormalMapEncoding? explicitEncoding,
+            bool forceScalar,
+            bool verifyEncodingFromPixels = false)
         {
             int byteCount = bgra.Length & ~3;
             if (byteCount == 0)
@@ -2228,123 +2289,385 @@ namespace AssetStudio
                 return false;
             }
 
-            bool isDxt5 = format is TextureFormat.DXT5 or TextureFormat.DXT5Crunched;
-            bool isBc5 = format == TextureFormat.BC5 && forceUnpack;
-            if (!isDxt5 && !isBc5)
+            float safeScale = float.IsFinite(normalScale) ? normalScale : 1f;
+            bool modifyScaleOrFlip = MathF.Abs(safeScale - 1f) > 1e-6f || flipGreen;
+            var slice = bgra.Slice(0, byteCount);
+
+            NormalMapEncoding encoding = ResolveEffectiveNormalEncoding(slice, format, isNormalMap, forceUnpack, explicitEncoding, verifyEncodingFromPixels);
+            if (encoding == NormalMapEncoding.Unknown)
             {
                 return false;
             }
 
-            if (isDxt5 && !forceUnpack && !Texture2DConverter.IsLikelyDxt5NormalMap(bgra.Slice(0, byteCount)))
+            bool reconstructZ = encoding is NormalMapEncoding.Dxt5nm
+                or NormalMapEncoding.Bc5UnsignedRg
+                or NormalMapEncoding.Bc5SignedRg
+                or NormalMapEncoding.EacRg
+                or NormalMapEncoding.EacSignedRg
+                or NormalMapEncoding.AstcAg;
+
+            if (!reconstructZ && !modifyScaleOrFlip)
             {
                 return false;
             }
 
             const float inv127_5 = 2f / 255f;
+            const float inv127 = 1f / 127f;
             int pixelCount = byteCount / 4;
             int i = 0;
 
-            if (!forceScalar && BitConverter.IsLittleEndian)
+            bool isAgPacked = encoding is NormalMapEncoding.Dxt5nm or NormalMapEncoding.AstcAg;
+            bool isUnsignedRgPacked = encoding is NormalMapEncoding.Bc5UnsignedRg or NormalMapEncoding.EacRg or NormalMapEncoding.EacSignedRg;
+            bool isSignedBc5 = encoding == NormalMapEncoding.Bc5SignedRg;
+
+            if (reconstructZ && !isSignedBc5 && !modifyScaleOrFlip)
             {
-                ref uint pxRef = ref Unsafe.As<byte, uint>(ref MemoryMarshal.GetReference(bgra));
-
-                if (Vector256.IsHardwareAccelerated && pixelCount >= 8)
+                int xShift = isAgPacked ? 24 : 16;
+                if (!forceScalar && BitConverter.IsLittleEndian)
                 {
-                    var maskFF = Vector256.Create(0xFFu);
-                    var midMask = Vector256.Create(0x00FFFF00u);
-                    var alpha = Vector256.Create(0xFF000000u);
-                    var scaleVec = Vector256.Create(inv127_5);
-                    var one = Vector256.Create(1f);
-                    var half = Vector256.Create(0.5f);
-                    var zero = Vector256<float>.Zero;
-                    int xShift = isDxt5 ? 24 : 16;
+                    ref uint pxRef = ref Unsafe.As<byte, uint>(ref MemoryMarshal.GetReference(slice));
 
-                    int limit = pixelCount - 8;
-                    for (; i <= limit; i += 8)
+                    if (Vector256.IsHardwareAccelerated && pixelCount >= 8)
                     {
-                        var p = Vector256.LoadUnsafe(ref pxRef, (nuint)i);
-                        var g = (p >> 8) & maskFF;
-                        var xCh = (p >> xShift) & maskFF;
+                        var maskFF = Vector256.Create(0xFFu);
+                        var midMask = Vector256.Create(0x00FFFF00u);
+                        var alpha = Vector256.Create(0xFF000000u);
+                        var scaleVec = Vector256.Create(inv127_5);
+                        var one = Vector256.Create(1f);
+                        var half = Vector256.Create(0.5f);
+                        var zero = Vector256<float>.Zero;
 
-                        var nx = Vector256.ConvertToSingle(xCh.AsInt32()) * scaleVec - one;
-                        var ny = Vector256.ConvertToSingle(g.AsInt32()) * scaleVec - one;
-                        var nzSq = Vector256.Max(one - nx * nx - ny * ny, zero);
-                        var nz = Vector256.Sqrt(nzSq);
-                        var bz = FloatToByte256(nz * half + half).AsUInt32();
+                        int limit = pixelCount - 8;
+                        for (; i <= limit; i += 8)
+                        {
+                            var p = Vector256.LoadUnsafe(ref pxRef, (nuint)i);
+                            var g = (p >> 8) & maskFF;
+                            var xCh = (p >> xShift) & maskFF;
 
-                        var outPx = isDxt5
-                            ? (bz | (g << 8) | (xCh << 16) | alpha)
-                            : ((p & midMask) | bz | alpha);
-                        outPx.StoreUnsafe(ref pxRef, (nuint)i);
+                            var nx = Vector256.ConvertToSingle(xCh.AsInt32()) * scaleVec - one;
+                            var ny = Vector256.ConvertToSingle(g.AsInt32()) * scaleVec - one;
+                            var nzSq = Vector256.Max(one - nx * nx - ny * ny, zero);
+                            var nz = Vector256.Sqrt(nzSq);
+                            var bz = FloatToByte256(nz * half + half).AsUInt32();
+
+                            var outPx = isAgPacked
+                                ? (bz | (g << 8) | (xCh << 16) | alpha)
+                                : ((p & midMask) | bz | alpha);
+                            outPx.StoreUnsafe(ref pxRef, (nuint)i);
+                        }
+                    }
+
+                    if (Vector128.IsHardwareAccelerated && pixelCount - i >= 4)
+                    {
+                        var maskFF = Vector128.Create(0xFFu);
+                        var midMask = Vector128.Create(0x00FFFF00u);
+                        var alpha = Vector128.Create(0xFF000000u);
+                        var scaleVec = Vector128.Create(inv127_5);
+                        var one = Vector128.Create(1f);
+                        var half = Vector128.Create(0.5f);
+                        var zero = Vector128<float>.Zero;
+
+                        int limit = pixelCount - 4;
+                        for (; i <= limit; i += 4)
+                        {
+                            var p = Vector128.LoadUnsafe(ref pxRef, (nuint)i);
+                            var g = (p >> 8) & maskFF;
+                            var xCh = (p >> xShift) & maskFF;
+
+                            var nx = Vector128.ConvertToSingle(xCh.AsInt32()) * scaleVec - one;
+                            var ny = Vector128.ConvertToSingle(g.AsInt32()) * scaleVec - one;
+                            var nzSq = Vector128.Max(one - nx * nx - ny * ny, zero);
+                            var nz = Vector128.Sqrt(nzSq);
+                            var bz = FloatToByte128(nz * half + half).AsUInt32();
+
+                            var outPx = isAgPacked
+                                ? (bz | (g << 8) | (xCh << 16) | alpha)
+                                : ((p & midMask) | bz | alpha);
+                            outPx.StoreUnsafe(ref pxRef, (nuint)i);
+                        }
                     }
                 }
 
-                if (Vector128.IsHardwareAccelerated && pixelCount - i >= 4)
+                if (isAgPacked)
                 {
-                    var maskFF = Vector128.Create(0xFFu);
-                    var midMask = Vector128.Create(0x00FFFF00u);
-                    var alpha = Vector128.Create(0xFF000000u);
-                    var scaleVec = Vector128.Create(inv127_5);
-                    var one = Vector128.Create(1f);
-                    var half = Vector128.Create(0.5f);
-                    var zero = Vector128<float>.Zero;
-                    int xShift = isDxt5 ? 24 : 16;
-
-                    int limit = pixelCount - 4;
-                    for (; i <= limit; i += 4)
+                    for (; i < pixelCount; i++)
                     {
-                        var p = Vector128.LoadUnsafe(ref pxRef, (nuint)i);
-                        var g = (p >> 8) & maskFF;
-                        var xCh = (p >> xShift) & maskFF;
-
-                        var nx = Vector128.ConvertToSingle(xCh.AsInt32()) * scaleVec - one;
-                        var ny = Vector128.ConvertToSingle(g.AsInt32()) * scaleVec - one;
-                        var nzSq = Vector128.Max(one - nx * nx - ny * ny, zero);
-                        var nz = Vector128.Sqrt(nzSq);
-                        var bz = FloatToByte128(nz * half + half).AsUInt32();
-
-                        var outPx = isDxt5
-                            ? (bz | (g << 8) | (xCh << 16) | alpha)
-                            : ((p & midMask) | bz | alpha);
-                        outPx.StoreUnsafe(ref pxRef, (nuint)i);
+                        int o = i * 4;
+                        byte g = slice[o + 1];
+                        byte a = slice[o + 3];
+                        float nx = a * inv127_5 - 1f;
+                        float ny = g * inv127_5 - 1f;
+                        float nzSq = 1f - nx * nx - ny * ny;
+                        float nz = nzSq > 0f ? MathF.Sqrt(nzSq) : 0f;
+                        slice[o] = FloatToByte(nz * 0.5f + 0.5f);
+                        slice[o + 1] = g;
+                        slice[o + 2] = a;
+                        slice[o + 3] = 255;
                     }
                 }
+                else
+                {
+                    for (; i < pixelCount; i++)
+                    {
+                        int o = i * 4;
+                        byte g = slice[o + 1];
+                        byte r = slice[o + 2];
+                        float nx = r * inv127_5 - 1f;
+                        float ny = g * inv127_5 - 1f;
+                        float nzSq = 1f - nx * nx - ny * ny;
+                        float nz = nzSq > 0f ? MathF.Sqrt(nzSq) : 0f;
+                        slice[o] = FloatToByte(nz * 0.5f + 0.5f);
+                        slice[o + 3] = 255;
+                    }
+                }
+
+                return true;
             }
 
-            if (isDxt5)
+            if (reconstructZ && !isSignedBc5 && modifyScaleOrFlip)
             {
+                int xShift = isAgPacked ? 24 : 16;
+                float ySign = flipGreen ? -1f : 1f;
+
+                if (!forceScalar && BitConverter.IsLittleEndian)
+                {
+                    ref uint pxRef = ref Unsafe.As<byte, uint>(ref MemoryMarshal.GetReference(slice));
+
+                    if (Vector256.IsHardwareAccelerated && pixelCount >= 8)
+                    {
+                        var maskFF = Vector256.Create(0xFFu);
+                        var alpha = Vector256.Create(0xFF000000u);
+                        var scale255 = Vector256.Create(inv127_5);
+                        var one = Vector256.Create(1f);
+                        var half = Vector256.Create(0.5f);
+                        var zero = Vector256<float>.Zero;
+                        var nScale = Vector256.Create(safeScale);
+                        var nySign = Vector256.Create(ySign);
+                        var eps = Vector256.Create(1e-12f);
+                        var posInf = Vector256.Create(float.PositiveInfinity);
+
+                        int limit = pixelCount - 8;
+                        for (; i <= limit; i += 8)
+                        {
+                            var p = Vector256.LoadUnsafe(ref pxRef, (nuint)i);
+                            var g = (p >> 8) & maskFF;
+                            var xCh = (p >> xShift) & maskFF;
+
+                            var rawX = Vector256.ConvertToSingle(xCh.AsInt32()) * scale255 - one;
+                            var rawY = Vector256.ConvertToSingle(g.AsInt32()) * scale255 - one;
+                            var baseZ = Vector256.Sqrt(Vector256.Max(one - rawX * rawX - rawY * rawY, zero));
+
+                            var nx = rawX * nScale;
+                            var ny = rawY * nScale * nySign;
+                            var lenSq = nx * nx + ny * ny + baseZ * baseZ;
+                            var validLen = Vector256.BitwiseAnd(Vector256.GreaterThan(lenSq, eps), Vector256.LessThan(lenSq, posInf));
+                            var invLen = Vector256.ConditionalSelect(validLen, one / Vector256.Sqrt(lenSq), zero);
+                            nx *= invLen;
+                            ny *= invLen;
+                            var nz = Vector256.ConditionalSelect(validLen, baseZ * invLen, one);
+
+                            var bx = FloatToByte256(nx * half + half).AsUInt32();
+                            var by = FloatToByte256(ny * half + half).AsUInt32();
+                            var bz = FloatToByte256(nz * half + half).AsUInt32();
+
+                            var outPx = bz | (by << 8) | (bx << 16) | alpha;
+                            outPx.StoreUnsafe(ref pxRef, (nuint)i);
+                        }
+                    }
+
+                    if (Vector128.IsHardwareAccelerated && pixelCount - i >= 4)
+                    {
+                        var maskFF = Vector128.Create(0xFFu);
+                        var alpha = Vector128.Create(0xFF000000u);
+                        var scale255 = Vector128.Create(inv127_5);
+                        var one = Vector128.Create(1f);
+                        var half = Vector128.Create(0.5f);
+                        var zero = Vector128<float>.Zero;
+                        var nScale = Vector128.Create(safeScale);
+                        var nySign = Vector128.Create(ySign);
+                        var eps = Vector128.Create(1e-12f);
+                        var posInf = Vector128.Create(float.PositiveInfinity);
+
+                        int limit = pixelCount - 4;
+                        for (; i <= limit; i += 4)
+                        {
+                            var p = Vector128.LoadUnsafe(ref pxRef, (nuint)i);
+                            var g = (p >> 8) & maskFF;
+                            var xCh = (p >> xShift) & maskFF;
+
+                            var rawX = Vector128.ConvertToSingle(xCh.AsInt32()) * scale255 - one;
+                            var rawY = Vector128.ConvertToSingle(g.AsInt32()) * scale255 - one;
+                            var baseZ = Vector128.Sqrt(Vector128.Max(one - rawX * rawX - rawY * rawY, zero));
+
+                            var nx = rawX * nScale;
+                            var ny = rawY * nScale * nySign;
+                            var lenSq = nx * nx + ny * ny + baseZ * baseZ;
+                            var validLen = Vector128.BitwiseAnd(Vector128.GreaterThan(lenSq, eps), Vector128.LessThan(lenSq, posInf));
+                            var invLen = Vector128.ConditionalSelect(validLen, one / Vector128.Sqrt(lenSq), zero);
+                            nx *= invLen;
+                            ny *= invLen;
+                            var nz = Vector128.ConditionalSelect(validLen, baseZ * invLen, one);
+
+                            var bx = FloatToByte128(nx * half + half).AsUInt32();
+                            var by = FloatToByte128(ny * half + half).AsUInt32();
+                            var bz = FloatToByte128(nz * half + half).AsUInt32();
+
+                            var outPx = bz | (by << 8) | (bx << 16) | alpha;
+                            outPx.StoreUnsafe(ref pxRef, (nuint)i);
+                        }
+                    }
+                }
+
                 for (; i < pixelCount; i++)
                 {
                     int o = i * 4;
-                    byte g = bgra[o + 1];
-                    byte a = bgra[o + 3];
-                    float nx = a * inv127_5 - 1f;
-                    float ny = g * inv127_5 - 1f;
-                    float nzSq = 1f - nx * nx - ny * ny;
-                    float nz = nzSq > 0f ? MathF.Sqrt(nzSq) : 0f;
-                    bgra[o] = FloatToByte(nz * 0.5f + 0.5f);
-                    bgra[o + 1] = g;
-                    bgra[o + 2] = a;
-                    bgra[o + 3] = 255;
+                    byte xByte = isAgPacked ? slice[o + 3] : slice[o + 2];
+                    byte yByte = slice[o + 1];
+                    float rawX = xByte * inv127_5 - 1f;
+                    float rawY = yByte * inv127_5 - 1f;
+                    float baseZSq = 1f - rawX * rawX - rawY * rawY;
+                    float baseZ = baseZSq > 0f ? MathF.Sqrt(baseZSq) : 0f;
+                    WriteNormalizedNormal(slice, o, rawX * safeScale, rawY * safeScale * ySign, baseZ);
                 }
+
+                return true;
             }
-            else
+
+            if (isSignedBc5)
             {
+                float ySign = flipGreen ? -1f : 1f;
                 for (; i < pixelCount; i++)
                 {
                     int o = i * 4;
-                    byte g = bgra[o + 1];
-                    byte r = bgra[o + 2];
-                    float nx = r * inv127_5 - 1f;
-                    float ny = g * inv127_5 - 1f;
-                    float nzSq = 1f - nx * nx - ny * ny;
-                    float nz = nzSq > 0f ? MathF.Sqrt(nzSq) : 0f;
-                    bgra[o] = FloatToByte(nz * 0.5f + 0.5f);
-                    bgra[o + 3] = 255;
+                    float rawX = Math.Clamp((sbyte)slice[o + 2] * inv127, -1f, 1f);
+                    float rawY = Math.Clamp((sbyte)slice[o + 1] * inv127, -1f, 1f);
+                    float baseZSq = 1f - rawX * rawX - rawY * rawY;
+                    float baseZ = baseZSq > 0f ? MathF.Sqrt(baseZSq) : 0f;
+                    if (modifyScaleOrFlip)
+                    {
+                        WriteNormalizedNormal(slice, o, rawX * safeScale, rawY * safeScale * ySign, baseZ);
+                    }
+                    else
+                    {
+                        slice[o] = FloatToByte(baseZ * 0.5f + 0.5f);
+                        slice[o + 1] = FloatToByte(rawY * 0.5f + 0.5f);
+                        slice[o + 2] = FloatToByte(rawX * 0.5f + 0.5f);
+                        slice[o + 3] = 255;
+                    }
                 }
+                return true;
+            }
+
+            if (isUnsignedRgPacked)
+            {
+                return false;
+            }
+
+            // TangentRgb / ObjectSpaceRgb with explicit normalScale or flipGreen.
+            float rgbYSign = flipGreen ? -1f : 1f;
+            bool isObjectSpace = encoding == NormalMapEncoding.ObjectSpaceRgb;
+            for (; i < pixelCount; i++)
+            {
+                int o = i * 4;
+                float rawX = slice[o + 2] * inv127_5 - 1f;
+                float rawY = slice[o + 1] * inv127_5 - 1f;
+                float rawZ = slice[o] * inv127_5 - 1f;
+                float nx = isObjectSpace ? rawX : rawX * safeScale;
+                float ny = (isObjectSpace ? rawY : rawY * safeScale) * rgbYSign;
+                WriteNormalizedNormal(slice, o, nx, ny, rawZ);
             }
 
             return true;
+        }
+
+        private static NormalMapEncoding ResolveEffectiveNormalEncoding(
+            ReadOnlySpan<byte> bgra,
+            TextureFormat format,
+            bool isNormalMap,
+            bool forceUnpack,
+            NormalMapEncoding? explicitEncoding,
+            bool verifyEncodingFromPixels = false)
+        {
+            if (explicitEncoding.HasValue && explicitEncoding.Value != NormalMapEncoding.Unknown)
+            {
+                if (verifyEncodingFromPixels)
+                {
+                    if (explicitEncoding.Value == NormalMapEncoding.Dxt5nm && !Texture2DConverter.IsLikelyDxt5NormalMap(bgra))
+                    {
+                        return NormalMapEncoding.TangentRgb;
+                    }
+                    if (explicitEncoding.Value == NormalMapEncoding.AstcAg && !NormalMapReconstruction.IsLikelyAstcAgNormalMap(bgra))
+                    {
+                        return NormalMapEncoding.TangentRgb;
+                    }
+                }
+                return explicitEncoding.Value;
+            }
+
+            if (format is TextureFormat.DXT5 or TextureFormat.DXT5Crunched)
+            {
+                if (forceUnpack || Texture2DConverter.IsLikelyDxt5NormalMap(bgra))
+                {
+                    return NormalMapEncoding.Dxt5nm;
+                }
+                return NormalMapEncoding.Unknown;
+            }
+
+            if (format == TextureFormat.BC5)
+            {
+                return (isNormalMap || forceUnpack) ? NormalMapEncoding.Bc5UnsignedRg : NormalMapEncoding.Unknown;
+            }
+
+            if (format == TextureFormat.EAC_RG)
+            {
+                return (isNormalMap || forceUnpack) ? NormalMapEncoding.EacRg : NormalMapEncoding.Unknown;
+            }
+
+            if (format == TextureFormat.EAC_RG_SIGNED)
+            {
+                return (isNormalMap || forceUnpack) ? NormalMapEncoding.EacSignedRg : NormalMapEncoding.Unknown;
+            }
+
+            if (NormalMapReconstruction.IsAstcFormat(format))
+            {
+                if (!isNormalMap && !forceUnpack)
+                {
+                    return NormalMapEncoding.Unknown;
+                }
+
+                if (forceUnpack || NormalMapReconstruction.IsLikelyAstcAgNormalMap(bgra))
+                {
+                    return NormalMapEncoding.AstcAg;
+                }
+
+                return NormalMapEncoding.TangentRgb;
+            }
+
+            return isNormalMap ? NormalMapEncoding.TangentRgb : NormalMapEncoding.Unknown;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteNormalizedNormal(Span<byte> bgra, int offset, float nx, float ny, float nz)
+        {
+            float lenSq = nx * nx + ny * ny + nz * nz;
+            if (lenSq > 1e-12f && float.IsFinite(lenSq))
+            {
+                float invLen = 1f / MathF.Sqrt(lenSq);
+                nx *= invLen;
+                ny *= invLen;
+                nz *= invLen;
+            }
+            else
+            {
+                nx = 0f;
+                ny = 0f;
+                nz = 1f;
+            }
+
+            bgra[offset] = FloatToByte(nz * 0.5f + 0.5f);
+            bgra[offset + 1] = FloatToByte(ny * 0.5f + 0.5f);
+            bgra[offset + 2] = FloatToByte(nx * 0.5f + 0.5f);
+            bgra[offset + 3] = 255;
         }
 
         public static bool HasNonOpaqueAlpha(ReadOnlySpan<byte> bgra, bool forceScalar = false)

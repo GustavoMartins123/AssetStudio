@@ -25,6 +25,8 @@ namespace AssetStudio
         public string SwizzleHint { get; init; } = "None";
         public string HdrExposureHint { get; init; } = "None";
         public int MipCount { get; init; }
+        public int UvChannel { get; init; }
+        public MaterialSamplerSettings? Sampler { get; init; }
         public MaterialFidelityLevel Fidelity { get; init; } = MaterialFidelityLevel.Unsupported;
     }
 
@@ -44,21 +46,33 @@ namespace AssetStudio
         public string PreviewSummary { get; init; } = string.Empty;
 
         // Resolved PBR preview parameters
-        public float[] BaseColor { get; init; } = new[] { 1f, 1f, 1f, 1f };
+        public float[] BaseColor { get; init; } = new[] { 0.8f, 0.8f, 0.8f, 1f };
         public float Metallic { get; init; }
         public float Roughness { get; init; } = 0.5f;
         public float Smoothness { get; init; } = 0.5f;
         public float NormalScale { get; init; } = 1f;
         public float OcclusionStrength { get; init; } = 1f;
         public float[] EmissionColor { get; init; } = new[] { 0f, 0f, 0f };
+        public float EmissionIntensity { get; init; } = 1f;
         public string AlphaMode { get; init; } = "OPAQUE";
         public float AlphaCutoff { get; init; } = 0.5f;
         public bool DoubleSided { get; init; }
         public bool IsUnlit { get; init; }
         public float ClearCoat { get; init; }
         public float ClearCoatRoughness { get; init; } = 0.15f;
+        public float Height { get; init; }
+        public float Parallax { get; init; }
+        public float[] DetailAlbedo { get; init; } = new[] { 1f, 1f, 1f, 1f };
+        public float DetailNormal { get; init; } = 1f;
+        public float Anisotropy { get; init; }
+        public float Transmission { get; init; }
+        public float SubsurfaceScattering { get; init; }
+        public float Ior { get; init; } = 1.5f;
         public float[] UvScale { get; init; } = new[] { 1f, 1f };
         public float[] UvOffset { get; init; } = new[] { 0f, 0f };
+        public int UvChannel { get; init; }
+        public MaterialSamplerSettings? PrimarySampler { get; init; }
+        public IReadOnlyList<MaterialPropertyDecision> Decisions { get; init; } = Array.Empty<MaterialPropertyDecision>();
 
         // Full render-state preview flags & summaries
         public ShaderRenderState RenderState { get; init; } = new();
@@ -80,21 +94,110 @@ namespace AssetStudio
     /// </summary>
     public static class MaterialPreviewProjectionService
     {
+        public static MaterialPreviewDescriptor Project(ReconstructedMaterial reconstructed)
+        {
+            ArgumentNullException.ThrowIfNull(reconstructed);
+            var alphaMode = reconstructed.AlphaMode switch
+            {
+                MaterialPbrAlphaMode.Mask => "MASK",
+                MaterialPbrAlphaMode.Blend => "BLEND",
+                _ => "OPAQUE"
+            };
+            var baseBinding = reconstructed.GetTextureBinding("BaseColor");
+            var hints = new List<MaterialPreviewTextureHint>(reconstructed.AllTextureBindings.Count);
+            foreach (var b in reconstructed.AllTextureBindings)
+            {
+                hints.Add(new MaterialPreviewTextureHint
+                {
+                    PropertyName = b.PropertyName,
+                    MappedSlot = string.IsNullOrEmpty(b.TargetSlot) ? null : b.TargetSlot,
+                    TextureName = b.TextureName,
+                    TextureKind = b.TextureKind,
+                    ColorSpaceLabel = b.IsSrgb ? "sRGB" : "Linear",
+                    IsLinear = !b.IsSrgb,
+                    IsSrgb = b.IsSrgb,
+                    IsHdr = b.IsHdr,
+                    IsNormalMap = b.NormalMap != null,
+                    SwizzleHint = b.NormalMap?.SwizzleHint ?? "None",
+                    HdrExposureHint = b.IsHdr ? "ToneMapLinearHdr" : "None",
+                    MipCount = b.MipCount,
+                    UvChannel = b.UvChannel,
+                    Sampler = b.Sampler,
+                    Fidelity = string.IsNullOrEmpty(b.TargetSlot) ? MaterialFidelityLevel.Unsupported : MaterialFidelityLevel.Approximate
+                });
+            }
+
+            return new MaterialPreviewDescriptor
+            {
+                MaterialName = reconstructed.MaterialName,
+                ShaderName = reconstructed.ShaderName,
+                ShaderSubFamily = reconstructed.SubFamilyLabel,
+                PipelineProfile = reconstructed.PipelineProfile,
+                FidelityBadge = MaterialFidelityLevel.Approximate,
+                FidelityBadgeLabel = "Approximate",
+                PreviewSummary = $"[Approximate] {(string.IsNullOrWhiteSpace(reconstructed.MaterialName) ? "<unnamed>" : reconstructed.MaterialName)} | Profile: {reconstructed.PipelineProfile} | Alpha: {alphaMode}",
+                BaseColor = new[] { reconstructed.BaseColor.X, reconstructed.BaseColor.Y, reconstructed.BaseColor.Z, reconstructed.BaseColor.W },
+                Metallic = reconstructed.Metallic,
+                Roughness = reconstructed.Roughness,
+                Smoothness = reconstructed.Smoothness,
+                NormalScale = reconstructed.NormalStrength,
+                OcclusionStrength = reconstructed.AmbientOcclusion,
+                EmissionColor = new[] { reconstructed.Emission.X, reconstructed.Emission.Y, reconstructed.Emission.Z },
+                EmissionIntensity = 1f,
+                AlphaMode = alphaMode,
+                AlphaCutoff = reconstructed.AlphaCutoff,
+                DoubleSided = reconstructed.IsDoubleSided,
+                IsUnlit = reconstructed.IsUnlit,
+                ClearCoat = reconstructed.ClearCoat,
+                ClearCoatRoughness = reconstructed.ClearCoatRoughness,
+                Height = reconstructed.Height,
+                Parallax = reconstructed.Parallax,
+                DetailAlbedo = new[] { reconstructed.DetailAlbedo.X, reconstructed.DetailAlbedo.Y, reconstructed.DetailAlbedo.Z, reconstructed.DetailAlbedo.W },
+                DetailNormal = reconstructed.DetailNormal,
+                Anisotropy = reconstructed.Anisotropy,
+                Transmission = reconstructed.Transmission,
+                SubsurfaceScattering = reconstructed.SubsurfaceScattering,
+                Ior = reconstructed.Ior,
+                UvScale = baseBinding != null ? new[] { baseBinding.Scale.X, baseBinding.Scale.Y } : new[] { 1f, 1f },
+                UvOffset = baseBinding != null ? new[] { baseBinding.Offset.X, baseBinding.Offset.Y } : new[] { 0f, 0f },
+                UvChannel = baseBinding?.UvChannel ?? 0,
+                PrimarySampler = baseBinding?.Sampler,
+                RenderQueue = reconstructed.RenderQueue > 0 ? reconstructed.RenderQueue : 2000,
+                CullSummary = reconstructed.IsDoubleSided ? "Off" : "Back",
+                UnknownProperties = reconstructed.UnknownProperties,
+                TextureHints = hints,
+                Decisions = reconstructed.Decisions
+            };
+        }
+
         public static MaterialPreviewDescriptor Project(IntermediateMaterialDocument document)
         {
             ArgumentNullException.ThrowIfNull(document);
 
             var renderState = document.RenderState ?? new ShaderRenderState();
+            var rec = document.Reconstructed;
 
-            float[] baseColor = ResolveColorProperty(document.StandardProperties, "BaseColor", new[] { 1f, 1f, 1f, 1f });
+            float[] baseColor = rec != null
+                ? new[] { rec.BaseColor.X, rec.BaseColor.Y, rec.BaseColor.Z, rec.BaseColor.W }
+                : ResolveColorProperty(document.StandardProperties, "BaseColor", new[] { 0.8f, 0.8f, 0.8f, 1f });
             float[] emissionRaw = ResolveColorProperty(document.StandardProperties, "EmissionColor", new[] { 0f, 0f, 0f, 1f });
-            float[] emissionColor = new[] { emissionRaw[0], emissionRaw[1], emissionRaw[2] };
+            float emissionIntensity = ResolveFloatProperty(document.StandardProperties, "EmissionIntensity", 1f);
+            float[] emissionColor = rec != null
+                ? new[] { rec.Emission.X, rec.Emission.Y, rec.Emission.Z }
+                : new[] { emissionRaw[0] * Math.Max(0f, emissionIntensity), emissionRaw[1] * Math.Max(0f, emissionIntensity), emissionRaw[2] * Math.Max(0f, emissionIntensity) };
 
-            float metallic = Math.Clamp(ResolveFloatProperty(document.StandardProperties, "Metallic", 0f), 0f, 1f);
+            float metallic = rec != null
+                ? rec.Metallic
+                : Math.Clamp(ResolveFloatProperty(document.StandardProperties, "Metallic", 0f), 0f, 1f);
 
             float smoothness;
             float roughness;
-            if (TryResolveFloatProperty(document.StandardProperties, "Roughness", out float explicitRoughness))
+            if (rec != null)
+            {
+                smoothness = rec.Smoothness;
+                roughness = rec.Roughness;
+            }
+            else if (TryResolveFloatProperty(document.StandardProperties, "Roughness", out float explicitRoughness))
             {
                 roughness = Math.Clamp(explicitRoughness, 0f, 1f);
                 smoothness = 1f - roughness;
@@ -104,18 +207,34 @@ namespace AssetStudio
                 smoothness = Math.Clamp(explicitSmoothness, 0f, 1f);
                 roughness = 1f - smoothness;
             }
+            else if (TryResolveFloatProperty(document.StandardProperties, "SmoothnessScale", out float explicitGlossScale))
+            {
+                smoothness = Math.Clamp(explicitGlossScale, 0f, 1f);
+                roughness = 1f - smoothness;
+            }
             else
             {
                 smoothness = 0.5f;
                 roughness = 0.5f;
             }
 
-            float normalScale = ResolveFloatProperty(document.StandardProperties, "NormalScale", 1f);
-            float occlusionStrength = Math.Clamp(ResolveFloatProperty(document.StandardProperties, "OcclusionStrength", 1f), 0f, 1f);
-            float alphaCutoff = Math.Clamp(ResolveFloatProperty(document.StandardProperties, "AlphaCutoff", 0.5f), 0f, 1f);
-            float clearCoat = Math.Clamp(ResolveFloatProperty(document.StandardProperties, "ClearCoat", 0f), 0f, 1f);
-            float clearCoatSmoothness = Math.Clamp(ResolveFloatProperty(document.StandardProperties, "ClearCoatSmoothness", 0.85f), 0f, 1f);
-            float clearCoatRoughness = 1f - clearCoatSmoothness;
+            float normalScale = rec?.NormalStrength ?? ResolveFloatProperty(document.StandardProperties, "NormalScale", 1f);
+            float occlusionStrength = rec?.AmbientOcclusion ?? Math.Clamp(ResolveFloatProperty(document.StandardProperties, "OcclusionStrength", 1f), 0f, 1f);
+            float alphaCutoff = rec?.AlphaCutoff ?? Math.Clamp(ResolveFloatProperty(document.StandardProperties, "AlphaCutoff", 0.5f), 0f, 1f);
+            float clearCoat = rec?.ClearCoat ?? Math.Clamp(ResolveFloatProperty(document.StandardProperties, "ClearCoat", 0f), 0f, 1f);
+            float clearCoatRoughness = rec != null
+                ? rec.ClearCoatRoughness
+                : 1f - Math.Clamp(ResolveFloatProperty(document.StandardProperties, "ClearCoatSmoothness", 0.85f), 0f, 1f);
+            float height = rec?.Height ?? ResolveFloatProperty(document.StandardProperties, "HeightScale", 0f);
+            float parallax = rec?.Parallax ?? height;
+            float[] detailAlbedo = rec != null
+                ? new[] { rec.DetailAlbedo.X, rec.DetailAlbedo.Y, rec.DetailAlbedo.Z, rec.DetailAlbedo.W }
+                : new[] { 1f, 1f, 1f, 1f };
+            float detailNormal = rec?.DetailNormal ?? ResolveFloatProperty(document.StandardProperties, "DetailNormalScale", 1f);
+            float anisotropy = rec?.Anisotropy ?? 0f;
+            float transmission = rec?.Transmission ?? 0f;
+            float sss = rec?.SubsurfaceScattering ?? ResolveFloatProperty(document.StandardProperties, "SubsurfaceMask", 0f);
+            float ior = rec?.Ior ?? ResolveFloatProperty(document.StandardProperties, "Ior", 1.5f);
 
             string alphaMode = renderState.IsTransparent
                 ? "BLEND"
@@ -130,6 +249,8 @@ namespace AssetStudio
 
             float[] uvScale = new[] { 1f, 1f };
             float[] uvOffset = new[] { 0f, 0f };
+            int uvChannel = 0;
+            MaterialSamplerSettings? primarySampler = null;
             var baseTexSlot = document.TextureSlots.FirstOrDefault(s => string.Equals(s.MappedSlot, "BaseColor", StringComparison.OrdinalIgnoreCase))
                 ?? document.TextureSlots.FirstOrDefault();
             if (baseTexSlot != null)
@@ -142,6 +263,8 @@ namespace AssetStudio
                 {
                     uvOffset = new[] { baseTexSlot.Offset[0], baseTexSlot.Offset[1] };
                 }
+                uvChannel = baseTexSlot.UvChannel;
+                primarySampler = baseTexSlot.Sampler;
             }
 
             var textureHints = new List<MaterialPreviewTextureHint>(document.TextureSlots.Count);
@@ -161,6 +284,8 @@ namespace AssetStudio
                     SwizzleHint = slot.SwizzleHint,
                     HdrExposureHint = slot.IsHdr ? "ToneMapLinearHdr" : "None",
                     MipCount = slot.MipCount,
+                    UvChannel = slot.UvChannel,
+                    Sampler = slot.Sampler,
                     Fidelity = slot.Fidelity
                 });
             }
@@ -205,14 +330,26 @@ namespace AssetStudio
                 NormalScale = normalScale,
                 OcclusionStrength = occlusionStrength,
                 EmissionColor = emissionColor,
+                EmissionIntensity = emissionIntensity,
                 AlphaMode = alphaMode,
                 AlphaCutoff = alphaCutoff,
                 DoubleSided = doubleSided,
                 IsUnlit = isUnlit,
                 ClearCoat = clearCoat,
                 ClearCoatRoughness = clearCoatRoughness,
+                Height = height,
+                Parallax = parallax,
+                DetailAlbedo = detailAlbedo,
+                DetailNormal = detailNormal,
+                Anisotropy = anisotropy,
+                Transmission = transmission,
+                SubsurfaceScattering = sss,
+                Ior = ior,
                 UvScale = uvScale,
                 UvOffset = uvOffset,
+                UvChannel = uvChannel,
+                PrimarySampler = primarySampler,
+                Decisions = rec?.Decisions ?? Array.Empty<MaterialPropertyDecision>(),
                 RenderState = renderState,
                 BlendSummary = blendSummary,
                 DepthSummary = depthSummary,

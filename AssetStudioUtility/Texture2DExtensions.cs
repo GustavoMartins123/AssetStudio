@@ -53,6 +53,18 @@ namespace AssetStudio
 
         public static SKBitmap? ConvertToImage(this Texture2D m_Texture2D, bool flip, bool unpackNormalMap, bool forceNormalMapUnpack = false)
         {
+            return ConvertToImage(m_Texture2D, flip, unpackNormalMap, forceNormalMapUnpack, normalScale: 1f, flipGreen: false, explicitEncoding: null);
+        }
+
+        public static SKBitmap? ConvertToImage(
+            this Texture2D m_Texture2D,
+            bool flip,
+            bool unpackNormalMap,
+            bool forceNormalMapUnpack,
+            float normalScale,
+            bool flipGreen,
+            NormalMapEncoding? explicitEncoding = null)
+        {
             if (m_Texture2D.m_Width <= 0 || m_Texture2D.m_Height <= 0)
             {
                 Logger.Warning($"Invalid texture size for {m_Texture2D.m_Name}: {m_Texture2D.m_Width}x{m_Texture2D.m_Height}");
@@ -72,6 +84,30 @@ namespace AssetStudio
                 return m_Texture2D.ConvertEncodedImage(flip);
             }
 
+            void UnpackIfNeeded(Span<byte> span)
+            {
+                if (!unpackNormalMap && !forceNormalMapUnpack)
+                {
+                    return;
+                }
+
+                if (forceNormalMapUnpack || explicitEncoding.HasValue || flipGreen || MathF.Abs(normalScale - 1f) > 1e-6f)
+                {
+                    Texture2DConverter.UnpackNormalMapBgra32(
+                        span,
+                        m_Texture2D.m_TextureFormat,
+                        isNormalMap: forceNormalMapUnpack || explicitEncoding.HasValue,
+                        forceUnpack: forceNormalMapUnpack,
+                        normalScale: normalScale,
+                        flipGreen: flipGreen,
+                        explicitEncoding: explicitEncoding);
+                }
+                else
+                {
+                    Texture2DConverter.UnpackNormalMapBgra32(span, m_Texture2D.m_TextureFormat, forceUnpack: false);
+                }
+            }
+
             if (converter.SupportsDirectSpanDecode)
             {
                 SKBitmap? bitmap = null;
@@ -87,10 +123,7 @@ namespace AssetStudio
                         var pixelSpan = dstSpan.Slice(0, (int)outputSize);
                         if (converter.DecodeTexture2D(pixelSpan))
                         {
-                            if (unpackNormalMap)
-                            {
-                                Texture2DConverter.UnpackNormalMapBgra32(pixelSpan, m_Texture2D.m_TextureFormat, forceNormalMapUnpack);
-                            }
+                            UnpackIfNeeded(pixelSpan);
                             if (flip)
                             {
                                 bitmap.FlipVerticalInPlace();
@@ -125,10 +158,7 @@ namespace AssetStudio
                 var pixelSpan = pixels.AsSpan(0, (int)outputSize);
                 if (converter.DecodeTexture2D(pixelSpan))
                 {
-                    if (unpackNormalMap)
-                    {
-                        Texture2DConverter.UnpackNormalMapBgra32(pixelSpan, m_Texture2D.m_TextureFormat, forceNormalMapUnpack);
-                    }
+                    UnpackIfNeeded(pixelSpan);
 
                     return ImageExtensions.CreateBgraUnpremulBitmap(pixelSpan, m_Texture2D.m_Width, m_Texture2D.m_Height, flipVertical: flip);
                 }
@@ -455,7 +485,11 @@ namespace AssetStudio
                 {
                     bool forceUnpack = effectiveOptions.ForceNormalMapUnpack
                         || (effectiveOptions.UnpackNormalMap && texture.m_TextureFormat == TextureFormat.BC5);
-                    normalUnpacked = Texture2DConverter.UnpackNormalMapBgra32(pixelSpan, texture.m_TextureFormat, forceUnpack);
+                    normalUnpacked = Texture2DConverter.UnpackNormalMapBgra32(
+                        pixelSpan,
+                        texture.m_TextureFormat,
+                        isNormalMap: forceUnpack,
+                        forceUnpack: forceUnpack);
                 }
 
                 ApplyColorOptionsToSpan(pixelSpan, texture.m_TextureFormat, effectiveOptions, applyHdr, normalUnpacked);
@@ -873,7 +907,11 @@ namespace AssetStudio
             int rowSpanBytes = width * 4;
             if (rowBytes == rowSpanBytes && pixels.Length >= rowSpanBytes * height)
             {
-                bool unpacked = Texture2DConverter.UnpackNormalMapBgra32(pixels.Slice(0, rowSpanBytes * height), format, forceUnpack);
+                bool unpacked = Texture2DConverter.UnpackNormalMapBgra32(
+                    pixels.Slice(0, rowSpanBytes * height),
+                    format,
+                    isNormalMap: forceUnpack,
+                    forceUnpack: forceUnpack);
                 GC.KeepAlive(bitmap);
                 return unpacked;
             }
@@ -893,7 +931,11 @@ namespace AssetStudio
                     pixels.Slice(y * rowBytes, rowSpanBytes).CopyTo(contiguous.Slice(y * rowSpanBytes, rowSpanBytes));
                 }
 
-                bool unpacked = Texture2DConverter.UnpackNormalMapBgra32(contiguous, format, forceUnpack);
+                bool unpacked = Texture2DConverter.UnpackNormalMapBgra32(
+                    contiguous,
+                    format,
+                    isNormalMap: forceUnpack,
+                    forceUnpack: forceUnpack);
                 if (unpacked)
                 {
                     for (int y = 0; y < height; y++)
