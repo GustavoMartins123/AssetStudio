@@ -271,6 +271,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int fbObjAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<FallbackObjectCb>());
             int fbBatchAlignedBytes = AlignCbRingSize(FallbackIndirectBatchCb.SizeInBytes);
             bool hasBuiltInAddLights = frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 };
+            bool hasPass1Rescue = !useCurrentDepthHiZSinglePass && _frameUsePrevHiZ;
+            bool useComputeCbRing = _device.Capabilities.SupportsConstantBufferRange;
+            int dispatchPassCount = hasPass1Rescue ? 2 : 1;
+            int cullCbAligned = useComputeCbRing ? AlignCbRingSize(Unsafe.SizeOf<GpuCullConstants>()) : 0;
+            int compactCbAligned = useComputeCbRing ? AlignCbRingSize(Unsafe.SizeOf<UnityCbCompactConstants>()) : 0;
+            int mdiCbAligned = useComputeCbRing ? AlignCbRingSize(Unsafe.SizeOf<CompactMdiConstants>()) : 0;
+            int hiZCbAligned = useComputeCbRing ? AlignCbRingSize(Unsafe.SizeOf<HiZBuildCb>()) : 0;
+            int baseComputeBytes = useComputeCbRing
+                ? checked(dispatchPassCount * cullCbAligned + (hasPass1Rescue && _hiZMipCount > 0 ? _hiZMipCount * hiZCbAligned : 0))
+                : 0;
             int chunkIndex = 0;
 
             while (cursor < totalCount)
@@ -505,7 +515,26 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                     }
 
-                    if (batchCount > 0 && ringNeededBytes + itemRingBytes > _cbRingCapacity)
+                    int curComputeBytes = 0;
+                    int candComputeBytes = 0;
+                    if (useComputeCbRing)
+                    {
+                        bool curHasUnityCompact = unityTaskCount > 0 && unityCbByteCursor > 0;
+                        curComputeBytes = checked(baseComputeBytes
+                            + (curHasUnityCompact ? dispatchPassCount * compactCbAligned : 0)
+                            + chunkMdiGroupCount * dispatchPassCount * mdiCbAligned);
+                        if (!curHasUnityCompact && kind == GpuCullBatchKind.RealInstanced)
+                        {
+                            candComputeBytes = checked(candComputeBytes + dispatchPassCount * compactCbAligned);
+                        }
+                        if (kind == GpuCullBatchKind.VulkanFallbackMdiGroup)
+                        {
+                            candComputeBytes = checked(candComputeBytes + dispatchPassCount * mdiCbAligned);
+                        }
+                    }
+
+                    if (batchCount > 0
+                        && (long)ringNeededBytes + itemRingBytes + curComputeBytes + candComputeBytes > _cbRingCapacity)
                     {
                         if (kind == GpuCullBatchKind.VulkanFallbackMdiGroup)
                         {
@@ -702,11 +731,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     continue;
                 }
 
-                // 2. Pack uniform / single-draw per-draw CB slices into the CB ring buffer in ONE Map/Unmap.
+                int rescueBaseUInt = batchCount * 5;
+                bool pass0UseHiZ = useCurrentDepthHiZSinglePass || _frameUsePrevHiZ;
+                var pass0HiZTex = useCurrentDepthHiZSinglePass ? _currHiZTexture : _prevHiZTexture;
+                var pass0HiZVp = useCurrentDepthHiZSinglePass ? frameCtx.ViewProj : _prevHiZViewProj;
+                bool currReversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
+                bool hasUnityCompact = unityTaskCount > 0 && unityCbByteCursor > 0;
+                int pass0MdiBytes = chunkMdiGroupCount > 0 ? checked(chunkMdiGroupCount * mdiCbAligned) : 0;
+                int pass1HiZBytes = hasPass1Rescue && _hiZMipCount > 0 ? checked(_hiZMipCount * hiZCbAligned) : 0;
+                int pass0CullBytes = cullCbAligned + (hasUnityCompact ? compactCbAligned : 0);
+                int computeRingBytes = useComputeCbRing
+                    ? checked(dispatchPassCount * (pass0CullBytes + pass0MdiBytes) + pass1HiZBytes)
+                    : 0;
+                int totalRingBytes = checked(ringNeededBytes + computeRingBytes);
+
+                CbRingSlice pass0CullSlice = default;
+                CbRingSlice pass0CompactSlice = default;
+                CbRingSlice pass0MdiSlice = default;
+                CbRingSlice pass1HiZSlice = default;
+                CbRingSlice pass1CullSlice = default;
+                CbRingSlice pass1CompactSlice = default;
+                CbRingSlice pass1MdiSlice = default;
+
+                // Pack all per-draw CB slices and compute CB slices for this chunk in ONE Map/Unmap
+                // so later compute dispatches can never discard live draw slices in the ring buffer.
                 _chunkSliceCount = 0;
-                if (ringNeededBytes > 0)
+                if (totalRingBytes > 0)
                 {
-                    nint mappedBase = BeginCbRingChunkMap(ringNeededBytes, out int startOffset);
+                    nint mappedBase = BeginCbRingChunkMap(totalRingBytes, out int startOffset);
                     int writeOffset = startOffset;
                     try
                     {
@@ -775,6 +827,72 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 }
                             }
                         }
+
+                        if (useComputeCbRing)
+                        {
+                            var pass0CullCb = BuildGpuCullConstants(frameCtx, instanceCount, passMode: 0, pass0UseHiZ, in pass0HiZVp, indirectArgBaseUInt: 0u);
+                            pass0CullSlice = PackStructToRing(mappedBase, ref writeOffset, in pass0CullCb);
+                            if (hasUnityCompact)
+                            {
+                                var pass0CompactCb = new UnityCbCompactConstants
+                                {
+                                    TaskCount = checked((uint)unityTaskCount),
+                                    IndirectArgBaseUInt = 0u
+                                };
+                                pass0CompactSlice = PackStructToRing(mappedBase, ref writeOffset, in pass0CompactCb);
+                            }
+                            if (chunkMdiGroupCount > 0)
+                            {
+                                pass0MdiSlice = PackVulkanMdiCompactCbsToRing(
+                                    mappedBase,
+                                    ref writeOffset,
+                                    batchCount,
+                                    expectedVisState: 1u,
+                                    outCmdBaseOffset: 0,
+                                    counterBaseWord: 0,
+                                    compactWithCount: UsesVulkanIndirectCount);
+                            }
+                            if (hasPass1Rescue)
+                            {
+                                if (_hiZMipCount > 0)
+                                {
+                                    pass1HiZSlice = PackHiZBuildCbsToRing(
+                                        mappedBase,
+                                        ref writeOffset,
+                                        frameCtx.Width,
+                                        frameCtx.Height,
+                                        currReversedZ);
+                                }
+                                var pass1CullCb = BuildGpuCullConstants(
+                                    frameCtx,
+                                    instanceCount,
+                                    passMode: 1,
+                                    useHiZ: true,
+                                    in frameCtx.ViewProj,
+                                    checked((uint)rescueBaseUInt));
+                                pass1CullSlice = PackStructToRing(mappedBase, ref writeOffset, in pass1CullCb);
+                                if (hasUnityCompact)
+                                {
+                                    var pass1CompactCb = new UnityCbCompactConstants
+                                    {
+                                        TaskCount = checked((uint)unityTaskCount),
+                                        IndirectArgBaseUInt = checked((uint)rescueBaseUInt)
+                                    };
+                                    pass1CompactSlice = PackStructToRing(mappedBase, ref writeOffset, in pass1CompactCb);
+                                }
+                                if (chunkMdiGroupCount > 0)
+                                {
+                                    pass1MdiSlice = PackVulkanMdiCompactCbsToRing(
+                                        mappedBase,
+                                        ref writeOffset,
+                                        batchCount,
+                                        expectedVisState: 3u,
+                                        outCmdBaseOffset: chunkMdiOutCmds,
+                                        counterBaseWord: chunkMdiGroupCount,
+                                        compactWithCount: UsesVulkanIndirectCount);
+                                }
+                            }
+                        }
                     }
                     finally
                     {
@@ -819,7 +937,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 // Initialize both InitialPass [0..batchCount-1] and RescuePass [batchCount..2*batchCount-1] indirect args.
                 int totalArgUInts = checked(batchCount * 2 * 5);
                 EnsureArrayCapacity(ref _cpuIndirectInitArgs, totalArgUInts, GpuCullInitialBatchCapacity * 10);
-                int rescueBaseUInt = batchCount * 5;
                 for (int b = 0; b < batchCount; b++)
                 {
                     ref readonly var rec = ref _cpuBatchRecords[b];
@@ -870,10 +987,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _device.ClearComputeOutput(_vkGpuCullMdiCountsBuffer);
                 }
 
-                // 4. Initial Pass: Frustum + Previous-Frame Hi-Z (or Current-Frame Hi-Z single pass, or Frustum-only on frame 0).
-                bool pass0UseHiZ = useCurrentDepthHiZSinglePass || _frameUsePrevHiZ;
-                var pass0HiZTex = useCurrentDepthHiZSinglePass ? _currHiZTexture : _prevHiZTexture;
-                var pass0HiZVp = useCurrentDepthHiZSinglePass ? frameCtx.ViewProj : _prevHiZViewProj;
+                // Initial pass: frustum plus previous-frame Hi-Z (or current-frame Hi-Z single pass, or frustum-only on frame 0).
                 int pass1UnityCbByteBase = _cullUnityCbPoolByteCapacity;
 
                 DispatchGpuCullAndCompact(
@@ -887,7 +1001,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     indirectArgBaseUInt: 0u,
                     unityTaskCount,
                     unityCbByteCursor,
-                    unityCbDstByteOffset: 0);
+                    unityCbDstByteOffset: 0,
+                    pass0CullSlice,
+                    pass0CompactSlice);
 
                 if (chunkMdiGroupCount > 0)
                 {
@@ -898,7 +1014,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         expectedVisState: 1u,
                         outCmdBaseOffset: 0,
                         counterBaseWord: 0,
-                        totalOutCmdsPerPass: chunkMdiOutCmds);
+                        totalOutCmdsPerPass: chunkMdiOutCmds,
+                        pass0MdiSlice);
                 }
 
                 EmitGpuCulledIndirectDraws(
@@ -919,11 +1036,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     token);
                 _frameDirtyDepthSinceHiZ = true;
 
-                // 5. Disocclusion Rescue Pass: Build current-frame Hi-Z from InitialPass depth and re-test ONLY occluded instances.
-                if (!useCurrentDepthHiZSinglePass && _frameUsePrevHiZ)
+                // Disocclusion rescue pass: build current-frame Hi-Z from initial pass depth and re-test occluded instances.
+                if (hasPass1Rescue)
                 {
-                    bool currReversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
-                    BuildHiZPyramid(_depthTexture, _currHiZTexture, frameCtx.Width, frameCtx.Height, currReversedZ);
+                    BuildHiZPyramid(_depthTexture, _currHiZTexture, frameCtx.Width, frameCtx.Height, currReversedZ, pass1HiZSlice);
 
                     DispatchGpuCullAndCompact(
                         frameCtx,
@@ -936,7 +1052,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         indirectArgBaseUInt: checked((uint)rescueBaseUInt),
                         unityTaskCount,
                         unityCbByteCursor,
-                        unityCbDstByteOffset: pass1UnityCbByteBase);
+                        unityCbDstByteOffset: pass1UnityCbByteBase,
+                        pass1CullSlice,
+                        pass1CompactSlice);
                     LastGpuPhase2RescueDispatched = true;
 
                     if (chunkMdiGroupCount > 0)
@@ -948,7 +1066,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             expectedVisState: 3u,
                             outCmdBaseOffset: chunkMdiOutCmds,
                             counterBaseWord: chunkMdiGroupCount,
-                            totalOutCmdsPerPass: chunkMdiOutCmds);
+                            totalOutCmdsPerPass: chunkMdiOutCmds,
+                            pass1MdiSlice);
                     }
 
                     EmitGpuCulledIndirectDraws(

@@ -66,14 +66,109 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private unsafe void DispatchVulkanMdiCompaction(
+        private CbRingSlice PackVulkanMdiCompactCbsToRing(
+            nint mappedBase,
+            ref int writeOffset,
+            int batchCount,
+            uint expectedVisState,
+            int outCmdBaseOffset,
+            int counterBaseWord,
+            bool compactWithCount)
+        {
+            int startOffset = writeOffset;
+            for (int b = 0; b < batchCount; b++)
+            {
+                ref readonly var rec = ref _cpuBatchRecords[b];
+                if (rec.Skipped || rec.Kind != GpuCullBatchKind.VulkanFallbackMdiGroup)
+                {
+                    continue;
+                }
+                var cb = new CompactMdiConstants
+                {
+                    StartDraw = checked((uint)rec.MdiInstanceStart),
+                    DrawCount = checked((uint)rec.BatchCount),
+                    ExpectedVisState = expectedVisState,
+                    OutBaseCmdOffset = checked((uint)(outCmdBaseOffset + rec.MdiOutCmdBase)),
+                    CounterWordOffset = checked((uint)(counterBaseWord + rec.MdiGroupCounterSlot)),
+                    CompactMode = compactWithCount ? 1u : 0u
+                };
+                PackStructToRing(mappedBase, ref writeOffset, in cb);
+            }
+            return new CbRingSlice(startOffset, writeOffset - startOffset);
+        }
+
+        private CbRingSlice PackHiZBuildCbsToRing(
+            nint mappedBase,
+            ref int writeOffset,
+            int fullWidth,
+            int fullHeight,
+            bool reversedZ)
+        {
+            int startOffset = writeOffset;
+            for (int mip = 0; mip < _hiZMipCount; mip++)
+            {
+                int srcW = mip == 0 ? fullWidth : Math.Max(1, _hiZMip0Width >> (mip - 1));
+                int srcH = mip == 0 ? fullHeight : Math.Max(1, _hiZMip0Height >> (mip - 1));
+                int dstW = Math.Max(1, _hiZMip0Width >> mip);
+                int dstH = Math.Max(1, _hiZMip0Height >> mip);
+                var cb = new HiZBuildCb
+                {
+                    SrcWidth = checked((uint)srcW),
+                    SrcHeight = checked((uint)srcH),
+                    DstWidth = checked((uint)dstW),
+                    DstHeight = checked((uint)dstH),
+                    IsReversedZ = reversedZ ? 1u : 0u
+                };
+                PackStructToRing(mappedBase, ref writeOffset, in cb);
+            }
+            return new CbRingSlice(startOffset, writeOffset - startOffset);
+        }
+
+        private GpuCullConstants BuildGpuCullConstants(
+            SceneFrameContext frameCtx,
+            int instanceCount,
+            int passMode,
+            bool useHiZ,
+            in NumericsMatrix4x4 hiZViewProj,
+            uint indirectArgBaseUInt)
+        {
+            bool reversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
+            Span<NumericsVector4> planes = stackalloc NumericsVector4[6];
+            SceneVisibility.ExtractFrustumPlanes6(in frameCtx.ViewProj, reversedZ, planes);
+
+            return new GpuCullConstants
+            {
+                CurrViewProj = frameCtx.ViewProj,
+                HiZViewProj = hiZViewProj,
+                FrustumPlane0 = planes[0],
+                FrustumPlane1 = planes[1],
+                FrustumPlane2 = planes[2],
+                FrustumPlane3 = planes[3],
+                FrustumPlane4 = planes[4],
+                FrustumPlane5 = planes[5],
+                InstanceCount = checked((uint)instanceCount),
+                PassMode = checked((uint)passMode),
+                UseHiZ = useHiZ ? 1u : 0u,
+                IsReversedZ = reversedZ ? 1u : 0u,
+                HiZMip0Width = checked((uint)_hiZMip0Width),
+                HiZMip0Height = checked((uint)_hiZMip0Height),
+                HiZMipCount = checked((uint)_hiZMipCount),
+                DepthBias = GpuCullHiZDepthBias,
+                FullResWidth = frameCtx.Width,
+                FullResHeight = frameCtx.Height,
+                IndirectArgBaseUInt = indirectArgBaseUInt
+            };
+        }
+
+        private void DispatchVulkanMdiCompaction(
             VulkanPreviewDevice vkDevice,
             int batchCount,
             int mdiGroupCount,
             uint expectedVisState,
             int outCmdBaseOffset,
             int counterBaseWord,
-            int totalOutCmdsPerPass)
+            int totalOutCmdsPerPass,
+            CbRingSlice prepackedCbSlice = default)
         {
             if (mdiGroupCount <= 0)
             {
@@ -82,37 +177,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool compactWithCount = UsesVulkanIndirectCount;
             int cbAligned = AlignCbRingSize(Unsafe.SizeOf<CompactMdiConstants>());
-            int totalCbBytes = checked(mdiGroupCount * cbAligned);
+            int startOffset;
 
-            // Pack all group constant buffers in ONE CB-ring map so compaction dispatches never flush mid-pass.
-            nint mappedBase = BeginCbRingChunkMap(totalCbBytes, out int startOffset);
-            int groupIdx = 0;
-            try
+            if (prepackedCbSlice.ByteSize > 0)
             {
-                for (int b = 0; b < batchCount; b++)
-                {
-                    ref readonly var rec = ref _cpuBatchRecords[b];
-                    if (rec.Skipped || rec.Kind != GpuCullBatchKind.VulkanFallbackMdiGroup)
-                    {
-                        continue;
-                    }
-                    var cb = new CompactMdiConstants
-                    {
-                        StartDraw = checked((uint)rec.MdiInstanceStart),
-                        DrawCount = checked((uint)rec.BatchCount),
-                        ExpectedVisState = expectedVisState,
-                        OutBaseCmdOffset = checked((uint)(outCmdBaseOffset + rec.MdiOutCmdBase)),
-                        CounterWordOffset = checked((uint)(counterBaseWord + rec.MdiGroupCounterSlot)),
-                        CompactMode = compactWithCount ? 1u : 0u
-                    };
-                    Unsafe.WriteUnaligned((void*)(mappedBase + startOffset + groupIdx * cbAligned), cb);
-                    groupIdx++;
-                }
+                startOffset = prepackedCbSlice.ByteOffset;
             }
-            finally
+            else
             {
-                _device.UnmapDynamicBuffer(_cbRingBuffer);
-                _cbRingOffset = startOffset + totalCbBytes;
+                int totalCbBytes = checked(mdiGroupCount * cbAligned);
+                // Pack all group constant buffers in ONE CB-ring map when invoked standalone.
+                nint mappedBase = BeginCbRingChunkMap(totalCbBytes, out startOffset);
+                int writeOffset = startOffset;
+                try
+                {
+                    PackVulkanMdiCompactCbsToRing(
+                        mappedBase,
+                        ref writeOffset,
+                        batchCount,
+                        expectedVisState,
+                        outCmdBaseOffset,
+                        counterBaseWord,
+                        compactWithCount);
+                }
+                finally
+                {
+                    _device.UnmapDynamicBuffer(_cbRingBuffer);
+                    _cbRingOffset = writeOffset;
+                }
             }
 
             _device.BindComputePipeline(_vkCompactMdiPipeline);
@@ -138,55 +230,50 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.Dispatch((uint)((rec.BatchCount + 63) >> 6), 1u, 1u);
                 dispatchIdx++;
             }
-                // Unbind prior compute outputs before switching back to graphics indirect draws.
-                _device.SetComputeOutput(3, default(GpuComputeBufferHandle));
-                _device.SetComputeOutput(4, default(GpuComputeBufferHandle));
-                _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 1, default(GpuBufferHandle));
-                _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 2, default(GpuBufferHandle));
-                vkDevice.MarkIndirectArgumentsWritten(_vkGpuCullMdiOutBuffer, checked(outCmdBaseOffset + totalOutCmdsPerPass));
+            // Unbind prior compute outputs before switching back to graphics indirect draws.
+            _device.SetComputeOutput(3, default(GpuComputeBufferHandle));
+            _device.SetComputeOutput(4, default(GpuComputeBufferHandle));
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 1, default(GpuBufferHandle));
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 2, default(GpuBufferHandle));
+            vkDevice.MarkIndirectArgumentsWritten(_vkGpuCullMdiOutBuffer, checked(outCmdBaseOffset + totalOutCmdsPerPass));
         }
 
-        private unsafe void BuildHiZPyramid(
+        private void BuildHiZPyramid(
             GpuTextureHandle depthSource,
             GpuTextureHandle dstHiZ,
             int fullWidth,
             int fullHeight,
-            bool reversedZ)
+            bool reversedZ,
+            CbRingSlice prepackedCbSlice = default)
         {
             _device.ClearBindings();
             _device.BindComputePipeline(_hiZBuildPipeline);
 
-            bool useCbRing = _device.Capabilities.SupportsConstantBufferRange && EnsureCbRingBuffer();
+            bool hasPrepacked = prepackedCbSlice.ByteSize > 0;
+            bool useCbRing = hasPrepacked || (_device.Capabilities.SupportsConstantBufferRange && _hiZMipCount > 0 && EnsureCbRingBuffer());
             int ringStartOffset = 0;
             int cbAligned = 0;
             if (useCbRing)
             {
                 cbAligned = AlignCbRingSize(Unsafe.SizeOf<HiZBuildCb>());
-                int totalBytes = checked(_hiZMipCount * cbAligned);
-                nint mapped = BeginCbRingChunkMap(totalBytes, out ringStartOffset);
-                try
+                if (hasPrepacked)
                 {
-                    for (int mip = 0; mip < _hiZMipCount; mip++)
-                    {
-                        int srcW = mip == 0 ? fullWidth : Math.Max(1, _hiZMip0Width >> (mip - 1));
-                        int srcH = mip == 0 ? fullHeight : Math.Max(1, _hiZMip0Height >> (mip - 1));
-                        int dstW = Math.Max(1, _hiZMip0Width >> mip);
-                        int dstH = Math.Max(1, _hiZMip0Height >> mip);
-                        var cb = new HiZBuildCb
-                        {
-                            SrcWidth = checked((uint)srcW),
-                            SrcHeight = checked((uint)srcH),
-                            DstWidth = checked((uint)dstW),
-                            DstHeight = checked((uint)dstH),
-                            IsReversedZ = reversedZ ? 1u : 0u
-                        };
-                        Unsafe.WriteUnaligned((void*)(mapped + ringStartOffset + mip * cbAligned), cb);
-                    }
+                    ringStartOffset = prepackedCbSlice.ByteOffset;
                 }
-                finally
+                else
                 {
-                    _device.UnmapDynamicBuffer(_cbRingBuffer);
-                    _cbRingOffset = ringStartOffset + totalBytes;
+                    int totalBytes = checked(_hiZMipCount * cbAligned);
+                    nint mapped = BeginCbRingChunkMap(totalBytes, out ringStartOffset);
+                    int writeOffset = ringStartOffset;
+                    try
+                    {
+                        PackHiZBuildCbsToRing(mapped, ref writeOffset, fullWidth, fullHeight, reversedZ);
+                    }
+                    finally
+                    {
+                        _device.UnmapDynamicBuffer(_cbRingBuffer);
+                        _cbRingOffset = writeOffset;
+                    }
                 }
             }
 
@@ -236,7 +323,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _frameDirtyDepthSinceHiZ = false;
         }
 
-        private unsafe void DispatchGpuCullAndCompact(
+        private void DispatchGpuCullAndCompact(
             SceneFrameContext frameCtx,
             int instanceCount,
             int batchCount,
@@ -247,62 +334,45 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             uint indirectArgBaseUInt,
             int unityTaskCount,
             int totalUnityCbBytes,
-            int unityCbDstByteOffset)
+            int unityCbDstByteOffset,
+            CbRingSlice prepackedCullSlice = default,
+            CbRingSlice prepackedCompactSlice = default)
         {
-            bool reversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
-            Span<NumericsVector4> planes = stackalloc NumericsVector4[6];
-            SceneVisibility.ExtractFrustumPlanes6(in frameCtx.ViewProj, reversedZ, planes);
-
-            var cullCb = new GpuCullConstants
-            {
-                CurrViewProj = frameCtx.ViewProj,
-                HiZViewProj = hiZViewProj,
-                FrustumPlane0 = planes[0],
-                FrustumPlane1 = planes[1],
-                FrustumPlane2 = planes[2],
-                FrustumPlane3 = planes[3],
-                FrustumPlane4 = planes[4],
-                FrustumPlane5 = planes[5],
-                InstanceCount = checked((uint)instanceCount),
-                PassMode = checked((uint)passMode),
-                UseHiZ = useHiZ ? 1u : 0u,
-                IsReversedZ = reversedZ ? 1u : 0u,
-                HiZMip0Width = checked((uint)_hiZMip0Width),
-                HiZMip0Height = checked((uint)_hiZMip0Height),
-                HiZMipCount = checked((uint)_hiZMipCount),
-                DepthBias = GpuCullHiZDepthBias,
-                FullResWidth = frameCtx.Width,
-                FullResHeight = frameCtx.Height,
-                IndirectArgBaseUInt = indirectArgBaseUInt
-            };
-
-            bool useCbRing = _device.Capabilities.SupportsConstantBufferRange && EnsureCbRingBuffer();
             bool hasUnityCompact = unityTaskCount > 0 && totalUnityCbBytes > 0;
-            CbRingSlice cullSlice = default;
-            CbRingSlice compactSlice = default;
-            var compactCb = new UnityCbCompactConstants
+            bool hasPrepacked = prepackedCullSlice.ByteSize > 0 && (!hasUnityCompact || prepackedCompactSlice.ByteSize > 0);
+            bool useCbRing = hasPrepacked || (_device.Capabilities.SupportsConstantBufferRange && EnsureCbRingBuffer());
+            CbRingSlice cullSlice = prepackedCullSlice;
+            CbRingSlice compactSlice = prepackedCompactSlice;
+            GpuCullConstants cullCb = default;
+            UnityCbCompactConstants compactCb = default;
+
+            if (!hasPrepacked)
             {
-                TaskCount = checked((uint)unityTaskCount),
-                IndirectArgBaseUInt = indirectArgBaseUInt
-            };
-            if (useCbRing)
-            {
-                int cullAligned = AlignCbRingSize(Unsafe.SizeOf<GpuCullConstants>());
-                int compactAligned = hasUnityCompact ? AlignCbRingSize(Unsafe.SizeOf<UnityCbCompactConstants>()) : 0;
-                nint mapped = BeginCbRingChunkMap(cullAligned + compactAligned, out int startOffset);
-                int writeOffset = startOffset;
-                try
+                cullCb = BuildGpuCullConstants(frameCtx, instanceCount, passMode, useHiZ, in hiZViewProj, indirectArgBaseUInt);
+                compactCb = new UnityCbCompactConstants
                 {
-                    cullSlice = PackStructToRing(mapped, ref writeOffset, in cullCb);
-                    if (hasUnityCompact)
+                    TaskCount = checked((uint)unityTaskCount),
+                    IndirectArgBaseUInt = indirectArgBaseUInt
+                };
+                if (useCbRing)
+                {
+                    int cullAligned = AlignCbRingSize(Unsafe.SizeOf<GpuCullConstants>());
+                    int compactAligned = hasUnityCompact ? AlignCbRingSize(Unsafe.SizeOf<UnityCbCompactConstants>()) : 0;
+                    nint mapped = BeginCbRingChunkMap(cullAligned + compactAligned, out int startOffset);
+                    int writeOffset = startOffset;
+                    try
                     {
-                        compactSlice = PackStructToRing(mapped, ref writeOffset, in compactCb);
+                        cullSlice = PackStructToRing(mapped, ref writeOffset, in cullCb);
+                        if (hasUnityCompact)
+                        {
+                            compactSlice = PackStructToRing(mapped, ref writeOffset, in compactCb);
+                        }
                     }
-                }
-                finally
-                {
-                    _device.UnmapDynamicBuffer(_cbRingBuffer);
-                    _cbRingOffset = writeOffset;
+                    finally
+                    {
+                        _device.UnmapDynamicBuffer(_cbRingBuffer);
+                        _cbRingOffset = writeOffset;
+                    }
                 }
             }
 

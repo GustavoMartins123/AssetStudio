@@ -15,75 +15,59 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        private bool _fallbackFrameCbDirty = true;
+        private long _fallbackFrameCbSyncedSeq = -1;
+
         private void BeginCbRingFrameWrapGuard()
         {
             if (_fallbackFrameRingValidSeq == _renderCallSeq && _fallbackFrameRingSlice.ByteSize > 0)
             {
-                // Ring wrapped inside the current render call; repopulate the active SceneFrameCb slice
-                // so subsequent Fallback PBR draws don't read overwritten ring bytes.
+                // Ring wrapped inside the current render call; clear the invalidated ring slice
+                // so subsequent Fallback PBR draws use the dedicated dynamic frame CB instead of discarding the ring.
                 _fallbackFrameRingSlice = default;
                 _fallbackFrameRingValidSeq = -1;
             }
         }
 
-        private unsafe void BindCurrentFallbackFrameCb(ref PassBindState bindState)
+        private void BindCurrentFallbackFrameCb(ref PassBindState bindState)
         {
-            if (EnsureCbRingBuffer())
+            if (EnsureCbRingBuffer() && _fallbackFrameRingSlice.ByteSize > 0 && _fallbackFrameRingValidSeq == _renderCallSeq)
             {
-                if (_fallbackFrameRingSlice.ByteSize == 0 || _fallbackFrameRingValidSeq != _renderCallSeq)
-                {
-                    int alignedLen = AlignCbRingSize(Unsafe.SizeOf<SceneFrameCb>());
-                    nint mapped = BeginCbRingChunkMap(alignedLen, out int startOffset);
-                    int writeOffset = startOffset;
-                    try
-                    {
-                        _fallbackFrameRingSlice = PackStructToRing(mapped, ref writeOffset, in _cachedFallbackFrameCb);
-                    }
-                    finally
-                    {
-                        _device.UnmapDynamicBuffer(_cbRingBuffer);
-                        _cbRingOffset = writeOffset;
-                    }
-                    _fallbackFrameRingValidSeq = _renderCallSeq;
-                }
                 SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
                 SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
                 return;
             }
-            SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
-            SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb);
+            bool uploaded = false;
+            if (_fallbackFrameCbDirty || _fallbackFrameCbSyncedSeq != _renderCallSeq)
+            {
+                _device.UpdateBuffer(_fallbackFrameCb, MemoryMarshal.CreateReadOnlySpan(ref _cachedFallbackFrameCb, 1));
+                _fallbackFrameCbDirty = false;
+                _fallbackFrameCbSyncedSeq = _renderCallSeq;
+                uploaded = true;
+            }
+            bool forceRebind = uploaded && _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
+            SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb, forceRebind: forceRebind);
+            SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb, forceRebind: forceRebind);
         }
 
-        private unsafe void UpdateFallbackSpecCubeHdrIfChanged(NumericsVector4 scaledSpecCubeHdr, ref PassBindState bindState)
+        private void UpdateFallbackSpecCubeHdrIfChanged(NumericsVector4 scaledSpecCubeHdr, ref PassBindState bindState)
         {
             if (_cachedFallbackFrameCb.SpecCubeHdr == scaledSpecCubeHdr)
             {
                 return;
             }
             _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
-            if (EnsureCbRingBuffer())
-            {
-                int alignedLen = AlignCbRingSize(Unsafe.SizeOf<SceneFrameCb>());
-                nint mapped = BeginCbRingChunkMap(alignedLen, out int startOffset);
-                int writeOffset = startOffset;
-                try
-                {
-                    _fallbackFrameRingSlice = PackStructToRing(mapped, ref writeOffset, in _cachedFallbackFrameCb);
-                }
-                finally
-                {
-                    _device.UnmapDynamicBuffer(_cbRingBuffer);
-                    _cbRingOffset = writeOffset;
-                }
-                _fallbackFrameRingValidSeq = _renderCallSeq;
-                SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
-                SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
-                return;
-            }
+            _fallbackFrameRingSlice = default;
+            _fallbackFrameRingValidSeq = -1;
             _device.UpdateBuffer(_fallbackFrameCb, MemoryMarshal.CreateReadOnlySpan(ref _cachedFallbackFrameCb, 1));
+            _fallbackFrameCbDirty = false;
+            _fallbackFrameCbSyncedSeq = _renderCallSeq;
+            bool forceRebind = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
+            SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb, forceRebind: forceRebind);
+            SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb, forceRebind: forceRebind);
         }
 
-        private unsafe void BindPbrReflection(SceneFrameContext frameCtx, FallbackSceneMaterial material,
+        private void BindPbrReflection(SceneFrameContext frameCtx, FallbackSceneMaterial material,
             in DrawContext drawCtx, GpuTextureHandle image, ref PassBindState bindState)
         {
             if (!image.IsValid || (image == bindState.LastSpecCubeImage
@@ -102,45 +86,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.HdrpSecondReflectionSlot,
                     drawCtx.HdrpSecondProbe?.HdrpProjection ?? EnsureHdrpBlack2D());
+                if (!_hdrpProbeBlendCb.IsValid)
+                    _hdrpProbeBlendCb = _device.CreateBuffer<HdrpProbeVolume>([default, default], PreviewBufferKind.Constant, mutable: true);
                 if (drawCtx.HdrpFirstProbe is { } first)
                 {
                     var secondVol = drawCtx.HdrpSecondProbe?.Volume ?? default;
-                    if (EnsureCbRingBuffer())
-                    {
-                        int rawLen = Unsafe.SizeOf<HdrpProbeVolume>() * 2;
-                        int alignedLen = AlignCbRingSize(rawLen);
-                        nint mapped = BeginCbRingChunkMap(alignedLen, out int startOffset);
-                        try
-                        {
-                            var dst = (HdrpProbeVolume*)(mapped + startOffset);
-                            dst[0] = first.Volume;
-                            dst[1] = secondVol;
-                            if (alignedLen > rawLen)
-                            {
-                                new Span<byte>((byte*)(mapped + startOffset + rawLen), alignedLen - rawLen).Clear();
-                            }
-                        }
-                        finally
-                        {
-                            _device.UnmapDynamicBuffer(_cbRingBuffer);
-                            _cbRingOffset = startOffset + alignedLen;
-                        }
-                        LastFrameCbRingSliceCount++;
-                        SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, 4, _cbRingBuffer, startOffset, alignedLen);
-                    }
-                    else
-                    {
-                        if (!_hdrpProbeBlendCb.IsValid)
-                            _hdrpProbeBlendCb = _device.CreateBuffer<HdrpProbeVolume>([default, default], PreviewBufferKind.Constant, mutable: true);
-                        Span<HdrpProbeVolume> volumes = [first.Volume, secondVol];
-                        _device.UpdateBuffer<HdrpProbeVolume>(_hdrpProbeBlendCb, volumes);
-                        SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
-                    }
+                    Span<HdrpProbeVolume> volumes = [first.Volume, secondVol];
+                    _device.UpdateBuffer<HdrpProbeVolume>(_hdrpProbeBlendCb, volumes);
+                    SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb,
+                        forceRebind: _device.BackendKind == ShaderPreviewBackendKind.OpenGL);
                 }
                 else
                 {
-                    if (!_hdrpProbeBlendCb.IsValid)
-                        _hdrpProbeBlendCb = _device.CreateBuffer<HdrpProbeVolume>([default, default], PreviewBufferKind.Constant, mutable: true);
                     SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
                 }
             }
@@ -225,10 +182,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _cbRingOffset = writeOffset;
                 }
                 _fallbackFrameRingValidSeq = _renderCallSeq;
+                _fallbackFrameCbDirty = true;
+                _fallbackFrameCbSyncedSeq = -1;
             }
             else
             {
                 _device.UpdateBuffer(_fallbackFrameCb, MemoryMarshal.CreateReadOnlySpan(ref cb, 1));
+                _fallbackFrameCbDirty = false;
+                _fallbackFrameCbSyncedSeq = _renderCallSeq;
             }
         }
 
@@ -281,11 +242,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 : data.UvScaleOffset;
 
             float hdrpExposure = ResolveFallbackHdrpExposureScale(frameCtx);
+            float emissiveWeight = float.IsFinite(data.EmissiveExposureWeight) ? Math.Clamp(data.EmissiveExposureWeight, 0f, 1f) : 1f;
+            float emissiveExposure = 1f + (hdrpExposure - 1f) * emissiveWeight;
             var emissionColor = frameCtx.IsHdrpScene
                 ? new NumericsVector4(
-                    data.EmissionColorLinear.X * hdrpExposure,
-                    data.EmissionColorLinear.Y * hdrpExposure,
-                    data.EmissionColorLinear.Z * hdrpExposure,
+                    data.EmissionColorLinear.X * emissiveExposure,
+                    data.EmissionColorLinear.Y * emissiveExposure,
+                    data.EmissionColorLinear.Z * emissiveExposure,
                     data.EmissionColorLinear.W)
                 : data.EmissionColorLinear;
             float lightmapHdrScale = (drawCtx.Lightmap?.FallbackHdrScale ?? 1f) * hdrpExposure;
@@ -295,7 +258,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ObjectToWorld = draw.WorldUnity,
                 WorldToObject = invWorld,
                 WorldTransformParams = new NumericsVector4(
-                    frameCtx.HasHdrpLitLightTiles && frameCtx.SceneLighting?.Environment?.HdrpSettings is { LightLayers: true }
+                    frameCtx.HasHdrpLitLightTiles && (frameCtx.ResolvedHdrpFrameSettings ?? frameCtx.SceneLighting?.Environment?.HdrpSettings) is { LightLayers: true }
                         ? draw.RenderingLayerMask & 0xFFFFu : -1f,
                     0f,
                     0f,
