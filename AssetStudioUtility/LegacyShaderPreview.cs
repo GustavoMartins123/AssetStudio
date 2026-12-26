@@ -7,7 +7,11 @@ using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio
 {
-    public sealed record ShaderPreviewParameter(string Name, int Type, int Rows, int Columns, bool IsMatrix, int ArraySize, int Offset);
+    public sealed record ShaderPreviewParameter(string Name, int Type, int Rows, int Columns, bool IsMatrix, int ArraySize, int Offset)
+    {
+        public bool IsRowMajor { get; init; }
+        public int ElementStrideBytes { get; init; }
+    }
     public sealed record ShaderPreviewInstancedMember(string Name, int Type, int Rows, int Columns, bool IsMatrix, int ArraySize, int RelativeOffset);
     public sealed record ShaderPreviewInstancedArray(string Name, int BaseOffset, int ElementStride, int MaxInstances, ShaderPreviewInstancedMember[] Members);
     public sealed record ShaderPreviewBuffer(string Name, int Slot, int Size, ShaderPreviewParameter[] Parameters)
@@ -79,6 +83,11 @@ namespace AssetStudio
         public ShaderPreviewSamplerBinding[] InlineSamplers { get; init; } = [];
         public ShaderPreviewUavBinding[] Uavs { get; init; } = [];
         public ShaderPreviewSpecializationConstant[] SpecializationConstants { get; init; } = [];
+        public long ShaderRequirements { get; init; }
+        public int ShaderModel { get; init; }
+        public ShaderGpuProgramType GpuProgramType { get; init; }
+        public string[] LocalKeywords { get; init; } = [];
+        public string[] GlobalKeywords { get; init; } = [];
     }
 
     public enum ShaderPreviewBlend { Zero, One, SrcColor, OneMinusSrcColor, DstColor, OneMinusDstColor, SrcAlpha, OneMinusSrcAlpha, DstAlpha, OneMinusDstAlpha, SrcAlphaSaturate }
@@ -116,6 +125,7 @@ namespace AssetStudio
         public int OffsetUnits { get; init; }
         public ShaderPreviewStencil? Stencil { get; init; }
         public bool AlphaToMask { get; init; }
+        public bool Conservative { get; init; }
 
         public bool Equals(ShaderPreviewState? other)
         {
@@ -144,6 +154,7 @@ namespace AssetStudio
                 && OffsetUnits == other.OffsetUnits
                 && EqualityComparer<ShaderPreviewStencil?>.Default.Equals(Stencil, other.Stencil)
                 && AlphaToMask == other.AlphaToMask
+                && Conservative == other.Conservative
                 && ColorTargetBlendsEqual(ColorTargetBlends, other.ColorTargetBlends);
         }
 
@@ -166,6 +177,7 @@ namespace AssetStudio
             hash.Add(OffsetUnits);
             hash.Add(Stencil);
             hash.Add(AlphaToMask);
+            hash.Add(Conservative);
             if (ColorTargetBlends is null)
             {
                 hash.Add(-1);
@@ -210,13 +222,24 @@ namespace AssetStudio
     {
         public bool HasLightModeTag { get; init; } = true;
         public IReadOnlyList<int> GeometryIndices { get; init; } = [];
+        public int Lod { get; init; }
+        public bool HasInstancingVariant { get; init; }
+        public bool HasProceduralInstancingVariant { get; init; }
+        public ushort[] LocalKeywordMask { get; init; } = [];
+        public ushort[] GlobalKeywordMask { get; init; } = [];
+        public ushort[] SerializedKeywordStateMask { get; init; } = [];
+        public ushort[] SerializedDynamicBranchKeywordMask { get; init; } = [];
+        public IReadOnlyDictionary<string, string>? Tags { get; init; }
         public virtual bool HasGraphicsProgram => HasDirect3D11;
         public virtual bool HasDirect3D11 => VertexIndices.Count != 0 && FragmentIndices.Count != 0;
         public string DisplayName => Name.Length == 0 ? LightMode : $"{Name} ({LightMode})";
     }
 
     public sealed record ShaderPreviewSubShader(IReadOnlyDictionary<string, string> Tags, string RenderState,
-        IReadOnlyList<ShaderPreviewPassDefinition> Passes);
+        IReadOnlyList<ShaderPreviewPassDefinition> Passes)
+    {
+        public int Lod { get; init; }
+    }
 
     public sealed record LegacyShaderPreviewPass(
         string ShaderName, string PassName, string LightMode, IReadOnlyList<string> Keywords, ShaderPreviewState State,
@@ -225,6 +248,11 @@ namespace AssetStudio
         public ShaderPreviewStage? Hull { get; init; }
         public ShaderPreviewStage? Domain { get; init; }
         public ShaderPreviewStage? Geometry { get; init; }
+        public long ShaderRequirements { get; init; }
+        public string[] LocalKeywords { get; init; } = [];
+        public string[] GlobalKeywords { get; init; } = [];
+        public string Platform { get; init; } = string.Empty;
+        public ShaderVariantDiagnosticReport? DiagnosticReport { get; init; }
         public IEnumerable<ShaderPreviewStage> Stages
         {
             get
@@ -267,6 +295,7 @@ namespace AssetStudio
         public override IReadOnlyDictionary<string, string> Dependencies => _lab.Dependencies;
         public override IReadOnlySet<string> PropertyKeywords => _lab.PropertyKeywords;
         public override IReadOnlyList<ShaderPreviewSubShader> SubShaders => _lab.SubShaders;
+        public override string FallbackName => _lab.DeclaredFallback ?? string.Empty;
         public string? DeclaredFallback => _lab.DeclaredFallback;
 
         public new static LegacyShaderPreview Read(Shader shader)

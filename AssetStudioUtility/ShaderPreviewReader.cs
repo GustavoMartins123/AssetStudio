@@ -43,8 +43,42 @@ namespace AssetStudio
         public abstract IReadOnlyDictionary<string, string> Dependencies { get; }
         public abstract IReadOnlySet<string> PropertyKeywords { get; }
         public virtual IReadOnlyList<string> DefaultKeywords => [];
+        public virtual string FallbackName => string.Empty;
+        public virtual IReadOnlyList<string> KeywordNames => [];
+        public virtual IReadOnlyList<byte> KeywordFlags => [];
+        public virtual ShaderCompilerPlatform Platform => ShaderCompilerPlatform.D3D11;
+        public virtual IReadOnlyList<ShaderCompilerPlatform> AvailablePlatforms => [];
         public abstract IReadOnlyList<ShaderPreviewSubShader> SubShaders { get; }
         public virtual long EstimatedMemoryBytes => 0;
+
+        public static IReadOnlyList<ShaderCompilerPlatform> GetSupportedPlatforms(Shader shader)
+        {
+            ArgumentNullException.ThrowIfNull(shader);
+            if (shader.platforms == null || shader.platforms.Length == 0)
+            {
+                return [];
+            }
+
+            var supported = new List<ShaderCompilerPlatform>(shader.platforms.Length);
+            for (int i = 0; i < shader.platforms.Length; i++)
+            {
+                var p = shader.platforms[i];
+                if (p is ShaderCompilerPlatform.D3D11
+                    or ShaderCompilerPlatform.D3D12
+                    or ShaderCompilerPlatform.Vulkan
+                    or ShaderCompilerPlatform.OpenGLCore
+                    or ShaderCompilerPlatform.GLES3Plus
+                    or ShaderCompilerPlatform.Metal
+                    or ShaderCompilerPlatform.WebGPU)
+                {
+                    if (!supported.Contains(p))
+                    {
+                        supported.Add(p);
+                    }
+                }
+            }
+            return supported;
+        }
 
         public static bool SupportsVersion(int[] version) =>
             version is not null && (IsLegacyVersion(version) || SupportsSerializedVersion(version));

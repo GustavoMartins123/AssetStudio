@@ -698,6 +698,8 @@ namespace AssetStudio
         public uint m_BlobIndex;
         public ParserBindChannels m_Channels = new();
         public ushort[] m_KeywordIndices = Array.Empty<ushort>();
+        public ushort[] m_GlobalKeywordIndices = Array.Empty<ushort>();
+        public ushort[] m_LocalKeywordIndices = Array.Empty<ushort>();
         public sbyte m_ShaderHardwareTier;
         public ShaderGpuProgramType m_GpuProgramType;
         public SerializedProgramParameters? m_Parameters;
@@ -726,6 +728,8 @@ namespace AssetStudio
                 reader.AlignStream();
                 var localKeywordIndices = reader.ReadUInt16Array();
                 reader.AlignStream();
+                m_GlobalKeywordIndices = globalKeywordIndices;
+                m_LocalKeywordIndices = localKeywordIndices;
                 m_KeywordIndices = [.. globalKeywordIndices, .. localKeywordIndices];
             }
             else
@@ -1183,6 +1187,7 @@ namespace AssetStudio
         PS5 = 23,
         PS5NGGC = 24,
         Reserved25 = 25,
+        WebGPU = 26,
         Reserved26 = 26,
         Reserved27 = 27,
         D3D12 = 28
@@ -1560,7 +1565,7 @@ namespace AssetStudio
                 _ = reader.ReadUInt64();
                 uint streamSize = reader.ReadUInt32();
                 int pathLen = reader.ReadInt32();
-                if (pathLen < 0 || pathLen > 1024 || pathLen > reader.RemainingBytes)
+                if (pathLen < 0 || pathLen > reader.RemainingBytes)
                 {
                     reader.Position = savedPos;
                     return false;
@@ -2297,7 +2302,9 @@ namespace AssetStudio
             }
             if (globalKw != null || localKw != null)
             {
-                sub.m_KeywordIndices = [.. (globalKw ?? Array.Empty<ushort>()), .. (localKw ?? Array.Empty<ushort>())];
+                sub.m_GlobalKeywordIndices = globalKw ?? Array.Empty<ushort>();
+                sub.m_LocalKeywordIndices = localKw ?? Array.Empty<ushort>();
+                sub.m_KeywordIndices = [.. sub.m_GlobalKeywordIndices, .. sub.m_LocalKeywordIndices];
             }
             if (outerAlign) reader.AlignStream();
             return sub;
@@ -2346,6 +2353,7 @@ namespace AssetStudio
             {
                 switch (nodes[i].m_Name)
                 {
+                    case "m_SpecializationConstantParams": pp.m_SpecializationConstantParams = ReadSpecializationConstantParamsFromTypeTree(nodes, nextSibling, reader, ref i); break;
                     case "m_VectorParams": pp.m_VectorParams = ReadVectorParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
                     case "m_MatrixParams": pp.m_MatrixParams = ReadMatrixParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
                     case "m_TextureParams": pp.m_TextureParams = ReadTextureParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
@@ -2360,6 +2368,47 @@ namespace AssetStudio
             if (outerAlign) reader.AlignStream();
             return pp;
         }
+
+        private static (int NameIndex, ShaderResourceBinding Binding)[] ReadSpecializationConstantParamsFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index) =>
+            TypeTreeLayoutHelper.ReadArray(
+                nodes,
+                nextSibling,
+                reader,
+                ref index,
+                elemIdx =>
+                {
+                    bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                    int cStart = elemIdx + 1;
+                    int cEnd = nextSibling[elemIdx];
+                    int nameIndex = 0;
+                    ShaderResourceBinding binding = default;
+                    for (int c = cStart; c < cEnd; c++)
+                    {
+                        switch (nodes[c].m_Name)
+                        {
+                            case "first":
+                            case "m_NameIndex":
+                                nameIndex = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9);
+                                break;
+                            case "second":
+                            case "m_Binding":
+                            case "m_Index":
+                                binding = ReadShaderResourceBindingFromTypeTree(nodes, nextSibling, reader, ref c, depth: 9);
+                                break;
+                            default:
+                                TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 9);
+                                break;
+                        }
+                    }
+                    if (eAlign) reader.AlignStream();
+                    return (nameIndex, binding);
+                },
+                minElementBytes: 8,
+                depth: 8);
 
         private static ParserBindChannels ReadParserBindChannelsFromTypeTree(
             List<TypeTreeNode> nodes,

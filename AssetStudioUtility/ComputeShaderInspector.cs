@@ -26,7 +26,8 @@ namespace AssetStudio
         Glsl = 6,
         MetalMsl = 7,
         MetalLib = 8,
-        WgslGwcs = 9
+        WgslGwcs = 9,
+        Wgsl = 10
     }
 
     public enum ComputeShaderParamType
@@ -113,6 +114,8 @@ namespace AssetStudio
         public int Slot => DecodedBindPoint.Slot;
         public uint BindingEncodedData { get; init; }
         public uint BindingExtraData { get; init; }
+        public uint SamplerBindingEncodedData { get; init; }
+        public uint SamplerBindingExtraData { get; init; }
     }
 
     public sealed record ComputeShaderBuiltinSamplerReport(
@@ -253,6 +256,7 @@ namespace AssetStudio
         private const uint LlvmBitcodeMagic = 0xDEC04342u;
         private const uint LlvmBitcodeWrapperMagic = 0x0B17C0DEu;
         private const int GwcsHeaderBytes = 6;
+        private const int GwcsExtendedHeaderBytes = 16;
         private const int GwcsEntryBytes = 40;
 
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
@@ -262,11 +266,19 @@ namespace AssetStudio
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         private static readonly Regex WgslComputeEntryRegex = new(
-            @"@compute\b[\s\S]{0,160}?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+            @"((?:@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?\s*)+)fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-        private static readonly Regex WgslBindingRegex = new(
-            @"@group\s*\(\s*(\d+)\s*\)\s*@binding\s*\(\s*(\d+)\s*\)\s*var(?:<([^>]+)>)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^;=]+)",
+        private static readonly Regex WgslVarBindingRegex = new(
+            @"((?:@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?\s*)+)var(?:\s*<([^>]+)>)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^;=]+)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex WgslGroupAttrRegex = new(
+            @"@group\s*\(\s*(\d+)\s*\)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex WgslBindingAttrRegex = new(
+            @"@binding\s*\(\s*(\d+)\s*\)",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         private static readonly Regex GlslLocalSizeRegex = new(
@@ -278,7 +290,11 @@ namespace AssetStudio
             RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Multiline);
 
         private static readonly Regex GlslAtomicCounterRegex = new(
-            @"\batomic_uint\s+([A-Za-z_][A-Za-z0-9_]*)",
+            @"(?:layout\s*\(([^)]*)\)\s*)?(?:uniform\s+)?atomic_uint\s+([A-Za-z_][A-Za-z0-9_]*)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex GlslBindingNumberRegex = new(
+            @"\bbinding\s*=\s*(\d+)\b",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         private static readonly Regex GlslBufferRegex = new(
@@ -422,10 +438,17 @@ namespace AssetStudio
             var report = InspectMemoryCore(payload, rawVersion, effectiveVersion, assetName, endian, formatVersion);
             if (!report.Success || report.TrailingBytes > 4)
             {
-                if (asset.serializedType?.m_Type != null &&
-                    TryInspectFromTypeTree(asset, assetName, rawVersion, effectiveVersion, payload.LongLength, out var typeTreeReport))
+                if (asset.serializedType?.m_Type != null)
                 {
-                    return typeTreeReport;
+                    if (TryInspectFromTypeTree(asset, assetName, rawVersion, effectiveVersion, payload.LongLength, out var typeTreeReport, out var fallbackError))
+                    {
+                        return typeTreeReport;
+                    }
+                    if (fallbackError != null)
+                    {
+                        var merged = report.Diagnostics.Concat([fallbackError]).ToArray();
+                        return report with { Diagnostics = merged };
+                    }
                 }
             }
 
@@ -538,6 +561,12 @@ namespace AssetStudio
                         "Failed to parse GWCS container header.");
                 }
 
+                case ComputeShaderBytecodeFormat.Wgsl:
+                {
+                    string text = NormalizeLineEndings(Utf8NoBom.GetString(raw).TrimEnd('\0'));
+                    return new ComputeShaderDisassemblyResult(true, ComputeShaderBytecodeFormat.Wgsl, text);
+                }
+
                 case ComputeShaderBytecodeFormat.Glsl:
                 {
                     string text = NormalizeLineEndings(Utf8NoBom.GetString(raw).TrimEnd('\0'));
@@ -628,8 +657,11 @@ namespace AssetStudio
                         return new ComputeShaderDecodedBindPoint(rawBindPoint, rawBindPoint, -1, 0, 0u, false);
                     }
                     int slot = (int)(u & 0xFFFFu);
+                    int descriptorSet = rawBindPoint >= 0
+                        ? (int)((u >> 16) & 0xFFu)
+                        : (int)((u >> 16) & 0x1Fu);
                     uint flags = u >> 16;
-                    return new ComputeShaderDecodedBindPoint(rawBindPoint, slot, -1, 0, flags, true);
+                    return new ComputeShaderDecodedBindPoint(rawBindPoint, slot, -1, descriptorSet, flags, true);
                 }
 
                 case ComputeShaderRenderer.WebGpu:
@@ -639,7 +671,9 @@ namespace AssetStudio
                         return new ComputeShaderDecodedBindPoint(rawBindPoint, rawBindPoint, -1, 0, 0u, false);
                     }
                     int slot = (int)(u & 0xFFFFu);
-                    int group = (int)((u >> 16) & 0xFu);
+                    int group = rawBindPoint >= 0
+                        ? (int)((u >> 16) & 0xFFu)
+                        : (int)((u >> 16) & 0x1Fu);
                     uint flags = u >> 16;
                     return new ComputeShaderDecodedBindPoint(rawBindPoint, slot, -1, group, flags, true);
                 }
@@ -712,6 +746,9 @@ namespace AssetStudio
                 case ComputeShaderRenderer.PlayStation5Nggc:
                     platform = ShaderCompilerPlatform.PS5NGGC;
                     return true;
+                case ComputeShaderRenderer.WebGpu:
+                    platform = ShaderCompilerPlatform.WebGPU;
+                    return true;
                 default:
                     platform = ShaderCompilerPlatform.None;
                     return false;
@@ -757,23 +794,123 @@ namespace AssetStudio
             }
 
             int entryCount = code[5];
-            int wgslStart = GwcsHeaderBytes + entryCount * GwcsEntryBytes;
-            if (wgslStart > code.Length)
+            bool hasZeroPaddingAfterCount = code.Length >= GwcsExtendedHeaderBytes;
+            if (hasZeroPaddingAfterCount)
+            {
+                for (int i = GwcsHeaderBytes; i < GwcsExtendedHeaderBytes; i++)
+                {
+                    if (code[i] != 0)
+                    {
+                        hasZeroPaddingAfterCount = false;
+                        break;
+                    }
+                }
+            }
+
+            if (entryCount == 0)
+            {
+                int headerSize = hasZeroPaddingAfterCount ? GwcsExtendedHeaderBytes : GwcsHeaderBytes;
+                return TryParseGwcsLayout(code, headerSize, 0, out formatEntries, out wgslSource, out _);
+            }
+
+            if (hasZeroPaddingAfterCount
+                && TryParseGwcsLayout(code, GwcsExtendedHeaderBytes, entryCount, out var extEntries, out var extWgsl, out int extWgslBytes))
+            {
+                bool extHasValidWgsl = LooksLikeValidWgslPayload(extWgsl);
+                bool extFormatsValid = HasValidGwcsEntryFormatsAndOffsets(extEntries, extWgslBytes);
+                if (extHasValidWgsl && extFormatsValid)
+                {
+                    formatEntries = extEntries;
+                    wgslSource = extWgsl;
+                    return true;
+                }
+
+                if (TryParseGwcsLayout(code, GwcsHeaderBytes, entryCount, out var compactEntries, out var compactWgsl, out int compactWgslBytes))
+                {
+                    bool compactHasValidWgsl = LooksLikeValidWgslPayload(compactWgsl);
+                    bool compactFormatsValid = HasValidGwcsEntryFormatsAndOffsets(compactEntries, compactWgslBytes);
+                    if (compactHasValidWgsl && compactFormatsValid)
+                    {
+                        formatEntries = compactEntries;
+                        wgslSource = compactWgsl;
+                        return true;
+                    }
+                    if (!extHasValidWgsl && compactHasValidWgsl)
+                    {
+                        formatEntries = compactEntries;
+                        wgslSource = compactWgsl;
+                        return true;
+                    }
+                }
+
+                formatEntries = extEntries;
+                wgslSource = extWgsl;
+                return true;
+            }
+
+            if (TryParseGwcsLayout(code, GwcsHeaderBytes, entryCount, out formatEntries, out wgslSource, out _))
+            {
+                return true;
+            }
+
+            return code.Length >= GwcsExtendedHeaderBytes
+                && TryParseGwcsLayout(code, GwcsExtendedHeaderBytes, entryCount, out formatEntries, out wgslSource, out _);
+        }
+
+        private static bool HasValidGwcsEntryFormatsAndOffsets(
+            IReadOnlyList<ComputeShaderGwcsFormatEntry> entries,
+            int wgslByteLength)
+        {
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                if (string.IsNullOrEmpty(entry.FormatName) || entry.WgslOffset > (uint)wgslByteLength)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool TryParseGwcsLayout(
+            ReadOnlySpan<byte> code,
+            int headerBytes,
+            int entryCount,
+            out IReadOnlyList<ComputeShaderGwcsFormatEntry> formatEntries,
+            out string wgslSource,
+            out int wgslByteLength)
+        {
+            formatEntries = Array.Empty<ComputeShaderGwcsFormatEntry>();
+            wgslSource = string.Empty;
+            wgslByteLength = 0;
+
+            long wgslStartLong = (long)headerBytes + (long)entryCount * GwcsEntryBytes;
+            if (wgslStartLong > code.Length)
             {
                 return false;
             }
 
+            int wgslStart = (int)wgslStartLong;
             if (entryCount > 0)
             {
                 var entries = new ComputeShaderGwcsFormatEntry[entryCount];
                 for (int i = 0; i < entryCount; i++)
                 {
-                    int off = GwcsHeaderBytes + i * GwcsEntryBytes;
+                    int off = headerBytes + i * GwcsEntryBytes;
                     uint encodedBindPoint = BinaryPrimitives.ReadUInt32LittleEndian(code[off..]);
                     uint wgslOffset = BinaryPrimitives.ReadUInt32LittleEndian(code[(off + 4)..]);
                     var fmtSpan = code.Slice(off + 8, 32);
                     int zeroIdx = fmtSpan.IndexOf((byte)0);
-                    string fmtName = Encoding.ASCII.GetString(zeroIdx >= 0 ? fmtSpan[..zeroIdx] : fmtSpan).Trim();
+                    var activeFmt = zeroIdx >= 0 ? fmtSpan[..zeroIdx] : fmtSpan;
+                    for (int k = 0; k < activeFmt.Length; k++)
+                    {
+                        byte ch = activeFmt[k];
+                        if (ch < 0x20 || ch > 0x7E)
+                        {
+                            return false;
+                        }
+                    }
+                    string fmtName = Encoding.ASCII.GetString(activeFmt).Trim();
                     entries[i] = new ComputeShaderGwcsFormatEntry(
                         encodedBindPoint,
                         (int)(encodedBindPoint & 0xFFFFu),
@@ -788,9 +925,18 @@ namespace AssetStudio
             {
                 wgslSpan = wgslSpan[..^1];
             }
+            wgslByteLength = wgslSpan.Length;
             wgslSource = Utf8NoBom.GetString(wgslSpan);
             return true;
         }
+
+        private static bool LooksLikeValidWgslPayload(string text) =>
+            !string.IsNullOrWhiteSpace(text)
+            && (text.Contains("@compute", StringComparison.Ordinal)
+                || text.Contains("@workgroup_size", StringComparison.Ordinal)
+                || text.Contains("@group", StringComparison.Ordinal)
+                || text.Contains("@binding", StringComparison.Ordinal)
+                || text.Contains("fn ", StringComparison.Ordinal));
 
         internal static bool TryDecodeSpirVPayload(
             ReadOnlySpan<byte> rawCode,
@@ -915,7 +1061,10 @@ namespace AssetStudio
 
                 if (trailing > 0)
                 {
-                    if (trailing == 4)
+                    bool isValidOptionalFlagTrailer = variantCount > 0
+                        && trailing == 4
+                        && BinaryPrimitives.ReadUInt32LittleEndian(payload.Span.Slice((int)consumed, 4)) is 0u or 1u;
+                    if (isValidOptionalFlagTrailer)
                     {
                         diagnostics.Add(new ComputeShaderDiagnostic(
                             ComputeShaderDiagnosticSeverity.Info,
@@ -1076,7 +1225,9 @@ namespace AssetStudio
             int TextureDimension,
             int ResourceType,
             uint BindingEncodedData = 0u,
-            uint BindingExtraData = 0u);
+            uint BindingExtraData = 0u,
+            uint SamplerBindingEncodedData = 0u,
+            uint SamplerBindingExtraData = 0u);
 
         private sealed record RawBuiltinSampler(
             uint RawSamplerState,
@@ -1289,6 +1440,8 @@ namespace AssetStudio
                 int bindPoint;
                 uint bindingEncodedData = 0u;
                 uint bindingExtraData = 0u;
+                uint samplerBindingEncodedData = 0u;
+                uint samplerBindingExtraData = 0u;
                 int secondary = -1;
                 int counterOffset = -1;
                 int texDim = -1;
@@ -1321,28 +1474,30 @@ namespace AssetStudio
                         resType = reader.ReadInt32();        // resType (6000.3 - 6000.5)
                         break;
                     case ResourceBinaryLayout.Binding8DimensionAndResType:
-                        bindingEncodedData = reader.ReadUInt32(); // m_Binding.m_EncodedData (6000.7 format 26)
-                        bindPoint = reader.ReadInt32();           // m_Binding.m_Slot
-                        _ = reader.ReadUInt32();                  // m_SamplerBinding.m_EncodedData
-                        secondary = reader.ReadInt32();           // m_SamplerBinding.m_Slot
-                        texDim = reader.ReadInt32();              // texDimension
-                        resType = reader.ReadInt32();             // resType
+                        bindingEncodedData = reader.ReadUInt32();        // m_Binding.m_EncodedData (6000.7 format 26)
+                        bindPoint = reader.ReadInt32();                  // m_Binding.m_Slot
+                        samplerBindingEncodedData = reader.ReadUInt32(); // m_SamplerBinding.m_EncodedData
+                        secondary = reader.ReadInt32();                  // m_SamplerBinding.m_Slot
+                        texDim = reader.ReadInt32();                     // texDimension
+                        resType = reader.ReadInt32();                    // resType
                         break;
                     case ResourceBinaryLayout.Binding12AndDimension:
-                        bindingEncodedData = reader.ReadUInt32(); // m_Binding.m_EncodedData (7000.0 format 28)
-                        bindPoint = reader.ReadInt32();           // m_Binding.m_Slot
-                        bindingExtraData = reader.ReadUInt32();   // m_Binding.m_ExtraData
-                        _ = reader.ReadUInt32();                  // m_SamplerBinding.m_EncodedData
-                        secondary = reader.ReadInt32();           // m_SamplerBinding.m_Slot
-                        _ = reader.ReadUInt32();                  // m_SamplerBinding.m_ExtraData
-                        texDim = reader.ReadInt32();              // texDimension (resType removed in 7000.0)
+                        bindingEncodedData = reader.ReadUInt32();        // m_Binding.m_EncodedData (7000.0 format 28)
+                        bindPoint = reader.ReadInt32();                  // m_Binding.m_Slot
+                        bindingExtraData = reader.ReadUInt32();          // m_Binding.m_ExtraData
+                        samplerBindingEncodedData = reader.ReadUInt32(); // m_SamplerBinding.m_EncodedData
+                        secondary = reader.ReadInt32();                  // m_SamplerBinding.m_Slot
+                        samplerBindingExtraData = reader.ReadUInt32();   // m_SamplerBinding.m_ExtraData
+                        texDim = reader.ReadInt32();                     // texDimension (resType removed in 7000.0)
                         break;
                     default:
                         bindPoint = reader.ReadInt32();
                         break;
                 }
 
-                items[i] = new RawResource(name, genName, bindPoint, secondary, counterOffset, texDim, resType, bindingEncodedData, bindingExtraData);
+                items[i] = new RawResource(
+                    name, genName, bindPoint, secondary, counterOffset, texDim, resType,
+                    bindingEncodedData, bindingExtraData, samplerBindingEncodedData, samplerBindingExtraData);
             }
             return items;
         }
@@ -1509,7 +1664,9 @@ namespace AssetStudio
                     ConstantBufferLayout: layout)
                 {
                     BindingEncodedData = r.BindingEncodedData,
-                    BindingExtraData = r.BindingExtraData
+                    BindingExtraData = r.BindingExtraData,
+                    SamplerBindingEncodedData = r.SamplerBindingEncodedData,
+                    SamplerBindingExtraData = r.SamplerBindingExtraData
                 };
             }
 
@@ -1535,7 +1692,9 @@ namespace AssetStudio
                     ComputeShaderResourceKind.Texture)
                 {
                     BindingEncodedData = r.BindingEncodedData,
-                    BindingExtraData = r.BindingExtraData
+                    BindingExtraData = r.BindingExtraData,
+                    SamplerBindingEncodedData = r.SamplerBindingEncodedData,
+                    SamplerBindingExtraData = r.SamplerBindingExtraData
                 };
             }
 
@@ -1592,7 +1751,9 @@ namespace AssetStudio
                     kind)
                 {
                     BindingEncodedData = r.BindingEncodedData,
-                    BindingExtraData = r.BindingExtraData
+                    BindingExtraData = r.BindingExtraData,
+                    SamplerBindingEncodedData = r.SamplerBindingEncodedData,
+                    SamplerBindingExtraData = r.SamplerBindingExtraData
                 };
                 inBuffers[i] = report;
 
@@ -1695,7 +1856,9 @@ namespace AssetStudio
                     StorageFormat: storageFormat)
                 {
                     BindingEncodedData = r.BindingEncodedData,
-                    BindingExtraData = r.BindingExtraData
+                    BindingExtraData = r.BindingExtraData,
+                    SamplerBindingEncodedData = r.SamplerBindingEncodedData,
+                    SamplerBindingExtraData = r.SamplerBindingExtraData
                 };
                 outBuffers[i] = report;
 
@@ -1831,7 +1994,7 @@ namespace AssetStudio
                 string maybeWgsl = Utf8NoBom.GetString(rawCode).TrimEnd('\0');
                 if (maybeWgsl.Contains("@compute", StringComparison.Ordinal) || maybeWgsl.Contains("@workgroup_size", StringComparison.Ordinal))
                 {
-                    return ReflectWgslText(maybeWgsl, Array.Empty<ComputeShaderGwcsFormatEntry>());
+                    return ReflectWgslText(maybeWgsl, Array.Empty<ComputeShaderGwcsFormatEntry>(), ComputeShaderBytecodeFormat.Wgsl);
                 }
             }
 
@@ -2330,7 +2493,8 @@ namespace AssetStudio
 
         private static ComputeShaderBytecodeReflection ReflectWgslText(
             string wgsl,
-            IReadOnlyList<ComputeShaderGwcsFormatEntry> gwcsEntries)
+            IReadOnlyList<ComputeShaderGwcsFormatEntry> gwcsEntries,
+            ComputeShaderBytecodeFormat bytecodeFormat = ComputeShaderBytecodeFormat.WgslGwcs)
         {
             string? sourcePath = null;
             int nl = wgsl.IndexOf('\n');
@@ -2345,29 +2509,69 @@ namespace AssetStudio
             }
 
             uint? tx = null, ty = null, tz = null;
-            var wgMatch = WgslWorkgroupSizeRegex.Match(wgsl);
-            if (wgMatch.Success)
+            string? entryPoint = null;
+            foreach (Match em in WgslComputeEntryRegex.Matches(wgsl))
             {
-                tx = uint.Parse(wgMatch.Groups[1].Value, CultureInfo.InvariantCulture);
-                ty = wgMatch.Groups[2].Success ? uint.Parse(wgMatch.Groups[2].Value, CultureInfo.InvariantCulture) : 1u;
-                tz = wgMatch.Groups[3].Success ? uint.Parse(wgMatch.Groups[3].Value, CultureInfo.InvariantCulture) : 1u;
+                string attrs = em.Groups[1].Value;
+                if (!attrs.Contains("@compute", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                entryPoint ??= em.Groups[2].Value;
+                if (!tx.HasValue)
+                {
+                    var wgAttr = WgslWorkgroupSizeRegex.Match(attrs);
+                    if (wgAttr.Success && TryParseUInt32(wgAttr.Groups[1].Value, out uint wx))
+                    {
+                        uint wy = 1u;
+                        uint wz = 1u;
+                        if ((!wgAttr.Groups[2].Success || TryParseUInt32(wgAttr.Groups[2].Value, out wy))
+                            && (!wgAttr.Groups[3].Success || TryParseUInt32(wgAttr.Groups[3].Value, out wz)))
+                        {
+                            tx = wx;
+                            ty = wy;
+                            tz = wz;
+                        }
+                    }
+                }
             }
 
-            string? entryPoint = null;
-            var entryMatch = WgslComputeEntryRegex.Match(wgsl);
-            if (entryMatch.Success)
+            if (!tx.HasValue)
             {
-                entryPoint = entryMatch.Groups[1].Value;
+                var wgMatch = WgslWorkgroupSizeRegex.Match(wgsl);
+                if (wgMatch.Success && TryParseUInt32(wgMatch.Groups[1].Value, out uint wx))
+                {
+                    uint wy = 1u;
+                    uint wz = 1u;
+                    if ((!wgMatch.Groups[2].Success || TryParseUInt32(wgMatch.Groups[2].Value, out wy))
+                        && (!wgMatch.Groups[3].Success || TryParseUInt32(wgMatch.Groups[3].Value, out wz)))
+                    {
+                        tx = wx;
+                        ty = wy;
+                        tz = wz;
+                    }
+                }
             }
 
             var resources = new List<ComputeShaderReflectedResource>();
-            foreach (Match m in WgslBindingRegex.Matches(wgsl))
+            foreach (Match m in WgslVarBindingRegex.Matches(wgsl))
             {
-                int group = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
-                int binding = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
-                string addrSpace = m.Groups[3].Value.Trim();
-                string varName = m.Groups[4].Value.Trim();
-                string typeDecl = m.Groups[5].Value.Trim();
+                string attrs = m.Groups[1].Value;
+                var groupMatch = WgslGroupAttrRegex.Match(attrs);
+                var bindingMatch = WgslBindingAttrRegex.Match(attrs);
+                if (!groupMatch.Success || !bindingMatch.Success)
+                {
+                    continue;
+                }
+
+                if (!int.TryParse(groupMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int group)
+                    || !int.TryParse(bindingMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int binding))
+                {
+                    continue;
+                }
+                string addrSpace = m.Groups[2].Value.Trim();
+                string varName = m.Groups[3].Value.Trim();
+                string typeDecl = m.Groups[4].Value.Trim();
 
                 string? format = null;
                 ComputeShaderResourceKind kind;
@@ -2404,11 +2608,25 @@ namespace AssetStudio
                     kind = ComputeShaderResourceKind.Unknown;
                 }
 
+                if (format == null && kind == ComputeShaderResourceKind.RWTexture && gwcsEntries.Count > 0)
+                {
+                    for (int e = 0; e < gwcsEntries.Count; e++)
+                    {
+                        var entry = gwcsEntries[e];
+                        int entryGroup = (int)((entry.EncodedBindPoint >> 16) & 0xFFu);
+                        if (entry.BindingSlot == binding && entryGroup == group)
+                        {
+                            format = entry.FormatName;
+                            break;
+                        }
+                    }
+                }
+
                 resources.Add(new ComputeShaderReflectedResource(varName, kind, binding, 1, group, 0u, format));
             }
 
             return new ComputeShaderBytecodeReflection(
-                ComputeShaderBytecodeFormat.WgslGwcs,
+                bytecodeFormat,
                 tx, ty, tz,
                 entryPoint,
                 sourcePath,
@@ -2419,15 +2637,24 @@ namespace AssetStudio
                 Array.Empty<string>());
         }
 
+        private static bool TryParseUInt32(string text, out uint value) =>
+            uint.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+
         private static ComputeShaderBytecodeReflection ReflectGlslSource(string glsl)
         {
             uint? tx = null, ty = null, tz = null;
             var localMatch = GlslLocalSizeRegex.Match(glsl);
-            if (localMatch.Success)
+            if (localMatch.Success && TryParseUInt32(localMatch.Groups[1].Value, out uint lx))
             {
-                tx = uint.Parse(localMatch.Groups[1].Value, CultureInfo.InvariantCulture);
-                ty = localMatch.Groups[2].Success ? uint.Parse(localMatch.Groups[2].Value, CultureInfo.InvariantCulture) : 1u;
-                tz = localMatch.Groups[3].Success ? uint.Parse(localMatch.Groups[3].Value, CultureInfo.InvariantCulture) : 1u;
+                uint ly = 1u;
+                uint lz = 1u;
+                if ((!localMatch.Groups[2].Success || TryParseUInt32(localMatch.Groups[2].Value, out ly))
+                    && (!localMatch.Groups[3].Success || TryParseUInt32(localMatch.Groups[3].Value, out lz)))
+                {
+                    tx = lx;
+                    ty = ly;
+                    tz = lz;
+                }
             }
 
             var verMatch = GlslVersionRegex.Match(glsl);
@@ -2436,7 +2663,10 @@ namespace AssetStudio
             var resources = new List<ComputeShaderReflectedResource>();
             foreach (Match m in GlslBufferRegex.Matches(glsl))
             {
-                int binding = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                if (!int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int binding))
+                {
+                    continue;
+                }
                 bool isReadOnly = m.Groups[2].Value.Contains("readonly", StringComparison.Ordinal);
                 string name = m.Groups[3].Value;
                 resources.Add(new ComputeShaderReflectedResource(
@@ -2450,17 +2680,29 @@ namespace AssetStudio
 
             foreach (Match m in GlslImageRegex.Matches(glsl))
             {
-                int binding = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                if (!int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int binding))
+                {
+                    continue;
+                }
                 string name = m.Groups[2].Value;
                 resources.Add(new ComputeShaderReflectedResource(name, ComputeShaderResourceKind.RWTexture, binding, 1, 0, 0u));
             }
 
             foreach (Match m in GlslAtomicCounterRegex.Matches(glsl))
             {
+                int binding = 0;
+                if (m.Groups[1].Success)
+                {
+                    var bindMatch = GlslBindingNumberRegex.Match(m.Groups[1].Value);
+                    if (bindMatch.Success && !int.TryParse(bindMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out binding))
+                    {
+                        continue;
+                    }
+                }
                 resources.Add(new ComputeShaderReflectedResource(
-                    m.Groups[1].Value,
+                    m.Groups[2].Value,
                     ComputeShaderResourceKind.CounterStructuredBuffer,
-                    0,
+                    binding,
                     1,
                     0,
                     4u));
@@ -2482,11 +2724,14 @@ namespace AssetStudio
         {
             uint? tx = null, ty = null, tz = null;
             var ntMatch = MetalNumThreadsRegex.Match(msl);
-            if (ntMatch.Success)
+            if (ntMatch.Success
+                && TryParseUInt32(ntMatch.Groups[1].Value, out uint mx)
+                && TryParseUInt32(ntMatch.Groups[2].Value, out uint my)
+                && TryParseUInt32(ntMatch.Groups[3].Value, out uint mz))
             {
-                tx = uint.Parse(ntMatch.Groups[1].Value, CultureInfo.InvariantCulture);
-                ty = uint.Parse(ntMatch.Groups[2].Value, CultureInfo.InvariantCulture);
-                tz = uint.Parse(ntMatch.Groups[3].Value, CultureInfo.InvariantCulture);
+                tx = mx;
+                ty = my;
+                tz = mz;
             }
 
             var entryMatch = MetalKernelEntryRegex.Match(msl);
@@ -2620,9 +2865,11 @@ namespace AssetStudio
             int[] rawVersion,
             int[] effectiveVersion,
             long totalPayloadBytes,
-            out ComputeShaderInspectionReport report)
+            out ComputeShaderInspectionReport report,
+            out ComputeShaderDiagnostic? fallbackError)
         {
             report = default!;
+            fallbackError = null;
             try
             {
                 var root = asset.ToType();
@@ -2799,8 +3046,12 @@ namespace AssetStudio
                     Diagnostics: diagnostics);
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                fallbackError = new ComputeShaderDiagnostic(
+                    ComputeShaderDiagnosticSeverity.Warning,
+                    "ComputeShaderTypeTreeFallbackFailed",
+                    $"Embedded TypeTree fallback failed for ComputeShader '{fallbackName}': {ex.Message}");
                 return false;
             }
         }
@@ -2919,7 +3170,13 @@ namespace AssetStudio
                 }
                 int texDim = rDict.Contains("texDimension") ? GetInt(rDict, "texDimension", -1) : -1;
                 int resType = rDict.Contains("resType") ? GetInt(rDict, "resType", 0) : 0;
-                result[i] = new RawResource(name, genName, bindPoint, secondary, counterOffset, texDim, resType, bindingEncodedData, bindingExtraData);
+                uint samplerEnc = rDict.Contains("m_SamplerBinding") && rDict["m_SamplerBinding"] is OrderedDictionary sEncDict
+                    ? GetUInt(sEncDict, "m_EncodedData")
+                    : 0u;
+                uint samplerExtra = rDict.Contains("m_SamplerBinding") && rDict["m_SamplerBinding"] is OrderedDictionary sExtDict
+                    ? GetUInt(sExtDict, "m_ExtraData")
+                    : 0u;
+                result[i] = new RawResource(name, genName, bindPoint, secondary, counterOffset, texDim, resType, bindingEncodedData, bindingExtraData, samplerEnc, samplerExtra);
             }
             return result;
         }
@@ -3251,9 +3508,6 @@ namespace AssetStudio
         private static string NormalizeLineEndings(string text) =>
             text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
-        private const int MaxTypeTreeCollectionElements = 65_536;
-        private const int MaxTypeTreeBytecodeBytes = 64 * 1024 * 1024;
-
         private static IList GetList(OrderedDictionary dict, string key)
         {
             if (!dict.Contains(key) || dict[key] is not IList list)
@@ -3263,10 +3517,6 @@ namespace AssetStudio
             if (list is TypeTreeZeroByteCollection zb)
             {
                 throw new InvalidDataException($"ComputeShader TypeTree field '{key}' is an unmaterializable zero-byte collection ({zb.Count} elements).");
-            }
-            if (list.Count > MaxTypeTreeCollectionElements)
-            {
-                throw new InvalidDataException($"ComputeShader TypeTree field '{key}' element count {list.Count} exceeds safety limit ({MaxTypeTreeCollectionElements}).");
             }
             return list;
         }
@@ -3324,10 +3574,6 @@ namespace AssetStudio
             }
             if (dict[key] is byte[] bytes)
             {
-                if (bytes.Length > MaxTypeTreeBytecodeBytes)
-                {
-                    throw new InvalidDataException($"ComputeShader TypeTree byte buffer '{key}' length {bytes.Length} exceeds safety limit ({MaxTypeTreeBytecodeBytes}).");
-                }
                 return bytes;
             }
             if (dict[key] is TypeTreeZeroByteCollection zb)
@@ -3336,10 +3582,6 @@ namespace AssetStudio
             }
             if (dict[key] is IList list)
             {
-                if (list.Count > MaxTypeTreeBytecodeBytes)
-                {
-                    throw new InvalidDataException($"ComputeShader TypeTree byte buffer '{key}' length {list.Count} exceeds safety limit ({MaxTypeTreeBytecodeBytes}).");
-                }
                 var result = new byte[list.Count];
                 for (int i = 0; i < list.Count; i++)
                 {

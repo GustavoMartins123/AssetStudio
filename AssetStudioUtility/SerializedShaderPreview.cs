@@ -18,11 +18,47 @@ namespace AssetStudio
         internal const int PlayerParamFormatTuanjie2023 = 202310270;
         internal const int PlayerParamFormatUnity7 = 202609280;
 
-        internal const long SharedSegmentCacheMaxBytes = 16L * 1024 * 1024;
-        internal const int SharedSegmentCacheMaxEntries = 32;
-        internal const int MaxCachedStagesPerReader = 256;
-        internal const long MaxCachedStageBytesPerReader = 8L * 1024 * 1024;
-        internal const int MaxCachedSelectionsPerReader = 256;
+        private static int s_memoryInfoInitialized;
+        private static long s_lastMemoryInfoTimestamp;
+        private static long s_cachedTotalAvailableBytes;
+        private static int s_cachedHighMemoryLoad;
+
+        private static (long TotalAvailableBytes, bool HighMemoryLoad) GetCachedMemoryInfo()
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            long last = Volatile.Read(ref s_lastMemoryInfoTimestamp);
+            if (Volatile.Read(ref s_memoryInfoInitialized) == 0 || unchecked(now - last) >= System.Diagnostics.Stopwatch.Frequency)
+            {
+                var info = GC.GetGCMemoryInfo();
+                long total = info.TotalAvailableMemoryBytes;
+                int highLoad = (info.HighMemoryLoadThresholdBytes > 0 && info.MemoryLoadBytes >= info.HighMemoryLoadThresholdBytes) ? 1 : 0;
+                Volatile.Write(ref s_cachedTotalAvailableBytes, total);
+                Volatile.Write(ref s_cachedHighMemoryLoad, highLoad);
+                Volatile.Write(ref s_lastMemoryInfoTimestamp, now);
+                Volatile.Write(ref s_memoryInfoInitialized, 1);
+                return (total, highLoad != 0);
+            }
+            return (Volatile.Read(ref s_cachedTotalAvailableBytes), Volatile.Read(ref s_cachedHighMemoryLoad) != 0);
+        }
+
+        private static long ComputeAdaptiveBudgetBytes(long divisor)
+        {
+            var (total, highLoad) = GetCachedMemoryInfo();
+            if (total <= 0)
+            {
+                return Math.Max(1L, Environment.WorkingSet / divisor);
+            }
+            long budget = Math.Max(1L, total / divisor);
+            if (highLoad)
+            {
+                budget = Math.Max(1L, budget / 4);
+            }
+            return budget;
+        }
+
+        internal static long SharedSegmentCacheMaxBytes => ComputeAdaptiveBudgetBytes(divisor: 64);
+        internal static long MaxCachedStageBytesPerReader => ComputeAdaptiveBudgetBytes(divisor: 128);
+        internal static long MaxCachedSelectionBytesPerReader => ComputeAdaptiveBudgetBytes(divisor: 512);
 
         private static readonly object s_segmentCacheLock = new();
         private static readonly Dictionary<SegmentCacheKey, LinkedListNode<SegmentCacheEntry>> s_sharedSegments = new();
@@ -31,6 +67,11 @@ namespace AssetStudio
 
         private readonly bool _isVulkan;
         private readonly string _name;
+        private readonly string _fallbackName;
+        private readonly string[] _keywordNames;
+        private readonly byte[] _keywordFlags;
+        private readonly ShaderCompilerPlatform _platform;
+        private readonly ShaderCompilerPlatform[] _availablePlatforms;
         private readonly int[] _version;
         private readonly Dictionary<string, NumericsVector4> _values = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _textureDefaults = new(StringComparer.Ordinal);
@@ -129,15 +170,35 @@ namespace AssetStudio
             var form = shader.m_ParsedForm ?? throw new InvalidDataException("The shader has no serialized ShaderLab data.");
             _isVulkan = vulkan;
             _name = form.m_Name ?? string.Empty;
+            _fallbackName = form.m_FallbackName ?? string.Empty;
+            _keywordNames = form.m_KeywordNames ?? [];
+            _keywordFlags = form.m_KeywordFlags ?? [];
+            _availablePlatforms = shader.platforms?.ToArray() ?? [];
             var platform = vulkan ? ShaderCompilerPlatform.Vulkan : ShaderCompilerPlatform.D3D11;
+            _platform = platform;
             int api = shader.platforms == null ? -1 : Array.IndexOf(shader.platforms, platform);
             if (api < 0)
             {
-                throw new NotSupportedException($"'{Name}' has no compiled {(vulkan ? "Vulkan" : "Direct3D 11")} programs.");
+                string available = _availablePlatforms.Length == 0
+                    ? "none"
+                    : string.Join(", ", _availablePlatforms);
+                var ex = new NotSupportedException($"'{Name}' has no compiled {(vulkan ? "Vulkan" : "Direct3D 11")} programs (available platforms: [{available}]).");
+                ex.Data["AvailablePlatforms"] = available;
+                if (_fallbackName.Length > 0)
+                {
+                    ex.Data["FallbackName"] = _fallbackName;
+                }
+                throw ex;
             }
-            if (form.m_SubShaders.Length == 0 && form.m_FallbackName.Length > 0)
+            if (form.m_SubShaders.Length == 0 && _fallbackName.Length > 0)
             {
-                throw new NotSupportedException($"'{Name}' defines no passes and declares Fallback '{form.m_FallbackName}'.");
+                string available = _availablePlatforms.Length == 0
+                    ? "none"
+                    : string.Join(", ", _availablePlatforms);
+                var ex = new NotSupportedException($"'{Name}' defines no passes and declares Fallback '{_fallbackName}' (available platforms: [{available}]).");
+                ex.Data["FallbackName"] = _fallbackName;
+                ex.Data["AvailablePlatforms"] = available;
+                throw ex;
             }
 
             _version = shader.version != null ? ShaderConverter.ResolveEffectiveShaderVersion(shader).ToArray() : [];
@@ -201,14 +262,17 @@ namespace AssetStudio
                     var source = subShader.m_Passes[p];
                     if (vulkan && source.m_Type == PassType.Normal)
                     {
-                        passes[p] = ReadVulkanPass(source, form, hasUsableVulkanBlob, ref nextPassIndex);
+                        passes[p] = ReadVulkanPass(source, subShader.m_Tags, form, hasUsableVulkanBlob, ref nextPassIndex);
                     }
                     else
                     {
-                        passes[p] = ReadPass(source, keywordNames, ref nextPassIndex);
+                        passes[p] = ReadPass(source, subShader.m_Tags, keywordNames, ref nextPassIndex);
                     }
                 }
-                subShaders[s] = new ShaderPreviewSubShader(ReadTags(subShader.m_Tags), "", passes);
+                subShaders[s] = new ShaderPreviewSubShader(ReadTags(subShader.m_Tags), "", passes)
+                {
+                    Lod = subShader.m_LOD
+                };
             }
             SubShaders = subShaders;
             _baseEstimatedMemoryBytes = ComputeBaseEstimatedMemoryBytes();
@@ -221,6 +285,11 @@ namespace AssetStudio
         public override IReadOnlyDictionary<string, string> Dependencies { get; }
         public override IReadOnlySet<string> PropertyKeywords => _propertyKeywords;
         public override IReadOnlyList<string> DefaultKeywords => _defaultKeywords;
+        public override string FallbackName => _fallbackName;
+        public override IReadOnlyList<string> KeywordNames => _keywordNames;
+        public override IReadOnlyList<byte> KeywordFlags => _keywordFlags;
+        public override ShaderCompilerPlatform Platform => _platform;
+        public override IReadOnlyList<ShaderCompilerPlatform> AvailablePlatforms => _availablePlatforms;
         public override IReadOnlyList<ShaderPreviewSubShader> SubShaders { get; }
 
         public override long EstimatedMemoryBytes
@@ -470,7 +539,7 @@ namespace AssetStudio
 
         private sealed record Variant(uint BlobIndex, ShaderGpuProgramType ProgramType, int Tier, string[] Keywords,
             SerializedProgramParameters? CommonParameters, SerializedSubProgram? LegacyProgram, uint? ParameterIndex,
-            int LegacyVariantIndex);
+            int LegacyVariantIndex, long ShaderRequirements = 0, string[]? LocalKeywords = null, string[]? GlobalKeywords = null);
 
         private sealed record Pass(int PassIndex, string PassName, string Mode, SerializedShaderState State,
             IReadOnlyDictionary<int, string> Names, Variant[] Vertex, Variant[] Pixel, Variant[] Geometry, Variant[] Hull,
@@ -490,7 +559,7 @@ namespace AssetStudio
             };
         }
 
-        private static ShaderPreviewPassDefinition ReadPass(SerializedPass source, string[] keywordNames, ref int nextPassIndex)
+        private static ShaderPreviewPassDefinition ReadPass(SerializedPass source, SerializedTagMap subShaderTags, string[] keywordNames, ref int nextPassIndex)
         {
             switch (source.m_Type)
             {
@@ -505,7 +574,7 @@ namespace AssetStudio
                     throw new InvalidDataException($"Unknown serialized ShaderLab pass type '{source.m_Type}'.");
             }
 
-            var tags = ReadTags(source.m_State.m_Tags.tags.Length != 0 ? source.m_State.m_Tags : source.m_Tags);
+            var tags = MergeTags(subShaderTags, source.m_Tags, source.m_State.m_Tags, out bool hasLightModeTag, out string lightMode);
             var names = source.m_NameIndices.ToDictionary(pair => pair.Value, pair => pair.Key);
             var vertex = Variants(source.progVertex, ShaderPreviewProgramKind.Vertex);
             var pixel = Variants(source.progFragment, ShaderPreviewProgramKind.Pixel);
@@ -524,8 +593,19 @@ namespace AssetStudio
                 : declaredSet.ToFrozenSet(StringComparer.Ordinal);
 
             int passIndex = nextPassIndex++;
-            return new Pass(passIndex, source.m_State.m_Name, tags.GetValueOrDefault("LightMode", "Always"), source.m_State, names,
-                vertex, pixel, geometry, hull, domain, frozenDeclared) { HasLightModeTag = tags.ContainsKey("LightMode") };
+            return new Pass(passIndex, source.m_State.m_Name, lightMode, source.m_State, names,
+                vertex, pixel, geometry, hull, domain, frozenDeclared)
+            {
+                HasLightModeTag = hasLightModeTag,
+                Lod = source.m_State.m_LOD,
+                HasInstancingVariant = source.m_HasInstancingVariant,
+                HasProceduralInstancingVariant = source.m_HasProceduralInstancingVariant,
+                LocalKeywordMask = source.m_LocalKeywordMask ?? [],
+                GlobalKeywordMask = source.m_GlobalKeywordMask ?? [],
+                SerializedKeywordStateMask = source.m_SerializedKeywordStateMask ?? [],
+                SerializedDynamicBranchKeywordMask = source.m_SerializedDynamicBranchKeywordMask ?? [],
+                Tags = tags
+            };
 
             static void AddKeywords(HashSet<string> target, Variant[] stageVariants)
             {
@@ -565,9 +645,16 @@ namespace AssetStudio
                         {
                             continue;
                         }
+                        string[] localKws = sub.m_LocalKeywordIndices is { Length: > 0 }
+                            ? sub.m_LocalKeywordIndices.Select(ResolveKeyword).ToArray()
+                            : [];
+                        string[] globalKws = sub.m_GlobalKeywordIndices is { Length: > 0 }
+                            ? sub.m_GlobalKeywordIndices.Select(ResolveKeyword).ToArray()
+                            : [];
                         legacyList.Add(new Variant(sub.m_BlobIndex, sub.m_GpuProgramType, sub.m_ShaderHardwareTier,
                             sub.m_KeywordIndices.Select(ResolveKeyword).ToArray(),
-                            program.m_CommonParameters, sub, null, legacyIdx++));
+                            program.m_CommonParameters, sub, null, legacyIdx++,
+                            sub.m_ShaderRequirements, localKws, globalKws));
                     }
                     return legacyList.ToArray();
                 }
@@ -597,7 +684,8 @@ namespace AssetStudio
                         var keywords = sub.m_KeywordIndices.Select(ResolveKeyword).ToArray();
                         uint? paramIndex = i < indices.Length ? indices[i] : null;
                         variants.Add(new Variant(sub.m_BlobIndex, sub.m_GpuProgramType, tier, keywords,
-                            program.m_CommonParameters, null, paramIndex, LegacyVariantIndex: -1));
+                            program.m_CommonParameters, null, paramIndex, LegacyVariantIndex: -1,
+                            sub.m_ShaderRequirements));
                     }
                 }
                 return variants.ToArray();
@@ -606,6 +694,62 @@ namespace AssetStudio
 
         private static Dictionary<string, string> ReadTags(SerializedTagMap tags) =>
             tags.tags.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+
+        private static Dictionary<string, string> MergeTags(
+            SerializedTagMap subShaderTags,
+            SerializedTagMap passTags,
+            SerializedTagMap stateTags,
+            out bool hasLightModeTag,
+            out string lightMode)
+        {
+            var merged = new Dictionary<string, string>(
+                subShaderTags.tags.Length + passTags.tags.Length + stateTags.tags.Length,
+                StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < subShaderTags.tags.Length; i++)
+            {
+                var pair = subShaderTags.tags[i];
+                merged[pair.Key] = pair.Value;
+            }
+            hasLightModeTag = false;
+            lightMode = "Always";
+            for (int i = 0; i < passTags.tags.Length; i++)
+            {
+                var pair = passTags.tags[i];
+                merged[pair.Key] = pair.Value;
+                if (string.Equals(pair.Key, "LightMode", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasLightModeTag = true;
+                    lightMode = pair.Value;
+                }
+            }
+            for (int i = 0; i < stateTags.tags.Length; i++)
+            {
+                var pair = stateTags.tags[i];
+                merged[pair.Key] = pair.Value;
+                if (string.Equals(pair.Key, "LightMode", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasLightModeTag = true;
+                    lightMode = pair.Value;
+                }
+            }
+            return merged;
+        }
+
+        private static int ResolveRenderTargetCount(string lightMode, string[] keywords)
+        {
+            if (lightMode.Equals("DBufferMesh", StringComparison.OrdinalIgnoreCase)
+                || lightMode.Equals("DBufferProjector", StringComparison.OrdinalIgnoreCase))
+            {
+                return ArrayContainsOrdinal(keywords, "DECALS_4RT") ? 4 : 3;
+            }
+            if (lightMode.Equals("UniversalGBuffer", StringComparison.OrdinalIgnoreCase)
+                || lightMode.Equals("GBuffer", StringComparison.OrdinalIgnoreCase)
+                || lightMode.Equals("Deferred", StringComparison.OrdinalIgnoreCase))
+            {
+                return 4;
+            }
+            return 1;
+        }
 
         private static string ReadNameIndex(IReadOnlyDictionary<int, string> names, int index) => names.TryGetValue(index, out var name)
             ? name : throw new InvalidDataException($"The shader pass has no name for index {index}.");
@@ -624,7 +768,10 @@ namespace AssetStudio
             string[] keywords,
             string canonicalKeywordsKey,
             int hardwareTier,
-            bool isCombined)
+            bool isCombined,
+            long shaderRequirements = 0,
+            string[]? localKeywords = null,
+            string[]? globalKeywords = null)
         {
             private int _optionalStageMask;
 
@@ -637,6 +784,9 @@ namespace AssetStudio
             public string CanonicalKeywordsKey { get; } = canonicalKeywordsKey;
             public int HardwareTier { get; } = hardwareTier;
             public bool IsCombined { get; } = isCombined;
+            public long ShaderRequirements { get; } = shaderRequirements;
+            public string[] LocalKeywords { get; } = localKeywords ?? [];
+            public string[] GlobalKeywords { get; } = globalKeywords ?? [];
 
             public int OptionalStageMask => Volatile.Read(ref _optionalStageMask);
             public void SetOptionalStageMask(int mask) => Volatile.Write(ref _optionalStageMask, mask);
@@ -657,11 +807,12 @@ namespace AssetStudio
 
         private static VulkanPass ReadVulkanPass(
             SerializedPass source,
+            SerializedTagMap subShaderTags,
             SerializedShader form,
             bool hasUsableBlob,
             ref int nextPassIndex)
         {
-            var tags = ReadTags(source.m_State.m_Tags.tags.Length != 0 ? source.m_State.m_Tags : source.m_Tags);
+            var tags = MergeTags(subShaderTags, source.m_Tags, source.m_State.m_Tags, out bool hasLightModeTag, out string lightMode);
             var names = source.m_NameIndices.Length == 0
                 ? (IReadOnlyDictionary<int, string>)FrozenDictionary<int, string>.Empty
                 : source.m_NameIndices.ToDictionary(pair => pair.Value, pair => pair.Key);
@@ -672,11 +823,22 @@ namespace AssetStudio
                 return new VulkanPass(
                     passIndex,
                     source.m_State.m_Name,
-                    tags.GetValueOrDefault("LightMode", "Always"),
+                    lightMode,
                     source.m_State,
                     names,
                     [],
-                    FrozenSet<string>.Empty) { HasLightModeTag = tags.ContainsKey("LightMode") };
+                    FrozenSet<string>.Empty)
+                {
+                    HasLightModeTag = hasLightModeTag,
+                    Lod = source.m_State.m_LOD,
+                    HasInstancingVariant = source.m_HasInstancingVariant,
+                    HasProceduralInstancingVariant = source.m_HasProceduralInstancingVariant,
+                    LocalKeywordMask = source.m_LocalKeywordMask ?? [],
+                    GlobalKeywordMask = source.m_GlobalKeywordMask ?? [],
+                    SerializedKeywordStateMask = source.m_SerializedKeywordStateMask ?? [],
+                    SerializedDynamicBranchKeywordMask = source.m_SerializedDynamicBranchKeywordMask ?? [],
+                    Tags = tags
+                };
             }
 
             var vsCandidates = MultiIrShaderExtractor.CollectCandidates(source.progVertex, form, names, ShaderCompilerPlatform.Vulkan);
@@ -701,7 +863,10 @@ namespace AssetStudio
                         sortedKeywords,
                         key,
                         vs.HardwareTier,
-                        isCombined: true);
+                        isCombined: true,
+                        vs.ShaderRequirements,
+                        vs.LocalKeywords,
+                        vs.GlobalKeywords);
                 }
             }
             else if (vsCandidates.Count > 0)
@@ -716,6 +881,8 @@ namespace AssetStudio
 
                 var list = new List<VulkanProgramHeader>(vsCandidates.Count);
                 var combinedList = new List<string>(8);
+                var localList = new List<string>(4);
+                var globalList = new List<string>(4);
                 for (int i = 0; i < vsCandidates.Count; i++)
                 {
                     var vs = vsCandidates[i];
@@ -735,6 +902,34 @@ namespace AssetStudio
                     if (matchedHs != null) combinedList.AddRange(matchedHs.Keywords);
                     if (matchedDs != null) combinedList.AddRange(matchedDs.Keywords);
 
+                    localList.Clear();
+                    globalList.Clear();
+                    long combinedReq = vs.ShaderRequirements | matchedFs.ShaderRequirements;
+                    if (vs.LocalKeywords != null) localList.AddRange(vs.LocalKeywords);
+                    if (matchedFs.LocalKeywords != null) localList.AddRange(matchedFs.LocalKeywords);
+                    if (vs.GlobalKeywords != null) globalList.AddRange(vs.GlobalKeywords);
+                    if (matchedFs.GlobalKeywords != null) globalList.AddRange(matchedFs.GlobalKeywords);
+                    if (matchedGs != null)
+                    {
+                        combinedReq |= matchedGs.ShaderRequirements;
+                        if (matchedGs.LocalKeywords != null) localList.AddRange(matchedGs.LocalKeywords);
+                        if (matchedGs.GlobalKeywords != null) globalList.AddRange(matchedGs.GlobalKeywords);
+                    }
+                    if (matchedHs != null)
+                    {
+                        combinedReq |= matchedHs.ShaderRequirements;
+                        if (matchedHs.LocalKeywords != null) localList.AddRange(matchedHs.LocalKeywords);
+                        if (matchedHs.GlobalKeywords != null) globalList.AddRange(matchedHs.GlobalKeywords);
+                    }
+                    if (matchedDs != null)
+                    {
+                        combinedReq |= matchedDs.ShaderRequirements;
+                        if (matchedDs.LocalKeywords != null) localList.AddRange(matchedDs.LocalKeywords);
+                        if (matchedDs.GlobalKeywords != null) globalList.AddRange(matchedDs.GlobalKeywords);
+                    }
+
+                    BuildCanonicalKeywordsKey(localList, out var localSorted);
+                    BuildCanonicalKeywordsKey(globalList, out var globalSorted);
                     string key = BuildCanonicalKeywordsKey(combinedList, out var sortedKeywords);
                     AddKeywordsToSet(declared, sortedKeywords);
                     list.Add(new VulkanProgramHeader(
@@ -746,7 +941,10 @@ namespace AssetStudio
                         sortedKeywords,
                         key,
                         vs.HardwareTier,
-                        isCombined: false));
+                        isCombined: false,
+                        combinedReq,
+                        localSorted,
+                        globalSorted));
                 }
                 programs = list.Count == 0 ? [] : list.ToArray();
             }
@@ -761,11 +959,22 @@ namespace AssetStudio
             return new VulkanPass(
                 passIndex,
                 source.m_State.m_Name,
-                tags.GetValueOrDefault("LightMode", "Always"),
+                lightMode,
                 source.m_State,
                 names,
                 programs,
-                frozenDeclared) { HasLightModeTag = tags.ContainsKey("LightMode") };
+                frozenDeclared)
+            {
+                HasLightModeTag = hasLightModeTag,
+                Lod = source.m_State.m_LOD,
+                HasInstancingVariant = source.m_HasInstancingVariant,
+                HasProceduralInstancingVariant = source.m_HasProceduralInstancingVariant,
+                LocalKeywordMask = source.m_LocalKeywordMask ?? [],
+                GlobalKeywordMask = source.m_GlobalKeywordMask ?? [],
+                SerializedKeywordStateMask = source.m_SerializedKeywordStateMask ?? [],
+                SerializedDynamicBranchKeywordMask = source.m_SerializedDynamicBranchKeywordMask ?? [],
+                Tags = tags
+            };
 
             static void AddKeywordsToSet(HashSet<string> target, string[] kws)
             {
@@ -860,7 +1069,12 @@ namespace AssetStudio
                 StructuredBuffers = structuredBuffers,
                 InlineSamplers = stage.InlineSamplers,
                 Uavs = stage.Uavs,
-                SpecializationConstants = stage.SpecializationConstants
+                SpecializationConstants = stage.SpecializationConstants,
+                ShaderRequirements = stage.ShaderRequirements,
+                ShaderModel = ShaderRequirementsDecoder.GetShaderModelRank(stage.GpuProgramType),
+                GpuProgramType = stage.GpuProgramType,
+                LocalKeywords = stage.LocalKeywords,
+                GlobalKeywords = stage.GlobalKeywords
             };
         }
 
@@ -897,7 +1111,8 @@ namespace AssetStudio
         private ShaderPreviewStage StoreStage(StageCacheKey key, ShaderPreviewStage stage)
         {
             long estimatedBytes = EstimateStageMemoryBytes(stage);
-            if (estimatedBytes <= MaxCachedStageBytesPerReader)
+            long maxStageBytes = MaxCachedStageBytesPerReader;
+            if (estimatedBytes <= maxStageBytes)
             {
                 lock (_memoLock)
                 {
@@ -912,8 +1127,7 @@ namespace AssetStudio
                     _stageCache.Add(key, node);
                     _stageCacheBytes += estimatedBytes;
 
-                    while ((_stageCache.Count > MaxCachedStagesPerReader || _stageCacheBytes > MaxCachedStageBytesPerReader)
-                        && _stageCacheLru.Last is { } oldest)
+                    while (_stageCacheBytes > maxStageBytes && _stageCacheLru.Last is { } oldest)
                     {
                         _stageCacheLru.RemoveLast();
                         _stageCache.Remove(oldest.Value.Key);
@@ -1020,9 +1234,7 @@ namespace AssetStudio
                 StoreSelection(selectionKey, selected);
             }
 
-            int targets = vk.LightMode is "DBufferMesh" or "DBufferProjector"
-                ? (selected.HasDecals4Rt ? 4 : 3)
-                : 1;
+            int targets = ResolveRenderTargetCount(vk.LightMode, selected.Keywords);
             var state = SerializedShaderPreviewState.ReadPassState(vk.State, values, targets);
             var header = selected.Program;
 
@@ -1037,7 +1249,11 @@ namespace AssetStudio
                 {
                     Geometry = gs,
                     Hull = hs,
-                    Domain = ds
+                    Domain = ds,
+                    ShaderRequirements = header.ShaderRequirements,
+                    LocalKeywords = header.LocalKeywords,
+                    GlobalKeywords = header.GlobalKeywords,
+                    Platform = _platform.ToString()
                 };
             }
 
@@ -1085,7 +1301,11 @@ namespace AssetStudio
                     {
                         Geometry = cachedGs,
                         Hull = cachedHs,
-                        Domain = cachedDs
+                        Domain = cachedDs,
+                        ShaderRequirements = header.ShaderRequirements,
+                        LocalKeywords = header.LocalKeywords,
+                        GlobalKeywords = header.GlobalKeywords,
+                        Platform = _platform.ToString()
                     };
                 }
             }
@@ -1150,7 +1370,11 @@ namespace AssetStudio
             {
                 Geometry = decodedGs,
                 Hull = decodedHs,
-                Domain = decodedDs
+                Domain = decodedDs,
+                ShaderRequirements = header.ShaderRequirements,
+                LocalKeywords = header.LocalKeywords,
+                GlobalKeywords = header.GlobalKeywords,
+                Platform = _platform.ToString()
             };
 
             bool TryGetStageLocked(StageCacheKey key, out ShaderPreviewStage? stage)
@@ -1288,19 +1512,41 @@ namespace AssetStudio
                 StoreSelection(selectionKey, selected);
             }
 
-            int renderTargetCount = pass.LightMode.Equals("DBufferMesh", StringComparison.OrdinalIgnoreCase)
-                || pass.LightMode.Equals("DBufferProjector", StringComparison.OrdinalIgnoreCase)
-                    ? (ArrayContainsOrdinal(selected.Keywords, "DECALS_4RT") ? 4 : 3)
-                    : 1;
+            int renderTargetCount = ResolveRenderTargetCount(pass.LightMode, selected.Keywords);
+            var vsStage = preloadedVertexStage ?? ReadStage(definition, ShaderPreviewProgramKind.Vertex, selected.Vertex);
+            var psStage = ReadStage(definition, ShaderPreviewProgramKind.Pixel, selected.Pixel);
+            var gsStage = selected.Geometry == null ? null : ReadStage(definition, ShaderPreviewProgramKind.Geometry, selected.Geometry);
+            var hsStage = selected.Hull == null ? null : ReadStage(definition, ShaderPreviewProgramKind.Hull, selected.Hull);
+            var dsStage = selected.Domain == null ? null : ReadStage(definition, ShaderPreviewProgramKind.Domain, selected.Domain);
+            long combinedReq = vsStage.ShaderRequirements | psStage.ShaderRequirements
+                | (gsStage?.ShaderRequirements ?? 0L)
+                | (hsStage?.ShaderRequirements ?? 0L)
+                | (dsStage?.ShaderRequirements ?? 0L);
+            string[] localKws = vsStage.LocalKeywords
+                .Concat(psStage.LocalKeywords)
+                .Concat(gsStage?.LocalKeywords ?? [])
+                .Concat(hsStage?.LocalKeywords ?? [])
+                .Concat(dsStage?.LocalKeywords ?? [])
+                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+            string[] globalKws = vsStage.GlobalKeywords
+                .Concat(psStage.GlobalKeywords)
+                .Concat(gsStage?.GlobalKeywords ?? [])
+                .Concat(hsStage?.GlobalKeywords ?? [])
+                .Concat(dsStage?.GlobalKeywords ?? [])
+                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
 
             return new LegacyShaderPreviewPass(Name, pass.Name, pass.LightMode, selected.Keywords,
                 SerializedShaderPreviewState.ReadPassState(definition.State, values, renderTargetCount),
-                preloadedVertexStage ?? ReadStage(definition, ShaderPreviewProgramKind.Vertex, selected.Vertex),
-                ReadStage(definition, ShaderPreviewProgramKind.Pixel, selected.Pixel))
+                vsStage,
+                psStage)
             {
-                Geometry = selected.Geometry == null ? null : ReadStage(definition, ShaderPreviewProgramKind.Geometry, selected.Geometry),
-                Hull = selected.Hull == null ? null : ReadStage(definition, ShaderPreviewProgramKind.Hull, selected.Hull),
-                Domain = selected.Domain == null ? null : ReadStage(definition, ShaderPreviewProgramKind.Domain, selected.Domain)
+                Geometry = gsStage,
+                Hull = hsStage,
+                Domain = dsStage,
+                ShaderRequirements = combinedReq,
+                LocalKeywords = localKws,
+                GlobalKeywords = globalKws,
+                Platform = _platform.ToString()
             };
 
             Variant SelectStage(ShaderPreviewProgramKind kind)
@@ -1320,6 +1566,13 @@ namespace AssetStudio
                 {
                     eligible = eligible
                         .DistinctBy(variant => (variant.BlobIndex, variant.ParameterIndex, variant.ProgramType))
+                        .ToArray();
+                }
+                if (eligible.Length > 1)
+                {
+                    int bestShaderModel = eligible.Max(variant => ShaderRequirementsDecoder.GetShaderModelRank(variant.ProgramType));
+                    eligible = eligible
+                        .Where(variant => ShaderRequirementsDecoder.GetShaderModelRank(variant.ProgramType) == bestShaderModel)
                         .ToArray();
                 }
                 if (eligible.Length > 1)
@@ -1468,6 +1721,7 @@ namespace AssetStudio
             long estimatedBytes = 128L
                 + (long)key.EnabledDeclaredKeywordsKey.Length * 2L
                 + (long)selection.Keywords.Length * 24L;
+            long maxSelectionBytes = MaxCachedSelectionBytesPerReader;
             lock (_memoLock)
             {
                 if (_selectionCache.TryGetValue(key, out var existing))
@@ -1481,7 +1735,7 @@ namespace AssetStudio
                 _selectionCache.Add(key, node);
                 _selectionCacheBytes += estimatedBytes;
 
-                while (_selectionCache.Count > MaxCachedSelectionsPerReader && _selectionCacheLru.Last is { } oldest)
+                while (_selectionCacheBytes > maxSelectionBytes && _selectionCacheLru.Last is { } oldest)
                 {
                     _selectionCacheLru.RemoveLast();
                     _selectionCache.Remove(oldest.Value.Key);
@@ -1945,7 +2199,8 @@ namespace AssetStudio
             }
 
             int expectedSize = (int)decompressedLength;
-            if (expectedSize > SharedSegmentCacheMaxBytes)
+            long maxSharedBytes = SharedSegmentCacheMaxBytes;
+            if (expectedSize > maxSharedBytes)
             {
                 var uncached = new byte[expectedSize];
                 if (LZ4Codec.Decode(compressed.AsSpan((int)offset, (int)compressedLength), uncached) != expectedSize)
@@ -1985,8 +2240,7 @@ namespace AssetStudio
                 s_sharedSegments.Add(cacheKey, node);
                 s_sharedSegmentBytes += decoded.LongLength;
 
-                while ((s_sharedSegments.Count > SharedSegmentCacheMaxEntries || s_sharedSegmentBytes > SharedSegmentCacheMaxBytes)
-                    && s_sharedSegmentLru.Last is { } oldest)
+                while (s_sharedSegmentBytes > maxSharedBytes && s_sharedSegmentLru.Last is { } oldest)
                 {
                     s_sharedSegmentLru.RemoveLast();
                     s_sharedSegments.Remove(oldest.Value.Key);
@@ -2174,7 +2428,7 @@ namespace AssetStudio
             var specific = sub?.m_Parameters;
             var common = variant.CommonParameters;
 
-            var (bytecode, inlineEmbedded) = ReadEntry(index, reader =>
+            var (bytecode, inlineEmbedded, blobLocalKeywords, blobGlobalKeywords) = ReadEntry(index, reader =>
             {
                 var code = new ShaderSubProgram(reader);
                 var dxbc = DxbcDisassembler.GetBytecode(code.m_ProgramCode).ToArray();
@@ -2187,6 +2441,11 @@ namespace AssetStudio
                     throw new InvalidDataException("The stage has an incomplete common and per-variant parameter layout.");
                 }
 
+                string[]? localFromBlob = code.m_LocalKeywords is { Length: > 0 } ? code.m_LocalKeywords : null;
+                string[]? globalFromBlob = code.Version >= 201806140 && code.Version < 202012090 && code.m_Keywords is { Length: > 0 }
+                    ? code.m_Keywords
+                    : null;
+
                 if (variant.ParameterIndex.HasValue)
                 {
                     if (reader.BaseStream.Position < reader.BaseStream.Length)
@@ -2197,7 +2456,7 @@ namespace AssetStudio
                             throw new InvalidDataException("Unexpected data after the player program channels.");
                         }
                     }
-                    return (dxbc, (EmbeddedBindings?)null);
+                    return (dxbc, (EmbeddedBindings?)null, localFromBlob, globalFromBlob);
                 }
 
                 EmbeddedBindings parsedEmbedded = code.m_ProgramCode.Length > 0
@@ -2205,7 +2464,7 @@ namespace AssetStudio
                     && reader.BaseStream.Position < reader.BaseStream.Length
                         ? ReadEmbeddedBindings(reader, decodeVulkanBindings: false)
                         : EmbeddedBindings.Empty;
-                return (dxbc, (EmbeddedBindings?)parsedEmbedded);
+                return (dxbc, (EmbeddedBindings?)parsedEmbedded, localFromBlob, globalFromBlob);
             });
 
             string NameOf(int id) => ReadNameIndex(names, id);
@@ -2297,12 +2556,24 @@ namespace AssetStudio
                 .Concat(embedded.SpecializationConstants)
                 .Distinct()
                 .ToArray();
+            string[] resolvedLocalKws = variant.LocalKeywords is { Length: > 0 }
+                ? variant.LocalKeywords
+                : (blobLocalKeywords ?? []);
+            string[] resolvedGlobalKws = variant.GlobalKeywords is { Length: > 0 }
+                ? variant.GlobalKeywords
+                : (blobGlobalKeywords ?? []);
+
             return new ShaderPreviewStage(bytecode, buffers.ToArray(), textures)
             {
                 StructuredBuffers = structuredBuffers,
                 InlineSamplers = samplers,
                 Uavs = uavs,
-                SpecializationConstants = specConstants
+                SpecializationConstants = specConstants,
+                ShaderRequirements = variant.ShaderRequirements,
+                ShaderModel = ShaderRequirementsDecoder.GetShaderModelRank(variant.ProgramType),
+                GpuProgramType = variant.ProgramType,
+                LocalKeywords = resolvedLocalKws,
+                GlobalKeywords = resolvedGlobalKws
             };
 
             // Unity 2020.3.2 and later share bindings across the variants of a stage.

@@ -53,7 +53,8 @@ namespace AssetStudio
                 OffsetFactor = Value(state.offsetFactor, "Offset factor"),
                 OffsetUnits = Integer(state.offsetUnits, "Offset units", int.MinValue, int.MaxValue),
                 Stencil = stencil,
-                AlphaToMask = Boolean(state.alphaToMask, "AlphaToMask")
+                AlphaToMask = Boolean(state.alphaToMask, "AlphaToMask"),
+                Conservative = state.conservative != null && Boolean(state.conservative, "Conservative")
             };
 
             PreviewRenderTargetBlendDesc ReadBlend(SerializedShaderRTBlendState blend)
@@ -214,7 +215,21 @@ namespace AssetStudio
         private static bool HasProperty(SerializedShaderFloatValue field) =>
             !string.IsNullOrEmpty(field.name) && field.name != "<noninit>";
 
-        private static SerializedShaderFloatValue FaceValue(SerializedShaderFloatValue all, SerializedShaderFloatValue face, float implicitValue) =>
-            HasProperty(face) || face.val != implicitValue ? face : all;
+        private static SerializedShaderFloatValue FaceValue(SerializedShaderFloatValue all, SerializedShaderFloatValue face, float implicitValue)
+        {
+            if (HasProperty(face) || face.val != implicitValue)
+            {
+                return face;
+            }
+            // Distinguish an explicitly authored literal face value (empty name) from an unauthored
+            // default ("<noninit>") when the shared stencil state uses the "<noninit>" sentinel.
+            if (string.Equals(all.name, "<noninit>", StringComparison.Ordinal)
+                && face.name is not null
+                && !string.Equals(face.name, "<noninit>", StringComparison.Ordinal))
+            {
+                return face;
+            }
+            return all;
+        }
     }
 }

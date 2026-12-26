@@ -95,7 +95,7 @@ namespace AssetStudio
             WriteLine(writer, $"// Selected Variant: {ComputeShaderInspector.GetRendererDisplayName(selectedVariant.TargetRenderer)} (targetLevel={selectedVariant.TargetLevel}, kernels={selectedVariant.KernelParents.Count}, constantBuffers={selectedVariant.ConstantBuffers.Count})", nl);
             WriteLine(writer, string.Empty, nl);
 
-            // 1. #pragma kernel directives (never place inline // comments on #pragma kernel lines)
+            // Emit #pragma kernel directives without inline comments.
             var kernelNames = new List<string>(selectedVariant.KernelParents.Count);
             var declaredKernels = new HashSet<string>(StringComparer.Ordinal);
             foreach (var parent in selectedVariant.KernelParents)
@@ -109,7 +109,7 @@ namespace AssetStudio
                 }
             }
 
-            // 2. Keyword pragmas
+            // Emit keyword pragmas.
             var globalKeywords = new SortedSet<string>(StringComparer.Ordinal);
             var localKeywords = new SortedSet<string>(StringComparer.Ordinal);
             var dynamicKeywords = new SortedSet<string>(StringComparer.Ordinal);
@@ -152,7 +152,7 @@ namespace AssetStudio
                 WriteLine(writer, $"#pragma dynamic_branch _ {kw}", nl);
             }
 
-            // 3. Optional #pragma only_renderers and #pragma require
+            // Emit optional #pragma only_renderers and #pragma require directives.
             if (opts.EmitOnlyRenderersPragma)
             {
                 var pragmaRenderers = report.Variants
@@ -178,14 +178,14 @@ namespace AssetStudio
 
             WriteLine(writer, string.Empty, nl);
 
-            // 4. Constant buffers & $Globals uniforms
+            // Emit constant buffers and $Globals uniforms.
             var declaredGlobalIdentifiers = new HashSet<string>(StringComparer.Ordinal);
             WriteConstantBuffers(writer, selectedVariant, declaredGlobalIdentifiers, nl, cancellationToken);
 
-            // 5. Resource bindings (Textures, Builtin Samplers, Structured/ByteAddress Buffers, RW Buffers/Textures)
+            // Emit resource bindings (textures, samplers, SRVs, and UAVs).
             WriteResourceDeclarations(writer, selectedVariant, declaredGlobalIdentifiers, nl, cancellationToken);
 
-            // 6. Kernel stub functions
+            // Emit kernel stub functions.
             var emittedFunctions = new HashSet<string>(StringComparer.Ordinal);
             foreach (var parent in selectedVariant.KernelParents)
             {
@@ -227,7 +227,7 @@ namespace AssetStudio
                 WriteLine(writer, string.Empty, nl);
             }
 
-            // 7. Optional disassembly comment blocks
+            // Emit optional disassembly comment blocks.
             if (opts.IncludeDisassemblyComments)
             {
                 WriteDisassemblyCommentBlocks(writer, report, selectedVariant, opts, nl, cancellationToken);
@@ -270,9 +270,7 @@ namespace AssetStudio
 
                 string rendererName = ComputeShaderInspector.GetRendererDisplayName(variant.TargetRenderer);
                 WriteLine(writer, string.Empty, nl);
-                WriteLine(writer, $"// ============================================================================", nl);
                 WriteLine(writer, $"// Platform: {rendererName} (raw={variant.RawTargetRenderer}, targetLevel={variant.TargetLevel})", nl);
-                WriteLine(writer, $"// ============================================================================", nl);
 
                 foreach (var parent in variant.KernelParents)
                 {
@@ -281,7 +279,7 @@ namespace AssetStudio
                         cancellationToken.ThrowIfCancellationRequested();
                         string kwLabel = uv.Keywords.Count > 0 ? string.Join(" ", uv.Keywords) : "<default>";
                         WriteLine(writer, string.Empty, nl);
-                        WriteLine(writer, $"// --- Kernel '{parent.Name}' [variant #{uv.UniqueVariantIndex}] keywords=[{kwLabel}] threads=({uv.ThreadGroupSizeX},{uv.ThreadGroupSizeY},{uv.ThreadGroupSizeZ}) format={uv.BytecodeFormat} size={uv.BytecodeSize}B ---", nl);
+                        WriteLine(writer, $"// Kernel '{parent.Name}' [variant #{uv.UniqueVariantIndex}] keywords=[{kwLabel}] threads=({uv.ThreadGroupSizeX},{uv.ThreadGroupSizeY},{uv.ThreadGroupSizeZ}) format={uv.BytecodeFormat} size={uv.BytecodeSize}B", nl);
 
                         var disasm = ComputeShaderInspector.DisassembleKernel(uv, cancellationToken);
                         WriteTextNormalized(writer, disasm.Text, nl);
@@ -610,7 +608,10 @@ namespace AssetStudio
                 }
                 var tex = texByName[name];
                 string hlslType = FormatTextureType(tex.TextureDimension);
-                WriteLine(writer, $"{hlslType} {name}; // slot={tex.Slot.ToString(CultureInfo.InvariantCulture)}", nl);
+                string resTypeNote = tex.ResourceType != 0
+                    ? $", resType={tex.ResourceType.ToString(CultureInfo.InvariantCulture)}"
+                    : string.Empty;
+                WriteLine(writer, $"{hlslType} {name}; // slot={tex.Slot.ToString(CultureInfo.InvariantCulture)}{resTypeNote}", nl);
                 emitted = true;
 
                 if (tex.SecondaryBindPoint >= 0)
@@ -684,7 +685,10 @@ namespace AssetStudio
                     : !string.IsNullOrEmpty(ob.StorageFormat)
                         ? $" (format={ob.StorageFormat})"
                         : string.Empty;
-                WriteLine(writer, $"{decl}; // uavSlot={ob.Slot.ToString(CultureInfo.InvariantCulture)}{extra}", nl);
+                string resTypeNote = ob.ResourceType != 0
+                    ? $", resType={ob.ResourceType.ToString(CultureInfo.InvariantCulture)}"
+                    : string.Empty;
+                WriteLine(writer, $"{decl}; // uavSlot={ob.Slot.ToString(CultureInfo.InvariantCulture)}{extra}{resTypeNote}", nl);
                 emitted = true;
             }
 
@@ -720,7 +724,6 @@ namespace AssetStudio
                         string kwLabel = uv.Keywords.Count > 0 ? string.Join(" ", uv.Keywords) : "<default>";
                         WriteLine(writer, "/*", nl);
                         WriteLine(writer, $"Disassembly: {rendererName} | Kernel: {parent.Name} | Variant #{uv.UniqueVariantIndex} | Keywords: {kwLabel} | Format: {disasm.Format}", nl);
-                        WriteLine(writer, "----------------------------------------------------------------------------", nl);
                         WriteTextNormalized(writer, SanitizeBlockCommentBody(disasm.Text), nl);
                         WriteLine(writer, string.Empty, nl);
                         WriteLine(writer, "*/", nl);
@@ -796,18 +799,22 @@ namespace AssetStudio
                 hlslType = scalar;
             }
 
-            return param.ArraySize > 1
+            string decl = param.ArraySize > 1
                 ? string.Create(CultureInfo.InvariantCulture, $"{hlslType} {safeName}[{param.ArraySize}]")
                 : $"{hlslType} {safeName}";
+            return rows > 1 && cols > 1 ? $"column_major {decl}" : decl;
         }
 
         private static string FormatTextureType(int texDimension) => texDimension switch
         {
+            1 => "Texture1D<float4>",
             2 => "Texture2D<float4>",
             3 => "Texture3D<float4>",
             4 => "TextureCube<float4>",
             5 => "Texture2DArray<float4>",
             6 => "TextureCubeArray<float4>",
+            7 => "Texture1DArray<float4>",
+            8 => "Texture2DMS<float4>",
             _ => "Texture2D<float4>"
         };
 
@@ -816,8 +823,12 @@ namespace AssetStudio
             string elemType = MapStorageFormatToHlslElementType(storageFormat);
             return texDimension switch
             {
+                1 => $"RWTexture1D<{elemType}>",
                 3 => $"RWTexture3D<{elemType}>",
+                4 => $"RWTexture2DArray<{elemType}>",
                 5 => $"RWTexture2DArray<{elemType}>",
+                6 => $"RWTexture2DArray<{elemType}>",
+                7 => $"RWTexture1DArray<{elemType}>",
                 _ => $"RWTexture2D<{elemType}>"
             };
         }
@@ -842,13 +853,23 @@ namespace AssetStudio
                 if (f.StartsWith("rg", StringComparison.Ordinal)) return "int2";
                 return "int";
             }
-            if (f.StartsWith("r32float", StringComparison.Ordinal) || f.StartsWith("r16float", StringComparison.Ordinal))
+            if (f.StartsWith("rgba", StringComparison.Ordinal) || f.StartsWith("bgra", StringComparison.Ordinal) || f.StartsWith("rgb10a2", StringComparison.Ordinal))
             {
-                return "float";
+                return "float4";
             }
-            if (f.StartsWith("rg32float", StringComparison.Ordinal) || f.StartsWith("rg16float", StringComparison.Ordinal))
+            if (f.StartsWith("rg11b10", StringComparison.Ordinal))
+            {
+                return "float3";
+            }
+            if (f.StartsWith("rg", StringComparison.Ordinal))
             {
                 return "float2";
+            }
+            if (f.StartsWith("r32float", StringComparison.Ordinal) || f.StartsWith("r16float", StringComparison.Ordinal)
+                || f.StartsWith("r8unorm", StringComparison.Ordinal) || f.StartsWith("r8snorm", StringComparison.Ordinal)
+                || f.StartsWith("r16unorm", StringComparison.Ordinal) || f.StartsWith("r16snorm", StringComparison.Ordinal))
+            {
+                return "float";
             }
             return "float4";
         }

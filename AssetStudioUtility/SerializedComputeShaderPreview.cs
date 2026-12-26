@@ -317,6 +317,7 @@ namespace AssetStudio
                 TargetGraphicsBackend.OpenGL => [ShaderCompilerPlatform.OpenGLCore, ShaderCompilerPlatform.GLES3Plus, ShaderCompilerPlatform.GL],
                 TargetGraphicsBackend.OpenGLES => [ShaderCompilerPlatform.GLES3Plus, ShaderCompilerPlatform.OpenGLCore],
                 TargetGraphicsBackend.Metal => [ShaderCompilerPlatform.Metal, ShaderCompilerPlatform.Vulkan],
+                TargetGraphicsBackend.WebGPU => [ShaderCompilerPlatform.WebGPU, ShaderCompilerPlatform.Vulkan, ShaderCompilerPlatform.D3D11],
                 _ => [ShaderCompilerPlatform.D3D11]
             };
 
@@ -349,7 +350,8 @@ namespace AssetStudio
                 ComputeShaderRenderer.Vulkan,
                 ComputeShaderRenderer.OpenGLCore,
                 ComputeShaderRenderer.OpenGLES30,
-                ComputeShaderRenderer.Metal
+                ComputeShaderRenderer.Metal,
+                ComputeShaderRenderer.WebGpu
             ];
             for (int i = 0; i < order.Length; i++)
             {
@@ -392,8 +394,28 @@ namespace AssetStudio
             ComputeShaderKernelParentReport parent,
             IReadOnlySet<string>? keywords)
         {
-            if (parent.UniqueVariants.Count == 1 || keywords == null || keywords.Count == 0)
+            if (parent.UniqueVariants.Count == 1)
             {
+                return parent.UniqueVariants[0];
+            }
+
+            if (keywords == null || keywords.Count == 0)
+            {
+                for (int i = 0; i < parent.VariantAliases.Count; i++)
+                {
+                    var alias = parent.VariantAliases[i];
+                    if (alias.Keywords.Count == 0 && alias.UniqueVariantIndex < (uint)parent.UniqueVariants.Count)
+                    {
+                        return parent.UniqueVariants[(int)alias.UniqueVariantIndex];
+                    }
+                }
+                for (int i = 0; i < parent.UniqueVariants.Count; i++)
+                {
+                    if (parent.UniqueVariants[i].Keywords.Count == 0)
+                    {
+                        return parent.UniqueVariants[i];
+                    }
+                }
                 return parent.UniqueVariants[0];
             }
 
@@ -656,11 +678,16 @@ namespace AssetStudio
                     return rawCode.ToArray();
 
                 case ComputeShaderBytecodeFormat.WgslGwcs:
-                    irFormat = ShaderIrFormat.Unknown;
+                    irFormat = ShaderIrFormat.Wgsl;
                     if (ComputeShaderInspector.TryExtractGwcsWgsl(rawCode, out _, out var wgsl))
                     {
                         sourceText = wgsl;
                     }
+                    return rawCode.ToArray();
+
+                case ComputeShaderBytecodeFormat.Wgsl:
+                    irFormat = ShaderIrFormat.Wgsl;
+                    sourceText = Utf8NoBom.GetString(rawCode).TrimEnd('\0');
                     return rawCode.ToArray();
 
                 default:
@@ -699,6 +726,7 @@ namespace AssetStudio
                 ComputeShaderRenderer.OpenGLCore or ComputeShaderRenderer.OpenGL => ShaderIrFormat.GlslCore,
                 ComputeShaderRenderer.OpenGLES30 => ShaderIrFormat.GlslEs,
                 ComputeShaderRenderer.Metal => ShaderIrFormat.MetalSource,
+                ComputeShaderRenderer.WebGpu => ShaderIrFormat.Wgsl,
                 _ => ShaderIrFormat.Unknown
             };
         }
@@ -711,6 +739,7 @@ namespace AssetStudio
             ComputeShaderBytecodeFormat.Glsl => renderer == ComputeShaderRenderer.OpenGLES30 ? ShaderIrFormat.GlslEs : ShaderIrFormat.GlslCore,
             ComputeShaderBytecodeFormat.MetalMsl => ShaderIrFormat.MetalSource,
             ComputeShaderBytecodeFormat.MetalLib => ShaderIrFormat.MetalAir,
+            ComputeShaderBytecodeFormat.WgslGwcs or ComputeShaderBytecodeFormat.Wgsl => ShaderIrFormat.Wgsl,
             _ => ShaderIrFormat.Unknown
         };
 
@@ -735,6 +764,9 @@ namespace AssetStudio
                     return true;
                 case ComputeShaderRenderer.Metal:
                     platform = ShaderCompilerPlatform.Metal;
+                    return true;
+                case ComputeShaderRenderer.WebGpu:
+                    platform = ShaderCompilerPlatform.WebGPU;
                     return true;
                 default:
                     platform = ShaderCompilerPlatform.None;

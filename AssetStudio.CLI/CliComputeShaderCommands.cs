@@ -576,6 +576,15 @@ public static class CliComputeShaderCommands
                         continue;
                     }
 
+                    if (!report.Success)
+                    {
+                        failedCount++;
+                        var firstError = report.Diagnostics.FirstOrDefault(static d => d.Severity == ComputeShaderDiagnosticSeverity.Error);
+                        string detail = firstError != null ? $"{firstError.Code}: {firstError.Message}" : "Failed to parse ComputeShader payload.";
+                        stderr.WriteLine($"Failed: ComputeShader {handle.PathID} ({effectiveName}): {detail}");
+                        continue;
+                    }
+
                     if (platformFilter.HasValue && !report.Variants.Any(v => v.TargetRenderer == platformFilter.Value))
                     {
                         continue;

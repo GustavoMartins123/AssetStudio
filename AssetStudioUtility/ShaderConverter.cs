@@ -327,7 +327,45 @@ namespace AssetStudio
 
         private sealed class StreamingShaderProgramReader : IDisposable
         {
-            private const long MaxCachedSegmentBytes = 16L * 1024 * 1024;
+            private static int s_memoryInfoInitialized;
+            private static long s_lastMemoryInfoTimestamp;
+            private static long s_cachedTotalAvailableBytes;
+            private static int s_cachedHighMemoryLoad;
+
+            private static long ComputeMaxCachedSegmentBytes()
+            {
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                long last = Volatile.Read(ref s_lastMemoryInfoTimestamp);
+                long total;
+                bool highLoad;
+                if (Volatile.Read(ref s_memoryInfoInitialized) == 0 || unchecked(now - last) >= System.Diagnostics.Stopwatch.Frequency)
+                {
+                    var info = GC.GetGCMemoryInfo();
+                    total = info.TotalAvailableMemoryBytes;
+                    int highFlag = (info.HighMemoryLoadThresholdBytes > 0 && info.MemoryLoadBytes >= info.HighMemoryLoadThresholdBytes) ? 1 : 0;
+                    Volatile.Write(ref s_cachedTotalAvailableBytes, total);
+                    Volatile.Write(ref s_cachedHighMemoryLoad, highFlag);
+                    Volatile.Write(ref s_lastMemoryInfoTimestamp, now);
+                    Volatile.Write(ref s_memoryInfoInitialized, 1);
+                    highLoad = highFlag != 0;
+                }
+                else
+                {
+                    total = Volatile.Read(ref s_cachedTotalAvailableBytes);
+                    highLoad = Volatile.Read(ref s_cachedHighMemoryLoad) != 0;
+                }
+
+                if (total <= 0)
+                {
+                    return Math.Max(1L, Environment.WorkingSet / 64);
+                }
+                long budget = Math.Max(1L, total / 64);
+                if (highLoad)
+                {
+                    budget = Math.Max(1L, budget / 4);
+                }
+                return budget;
+            }
 
             private sealed class CachedSegment
             {
@@ -530,7 +568,8 @@ namespace AssetStudio
                 }
                 _onSegmentDecompressed?.Invoke(platformIndex, segmentIndex);
 
-                while (_segmentLru.Last != null && _cachedSegmentBytes + decompressedBytes.LongLength > MaxCachedSegmentBytes)
+                long maxSegmentCacheBytes = ComputeMaxCachedSegmentBytes();
+                while (_segmentLru.Last != null && _cachedSegmentBytes + decompressedBytes.LongLength > maxSegmentCacheBytes)
                 {
                     var last = _segmentLru.Last;
                     _segmentLru.RemoveLast();
@@ -2057,6 +2096,9 @@ namespace AssetStudio
                 case ShaderCompilerPlatform.Vulkan:
                     return programType == ShaderGpuProgramType.SPIRV
                         || programType == ShaderGpuProgramType.RayTracing;
+                case ShaderCompilerPlatform.WebGPU:
+                    return programType == ShaderGpuProgramType.WebGPU
+                        || programType == ShaderGpuProgramType.RayTracing;
                 default:
                     return false;
             }
@@ -2118,6 +2160,8 @@ namespace AssetStudio
                     return "ps5_nggc";
                 case ShaderCompilerPlatform.D3D12:
                     return "d3d12";
+                case ShaderCompilerPlatform.WebGPU:
+                    return "webgpu";
                 default:
                     return "unknown";
             }

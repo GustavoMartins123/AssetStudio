@@ -1,9 +1,11 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using Smolv;
 
 namespace AssetStudio
@@ -17,7 +19,8 @@ namespace AssetStudio
         GlslCore = 4,
         GlslEs = 5,
         MetalSource = 6,
-        MetalAir = 7
+        MetalAir = 7,
+        Wgsl = 8
     }
 
     public enum ShaderStageKind
@@ -37,8 +40,11 @@ namespace AssetStudio
         Direct3D12 = 2,
         OpenGL = 3,
         OpenGLES = 4,
-        Metal = 5
+        Metal = 5,
+        WebGPU = 6
     }
+
+    public sealed record ShaderStageIoVariable(string Name, string Type, int Location = -1, string BuiltIn = "");
 
     public sealed record ExtractedShaderStageIr(
         ShaderStageKind Stage,
@@ -59,6 +65,12 @@ namespace AssetStudio
         public ShaderPreviewSamplerBinding[] InlineSamplers { get; init; } = [];
         public ShaderPreviewUavBinding[] Uavs { get; init; } = [];
         public ShaderPreviewSpecializationConstant[] SpecializationConstants { get; init; } = [];
+        public long ShaderRequirements { get; init; }
+        public string[] LocalKeywords { get; init; } = [];
+        public string[] GlobalKeywords { get; init; } = [];
+        public ShaderStageIoVariable[] StageInputs { get; init; } = [];
+        public ShaderStageIoVariable[] StageOutputs { get; init; } = [];
+        public uint[] WorkgroupSize { get; init; } = [];
     }
 
     public sealed record ExtractedMultiIrProgram(
@@ -183,6 +195,7 @@ namespace AssetStudio
                 "opengl" or "gl" or "glcore" => TargetGraphicsBackend.OpenGL,
                 "opengles" or "gles" or "gles3" => TargetGraphicsBackend.OpenGLES,
                 "metal" or "mtl" => TargetGraphicsBackend.Metal,
+                "webgpu" or "wgpu" or "wgsl" => TargetGraphicsBackend.WebGPU,
                 _ => throw new ArgumentException($"Unknown graphics backend '{backendName}'.", nameof(backendName))
             };
             return SelectBestPlatformForBackend(availablePlatforms, backend);
@@ -250,6 +263,15 @@ namespace AssetStudio
                     ShaderCompilerPlatform.Vulkan,
                     ShaderCompilerPlatform.D3D11
                 ],
+                TargetGraphicsBackend.WebGPU =>
+                [
+                    ShaderCompilerPlatform.WebGPU,
+                    ShaderCompilerPlatform.Vulkan,
+                    ShaderCompilerPlatform.D3D11,
+                    ShaderCompilerPlatform.D3D12,
+                    ShaderCompilerPlatform.OpenGLCore,
+                    ShaderCompilerPlatform.GLES3Plus
+                ],
                 _ => throw new ArgumentOutOfRangeException(nameof(backend))
             };
 
@@ -275,6 +297,7 @@ namespace AssetStudio
             (TargetGraphicsBackend.OpenGL, ShaderIrFormat.GlslCore) => true,
             (TargetGraphicsBackend.OpenGLES, ShaderIrFormat.GlslEs) => true,
             (TargetGraphicsBackend.Metal, ShaderIrFormat.MetalSource or ShaderIrFormat.MetalAir) => true,
+            (TargetGraphicsBackend.WebGPU, ShaderIrFormat.Wgsl) => true,
             _ => false
         };
 
@@ -920,6 +943,7 @@ namespace AssetStudio
             if (split.Count == 0)
             {
                 var stage = fallbackStage ?? ShaderStageKind.Vertex;
+                var reflected = ReflectGlslSource(fullSource);
                 return
                 [
                     new ExtractedShaderStageIr(
@@ -931,7 +955,14 @@ namespace AssetStudio
                         keywords,
                         hardwareTier)
                     {
-                        SourceText = fullSource
+                        SourceText = fullSource,
+                        Buffers = reflected.Buffers,
+                        Textures = reflected.Textures,
+                        StructuredBuffers = reflected.StructuredBuffers,
+                        Uavs = reflected.Uavs,
+                        StageInputs = reflected.Inputs,
+                        StageOutputs = reflected.Outputs,
+                        WorkgroupSize = reflected.WorkgroupSize
                     }
                 ];
             }
@@ -939,6 +970,7 @@ namespace AssetStudio
             var result = new List<ExtractedShaderStageIr>(split.Count);
             foreach (var (stage, source) in split)
             {
+                var reflected = ReflectGlslSource(source);
                 result.Add(new ExtractedShaderStageIr(
                     stage,
                     format,
@@ -948,10 +980,763 @@ namespace AssetStudio
                     keywords,
                     hardwareTier)
                 {
-                    SourceText = source
+                    SourceText = source,
+                    Buffers = reflected.Buffers,
+                    Textures = reflected.Textures,
+                    StructuredBuffers = reflected.StructuredBuffers,
+                    Uavs = reflected.Uavs,
+                    StageInputs = reflected.Inputs,
+                    StageOutputs = reflected.Outputs,
+                    WorkgroupSize = reflected.WorkgroupSize
                 });
             }
             return result;
+        }
+
+        public static IReadOnlyList<ExtractedShaderStageIr> ExtractWgslStages(
+            byte[] programCode,
+            IReadOnlyList<string> keywords,
+            int hardwareTier = 0,
+            ShaderStageKind? fallbackStage = null)
+        {
+            ArgumentNullException.ThrowIfNull(programCode);
+            if (programCode.Length == 0)
+            {
+                return [];
+            }
+
+            string source = programCode.Length >= 6 && programCode.AsSpan(0, 4).SequenceEqual("GWCS"u8)
+                && ComputeShaderInspector.TryExtractGwcsWgsl(programCode, out _, out var gwcsWgsl)
+                ? gwcsWgsl
+                : Utf8NoBom.GetString(programCode).TrimEnd('\0');
+            if (string.IsNullOrWhiteSpace(source))
+            {
+                return [];
+            }
+
+            var reflected = ReflectWgslSource(source);
+            var payloadBytes = Utf8NoBom.GetBytes(source);
+
+            if (reflected.EntryPoints.Count == 0)
+            {
+                return
+                [
+                    new ExtractedShaderStageIr(
+                        fallbackStage ?? ShaderStageKind.Vertex,
+                        ShaderIrFormat.Wgsl,
+                        payloadBytes,
+                        "main",
+                        ShaderGpuProgramType.WebGPU,
+                        keywords,
+                        hardwareTier)
+                    {
+                        SourceText = source,
+                        Buffers = reflected.Buffers,
+                        Textures = reflected.Textures,
+                        StructuredBuffers = reflected.StructuredBuffers,
+                        InlineSamplers = reflected.Samplers,
+                        Uavs = reflected.Uavs,
+                        StageInputs = reflected.Inputs,
+                        StageOutputs = reflected.Outputs,
+                        WorkgroupSize = reflected.DefaultWorkgroupSize
+                    }
+                ];
+            }
+
+            var results = new List<ExtractedShaderStageIr>(reflected.EntryPoints.Count);
+            foreach (var ep in reflected.EntryPoints)
+            {
+                results.Add(new ExtractedShaderStageIr(
+                    ep.Stage,
+                    ShaderIrFormat.Wgsl,
+                    payloadBytes,
+                    ep.Name,
+                    ShaderGpuProgramType.WebGPU,
+                    keywords,
+                    hardwareTier)
+                {
+                    SourceText = source,
+                    Buffers = reflected.Buffers,
+                    Textures = reflected.Textures,
+                    StructuredBuffers = reflected.StructuredBuffers,
+                    InlineSamplers = reflected.Samplers,
+                    Uavs = reflected.Uavs,
+                    StageInputs = ep.Inputs.Length > 0 ? ep.Inputs : reflected.Inputs,
+                    StageOutputs = ep.Outputs.Length > 0 ? ep.Outputs : reflected.Outputs,
+                    WorkgroupSize = ep.WorkgroupSize.Length > 0 ? ep.WorkgroupSize : reflected.DefaultWorkgroupSize
+                });
+            }
+            return results;
+        }
+
+        private sealed record ReflectedShaderSource(
+            ShaderPreviewBuffer[] Buffers,
+            ShaderPreviewTextureBinding[] Textures,
+            ShaderPreviewStructuredBufferBinding[] StructuredBuffers,
+            ShaderPreviewSamplerBinding[] Samplers,
+            ShaderPreviewUavBinding[] Uavs,
+            ShaderStageIoVariable[] Inputs,
+            ShaderStageIoVariable[] Outputs,
+            uint[] WorkgroupSize);
+
+        private sealed record ReflectedWgslEntryPoint(
+            ShaderStageKind Stage,
+            string Name,
+            uint[] WorkgroupSize,
+            ShaderStageIoVariable[] Inputs,
+            ShaderStageIoVariable[] Outputs);
+
+        private sealed record ReflectedWgslSource(
+            ShaderPreviewBuffer[] Buffers,
+            ShaderPreviewTextureBinding[] Textures,
+            ShaderPreviewStructuredBufferBinding[] StructuredBuffers,
+            ShaderPreviewSamplerBinding[] Samplers,
+            ShaderPreviewUavBinding[] Uavs,
+            ShaderStageIoVariable[] Inputs,
+            ShaderStageIoVariable[] Outputs,
+            uint[] DefaultWorkgroupSize,
+            List<ReflectedWgslEntryPoint> EntryPoints);
+
+        private static readonly Regex GlslLayoutAttrRegex = new(
+            @"layout\s*\((?<attrs>[^)]*)\)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex GlslIntAttrRegex = new(
+            @"\b(?<key>binding|set|location|local_size_x|local_size_y|local_size_z)\s*=\s*(?<val>\d+)\b",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex GlslUniformBlockRegex = new(
+            @"layout\s*\((?<attrs>[^)]*)\)\s*(?:(?:row_major|column_major)\s+)*uniform\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{(?<body>[^}]*)\}\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*)?;",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex GlslStorageBlockRegex = new(
+            @"layout\s*\((?<attrs>[^)]*)\)\s*(?<mods>(?:(?:readonly|writeonly|coherent|restrict|volatile|std140|std430)\s+)*)buffer\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex GlslImageDeclRegex = new(
+            @"(?:layout\s*\((?<attrs>[^)]*)\)\s*)?(?:(?:readonly|writeonly|coherent|restrict|volatile|highp|mediump|lowp)\s+)*uniform\s+(?:(?:readonly|writeonly|coherent|restrict|volatile|highp|mediump|lowp)\s+)*(?<type>[iu]?image(?:1D|2D|3D|Cube|1DArray|2DArray|CubeArray|2DMS|2DMSArray|Buffer))\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*;",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex GlslSamplerDeclRegex = new(
+            @"(?:layout\s*\((?<attrs>[^)]*)\)\s*)?(?:(?:highp|mediump|lowp)\s+)*uniform\s+(?:(?:highp|mediump|lowp)\s+)*(?<type>[iu]?sampler(?:1D|2D|3D|Cube|1DArray|2DArray|CubeArray|2DMS|2DMSArray|2DRect|Buffer)(?:Shadow)?)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\[\s*\d+\s*\])?\s*;",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex GlslBareUniformRegex = new(
+            @"^\s*(?:layout\s*\((?<attrs>[^)]*)\)\s*)?uniform\s+(?:(?:highp|mediump|lowp|flat|smooth|noperspective)\s+)*(?<type>(?:bool|int|uint|float|double|[biud]?vec[234]|d?mat[234](?:x[234])?))\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)(?:\s*\[\s*(?<arr>\d+)\s*\])?\s*;",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Multiline);
+
+        private static readonly Regex GlslBlockMemberRegex = new(
+            @"(?:(?<pack>row_major|column_major)\s+)?(?:(?:highp|mediump|lowp|flat)\s+)*(?<type>(?:bool|int|uint|float|double|[biud]?vec[234]|d?mat[234](?:x[234])?))\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)(?:\s*\[\s*(?<arr>\d+)\s*\])?\s*;",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex GlslStageIoRegex = new(
+            @"^\s*(?:layout\s*\((?<attrs>[^)]*)\)\s*)?(?:(?:flat|smooth|noperspective|centroid|sample|invariant|highp|mediump|lowp)\s+)*(?<dir>in|out)\s+(?:(?:flat|smooth|noperspective|centroid|highp|mediump|lowp)\s+)*(?<type>[A-Za-z_][A-Za-z0-9_]*)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)(?:\s*\[\s*\d+\s*\])?\s*;",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Multiline);
+
+        private static readonly Regex WgslVarRegex = new(
+            @"(?<attrs>(?:@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?\s*)+)var(?:\s*<\s*(?<addr>[^>]+)\s*>)?\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?<type>[^;=]+)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex WgslGroupAttrRegex = new(
+            @"@group\s*\(\s*(?<val>\d+)\s*\)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex WgslBindingAttrRegex = new(
+            @"@binding\s*\(\s*(?<val>\d+)\s*\)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex WgslEntryAttrBlockRegex = new(
+            @"(?<attrs>(?:@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?\s*)+)fn\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static bool TryReadWgslEntrySignature(string source, int afterOpenParen, out string paramsText, out string retText)
+        {
+            paramsText = string.Empty;
+            retText = string.Empty;
+
+            int depth = 1;
+            int closeParen = -1;
+            for (int i = afterOpenParen; i < source.Length; i++)
+            {
+                char ch = source[i];
+                if (ch == '(')
+                {
+                    depth++;
+                }
+                else if (ch == ')')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        closeParen = i;
+                        break;
+                    }
+                }
+            }
+
+            if (closeParen < 0)
+            {
+                return false;
+            }
+
+            paramsText = source[afterOpenParen..closeParen];
+            int pos = closeParen + 1;
+            while (pos < source.Length && char.IsWhiteSpace(source[pos]))
+            {
+                pos++;
+            }
+
+            if (pos + 1 < source.Length && source[pos] == '-' && source[pos + 1] == '>')
+            {
+                int retStart = pos + 2;
+                int bodyStart = source.IndexOfAny(['{', ';'], retStart);
+                retText = (bodyStart >= 0 ? source[retStart..bodyStart] : source[retStart..]).Trim();
+            }
+
+            return true;
+        }
+
+        private static readonly Regex WgslWorkgroupAttrRegex = new(
+            @"@workgroup_size\s*\(\s*(?<x>\d+)u?(?:\s*,\s*(?<y>\d+)u?)?(?:\s*,\s*(?<z>\d+)u?)?\s*\)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex WgslLocationOrBuiltinParamRegex = new(
+            @"(?:@location\s*\(\s*(?<loc>\d+)\s*\)|@builtin\s*\(\s*(?<bi>[A-Za-z_][A-Za-z0-9_]*)\s*\))\s*(?:@interpolate\s*\([^)]*\)\s*)*(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?<type>[^,)]+)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex WgslReturnAttrRegex = new(
+            @"(?:@location\s*\(\s*(?<loc>\d+)\s*\)|@builtin\s*\(\s*(?<bi>[A-Za-z_][A-Za-z0-9_]*)\s*\))\s*(?<type>.+)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static string StripCComments(string source)
+        {
+            var sb = new StringBuilder(source.Length);
+            int i = 0;
+            while (i < source.Length)
+            {
+                char ch = source[i];
+                if (ch == '/' && i + 1 < source.Length && source[i + 1] == '/')
+                {
+                    while (i < source.Length && source[i] != '\n')
+                    {
+                        i++;
+                    }
+                    continue;
+                }
+                if (ch == '/' && i + 1 < source.Length && source[i + 1] == '*')
+                {
+                    i += 2;
+                    int depth = 1;
+                    while (i < source.Length && depth > 0)
+                    {
+                        if (source[i] == '/' && i + 1 < source.Length && source[i + 1] == '*')
+                        {
+                            depth++;
+                            i += 2;
+                        }
+                        else if (source[i] == '*' && i + 1 < source.Length && source[i + 1] == '/')
+                        {
+                            depth--;
+                            i += 2;
+                        }
+                        else
+                        {
+                            if (source[i] == '\n') sb.Append('\n');
+                            i++;
+                        }
+                    }
+                    continue;
+                }
+                sb.Append(ch);
+                i++;
+            }
+            return sb.ToString();
+        }
+
+        private static void ParseGlslLayoutAttrs(string attrs, out int binding, out int set, out int location, out uint lx, out uint ly, out uint lz, out bool hasLocalSize)
+        {
+            binding = -1;
+            set = 0;
+            location = -1;
+            lx = ly = lz = 0;
+            hasLocalSize = false;
+            if (string.IsNullOrWhiteSpace(attrs))
+            {
+                return;
+            }
+            foreach (Match m in GlslIntAttrRegex.Matches(attrs))
+            {
+                if (!int.TryParse(m.Groups["val"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int val))
+                {
+                    continue;
+                }
+                switch (m.Groups["key"].Value)
+                {
+                    case "binding": binding = val; break;
+                    case "set": set = val; break;
+                    case "location": location = val; break;
+                    case "local_size_x": lx = (uint)val; hasLocalSize = true; break;
+                    case "local_size_y": ly = (uint)val; hasLocalSize = true; break;
+                    case "local_size_z": lz = (uint)val; hasLocalSize = true; break;
+                }
+            }
+        }
+
+        private static ShaderPreviewTextureDimension MapGlslTextureDimension(string typeName, out bool isMultiSampled)
+        {
+            isMultiSampled = typeName.Contains("2DMS", StringComparison.Ordinal);
+            if (typeName.Contains("CubeArray", StringComparison.Ordinal)) return ShaderPreviewTextureDimension.TextureCubeArray;
+            if (typeName.Contains("Cube", StringComparison.Ordinal)) return ShaderPreviewTextureDimension.Cube;
+            if (typeName.Contains("2DArray", StringComparison.Ordinal) || typeName.Contains("2DMSArray", StringComparison.Ordinal)) return ShaderPreviewTextureDimension.Texture2DArray;
+            if (typeName.Contains("3D", StringComparison.Ordinal)) return ShaderPreviewTextureDimension.Texture3D;
+            return ShaderPreviewTextureDimension.Texture2D;
+        }
+
+        private static bool TryParseGlslScalarOrMatrix(
+            string typeName,
+            string name,
+            int arraySize,
+            bool isRowMajor,
+            ref int cursorOffset,
+            out ShaderPreviewParameter param)
+        {
+            int elemType = 0; // float
+            if (typeName.StartsWith("u", StringComparison.Ordinal)) elemType = 5;
+            else if (typeName.StartsWith("i", StringComparison.Ordinal) || typeName == "int") elemType = 1;
+            else if (typeName.StartsWith("b", StringComparison.Ordinal) || typeName == "bool") elemType = 2;
+
+            bool isMatrix = typeName.Contains("mat", StringComparison.Ordinal);
+            int rows = 1;
+            int cols = 1;
+            if (isMatrix)
+            {
+                int matPos = typeName.IndexOf("mat", StringComparison.Ordinal) + 3;
+                string dims = typeName[matPos..];
+                int xIdx = dims.IndexOf('x');
+                if (xIdx > 0 && xIdx + 1 < dims.Length)
+                {
+                    cols = dims[0] - '0';
+                    rows = dims[xIdx + 1] - '0';
+                }
+                else if (dims.Length == 1 && char.IsDigit(dims[0]))
+                {
+                    rows = cols = dims[0] - '0';
+                }
+            }
+            else
+            {
+                int vecPos = typeName.IndexOf("vec", StringComparison.Ordinal);
+                if (vecPos >= 0 && vecPos + 3 < typeName.Length && char.IsDigit(typeName[vecPos + 3]))
+                {
+                    cols = typeName[vecPos + 3] - '0';
+                }
+            }
+
+            bool isDouble = typeName.StartsWith("double", StringComparison.Ordinal)
+                || typeName.StartsWith("dvec", StringComparison.Ordinal)
+                || typeName.StartsWith("dmat", StringComparison.Ordinal);
+            int scalarBytes = isDouble ? 8 : 4;
+            int align;
+            int stride;
+            int totalBytes;
+            if (isMatrix)
+            {
+                int vecLen = isRowMajor ? cols : rows;
+                int vecCount = isRowMajor ? rows : cols;
+                int rawMajorBytes = Math.Max(1, vecLen) * scalarBytes;
+                int majorStride = Math.Max(16, (rawMajorBytes + 15) & ~15);
+                align = majorStride;
+                cursorOffset = (cursorOffset + align - 1) & ~(align - 1);
+                stride = Math.Max(1, vecCount) * majorStride;
+                totalBytes = stride * arraySize;
+            }
+            else
+            {
+                int vecWidth = Math.Max(1, cols) * scalarBytes;
+                int baseAlign = cols >= 3 ? 4 * scalarBytes : (cols == 2 ? 2 * scalarBytes : scalarBytes);
+                align = arraySize > 1 ? Math.Max(16, baseAlign) : baseAlign;
+                cursorOffset = (cursorOffset + align - 1) & ~(align - 1);
+                stride = arraySize > 1 ? Math.Max(16, (vecWidth + 15) & ~15) : vecWidth;
+                totalBytes = stride * arraySize;
+            }
+            param = new ShaderPreviewParameter(name, elemType, rows, cols, isMatrix, arraySize, cursorOffset)
+            {
+                IsRowMajor = isRowMajor,
+                ElementStrideBytes = stride
+            };
+            cursorOffset += totalBytes;
+            return true;
+        }
+
+        private static ReflectedShaderSource ReflectGlslSource(string rawSource)
+        {
+            string source = StripCComments(rawSource);
+            var buffers = new List<ShaderPreviewBuffer>();
+            var textures = new List<ShaderPreviewTextureBinding>();
+            var structured = new List<ShaderPreviewStructuredBufferBinding>();
+            var uavs = new List<ShaderPreviewUavBinding>();
+            var inputs = new List<ShaderStageIoVariable>();
+            var outputs = new List<ShaderStageIoVariable>();
+            uint[] workgroupSize = [];
+
+            foreach (Match lm in GlslLayoutAttrRegex.Matches(source))
+            {
+                ParseGlslLayoutAttrs(lm.Groups["attrs"].Value, out _, out _, out _, out uint lx, out uint ly, out uint lz, out bool hasLocal);
+                if (hasLocal && workgroupSize.Length == 0)
+                {
+                    workgroupSize = [lx == 0 ? 1u : lx, ly == 0 ? 1u : ly, lz == 0 ? 1u : lz];
+                }
+            }
+
+            var uniformBlockMatches = GlslUniformBlockRegex.Matches(source);
+            var usedBufferSlots = new HashSet<int>();
+            foreach (Match m in uniformBlockMatches)
+            {
+                ParseGlslLayoutAttrs(m.Groups["attrs"].Value, out int explicitBinding, out _, out _, out _, out _, out _, out _);
+                if (explicitBinding >= 0)
+                {
+                    usedBufferSlots.Add(explicitBinding);
+                }
+            }
+
+            int nextBufferSlot = 0;
+            foreach (Match m in uniformBlockMatches)
+            {
+                string attrs = m.Groups["attrs"].Value;
+                ParseGlslLayoutAttrs(attrs, out int binding, out int set, out _, out _, out _, out _, out _);
+                bool defaultRowMajor = attrs.Contains("row_major", StringComparison.Ordinal);
+                string blockName = m.Groups["name"].Value;
+                string body = m.Groups["body"].Value;
+                int cursor = 0;
+                var members = new List<ShaderPreviewParameter>();
+                foreach (Match mm in GlslBlockMemberRegex.Matches(body))
+                {
+                    string pack = mm.Groups["pack"].Value;
+                    bool isRowMajor = pack.Length > 0 ? pack == "row_major" : defaultRowMajor;
+                    int arr = 1;
+                    if (mm.Groups["arr"].Success)
+                    {
+                        if (!int.TryParse(mm.Groups["arr"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedArr))
+                        {
+                            continue;
+                        }
+                        arr = Math.Max(1, parsedArr);
+                    }
+                    TryParseGlslScalarOrMatrix(mm.Groups["type"].Value, mm.Groups["name"].Value, arr, isRowMajor, ref cursor, out var prm);
+                    members.Add(prm);
+                }
+                int slot;
+                if (binding >= 0)
+                {
+                    slot = binding;
+                }
+                else
+                {
+                    while (!usedBufferSlots.Add(nextBufferSlot))
+                    {
+                        nextBufferSlot++;
+                    }
+                    slot = nextBufferSlot++;
+                }
+                int size = (cursor + 15) & ~15;
+                buffers.Add(new ShaderPreviewBuffer(blockName, slot, size, members.ToArray())
+                {
+                    DescriptorSet = set
+                });
+            }
+
+            foreach (Match m in GlslStorageBlockRegex.Matches(source))
+            {
+                ParseGlslLayoutAttrs(m.Groups["attrs"].Value, out int binding, out int set, out _, out _, out _, out _, out _);
+                bool isReadOnly = m.Groups["mods"].Value.Contains("readonly", StringComparison.Ordinal);
+                string name = m.Groups["name"].Value;
+                if (isReadOnly)
+                {
+                    structured.Add(new ShaderPreviewStructuredBufferBinding(name, Math.Max(0, binding)) { DescriptorSet = set });
+                }
+                else
+                {
+                    uavs.Add(new ShaderPreviewUavBinding(name, Math.Max(0, binding)) { DescriptorSet = set });
+                }
+            }
+
+            var imageMatches = GlslImageDeclRegex.Matches(source);
+            var usedImageSlots = new HashSet<(int Set, int Slot)>();
+            foreach (Match m in imageMatches)
+            {
+                ParseGlslLayoutAttrs(m.Groups["attrs"].Value, out int binding, out int set, out _, out _, out _, out _, out _);
+                if (binding >= 0)
+                {
+                    usedImageSlots.Add((set, binding));
+                }
+            }
+
+            int nextImageSlot = 0;
+            foreach (Match m in imageMatches)
+            {
+                ParseGlslLayoutAttrs(m.Groups["attrs"].Value, out int binding, out int set, out _, out _, out _, out _, out _);
+                int slot;
+                if (binding >= 0)
+                {
+                    slot = binding;
+                }
+                else
+                {
+                    while (!usedImageSlots.Add((set, nextImageSlot)))
+                    {
+                        nextImageSlot++;
+                    }
+                    slot = nextImageSlot++;
+                }
+                uavs.Add(new ShaderPreviewUavBinding(m.Groups["name"].Value, slot) { DescriptorSet = set });
+            }
+
+            var samplerMatches = GlslSamplerDeclRegex.Matches(source);
+            var usedTexSlots = new HashSet<(int Set, int Slot)>();
+            foreach (Match m in samplerMatches)
+            {
+                ParseGlslLayoutAttrs(m.Groups["attrs"].Value, out int binding, out int set, out _, out _, out _, out _, out _);
+                if (binding >= 0)
+                {
+                    usedTexSlots.Add((set, binding));
+                }
+            }
+
+            int nextTexSlot = 0;
+            var seenTextures = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Match m in samplerMatches)
+            {
+                string name = m.Groups["name"].Value;
+                if (!seenTextures.Add(name))
+                {
+                    continue;
+                }
+                ParseGlslLayoutAttrs(m.Groups["attrs"].Value, out int binding, out int set, out _, out _, out _, out _, out _);
+                int slot;
+                if (binding >= 0)
+                {
+                    slot = binding;
+                }
+                else
+                {
+                    while (!usedTexSlots.Add((set, nextTexSlot)))
+                    {
+                        nextTexSlot++;
+                    }
+                    slot = nextTexSlot++;
+                }
+                var dim = MapGlslTextureDimension(m.Groups["type"].Value, out bool isMs);
+                textures.Add(new ShaderPreviewTextureBinding(name, slot, slot, dim)
+                {
+                    IsMultiSampled = isMs,
+                    DescriptorSet = set
+                });
+            }
+
+            int globalsCursor = 0;
+            var globalParams = new List<ShaderPreviewParameter>();
+            foreach (Match m in GlslBareUniformRegex.Matches(source))
+            {
+                string typeName = m.Groups["type"].Value;
+                string name = m.Groups["name"].Value;
+                int arr = 1;
+                if (m.Groups["arr"].Success)
+                {
+                    if (!int.TryParse(m.Groups["arr"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedArr))
+                    {
+                        continue;
+                    }
+                    arr = Math.Max(1, parsedArr);
+                }
+                TryParseGlslScalarOrMatrix(typeName, name, arr, isRowMajor: false, ref globalsCursor, out var prm);
+                globalParams.Add(prm);
+            }
+            if (globalParams.Count > 0)
+            {
+                buffers.Add(new ShaderPreviewBuffer("$Globals", -1, (globalsCursor + 15) & ~15, globalParams.ToArray()));
+            }
+
+            foreach (Match m in GlslStageIoRegex.Matches(source))
+            {
+                string dir = m.Groups["dir"].Value;
+                string type = m.Groups["type"].Value;
+                string name = m.Groups["name"].Value;
+                if (type is "uniform" or "buffer" or "struct" or "shared")
+                {
+                    continue;
+                }
+                ParseGlslLayoutAttrs(m.Groups["attrs"].Value, out _, out _, out int loc, out _, out _, out _, out _);
+                var io = new ShaderStageIoVariable(name, type, loc);
+                if (dir == "in")
+                {
+                    inputs.Add(io);
+                }
+                else
+                {
+                    outputs.Add(io);
+                }
+            }
+
+            return new ReflectedShaderSource(
+                buffers.ToArray(),
+                textures.ToArray(),
+                structured.ToArray(),
+                [],
+                uavs.ToArray(),
+                inputs.ToArray(),
+                outputs.ToArray(),
+                workgroupSize);
+        }
+
+        private static ReflectedWgslSource ReflectWgslSource(string rawSource)
+        {
+            string source = StripCComments(rawSource);
+            var buffers = new List<ShaderPreviewBuffer>();
+            var textures = new List<ShaderPreviewTextureBinding>();
+            var structured = new List<ShaderPreviewStructuredBufferBinding>();
+            var samplers = new List<ShaderPreviewSamplerBinding>();
+            var uavs = new List<ShaderPreviewUavBinding>();
+            var defaultWorkgroupSize = Array.Empty<uint>();
+            var entryPoints = new List<ReflectedWgslEntryPoint>();
+
+            foreach (Match m in WgslVarRegex.Matches(source))
+            {
+                string attrs = m.Groups["attrs"].Value;
+                var groupMatch = WgslGroupAttrRegex.Match(attrs);
+                var bindingMatch = WgslBindingAttrRegex.Match(attrs);
+                if (!groupMatch.Success || !bindingMatch.Success)
+                {
+                    continue;
+                }
+
+                if (!int.TryParse(groupMatch.Groups["val"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int group)
+                    || !int.TryParse(bindingMatch.Groups["val"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int binding))
+                {
+                    continue;
+                }
+                string addrSpace = m.Groups["addr"].Value.Trim();
+                string name = m.Groups["name"].Value.Trim();
+                string typeDecl = m.Groups["type"].Value.Trim();
+
+                if (addrSpace.StartsWith("uniform", StringComparison.Ordinal))
+                {
+                    buffers.Add(new ShaderPreviewBuffer(name, binding, 0, []) { DescriptorSet = group });
+                }
+                else if (addrSpace.StartsWith("storage", StringComparison.Ordinal))
+                {
+                    if (addrSpace.Contains("read_write", StringComparison.Ordinal))
+                    {
+                        uavs.Add(new ShaderPreviewUavBinding(name, binding) { DescriptorSet = group });
+                    }
+                    else
+                    {
+                        structured.Add(new ShaderPreviewStructuredBufferBinding(name, binding) { DescriptorSet = group });
+                    }
+                }
+                else if (typeDecl.StartsWith("texture_storage_", StringComparison.Ordinal))
+                {
+                    uavs.Add(new ShaderPreviewUavBinding(name, binding) { DescriptorSet = group });
+                }
+                else if (typeDecl.StartsWith("texture_", StringComparison.Ordinal))
+                {
+                    bool isMs = typeDecl.Contains("multisampled", StringComparison.Ordinal);
+                    var dim = typeDecl.Contains("cube_array", StringComparison.Ordinal) ? ShaderPreviewTextureDimension.TextureCubeArray
+                        : typeDecl.Contains("cube", StringComparison.Ordinal) ? ShaderPreviewTextureDimension.Cube
+                        : typeDecl.Contains("2d_array", StringComparison.Ordinal) ? ShaderPreviewTextureDimension.Texture2DArray
+                        : typeDecl.Contains("3d", StringComparison.Ordinal) ? ShaderPreviewTextureDimension.Texture3D
+                        : ShaderPreviewTextureDimension.Texture2D;
+                    textures.Add(new ShaderPreviewTextureBinding(name, binding, -1, dim)
+                    {
+                        IsMultiSampled = isMs,
+                        DescriptorSet = group
+                    });
+                }
+                else if (typeDecl.StartsWith("sampler", StringComparison.Ordinal))
+                {
+                    bool isCompare = typeDecl.Contains("comparison", StringComparison.Ordinal);
+                    samplers.Add(new ShaderPreviewSamplerBinding(binding, Filter: 1, Wrap: 1) { Comparison = isCompare });
+                }
+            }
+
+            foreach (Match m in WgslEntryAttrBlockRegex.Matches(source))
+            {
+                string attrs = m.Groups["attrs"].Value;
+                ShaderStageKind? stage = null;
+                if (attrs.Contains("@compute", StringComparison.Ordinal)) stage = ShaderStageKind.Compute;
+                else if (attrs.Contains("@vertex", StringComparison.Ordinal)) stage = ShaderStageKind.Vertex;
+                else if (attrs.Contains("@fragment", StringComparison.Ordinal)) stage = ShaderStageKind.Fragment;
+                if (!stage.HasValue)
+                {
+                    continue;
+                }
+
+                uint[] wgSize = [];
+                var wgMatch = WgslWorkgroupAttrRegex.Match(attrs);
+                if (wgMatch.Success && uint.TryParse(wgMatch.Groups["x"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint x))
+                {
+                    uint y = 1u;
+                    uint z = 1u;
+                    if ((!wgMatch.Groups["y"].Success || uint.TryParse(wgMatch.Groups["y"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out y))
+                        && (!wgMatch.Groups["z"].Success || uint.TryParse(wgMatch.Groups["z"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out z)))
+                    {
+                        wgSize = [x, y, z];
+                        if (defaultWorkgroupSize.Length == 0)
+                        {
+                            defaultWorkgroupSize = wgSize;
+                        }
+                    }
+                }
+
+                if (!TryReadWgslEntrySignature(source, m.Index + m.Length, out string paramsText, out string retText))
+                {
+                    continue;
+                }
+
+                var epInputs = new List<ShaderStageIoVariable>();
+                foreach (Match pm in WgslLocationOrBuiltinParamRegex.Matches(paramsText))
+                {
+                    int loc = -1;
+                    if (pm.Groups["loc"].Success && !int.TryParse(pm.Groups["loc"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out loc))
+                    {
+                        loc = -1;
+                    }
+                    string bi = pm.Groups["bi"].Value;
+                    epInputs.Add(new ShaderStageIoVariable(pm.Groups["name"].Value.Trim(), pm.Groups["type"].Value.Trim(), loc, bi));
+                }
+
+                var epOutputs = new List<ShaderStageIoVariable>();
+                if (retText.Length > 0)
+                {
+                    var rm = WgslReturnAttrRegex.Match(retText);
+                    if (rm.Success)
+                    {
+                        int loc = -1;
+                        if (rm.Groups["loc"].Success && !int.TryParse(rm.Groups["loc"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out loc))
+                        {
+                            loc = -1;
+                        }
+                        string bi = rm.Groups["bi"].Value;
+                        epOutputs.Add(new ShaderStageIoVariable("return", rm.Groups["type"].Value.Trim(), loc, bi));
+                    }
+                    else
+                    {
+                        epOutputs.Add(new ShaderStageIoVariable("return", retText));
+                    }
+                }
+
+                entryPoints.Add(new ReflectedWgslEntryPoint(stage.Value, m.Groups["name"].Value, wgSize, epInputs.ToArray(), epOutputs.ToArray()));
+            }
+
+            return new ReflectedWgslSource(
+                buffers.ToArray(),
+                textures.ToArray(),
+                structured.ToArray(),
+                samplers.ToArray(),
+                uavs.ToArray(),
+                [],
+                [],
+                defaultWorkgroupSize,
+                entryPoints);
         }
 
         public static ExtractedShaderStageIr? ExtractMetalStage(
@@ -1183,7 +1968,10 @@ namespace AssetStudio
             string[] Keywords,
             SerializedProgramParameters? CommonParameters,
             SerializedSubProgram? LegacySubProgram,
-            int LegacyVariantIndex = -1);
+            int LegacyVariantIndex = -1,
+            long ShaderRequirements = 0,
+            string[]? LocalKeywords = null,
+            string[]? GlobalKeywords = null);
 
         internal sealed class StageCandidateIndex
         {
@@ -1323,7 +2111,8 @@ namespace AssetStudio
 
                     bool combinedProgramPlatform = targetPlatform is ShaderCompilerPlatform.Vulkan
                         or ShaderCompilerPlatform.GLES3Plus or ShaderCompilerPlatform.GLES20
-                        or ShaderCompilerPlatform.OpenGLCore or ShaderCompilerPlatform.GL;
+                        or ShaderCompilerPlatform.OpenGLCore or ShaderCompilerPlatform.GL
+                        or ShaderCompilerPlatform.WebGPU;
 
                     if (combinedProgramPlatform && vsCandidates.Count > 0 && fsCandidates.Count == 0)
                     {
@@ -1490,7 +2279,9 @@ namespace AssetStudio
                         uint? paramIdx = paramTier != null && i < paramTier.Length ? paramTier[i] : null;
                         list.Add(new StageCandidate(
                             sub.m_BlobIndex, paramIdx, sub.m_GpuProgramType, tier, keywords,
-                            program.m_CommonParameters, null));
+                            program.m_CommonParameters, null,
+                            LegacyVariantIndex: -1,
+                            ShaderRequirements: sub.m_ShaderRequirements));
                     }
                 }
             }
@@ -1518,9 +2309,18 @@ namespace AssetStudio
                             keywords[k] = ResolveKw(kwIndices[k]);
                         }
                     }
+                    string[]? localKws = sub.m_LocalKeywordIndices is { Length: > 0 }
+                        ? sub.m_LocalKeywordIndices.Select(ResolveKw).ToArray()
+                        : null;
+                    string[]? globalKws = sub.m_GlobalKeywordIndices is { Length: > 0 }
+                        ? sub.m_GlobalKeywordIndices.Select(ResolveKw).ToArray()
+                        : null;
                     list.Add(new StageCandidate(
                         sub.m_BlobIndex, null, sub.m_GpuProgramType, sub.m_ShaderHardwareTier, keywords,
-                        program.m_CommonParameters, sub, legacyVariantIndex++));
+                        program.m_CommonParameters, sub, legacyVariantIndex++,
+                        ShaderRequirements: sub.m_ShaderRequirements,
+                        LocalKeywords: localKws,
+                        GlobalKeywords: globalKws));
                 }
             }
 
@@ -1684,6 +2484,9 @@ namespace AssetStudio
                         extracted.Add(metalStage);
                     }
                     break;
+                case ShaderCompilerPlatform.WebGPU:
+                    extracted.AddRange(ExtractWgslStages(subProgram.m_ProgramCode, candidate.Keywords, candidate.HardwareTier, expectedStage));
+                    break;
             }
 
             if (extracted.Count == 0)
@@ -1696,6 +2499,12 @@ namespace AssetStudio
                 var stage = extracted[i];
                 if (stage.Stage == ShaderStageKind.Vertex && vertexChannels != null)
                     stage = stage with { VertexChannels = vertexChannels };
+                if (candidate.ShaderRequirements != 0 && stage.ShaderRequirements == 0)
+                    stage = stage with { ShaderRequirements = candidate.ShaderRequirements };
+                if (candidate.LocalKeywords is { Length: > 0 } && stage.LocalKeywords.Length == 0)
+                    stage = stage with { LocalKeywords = candidate.LocalKeywords };
+                if (candidate.GlobalKeywords is { Length: > 0 } && stage.GlobalKeywords.Length == 0)
+                    stage = stage with { GlobalKeywords = candidate.GlobalKeywords };
                 extracted[i] = AttachReflectionBindings(stage, candidate, passNames, embedded, decodeVulkanBindings, strict);
             }
 
@@ -1876,12 +2685,12 @@ namespace AssetStudio
 
             return stage with
             {
-                Buffers = buffers.ToArray(),
-                Textures = textures,
-                StructuredBuffers = structured,
-                InlineSamplers = samplers.Distinct().ToArray(),
-                Uavs = uavs,
-                SpecializationConstants = specConstants
+                Buffers = buffers.Count > 0 ? buffers.ToArray() : stage.Buffers,
+                Textures = textures.Length > 0 ? textures : stage.Textures,
+                StructuredBuffers = structured.Length > 0 ? structured : stage.StructuredBuffers,
+                InlineSamplers = samplers.Count > 0 ? samplers.Distinct().ToArray() : stage.InlineSamplers,
+                Uavs = uavs.Length > 0 ? uavs : stage.Uavs,
+                SpecializationConstants = specConstants.Length > 0 ? specConstants : stage.SpecializationConstants
             };
         }
 
