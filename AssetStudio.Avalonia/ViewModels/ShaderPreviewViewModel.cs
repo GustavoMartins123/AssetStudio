@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -154,6 +155,10 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
     internal ShaderPreviewBackendKind? BackendKind => _backendKind;
     internal string? BackendName => _backendName;
     internal MaterialPbrSurface? HdrpLitSurface => _scene?.HdrpLitPreview?.Payload.Surface;
+    internal ShaderExecutionMode? ExecutionMode => _scene?.ExecutionMode;
+    internal ShaderPreviewFallbackKind? FallbackKind => _scene?.FallbackKind;
+    internal string? FallbackReason => _scene?.FallbackReason;
+    internal IReadOnlyList<ShaderVariantDiagnosticReport>? VariantDiagnostics => _scene?.VariantDiagnostics;
     internal SharedPreviewDevicePool? DevicePool => _devicePool;
     internal ShaderPreviewSceneCache SceneCache => _sceneCache ?? ShaderPreviewSceneCache.Shared;
 

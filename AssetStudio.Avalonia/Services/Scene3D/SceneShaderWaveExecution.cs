@@ -245,6 +245,10 @@ internal sealed class SceneShaderWaveExecution(
 
                 if (prepared == null)
                 {
+                    logWarning(
+                        $"mat:{work.MaterialKey}",
+                        "prepared-null",
+                        $"Real shader preparation returned no executable scene for material '{work.Item.MaterialName}' (shader '{work.Item.ShaderName}').");
                     acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
                     return;
                 }

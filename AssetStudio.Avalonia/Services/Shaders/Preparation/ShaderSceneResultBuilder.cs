@@ -12,6 +12,13 @@ internal static class ShaderSceneResultBuilder
     internal static ShaderPreviewScene Build(ShaderPreparationContext ctx)
     {
         var structuredBuffers = ctx.PipelineProvider.CreateStructuredBuffers(ctx.Lights, ShaderPreviewService.RenderSize);
+        var fallbackNotes = ctx.Diagnostics.ToFallbackNotesArray();
+        var variantDiagnostics = ctx.Diagnostics.ToVariantDiagnosticsArray();
+        var fallbackKind = fallbackNotes.Length > 0
+            ? ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback
+            : ShaderPreviewFallbackKind.NativeCompiled;
+        var executionMode = ctx.ExecutionMode ?? ResolveExecutionMode(ctx, fallbackKind, variantDiagnostics);
+        string? fallbackReason = fallbackNotes.Length > 0 ? string.Join("; ", fallbackNotes) : null;
 
         return new ShaderPreviewScene(
             ctx.Reader.Name,
@@ -51,11 +58,55 @@ internal static class ShaderSceneResultBuilder
             HdrpDistortionDraw = ctx.HdrpDistortionDraw,
             ShadowCasterDraw = ctx.ShadowCasterDraw,
             ForwardAddDraw = ctx.ForwardAddDraw,
-            FallbackKind = ctx.Diagnostics.HasFallbackNotes
-                ? ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback
-                : ShaderPreviewFallbackKind.NativeCompiled,
-            FallbackNotes = ctx.Diagnostics.ToFallbackNotesArray(),
-            PreparationDiagnostics = ctx.Diagnostics.ToDiagnosticsArray()
+            FallbackKind = fallbackKind,
+            ExecutionMode = executionMode,
+            FallbackReason = fallbackReason,
+            FallbackNotes = fallbackNotes,
+            PreparationDiagnostics = ctx.Diagnostics.ToDiagnosticsArray(),
+            VariantDiagnostics = variantDiagnostics,
+            IntValues = ctx.IntValues.Count > 0 ? ctx.IntValues : null
         };
+    }
+
+    private static ShaderExecutionMode ResolveExecutionMode(
+        ShaderPreparationContext ctx,
+        ShaderPreviewFallbackKind fallbackKind,
+        ShaderVariantDiagnosticReport[] variantDiagnostics)
+    {
+        var resolved = ShaderExecutionMode.OriginalNative;
+        for (int i = 0; i < variantDiagnostics.Length; i++)
+        {
+            var mode = variantDiagnostics[i].ExecutionMode;
+            if (mode == ShaderExecutionMode.UnsupportedFallback)
+            {
+                return ShaderExecutionMode.UnsupportedFallback;
+            }
+            if (mode == ShaderExecutionMode.ApproximateInterpretation)
+            {
+                resolved = ShaderExecutionMode.ApproximateInterpretation;
+            }
+            else if ((mode == ShaderExecutionMode.CompatibleTranslation || variantDiagnostics[i].Incompatibilities.Count > 0)
+                && resolved == ShaderExecutionMode.OriginalNative)
+            {
+                resolved = ShaderExecutionMode.CompatibleTranslation;
+            }
+        }
+
+        if (resolved != ShaderExecutionMode.OriginalNative)
+        {
+            return resolved;
+        }
+
+        if (fallbackKind == ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback)
+        {
+            return ShaderExecutionMode.CompatibleTranslation;
+        }
+        if (ctx.Reader.Platform is ShaderCompilerPlatform.Vulkan or ShaderCompilerPlatform.D3D12
+            or ShaderCompilerPlatform.OpenGLCore or ShaderCompilerPlatform.GLES3Plus
+            or ShaderCompilerPlatform.Metal or ShaderCompilerPlatform.WebGPU)
+        {
+            return ShaderExecutionMode.CompatibleTranslation;
+        }
+        return ShaderExecutionMode.OriginalNative;
     }
 }

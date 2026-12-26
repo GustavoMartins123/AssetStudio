@@ -618,7 +618,9 @@ internal sealed class Scene3DComputeDispatchCoordinator
         public ComputeCounterInitialMode DeferredCounterMode;
         public uint DeferredInitialCounter;
         public Scene3DGraphBufferHandle DeferredIndirectArgsHandle;
+        public int DeferredIndirectArgsSlot;
         public int DeferredIndirectByteOffset;
+        public bool DeferredUavBufferHasCounter;
         public int CbStart;
         public int CbCount;
         public int TexStart;
@@ -820,6 +822,15 @@ internal sealed class Scene3DComputeDispatchCoordinator
 
         bool bytecodeEmpty = kernel.Stage?.Bytecode == null || kernel.Stage.Bytecode.Length == 0;
         bool bytecodeCompatible = !bytecodeEmpty && IsIrFormatSupportedByBackend(kernel.IrFormat, device.BackendKind, bindings.HasCustomBytecodeTranslator);
+        bool openGlNativeComputeUnavailable = bytecodeCompatible
+            && !bindings.HasCustomBytecodeTranslator
+            && device is OpenGl.OpenGlPreviewDevice glDevice
+            && !glDevice.UsesNativeGlCompute
+            && kernel.IrFormat is ShaderIrFormat.GlslCore or ShaderIrFormat.GlslEs;
+        if (openGlNativeComputeUnavailable)
+        {
+            bytecodeCompatible = false;
+        }
         if (!bytecodeCompatible)
         {
             AddDiag(
@@ -829,7 +840,9 @@ internal sealed class Scene3DComputeDispatchCoordinator
                 -1,
                 bytecodeEmpty
                     ? $"Compute kernel '{kernel.ShaderName}/{kernel.Name}' contains empty bytecode."
-                    : $"Compute kernel '{kernel.ShaderName}/{kernel.Name}' IR format '{kernel.IrFormat}' is unsupported on backend '{device.BackendKind}'.");
+                    : openGlNativeComputeUnavailable
+                        ? $"Compute kernel '{kernel.ShaderName}/{kernel.Name}' IR format '{kernel.IrFormat}' requires OpenGL 4.3+ native compute shader support, which is unavailable on '{device.BackendName}'."
+                        : $"Compute kernel '{kernel.ShaderName}/{kernel.Name}' IR format '{kernel.IrFormat}' is unsupported on backend '{device.BackendKind}'.");
         }
 
         bool requiresAsyncFallback = requestAsyncCompute && !device.Capabilities.SupportsAsyncCompute;
@@ -1123,8 +1136,12 @@ internal sealed class Scene3DComputeDispatchCoordinator
         Scene3DGraphBufferHandle visibilityOutput,
         uint instanceCount,
         uint threadsX = 64u,
-        bool allowPassCulling = false)
+        bool allowPassCulling = false,
+        int indirectArgsUavSlot = 0,
+        int visibilityUavSlot = 1)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(indirectArgsUavSlot);
+        ArgumentOutOfRangeException.ThrowIfNegative(visibilityUavSlot);
         uint groupsX = (uint)((instanceCount + Math.Max(1u, threadsX) - 1u) / Math.Max(1u, threadsX));
         var item = AcquireWorkItem(WorkItemKind.DirectDispatch);
         item.Pipeline = pipeline;
@@ -1134,8 +1151,9 @@ internal sealed class Scene3DComputeDispatchCoordinator
         item.EnableAsyncCompute = false;
         item.UnbindUavsAfterDispatch = true;
         item.DeferredIndirectArgsHandle = indirectArgsOutput;
+        item.DeferredIndirectArgsSlot = indirectArgsUavSlot;
         item.DeferredUavBufferHandle = visibilityOutput;
-        item.DeferredUavBufferSlot = 1;
+        item.DeferredUavBufferSlot = visibilityUavSlot;
 
         if (cullCb.IsValid)
         {
@@ -1150,8 +1168,8 @@ internal sealed class Scene3DComputeDispatchCoordinator
             Scene3DGraphResourceAccess.FromBuffer(instancesBuffer, Scene3DRenderGraphAccess.Read, bindingSlot: 0),
             Scene3DGraphResourceAccess.FromBuffer(batchesBuffer, Scene3DRenderGraphAccess.Read, bindingSlot: 1),
             Scene3DGraphResourceAccess.FromTexture(hiZTexture, Scene3DRenderGraphAccess.Read, mipLevel: -1, bindingSlot: 2),
-            Scene3DGraphResourceAccess.FromBuffer(indirectArgsOutput, Scene3DRenderGraphAccess.Write, bindingSlot: 0),
-            Scene3DGraphResourceAccess.FromBuffer(visibilityOutput, Scene3DRenderGraphAccess.Write, bindingSlot: 1)
+            Scene3DGraphResourceAccess.FromBuffer(indirectArgsOutput, Scene3DRenderGraphAccess.Write, bindingSlot: indirectArgsUavSlot),
+            Scene3DGraphResourceAccess.FromBuffer(visibilityOutput, Scene3DRenderGraphAccess.Write, bindingSlot: visibilityUavSlot)
         ];
 
         return _graph.AddComputePass(passName, accesses, s_executeWorkItemDelegate, item, enableAsyncCompute: false, allowPassCulling: allowPassCulling);
@@ -1308,6 +1326,7 @@ internal sealed class Scene3DComputeDispatchCoordinator
         simItem.UnbindUavsAfterDispatch = true;
         simItem.DeferredUavBufferHandle = particleAppendOrCounterBuffer;
         simItem.DeferredUavBufferSlot = 0;
+        simItem.DeferredUavBufferHasCounter = true;
         simItem.DeferredCounterMode = counterInitialMode;
         simItem.DeferredInitialCounter = initialCounterValue;
 
@@ -1346,6 +1365,7 @@ internal sealed class Scene3DComputeDispatchCoordinator
             indirectItem.DeferredIndirectByteOffset = 0;
             indirectItem.DeferredUavBufferHandle = particleAppendOrCounterBuffer;
             indirectItem.DeferredUavBufferSlot = 0;
+            indirectItem.DeferredUavBufferHasCounter = true;
             indirectItem.DeferredCounterMode = ComputeCounterInitialMode.Preserve;
 
             if (simCb.IsValid)
@@ -1518,6 +1538,11 @@ internal sealed class Scene3DComputeDispatchCoordinator
             return;
         }
 
+        if (_hasPendingAsyncCompute && PassHasCrossQueueWait(ctx))
+        {
+            EnsureAsyncComputeSynchronized();
+        }
+
         // Ensure the indirect arguments buffer is not bound as UAV before indirect command read.
         _hazardTracker.UnbindIndirectBufferFromUav(_device, argsHandle);
 
@@ -1553,6 +1578,11 @@ internal sealed class Scene3DComputeDispatchCoordinator
                 -1,
                 $"Invalid destination indirect args buffer or offset ({dstOffset}) for CopyStructureCount."));
             return;
+        }
+
+        if (_hasPendingAsyncCompute && PassHasCrossQueueWait(ctx))
+        {
+            EnsureAsyncComputeSynchronized();
         }
 
         // Unbind destination indirect args buffer from UAV before copying counter into it.
@@ -1699,8 +1729,21 @@ internal sealed class Scene3DComputeDispatchCoordinator
             var indHandle = ctx.GetIndirectBuffer(item.DeferredIndirectArgsHandle);
             if (indHandle.IsValid)
             {
-                var uav = ComputeUavBinding.FromIndirectBuffer(0, indHandle);
-                _hazardTracker.BindUav(_device, in uav);
+                int indirectSlot = ResolveIndirectArgsUavSlot(item);
+                if (indirectSlot >= 0)
+                {
+                    var uav = ComputeUavBinding.FromIndirectBuffer(indirectSlot, indHandle);
+                    _hazardTracker.BindUav(_device, in uav);
+                }
+                else
+                {
+                    _frameDiagnostics.Add(new ComputeDispatchDiagnostic(
+                        ComputeDispatchDiagnosticCode.MissingComputeOutputTarget,
+                        ComputeDispatchDiagnosticSeverity.Error,
+                        "IndirectArgs",
+                        -1,
+                        "Deferred indirect arguments UAV binding is missing an explicit slot."));
+                }
             }
         }
 
@@ -1718,7 +1761,7 @@ internal sealed class Scene3DComputeDispatchCoordinator
                 var compHandle = ctx.GetComputeBuffer(item.DeferredUavBufferHandle);
                 if (compHandle.IsValid)
                 {
-                    var uav = item.DeferredCounterMode == ComputeCounterInitialMode.Reset
+                    var uav = (item.DeferredUavBufferHasCounter || item.DeferredCounterMode == ComputeCounterInitialMode.Reset)
                         ? ComputeUavBinding.FromCounterBuffer(
                             item.DeferredUavBufferSlot, compHandle, item.DeferredCounterMode, item.DeferredInitialCounter)
                         : ComputeUavBinding.FromComputeBuffer(item.DeferredUavBufferSlot, compHandle);
@@ -1726,6 +1769,25 @@ internal sealed class Scene3DComputeDispatchCoordinator
                 }
             }
         }
+    }
+
+    private int ResolveIndirectArgsUavSlot(ScheduledWorkItem item)
+    {
+        if (item.DeferredIndirectArgsSlot >= 0)
+        {
+            return item.DeferredIndirectArgsSlot;
+        }
+
+        int uavEnd = item.UavStart + item.UavCount;
+        for (int i = item.UavStart; i < uavEnd; i++)
+        {
+            if (_uavPool[i].Kind == ComputeUavKind.IndirectBuffer)
+            {
+                return _uavPool[i].Slot;
+            }
+        }
+
+        return -1;
     }
 
     private static bool PassHasCrossQueueWait(RenderGraphExecutionContext ctx)
@@ -1770,9 +1832,11 @@ internal sealed class Scene3DComputeDispatchCoordinator
         item.DeferredUavTextureMip = -1;
         item.DeferredUavBufferHandle = Scene3DGraphBufferHandle.Invalid;
         item.DeferredUavBufferSlot = 0;
+        item.DeferredUavBufferHasCounter = false;
         item.DeferredCounterMode = ComputeCounterInitialMode.Preserve;
         item.DeferredInitialCounter = 0u;
         item.DeferredIndirectArgsHandle = Scene3DGraphBufferHandle.Invalid;
+        item.DeferredIndirectArgsSlot = -1;
         item.DeferredIndirectByteOffset = 0;
         item.CbStart = _cbPool.Count;
         item.CbCount = 0;

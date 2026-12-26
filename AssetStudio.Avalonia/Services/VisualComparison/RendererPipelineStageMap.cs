@@ -34,7 +34,11 @@ public sealed record RendererPipelineTraceReport(
     string RenderPipeline,
     int RealShaderDrawCount,
     int FallbackPbrDrawCount,
-    IReadOnlyList<RendererPipelineStageRecord> Stages);
+    IReadOnlyList<RendererPipelineStageRecord> Stages,
+    ShaderExecutionMode ExecutionMode = ShaderExecutionMode.OriginalNative,
+    int OriginalNativeDrawCount = 0,
+    int CompatibleTranslationDrawCount = 0,
+    IReadOnlyList<ShaderVariantIncompatibility>? Incompatibilities = null);
 
 public static class RendererPipelineTracer
 {
@@ -59,7 +63,11 @@ public static class RendererPipelineTracer
         bool hasActiveTerrain = false,
         bool hasActiveWorldSpaceUi = false,
         bool hasActivePostProcessing = false,
-        string? tonemappingMode = null)
+        string? tonemappingMode = null,
+        ShaderExecutionMode? executionMode = null,
+        int originalNativeDrawCount = 0,
+        int compatibleTranslationDrawCount = 0,
+        IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities = null)
     {
         string resolvedPipeline = ResolvePipelineLabel(renderPipeline, sceneLighting);
         bool isHdrp = resolvedPipeline.Contains("HDRP", StringComparison.OrdinalIgnoreCase);
@@ -81,13 +89,20 @@ public static class RendererPipelineTracer
                     ? "URP PostFX Tonemapping"
                     : "ACES Filmic Resolve";
 
+        var resolvedExecutionMode = executionMode ?? (
+            fallbackPbrDrawCount > 0 && realShaderDrawCount == 0
+                ? ShaderExecutionMode.ApproximateInterpretation
+                : compatibleTranslationDrawCount > 0 || (realShaderDrawCount > 0 && backendKind != ShaderPreviewBackendKind.Direct3D11 && originalNativeDrawCount == 0)
+                    ? ShaderExecutionMode.CompatibleTranslation
+                    : ShaderExecutionMode.OriginalNative);
+
         var stages = new RendererPipelineStageRecord[]
         {
             BuildCoordinateConversionStage(),
             BuildTransformationStage(unifiedMode, isLinear),
             BuildColorConversionStage(resolvedPipeline, isLinear, isHdrp, isUrp),
             BuildMaterialInterpretationStage(realShaderDrawCount, fallbackPbrDrawCount, hasActiveTerrain),
-            BuildShaderResolutionStage(backendKind, resolvedPipeline, realShaderDrawCount, fallbackPbrDrawCount),
+            BuildShaderResolutionStage(backendKind, resolvedPipeline, realShaderDrawCount, fallbackPbrDrawCount, resolvedExecutionMode, originalNativeDrawCount, compatibleTranslationDrawCount, incompatibilities),
             BuildLightingStage(resolvedPipeline, hasSceneLights, sceneLighting, isHdrp),
             BuildShadowsStage(resolvedPipeline, enableShadows, isHdrp, shadowCascades, sceneLighting),
             BuildReflectionsStage(resolvedPipeline, enableSkybox, hasSkyMaterial, hasActiveReflections, hasPlanarReflections, isHdrp),
@@ -102,7 +117,11 @@ public static class RendererPipelineTracer
             RenderPipeline: resolvedPipeline,
             RealShaderDrawCount: realShaderDrawCount,
             FallbackPbrDrawCount: fallbackPbrDrawCount,
-            Stages: stages);
+            Stages: stages,
+            ExecutionMode: resolvedExecutionMode,
+            OriginalNativeDrawCount: originalNativeDrawCount,
+            CompatibleTranslationDrawCount: compatibleTranslationDrawCount,
+            Incompatibilities: incompatibilities);
     }
 
     internal static RendererPipelineTraceReport CaptureSceneTrace(
@@ -122,7 +141,11 @@ public static class RendererPipelineTracer
         bool hasActiveTerrain = false,
         bool hasActiveWorldSpaceUi = false,
         bool hasActivePostProcessing = false,
-        string? tonemappingMode = null) =>
+        string? tonemappingMode = null,
+        ShaderExecutionMode? executionMode = null,
+        int originalNativeDrawCount = 0,
+        int compatibleTranslationDrawCount = 0,
+        IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities = null) =>
         CaptureSceneTrace(
             backendKind: backendKind,
             deviceName: deviceName,
@@ -144,7 +167,11 @@ public static class RendererPipelineTracer
             hasActiveTerrain: hasActiveTerrain,
             hasActiveWorldSpaceUi: hasActiveWorldSpaceUi,
             hasActivePostProcessing: hasActivePostProcessing,
-            tonemappingMode: tonemappingMode);
+            tonemappingMode: tonemappingMode,
+            executionMode: executionMode,
+            originalNativeDrawCount: originalNativeDrawCount,
+            compatibleTranslationDrawCount: compatibleTranslationDrawCount,
+            incompatibilities: incompatibilities);
 
     private static string ResolvePipelineLabel(string? explicitPipeline, Scene3DEffectiveLighting? sceneLighting)
     {
@@ -251,24 +278,44 @@ public static class RendererPipelineTracer
         ShaderPreviewBackendKind backendKind,
         string pipeline,
         int realShaderDrawCount,
-        int fallbackPbrDrawCount)
+        int fallbackPbrDrawCount,
+        ShaderExecutionMode executionMode,
+        int originalNativeDrawCount,
+        int compatibleTranslationDrawCount,
+        IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities)
     {
         var divergences = new List<string>();
-        if (backendKind != ShaderPreviewBackendKind.Direct3D11)
+        if (compatibleTranslationDrawCount > 0 || (backendKind != ShaderPreviewBackendKind.Direct3D11 && realShaderDrawCount > 0 && originalNativeDrawCount == 0))
         {
-            divergences.Add($"Shaders compiled for Direct3D11/DXBC are translated or executed via {backendKind}.");
+            divergences.Add($"Shaders executed via compatible IR translation on {backendKind} (native={originalNativeDrawCount}, translated={compatibleTranslationDrawCount}).");
         }
         if (fallbackPbrDrawCount > 0 && realShaderDrawCount == 0)
         {
             divergences.Add("No original shader pass was active; all visible surfaces used synthesized PBR shaders.");
         }
+        if (incompatibilities is { Count: > 0 })
+        {
+            for (int i = 0; i < incompatibilities.Count; i++)
+            {
+                var inc = incompatibilities[i];
+                divergences.Add($"[{inc.Kind}] {inc.ResourceName}: {inc.Detail}");
+            }
+        }
+
+        string modeLabel = executionMode switch
+        {
+            ShaderExecutionMode.OriginalNative => $"{pipeline} original native IR on {backendKind}",
+            ShaderExecutionMode.CompatibleTranslation => $"{pipeline} compatible translation on {backendKind} (native={originalNativeDrawCount}, translated={compatibleTranslationDrawCount})",
+            ShaderExecutionMode.ApproximateInterpretation => $"{pipeline} approximate PBR interpretation on {backendKind}",
+            _ => $"{pipeline} unsupported fallback on {backendKind}"
+        };
 
         return new RendererPipelineStageRecord(
             Stage: RendererPipelineStageKind.ShaderResolution,
             PrimaryComponents: "RenderPipelineRegistry, RenderPipelineKeywordMatcher, VariantPairMatcher",
-            ActiveMode: $"{pipeline} keyword matching on {backendKind}",
+            ActiveMode: modeLabel,
             InputsSummary: "Serialized shader SubShaders, pass LightModes, material keywords, and property blocks.",
-            OutputsSummary: "Selected native graphics pipelines or fallback PBR pipeline variants.",
+            OutputsSummary: "Selected native graphics pipelines, translated pipelines, or fallback PBR pipeline variants.",
             KnownDivergences: divergences);
     }
 

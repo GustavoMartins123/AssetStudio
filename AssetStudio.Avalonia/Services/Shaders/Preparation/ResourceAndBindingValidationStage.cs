@@ -307,8 +307,8 @@ internal static class ResourceAndBindingValidationStage
         if ((!depthIndependent && ((draw.Geometry ?? ctx.Geometry) != ShaderPreviewGeometry.ScreenQuad || pass.State.ZWrite)) ||
             pass.State.AlphaToMask ||
             target.Size <= 0 || target.Size > maxSize || target.Height <= 0 || target.Height > maxSize ||
-            target.MipLevels != 1 || target.ArraySize is <= 0 or > 2048 ||
-            (target.ArraySize > 1 && (!depthIndependent || target.Height != target.Size)))
+            target.MipLevels != 1 || target.ArraySize <= 0 ||
+            (target.ArraySize > 1 && !depthIndependent))
         {
             throw new NotSupportedException($"Unsupported state for render target '{target.Name}'.");
         }
@@ -402,7 +402,14 @@ internal static class ResourceAndBindingValidationStage
                         catch (Exception fontEx) when (fontEx is InvalidDataException or NotSupportedException or IOException)
                         {
                             texture = ShaderDefaultTextureResolver.CreateSolidTexture([255, 255, 255, 255], 1);
-                            ctx.Diagnostics.RecordFallbackNote($"Dynamic font atlas '{atlas.m_Name}' has no baked pixels; bound neutral fallback texture");
+                            string fontDetail = $"Dynamic font atlas '{atlas.m_Name}' has no baked pixels ({fontEx.GetType().Name}: {fontEx.Message}); bound neutral fallback texture";
+                            ctx.Diagnostics.RecordFallbackNote(fontDetail);
+                            ctx.Diagnostics.RecordDiagnostic("DynamicFontAtlasFallback", "ResourceAndBindingValidation", fontDetail, ShaderPreparationDiagnosticSeverity.Warning);
+                            ctx.Diagnostics.RecordIncompatibility(new ShaderVariantIncompatibility(
+                                ShaderResourceIncompatibilityKind.MissingTextureBinding,
+                                name,
+                                Stage: "Pixel",
+                                Detail: fontDetail));
                         }
                     }
                     else
@@ -419,8 +426,15 @@ internal static class ResourceAndBindingValidationStage
                     && ex is NotSupportedException or InvalidDataException
                     && (pipelineProvider.AllowSoftUniformFallbacks || !ShaderDefaultTextureResolver.IsPrimaryColorTexture(name)))
                 {
+                    string decodeDetail = $"Texture slot '{name}' could not be decoded ({ex.GetType().Name}: {ex.Message}); bound fallback default";
                     Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
-                    ctx.Diagnostics.RecordFallbackNote($"Texture slot '{name}' could not be decoded; bound fallback default");
+                    ctx.Diagnostics.RecordFallbackNote(decodeDetail);
+                    ctx.Diagnostics.RecordDiagnostic("TextureDecodeFallback", "ResourceAndBindingValidation", decodeDetail, ShaderPreparationDiagnosticSeverity.Warning);
+                    ctx.Diagnostics.RecordIncompatibility(new ShaderVariantIncompatibility(
+                        ShaderResourceIncompatibilityKind.MissingTextureBinding,
+                        name,
+                        Stage: "Pixel",
+                        Detail: decodeDetail));
                 }
             }
         }

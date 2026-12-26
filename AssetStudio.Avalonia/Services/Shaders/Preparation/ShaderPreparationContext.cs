@@ -91,8 +91,9 @@ internal sealed class ShaderPreparationContext
     internal bool LinearColorSpace { get; set; }
     internal bool IsLwrp { get; set; }
 
-    // Stage 3: Properties & geometry
+    // Properties & geometry
     internal Dictionary<string, NumericsVector4> Values { get; set; } = null!;
+    internal Dictionary<string, int> IntValues { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, UnityTexEnv> TextureSlots { get; set; } = null!;
     internal Func<LegacyShaderPreviewPass, bool>? EffectivePassPredicate { get; set; }
     internal ShaderPreviewGeometry Geometry { get; set; }
@@ -143,8 +144,8 @@ internal sealed class ShaderPreparationContext
     internal bool IsHdrpDistortionOnly { get; set; }
     internal ShaderPreviewDraw? HdrpDistortionDraw { get; set; }
 
-    // Stage 17-20: Animation & diagnostics
     internal bool IsAnimated { get; set; }
+    internal ShaderExecutionMode? ExecutionMode { get; set; }
     internal ShaderPreparationDiagnostics Diagnostics { get; } = new();
 
     internal T Resolve<T>(SerializedFile source, PPtr<T> reference) where T : AssetStudio.Object =>

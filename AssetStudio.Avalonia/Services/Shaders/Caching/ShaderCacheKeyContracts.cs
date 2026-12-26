@@ -86,7 +86,9 @@ internal readonly record struct ShaderCacheCapabilityFingerprint(
     ShaderContentDigest TextureLimitsDigest,
     bool EnableDynamicDescriptorIndexing,
     bool EnableTypedBuffers,
-    bool AllowNonRasterStages)
+    bool AllowNonRasterStages,
+    bool SupportsShaderOutputViewportIndex = false,
+    uint MaxBoundDescriptorSets = 0u)
 {
     internal static ShaderCacheCapabilityFingerprint Empty => default;
 
@@ -112,6 +114,8 @@ internal readonly record struct ShaderCacheCapabilityFingerprint(
         builder.AppendBool(EnableDynamicDescriptorIndexing);
         builder.AppendBool(EnableTypedBuffers);
         builder.AppendBool(AllowNonRasterStages);
+        builder.AppendBool(SupportsShaderOutputViewportIndex);
+        builder.AppendUInt32(MaxBoundDescriptorSets);
         return builder.Finish();
     }
 

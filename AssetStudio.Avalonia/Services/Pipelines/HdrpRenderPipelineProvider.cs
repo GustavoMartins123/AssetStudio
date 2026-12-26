@@ -375,8 +375,15 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
     internal static LegacyShaderPreviewPass PreparePass(ShaderPreviewReader reader, ShaderPreviewSubShader sub,
         ShaderPreviewPassDefinition pass, IReadOnlySet<string> materialKeywords, IReadOnlyDictionary<string, NumericsVector4> values,
         Func<LegacyShaderPreviewPass, bool>? compatible, Scene3DHdrpFrameSettings? frame = null,
-        Scene3DShaderPrepareOptions? sceneOptions = null, int renderQueue = 2000)
+        Scene3DShaderPrepareOptions? sceneOptions = null, int renderQueue = 2000) =>
+        PreparePass(reader, sub, pass, materialKeywords, values, compatible, frame, sceneOptions, renderQueue, out _);
+
+    internal static LegacyShaderPreviewPass PreparePass(ShaderPreviewReader reader, ShaderPreviewSubShader sub,
+        ShaderPreviewPassDefinition pass, IReadOnlySet<string> materialKeywords, IReadOnlyDictionary<string, NumericsVector4> values,
+        Func<LegacyShaderPreviewPass, bool>? compatible, Scene3DHdrpFrameSettings? frame,
+        Scene3DShaderPrepareOptions? sceneOptions, int renderQueue, out ShaderVariantDiagnosticReport? fallbackReport)
     {
+        fallbackReport = null;
         var declared = reader.GetDeclaredKeywords(pass);
         var active = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
         bool isForward = pass.LightMode.Equals("Forward", StringComparison.OrdinalIgnoreCase);
@@ -543,13 +550,16 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         // Strict HDRP-frame-settings-preserving fallback for stripped player builds and custom/Shader Graph color passes
         // (e.g., builds where non-LOD_FADE_CROSSFADE variants were stripped, or an optional custom toggle was uncompiled).
         // Decal projector/mesh, depth prepass (WRITE_DECAL_BUFFER), distortion passes, and unrequested lightmap variants remain strictly exact.
+        var fallbackIncompatibilities = new List<ShaderVariantIncompatibility>();
+        var fallbackNotes = new List<string>();
         if (!isDecalPass && !isDepthOnly && !isDistortionVectors
-            && TryPrepareStrictHdrpFallback(reader, sub, pass, active, declared, frame, sceneOptions, isDepthOnly, isDecalPass, isDistortionVectors, values, compatible, out var fallbackPrepared))
+            && TryPrepareStrictHdrpFallback(reader, sub, pass, active, declared, frame, sceneOptions, isDepthOnly, isDecalPass, isDistortionVectors, values, compatible, out var fallbackPrepared, out fallbackReport, fallbackIncompatibilities, fallbackNotes))
         {
             return fallbackPrepared!;
         }
 
-        throw firstError ?? new NotSupportedException($"HDRP pass '{pass.DisplayName}' has no matching D3D11 variant.");
+        string detail = fallbackNotes.Count > 0 ? $" ({string.Join("; ", fallbackNotes)})" : string.Empty;
+        throw firstError ?? new NotSupportedException($"HDRP pass '{pass.DisplayName}' has no matching D3D11 variant.{detail}");
     }
 
     private static bool IsStrictHdrpControlledKeyword(string kw) =>
@@ -568,12 +578,24 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         bool isDistortionVectors,
         IReadOnlyDictionary<string, NumericsVector4> values,
         Func<LegacyShaderPreviewPass, bool>? compatible,
-        out LegacyShaderPreviewPass? result)
+        out LegacyShaderPreviewPass? result,
+        out ShaderVariantDiagnosticReport? diagnosticReport,
+        List<ShaderVariantIncompatibility>? incompatibilities = null,
+        List<string>? notes = null)
     {
         result = null;
+        diagnosticReport = null;
         var index = PassVariantIndex.GetOrCreate(reader, pass);
         if (index.VertexVariants.Length == 0 || index.PixelVariants.Length == 0)
+        {
+            incompatibilities?.Add(new ShaderVariantIncompatibility(
+                ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                pass.DisplayName,
+                Stage: index.VertexVariants.Length == 0 ? "Vertex" : "Pixel",
+                Detail: $"HDRP pass '{pass.DisplayName}' has no compiled {(index.VertexVariants.Length == 0 ? "vertex" : "pixel")} variants."));
+            notes?.Add($"No compiled vertex/pixel variants in pass '{pass.DisplayName}'");
             return false;
+        }
 
         int kwCount = index.Keywords.Length;
         string? requiredDecal = null;
@@ -777,11 +799,84 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         for (int i = 0; i < candidates.Count; i++)
         {
             var chosen = index.MaterializeUnion(candidates[i].Pi, candidates[i].Vi);
-            if (TryPrepareExact(reader, sub, pass, chosen, values, compatible, out var prepared, out _))
+            if (TryPrepareExact(reader, sub, pass, chosen, values, compatible, out var prepared, out var candidateError))
             {
                 result = prepared;
+                var dropped = new List<string>();
+                foreach (string kw in active)
+                {
+                    if (!chosen.Contains(kw))
+                    {
+                        dropped.Add(kw);
+                    }
+                }
+                dropped.Sort(StringComparer.Ordinal);
+                string reason = dropped.Count > 0
+                    ? $"HDRP pass '{pass.DisplayName}' selected strict fallback variant dropping keywords [{string.Join(", ", dropped)}]"
+                    : $"HDRP pass '{pass.DisplayName}' selected strict fallback variant";
+                notes?.Add(reason);
+                incompatibilities?.Add(new ShaderVariantIncompatibility(
+                    ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                    pass.DisplayName,
+                    Stage: "Graphics",
+                    Detail: reason));
+
+                int subIndex = -1;
+                for (int s = 0; s < reader.SubShaders.Count; s++)
+                {
+                    if (ReferenceEquals(reader.SubShaders[s], sub))
+                    {
+                        subIndex = s;
+                        break;
+                    }
+                }
+                long reqs = 0L;
+                var locals = new HashSet<string>(StringComparer.Ordinal);
+                var globals = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var st in prepared!.Stages)
+                {
+                    reqs |= st.ShaderRequirements;
+                    for (int l = 0; l < st.LocalKeywords.Length; l++) locals.Add(st.LocalKeywords[l]);
+                    for (int g = 0; g < st.GlobalKeywords.Length; g++) globals.Add(st.GlobalKeywords[g]);
+                }
+                diagnosticReport = new ShaderVariantDiagnosticReport(
+                    ShaderName: reader.Name,
+                    SubShaderIndex: subIndex,
+                    PassName: pass.Name,
+                    LightMode: pass.LightMode,
+                    ExecutionMode: ShaderExecutionMode.CompatibleTranslation,
+                    SourceIrFormat: reader.Platform == ShaderCompilerPlatform.Vulkan ? "SPIR-V" : "DXBC",
+                    TargetBackend: AssetStudio.Avalonia.Services.Shaders.Preparation.CompatibilityAndFallbackStage.ResolveTargetBackendLabel(reader.Platform),
+                    MatchedKeywords: prepared.Keywords,
+                    LocalKeywords: locals.Count == 0 ? Array.Empty<string>() : locals.OrderBy(static k => k, StringComparer.Ordinal).ToArray(),
+                    GlobalKeywords: globals.Count == 0 ? Array.Empty<string>() : globals.OrderBy(static k => k, StringComparer.Ordinal).ToArray(),
+                    DroppedKeywords: dropped,
+                    ShaderRequirements: reqs,
+                    Platform: reader.Platform.ToString(),
+                    Incompatibilities: incompatibilities != null ? new List<ShaderVariantIncompatibility>(incompatibilities) : Array.Empty<ShaderVariantIncompatibility>(),
+                    Notes: notes != null ? new List<string>(notes) : [reason]);
                 return true;
             }
+            if (candidateError != null)
+            {
+                string kwText = chosen.Count > 0 ? string.Join(", ", chosen) : "<none>";
+                incompatibilities?.Add(new ShaderVariantIncompatibility(
+                    ShaderResourceIncompatibilityKind.RenderStateIncompatible,
+                    pass.DisplayName,
+                    Stage: "Graphics",
+                    Detail: $"Candidate [{kwText}] failed: {candidateError.Message}"));
+                notes?.Add($"Candidate [{kwText}] failed: {candidateError.Message}");
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            incompatibilities?.Add(new ShaderVariantIncompatibility(
+                ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                pass.DisplayName,
+                Stage: "Graphics",
+                Detail: $"No HDRP variant satisfied frame-settings constraints (decals={requiredDecal ?? "any"}, transparent={wantTransparent}, alphaTest={wantAlphaTest})."));
+            notes?.Add($"No HDRP variant matched constraints for pass '{pass.DisplayName}'");
         }
 
         return false;
@@ -849,14 +944,25 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         IReadOnlySet<string> materialKeywords,
         IReadOnlyDictionary<string, NumericsVector4> values,
         Func<LegacyShaderPreviewPass, bool>? compatible,
-        Scene3DHdrpFrameSettings? frame = null)
+        Scene3DHdrpFrameSettings? frame = null) =>
+        PrepareDecalProjectorPass(reader, sub, pass, materialKeywords, values, compatible, frame, out _);
+
+    internal static LegacyShaderPreviewPass PrepareDecalProjectorPass(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader sub,
+        ShaderPreviewPassDefinition pass,
+        IReadOnlySet<string> materialKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        Func<LegacyShaderPreviewPass, bool>? compatible,
+        Scene3DHdrpFrameSettings? frame,
+        out ShaderVariantDiagnosticReport? fallbackReport)
     {
         var active = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
         active.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
         active.ExceptWith(RenderPipelineKeywordMatcher.LightmapKeywords);
         active.ExceptWith(HdrpInstancingStripKeywords);
 
-        return PreparePass(reader, sub, pass, active, values, compatible, frame);
+        return PreparePass(reader, sub, pass, active, values, compatible, frame, sceneOptions: null, renderQueue: 2000, out fallbackReport);
     }
 
     internal static LegacyShaderPreviewPass PrepareDecalProjectorEmissivePass(

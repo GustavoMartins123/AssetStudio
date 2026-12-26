@@ -99,11 +99,37 @@ internal static class VariantSelectionStage
                 LegacyShaderPreviewPass pass;
                 if (ctx.HdrpColorPass != null)
                 {
+                    ShaderVariantDiagnosticReport? hdrpFallbackReport = null;
                     pass = ShaderPassFilter.WithReaderLock(owner, () => ctx.HdrpDecalProjector
                         ? HdrpRenderPipelineProvider.PrepareDecalProjectorPass(
-                            owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings)
+                            owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings, out hdrpFallbackReport)
                         : HdrpRenderPipelineProvider.PreparePass(
-                            owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings, sceneOptions, ctx.RenderQueue));
+                            owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings, sceneOptions, ctx.RenderQueue, out hdrpFallbackReport));
+                    if (hdrpFallbackReport != null)
+                    {
+                        ctx.Diagnostics.RecordVariantReport(hdrpFallbackReport);
+                        string hdrpNote = hdrpFallbackReport.Notes.Count > 0
+                            ? string.Join("; ", hdrpFallbackReport.Notes)
+                            : $"HDRP pass '{definition.DisplayName}' used strict fallback variant";
+                        ctx.Diagnostics.RecordFallbackNote(hdrpNote);
+                        ctx.Diagnostics.RecordDiagnostic(
+                            "HdrpStrictFallback",
+                            "VariantSelection",
+                            hdrpNote,
+                            ShaderPreparationDiagnosticSeverity.Warning,
+                            definition.DisplayName);
+                        foreach (var inc in hdrpFallbackReport.Incompatibilities)
+                        {
+                            ctx.Diagnostics.RecordIncompatibility(inc);
+                        }
+                    }
+                    else
+                    {
+                        ctx.Diagnostics.RecordVariantReport(CompatibilityAndFallbackStage.BuildVariantDiagnosticReport(
+                            owner, ownerSub, definition, pass, ShaderExecutionMode.OriginalNative,
+                            CompatibilityAndFallbackStage.ResolveTargetBackendLabel(owner.Platform),
+                            basePassKeywords, Array.Empty<ShaderVariantIncompatibility>(), Array.Empty<string>()));
+                    }
                 }
                 else if (ctx.UrpDecalPass != null)
                 {
@@ -111,15 +137,18 @@ internal static class VariantSelectionStage
                         UrpRenderPipelineProvider.BuildDecalProjectorPassKeywords(owner, definition, basePassKeywords, sceneOptions?.UrpSettings));
                     pass = ShaderPassFilter.WithReaderLock(owner, () =>
                         VariantPairMatcher.PrepareUniversalPassBestMatch(owner, ownerSub, definition, decalKw, values, decalAllowed, effectivePassPredicate));
+                    RecordUrpMatchDiagnostics(ctx, owner, ownerSub, definition, pass, decalKw);
                 }
                 else
                 {
+                    var attemptIncompatibilities = new List<ShaderVariantIncompatibility>();
                     pass = PrepareColorPassWithFallback(
                         owner, ownerSub, definition, pipelineProvider, basePassKeywords, values,
                         ctx.ForceLinearSkybox ? null : sceneOptions,
                         ctx.ForceLinearSkybox ? null : effectivePassPredicate,
                         out bool usedFallbackVariant,
-                        out string? degradationReason);
+                        out string? degradationReason,
+                        attemptIncompatibilities);
                     if (usedFallbackVariant)
                     {
                         string note = string.IsNullOrWhiteSpace(degradationReason)
@@ -132,6 +161,25 @@ internal static class VariantSelectionStage
                             note,
                             ShaderPreparationDiagnosticSeverity.Warning,
                             definition.DisplayName);
+                        for (int i = 0; i < attemptIncompatibilities.Count; i++)
+                        {
+                            ctx.Diagnostics.RecordIncompatibility(attemptIncompatibilities[i]);
+                        }
+                        ctx.Diagnostics.RecordVariantReport(CompatibilityAndFallbackStage.BuildVariantDiagnosticReport(
+                            owner, ownerSub, definition, pass, ShaderExecutionMode.CompatibleTranslation,
+                            CompatibilityAndFallbackStage.ResolveTargetBackendLabel(owner.Platform),
+                            basePassKeywords, attemptIncompatibilities, [note]));
+                    }
+                    else if (pipelineProvider.Kind == RenderPipelineKind.Urp)
+                    {
+                        RecordUrpMatchDiagnostics(ctx, owner, ownerSub, definition, pass, basePassKeywords);
+                    }
+                    else
+                    {
+                        ctx.Diagnostics.RecordVariantReport(CompatibilityAndFallbackStage.BuildVariantDiagnosticReport(
+                            owner, ownerSub, definition, pass, ShaderExecutionMode.OriginalNative,
+                            CompatibilityAndFallbackStage.ResolveTargetBackendLabel(owner.Platform),
+                            basePassKeywords, attemptIncompatibilities, Array.Empty<string>()));
                     }
                 }
 
@@ -175,17 +223,34 @@ internal static class VariantSelectionStage
             }
             catch (Exception error) when (error is NotSupportedException or InvalidDataException)
             {
+                string passErr = $"{owner.Name} · {definition.DisplayName}. {error.Message}";
+                var incomp = new ShaderVariantIncompatibility(
+                    ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                    definition.DisplayName,
+                    Stage: "Graphics",
+                    Detail: error.Message);
+                ctx.Diagnostics.RecordIncompatibility(incomp);
+                ctx.Diagnostics.RecordDiagnostic(
+                    "ColorPassFailed",
+                    "VariantSelection",
+                    passErr,
+                    ShaderPreparationDiagnosticSeverity.Warning,
+                    definition.DisplayName);
+                ctx.Diagnostics.RecordVariantReport(CompatibilityAndFallbackStage.BuildVariantDiagnosticReport(
+                    owner, ownerSub, definition, compiledPass: null, ShaderExecutionMode.UnsupportedFallback,
+                    CompatibilityAndFallbackStage.ResolveTargetBackendLabel(owner.Platform),
+                    ctx.EnabledKeywords, [incomp], [passErr]));
                 if (!ctx.IsBuiltInPipeline)
                 {
                     srpPassErrors ??= [];
-                    srpPassErrors.Add($"{owner.Name} · {definition.DisplayName}. {error.Message}");
+                    srpPassErrors.Add(passErr);
                     if (ShaderPassFilter.IsPrimaryUniversalForwardMode(definition.LightMode))
                     {
                         primaryUniversalForwardFailed = true;
                     }
                     continue;
                 }
-                throw new NotSupportedException($"{owner.Name} · {definition.DisplayName}. {error.Message}", error);
+                throw new NotSupportedException(passErr, error);
             }
         }
 
@@ -213,7 +278,23 @@ internal static class VariantSelectionStage
         Scene3DShaderPrepareOptions? sceneOptions,
         Func<LegacyShaderPreviewPass, bool>? isPassCompatible,
         out bool usedFallbackVariant,
-        out string? degradationReason)
+        out string? degradationReason) =>
+        PrepareColorPassWithFallback(
+            owner, ownerSub, definition, pipelineProvider, basePassKeywords, values, sceneOptions, isPassCompatible,
+            out usedFallbackVariant, out degradationReason, incompatibilities: null);
+
+    internal static LegacyShaderPreviewPass PrepareColorPassWithFallback(
+        ShaderPreviewReader owner,
+        ShaderPreviewSubShader ownerSub,
+        ShaderPreviewPassDefinition definition,
+        IRenderPipelineProvider pipelineProvider,
+        IReadOnlySet<string> basePassKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        Scene3DShaderPrepareOptions? sceneOptions,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible,
+        out bool usedFallbackVariant,
+        out string? degradationReason,
+        List<ShaderVariantIncompatibility>? incompatibilities)
     {
         usedFallbackVariant = false;
         degradationReason = null;
@@ -236,6 +317,7 @@ internal static class VariantSelectionStage
         LegacyShaderPreviewPass? firstCompiled = null;
         string? firstIncompatibilityReason = null;
         Exception? firstError = null;
+        List<string>? attemptReasons = null;
         try
         {
             var prepared = PrepareSingleColorPass(owner, ownerSub, definition, pipelineProvider, primaryKeywords, values, primaryAllowed, isPassCompatible);
@@ -245,10 +327,22 @@ internal static class VariantSelectionStage
             }
             firstCompiled = prepared;
             firstIncompatibilityReason = CompatibilityAndFallbackStage.DescribePassIncompatibility(prepared);
+            (attemptReasons ??= []).Add($"primary: {firstIncompatibilityReason}");
+            incompatibilities?.Add(new ShaderVariantIncompatibility(
+                ShaderResourceIncompatibilityKind.RenderStateIncompatible,
+                definition.DisplayName,
+                Stage: "Graphics",
+                Detail: $"primary variant incompatible: {firstIncompatibilityReason}"));
         }
         catch (Exception ex) when (ex is NotSupportedException or InvalidDataException && !ShaderPreviewReader.IsFatalProgramBlobException(ex))
         {
             firstError = ex;
+            (attemptReasons ??= []).Add($"primary: {ex.Message}");
+            incompatibilities?.Add(new ShaderVariantIncompatibility(
+                ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                definition.DisplayName,
+                Stage: "Graphics",
+                Detail: $"primary variant failed: {ex.Message}"));
         }
 
         // Graceful Scene 3D fallback: if the feature-rich Scene 3D variant failed compilation or scene compatibility,
@@ -263,18 +357,31 @@ internal static class VariantSelectionStage
                 if (isPassCompatible == null || isPassCompatible(minimalPass))
                 {
                     usedFallbackVariant = true;
-                    degradationReason = firstIncompatibilityReason ?? firstError?.Message;
+                    degradationReason = attemptReasons != null ? string.Join("; ", attemptReasons) : (firstIncompatibilityReason ?? firstError?.Message);
                     return minimalPass;
                 }
+                string minimalReason = CompatibilityAndFallbackStage.DescribePassIncompatibility(minimalPass);
+                (attemptReasons ??= []).Add($"minimal: {minimalReason}");
+                incompatibilities?.Add(new ShaderVariantIncompatibility(
+                    ShaderResourceIncompatibilityKind.RenderStateIncompatible,
+                    definition.DisplayName,
+                    Stage: "Graphics",
+                    Detail: $"minimal variant incompatible: {minimalReason}"));
                 if (firstCompiled == null)
                 {
                     firstCompiled = minimalPass;
-                    firstIncompatibilityReason = CompatibilityAndFallbackStage.DescribePassIncompatibility(minimalPass);
+                    firstIncompatibilityReason = minimalReason;
                 }
             }
             catch (Exception ex) when (ex is NotSupportedException or InvalidDataException && !ShaderPreviewReader.IsFatalProgramBlobException(ex))
             {
                 firstError ??= ex;
+                (attemptReasons ??= []).Add($"minimal: {ex.Message}");
+                incompatibilities?.Add(new ShaderVariantIncompatibility(
+                    ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                    definition.DisplayName,
+                    Stage: "Graphics",
+                    Detail: $"minimal variant failed: {ex.Message}"));
             }
         }
 
@@ -287,29 +394,91 @@ internal static class VariantSelectionStage
                 if (isPassCompatible == null || isPassCompatible(basePass))
                 {
                     usedFallbackVariant = true;
-                    degradationReason = firstIncompatibilityReason ?? firstError?.Message;
+                    degradationReason = attemptReasons != null ? string.Join("; ", attemptReasons) : (firstIncompatibilityReason ?? firstError?.Message);
                     return basePass;
                 }
+                string baseReason = CompatibilityAndFallbackStage.DescribePassIncompatibility(basePass);
+                (attemptReasons ??= []).Add($"relaxed-base: {baseReason}");
+                incompatibilities?.Add(new ShaderVariantIncompatibility(
+                    ShaderResourceIncompatibilityKind.RenderStateIncompatible,
+                    definition.DisplayName,
+                    Stage: "Graphics",
+                    Detail: $"relaxed-base variant incompatible: {baseReason}"));
                 if (firstCompiled == null)
                 {
                     firstCompiled = basePass;
-                    firstIncompatibilityReason = CompatibilityAndFallbackStage.DescribePassIncompatibility(basePass);
+                    firstIncompatibilityReason = baseReason;
                 }
             }
             catch (Exception ex) when (ex is NotSupportedException or InvalidDataException && !ShaderPreviewReader.IsFatalProgramBlobException(ex))
             {
                 firstError ??= ex;
+                (attemptReasons ??= []).Add($"relaxed-base: {ex.Message}");
+                incompatibilities?.Add(new ShaderVariantIncompatibility(
+                    ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                    definition.DisplayName,
+                    Stage: "Graphics",
+                    Detail: $"relaxed-base variant failed: {ex.Message}"));
             }
         }
 
         if (firstCompiled != null)
         {
             usedFallbackVariant = true;
-            degradationReason = firstIncompatibilityReason ?? CompatibilityAndFallbackStage.DescribePassIncompatibility(firstCompiled);
+            degradationReason = attemptReasons != null
+                ? string.Join("; ", attemptReasons)
+                : (firstIncompatibilityReason ?? CompatibilityAndFallbackStage.DescribePassIncompatibility(firstCompiled));
+            incompatibilities?.Add(new ShaderVariantIncompatibility(
+                ShaderResourceIncompatibilityKind.RenderStateIncompatible,
+                definition.DisplayName,
+                Stage: "Graphics",
+                Detail: $"Returned incompatible compiled pass after all retries failed: {degradationReason}"));
             return firstCompiled;
         }
 
         throw firstError ?? new NotSupportedException($"Pass '{definition.DisplayName}' has no compatible Direct3D 11 variant.");
+    }
+
+    private static void RecordUrpMatchDiagnostics(
+        ShaderPreparationContext ctx,
+        ShaderPreviewReader owner,
+        ShaderPreviewSubShader ownerSub,
+        ShaderPreviewPassDefinition definition,
+        LegacyShaderPreviewPass pass,
+        IReadOnlySet<string> requestedKeywords)
+    {
+        var declared = ShaderPassFilter.WithReaderLock(owner, () => owner.GetDeclaredKeywords(definition));
+        var matchedSet = new HashSet<string>(pass.Keywords, StringComparer.Ordinal);
+        var droppedDeclared = new List<string>();
+        foreach (string kw in requestedKeywords)
+        {
+            if (declared.Contains(kw) && !matchedSet.Contains(kw))
+            {
+                droppedDeclared.Add(kw);
+            }
+        }
+        var incompatibilities = new List<ShaderVariantIncompatibility>();
+        var notes = new List<string>();
+        var mode = ShaderExecutionMode.OriginalNative;
+        if (droppedDeclared.Count > 0)
+        {
+            droppedDeclared.Sort(StringComparer.Ordinal);
+            string note = $"URP pass '{definition.DisplayName}' used relaxed match dropping declared keywords [{string.Join(", ", droppedDeclared)}]";
+            notes.Add(note);
+            var incomp = new ShaderVariantIncompatibility(
+                ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                definition.DisplayName,
+                Stage: "Graphics",
+                Detail: note);
+            incompatibilities.Add(incomp);
+            ctx.Diagnostics.RecordFallbackNote(note);
+            ctx.Diagnostics.RecordDiagnostic("UrpRelaxedVariantMatch", "VariantSelection", note, ShaderPreparationDiagnosticSeverity.Warning, definition.DisplayName);
+            ctx.Diagnostics.RecordIncompatibility(incomp);
+            mode = ShaderExecutionMode.CompatibleTranslation;
+        }
+        ctx.Diagnostics.RecordVariantReport(CompatibilityAndFallbackStage.BuildVariantDiagnosticReport(
+            owner, ownerSub, definition, pass, mode,
+            CompatibilityAndFallbackStage.ResolveTargetBackendLabel(owner.Platform), requestedKeywords, incompatibilities, notes));
     }
 
     private static LegacyShaderPreviewPass PrepareSingleColorPass(

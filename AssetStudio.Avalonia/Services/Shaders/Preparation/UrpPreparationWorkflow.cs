@@ -54,8 +54,9 @@ internal static class UrpPreparationWorkflow
             ?? throw new NotSupportedException($"'{reader.Name}' has no D3D11 Universal Render Pipeline SubShader.");
 
         var values = new Dictionary<string, NumericsVector4>(reader.Values, StringComparer.Ordinal);
+        var intValues = new Dictionary<string, int>(StringComparer.Ordinal);
         var textureSlots = new Dictionary<string, UnityTexEnv>(StringComparer.Ordinal);
-        PropertyResolutionStage.ApplyMaterialSavedProperties(material, values, textureSlots);
+        PropertyResolutionStage.ApplyMaterialSavedProperties(material, values, textureSlots, intValues);
         if (isLinear)
         {
             PropertyResolutionStage.ConvertMaterialColorsToLinear(shader, values);
@@ -82,6 +83,7 @@ internal static class UrpPreparationWorkflow
         var light = ShaderIdentificationStage.DefaultPreviewLights[0];
         var operations = new List<ShaderPreviewOperation>();
         var errors = new List<string>();
+        var diagnostics = new ShaderPreparationDiagnostics();
         bool primaryUniversalForwardFailed = false;
 
         foreach (var mode in UrpPipelineRules.UniversalColorModes)
@@ -95,13 +97,25 @@ internal static class UrpPreparationWorkflow
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    operations.Add(new ShaderPreviewDraw(
-                        VariantPairMatcher.PrepareUniversalPassBestMatch(reader, subShader, definition, materialKeywords, values),
-                        light));
+                    var preparedPass = VariantPairMatcher.PrepareUniversalPassBestMatch(reader, subShader, definition, materialKeywords, values);
+                    operations.Add(new ShaderPreviewDraw(preparedPass, light));
+                    RecordUrpVariantReport(diagnostics, reader, subShader, definition, preparedPass, materialKeywords);
                 }
                 catch (Exception error) when (error is NotSupportedException or InvalidDataException)
                 {
-                    errors.Add($"{definition.DisplayName}: {error.Message}");
+                    string message = $"{definition.DisplayName}: {error.Message}";
+                    errors.Add(message);
+                    var incomp = new ShaderVariantIncompatibility(
+                        ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                        definition.DisplayName,
+                        Stage: "Graphics",
+                        Detail: error.Message);
+                    diagnostics.RecordIncompatibility(incomp);
+                    diagnostics.RecordDiagnostic("UrpColorPassFailed", "UrpPreparation", message, ShaderPreparationDiagnosticSeverity.Warning, definition.DisplayName);
+                    diagnostics.RecordVariantReport(CompatibilityAndFallbackStage.BuildVariantDiagnosticReport(
+                        reader, subShader, definition, compiledPass: null, ShaderExecutionMode.UnsupportedFallback,
+                        CompatibilityAndFallbackStage.ResolveTargetBackendLabel(reader.Platform),
+                        materialKeywords, [incomp], [message]));
                     if (ShaderPassFilter.IsPrimaryUniversalForwardMode(definition.LightMode))
                     {
                         primaryUniversalForwardFailed = true;
@@ -121,13 +135,25 @@ internal static class UrpPreparationWorkflow
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    operations.Add(new ShaderPreviewDraw(
-                        VariantPairMatcher.PrepareUniversalPassBestMatch(reader, subShader, definition, materialKeywords, values),
-                        light));
+                    var preparedPass = VariantPairMatcher.PrepareUniversalPassBestMatch(reader, subShader, definition, materialKeywords, values);
+                    operations.Add(new ShaderPreviewDraw(preparedPass, light));
+                    RecordUrpVariantReport(diagnostics, reader, subShader, definition, preparedPass, materialKeywords);
                 }
                 catch (Exception error) when (error is NotSupportedException or InvalidDataException)
                 {
-                    errors.Add($"{definition.DisplayName}: {error.Message}");
+                    string message = $"{definition.DisplayName}: {error.Message}";
+                    errors.Add(message);
+                    var incomp = new ShaderVariantIncompatibility(
+                        ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                        definition.DisplayName,
+                        Stage: "Graphics",
+                        Detail: error.Message);
+                    diagnostics.RecordIncompatibility(incomp);
+                    diagnostics.RecordDiagnostic("UrpColorPassFailed", "UrpPreparation", message, ShaderPreparationDiagnosticSeverity.Warning, definition.DisplayName);
+                    diagnostics.RecordVariantReport(CompatibilityAndFallbackStage.BuildVariantDiagnosticReport(
+                        reader, subShader, definition, compiledPass: null, ShaderExecutionMode.UnsupportedFallback,
+                        CompatibilityAndFallbackStage.ResolveTargetBackendLabel(reader.Platform),
+                        materialKeywords, [incomp], [message]));
                 }
             }
         }
@@ -149,7 +175,6 @@ internal static class UrpPreparationWorkflow
 
         var textures = new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal);
         var cameraTextures = new HashSet<string>(StringComparer.Ordinal);
-        var diagnostics = new ShaderPreparationDiagnostics();
 
         foreach (var draw in operations.OfType<ShaderPreviewDraw>())
         {
@@ -200,6 +225,13 @@ internal static class UrpPreparationWorkflow
             ShaderIdentificationStage.DefaultPreviewLights,
             ShaderPreviewService.RenderSize);
 
+        var fallbackNotes = diagnostics.ToFallbackNotesArray();
+        var variantDiagnostics = diagnostics.ToVariantDiagnosticsArray();
+        var fallbackKind = fallbackNotes.Length > 0
+            ? ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback
+            : ShaderPreviewFallbackKind.NativeCompiled;
+        var executionMode = ResolveExecutionMode(reader.Platform, fallbackKind, variantDiagnostics);
+
         return new ShaderPreviewScene(
             reader.Name,
             ShaderPreviewGeometry.Sphere,
@@ -220,11 +252,13 @@ internal static class UrpPreparationWorkflow
             PipelineKind = RenderPipelineKind.Urp,
             StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null,
             RenderQueue = ShaderPassFilter.ResolveRenderQueue(material, subShader),
-            FallbackKind = diagnostics.HasFallbackNotes
-                ? ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback
-                : ShaderPreviewFallbackKind.NativeCompiled,
-            FallbackNotes = diagnostics.ToFallbackNotesArray(),
-            PreparationDiagnostics = diagnostics.ToDiagnosticsArray()
+            FallbackKind = fallbackKind,
+            ExecutionMode = executionMode,
+            FallbackReason = fallbackNotes.Length > 0 ? string.Join("; ", fallbackNotes) : null,
+            FallbackNotes = fallbackNotes,
+            PreparationDiagnostics = diagnostics.ToDiagnosticsArray(),
+            VariantDiagnostics = variantDiagnostics,
+            IntValues = intValues.Count > 0 ? intValues : null
         };
     }
 
@@ -268,6 +302,81 @@ internal static class UrpPreparationWorkflow
         return (PrepareUniversal(shader, material, loadExternalSources, resolveAsset, cancellationToken, sceneCameraTextures, cache, projectLinearColorSpace), null);
     }
 
+    private static void RecordUrpVariantReport(
+        ShaderPreparationDiagnostics diagnostics,
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        ShaderPreviewPassDefinition definition,
+        LegacyShaderPreviewPass preparedPass,
+        HashSet<string> requestedKeywords)
+    {
+        var declared = reader.GetDeclaredKeywords(definition);
+        var matchedSet = new HashSet<string>(preparedPass.Keywords, StringComparer.Ordinal);
+        var droppedDeclared = new List<string>();
+        foreach (string kw in requestedKeywords)
+        {
+            if (declared.Contains(kw) && !matchedSet.Contains(kw))
+            {
+                droppedDeclared.Add(kw);
+            }
+        }
+        var incompatibilities = new List<ShaderVariantIncompatibility>();
+        var notes = new List<string>();
+        var mode = ShaderExecutionMode.OriginalNative;
+        if (droppedDeclared.Count > 0)
+        {
+            droppedDeclared.Sort(StringComparer.Ordinal);
+            string note = $"URP pass '{definition.DisplayName}' dropped declared keywords [{string.Join(", ", droppedDeclared)}]";
+            diagnostics.RecordFallbackNote(note);
+            diagnostics.RecordDiagnostic("UrpRelaxedVariantMatch", "UrpPreparation", note, ShaderPreparationDiagnosticSeverity.Warning, definition.DisplayName);
+            incompatibilities.Add(new ShaderVariantIncompatibility(
+                ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                definition.DisplayName,
+                Stage: "Graphics",
+                Detail: note));
+            notes.Add(note);
+            mode = ShaderExecutionMode.CompatibleTranslation;
+        }
+        diagnostics.RecordVariantReport(CompatibilityAndFallbackStage.BuildVariantDiagnosticReport(
+            reader, subShader, definition, preparedPass, mode,
+            CompatibilityAndFallbackStage.ResolveTargetBackendLabel(reader.Platform), requestedKeywords, incompatibilities, notes));
+    }
+
+    private static ShaderExecutionMode ResolveExecutionMode(
+        ShaderCompilerPlatform platform,
+        ShaderPreviewFallbackKind fallbackKind,
+        ShaderVariantDiagnosticReport[] variantDiagnostics)
+    {
+        var resolved = ShaderExecutionMode.OriginalNative;
+        for (int i = 0; i < variantDiagnostics.Length; i++)
+        {
+            var report = variantDiagnostics[i];
+            if (report.ExecutionMode == ShaderExecutionMode.UnsupportedFallback)
+            {
+                return ShaderExecutionMode.UnsupportedFallback;
+            }
+            if (report.ExecutionMode == ShaderExecutionMode.ApproximateInterpretation)
+            {
+                resolved = ShaderExecutionMode.ApproximateInterpretation;
+            }
+            else if ((report.ExecutionMode == ShaderExecutionMode.CompatibleTranslation || report.Incompatibilities.Count > 0)
+                && resolved == ShaderExecutionMode.OriginalNative)
+            {
+                resolved = ShaderExecutionMode.CompatibleTranslation;
+            }
+        }
+
+        if (resolved == ShaderExecutionMode.OriginalNative
+            && (fallbackKind == ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback
+                || platform is ShaderCompilerPlatform.Vulkan or ShaderCompilerPlatform.D3D12
+                    or ShaderCompilerPlatform.OpenGLCore or ShaderCompilerPlatform.GLES3Plus
+                    or ShaderCompilerPlatform.Metal or ShaderCompilerPlatform.WebGPU))
+        {
+            return ShaderExecutionMode.CompatibleTranslation;
+        }
+        return resolved;
+    }
+
     private static bool IsUniversal(ShaderPreviewSubShader subShader) =>
         subShader.Tags.TryGetValue("RenderPipeline", out string? pipeline)
         && pipeline.Contains("Universal", StringComparison.OrdinalIgnoreCase);
@@ -306,8 +415,15 @@ internal static class UrpPreparationWorkflow
                 }
                 catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
                 {
+                    string decodeDetail = $"Texture slot '{name}' could not be decoded ({ex.GetType().Name}: {ex.Message}); bound fallback default";
                     Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
-                    diagnostics.RecordFallbackNote($"Texture slot '{name}' could not be decoded; bound fallback default");
+                    diagnostics.RecordFallbackNote(decodeDetail);
+                    diagnostics.RecordDiagnostic("TextureDecodeFallback", "UrpPreparation", decodeDetail, ShaderPreparationDiagnosticSeverity.Warning);
+                    diagnostics.RecordIncompatibility(new ShaderVariantIncompatibility(
+                        ShaderResourceIncompatibilityKind.MissingTextureBinding,
+                        name,
+                        Stage: "Pixel",
+                        Detail: decodeDetail));
                 }
             }
         }

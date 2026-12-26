@@ -12,6 +12,11 @@ internal interface IConstantValueResolver
 {
     NumericsMatrix4x4 ResolveMatrix(string name, int arraySize, int element);
     NumericsVector4 ResolveVector(string name, int arraySize, int element);
+    bool TryResolveInt32(string name, int arraySize, int element, out int value)
+    {
+        value = 0;
+        return false;
+    }
 }
 
 internal readonly struct ComputeConstantResolver(ShaderPreviewProgramOperation operation) : IConstantValueResolver
@@ -56,6 +61,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
     private readonly bool _isForwardBase;
     private readonly bool _isLinear;
     private readonly PipelineUniformContext _uniformCtx;
+    private readonly List<ShaderVariantIncompatibility>? _diagnostics;
 
     internal DrawConstantResolver(
         ShaderPreviewScene scene, ShaderPreviewDraw draw, ShaderPreviewBuffer buffer,
@@ -64,7 +70,8 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         float time, float deltaTime, BuiltInLightingPreview? lighting,
         IReadOnlyDictionary<string, ShaderPreviewTexture>? cameraTextures,
         MotionPreviewFrame? motion, NumericsMatrix4x4? billboardTransform,
-        IRenderPipelineProvider? provider, bool allowSoft)
+        IRenderPipelineProvider? provider, bool allowSoft,
+        List<ShaderVariantIncompatibility>? diagnostics = null)
     {
         _scene = scene;
         _draw = draw;
@@ -89,6 +96,36 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         _isLinear = scene.LinearColorSpace;
         _uniformCtx = new PipelineUniformContext(scene, draw, view, projection, eye, safeWidth, time, deltaTime,
             lighting, motion, billboardTransform, safeHeight);
+        _diagnostics = diagnostics;
+    }
+
+    public bool TryResolveInt32(string name, int arraySize, int element, out int value)
+    {
+        if (arraySize == 1 && element == 0 && _scene.IntValues != null)
+        {
+            if (_scene.IntValues.TryGetValue(name, out value))
+            {
+                return true;
+            }
+            if (InstancedParameterUnwrapper.TryUnwrapInstancedParameterName(name, out string canonical, out bool isElem0)
+                && isElem0
+                && !ReferenceEquals(canonical, name)
+                && _scene.IntValues.TryGetValue(canonical, out value))
+            {
+                return true;
+            }
+        }
+        value = 0;
+        return false;
+    }
+
+    private void RecordUnresolvedConstant(ShaderResourceIncompatibilityKind kind, string name, string detail)
+    {
+        _diagnostics?.Add(new ShaderVariantIncompatibility(
+            kind,
+            name,
+            _buffer.Slot,
+            Detail: detail));
     }
 
     public NumericsMatrix4x4 ResolveMatrix(string name, int arraySize, int element)
@@ -105,9 +142,9 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         }
         if (_provider == null && _scene.UniversalPipeline)
         {
-            if ((arraySize != 1 || wasUnwrapped) && !isElement0)
+            if (arraySize != 1 || wasUnwrapped)
             {
-                return NumericsMatrix4x4.Identity;
+                return ResolveArrayOrInstancedMatrix(name, canonicalName, arraySize, element, isElement0);
             }
             return ResolveUniversalMatrix(wasUnwrapped ? canonicalName : name, arraySize, GetObjectToWorld(), _view, _projection);
         }
@@ -131,10 +168,12 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         }
         if (_allowSoft)
         {
+            RecordUnresolvedConstant(ShaderResourceIncompatibilityKind.MissingConstantBuffer, name, $"Matrix uniform '{name}' fell back to soft default.");
             return SoftUniformDefaults.ResolveMatrix(name, _uniformCtx);
         }
         if (CustomShaderRules.IsUnsetCustomGlobal(_buffer.Name, name, _provider, _draw.Pass.LightMode))
         {
+            RecordUnresolvedConstant(ShaderResourceIncompatibilityKind.MissingConstantBuffer, name, $"Custom global matrix '{name}' is unset in '{_buffer.Name}'.");
             return default;
         }
         throw MissingValue(name);
@@ -153,9 +192,18 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
 
     private NumericsMatrix4x4 ResolveArrayOrInstancedMatrix(string name, string canonicalName, int arraySize, int element, bool isElement0)
     {
-        if (canonicalName is "_Object2World" or "_World2Object" or "unity_ObjectToWorld" or "unity_WorldToObject")
+        if (canonicalName is "_Object2World" or "unity_ObjectToWorld")
         {
-            return NumericsMatrix4x4.Identity;
+            return isElement0 ? GetObjectToWorld() : NumericsMatrix4x4.Identity;
+        }
+        if (canonicalName is "_World2Object" or "unity_WorldToObject")
+        {
+            if (!isElement0)
+            {
+                return NumericsMatrix4x4.Identity;
+            }
+            var objToWorld = GetObjectToWorld();
+            return NumericsMatrix4x4.Invert(objToWorld, out var inv) ? inv : NumericsMatrix4x4.Identity;
         }
         if (canonicalName is "glstate_matrix_mvp" or "unity_MatrixMVP")
         {
@@ -175,7 +223,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         }
         if (name == "unity_WorldToShadow" && arraySize == 4 && _scene.LightingPass == BuiltInLightingPass.CollectShadows)
         {
-            return element == 0 ? _lighting!.WorldToShadow : default;
+            return element == 0 ? _lighting!.WorldToShadow : NumericsMatrix4x4.Identity;
         }
         if (_volumetric && name == "hxVolumeMatrixOld" && arraySize == 10)
         {
@@ -187,10 +235,12 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         }
         if (_allowSoft)
         {
+            RecordUnresolvedConstant(ShaderResourceIncompatibilityKind.UnsupportedUniformArray, name, $"Matrix array '{name}[{element}/{arraySize}]' fell back to soft default.");
             return SoftUniformDefaults.ResolveMatrix(name, _uniformCtx);
         }
         if (CustomShaderRules.IsUnsetCustomGlobal(_buffer.Name, name, _provider, _draw.Pass.LightMode))
         {
+            RecordUnresolvedConstant(ShaderResourceIncompatibilityKind.UnsupportedUniformArray, name, $"Custom global matrix array '{name}[{element}/{arraySize}]' is unset.");
             return default;
         }
         throw MissingValue(name);
@@ -236,7 +286,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         "unity_CameraInvProjection" when _lighting != null => Inverse(BuiltInLightingPreview.DepthProjection(_projection, _scene.SerializedShader)),
         "unity_World2Shadow0" when _scene.LightingPass == BuiltInLightingPass.CollectShadows => _lighting!.WorldToShadow,
         "unity_World2Shadow1" or "unity_World2Shadow2" or "unity_World2Shadow3"
-            when _scene.LightingPass == BuiltInLightingPass.CollectShadows => default,
+            when _scene.LightingPass == BuiltInLightingPass.CollectShadows => NumericsMatrix4x4.Identity,
         "unity_ProbeVolumeWorldToObject" => NumericsMatrix4x4.Identity,
         "_EnvMatrix" when _scene.Geometry == ShaderPreviewGeometry.Text && _scene.Values.TryGetValue("_EnvMatrixRotation", out var rotation) =>
             TextMeshProShaderPreview.EnvironmentMatrix(rotation),
@@ -279,7 +329,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         {
             if (arraySize != 1)
             {
-                return NumericsVector4.Zero;
+                return ResolveArrayVector(name, canonicalName, arraySize, element);
             }
             if (_scene.Values.TryGetValue(name, out var universalProperty))
             {
@@ -326,6 +376,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         }
         if (_provider == null && _scene.UniversalPipeline)
         {
+            RecordUnresolvedConstant(ShaderResourceIncompatibilityKind.MissingConstantBuffer, name, $"Universal vector uniform '{name}' had no provider or scene value.");
             return NumericsVector4.Zero;
         }
         if (_provider != null && _provider.TryResolveVector(name, arraySize, element, _uniformCtx, out var fallbackVector))
@@ -334,14 +385,17 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         }
         if (_provider?.Kind == RenderPipelineKind.Urp)
         {
+            RecordUnresolvedConstant(ShaderResourceIncompatibilityKind.MissingConstantBuffer, name, $"URP vector uniform '{name}' resolved to zero default.");
             return NumericsVector4.Zero;
         }
         if (_allowSoft)
         {
+            RecordUnresolvedConstant(ShaderResourceIncompatibilityKind.MissingConstantBuffer, name, $"Vector uniform '{name}' fell back to soft default.");
             return SoftUniformDefaults.ResolveVector(name, _uniformCtx);
         }
         if (CustomShaderRules.IsUnsetCustomGlobal(_buffer.Name, name, _provider, _draw.Pass.LightMode))
         {
+            RecordUnresolvedConstant(ShaderResourceIncompatibilityKind.MissingConstantBuffer, name, $"Custom global vector '{name}' is unset in '{_buffer.Name}'.");
             return default;
         }
         throw MissingValue(name);
@@ -420,9 +474,15 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         if (name.EndsWith("_HDR", StringComparison.Ordinal))
         {
             string baseName = InstancedParameterUnwrapper.StripSuffixCached(name, 4);
-            if (_scene.Textures.ContainsKey(baseName))
+            if (_scene.Values.TryGetValue(name, out var explicitHdr))
             {
-                value = new NumericsVector4(1, 1, 0, 0);
+                value = explicitHdr;
+                return true;
+            }
+            if (_scene.Textures.TryGetValue(baseName, out var hdrTex))
+            {
+                bool isBuiltIn = (_provider?.Kind ?? (_scene.UniversalPipeline ? RenderPipelineKind.Urp : RenderPipelineKind.BuiltIn)) == RenderPipelineKind.BuiltIn;
+                value = ComputeTextureHdrDecodeParams(hdrTex, _isLinear, isBuiltIn);
                 return true;
             }
         }
@@ -551,7 +611,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             "unity_AmbientGround" => _isLinear
                 ? new NumericsVector4(UrpRenderPipelineProvider.ComputeAmbientGround(_scene.AmbientLinear), 1f)
                 : new NumericsVector4(ToGamma(_scene.AmbientLinear), 1f),
-            "unity_SpecCube0_HDR" or "unity_SpecCube1_HDR" => new NumericsVector4(1, 1, 0, 0),
+            "unity_SpecCube0_HDR" or "unity_SpecCube1_HDR" => ResolveSpecCubeHdr(name),
             "unity_SpecCube0_ProbePosition" or "unity_SpecCube1_ProbePosition" => NumericsVector4.Zero,
             "unity_SpecCube0_BoxMin" or "unity_SpecCube1_BoxMin" => new NumericsVector4(-1, -1, -1, 1),
             "unity_SpecCube0_BoxMax" or "unity_SpecCube1_BoxMax" => new NumericsVector4(1, 1, 1, 1),
@@ -559,6 +619,38 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             "unity_LODFade" => new NumericsVector4(1f, 16f, 0f, 0f),
             _ => null
         };
+    }
+
+    private NumericsVector4 ResolveSpecCubeHdr(string name)
+    {
+        if (_scene.Values.TryGetValue(name, out var explicitHdr))
+        {
+            return explicitHdr;
+        }
+        bool isBuiltIn = (_provider?.Kind ?? (_scene.UniversalPipeline ? RenderPipelineKind.Urp : RenderPipelineKind.BuiltIn)) == RenderPipelineKind.BuiltIn;
+        string texName = name.StartsWith("unity_SpecCube1", StringComparison.Ordinal) ? "unity_SpecCube1" : "unity_SpecCube0";
+        if (_scene.Textures.TryGetValue(texName, out var tex))
+        {
+            return ComputeTextureHdrDecodeParams(tex, _isLinear, isBuiltIn);
+        }
+        if (isBuiltIn)
+        {
+            return BuiltInRenderPipelineProvider.ComputeLightmapDecodeInstructions(isRgbM: true, _isLinear);
+        }
+        return _isLinear ? new NumericsVector4(1f, 1f, 0f, 0f) : new NumericsVector4(5f, 1f, 0f, 0f);
+    }
+
+    private static NumericsVector4 ComputeTextureHdrDecodeParams(ShaderPreviewTexture texture, bool isLinear, bool isBuiltIn)
+    {
+        if (texture.Format is PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.R32Float or PreviewTextureFormat.Rg16Float)
+        {
+            return new NumericsVector4(1f, 1f, 0f, 0f);
+        }
+        if (isBuiltIn)
+        {
+            return BuiltInRenderPipelineProvider.ComputeLightmapDecodeInstructions(isRgbM: true, isLinear);
+        }
+        return isLinear ? new NumericsVector4(1f, 1f, 0f, 0f) : new NumericsVector4(5f, 1f, 0f, 0f);
     }
 
     private NumericsVector4 BoneTexelSize()
@@ -694,7 +786,10 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
                 ? new NumericsVector4(scene.AmbientLinear, 1)
                 : new NumericsVector4(ToGamma(scene.AmbientLinear), 1),
             "_GlossyEnvironmentCubeMap_HDR" or "unity_SpecCube0_HDR" or "unity_SpecCube1_HDR"
-                or "unity_Lightmap_HDR" or "unity_DynamicLightmap_HDR" => new NumericsVector4(1, 1, 0, 0),
+                or "unity_Lightmap_HDR" or "unity_DynamicLightmap_HDR" =>
+                scene.Values.TryGetValue(name, out var explicitHdr)
+                    ? explicitHdr
+                    : isLinear ? new NumericsVector4(1f, 1f, 0f, 0f) : new NumericsVector4(5f, 1f, 0f, 0f),
             "unity_SpecCube0_Rotation" or "unity_SpecCube0_ProbeRotation" or "unity_SpecCube1_Rotation" or "unity_SpecCube1_ProbeRotation" or "urp_ReflProbes_Rotation" => NumericsVector4.UnitW,
             "urp_ReflProbes_Count" => NumericsVector4.Zero,
             "_EnableProbeVolumes" => NumericsVector4.Zero,

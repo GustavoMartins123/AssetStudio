@@ -367,8 +367,23 @@ internal sealed record ShaderPreviewScene(
     internal bool PreserveAlpha { get; init; }
     internal int? OutputSizeOverride { get; init; }
     internal ShaderPreviewFallbackKind FallbackKind { get; init; } = ShaderPreviewFallbackKind.NativeCompiled;
+    private readonly ShaderExecutionMode? _executionMode;
+    internal ShaderExecutionMode ExecutionMode
+    {
+        get => _executionMode ?? FallbackKind switch
+        {
+            ShaderPreviewFallbackKind.NativeCompiled => ShaderExecutionMode.OriginalNative,
+            ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback => ShaderExecutionMode.CompatibleTranslation,
+            ShaderPreviewFallbackKind.ApproximatedPbr => ShaderExecutionMode.ApproximateInterpretation,
+            _ => ShaderExecutionMode.UnsupportedFallback
+        };
+        init => _executionMode = value;
+    }
+    internal string? FallbackReason { get; init; }
     internal IReadOnlyList<string> FallbackNotes { get; init; } = Array.Empty<string>();
     internal IReadOnlyList<ShaderPreparationDiagnostic> PreparationDiagnostics { get; init; } = Array.Empty<ShaderPreparationDiagnostic>();
+    internal IReadOnlyList<ShaderVariantDiagnosticReport> VariantDiagnostics { get; init; } = Array.Empty<ShaderVariantDiagnosticReport>();
+    internal IReadOnlyDictionary<string, int>? IntValues { get; init; }
 }
 
 internal enum UrpDynamicTextureKind : byte
@@ -619,6 +634,14 @@ internal static partial class ShaderPreviewService
         ValidateMaterialShaderReference(shader, material);
 
         var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        if (shader.platforms != null
+            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D11) < 0
+            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.Vulkan) < 0
+            && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D12) >= 0)
+        {
+            return PrepareD3d12DxilCore(shader, material, loadExternalSources, resolveAsset, cancellationToken, lights, effectiveCache,
+                sceneOptions ?? Scene3DShaderPrepareOptions.Default, sceneCameraTextures: true, isPassCompatible ?? IsSceneCompatiblePass);
+        }
         var reader = effectiveCache.GetOrAddReader(shader);
         return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken,
             lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: true, effectiveCache,

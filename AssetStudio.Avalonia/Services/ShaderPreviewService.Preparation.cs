@@ -60,7 +60,12 @@ internal static partial class ShaderPreviewService
         Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         CancellationToken cancellationToken,
         IReadOnlyList<ShaderPreviewLight>? lights,
-        ShaderPreviewSceneCache cache) =>
+        ShaderPreviewSceneCache cache,
+        Scene3DShaderPrepareOptions? sceneOptions = null,
+        bool sceneCameraTextures = false,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null,
+        RenderPipelineKind? fallbackPipelineHint = null) =>
         BytecodeExtractionStage.PrepareD3d12DxilScene(
-            shader, material, loadExternalSources, resolveAsset, cancellationToken, lights, cache);
+            shader, material, loadExternalSources, resolveAsset, cancellationToken, lights, cache,
+            sceneOptions, sceneCameraTextures, isPassCompatible, fallbackPipelineHint);
 }

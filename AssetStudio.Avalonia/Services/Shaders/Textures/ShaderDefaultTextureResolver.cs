@@ -126,7 +126,9 @@ internal static class ShaderDefaultTextureResolver
             }
             if (pipelineProvider?.Kind == RenderPipelineKind.Hdrp)
             {
-                throw new NotSupportedException($"Unknown HDRP texture default '{declared}' for '{name}'.");
+                string message = $"Unknown HDRP texture default '{declared}' for '{name}' ({dimension}).";
+                Logger.Warning(message);
+                throw new NotSupportedException(message);
             }
             // Unity's official ShaderLab fallback for unrecognized default texture names:
             // neutral gray (0.5, 0.5, 0.5, 1) for 2D/3D/2DArray and neutral black for Cube.
@@ -189,6 +191,21 @@ internal static class ShaderDefaultTextureResolver
             || texturePropertyName.Contains("Emissive", StringComparison.OrdinalIgnoreCase)
             || texturePropertyName.Contains("GlowMap", StringComparison.OrdinalIgnoreCase)
             || texturePropertyName.Contains("GlowTex", StringComparison.OrdinalIgnoreCase))
+        {
+            return [0, 0, 0, 255];
+        }
+
+        if (string.Equals(texturePropertyName, "_MaskMap", StringComparison.OrdinalIgnoreCase))
+        {
+            return [0, 255, 0, 128];
+        }
+
+        if (string.Equals(texturePropertyName, "_MetallicGlossMap", StringComparison.OrdinalIgnoreCase))
+        {
+            return [0, 0, 0, 128];
+        }
+
+        if (string.Equals(texturePropertyName, "_DetailMask", StringComparison.OrdinalIgnoreCase))
         {
             return [0, 0, 0, 255];
         }

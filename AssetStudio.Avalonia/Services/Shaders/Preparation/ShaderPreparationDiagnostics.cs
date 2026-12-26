@@ -31,8 +31,12 @@ internal sealed class ShaderPreparationDiagnostics
 {
     private List<string>? _fallbackNotes;
     private List<ShaderPreparationDiagnostic>? _entries;
+    private List<ShaderVariantDiagnosticReport>? _variantReports;
+    private List<ShaderVariantIncompatibility>? _incompatibilities;
 
     internal bool HasFallbackNotes => _fallbackNotes is { Count: > 0 };
+    internal bool HasVariantDiagnostics => _variantReports is { Count: > 0 };
+    internal bool HasIncompatibilities => _incompatibilities is { Count: > 0 };
 
     internal void RecordFallbackNote(string note)
     {
@@ -66,9 +70,29 @@ internal sealed class ShaderPreparationDiagnostics
         _entries.Add(new ShaderPreparationDiagnostic(code, stage, message, severity, passName));
     }
 
+    internal void RecordVariantReport(ShaderVariantDiagnosticReport report)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        _variantReports ??= new List<ShaderVariantDiagnosticReport>(2);
+        _variantReports.Add(report);
+    }
+
+    internal void RecordIncompatibility(ShaderVariantIncompatibility incompatibility)
+    {
+        ArgumentNullException.ThrowIfNull(incompatibility);
+        _incompatibilities ??= new List<ShaderVariantIncompatibility>(2);
+        _incompatibilities.Add(incompatibility);
+    }
+
     internal string[] ToFallbackNotesArray() =>
         _fallbackNotes is { Count: > 0 } ? _fallbackNotes.ToArray() : Array.Empty<string>();
 
     internal ShaderPreparationDiagnostic[] ToDiagnosticsArray() =>
         _entries is { Count: > 0 } ? _entries.ToArray() : Array.Empty<ShaderPreparationDiagnostic>();
+
+    internal ShaderVariantDiagnosticReport[] ToVariantDiagnosticsArray() =>
+        _variantReports is { Count: > 0 } ? _variantReports.ToArray() : Array.Empty<ShaderVariantDiagnosticReport>();
+
+    internal ShaderVariantIncompatibility[] ToIncompatibilitiesArray() =>
+        _incompatibilities is { Count: > 0 } ? _incompatibilities.ToArray() : Array.Empty<ShaderVariantIncompatibility>();
 }

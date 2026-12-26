@@ -1127,7 +1127,10 @@ namespace AssetStudio.Avalonia.ViewModels
                 return string.Empty;
             }
 
-            _cachedReconstructedHlsl ??= ComputeShaderExporter.ReconstructComputeShader(_report);
+            if (_cachedReconstructedHlsl == null)
+            {
+                _cachedReconstructedHlsl = ComputeShaderExporter.ReconstructComputeShader(_report);
+            }
             return _cachedReconstructedHlsl;
         }
 
@@ -1289,6 +1292,7 @@ namespace AssetStudio.Avalonia.ViewModels
             ComputeShaderBytecodeFormat.MetalMsl => "Metal MSL",
             ComputeShaderBytecodeFormat.MetalLib => "MetalLib",
             ComputeShaderBytecodeFormat.WgslGwcs => "WGSL (GWCS)",
+            ComputeShaderBytecodeFormat.Wgsl => "WGSL",
             ComputeShaderBytecodeFormat.Empty => "Empty",
             _ => "Unknown"
         };

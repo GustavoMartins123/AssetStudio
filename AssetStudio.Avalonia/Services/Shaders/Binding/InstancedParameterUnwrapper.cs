@@ -6,12 +6,18 @@ namespace AssetStudio.Avalonia.Services.Shaders.Binding;
 
 /// <summary>
 /// Zero-allocation (steady-state) instanced parameter name unwrapper and uniform suffix stripper
-/// backed by bounded thread-safe caches.
+/// backed by thread-safe caches.
 /// </summary>
 internal static class InstancedParameterUnwrapper
 {
     private static readonly ConcurrentDictionary<string, (string CanonicalName, bool IsElement0, bool WasUnwrapped)> InstancedNameCache = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, string> SuffixStripCache = new(StringComparer.Ordinal);
+
+    internal static void ClearCache()
+    {
+        InstancedNameCache.Clear();
+        SuffixStripCache.Clear();
+    }
 
     internal static string StripSuffixCached(string name, int suffixLength)
     {
@@ -20,10 +26,7 @@ internal static class InstancedParameterUnwrapper
             return cached;
         }
         string stripped = name[..^suffixLength];
-        if (SuffixStripCache.Count < 8192)
-        {
-            SuffixStripCache.TryAdd(name, stripped);
-        }
+        SuffixStripCache.TryAdd(name, stripped);
         return stripped;
     }
 
@@ -89,10 +92,7 @@ internal static class InstancedParameterUnwrapper
             result = unwrapped;
         }
 
-        if (InstancedNameCache.Count < 8192)
-        {
-            InstancedNameCache.TryAdd(name, (canonicalName, isElement0, result));
-        }
+        InstancedNameCache.TryAdd(name, (canonicalName, isElement0, result));
         return result;
     }
 }

@@ -32,7 +32,12 @@ public sealed record Scene3DDrawAttribution(
     string PassName,
     int PassIndex,
     string LightMode,
-    int RenderQueue);
+    int RenderQueue,
+    ShaderExecutionMode ExecutionMode = ShaderExecutionMode.OriginalNative,
+    string SourceIrFormat = "",
+    string TargetBackend = "",
+    string FallbackReason = "",
+    IReadOnlyList<ShaderVariantIncompatibility>? Incompatibilities = null);
 
 public enum VisualDivergenceChannel
 {

@@ -162,22 +162,76 @@ internal static class ShaderGraphRules
         bool wantsAlphaTest =
             (values.TryGetValue("_AlphaClip", out var alphaClip) && alphaClip.X >= 0.5f)
             || IsCutoutRenderType(subShader, material);
-        if (wantsAlphaTest
-            && !HasInvalidKeyword(material, "_ALPHATEST_ON")
-            && !enabledKeywords.Contains("_ALPHATEST_ON")
-            && SubShaderDeclaresKeyword(reader, subShader, "_ALPHATEST_ON"))
+        TryAddDeclaredKeyword(reader, subShader, material, enabledKeywords, "_ALPHATEST_ON", wantsAlphaTest);
+
+        bool wantsTransparent =
+            (values.TryGetValue("_Surface", out var surface) && surface.X >= 0.5f)
+            || (values.TryGetValue("_SurfaceType", out var surfaceType) && surfaceType.X >= 0.5f);
+        TryAddDeclaredKeyword(reader, subShader, material, enabledKeywords, "_SURFACE_TYPE_TRANSPARENT", wantsTransparent);
+
+        if (wantsTransparent && values.TryGetValue("_Blend", out var blend) && MathF.Abs(blend.X - 1f) < 0.25f)
         {
-            enabledKeywords.Add("_ALPHATEST_ON");
+            TryAddDeclaredKeyword(reader, subShader, material, enabledKeywords, "_ALPHAPREMULTIPLY_ON", true);
         }
 
-        bool wantsTransparent = values.TryGetValue("_Surface", out var surface) && surface.X >= 0.5f;
-        if (wantsTransparent
-            && !HasInvalidKeyword(material, "_SURFACE_TYPE_TRANSPARENT")
-            && !enabledKeywords.Contains("_SURFACE_TYPE_TRANSPARENT")
-            && SubShaderDeclaresKeyword(reader, subShader, "_SURFACE_TYPE_TRANSPARENT"))
+        bool isShaderGraph = IsShaderGraphShader(reader.Name);
+        bool hasAuthoredValidKeywords = material?.m_ValidKeywords is { Length: > 0 };
+        if (material != null && isShaderGraph && !hasAuthoredValidKeywords)
         {
-            enabledKeywords.Add("_SURFACE_TYPE_TRANSPARENT");
+            bool hasNormalMap = HasBoundTexture(material, "_BumpMap") || HasBoundTexture(material, "_NormalMap");
+            if (hasNormalMap)
+            {
+                TryAddDeclaredKeyword(reader, subShader, material, enabledKeywords, "_NORMALMAP", true);
+            }
+
+            bool hasMetallicGloss = HasBoundTexture(material, "_MetallicGlossMap");
+            if (hasMetallicGloss)
+            {
+                TryAddDeclaredKeyword(reader, subShader, material, enabledKeywords, "_METALLICSPECGLOSSMAP", true);
+            }
+
+            bool hasEmission = HasBoundTexture(material, "_EmissionMap")
+                || (values.TryGetValue("_EmissionColor", out var emission)
+                    && MathF.Max(emission.X, MathF.Max(emission.Y, emission.Z)) > 0f);
+            if (hasEmission)
+            {
+                TryAddDeclaredKeyword(reader, subShader, material, enabledKeywords, "_EMISSION", true);
+            }
         }
+    }
+
+    private static void TryAddDeclaredKeyword(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        Material? material,
+        HashSet<string> enabledKeywords,
+        string keyword,
+        bool condition)
+    {
+        if (condition
+            && !HasInvalidKeyword(material, keyword)
+            && !enabledKeywords.Contains(keyword)
+            && SubShaderDeclaresKeyword(reader, subShader, keyword))
+        {
+            enabledKeywords.Add(keyword);
+        }
+    }
+
+    private static bool HasBoundTexture(Material material, string slotName)
+    {
+        var texEnvs = material.m_SavedProperties?.m_TexEnvs;
+        if (texEnvs == null)
+        {
+            return false;
+        }
+        foreach (var kv in texEnvs)
+        {
+            if (string.Equals(kv.Key, slotName, StringComparison.Ordinal) && kv.Value != null && !kv.Value.m_Texture.IsNull)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool HasInvalidKeyword(Material? material, string keyword)

@@ -10,8 +10,6 @@ namespace AssetStudio.Avalonia.Services.Scene3DLoading;
 
 internal sealed class Scene3DShaderOutcomeTracker
 {
-    private const int MaxLoggedWarningsPerSession = 12;
-
     private sealed class CounterBox
     {
         public int Count;
@@ -26,8 +24,8 @@ internal sealed class Scene3DShaderOutcomeTracker
     private readonly ConcurrentDictionary<(string Key, string Reason), byte> _loggedWarnings = new();
     private readonly ConcurrentDictionary<(string Key, string Category), DiagnosticEntry> _sessionDiagnostics = new();
     private readonly ConcurrentDictionary<(string MaterialName, string ShaderName, ShaderPreviewFallbackKind Kind, string Reason), CounterBox> _shaderFallbackEntries = new();
+    private readonly ConcurrentDictionary<string, ShaderVariantDiagnosticReport> _variantDiagnostics = new(StringComparer.Ordinal);
 
-    private int _emittedWarningCount;
     private int _missingMaterialCount;
     private int _recordedMissingMaterialCount;
     private int _missingShaderCount;
@@ -37,8 +35,16 @@ internal sealed class Scene3DShaderOutcomeTracker
     private int _approximatedFallbackShaderCount;
     private int _basicFallbackShaderCount;
     private int _totalShaderDiskDecodeCount;
+    private int _originalNativeExecutionCount;
+    private int _compatibleTranslationExecutionCount;
+    private int _approximateInterpretationExecutionCount;
+    private int _unsupportedFallbackExecutionCount;
 
     public int UniqueWarningCount => _loggedWarnings.Count;
+    public int OriginalNativeExecutionCount => Volatile.Read(ref _originalNativeExecutionCount);
+    public int CompatibleTranslationExecutionCount => Volatile.Read(ref _compatibleTranslationExecutionCount);
+    public int ApproximateInterpretationExecutionCount => Volatile.Read(ref _approximateInterpretationExecutionCount);
+    public int UnsupportedFallbackExecutionCount => Volatile.Read(ref _unsupportedFallbackExecutionCount);
     public int MissingMaterialCount => Volatile.Read(ref _missingMaterialCount);
     public int MissingShaderCount => Volatile.Read(ref _missingShaderCount);
     public int UnsupportedShaderCount => Volatile.Read(ref _unsupportedShaderCount);
@@ -53,6 +59,117 @@ internal sealed class Scene3DShaderOutcomeTracker
     public void IncrementMissingShader() => Interlocked.Increment(ref _missingShaderCount);
     public void IncrementUnsupportedShader() => Interlocked.Increment(ref _unsupportedShaderCount);
     public void IncrementShaderDiskDecode() => Interlocked.Increment(ref _totalShaderDiskDecodeCount);
+
+    public void RecordExecutionMode(ShaderExecutionMode mode)
+    {
+        switch (mode)
+        {
+            case ShaderExecutionMode.OriginalNative:
+                Interlocked.Increment(ref _originalNativeExecutionCount);
+                break;
+            case ShaderExecutionMode.CompatibleTranslation:
+                Interlocked.Increment(ref _compatibleTranslationExecutionCount);
+                break;
+            case ShaderExecutionMode.ApproximateInterpretation:
+                Interlocked.Increment(ref _approximateInterpretationExecutionCount);
+                break;
+            case ShaderExecutionMode.UnsupportedFallback:
+                Interlocked.Increment(ref _unsupportedFallbackExecutionCount);
+                break;
+        }
+    }
+
+    public void RecordVariantDiagnostic(ShaderVariantDiagnosticReport report)
+    {
+        if (report == null)
+        {
+            return;
+        }
+        string key = $"{report.ShaderName}|{report.SubShaderIndex}|{report.PassName}|{report.LightMode}|{report.ExecutionMode}|{report.Platform}|{string.Join(",", report.MatchedKeywords)}|{string.Join(",", report.DroppedKeywords)}";
+        _variantDiagnostics.AddOrUpdate(
+            key,
+            static (_, incoming) => incoming,
+            static (_, existing, incoming) => MergeVariantDiagnostic(existing, incoming),
+            report);
+    }
+
+    private static ShaderVariantDiagnosticReport MergeVariantDiagnostic(
+        ShaderVariantDiagnosticReport existing,
+        ShaderVariantDiagnosticReport incoming)
+    {
+        List<ShaderVariantIncompatibility>? mergedIncomp = null;
+        if (incoming.Incompatibilities.Count > 0)
+        {
+            var seenIncomp = new HashSet<ShaderVariantIncompatibility>(existing.Incompatibilities);
+            for (int i = 0; i < incoming.Incompatibilities.Count; i++)
+            {
+                var item = incoming.Incompatibilities[i];
+                if (seenIncomp.Add(item))
+                {
+                    mergedIncomp ??= new List<ShaderVariantIncompatibility>(existing.Incompatibilities);
+                    mergedIncomp.Add(item);
+                }
+            }
+        }
+
+        List<string>? mergedNotes = null;
+        if (incoming.Notes.Count > 0)
+        {
+            var seenNotes = new HashSet<string>(existing.Notes, StringComparer.Ordinal);
+            for (int i = 0; i < incoming.Notes.Count; i++)
+            {
+                string note = incoming.Notes[i];
+                if (seenNotes.Add(note))
+                {
+                    mergedNotes ??= new List<string>(existing.Notes);
+                    mergedNotes.Add(note);
+                }
+            }
+        }
+
+        if (mergedIncomp == null && mergedNotes == null)
+        {
+            return existing;
+        }
+
+        return existing with
+        {
+            Incompatibilities = mergedIncomp ?? existing.Incompatibilities,
+            Notes = mergedNotes ?? existing.Notes
+        };
+    }
+
+    public void RecordVariantDiagnostics(IReadOnlyList<ShaderVariantDiagnosticReport>? reports)
+    {
+        if (reports == null || reports.Count == 0)
+        {
+            return;
+        }
+        for (int i = 0; i < reports.Count; i++)
+        {
+            RecordVariantDiagnostic(reports[i]);
+        }
+    }
+
+    public IReadOnlyList<ShaderVariantDiagnosticReport> GetVariantDiagnostics()
+    {
+        if (_variantDiagnostics.IsEmpty)
+        {
+            return Array.Empty<ShaderVariantDiagnosticReport>();
+        }
+        var list = new List<ShaderVariantDiagnosticReport>(_variantDiagnostics.Values);
+        list.Sort(static (a, b) =>
+        {
+            int cmp = b.ExecutionMode.CompareTo(a.ExecutionMode);
+            if (cmp != 0) return cmp;
+            cmp = string.CompareOrdinal(a.ShaderName, b.ShaderName);
+            if (cmp != 0) return cmp;
+            cmp = a.SubShaderIndex.CompareTo(b.SubShaderIndex);
+            if (cmp != 0) return cmp;
+            return string.CompareOrdinal(a.PassName, b.PassName);
+        });
+        return list;
+    }
 
     public void RecordShaderOutcome(
         string? materialName,
@@ -137,10 +254,7 @@ internal sealed class Scene3DShaderOutcomeTracker
             return;
         }
 
-        if (Interlocked.Increment(ref _emittedWarningCount) <= MaxLoggedWarningsPerSession)
-        {
-            Logger.Warning(message);
-        }
+        Logger.Warning(message);
     }
 
     public IReadOnlyList<Scene3DSessionDiagnostic> GetSessionDiagnostics()

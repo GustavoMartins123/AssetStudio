@@ -1574,16 +1574,65 @@ internal sealed class Scene3DMaterialPreparer
                 Stopwatch.GetTimestamp() - startTicks);
             _outcomes.IncrementUnsupportedShader();
             _outcomes.RecordShaderOutcome(material.m_Name, shaderLabel, ShaderPreviewFallbackKind.ApproximatedPbr, ex.Message);
+            _outcomes.RecordExecutionMode(ShaderExecutionMode.ApproximateInterpretation);
+            _outcomes.RecordVariantDiagnostic(new ShaderVariantDiagnosticReport(
+                ShaderName: shaderLabel ?? "<unresolved>",
+                SubShaderIndex: -1,
+                PassName: string.Empty,
+                LightMode: string.Empty,
+                ExecutionMode: ShaderExecutionMode.ApproximateInterpretation,
+                SourceIrFormat: string.Empty,
+                TargetBackend: "Direct3D11",
+                MatchedKeywords: Array.Empty<string>(),
+                LocalKeywords: Array.Empty<string>(),
+                GlobalKeywords: Array.Empty<string>(),
+                DroppedKeywords: Array.Empty<string>(),
+                ShaderRequirements: 0,
+                Platform: string.Empty,
+                Incompatibilities:
+                [
+                    new ShaderVariantIncompatibility(
+                        ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                        shaderLabel ?? material.m_Name ?? "<unnamed>",
+                        Stage: "MaterialPreparation",
+                        Detail: $"{ex.GetType().Name}: {ex.Message}")
+                ],
+                Notes: [ex.Message]));
             throw;
         }
         ShaderArtifactShareHub.Default.Telemetry.RecordStage(
             ShaderPipelineStage.MaterialPreparation,
             Stopwatch.GetTimestamp() - startTicks);
 
+        _outcomes.RecordVariantDiagnostics(prepared.VariantDiagnostics);
         if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
         {
             _outcomes.IncrementUnsupportedShader();
             _outcomes.RecordShaderOutcome(material.m_Name, prepared.ShaderName, ShaderPreviewFallbackKind.ApproximatedPbr, reason);
+            _outcomes.RecordExecutionMode(ShaderExecutionMode.ApproximateInterpretation);
+            _outcomes.RecordVariantDiagnostic(new ShaderVariantDiagnosticReport(
+                ShaderName: prepared.ShaderName,
+                SubShaderIndex: -1,
+                PassName: string.Empty,
+                LightMode: string.Empty,
+                ExecutionMode: ShaderExecutionMode.ApproximateInterpretation,
+                SourceIrFormat: string.Empty,
+                TargetBackend: "Direct3D11",
+                MatchedKeywords: Array.Empty<string>(),
+                LocalKeywords: Array.Empty<string>(),
+                GlobalKeywords: Array.Empty<string>(),
+                DroppedKeywords: Array.Empty<string>(),
+                ShaderRequirements: 0,
+                Platform: string.Empty,
+                Incompatibilities:
+                [
+                    new ShaderVariantIncompatibility(
+                        ShaderResourceIncompatibilityKind.RenderStateIncompatible,
+                        prepared.ShaderName,
+                        Stage: "SceneRendering",
+                        Detail: reason)
+                ],
+                Notes: [reason]));
             _outcomes.LogWarningOnce(
                 prepared.ShaderName,
                 reason,
@@ -1591,8 +1640,10 @@ internal sealed class Scene3DMaterialPreparer
             return null;
         }
 
-        string? fallbackReason = prepared.FallbackNotes.Count > 0 ? string.Join("; ", prepared.FallbackNotes) : null;
+        string? fallbackReason = prepared.FallbackReason
+            ?? (prepared.FallbackNotes.Count > 0 ? string.Join("; ", prepared.FallbackNotes) : null);
         _outcomes.RecordShaderOutcome(material.m_Name, prepared.ShaderName, prepared.FallbackKind, fallbackReason);
+        _outcomes.RecordExecutionMode(prepared.ExecutionMode);
         bool requiresFullMeshAttributes = D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(prepared);
         return new PreparedScene3DShaderMaterial(
             prepared,
@@ -1606,6 +1657,30 @@ internal sealed class Scene3DMaterialPreparer
     {
         _outcomes.IncrementMissingShader();
         _outcomes.RecordShaderOutcome(material.m_Name, null, ShaderPreviewFallbackKind.ApproximatedPbr, reason);
+        _outcomes.RecordExecutionMode(ShaderExecutionMode.ApproximateInterpretation);
+        _outcomes.RecordVariantDiagnostic(new ShaderVariantDiagnosticReport(
+            ShaderName: "<unresolved>",
+            SubShaderIndex: -1,
+            PassName: string.Empty,
+            LightMode: string.Empty,
+            ExecutionMode: ShaderExecutionMode.ApproximateInterpretation,
+            SourceIrFormat: string.Empty,
+            TargetBackend: string.Empty,
+            MatchedKeywords: Array.Empty<string>(),
+            LocalKeywords: Array.Empty<string>(),
+            GlobalKeywords: Array.Empty<string>(),
+            DroppedKeywords: Array.Empty<string>(),
+            ShaderRequirements: 0,
+            Platform: string.Empty,
+            Incompatibilities:
+            [
+                new ShaderVariantIncompatibility(
+                    ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                    material.m_Name ?? "<unnamed>",
+                    Stage: "ShaderLookup",
+                    Detail: reason)
+            ],
+            Notes: [reason]));
         _outcomes.LogWarningOnce(
             Scene3DShaderOutcomeTracker.BuildMaterialWarningKey(material),
             "missing-shader",
@@ -1618,11 +1693,36 @@ internal sealed class Scene3DMaterialPreparer
         string versionText = unityVersion is { Length: > 0 }
             ? string.Join(".", unityVersion)
             : "<unknown>";
+        string reason = $"Unity {versionText} shaders are not natively compiled; using PBR approximation.";
         _outcomes.RecordShaderOutcome(
             materialName,
             shaderLabel,
             ShaderPreviewFallbackKind.ApproximatedPbr,
-            $"Unity {versionText} shaders are not natively compiled; using PBR approximation.");
+            reason);
+        _outcomes.RecordExecutionMode(ShaderExecutionMode.ApproximateInterpretation);
+        _outcomes.RecordVariantDiagnostic(new ShaderVariantDiagnosticReport(
+            ShaderName: shaderLabel ?? "<unresolved>",
+            SubShaderIndex: -1,
+            PassName: string.Empty,
+            LightMode: string.Empty,
+            ExecutionMode: ShaderExecutionMode.ApproximateInterpretation,
+            SourceIrFormat: string.Empty,
+            TargetBackend: string.Empty,
+            MatchedKeywords: Array.Empty<string>(),
+            LocalKeywords: Array.Empty<string>(),
+            GlobalKeywords: Array.Empty<string>(),
+            DroppedKeywords: Array.Empty<string>(),
+            ShaderRequirements: 0,
+            Platform: string.Empty,
+            Incompatibilities:
+            [
+                new ShaderVariantIncompatibility(
+                    ShaderResourceIncompatibilityKind.UnsupportedShaderModel,
+                    shaderLabel ?? materialName ?? "<unnamed>",
+                    Stage: "VersionCheck",
+                    Detail: reason)
+            ],
+            Notes: [reason]));
         _outcomes.LogWarningOnce(
             versionText,
             "unsupported-unity-version",

@@ -57,13 +57,17 @@ internal sealed record MaterialFallbackPreviewResult(
     MaterialPbrPreviewPayload? PbrPayload = null,
     Texture2D? PreviewTexture = null,
     bool BaseDecodeUnavailable = false,
-    bool MaterialPreviewFromCache = false);
+    bool MaterialPreviewFromCache = false,
+    ShaderExecutionMode ExecutionMode = ShaderExecutionMode.ApproximateInterpretation,
+    IReadOnlyList<ShaderVariantDiagnosticReport>? VariantDiagnostics = null);
 
 internal sealed record ShaderFallbackPreparationResult(
     MaterialPbrSurface PbrSurface,
     ShaderPreviewDiagnosticInfo Diagnostic,
     string OverlayInfo,
-    string StatusText);
+    string StatusText,
+    ShaderExecutionMode ExecutionMode = ShaderExecutionMode.ApproximateInterpretation,
+    IReadOnlyList<ShaderVariantDiagnosticReport>? VariantDiagnostics = null);
 
 internal enum ShaderPreviewChangeActionKind
 {
@@ -85,7 +89,9 @@ internal sealed record ShaderPreviewChangeAction(
     int AnimationFrames = 0,
     int AnimationFps = 0,
     Action<string>? FallbackHandler = null,
-    string? ErrorText = null);
+    string? ErrorText = null,
+    ShaderExecutionMode ExecutionMode = ShaderExecutionMode.OriginalNative,
+    IReadOnlyList<ShaderVariantDiagnosticReport>? VariantDiagnostics = null);
 
 internal sealed record ComputeShaderInspectionOutcome(
     ComputeShaderInspectionReport Report,
@@ -579,6 +585,9 @@ internal sealed class MaterialShaderPreviewCoordinator
 
         var overlayInfo = diagnostic.BuildOverlayHeader()
             + Environment.NewLine
+            + $"Execution mode: {ShaderExecutionMode.ApproximateInterpretation}"
+            + (string.IsNullOrWhiteSpace(d3d11FailureReason) ? string.Empty : $"{Environment.NewLine}Fallback reason: {d3d11FailureReason}")
+            + Environment.NewLine
             + Environment.NewLine
             + $"Shader: {shaderName}"
             + Environment.NewLine
@@ -587,7 +596,41 @@ internal sealed class MaterialShaderPreviewCoordinator
             + Environment.NewLine
             + "Open the Dump tab to inspect full ShaderLab disassembly.";
         var statusText = $"Shader preview loaded ({diagnostic.BadgeLabel} - {pbrSurface.SubFamilyLabel}): {shaderName}";
-        return new ShaderFallbackPreparationResult(pbrSurface, diagnostic, overlayInfo, statusText);
+        var variantReports = string.IsNullOrWhiteSpace(d3d11FailureReason)
+            ? Array.Empty<ShaderVariantDiagnosticReport>()
+            :
+            [
+                new ShaderVariantDiagnosticReport(
+                    ShaderName: shaderName,
+                    SubShaderIndex: -1,
+                    PassName: string.Empty,
+                    LightMode: string.Empty,
+                    ExecutionMode: ShaderExecutionMode.ApproximateInterpretation,
+                    SourceIrFormat: string.Empty,
+                    TargetBackend: string.Empty,
+                    MatchedKeywords: Array.Empty<string>(),
+                    LocalKeywords: Array.Empty<string>(),
+                    GlobalKeywords: Array.Empty<string>(),
+                    DroppedKeywords: Array.Empty<string>(),
+                    ShaderRequirements: 0,
+                    Platform: string.Empty,
+                    Incompatibilities:
+                    [
+                        new ShaderVariantIncompatibility(
+                            ShaderResourceIncompatibilityKind.ValidationFailed,
+                            shaderName,
+                            Stage: "ShaderFallback",
+                            Detail: d3d11FailureReason)
+                    ],
+                    Notes: [d3d11FailureReason])
+            ];
+        return new ShaderFallbackPreparationResult(
+            pbrSurface,
+            diagnostic,
+            overlayInfo,
+            statusText,
+            ShaderExecutionMode.ApproximateInterpretation,
+            variantReports);
     }
 
     internal static void StartShaderLabTextFallback(
@@ -1462,7 +1505,16 @@ internal sealed class MaterialShaderPreviewCoordinator
                 renderedBackendName: preview.BackendName,
                 renderedWithOpenGl: renderedWithOpenGl);
 
+        var executionMode = preview.HdrpLitSurface != null
+            ? ShaderExecutionMode.ApproximateInterpretation
+            : ResolveSceneExecutionMode(preview);
+
         var overlayText = diagnostic.BuildOverlayHeader()
+            + Environment.NewLine
+            + $"Execution mode: {executionMode}"
+            + (string.IsNullOrWhiteSpace(preview.FallbackReason)
+                ? string.Empty
+                : $"{Environment.NewLine}Fallback reason: {preview.FallbackReason}")
             + Environment.NewLine + Environment.NewLine
             + _shaderPreviewInfo
             + Environment.NewLine + Environment.NewLine
@@ -1476,7 +1528,44 @@ internal sealed class MaterialShaderPreviewCoordinator
             ReapplyDockedMaterialEditor: _shaderPreviewIsMaterial,
             StartAnimation: preview.IsAnimated,
             AnimationFrames: ShaderAnimationFrames,
-            AnimationFps: ShaderPreviewService.FramesPerSecond);
+            AnimationFps: ShaderPreviewService.FramesPerSecond,
+            ExecutionMode: executionMode,
+            VariantDiagnostics: preview.VariantDiagnostics);
+    }
+
+    private static ShaderExecutionMode ResolveSceneExecutionMode(ShaderPreviewViewModel preview)
+    {
+        if (preview.ExecutionMode is { } sceneMode)
+        {
+            if (sceneMode == ShaderExecutionMode.OriginalNative
+                && preview.BackendKind.HasValue
+                && preview.BackendKind != ShaderPreviewBackendKind.Direct3D11)
+            {
+                return ShaderExecutionMode.CompatibleTranslation;
+            }
+            if (sceneMode == ShaderExecutionMode.OriginalNative
+                && preview.FallbackKind == ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback)
+            {
+                return ShaderExecutionMode.CompatibleTranslation;
+            }
+            return sceneMode;
+        }
+
+        if (preview.FallbackKind == ShaderPreviewFallbackKind.ApproximatedPbr)
+        {
+            return ShaderExecutionMode.ApproximateInterpretation;
+        }
+        if (preview.FallbackKind == ShaderPreviewFallbackKind.BasicFallback)
+        {
+            return ShaderExecutionMode.UnsupportedFallback;
+        }
+        if (preview.FallbackKind == ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback)
+        {
+            return ShaderExecutionMode.CompatibleTranslation;
+        }
+        return preview.BackendKind == ShaderPreviewBackendKind.Direct3D11
+            ? ShaderExecutionMode.OriginalNative
+            : ShaderExecutionMode.CompatibleTranslation;
     }
 
     private ShaderPreviewChangeAction BuildErrorChangeAction(string error)
@@ -1503,6 +1592,8 @@ internal sealed class MaterialShaderPreviewCoordinator
             hasNativeShaderBackend: ShaderPreviewRendererFactory.Default.IsAvailable);
 
         var report = diagnostic.BuildOverlayHeader()
+            + Environment.NewLine
+            + $"Execution mode: {ShaderExecutionMode.UnsupportedFallback}"
             + Environment.NewLine + Environment.NewLine
             + _shaderPreviewInfo
             + Environment.NewLine + Environment.NewLine
@@ -1513,7 +1604,34 @@ internal sealed class MaterialShaderPreviewCoordinator
             HideAnimationPlayback: true,
             Diagnostic: diagnostic,
             OverlayOrReportText: report,
-            StatusText: $"{diagnostic.BadgeLabel}: {error}");
+            StatusText: $"{diagnostic.BadgeLabel}: {error}",
+            ExecutionMode: ShaderExecutionMode.UnsupportedFallback,
+            VariantDiagnostics:
+            [
+                new ShaderVariantDiagnosticReport(
+                    ShaderName: _shaderPreviewShaderName,
+                    SubShaderIndex: -1,
+                    PassName: string.Empty,
+                    LightMode: string.Empty,
+                    ExecutionMode: ShaderExecutionMode.UnsupportedFallback,
+                    SourceIrFormat: string.Empty,
+                    TargetBackend: string.Empty,
+                    MatchedKeywords: Array.Empty<string>(),
+                    LocalKeywords: Array.Empty<string>(),
+                    GlobalKeywords: Array.Empty<string>(),
+                    DroppedKeywords: Array.Empty<string>(),
+                    ShaderRequirements: 0,
+                    Platform: string.Empty,
+                    Incompatibilities:
+                    [
+                        new ShaderVariantIncompatibility(
+                            ShaderResourceIncompatibilityKind.ValidationFailed,
+                            _shaderPreviewShaderName,
+                            Stage: "Preview",
+                            Detail: error)
+                    ],
+                    Notes: [error])
+            ]);
     }
 
     private static string? FirstNonEmpty(params string?[] candidates)

@@ -50,12 +50,15 @@ internal static class ComputeShaderRules
             prepareInputs(dispatch, null);
             foreach (var binding in dispatch.Kernel.Outputs)
             {
-                if (binding.Dimension is ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Texture2DArray)
+                if (binding.Dimension is ShaderPreviewTextureDimension.Texture2D
+                    or ShaderPreviewTextureDimension.Texture2DArray)
                 {
                     var target = dispatch.TextureOutputs?.GetValueOrDefault(binding.Name);
-                    if (target is not { UnorderedAccess: true, MipLevels: 1 } || target.Size <= 0 || target.Size > maxRenderSize ||
-                        target.Height != target.Size ||
-                        target.Dimension != binding.Dimension || target.ArraySize is <= 0 or > 2048 ||
+                    bool withinBounds = maxRenderSize <= 0
+                        || (target != null && target.Size <= maxRenderSize && target.Height <= maxRenderSize);
+                    if (target is not { UnorderedAccess: true } || target.MipLevels < 1 || target.Size <= 0 ||
+                        target.Height <= 0 || !withinBounds ||
+                        target.Dimension != binding.Dimension || target.ArraySize <= 0 ||
                         dispatch.Inputs?.Values.Contains(target) == true)
                     {
                         throw new InvalidDataException($"Invalid writable texture for '{binding.Name}'.");
@@ -65,7 +68,7 @@ internal static class ComputeShaderRules
                 }
                 if (binding.Dimension.HasValue)
                 {
-                    throw new NotSupportedException($"Compute output '{binding.Name}' requires an unsupported texture dimension.");
+                    throw new NotSupportedException($"Compute output '{binding.Name}' requires an unsupported texture dimension '{binding.Dimension.Value}'.");
                 }
                 var buffer = dispatch.ComputeBuffers?.GetValueOrDefault(binding.Name)
                     ?? throw new InvalidDataException($"No writable buffer is bound for '{binding.Name}'.");

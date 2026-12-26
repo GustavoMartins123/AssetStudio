@@ -58,7 +58,9 @@ internal static class VariantPairMatcher
         var key = BuildFilteredKeywordCacheKey(index, materialKeywords, allowedRuntimeKeywords);
         choices.TryGetValue(key, out var first);
         Exception? lastError = null;
-        if (first != null && TryPrepare(first) is { } cached)
+        List<string>? failureReasons = null;
+        HashSet<string>? seenFailureReasons = null;
+        if (first != null && TryPrepare(first, "cached") is { } cached)
         {
             return cached;
         }
@@ -77,7 +79,7 @@ internal static class VariantPairMatcher
         {
             var bestSet = index.MaterializeUnion(bestPair.PixelIndex, bestPair.VertexIndex);
             choices.TryAdd(key, bestSet);
-            if (TryPrepare(bestSet) is { } preparedBest)
+            if (TryPrepare(bestSet, "primary") is { } preparedBest)
             {
                 return preparedBest;
             }
@@ -96,19 +98,20 @@ internal static class VariantPairMatcher
         for (int i = startIdx; i < rankedPairs.Count; i++)
         {
             var candidateSet = index.MaterializeUnion(rankedPairs[i].PixelIndex, rankedPairs[i].VertexIndex);
-            if (TryPrepare(candidateSet) is { } prepared)
+            if (TryPrepare(candidateSet, $"candidate[{i}]") is { } prepared)
             {
                 return prepared;
             }
         }
 
+        string details = failureReasons is { Count: > 0 }
+            ? $" Attempts: {string.Join("; ", failureReasons)}"
+            : (lastError != null ? $" {lastError.Message}" : string.Empty);
         throw new NotSupportedException(
-            lastError != null
-                ? $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant. {lastError.Message}"
-                : $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant.",
+            $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant.{details}",
             lastError);
 
-        LegacyShaderPreviewPass? TryPrepare(IReadOnlySet<string> enabled)
+        LegacyShaderPreviewPass? TryPrepare(IReadOnlySet<string> enabled, string label)
         {
             try
             {
@@ -117,6 +120,11 @@ internal static class VariantPairMatcher
                 {
                     return prepared;
                 }
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"{label}[{FormatKeywordSet(enabled)}]",
+                    "failed compatibility predicate");
             }
             catch (InvalidDataException ex) when (ShaderPreviewReader.IsFatalProgramBlobException(ex))
             {
@@ -126,7 +134,12 @@ internal static class VariantPairMatcher
             }
             catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
             {
-                lastError = ex;
+                lastError ??= ex;
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"{label}[{FormatKeywordSet(enabled)}]",
+                    ex.Message);
             }
             return null;
         }
@@ -183,6 +196,8 @@ internal static class VariantPairMatcher
         var memoKey = (predicateMethodPtr, desiredKey, allowedKey);
 
         Exception? lastError = null;
+        List<string>? failureReasons = null;
+        HashSet<string>? seenFailureReasons = null;
         LegacyShaderPreviewPass? compiledFallback = initialFallback;
         if (predicateDict.TryGetValue(memoKey, out var cachedChoice))
         {
@@ -194,6 +209,11 @@ internal static class VariantPairMatcher
                     return cachedPrepared;
                 }
                 compiledFallback ??= cachedPrepared;
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"cached[{FormatKeywordSet(cachedChoice)}]",
+                    "failed compatibility predicate");
             }
             catch (InvalidDataException ex) when (ShaderPreviewReader.IsFatalProgramBlobException(ex))
             {
@@ -203,11 +223,21 @@ internal static class VariantPairMatcher
             }
             catch (NotSupportedException ex)
             {
-                lastError = ex;
+                lastError ??= ex;
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"cached[{FormatKeywordSet(cachedChoice)}]",
+                    ex.Message);
             }
             catch (InvalidDataException ex)
             {
-                lastError = ex;
+                lastError ??= ex;
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"cached[{FormatKeywordSet(cachedChoice)}]",
+                    ex.Message);
             }
         }
 
@@ -226,9 +256,10 @@ internal static class VariantPairMatcher
         {
             excludeP = bestPair.PixelIndex;
             excludeV = bestPair.VertexIndex;
+            HashSet<string>? bestSet = null;
             try
             {
-                var bestSet = index.MaterializeUnion(bestPair.PixelIndex, bestPair.VertexIndex);
+                bestSet = index.MaterializeUnion(bestPair.PixelIndex, bestPair.VertexIndex);
                 var prepared = reader.PreparePass(subShader, pass, bestSet, values);
                 if (isPassCompatible == null || isPassCompatible(prepared))
                 {
@@ -236,6 +267,11 @@ internal static class VariantPairMatcher
                     return prepared;
                 }
                 compiledFallback ??= prepared;
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"primary[{FormatKeywordSet(bestSet)}]",
+                    "failed compatibility predicate");
             }
             catch (InvalidDataException ex) when (ShaderPreviewReader.IsFatalProgramBlobException(ex))
             {
@@ -245,11 +281,21 @@ internal static class VariantPairMatcher
             }
             catch (NotSupportedException ex)
             {
-                lastError = ex;
+                lastError ??= ex;
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"primary[{FormatKeywordSet(bestSet)}]",
+                    ex.Message);
             }
             catch (InvalidDataException ex)
             {
-                lastError = ex;
+                lastError ??= ex;
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"primary[{FormatKeywordSet(bestSet)}]",
+                    ex.Message);
             }
         }
 
@@ -260,9 +306,10 @@ internal static class VariantPairMatcher
         for (int i = 0; i < ranked.Count; i++)
         {
             var candidate = ranked[i];
+            HashSet<string>? candidateSet = null;
             try
             {
-                var candidateSet = index.MaterializeUnion(candidate.PixelIndex, candidate.VertexIndex);
+                candidateSet = index.MaterializeUnion(candidate.PixelIndex, candidate.VertexIndex);
                 var prepared = reader.PreparePass(subShader, pass, candidateSet, values);
                 if (isPassCompatible == null || isPassCompatible(prepared))
                 {
@@ -270,6 +317,11 @@ internal static class VariantPairMatcher
                     return prepared;
                 }
                 compiledFallback ??= prepared;
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"candidate[{i}][{FormatKeywordSet(candidateSet)}]",
+                    "failed compatibility predicate");
             }
             catch (InvalidDataException ex) when (ShaderPreviewReader.IsFatalProgramBlobException(ex))
             {
@@ -279,27 +331,79 @@ internal static class VariantPairMatcher
             }
             catch (NotSupportedException ex)
             {
-                lastError = ex;
+                lastError ??= ex;
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"candidate[{i}][{FormatKeywordSet(candidateSet)}]",
+                    ex.Message);
             }
             catch (InvalidDataException ex)
             {
-                lastError = ex;
+                lastError ??= ex;
+                RecordCandidateFailure(
+                    ref failureReasons,
+                    ref seenFailureReasons,
+                    $"candidate[{i}][{FormatKeywordSet(candidateSet)}]",
+                    ex.Message);
             }
         }
 
         if (compiledFallback != null)
         {
+            if (failureReasons is { Count: > 0 })
+            {
+                Logger.Warning($"Pass '{pass.DisplayName}' returned fallback variant after candidate failures: {string.Join("; ", failureReasons)}");
+            }
             return compiledFallback;
         }
 
-        if (lastError != null)
+        if (lastError != null || failureReasons is { Count: > 0 })
         {
+            string details = failureReasons is { Count: > 0 }
+                ? string.Join("; ", failureReasons)
+                : lastError!.Message;
             throw new NotSupportedException(
-                $"Pass '{pass.DisplayName}' has no compatible D3D11 variant after relaxed keyword matching. {lastError.Message}",
+                $"Pass '{pass.DisplayName}' has no compatible D3D11 variant after relaxed keyword matching. Attempts: {details}",
                 lastError);
         }
 
         return reader.PreparePass(subShader, pass, desiredKeywords, values);
+    }
+
+    private static void RecordCandidateFailure(
+        ref List<string>? failureReasons,
+        ref HashSet<string>? seenFailureReasons,
+        string candidateLabel,
+        string reason)
+    {
+        string entry = $"{candidateLabel}: {reason}";
+        seenFailureReasons ??= new HashSet<string>(StringComparer.Ordinal);
+        if (!seenFailureReasons.Add(entry))
+        {
+            return;
+        }
+        failureReasons ??= new List<string>(4);
+        failureReasons.Add(entry);
+    }
+
+    private static string FormatKeywordSet(IReadOnlySet<string>? keywords)
+    {
+        if (keywords == null || keywords.Count == 0)
+        {
+            return "<none>";
+        }
+        var sorted = new string[keywords.Count];
+        int i = 0;
+        foreach (string kw in keywords)
+        {
+            sorted[i++] = kw;
+        }
+        if (sorted.Length > 1)
+        {
+            Array.Sort(sorted, StringComparer.Ordinal);
+        }
+        return string.Join(",", sorted);
     }
 
     internal static int ScoreUniversalVariant(

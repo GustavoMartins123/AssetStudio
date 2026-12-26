@@ -153,12 +153,38 @@ internal static class InstancedVariantSelector
             && a.Destination == b.Destination
             && a.SourceAlpha == b.SourceAlpha
             && a.DestinationAlpha == b.DestinationAlpha
+            && a.Operation == b.Operation
+            && a.AlphaOperation == b.AlphaOperation
             && a.ColorMask == b.ColorMask
             && a.AlphaToMask == b.AlphaToMask
+            && a.Conservative == b.Conservative
             && a.ZClip == b.ZClip
             && a.OffsetFactor == b.OffsetFactor
             && a.OffsetUnits == b.OffsetUnits
-            && a.Stencil == b.Stencil;
+            && a.Stencil == b.Stencil
+            && ColorTargetBlendsEqual(a.ColorTargetBlends, b.ColorTargetBlends);
+    }
+
+    private static bool ColorTargetBlendsEqual(
+        IReadOnlyList<PreviewRenderTargetBlendDesc>? left,
+        IReadOnlyList<PreviewRenderTargetBlendDesc>? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+        if (left == null || right == null || left.Count != right.Count)
+        {
+            return false;
+        }
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (left[i] != right[i])
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     internal static bool HaveIdenticalNonInstancingKeywords(IReadOnlyList<string> baseKeywords, IReadOnlyList<string> instancedKeywords)

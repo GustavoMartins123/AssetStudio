@@ -427,6 +427,9 @@ public sealed class Scene3DVisualCaptureService
         bool captureAttributions = request.CaptureDrawAttributions || request.CaptureIdBuffers;
         var uploadedMeshKeys = new Dictionary<int, int>();
         var preparedRealMaterials = new Dictionary<int, bool>();
+        var realMaterialFailureReasons = new Dictionary<int, string>();
+        var realMaterialIncompatibilities = captureAttributions ? new Dictionary<int, IReadOnlyList<ShaderVariantIncompatibility>>() : null;
+        var sceneIncompatibilities = new List<ShaderVariantIncompatibility>();
         var realMaterialAttributions = captureAttributions ? new Dictionary<int, RealMaterialAttributionInfo>() : null;
         var fallbackTextureMeta = new Dictionary<int, Scene3DFallbackTextureMetadata>();
         var fallbackTextureSamplers = new Dictionary<int, MaterialSamplerSettings>();
@@ -463,6 +466,8 @@ public sealed class Scene3DVisualCaptureService
         }
 
         int realShaderDrawCount = 0;
+        int originalNativeDrawCount = 0;
+        int compatibleTranslationDrawCount = 0;
         int fallbackPbrDrawCount = 0;
         bool hasTerrain = false;
         bool hasParticles = false;
@@ -522,6 +527,8 @@ public sealed class Scene3DVisualCaptureService
             bool isLightmapped = false;
             bool hasDirLm = false;
             bool hasShadowMask = false;
+            bool hasRealKey = false;
+            int candidateRealMatKey = 0;
             if (!SceneMaterialVariants.IsSpriteFallbackRenderItem(item) && (item.MaterialPathId != 0 || item.GameObjectPathId != 0))
             {
                 if (variants.TryGetRealMaterialKey(
@@ -538,6 +545,8 @@ public sealed class Scene3DVisualCaptureService
                     out hasDirLm,
                     out hasShadowMask))
                 {
+                    hasRealKey = true;
+                    candidateRealMatKey = realMatKey;
                     if (!preparedRealMaterials.TryGetValue(realMatKey, out bool ready))
                     {
                         var basePrepOpts = new Scene3DShaderPrepareOptions(
@@ -554,18 +563,54 @@ public sealed class Scene3DVisualCaptureService
                         try
                         {
                             var prepared = session.TryPrepareMaterial(snapshot, item, cache, cancellationToken, prepOpts);
-                            if (prepared != null && D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out _))
+                            if (prepared == null)
+                            {
+                                string nullReason = $"Material '{item.MaterialName}' (shader '{item.ShaderName}') returned no prepared shader scene.";
+                                realMaterialFailureReasons[realMatKey] = nullReason;
+                                var incomp = new ShaderVariantIncompatibility(
+                                    ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                                    item.ShaderName ?? item.MaterialName,
+                                    Stage: "MaterialPreparation",
+                                    Detail: nullReason);
+                                sceneIncompatibilities.Add(incomp);
+                                if (realMaterialIncompatibilities != null) realMaterialIncompatibilities[realMatKey] = [incomp];
+                                Logger.Warning(nullReason);
+                            }
+                            else if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
+                            {
+                                string reason = $"Shader '{prepared.Scene.ShaderName}' on '{item.MaterialName}' is incompatible with scene rendering: {unsupportedReason}";
+                                realMaterialFailureReasons[realMatKey] = reason;
+                                var incomp = new ShaderVariantIncompatibility(
+                                    ShaderResourceIncompatibilityKind.RenderStateIncompatible,
+                                    prepared.Scene.ShaderName,
+                                    Stage: "SceneRendering",
+                                    Detail: unsupportedReason);
+                                sceneIncompatibilities.Add(incomp);
+                                if (realMaterialIncompatibilities != null) realMaterialIncompatibilities[realMatKey] = [incomp];
+                                Logger.Warning(reason);
+                            }
+                            else
                             {
                                 renderer.AddMaterial(realMatKey, prepared.Scene);
                                 if (realMaterialAttributions != null)
                                 {
-                                    realMaterialAttributions[realMatKey] = ExtractRealMaterialAttributionInfo(prepared.Scene);
+                                    realMaterialAttributions[realMatKey] = ExtractRealMaterialAttributionInfo(prepared.Scene, device.BackendKind);
                                 }
                                 ready = true;
                             }
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException)
                         {
+                            string failReason = $"Shader preparation failed for '{item.MaterialName}' (shader '{item.ShaderName}'): {ex.GetType().Name}: {ex.Message}";
+                            realMaterialFailureReasons[realMatKey] = failReason;
+                            var incomp = new ShaderVariantIncompatibility(
+                                ShaderResourceIncompatibilityKind.ValidationFailed,
+                                item.ShaderName ?? item.MaterialName,
+                                Stage: "MaterialPreparation",
+                                Detail: $"{ex.GetType().Name}: {ex.Message}");
+                            sceneIncompatibilities.Add(incomp);
+                            if (realMaterialIncompatibilities != null) realMaterialIncompatibilities[realMatKey] = [incomp];
+                            Logger.Warning(failReason);
                             ready = false;
                         }
                         preparedRealMaterials[realMatKey] = ready;
@@ -625,11 +670,48 @@ public sealed class Scene3DVisualCaptureService
 
             if (!item.IsShadowsOnly)
             {
-                if (usedRealShader) realShaderDrawCount++;
-                else fallbackPbrDrawCount++;
+                if (usedRealShader)
+                {
+                    realShaderDrawCount++;
+                    if (realMaterialAttributions != null && realMaterialAttributions.TryGetValue(materialKey, out var realAttr))
+                    {
+                        if (realAttr.ExecutionMode == ShaderExecutionMode.OriginalNative) originalNativeDrawCount++;
+                        else if (realAttr.ExecutionMode == ShaderExecutionMode.CompatibleTranslation) compatibleTranslationDrawCount++;
+                    }
+                }
+                else
+                {
+                    fallbackPbrDrawCount++;
+                }
 
                 if (drawAttributionsByItemIndex != null && drawAttributionsByMaterialKey != null)
                 {
+                    string fallbackReason = string.Empty;
+                    IReadOnlyList<ShaderVariantIncompatibility>? itemIncompatibilities = null;
+                    if (!usedRealShader)
+                    {
+                        if (hasRealKey && realMaterialFailureReasons.TryGetValue(candidateRealMatKey, out var mappedReason))
+                        {
+                            fallbackReason = mappedReason;
+                        }
+                        else if (SceneMaterialVariants.IsSpriteFallbackRenderItem(item))
+                        {
+                            fallbackReason = "Sprite fallback render item uses synthesized PBR shading.";
+                        }
+                        else if (item.MaterialPathId == 0 && item.GameObjectPathId == 0)
+                        {
+                            fallbackReason = "Render item has no serialized material or object reference.";
+                        }
+                        else
+                        {
+                            fallbackReason = $"No real shader variant key resolved for material '{item.MaterialName}' (shader '{item.ShaderName}').";
+                        }
+                        if (hasRealKey && realMaterialIncompatibilities != null)
+                        {
+                            realMaterialIncompatibilities.TryGetValue(candidateRealMatKey, out itemIncompatibilities);
+                        }
+                    }
+
                     var attribution = BuildBundleDrawAttribution(
                         item,
                         materialKey,
@@ -641,6 +723,9 @@ public sealed class Scene3DVisualCaptureService
                         request.EnableShadows && variantEnableShadows,
                         variantEnableAdditionalLights,
                         defaultPipelineLabel,
+                        device.BackendKind.ToString(),
+                        fallbackReason,
+                        itemIncompatibilities,
                         snapshot,
                         serializedFilesByName!,
                         materialObjectCache!,
@@ -748,7 +833,10 @@ public sealed class Scene3DVisualCaptureService
             hasActiveTerrain: hasTerrain,
             hasActiveWorldSpaceUi: hasWorldSpaceUi,
             hasActivePostProcessing: hasPostFx,
-            tonemappingMode: tonemapMode);
+            tonemappingMode: tonemapMode,
+            originalNativeDrawCount: originalNativeDrawCount,
+            compatibleTranslationDrawCount: compatibleTranslationDrawCount,
+            incompatibilities: sceneIncompatibilities.Count > 0 ? sceneIncompatibilities : null);
 
         var conditions = new VisualCaptureConditions(
             BackendKind: device.BackendKind,
@@ -1685,6 +1773,7 @@ public sealed class Scene3DVisualCaptureService
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                Logger.Warning($"Skybox material preparation failed for '{environment.SkyboxMaterial.SourceFileName}#{environment.SkyboxMaterial.PathId}': {ex.GetType().Name}: {ex.Message}");
             }
         }
 
@@ -1820,18 +1909,23 @@ public sealed class Scene3DVisualCaptureService
                     var decalScene = isUrp
                         ? session.TryPrepareUrpDecalProjectorMaterial(environment, proj, cancellationToken, cache)
                         : session.TryPrepareHdrpDecalProjectorMaterial(environment, proj, cancellationToken, cache);
-                    if (decalScene != null && D3D11ShaderPreviewRenderer.SupportsSceneRendering(decalScene, out _))
+                    string? decalUnsupportedReason = null;
+                    if (decalScene != null && D3D11ShaderPreviewRenderer.SupportsSceneRendering(decalScene, out decalUnsupportedReason))
                     {
                         matKey = variants.ReserveKey();
                         renderer.AddMaterial(matKey, decalScene);
                     }
                     else
                     {
+                        Logger.Warning(decalScene == null
+                            ? $"Decal projector material '{proj.MaterialSourceFileName}#{proj.MaterialPathId}' produced no shader scene."
+                            : $"Decal projector shader '{decalScene.ShaderName}' is incompatible with scene rendering: {decalUnsupportedReason}");
                         matKey = 0;
                     }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    Logger.Warning($"Decal projector material preparation failed for '{proj.MaterialSourceFileName}#{proj.MaterialPathId}': {ex.GetType().Name}: {ex.Message}");
                     matKey = 0;
                 }
                 matKeys[id] = matKey;
@@ -2702,7 +2796,12 @@ public sealed class Scene3DVisualCaptureService
         int PassIndex,
         string LightMode,
         int RenderQueue,
-        IReadOnlyList<(string SlotName, string? AssetCacheKey)> TextureSlots);
+        IReadOnlyList<(string SlotName, string? AssetCacheKey)> TextureSlots,
+        ShaderExecutionMode ExecutionMode,
+        string SourceIrFormat,
+        string TargetBackend,
+        string FallbackReason,
+        IReadOnlyList<ShaderVariantIncompatibility> Incompatibilities);
 
     private static string ResolveEnvironmentPipelineLabel(Scene3DEnvironmentInfo? environment)
     {
@@ -2832,6 +2931,7 @@ public sealed class Scene3DVisualCaptureService
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                Logger.Warning($"Failed to resolve material texture slot '{slotName}' (PathID {pathId}) for attribution: {ex.GetType().Name}: {ex.Message}");
             }
 
             map.TryAdd(slotName, (pathId, name));
@@ -2840,7 +2940,7 @@ public sealed class Scene3DVisualCaptureService
         return map;
     }
 
-    private static RealMaterialAttributionInfo ExtractRealMaterialAttributionInfo(ShaderPreviewScene scene)
+    private static RealMaterialAttributionInfo ExtractRealMaterialAttributionInfo(ShaderPreviewScene scene, ShaderPreviewBackendKind backendKind)
     {
         ShaderPreviewDraw? firstDraw = null;
         int firstDrawIndex = -1;
@@ -2887,6 +2987,34 @@ public sealed class Scene3DVisualCaptureService
                 .Select(static kv => (kv.Key, kv.Value.AssetCacheKey))
                 .ToArray();
 
+        string sourceIrFormat = string.Empty;
+        if (selectedDraw != null)
+        {
+            sourceIrFormat = AssetStudio.Avalonia.Services.Shaders.Preparation.CompatibilityAndFallbackStage.TryDetectStageIrLabel(selectedDraw.Pass.Fragment.Bytecode)
+                ?? AssetStudio.Avalonia.Services.Shaders.Preparation.CompatibilityAndFallbackStage.TryDetectStageIrLabel(selectedDraw.Pass.Vertex.Bytecode)
+                ?? string.Empty;
+        }
+        bool isNativeBackendIr = (backendKind == ShaderPreviewBackendKind.Direct3D11 && sourceIrFormat == "DXBC")
+            || (backendKind == ShaderPreviewBackendKind.Vulkan && sourceIrFormat == "SPIR-V")
+            || (backendKind == ShaderPreviewBackendKind.OpenGL && sourceIrFormat is "GLSL" or "GLSL-ES");
+        var executionMode = scene.ExecutionMode;
+        if (executionMode == ShaderExecutionMode.OriginalNative && !string.IsNullOrEmpty(sourceIrFormat) && !isNativeBackendIr)
+        {
+            executionMode = ShaderExecutionMode.CompatibleTranslation;
+        }
+
+        var incompatibilities = new List<ShaderVariantIncompatibility>();
+        for (int i = 0; i < scene.VariantDiagnostics.Count; i++)
+        {
+            var diagIncomps = scene.VariantDiagnostics[i].Incompatibilities;
+            if (diagIncomps.Count > 0)
+            {
+                incompatibilities.AddRange(diagIncomps);
+            }
+        }
+        string fallbackReason = scene.FallbackReason
+            ?? (scene.FallbackNotes.Count > 0 ? string.Join("; ", scene.FallbackNotes) : string.Empty);
+
         return new RealMaterialAttributionInfo(
             ShaderName: scene.ShaderName,
             RenderPipeline: FormatPipelineKind(scene.PipelineKind),
@@ -2895,7 +3023,12 @@ public sealed class Scene3DVisualCaptureService
             PassIndex: selectedIndex,
             LightMode: lightMode,
             RenderQueue: scene.RenderQueue,
-            TextureSlots: textureSlots);
+            TextureSlots: textureSlots,
+            ExecutionMode: executionMode,
+            SourceIrFormat: sourceIrFormat,
+            TargetBackend: backendKind.ToString(),
+            FallbackReason: fallbackReason,
+            Incompatibilities: incompatibilities.Count == 0 ? Array.Empty<ShaderVariantIncompatibility>() : incompatibilities);
     }
 
     private static bool IsPrimaryColorLightMode(string lightMode) =>
@@ -2918,6 +3051,9 @@ public sealed class Scene3DVisualCaptureService
         bool enableShadows,
         bool enableAdditionalLights,
         string defaultPipelineLabel,
+        string targetBackend,
+        string fallbackReason,
+        IReadOnlyList<ShaderVariantIncompatibility>? fallbackIncompatibilities,
         Scene3DPreviewSnapshot snapshot,
         Dictionary<string, SerializedFile> filesByName,
         Dictionary<(string FileName, long PathId), Material?> materialCache,
@@ -2957,7 +3093,12 @@ public sealed class Scene3DVisualCaptureService
                 PassName: realInfo.PassName,
                 PassIndex: realInfo.PassIndex,
                 LightMode: realInfo.LightMode,
-                RenderQueue: realInfo.RenderQueue);
+                RenderQueue: realInfo.RenderQueue,
+                ExecutionMode: realInfo.ExecutionMode,
+                SourceIrFormat: realInfo.SourceIrFormat,
+                TargetBackend: realInfo.TargetBackend,
+                FallbackReason: realInfo.FallbackReason,
+                Incompatibilities: realInfo.Incompatibilities);
         }
 
         fallbackAttributionData.TryGetValue(materialKey, out var fallbackData);
@@ -2987,7 +3128,12 @@ public sealed class Scene3DVisualCaptureService
             PassName: "FallbackPbr",
             PassIndex: 0,
             LightMode: "ForwardBase",
-            RenderQueue: fallbackData?.RenderQueue ?? (item.AlphaMode == 2 ? 3000 : (item.AlphaMode == 1 ? 2450 : 2000)));
+            RenderQueue: fallbackData?.RenderQueue ?? (item.AlphaMode == 2 ? 3000 : (item.AlphaMode == 1 ? 2450 : 2000)),
+            ExecutionMode: ShaderExecutionMode.ApproximateInterpretation,
+            SourceIrFormat: string.Empty,
+            TargetBackend: targetBackend,
+            FallbackReason: fallbackReason,
+            Incompatibilities: fallbackIncompatibilities);
     }
 
     private static IReadOnlyList<Scene3DTextureBindingAttribution> BuildRealTextureAttributions(
@@ -3136,7 +3282,11 @@ public sealed class Scene3DVisualCaptureService
                 PassName: "FallbackPbr",
                 PassIndex: 0,
                 LightMode: "ForwardBase",
-                RenderQueue: matData?.RenderQueue ?? 2000);
+                RenderQueue: matData?.RenderQueue ?? 2000,
+                ExecutionMode: ShaderExecutionMode.ApproximateInterpretation,
+                SourceIrFormat: "Synthetic",
+                TargetBackend: renderPipeline,
+                FallbackReason: "Synthetic PBR reference scene.");
             byItemIndex[draw.ItemIndex] = attribution;
             byMaterialKey.TryAdd(draw.MaterialKey, attribution);
         }

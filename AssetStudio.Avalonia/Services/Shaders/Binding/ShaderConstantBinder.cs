@@ -50,6 +50,26 @@ internal static class ShaderConstantBinder
         PackConstantsInto(destination, buffer, in resolver, unusedVertexParameter, allowSoft);
     }
 
+    internal static void BindConstantsInto(
+        Span<byte> destination, ShaderPreviewScene scene, ShaderPreviewDraw draw, ShaderPreviewBuffer buffer,
+        NumericsMatrix4x4 view, NumericsMatrix4x4 projection, NumericsVector3 eye,
+        int width, int height, IReadOnlySet<string> captures,
+        float time, float deltaTime, BuiltInLightingPreview? lighting,
+        IReadOnlyDictionary<string, ShaderPreviewTexture>? cameraTextures,
+        MotionPreviewFrame? motion, NumericsMatrix4x4? billboardTransform,
+        ShaderPreviewParameter? unusedVertexParameter,
+        List<ShaderVariantIncompatibility>? diagnostics)
+    {
+        int safeWidth = Math.Max(1, width);
+        int safeHeight = Math.Max(1, height);
+        var provider = scene.PipelineProvider;
+        bool allowSoft = provider?.AllowSoftUniformFallbacks == true || scene.UniversalPipeline;
+        var resolver = new DrawConstantResolver(
+            scene, draw, buffer, view, projection, eye, safeWidth, safeHeight, captures,
+            time, deltaTime, lighting, cameraTextures, motion, billboardTransform, provider, allowSoft, diagnostics);
+        PackConstantsInto(destination, buffer, in resolver, unusedVertexParameter, allowSoft);
+    }
+
     internal static byte[] BindComputeConstants(ShaderPreviewBuffer buffer, ShaderPreviewProgramOperation operation)
     {
         var resolver = new ComputeConstantResolver(operation);
@@ -93,12 +113,7 @@ internal static class ShaderConstantBinder
             bool isFloatType = parameter.Type is 0 or 3;
             if (parameter.IsMatrix)
             {
-                int rowBytes = parameter.Columns * sizeof(float);
-                int strideBytes = parameter.Rows * 16;
-                if (!isFloatType || parameter.Rows is < 1 or > 4 || parameter.Columns is < 1 or > 4 ||
-                    (!allowSoftConversions && (parameter.Rows != 4 || parameter.Columns != 4)) ||
-                    parameter.Offset > data.Length - strideBytes ||
-                    parameter.ArraySize > (data.Length - parameter.Offset) / strideBytes)
+                if (!isFloatType || parameter.Rows is < 1 or > 4 || parameter.Columns is < 1 or > 4)
                 {
                     if (allowSoftConversions)
                     {
@@ -106,18 +121,42 @@ internal static class ShaderConstantBinder
                     }
                     throw new NotSupportedException($"Unsupported shader matrix layout for '{parameter.Name}'.");
                 }
+
+                bool columnPackedFromReflection = !parameter.IsRowMajor
+                    && parameter.ElementStrideBytes > 0
+                    && parameter.Rows != parameter.Columns
+                    && parameter.ElementStrideBytes >= (parameter.Columns - 1) * 16 + parameter.Rows * sizeof(float);
+                int majorDim = columnPackedFromReflection ? parameter.Columns : parameter.Rows;
+                int minorDim = columnPackedFromReflection ? parameter.Rows : parameter.Columns;
+                int rowBytes = minorDim * sizeof(float);
+                int minElemBytes = (majorDim - 1) * 16 + rowBytes;
+                int strideBytes = parameter.ElementStrideBytes > 0 ? parameter.ElementStrideBytes : majorDim * 16;
+
+                if (parameter.Offset > data.Length - minElemBytes ||
+                    (parameter.ArraySize > 1 && (strideBytes < minElemBytes || parameter.ArraySize - 1 > (data.Length - minElemBytes - parameter.Offset) / strideBytes)))
+                {
+                    if (allowSoftConversions)
+                    {
+                        continue;
+                    }
+                    throw new NotSupportedException($"Unsupported shader matrix layout for '{parameter.Name}' (rows={parameter.Rows}, cols={parameter.Columns}, stride={strideBytes}, offset={parameter.Offset}, cbSize={data.Length}).");
+                }
                 for (int element = 0; element < parameter.ArraySize; element++)
                 {
                     var matrix = resolver.ResolveMatrix(parameter.Name, parameter.ArraySize, element);
+                    if (parameter.IsRowMajor)
+                    {
+                        matrix = NumericsMatrix4x4.Transpose(matrix);
+                    }
                     int elemOffset = parameter.Offset + strideBytes * element;
-                    if (parameter.Rows == 4 && parameter.Columns == 4)
+                    if (majorDim == 4 && minorDim == 4)
                     {
                         MemoryMarshal.Write(data[elemOffset..], in matrix);
                     }
                     else
                     {
                         var matrixBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(in matrix, 1));
-                        for (int r = 0; r < parameter.Rows; r++)
+                        for (int r = 0; r < majorDim; r++)
                         {
                             matrixBytes.Slice(r * 16, rowBytes).CopyTo(data.Slice(elemOffset + r * 16, rowBytes));
                         }
@@ -147,8 +186,26 @@ internal static class ShaderConstantBinder
                     }
                     else
                     {
+                        bool hasExactInt = false;
+                        int capturedExactInt = 0;
+                        if (parameter.Type is 1 or 4 or 5)
+                        {
+                            hasExactInt = resolver.TryResolveInt32(parameter.Name, parameter.ArraySize, element, out capturedExactInt);
+                        }
                         for (int component = 0; component < parameter.Columns; component++)
                         {
+                            if (hasExactInt && component == 0)
+                            {
+                                if (parameter.Type == 5)
+                                {
+                                    BinaryPrimitives.WriteUInt32LittleEndian(destination[(component * 4)..], unchecked((uint)capturedExactInt));
+                                }
+                                else
+                                {
+                                    BinaryPrimitives.WriteInt32LittleEndian(destination[(component * 4)..], capturedExactInt);
+                                }
+                                continue;
+                            }
                             float integer = components[component];
                             if (parameter.Type == 2)
                             {

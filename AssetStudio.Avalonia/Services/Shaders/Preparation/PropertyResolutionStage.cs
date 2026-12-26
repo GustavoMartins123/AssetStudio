@@ -20,7 +20,7 @@ internal static class PropertyResolutionStage
         var values = new Dictionary<string, NumericsVector4>(reader.Values, StringComparer.Ordinal);
         var textureSlots = new Dictionary<string, UnityTexEnv>(StringComparer.Ordinal);
 
-        ApplyMaterialSavedProperties(material, values, textureSlots);
+        ApplyMaterialSavedProperties(material, values, textureSlots, ctx.IntValues);
 
         if (ctx.SceneOptions is { ShaderVectors: { } shaderVectors, ScenePipeline: not RenderPipelineKind.Hdrp })
         {
@@ -141,7 +141,14 @@ internal static class PropertyResolutionStage
     internal static void ApplyMaterialSavedProperties(
         Material? material,
         Dictionary<string, NumericsVector4> values,
-        Dictionary<string, UnityTexEnv> textureSlots)
+        Dictionary<string, UnityTexEnv> textureSlots) =>
+        ApplyMaterialSavedProperties(material, values, textureSlots, intValues: null);
+
+    internal static void ApplyMaterialSavedProperties(
+        Material? material,
+        Dictionary<string, NumericsVector4> values,
+        Dictionary<string, UnityTexEnv> textureSlots,
+        Dictionary<string, int>? intValues)
     {
         if (material == null)
         {
@@ -150,14 +157,20 @@ internal static class PropertyResolutionStage
         foreach (var (name, value) in material.m_SavedProperties.m_Floats)
         {
             values[name] = new NumericsVector4(value, 0, 0, 0);
+            intValues?.Remove(name);
         }
         foreach (var (name, value) in material.m_SavedProperties.m_Ints)
         {
             values[name] = new NumericsVector4(value, 0, 0, 0);
+            if (intValues != null)
+            {
+                intValues[name] = value;
+            }
         }
         foreach (var (name, value) in material.m_SavedProperties.m_Colors)
         {
             values[name] = new NumericsVector4(value.R, value.G, value.B, value.A);
+            intValues?.Remove(name);
         }
         foreach (var (name, slot) in material.m_SavedProperties.m_TexEnvs)
         {
