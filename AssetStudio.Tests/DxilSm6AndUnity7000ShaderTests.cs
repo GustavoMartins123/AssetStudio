@@ -305,14 +305,48 @@ public sealed class DxilSm6AndUnity7000ShaderTests(ITestOutputHelper output)
         byte[] truncatedBc = [0x42, 0x43, 0xC0, 0xDE, 0x21, 0x0C, 0x00, 0x00];
         Assert.ThrowsAny<IOException>(() => LlvmBitcodeReader.Read(truncatedBc));
 
-        // 8. Non-zero register space (register(b0, space1)) parses cleanly in reflection,
-        //    but fails closed with NotSupportedException in Vulkan SPIR-V translation!
+        // Non-zero register space (register(b0, space1)) parses cleanly in reflection,
+        // maps to DescriptorSet 1 when profile maxBoundDescriptorSets allows it,
+        // and fails closed when space exceeds profile maxBoundDescriptorSets.
         var space1Prog = DxilProgramParser.Parse(Space1Dxil.Value);
         var cbSpace1 = Assert.Single(space1Prog.Reflection.ConstantBuffers);
         Assert.Equal(1u, cbSpace1.Space);
+        byte[] space1Spv = translator.Resolve(Space1Dxil.Value, PreviewShaderIrFormat.Dxil, ShaderPreviewProgramKind.Compute, "main");
+        Assert.NotEmpty(space1Spv);
+        bool space1ValOk = AssetStudio.Avalonia.Services.SpirV.SpirVExternalValidator.TryValidateWithSpirVVal(
+            space1Spv, "vulkan1.1", out string? space1ValDiag, out bool space1ToolAvailable);
+        Assert.True(space1ToolAvailable, "spirv-val must be installed and available on PATH.");
+        Assert.True(space1ValOk, $"spirv-val failed for Space1Dxil: {space1ValDiag}");
+        var space1Reflector = new VulkanSpirVReflector(
+            AssetStudio.Avalonia.Services.SpirV.SpirVConstants.Version13,
+            new VulkanApi.VkPhysicalDeviceLimits
+            {
+                MaxPerStageDescriptorSampledImages = 1024u,
+                MaxPerStageDescriptorSamplers = 1024u,
+                MaxPerStageResources = 1024u,
+                MaxBoundDescriptorSets = 4u
+            },
+            updateAfterBind: false,
+            new PreviewDeviceCapabilities(
+                SupportsCompute: true,
+                SupportsAppendBuffer: true,
+                SupportsVertexRenderTargetArrayIndex: true,
+                SupportsClipControlZeroToOne: true,
+                SupportsS3tc: true,
+                SupportsRgtc: true,
+                SupportsBptc: true,
+                MaxMsaaSamples: 4,
+                IsSoftwareRenderer: false,
+                SupportsNativeSpirV: true,
+                SupportsSeparateSamplers: true));
+        var space1Refl = space1Reflector.ReflectSpirV(space1Spv, ShaderPreviewProgramKind.Compute, runtimeTextureCount: 0);
+        Assert.Contains(space1Refl.DescriptorBindings, static b => b.Set == 1 && b.DescriptorType == VulkanApi.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        var space1RestrictedTranslator = new VulkanShaderTranslator(
+            VulkanShaderTargetProfile.DefaultVulkan11 with { MaxBoundDescriptorSets = 1u });
         var spaceEx = Assert.Throws<NotSupportedException>(() =>
-            translator.Resolve(Space1Dxil.Value, PreviewShaderIrFormat.Dxil, ShaderPreviewProgramKind.Compute, "main"));
-        Assert.Contains("space 1", spaceEx.Message, StringComparison.OrdinalIgnoreCase);
+            space1RestrictedTranslator.Resolve(Space1Dxil.Value, PreviewShaderIrFormat.Dxil, ShaderPreviewProgramKind.Compute, "main"));
+        Assert.Contains("register space 1", spaceEx.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("maxBoundDescriptorSets", spaceEx.Message, StringComparison.OrdinalIgnoreCase);
 
         // 9. Dynamic non-constant handle index in SM 6.6 CreateHandleFromBinding -> fail closed (never fallback to lower)
         var dynHandleEx = Assert.Throws<NotSupportedException>(() =>
