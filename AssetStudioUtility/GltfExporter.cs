@@ -76,9 +76,14 @@ namespace AssetStudio
         private const int TargetArrayBuffer = 34962;
         private const int TargetElementArrayBuffer = 34963;
 
+        private const int MagFilterNearest = 9728;
         private const int MagFilterLinear = 9729;
+        private const int MinFilterNearestMipmapNearest = 9984;
+        private const int MinFilterLinearMipmapNearest = 9985;
         private const int MinFilterLinearMipmapLinear = 9987;
         private const int WrapRepeat = 10497;
+        private const int WrapClampToEdge = 33071;
+        private const int WrapMirroredRepeat = 33648;
 
         private readonly bool _binary;
         private readonly float _scaleFactor;
@@ -105,6 +110,7 @@ namespace AssetStudio
         private readonly List<GltfMaterial> _materials = new List<GltfMaterial>();
         private readonly List<MaterialConversionDiagnostic> _materialDiagnostics = new List<MaterialConversionDiagnostic>();
         private readonly List<GltfTexture> _textures = new List<GltfTexture>();
+        private readonly List<GltfSampler> _samplers = new List<GltfSampler>();
         private readonly List<GltfImage> _images = new List<GltfImage>();
         private readonly List<GltfAnimation> _animations = new List<GltfAnimation>();
         private readonly List<GltfCamera> _cameras = new List<GltfCamera>();
@@ -129,7 +135,10 @@ namespace AssetStudio
         private readonly Dictionary<string, ImportedTexture> _sourceTextureMap = new Dictionary<string, ImportedTexture>(StringComparer.Ordinal);
         private readonly Dictionary<string, ImportedTexture> _sourceTextureMapIgnoreCase = new Dictionary<string, ImportedTexture>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, int> _textureIndexByKey = new Dictionary<string, int>(StringComparer.Ordinal);
-        private readonly Dictionary<string, (int TextureIndex, bool HasMetallicMap, bool HasRoughnessMap)> _packedMrCache =
+        private readonly Dictionary<string, int> _imageIndexByKey = new Dictionary<string, int>(StringComparer.Ordinal);
+        private readonly Dictionary<(int MagFilter, int MinFilter, int WrapS, int WrapT), int> _samplerIndexByKey =
+            new Dictionary<(int, int, int, int), int>();
+        private readonly Dictionary<string, (int ImageIndex, bool HasMetallicMap, bool HasRoughnessMap)> _packedMrCache =
             new Dictionary<string, (int, bool, bool)>(StringComparer.Ordinal);
         private readonly HashSet<string> _usedExternalTextureFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -378,6 +387,9 @@ namespace AssetStudio
             _sourceTextureMap.Clear();
             _sourceTextureMapIgnoreCase.Clear();
             _textureIndexByKey.Clear();
+            _imageIndexByKey.Clear();
+            _samplers.Clear();
+            _samplerIndexByKey.Clear();
             _packedMrCache.Clear();
             _usedExternalTextureFiles.Clear();
             _morphTargetsByPath.Clear();

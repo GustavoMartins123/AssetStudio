@@ -121,7 +121,62 @@ internal sealed class ModelTextureQueue(ImageFormat imageFormat)
                     SkiaSharp.SKBitmap? bitmap;
                     try
                     {
-                        bitmap = item.Texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: item.ForceNormalMapUnpack);
+                        var format = item.Texture.m_TextureFormat;
+                        if (item.ForceNormalMapUnpack
+                            && format is TextureFormat.BC5 or TextureFormat.EAC_RG or TextureFormat.EAC_RG_SIGNED)
+                        {
+                            bitmap = item.Texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: true);
+                        }
+                        else if (item.ForceNormalMapUnpack && NormalMapReconstruction.IsAstcFormat(format))
+                        {
+                            bitmap = item.Texture.ConvertToImage(flip: true, unpackNormalMap: false);
+                            if (bitmap != null && bitmap.ColorType == SkiaSharp.SKColorType.Bgra8888 && bitmap.Width > 0 && bitmap.Height > 0)
+                            {
+                                var pixels = bitmap.GetWritablePixelSpan();
+                                int rowBytes = bitmap.RowBytes;
+                                int rowSpanBytes = checked(bitmap.Width * 4);
+                                long totalBytes = (long)rowSpanBytes * bitmap.Height;
+                                if (totalBytes > 0 && totalBytes <= int.MaxValue)
+                                {
+                                    if (rowBytes == rowSpanBytes && pixels.Length >= (int)totalBytes)
+                                    {
+                                        Texture2DConverter.UnpackNormalMapBgra32(
+                                            pixels.Slice(0, (int)totalBytes),
+                                            format,
+                                            isNormalMap: true,
+                                            forceUnpack: false);
+                                    }
+                                    else if (rowBytes > rowSpanBytes)
+                                    {
+                                        byte[] scratch = BigArrayPool<byte>.Shared.Rent((int)totalBytes);
+                                        try
+                                        {
+                                            var contiguous = scratch.AsSpan(0, (int)totalBytes);
+                                            for (int y = 0; y < bitmap.Height; y++)
+                                            {
+                                                pixels.Slice(y * rowBytes, rowSpanBytes).CopyTo(contiguous.Slice(y * rowSpanBytes, rowSpanBytes));
+                                            }
+                                            if (Texture2DConverter.UnpackNormalMapBgra32(contiguous, format, isNormalMap: true, forceUnpack: false))
+                                            {
+                                                for (int y = 0; y < bitmap.Height; y++)
+                                                {
+                                                    contiguous.Slice(y * rowSpanBytes, rowSpanBytes).CopyTo(pixels.Slice(y * rowBytes, rowSpanBytes));
+                                                }
+                                            }
+                                        }
+                                        finally
+                                        {
+                                            BigArrayPool<byte>.Shared.Return(scratch);
+                                        }
+                                    }
+                                }
+                                GC.KeepAlive(bitmap);
+                            }
+                        }
+                        else
+                        {
+                            bitmap = item.Texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: false);
+                        }
                     }
                     catch (Exception ex) when (ex is DllNotFoundException or TypeInitializationException or BadImageFormatException)
                     {

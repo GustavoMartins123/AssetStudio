@@ -163,29 +163,23 @@ namespace AssetStudio
             }
 
             // Fill HDRP/URP texture slots declared in UnityShaderMetadata when source textures are present.
-            if (diffuseTex == null && TryResolveMetadataTexture(meta, out var metaDiffuseTex, "_BaseColorMap", "_UnlitColorMap", "_BaseMap", "_BaseColorMap0"))
+            if (diffuseTex == null && TryResolveMetadataTexture(mat, meta, out var metaDiffuseTex, "_BaseColorMap", "_UnlitColorMap", "_BaseMap", "_BaseColorMap0"))
             {
                 diffuseTex = metaDiffuseTex;
             }
-            if (normalTex == null && TryResolveMetadataTexture(meta, out var metaNormalTex, "_NormalMap", "_BumpMap", "_NormalMap0"))
+            if (normalTex == null && TryResolveMetadataTexture(mat, meta, out var metaNormalTex, "_NormalMap", "_BumpMap", "_NormalMap0"))
             {
                 normalTex = metaNormalTex;
             }
-            if (emissiveTex == null && TryResolveMetadataTexture(meta, out var metaEmissiveTex, "_EmissiveColorMap", "_EmissionMap"))
+            if (emissiveTex == null && TryResolveMetadataTexture(mat, meta, out var metaEmissiveTex, "_EmissiveColorMap", "_EmissionMap"))
             {
                 emissiveTex = metaEmissiveTex;
             }
             if (hdrpMaskTex == null && !string.IsNullOrEmpty(hdrpMaskTextureName) && FindSourceTexture(hdrpMaskTextureName) != null)
             {
-                hdrpMaskTex = new ImportedMaterialTexture
-                {
-                    Name = hdrpMaskTextureName,
-                    Dest = 3,
-                    Scale = new Vector2(1f, 1f),
-                    Offset = Vector2.Zero
-                };
+                hdrpMaskTex = BuildMetadataTextureEntry(mat, meta, hdrpMaskTextureName, dest: 3, "_MaskMap", "_MaskMap0");
             }
-            if (isUrpSpecularWorkflow && specularTex == null && TryResolveMetadataTexture(meta, out var metaSpecTex, "_SpecGlossMap"))
+            if (isUrpSpecularWorkflow && specularTex == null && TryResolveMetadataTexture(mat, meta, out var metaSpecTex, "_SpecGlossMap"))
             {
                 specularTex = metaSpecTex;
             }
@@ -226,7 +220,7 @@ namespace AssetStudio
 
             if (diffuseTex != null)
             {
-                if (TryRegisterTexture(diffuseTex.Name, out int baseColorTexIdx))
+                if (TryRegisterTexture(diffuseTex.Name, out int baseColorTexIdx, diffuseTex))
                 {
                     gltfMat.BaseColorTexture = CreateTextureInfo(baseColorTexIdx, diffuseTex);
                     consumedTextureNames.Add(diffuseTex.Name);
@@ -256,6 +250,7 @@ namespace AssetStudio
                         mMin, mMax,
                         aoMin, aoMax,
                         sMin, sMax,
+                        hdrpMaskTex,
                         out int hdrpMrTexIdx,
                         out int hdrpAoTexIdx))
                 {
@@ -291,6 +286,7 @@ namespace AssetStudio
                         srcMetal,
                         srcRough,
                         roughnessTex?.Name,
+                        metallicTex ?? roughnessTex,
                         out int mrTexIdx,
                         out bool hasMetallicMap,
                         out bool hasRoughnessMap))
@@ -313,7 +309,7 @@ namespace AssetStudio
             else if (!hdrpMaskUnpacked && specularTex != null)
             {
                 var srcSpec = FindSourceTexture(specularTex.Name);
-                if (srcSpec != null && TryPackSpecularGlossToRoughnessTexture(matName, srcSpec, out int specMrTexIdx))
+                if (srcSpec != null && TryPackSpecularGlossToRoughnessTexture(matName, srcSpec, specularTex, out int specMrTexIdx))
                 {
                     gltfMat.MetallicRoughnessTexture = CreateTextureInfo(specMrTexIdx, specularTex);
                     gltfMat.MetallicFactor = 0f;
@@ -335,7 +331,7 @@ namespace AssetStudio
 
             if (normalTex != null)
             {
-                if (TryRegisterTexture(normalTex.Name, out int normalTexIdx))
+                if (TryRegisterTexture(normalTex.Name, out int normalTexIdx, normalTex))
                 {
                     gltfMat.NormalTexture = CreateTextureInfo(normalTexIdx, normalTex);
                     consumedTextureNames.Add(normalTex.Name);
@@ -363,7 +359,7 @@ namespace AssetStudio
 
             if (occlusionTex != null)
             {
-                if (TryRegisterOcclusionTexture(matName, occlusionTex.Name, out int occTexIdx))
+                if (TryRegisterOcclusionTexture(matName, occlusionTex.Name, occlusionTex, out int occTexIdx))
                 {
                     gltfMat.OcclusionTexture = CreateTextureInfo(occTexIdx, occlusionTex);
                     consumedTextureNames.Add(occlusionTex.Name);
@@ -413,7 +409,7 @@ namespace AssetStudio
             }
             if (emissiveTex != null)
             {
-                if (TryRegisterTexture(emissiveTex.Name, out int emTexIdx))
+                if (TryRegisterTexture(emissiveTex.Name, out int emTexIdx, emissiveTex))
                 {
                     gltfMat.EmissiveTexture = CreateTextureInfo(emTexIdx, emissiveTex);
                     gltfMat.EmissiveFactor = hasEmissiveColor ? emissive : new[] { 1f, 1f, 1f };
@@ -695,32 +691,113 @@ namespace AssetStudio
         }
 
         private bool TryResolveMetadataTexture(
+            ImportedMaterial mat,
             ImportedUnityShaderMetadata? meta,
             out ImportedMaterialTexture? resolved,
             params string[] slotNames)
         {
             resolved = null;
-            if (TryGetMetadataTexture(meta, out var texName, slotNames)
+            if (TryGetMetadataTexture(meta, out var texName, out var matchedSlot, slotNames)
                 && !string.IsNullOrEmpty(texName)
                 && FindSourceTexture(texName) != null)
             {
-                resolved = new ImportedMaterialTexture
-                {
-                    Name = texName,
-                    Scale = new Vector2(1f, 1f),
-                    Offset = Vector2.Zero
-                };
+                resolved = BuildMetadataTextureEntry(mat, meta, texName, dest: 0, matchedSlot ?? string.Empty);
                 return true;
             }
             return false;
+        }
+
+        private static ImportedMaterialTexture BuildMetadataTextureEntry(
+            ImportedMaterial mat,
+            ImportedUnityShaderMetadata? meta,
+            string texName,
+            int dest,
+            params string[] slotNames)
+        {
+            ImportedMaterialTexture? existing = null;
+            ImportedMaterialTexture? nameFallback = null;
+            if (mat.Textures != null)
+            {
+                for (int i = 0; i < mat.Textures.Count; i++)
+                {
+                    var candidate = mat.Textures[i];
+                    if (candidate != null && string.Equals(candidate.Name, texName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (candidate.Dest == dest)
+                        {
+                            existing = candidate;
+                            break;
+                        }
+                        nameFallback ??= candidate;
+                    }
+                }
+            }
+            existing ??= nameFallback;
+
+            Vector2 scale = existing != null ? existing.Scale : new Vector2(1f, 1f);
+            Vector2 offset = existing != null ? existing.Offset : Vector2.Zero;
+            int uvChannel = existing?.UvChannel ?? 0;
+
+            if (meta?.TextureTransforms != null)
+            {
+                foreach (var slot in slotNames)
+                {
+                    if (string.IsNullOrEmpty(slot)) continue;
+                    float[]? transform = null;
+                    if (!meta.TextureTransforms.TryGetValue(slot, out transform))
+                    {
+                        foreach (var kv in meta.TextureTransforms)
+                        {
+                            if (string.Equals(kv.Key, slot, StringComparison.OrdinalIgnoreCase))
+                            {
+                                transform = kv.Value;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (transform is { Length: >= 4 })
+                    {
+                        scale = new Vector2(SanitizeFloat(transform[0], 1f), SanitizeFloat(transform[1], 1f));
+                        offset = new Vector2(SanitizeFloat(transform[2], 0f), SanitizeFloat(transform[3], 0f));
+                        if (transform.Length >= 5 && float.IsFinite(transform[4]))
+                        {
+                            uvChannel = Math.Max(0, (int)MathF.Round(transform[4]));
+                        }
+                        break;
+                    }
+                }
+            }
+
+            return new ImportedMaterialTexture
+            {
+                Name = texName,
+                Dest = dest,
+                Scale = scale,
+                Offset = offset,
+                UvChannel = uvChannel,
+                WrapU = existing?.WrapU,
+                WrapV = existing?.WrapV,
+                FilterMode = existing?.FilterMode,
+                AnisoLevel = existing?.AnisoLevel,
+                MipBias = existing?.MipBias
+            };
         }
 
         private static bool TryGetMetadataTexture(
             ImportedUnityShaderMetadata? meta,
             out string? textureName,
             params string[] slotNames)
+            => TryGetMetadataTexture(meta, out textureName, out _, slotNames);
+
+        private static bool TryGetMetadataTexture(
+            ImportedUnityShaderMetadata? meta,
+            out string? textureName,
+            out string? matchedSlot,
+            params string[] slotNames)
         {
             textureName = null;
+            matchedSlot = null;
             if (meta?.TextureProperties == null || meta.TextureProperties.Count == 0)
             {
                 return false;
@@ -731,6 +808,7 @@ namespace AssetStudio
                 if (meta.TextureProperties.TryGetValue(slot, out var exact) && !string.IsNullOrWhiteSpace(exact))
                 {
                     textureName = exact;
+                    matchedSlot = slot;
                     return true;
                 }
                 foreach (var kv in meta.TextureProperties)
@@ -738,6 +816,7 @@ namespace AssetStudio
                     if (string.Equals(kv.Key, slot, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(kv.Value))
                     {
                         textureName = kv.Value;
+                        matchedSlot = kv.Key;
                         return true;
                     }
                 }
@@ -805,6 +884,7 @@ namespace AssetStudio
             float aoRemapMax,
             float smoothnessRemapMin,
             float smoothnessRemapMax,
+            ImportedMaterialTexture? samplerSource,
             out int metallicRoughnessTexIdx,
             out int occlusionTexIdx)
         {
@@ -815,6 +895,7 @@ namespace AssetStudio
                 return false;
             }
 
+            int samplerIdx = GetOrCreateSampler(samplerSource);
             string mrKey = string.Create(
                 CultureInfo.InvariantCulture,
                 $"hdrpmr:{maskSource.Name}:{metallicRemapMin:0.###},{metallicRemapMax:0.###},{smoothnessRemapMin:0.###},{smoothnessRemapMax:0.###}");
@@ -822,9 +903,14 @@ namespace AssetStudio
                 CultureInfo.InvariantCulture,
                 $"hdrpao:{maskSource.Name}:{aoRemapMin:0.###},{aoRemapMax:0.###}");
 
-            if (_textureIndexByKey.TryGetValue(mrKey, out metallicRoughnessTexIdx))
+            if (_imageIndexByKey.TryGetValue(mrKey, out int cachedMrImg))
             {
-                if (!_textureIndexByKey.TryGetValue(aoKey, out occlusionTexIdx))
+                metallicRoughnessTexIdx = GetOrCreateTextureForImage(mrKey, cachedMrImg, $"{matName}_hdrpMetallicRoughness", samplerIdx);
+                if (_imageIndexByKey.TryGetValue(aoKey, out int cachedAoImg) && cachedAoImg >= 0)
+                {
+                    occlusionTexIdx = GetOrCreateTextureForImage(aoKey, cachedAoImg, $"{matName}_hdrpOcclusion", samplerIdx);
+                }
+                else
                 {
                     occlusionTexIdx = -1;
                 }
@@ -891,17 +977,17 @@ namespace AssetStudio
 
                 using var mrBitmap = ImageExtensions.CreateBgraUnpremulBitmap(mrBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
                 using var mrStream = mrBitmap.ConvertToStream(ImageFormat.Png);
-                metallicRoughnessTexIdx = RegisterEncodedTextureFromStream(mrKey, $"{matName}_hdrpMetallicRoughness", mrStream, "image/png", ".png");
+                metallicRoughnessTexIdx = RegisterEncodedTextureFromStream(mrKey, $"{matName}_hdrpMetallicRoughness", mrStream, "image/png", ".png", samplerIdx);
 
                 if (hasNonTrivialAo)
                 {
                     using var aoBitmap = ImageExtensions.CreateBgraUnpremulBitmap(aoBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
                     using var aoStream = aoBitmap.ConvertToStream(ImageFormat.Png);
-                    occlusionTexIdx = RegisterEncodedTextureFromStream(aoKey, $"{matName}_hdrpOcclusion", aoStream, "image/png", ".png");
+                    occlusionTexIdx = RegisterEncodedTextureFromStream(aoKey, $"{matName}_hdrpOcclusion", aoStream, "image/png", ".png", samplerIdx);
                 }
                 else
                 {
-                    _textureIndexByKey[aoKey] = -1;
+                    _imageIndexByKey[aoKey] = -1;
                 }
             }
             finally
@@ -916,7 +1002,11 @@ namespace AssetStudio
 
         private GltfTextureInfo CreateTextureInfo(int textureIndex, ImportedMaterialTexture matTex)
         {
-            var info = new GltfTextureInfo { Index = textureIndex };
+            var info = new GltfTextureInfo
+            {
+                Index = textureIndex,
+                TexCoord = Math.Max(0, matTex.UvChannel)
+            };
 
             float sx = SanitizeFloat(matTex.Scale.X, 1f);
             float sy = SanitizeFloat(matTex.Scale.Y, 1f);
@@ -948,7 +1038,76 @@ namespace AssetStudio
             return info;
         }
 
-        private bool TryRegisterTexture(string textureName, out int textureIndex)
+        private int GetOrCreateSampler(ImportedMaterialTexture? matTex)
+        {
+            static int MapWrap(int? unityWrap) => unityWrap switch
+            {
+                1 => WrapClampToEdge,
+                2 or 3 => WrapMirroredRepeat,
+                _ => WrapRepeat
+            };
+
+            int magFilter = MagFilterLinear;
+            int minFilter = MinFilterLinearMipmapLinear;
+            if (matTex?.FilterMode is int filterMode)
+            {
+                switch (filterMode)
+                {
+                    case 0:
+                        magFilter = MagFilterNearest;
+                        minFilter = MinFilterNearestMipmapNearest;
+                        break;
+                    case 1:
+                        magFilter = MagFilterLinear;
+                        minFilter = MinFilterLinearMipmapNearest;
+                        break;
+                    default:
+                        magFilter = MagFilterLinear;
+                        minFilter = MinFilterLinearMipmapLinear;
+                        break;
+                }
+            }
+
+            int wrapS = MapWrap(matTex?.WrapU);
+            int wrapT = MapWrap(matTex?.WrapV);
+            var key = (magFilter, minFilter, wrapS, wrapT);
+            if (_samplerIndexByKey.TryGetValue(key, out int existing))
+            {
+                return existing;
+            }
+
+            int idx = _samplers.Count;
+            _samplers.Add(new GltfSampler
+            {
+                MagFilter = magFilter,
+                MinFilter = minFilter,
+                WrapS = wrapS,
+                WrapT = wrapT
+            });
+            _samplerIndexByKey[key] = idx;
+            return idx;
+        }
+
+        private int GetOrCreateTextureForImage(string imageKey, int imageIndex, string cleanName, int samplerIndex)
+        {
+            string texKey = $"{imageKey}|smp:{samplerIndex}";
+            if (_textureIndexByKey.TryGetValue(texKey, out int existingTexIdx))
+            {
+                return existingTexIdx;
+            }
+
+            int texIdx = _textures.Count;
+            _textures.Add(new GltfTexture
+            {
+                Name = cleanName,
+                Sampler = samplerIndex,
+                Source = imageIndex
+            });
+            _textureIndexByKey[texKey] = texIdx;
+            return texIdx;
+        }
+
+        private bool TryRegisterTexture(string textureName, out int textureIndex, ImportedMaterialTexture? samplerSource = null)
         {
             textureIndex = -1;
             var source = FindSourceTexture(textureName);
@@ -957,9 +1116,13 @@ namespace AssetStudio
                 return false;
             }
 
+            int samplerIdx = GetOrCreateSampler(samplerSource);
             string cacheKey = $"src:{source.Name}";
-            if (_textureIndexByKey.TryGetValue(cacheKey, out textureIndex))
+            if (_imageIndexByKey.TryGetValue(cacheKey, out int existingImgIdx) && existingImgIdx >= 0)
             {
+                string cleanName = Path.GetFileNameWithoutExtension(source.Name);
+                if (string.IsNullOrWhiteSpace(cleanName)) cleanName = $"texture_{existingImgIdx}";
+                textureIndex = GetOrCreateTextureForImage(cacheKey, existingImgIdx, cleanName, samplerIdx);
                 return true;
             }
 
@@ -970,12 +1133,12 @@ namespace AssetStudio
             var headerSlice = header.Slice(0, headerLen);
             if (IsPng(headerSlice))
             {
-                textureIndex = RegisterStreamingSourceTexture(cacheKey, source, "image/png", ".png");
+                textureIndex = RegisterStreamingSourceTexture(cacheKey, source, "image/png", ".png", samplerIdx);
                 return true;
             }
             if (IsJpeg(headerSlice))
             {
-                textureIndex = RegisterStreamingSourceTexture(cacheKey, source, "image/jpeg", ".jpg");
+                textureIndex = RegisterStreamingSourceTexture(cacheKey, source, "image/jpeg", ".jpg", samplerIdx);
                 return true;
             }
 
@@ -999,128 +1162,110 @@ namespace AssetStudio
                 return false;
             }
 
-            textureIndex = RegisterEncodedTextureFromStream(cacheKey, source.Name, ms, "image/png", ".png");
+            textureIndex = RegisterEncodedTextureFromStream(cacheKey, source.Name, ms, "image/png", ".png", samplerIdx);
             return true;
         }
 
-        private int RegisterStreamingSourceTexture(string cacheKey, ImportedTexture source, string mimeType, string extension)
+        private int RegisterStreamingSourceTexture(string cacheKey, ImportedTexture source, string mimeType, string extension, int samplerIdx)
         {
-            if (_textureIndexByKey.TryGetValue(cacheKey, out int existing))
-            {
-                return existing;
-            }
-
             string cleanName = Path.GetFileNameWithoutExtension(source.Name);
             if (string.IsNullOrWhiteSpace(cleanName))
             {
                 cleanName = $"texture_{_images.Count}";
             }
 
-            int imageIdx = _images.Count;
-            if (_binary)
+            if (!_imageIndexByKey.TryGetValue(cacheKey, out int imageIdx) || imageIdx < 0)
             {
-                int bvIdx = _buffer.AddBufferViewFromTexture(source, target: null);
-                _images.Add(new GltfImage
+                imageIdx = _images.Count;
+                if (_binary)
                 {
-                    Name = cleanName,
-                    MimeType = mimeType,
-                    BufferView = bvIdx
-                });
-            }
-            else
-            {
-                string fileName = AllocateUniqueExternalTextureFileName(cleanName, extension);
-                string fullPath = string.IsNullOrEmpty(_exportDirectory)
-                    ? fileName
-                    : Path.Combine(_exportDirectory, fileName);
-                string targetPath = StageOutputPath?.Invoke(fullPath) ?? fullPath;
-                using (var fs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 262144))
+                    int bvIdx = _buffer.AddBufferViewFromTexture(source, target: null);
+                    _images.Add(new GltfImage
+                    {
+                        Name = cleanName,
+                        MimeType = mimeType,
+                        BufferView = bvIdx
+                    });
+                }
+                else
                 {
-                    source.CopyDataTo(fs);
+                    string fileName = AllocateUniqueExternalTextureFileName(cleanName, extension);
+                    string fullPath = string.IsNullOrEmpty(_exportDirectory)
+                        ? fileName
+                        : Path.Combine(_exportDirectory, fileName);
+                    string targetPath = StageOutputPath?.Invoke(fullPath) ?? fullPath;
+                    using (var fs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 262144))
+                    {
+                        source.CopyDataTo(fs);
+                    }
+
+                    _images.Add(new GltfImage
+                    {
+                        Name = cleanName,
+                        MimeType = mimeType,
+                        Uri = Uri.EscapeDataString(fileName)
+                    });
                 }
 
-                _images.Add(new GltfImage
-                {
-                    Name = cleanName,
-                    MimeType = mimeType,
-                    Uri = Uri.EscapeDataString(fileName)
-                });
+                _imageIndexByKey[cacheKey] = imageIdx;
             }
 
-            int texIdx = _textures.Count;
-            _textures.Add(new GltfTexture
-            {
-                Name = cleanName,
-                Sampler = 0,
-                Source = imageIdx
-            });
-
-            _textureIndexByKey[cacheKey] = texIdx;
-            return texIdx;
+            return GetOrCreateTextureForImage(cacheKey, imageIdx, cleanName, samplerIdx);
         }
 
-        private int RegisterEncodedTextureFromStream(string cacheKey, string displayName, MemoryStream encodedStream, string mimeType, string extension)
+        private int RegisterEncodedTextureFromStream(string cacheKey, string displayName, MemoryStream encodedStream, string mimeType, string extension, int samplerIdx)
         {
-            if (_textureIndexByKey.TryGetValue(cacheKey, out int existing))
-            {
-                return existing;
-            }
-
             string cleanName = Path.GetFileNameWithoutExtension(displayName);
             if (string.IsNullOrWhiteSpace(cleanName))
             {
                 cleanName = $"texture_{_images.Count}";
             }
 
-            int imageIdx = _images.Count;
-            if (_binary)
+            if (!_imageIndexByKey.TryGetValue(cacheKey, out int imageIdx) || imageIdx < 0)
             {
-                int bvIdx = _buffer.AddBufferViewFromMemoryStream(encodedStream, target: null);
-                _images.Add(new GltfImage
+                imageIdx = _images.Count;
+                if (_binary)
                 {
-                    Name = cleanName,
-                    MimeType = mimeType,
-                    BufferView = bvIdx
-                });
-            }
-            else
-            {
-                string fileName = AllocateUniqueExternalTextureFileName(cleanName, extension);
-                string fullPath = string.IsNullOrEmpty(_exportDirectory)
-                    ? fileName
-                    : Path.Combine(_exportDirectory, fileName);
-                string targetPath = StageOutputPath?.Invoke(fullPath) ?? fullPath;
-                using (var fs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 262144))
+                    int bvIdx = _buffer.AddBufferViewFromMemoryStream(encodedStream, target: null);
+                    _images.Add(new GltfImage
+                    {
+                        Name = cleanName,
+                        MimeType = mimeType,
+                        BufferView = bvIdx
+                    });
+                }
+                else
                 {
-                    if (encodedStream.TryGetBuffer(out ArraySegment<byte> seg))
+                    string fileName = AllocateUniqueExternalTextureFileName(cleanName, extension);
+                    string fullPath = string.IsNullOrEmpty(_exportDirectory)
+                        ? fileName
+                        : Path.Combine(_exportDirectory, fileName);
+                    string targetPath = StageOutputPath?.Invoke(fullPath) ?? fullPath;
+                    using (var fs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 262144))
                     {
-                        fs.Write(seg.AsSpan());
+                        if (encodedStream.TryGetBuffer(out ArraySegment<byte> seg))
+                        {
+                            fs.Write(seg.AsSpan());
+                        }
+                        else
+                        {
+                            encodedStream.Position = 0;
+                            encodedStream.CopyTo(fs);
+                        }
                     }
-                    else
+
+                    _images.Add(new GltfImage
                     {
-                        encodedStream.Position = 0;
-                        encodedStream.CopyTo(fs);
-                    }
+                        Name = cleanName,
+                        MimeType = mimeType,
+                        Uri = Uri.EscapeDataString(fileName)
+                    });
                 }
 
-                _images.Add(new GltfImage
-                {
-                    Name = cleanName,
-                    MimeType = mimeType,
-                    Uri = Uri.EscapeDataString(fileName)
-                });
+                _imageIndexByKey[cacheKey] = imageIdx;
             }
 
-            int texIdx = _textures.Count;
-            _textures.Add(new GltfTexture
-            {
-                Name = cleanName,
-                Sampler = 0,
-                Source = imageIdx
-            });
-
-            _textureIndexByKey[cacheKey] = texIdx;
-            return texIdx;
+            return GetOrCreateTextureForImage(cacheKey, imageIdx, cleanName, samplerIdx);
         }
 
         private string AllocateUniqueExternalTextureFileName(string cleanName, string extension)
@@ -1152,6 +1297,7 @@ namespace AssetStudio
             ImportedTexture? metallicSource,
             ImportedTexture? roughnessSource,
             string? roughnessTexName,
+            ImportedMaterialTexture? samplerSource,
             out int textureIndex,
             out bool hasMetallicMap,
             out bool hasRoughnessMap)
@@ -1160,10 +1306,11 @@ namespace AssetStudio
             hasMetallicMap = false;
             hasRoughnessMap = false;
 
+            int samplerIdx = GetOrCreateSampler(samplerSource);
             string cacheKey = $"mr:{metallicSource?.Name ?? ""}|{roughnessSource?.Name ?? ""}|{roughnessTexName ?? ""}";
             if (_packedMrCache.TryGetValue(cacheKey, out var cached))
             {
-                textureIndex = cached.TextureIndex;
+                textureIndex = GetOrCreateTextureForImage(cacheKey, cached.ImageIndex, $"{matName}_metallicRoughness", samplerIdx);
                 hasMetallicMap = cached.HasMetallicMap;
                 hasRoughnessMap = cached.HasRoughnessMap;
                 return true;
@@ -1263,8 +1410,8 @@ namespace AssetStudio
                 using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
                 using var ms = packedBitmap.ConvertToStream(ImageFormat.Png);
 
-                textureIndex = RegisterEncodedTextureFromStream(cacheKey, $"{matName}_metallicRoughness", ms, "image/png", ".png");
-                _packedMrCache[cacheKey] = (textureIndex, hasMetallicMap, hasRoughnessMap);
+                textureIndex = RegisterEncodedTextureFromStream(cacheKey, $"{matName}_metallicRoughness", ms, "image/png", ".png", samplerIdx);
+                _packedMrCache[cacheKey] = (_imageIndexByKey[cacheKey], hasMetallicMap, hasRoughnessMap);
                 return true;
             }
             finally
@@ -1276,7 +1423,7 @@ namespace AssetStudio
             }
         }
 
-        private bool TryPackSpecularGlossToRoughnessTexture(string matName, ImportedTexture specSource, out int textureIndex)
+        private bool TryPackSpecularGlossToRoughnessTexture(string matName, ImportedTexture specSource, ImportedMaterialTexture? samplerSource, out int textureIndex)
         {
             textureIndex = -1;
             if (!specSource.HasData)
@@ -1284,9 +1431,11 @@ namespace AssetStudio
                 return false;
             }
 
+            int samplerIdx = GetOrCreateSampler(samplerSource);
             string cacheKey = $"specmr:{specSource.Name}";
-            if (_textureIndexByKey.TryGetValue(cacheKey, out textureIndex))
+            if (_imageIndexByKey.TryGetValue(cacheKey, out int cachedImgIdx) && cachedImgIdx >= 0)
             {
+                textureIndex = GetOrCreateTextureForImage(cacheKey, cachedImgIdx, $"{matName}_roughness", samplerIdx);
                 return true;
             }
 
@@ -1339,7 +1488,7 @@ namespace AssetStudio
 
                 using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
                 using var ms = packedBitmap.ConvertToStream(ImageFormat.Png);
-                textureIndex = RegisterEncodedTextureFromStream(cacheKey, $"{matName}_roughness", ms, "image/png", ".png");
+                textureIndex = RegisterEncodedTextureFromStream(cacheKey, $"{matName}_roughness", ms, "image/png", ".png", samplerIdx);
                 return true;
             }
             finally
@@ -1349,7 +1498,7 @@ namespace AssetStudio
             }
         }
 
-        private bool TryRegisterOcclusionTexture(string matName, string textureName, out int textureIndex)
+        private bool TryRegisterOcclusionTexture(string matName, string textureName, ImportedMaterialTexture? samplerSource, out int textureIndex)
         {
             textureIndex = -1;
             var source = FindSourceTexture(textureName);
@@ -1358,10 +1507,16 @@ namespace AssetStudio
                 return false;
             }
 
+            int samplerIdx = GetOrCreateSampler(samplerSource);
             string packedCacheKey = $"occg:{source.Name}";
-            if (_textureIndexByKey.TryGetValue(packedCacheKey, out textureIndex))
+            if (_imageIndexByKey.TryGetValue(packedCacheKey, out int cachedPackedImg))
             {
-                return textureIndex >= 0;
+                if (cachedPackedImg < 0)
+                {
+                    return false;
+                }
+                textureIndex = GetOrCreateTextureForImage(packedCacheKey, cachedPackedImg, $"{matName}_occlusion", samplerIdx);
+                return true;
             }
 
             var sourceBytes = source.ReadBytesTransient();
@@ -1414,7 +1569,7 @@ namespace AssetStudio
                     {
                         if (minG >= 250)
                         {
-                            _textureIndexByKey[packedCacheKey] = -1;
+                            _imageIndexByKey[packedCacheKey] = -1;
                             return false;
                         }
 
@@ -1431,7 +1586,7 @@ namespace AssetStudio
 
                         using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
                         using var ms = packedBitmap.ConvertToStream(ImageFormat.Png);
-                        textureIndex = RegisterEncodedTextureFromStream(packedCacheKey, $"{matName}_occlusion", ms, "image/png", ".png");
+                        textureIndex = RegisterEncodedTextureFromStream(packedCacheKey, $"{matName}_occlusion", ms, "image/png", ".png", samplerIdx);
                         return true;
                     }
                 }
@@ -1442,19 +1597,22 @@ namespace AssetStudio
                 }
 
                 string srcCacheKey = $"src:{source.Name}";
-                if (_textureIndexByKey.TryGetValue(srcCacheKey, out textureIndex) && textureIndex >= 0)
+                if (_imageIndexByKey.TryGetValue(srcCacheKey, out int cachedSrcImg) && cachedSrcImg >= 0)
                 {
+                    string cleanName = Path.GetFileNameWithoutExtension(source.Name);
+                    if (string.IsNullOrWhiteSpace(cleanName)) cleanName = $"texture_{cachedSrcImg}";
+                    textureIndex = GetOrCreateTextureForImage(srcCacheKey, cachedSrcImg, cleanName, samplerIdx);
                     return true;
                 }
 
                 if (sourceBytes != null && IsPng(sourceBytes))
                 {
-                    textureIndex = RegisterStreamingSourceTexture(srcCacheKey, source, "image/png", ".png");
+                    textureIndex = RegisterStreamingSourceTexture(srcCacheKey, source, "image/png", ".png", samplerIdx);
                     return true;
                 }
                 if (sourceBytes != null && IsJpeg(sourceBytes))
                 {
-                    textureIndex = RegisterStreamingSourceTexture(srcCacheKey, source, "image/jpeg", ".jpg");
+                    textureIndex = RegisterStreamingSourceTexture(srcCacheKey, source, "image/jpeg", ".jpg", samplerIdx);
                     return true;
                 }
 
@@ -1465,11 +1623,11 @@ namespace AssetStudio
                     return false;
                 }
 
-                textureIndex = RegisterEncodedTextureFromStream(srcCacheKey, source.Name, reusedPng, "image/png", ".png");
+                textureIndex = RegisterEncodedTextureFromStream(srcCacheKey, source.Name, reusedPng, "image/png", ".png", samplerIdx);
                 return true;
             }
 
-            return TryRegisterTexture(textureName, out textureIndex);
+            return TryRegisterTexture(textureName, out textureIndex, samplerSource);
         }
 
         private static bool IsPng(ReadOnlySpan<byte> data)

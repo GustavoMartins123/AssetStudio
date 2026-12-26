@@ -19,6 +19,7 @@ public partial class ModelConverter
         private int normalMapSlotCount;
 
         internal Dictionary<string, string> RecordedProperties { get; } = new(StringComparer.Ordinal);
+        internal Dictionary<string, float[]> RecordedTransforms { get; } = new(StringComparer.Ordinal);
         internal Dictionary<ImportedMaterialTexture, string> PropertyBySlot { get; } = new();
         internal List<string> UnmappedSlots { get; } = new();
         internal bool HasSpecularOrMetallic => target.Textures.Any(static t => t.Dest == 3 || t.Dest == 2);
@@ -33,7 +34,7 @@ public partial class ModelConverter
             target.Textures = new List<ImportedMaterialTexture>();
             foreach (var (ownerMat, texEnv) in input.TextureSlots)
             {
-                if (texEnv.Value == null || input.Metadata?.IsNon2DTexture(texEnv.Key) == true)
+                if (texEnv.Value == null || texEnv.Value.m_Texture == null || texEnv.Value.m_Texture.IsNull || input.Metadata?.IsNon2DTexture(texEnv.Key) == true)
                     continue;
 
                 var source = ResolveTexture(ownerMat, texEnv);
@@ -136,13 +137,32 @@ public partial class ModelConverter
         private void BindTexture(KeyValuePair<string, UnityTexEnv> texEnv, Texture2D source)
         {
             var (dest, isNonModifiableInternal, isDeclaredMainTex) = ResolveDestination(texEnv.Key, source);
+            var sampler = MaterialSamplerSettings.FromTexture(source);
+            int uvChannel = ResolveUvChannelForSlot(texEnv.Key, dest);
             var texture = new ImportedMaterialTexture();
             target.Textures.Add(texture);
             texture.Dest = dest;
             texture.Name = queue.AllocateName(source);
             texture.Offset = texEnv.Value.m_Offset;
             texture.Scale = texEnv.Value.m_Scale;
+            texture.UvChannel = uvChannel;
+            if (sampler.HasExplicitSettings)
+            {
+                texture.WrapU = sampler.WrapU;
+                texture.WrapV = sampler.WrapV;
+                texture.FilterMode = sampler.FilterMode;
+                texture.AnisoLevel = sampler.AnisoLevel;
+                texture.MipBias = sampler.MipBias;
+            }
             RecordedProperties[texEnv.Key] = texture.Name;
+            RecordedTransforms[texEnv.Key] = new[]
+            {
+                texEnv.Value.m_Scale.X,
+                texEnv.Value.m_Scale.Y,
+                texEnv.Value.m_Offset.X,
+                texEnv.Value.m_Offset.Y,
+                uvChannel
+            };
             PropertyBySlot[texture] = texEnv.Key;
 
             if (IsFoliageLeafTextureSlot(texEnv.Key))
@@ -196,7 +216,47 @@ public partial class ModelConverter
                 }
             }
 
-            queue.Enqueue(source, texture.Name, mat.m_Name, texEnv.Key, forceNormalMapUnpack: texture.Dest == 1);
+            queue.Enqueue(source, texture.Name, mat.m_Name, texEnv.Key, forceNormalMapUnpack: texture.Dest is 1 or 10);
+        }
+
+        private int ResolveUvChannelForSlot(string propertyName, int dest)
+        {
+            int GetFloatInt(string key, int fallback = 0)
+                => input.Numbers.TryGetValue(key, out float v) && float.IsFinite(v) ? Math.Max(0, (int)MathF.Round(v)) : fallback;
+
+            int uvBase = GetFloatInt("_UVBase", GetFloatInt("_UVBase0", 0));
+            int uvSec = GetFloatInt("_UVSec", 0);
+            if (dest is 10 || propertyName.Equals("_DetailAlbedoMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_DetailNormalMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_DetailMap", StringComparison.OrdinalIgnoreCase))
+            {
+                return GetFloatInt("_UVDetail", uvSec);
+            }
+            if (dest == 4)
+            {
+                return GetFloatInt("_UVEmissive", uvBase);
+            }
+            if (dest == 1)
+            {
+                return GetFloatInt("_UVNormal", GetFloatInt("_UVBump", uvBase));
+            }
+            if (dest == 5)
+            {
+                return GetFloatInt("_UVOcclusion", uvBase);
+            }
+            if (dest == 2)
+            {
+                return GetFloatInt("_UVSpecular", uvBase);
+            }
+            if (dest is 3 or 7 or 8)
+            {
+                return GetFloatInt("_UVMask", uvBase);
+            }
+            if (dest == 6)
+            {
+                return GetFloatInt("_UVHeight", uvBase);
+            }
+            return uvBase;
         }
 
         private void PrioritizeDiffuse()

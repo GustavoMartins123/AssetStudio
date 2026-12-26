@@ -456,12 +456,16 @@ namespace AssetStudio
                     w.WriteEndArray();
 
                     w.WriteStartArray("samplers");
-                    w.WriteStartObject();
-                    w.WriteNumber("magFilter", MagFilterLinear);
-                    w.WriteNumber("minFilter", MinFilterLinearMipmapLinear);
-                    w.WriteNumber("wrapS", WrapRepeat);
-                    w.WriteNumber("wrapT", WrapRepeat);
-                    w.WriteEndObject();
+                    for (int i = 0; i < _samplers.Count; i++)
+                    {
+                        var smp = _samplers[i];
+                        w.WriteStartObject();
+                        w.WriteNumber("magFilter", smp.MagFilter);
+                        w.WriteNumber("minFilter", smp.MinFilter);
+                        w.WriteNumber("wrapS", smp.WrapS);
+                        w.WriteNumber("wrapT", smp.WrapT);
+                        w.WriteEndObject();
+                    }
                     w.WriteEndArray();
                 }
 
@@ -1083,6 +1087,10 @@ namespace AssetStudio
         {
             w.WriteStartObject(propertyName);
             w.WriteNumber("index", info.Index);
+            if (info.TexCoord > 0)
+            {
+                w.WriteNumber("texCoord", info.TexCoord);
+            }
             if (!string.IsNullOrEmpty(extraName) && extraValue.HasValue)
             {
                 w.WriteNumber(extraName, SanitizeFloat(extraValue.Value));

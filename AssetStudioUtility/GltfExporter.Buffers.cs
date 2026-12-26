@@ -412,8 +412,17 @@ namespace AssetStudio
         private sealed class GltfTextureInfo
         {
             public int Index;
+            public int TexCoord;
             public float[]? Offset;
             public float[]? Scale;
+        }
+
+        private sealed class GltfSampler
+        {
+            public int MagFilter;
+            public int MinFilter;
+            public int WrapS;
+            public int WrapT;
         }
 
         private sealed class GltfTexture

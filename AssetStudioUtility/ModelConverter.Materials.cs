@@ -160,7 +160,7 @@ namespace AssetStudio
             target.UnityShaderMetadata = BuildUnityShaderMetadata(
                 input.ShaderName, classification, surface.Queue, surface.RenderType,
                 input.Keywords, input.Numbers, input.Colors, textures.RecordedProperties,
-                input.Tags, emissionEnabled);
+                input.Tags, emissionEnabled, textures.RecordedTransforms);
             _materialShaderResolutions.Add(BuildShaderResolutionRecord(
                 target.Name, input.ShaderName, input.Shader != null, classification,
                 target, textures.PropertyBySlot, textures.UnmappedSlots, textures.PromotedDiffuse,
@@ -1082,6 +1082,7 @@ namespace AssetStudio
                     7 => "mask",
                     8 => "roughness",
                     9 => "alphaMask",
+                    10 => "detailNormal",
                     _ => $"slot{tex.Dest}"
                 };
 
@@ -1159,7 +1160,8 @@ namespace AssetStudio
             Dictionary<string, Color> colors,
             Dictionary<string, string> textures,
             Dictionary<string, string> tags,
-            bool emissionEnabled = true)
+            bool emissionEnabled = true,
+            Dictionary<string, float[]>? textureTransforms = null)
         {
             var meta = new ImportedUnityShaderMetadata
             {
@@ -1211,6 +1213,17 @@ namespace AssetStudio
                 if (!string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value))
                 {
                     meta.TextureProperties[kv.Key] = kv.Value;
+                }
+            }
+
+            if (textureTransforms != null)
+            {
+                foreach (var kv in textureTransforms.OrderBy(static p => p.Key, StringComparer.Ordinal))
+                {
+                    if (!string.IsNullOrEmpty(kv.Key) && kv.Value is { Length: >= 4 })
+                    {
+                        meta.TextureTransforms[kv.Key] = kv.Value;
+                    }
                 }
             }
 
@@ -1968,8 +1981,6 @@ namespace AssetStudio
                 case "_NormalMap0":
                 case "_NormalMap2":
                 case "_Normal0":
-                case "_DetailNormalMap":
-                case "_RockDetailNormal":
                 case "_WaterNormalMap":
                 case "_WaveNormalMap":
                 case "_Tex_NormalMap":
@@ -1985,7 +1996,10 @@ namespace AssetStudio
                 case "_NrmMap":
                 case "_NrmTex":
                 case "_Nrm":
+                case "_RockDetailNormal":
                     return 1;
+                case "_DetailNormalMap":
+                    return 10;
                 case "_SpecGlossMap":
                 case "_SpecularMap":
                     return 2;

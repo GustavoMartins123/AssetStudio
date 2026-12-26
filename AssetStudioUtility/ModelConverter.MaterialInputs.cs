@@ -20,16 +20,18 @@ public partial class ModelConverter
 
         internal MaterialInputs(Material material)
         {
-            // Visit the variant before its parent. A missing texture reference does not mask
-            // an inherited binding, and a numeric override wins regardless of storage type.
+            // Visit the variant before its parent. Child ST overrides apply onto an inherited
+            // texture binding, and closer invalid keywords suppress inherited ancestor keywords.
             var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
-            var textureKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var textureSlotIndices = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var pendingTextureOverrides = new Dictionary<string, UnityTexEnv>(StringComparer.OrdinalIgnoreCase);
+            var pendingInvalidKeywords = new HashSet<string>(StringComparer.Ordinal);
             var chain = new List<Material>();
             Material? current = material;
             while (current != null && visited.Add(current))
             {
                 chain.Add(current);
-                MergeProperties(current, textureKeys);
+                MergeProperties(current, textureSlotIndices, pendingTextureOverrides, pendingInvalidKeywords);
                 if (RenderQueue == 0 && current.m_CustomRenderQueue > 0)
                     RenderQueue = current.m_CustomRenderQueue;
 
@@ -45,7 +47,11 @@ public partial class ModelConverter
                 Tags.TryAdd(tag.Key, tag.Value);
         }
 
-        private void MergeProperties(Material current, HashSet<string> textureKeys)
+        private void MergeProperties(
+            Material current,
+            Dictionary<string, int> textureSlotIndices,
+            Dictionary<string, UnityTexEnv> pendingTextureOverrides,
+            HashSet<string> pendingInvalidKeywords)
         {
             var properties = current.m_SavedProperties;
             if (properties?.m_Colors is { } colors)
@@ -61,13 +67,56 @@ public partial class ModelConverter
                     if (!string.IsNullOrEmpty(pair.Key))
                         Numbers.TryAdd(pair.Key, pair.Value);
             if (properties?.m_TexEnvs is { } textures)
+            {
                 foreach (var pair in textures)
-                    if (pair.Value?.m_Texture is { IsNull: false } && textureKeys.Add(pair.Key))
-                        TextureSlots.Add((current, pair));
-            if (current.m_ValidKeywords is { } keywords)
-                foreach (var key in keywords)
+                {
+                    if (string.IsNullOrEmpty(pair.Key) || pair.Value == null)
+                        continue;
+
+                    bool hasTexture = pair.Value.m_Texture != null && !pair.Value.m_Texture.IsNull;
+                    if (!hasTexture)
+                    {
+                        if (!textureSlotIndices.ContainsKey(pair.Key))
+                            pendingTextureOverrides.TryAdd(pair.Key, pair.Value);
+                        continue;
+                    }
+
+                    if (!textureSlotIndices.ContainsKey(pair.Key))
+                    {
+                        var effective = pair.Value;
+                        if (pendingTextureOverrides.Remove(pair.Key, out var childOverride))
+                        {
+                            effective = MaterialPbrApproximationResolver.MergeTexEnvWithAncestor(childOverride, pair.Value);
+                        }
+                        textureSlotIndices[pair.Key] = TextureSlots.Count;
+                        TextureSlots.Add((current, new KeyValuePair<string, UnityTexEnv>(pair.Key, effective)));
+                    }
+                }
+            }
+            if (current.m_InvalidKeywords is { } invalidKeywords)
+            {
+                foreach (var key in invalidKeywords)
+                {
                     if (!string.IsNullOrWhiteSpace(key))
-                        Keywords.Add(key.Trim());
+                    {
+                        var trimmed = key.Trim();
+                        if (!Keywords.Contains(trimmed))
+                            pendingInvalidKeywords.Add(trimmed);
+                    }
+                }
+            }
+            if (current.m_ValidKeywords is { } keywords)
+            {
+                foreach (var key in keywords)
+                {
+                    if (!string.IsNullOrWhiteSpace(key))
+                    {
+                        var trimmed = key.Trim();
+                        if (!pendingInvalidKeywords.Contains(trimmed))
+                            Keywords.Add(trimmed);
+                    }
+                }
+            }
             if (current.stringTagMap is { } tags)
                 foreach (var pair in tags)
                     if (!string.IsNullOrWhiteSpace(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value))
