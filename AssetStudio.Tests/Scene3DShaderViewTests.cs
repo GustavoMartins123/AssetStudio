@@ -73,8 +73,11 @@ public sealed class Scene3DShaderViewTests
             CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, new Dictionary<string, ShaderPreviewTexture>()), out reason));
         Assert.Contains("_MainTex", reason, StringComparison.Ordinal);
 
+        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
+            CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, cameraTextures: new HashSet<string> { "_CameraDepthTexture" }), out reason), reason);
+
         Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
-            CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, cameraTextures: new HashSet<string> { "_CameraDepthTexture" }), out _));
+            CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, cameraTextures: new HashSet<string> { "_CameraMotionVectorsTexture" }), out _));
 
         Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
             CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, ShaderPreviewGeometry.Particles), out reason), reason);
