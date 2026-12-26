@@ -21,9 +21,9 @@ internal static class TerrainShaderPreview
 
     internal static TerrainPreviewPass? Find(string name) => name switch
     {
-        "Nature/Terrain/Diffuse" or "Nature/Terrain/Standard" => TerrainPreviewPass.Surface,
-        "Hidden/TerrainEngine/Splatmap/Diffuse-BaseGen" or "Hidden/TerrainEngine/Splatmap/Standard-BaseGen" => TerrainPreviewPass.Basemap,
-        "Hidden/TerrainEngine/Splatmap/Diffuse-AddPass" or "Hidden/TerrainEngine/Splatmap/Standard-AddPass" => TerrainPreviewPass.AdditionalLayers,
+        "Nature/Terrain/Diffuse" or "Nature/Terrain/Standard" or "Nature/Terrain/Specular" => TerrainPreviewPass.Surface,
+        "Hidden/TerrainEngine/Splatmap/Diffuse-BaseGen" or "Hidden/TerrainEngine/Splatmap/Standard-BaseGen" or "Hidden/TerrainEngine/Splatmap/Specular-BaseGen" => TerrainPreviewPass.Basemap,
+        "Hidden/TerrainEngine/Splatmap/Diffuse-AddPass" or "Hidden/TerrainEngine/Splatmap/Standard-AddPass" or "Hidden/TerrainEngine/Splatmap/Specular-AddPass" => TerrainPreviewPass.AdditionalLayers,
         "Hidden/TerrainEngine/GenerateNormalmap" => TerrainPreviewPass.Normalmap,
         "Hidden/TerrainEngine/HeightBlitCopy" => TerrainPreviewPass.HeightCopy,
         "Hidden/TerrainEngine/TerrainLayerUtils" => TerrainPreviewPass.LayerChannel,
@@ -52,9 +52,9 @@ internal static class TerrainShaderPreview
             }
             handle = arena.MaterializeHandle(i);
         }
-        if (handle == null || resolveAsset(handle) is not { type: ClassIDType.TerrainData, version: [2019, 3, ..] } asset)
+        if (handle == null || resolveAsset(handle) is not { type: ClassIDType.TerrainData, version: [> 5, ..] or [5, >= 5, ..] } asset)
         {
-            throw new NotSupportedException("The terrain shader preview requires a readable Unity 2019.3 TerrainData asset.");
+            throw new NotSupportedException("The terrain shader preview requires a readable Unity 5.5+ TerrainData asset.");
         }
         var file = asset.assetsFile;
         var info = file.ObjectInfoDic[asset.m_PathID];
@@ -65,13 +65,42 @@ internal static class TerrainShaderPreview
         reader.Reset();
 
         int splats = SeekField(reader, nodes, next, 0, 1, "m_SplatDatabase");
-        int layersField = SeekField(reader, nodes, next, splats, splats + 1, "m_TerrainLayers");
-        var layers = ReadReferences<AssetStudio.Object>(reader);
-        _ = SeekField(reader, nodes, next, splats, next[layersField], "m_AlphaTextures");
+        PPtr<AssetStudio.Object>[] layers = [];
+        bool useLegacySplats = false;
+        int alphaSearchStart;
+        if (TrySeekField(reader, nodes, next, splats, splats + 1, "m_TerrainLayers", out int layersField))
+        {
+            layers = ReadReferences<AssetStudio.Object>(reader);
+            alphaSearchStart = next[layersField];
+        }
+        else if (TrySeekField(reader, nodes, next, splats, splats + 1, "m_Splats", out int splatsArrayField))
+        {
+            useLegacySplats = true;
+            alphaSearchStart = splatsArrayField;
+        }
+        else
+        {
+            throw new InvalidDataException("The terrain data has no 'm_TerrainLayers' or 'm_Splats' field.");
+        }
+        _ = SeekField(reader, nodes, next, splats, alphaSearchStart, "m_AlphaTextures");
         var maps = ReadReferences<Texture>(reader);
 
+        int legacySplatCount = 0;
+        if (useLegacySplats)
+        {
+            reader.Reset();
+            int splatDbNode = SeekField(reader, nodes, next, 0, 1, "m_SplatDatabase");
+            _ = SeekField(reader, nodes, next, splatDbNode, splatDbNode + 1, "m_Splats");
+            legacySplatCount = reader.ReadInt32();
+            if (legacySplatCount < 0)
+            {
+                throw new InvalidDataException("The terrain splat array has an invalid length.");
+            }
+        }
+
+        int totalLayerCount = useLegacySplats ? legacySplatCount : layers.Length;
         int layerStart = pass == TerrainPreviewPass.AdditionalLayers ? LayersPerPass : 0;
-        int layerCount = Math.Min(LayersPerPass, layers.Length - layerStart);
+        int layerCount = Math.Min(LayersPerPass, totalLayerCount - layerStart);
         bool heightBlit = pass is TerrainPreviewPass.Normalmap or TerrainPreviewPass.HeightCopy;
         if (!heightBlit && (layerCount <= 0 || maps.Length <= layerStart / LayersPerPass))
         {
@@ -91,7 +120,8 @@ internal static class TerrainShaderPreview
         int heightmap = SeekField(reader, nodes, next, 0, 1, "m_Heightmap");
         int heightsField = SeekField(reader, nodes, next, heightmap, heightmap + 1, "m_Heights");
         int sampleCount = reader.ReadInt32();
-        if (sampleCount is < 4 or > 4097 * 4097 || sampleCount * sizeof(short) > reader.byteStart + reader.byteSize - reader.Position)
+        long remainingAfterSamples = reader.byteStart + reader.byteSize - reader.Position;
+        if (sampleCount < 4 || (long)sampleCount * sizeof(short) > remainingAfterSamples)
         {
             throw new InvalidDataException("The terrain has an invalid height array.");
         }
@@ -102,18 +132,32 @@ internal static class TerrainShaderPreview
             reader.Position += sampleCount * sizeof(short);
         }
         reader.AlignStream();
-        int holesField = SeekField(reader, nodes, next, heightmap, next[heightsField], "m_Holes");
-        int holes = reader.ReadInt32();
-        if (holes != 0)
+        byte[]? holesMask = null;
+        int nextSearchStart = next[heightsField];
+        if (TrySeekField(reader, nodes, next, heightmap, nextSearchStart, "m_Holes", out int holesField))
         {
-            throw new NotSupportedException("The terrain shader preview needs the terrain's hole mask.");
+            int holesCount = reader.ReadInt32();
+            long remainingHoles = reader.byteStart + reader.byteSize - reader.Position;
+            if (holesCount < 0 || holesCount > remainingHoles)
+            {
+                throw new InvalidDataException("The terrain has an invalid hole mask array.");
+            }
+            if (holesCount > 0)
+            {
+                holesMask = mesh ? reader.ReadBytes(holesCount) : null;
+                if (holesMask == null)
+                {
+                    reader.Position += holesCount;
+                }
+            }
+            reader.AlignStream();
+            nextSearchStart = next[holesField];
         }
-        reader.AlignStream();
-        int resolutionField = SeekField(reader, nodes, next, heightmap, next[holesField], "m_Resolution");
+        int resolutionField = SeekField(reader, nodes, next, heightmap, nextSearchStart, "m_Resolution");
         int resolution = reader.ReadInt32();
         _ = SeekField(reader, nodes, next, heightmap, next[resolutionField], "m_Scale");
         var scale = new NumericsVector3(ReadFinite(reader), ReadFinite(reader), ReadFinite(reader));
-        if (resolution is < 2 or > 4097 || sampleCount != resolution * resolution ||
+        if (resolution < 2 || (long)resolution * resolution != sampleCount ||
             scale.X <= 0 || scale.Y <= 0 || scale.Z <= 0)
         {
             throw new InvalidDataException("The terrain heightmap resolution or scale is invalid.");
@@ -145,48 +189,142 @@ internal static class TerrainShaderPreview
             ShaderPreviewTextureDimension.Texture2D));
         values["_Control_ST"] = new(1, 1, 0, 0);
         int normalMaps = 0;
-        for (int i = 0; i < layerCount; i++)
+        var hasNormalBySlot = new bool[layerCount];
+        if (useLegacySplats)
         {
-            token.ThrowIfCancellationRequested();
-            var layer = resolveObject(file, layers[layerStart + i]);
-            var layerFile = layer.assetsFile;
-            var layerInfo = layerFile.ObjectInfoDic[layer.m_PathID];
-            var layerNodes = ReadNodes(layerInfo, ClassIDType.TerrainLayer);
-            var layerNext = TypeTreeHelper.GetNextSiblingTable(layerNodes);
-            using var layerStream = layerFile.reader.Clone();
-            var layerReader = new ObjectReader(layerStream, layerFile, layerInfo);
-            layerReader.Reset();
-            int diffuseField = SeekField(layerReader, layerNodes, layerNext, 0, 1, "m_DiffuseTexture");
-            var diffuse = new PPtr<Texture>(layerReader);
-            int normalField = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[diffuseField], "m_NormalMapTexture");
-            var normal = new PPtr<Texture>(layerReader);
-            int tileSizeField = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[normalField], "m_TileSize");
-            float tileWidth = ReadFinite(layerReader), tileLength = ReadFinite(layerReader);
-            int tileOffsetField = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[tileSizeField], "m_TileOffset");
-            float offsetX = ReadFinite(layerReader), offsetY = ReadFinite(layerReader);
-            if (tileWidth <= 0 || tileLength <= 0)
+            reader.Reset();
+            int splatDbNode = SeekField(reader, nodes, next, 0, 1, "m_SplatDatabase");
+            int splatsNode = SeekField(reader, nodes, next, splatDbNode, splatDbNode + 1, "m_Splats");
+            int arrayNode = splatsNode + 1;
+            int dataNode = arrayNode + 2;
+            int count = reader.ReadInt32();
+            for (int idx = 0; idx < count && idx < layerStart + layerCount; idx++)
             {
-                throw new InvalidDataException("A terrain layer has a non-positive tile size.");
-            }
-            int metallicField = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[tileOffsetField], "m_Metallic");
-            values[$"_Metallic{i}"] = new(ReadFinite(layerReader));
-            int smoothnessField = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[metallicField], "m_Smoothness");
-            values[$"_Smoothness{i}"] = new(ReadFinite(layerReader));
-            values[$"_Splat{i}_ST"] = new(width / tileWidth, length / tileLength, offsetX / tileWidth, offsetY / tileLength);
-            textures.Add($"_Splat{i}", ShaderPreviewService.ReadTexture(resolveTexture(layerFile, diffuse),
-                ShaderPreviewTextureDimension.Texture2D));
-            if (mesh && !normal.IsNull)
-            {
-                _ = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[smoothnessField], "m_NormalScale");
-                values[$"_NormalScale{i}"] = new(ReadFinite(layerReader));
-                textures.Add($"_Normal{i}", ShaderPreviewService.ReadTexture(resolveTexture(layerFile, normal),
+                token.ThrowIfCancellationRequested();
+                if (idx < layerStart)
+                {
+                    int skip = dataNode;
+                    TypeTreeHelper.SkipNode(nodes, next, reader, ref skip);
+                    continue;
+                }
+                int slot = idx - layerStart;
+                int childEnd = next[dataNode];
+                PPtr<Texture> diffuse = new(0, 0, file);
+                PPtr<Texture> normal = new(0, 0, file);
+                float tileWidth = 1f, tileLength = 1f, offsetX = 0f, offsetY = 0f;
+                float metallic = 0f, smoothness = 0f;
+                for (int j = dataNode + 1; j < childEnd; j++)
+                {
+                    switch (nodes[j].m_Name)
+                    {
+                        case "texture":
+                            diffuse = new PPtr<Texture>(reader);
+                            j = next[j] - 1;
+                            break;
+                        case "normalMap":
+                            normal = new PPtr<Texture>(reader);
+                            j = next[j] - 1;
+                            break;
+                        case "tileSize":
+                            tileWidth = ReadFinite(reader);
+                            tileLength = ReadFinite(reader);
+                            j = next[j] - 1;
+                            break;
+                        case "tileOffset":
+                            offsetX = ReadFinite(reader);
+                            offsetY = ReadFinite(reader);
+                            j = next[j] - 1;
+                            break;
+                        case "specularMetallic":
+                            _ = ReadFinite(reader);
+                            _ = ReadFinite(reader);
+                            _ = ReadFinite(reader);
+                            metallic = ReadFinite(reader);
+                            j = next[j] - 1;
+                            break;
+                        case "smoothness":
+                            smoothness = ReadFinite(reader);
+                            j = next[j] - 1;
+                            break;
+                        default:
+                            TypeTreeHelper.SkipNode(nodes, next, reader, ref j);
+                            break;
+                    }
+                }
+                if ((nodes[dataNode].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
+                if (tileWidth <= 0 || tileLength <= 0)
+                {
+                    throw new InvalidDataException("A terrain layer has a non-positive tile size.");
+                }
+                values[$"_Metallic{slot}"] = new(metallic);
+                values[$"_Smoothness{slot}"] = new(smoothness);
+                values[$"_Splat{slot}_ST"] = new(width / tileWidth, length / tileLength, offsetX / tileWidth, offsetY / tileLength);
+                textures.Add($"_Splat{slot}", ShaderPreviewService.ReadTexture(resolveTexture(file, diffuse),
                     ShaderPreviewTextureDimension.Texture2D));
-                normalMaps++;
+                if (mesh && !normal.IsNull)
+                {
+                    values[$"_NormalScale{slot}"] = new(1f);
+                    textures.Add($"_Normal{slot}", ShaderPreviewService.ReadTexture(resolveTexture(file, normal),
+                        ShaderPreviewTextureDimension.Texture2D));
+                    hasNormalBySlot[slot] = true;
+                    normalMaps++;
+                }
             }
         }
-        if (normalMaps != 0 && normalMaps != layerCount)
+        else
         {
-            throw new NotSupportedException("The terrain shader preview needs normal maps for every active layer of this texture group.");
+            for (int i = 0; i < layerCount; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var layer = resolveObject(file, layers[layerStart + i]);
+                var layerFile = layer.assetsFile;
+                var layerInfo = layerFile.ObjectInfoDic[layer.m_PathID];
+                var layerNodes = ReadNodes(layerInfo, ClassIDType.TerrainLayer);
+                var layerNext = TypeTreeHelper.GetNextSiblingTable(layerNodes);
+                using var layerStream = layerFile.reader.Clone();
+                var layerReader = new ObjectReader(layerStream, layerFile, layerInfo);
+                layerReader.Reset();
+                int diffuseField = SeekField(layerReader, layerNodes, layerNext, 0, 1, "m_DiffuseTexture");
+                var diffuse = new PPtr<Texture>(layerReader);
+                int normalField = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[diffuseField], "m_NormalMapTexture");
+                var normal = new PPtr<Texture>(layerReader);
+                int tileSizeField = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[normalField], "m_TileSize");
+                float tileWidth = ReadFinite(layerReader), tileLength = ReadFinite(layerReader);
+                int tileOffsetField = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[tileSizeField], "m_TileOffset");
+                float offsetX = ReadFinite(layerReader), offsetY = ReadFinite(layerReader);
+                if (tileWidth <= 0 || tileLength <= 0)
+                {
+                    throw new InvalidDataException("A terrain layer has a non-positive tile size.");
+                }
+                int metallicField = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[tileOffsetField], "m_Metallic");
+                values[$"_Metallic{i}"] = new(ReadFinite(layerReader));
+                int smoothnessField = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[metallicField], "m_Smoothness");
+                values[$"_Smoothness{i}"] = new(ReadFinite(layerReader));
+                values[$"_Splat{i}_ST"] = new(width / tileWidth, length / tileLength, offsetX / tileWidth, offsetY / tileLength);
+                textures.Add($"_Splat{i}", ShaderPreviewService.ReadTexture(resolveTexture(layerFile, diffuse),
+                    ShaderPreviewTextureDimension.Texture2D));
+                if (mesh && !normal.IsNull)
+                {
+                    _ = SeekField(layerReader, layerNodes, layerNext, 0, layerNext[smoothnessField], "m_NormalScale");
+                    values[$"_NormalScale{i}"] = new(ReadFinite(layerReader));
+                    textures.Add($"_Normal{i}", ShaderPreviewService.ReadTexture(resolveTexture(layerFile, normal),
+                        ShaderPreviewTextureDimension.Texture2D));
+                    hasNormalBySlot[i] = true;
+                    normalMaps++;
+                }
+            }
+        }
+        var flatNormal = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [128, 128, 255, 255], 1, 0, 1, 0);
+        if (normalMaps > 0 && normalMaps != layerCount)
+        {
+            for (int i = 0; i < layerCount; i++)
+            {
+                if (!hasNormalBySlot[i])
+                {
+                    values[$"_NormalScale{i}"] = NumericsVector4.Zero;
+                    textures[$"_Normal{i}"] = flatNormal;
+                }
+            }
         }
         // Shader variants always bind a group of four slots. Absent layers have zero control-map weight.
         var inactiveLayer = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[4], 1, 0, 1, 0);
@@ -199,13 +337,13 @@ internal static class TerrainShaderPreview
             if (normalMaps > 0)
             {
                 values[$"_NormalScale{i}"] = NumericsVector4.Zero;
-                textures.Add($"_Normal{i}", inactiveLayer);
+                textures.Add($"_Normal{i}", flatNormal);
             }
         }
-        return mesh ? CreateMesh(heights!, resolution, scale, token) : null;
+        return mesh ? CreateMesh(heights!, resolution, scale, holesMask, token) : null;
     }
 
-    private static TerrainPreviewMesh CreateMesh(short[] heights, int resolution, NumericsVector3 scale, CancellationToken token)
+    private static TerrainPreviewMesh CreateMesh(short[] heights, int resolution, NumericsVector3 scale, byte[]? holesMask, CancellationToken token)
     {
         const int previewSegments = 128;
         int cells = Math.Min(resolution - 1, previewSegments);
@@ -213,7 +351,13 @@ internal static class TerrainShaderPreview
         var positions = new NumericsVector3[stride * stride];
         var normals = new NumericsVector3[positions.Length];
         var uvs = new NumericsVector2[positions.Length];
-        var indices = new uint[cells * cells * 6];
+        var indicesList = new List<uint>(cells * cells * 6);
+        int holeRes = resolution - 1;
+        bool hasHoles = holesMask != null && holeRes > 0 && holesMask.Length >= holeRes * holeRes;
+        if (holesMask != null && !hasHoles)
+        {
+            Logger.Warning($"Terrain hole mask length ({holesMask.Length}) does not match expected cell grid ({holeRes}x{holeRes}); rendering terrain without holes.");
+        }
         float width = (resolution - 1) * scale.X, depth = (resolution - 1) * scale.Z;
         float normalize = 2f / MathF.Max(width, depth);
         float heightScale = scale.Y / MaxHeight;
@@ -244,17 +388,26 @@ internal static class TerrainShaderPreview
                     1, (Height(column, down) - Height(column, up)) / ((up - down) * scale.Z)));
                 if (x < cells && y < cells)
                 {
-                    int index = (y * cells + x) * 6;
-                    indices[index] = (uint)vertex;
-                    indices[index + 1] = (uint)(vertex + stride);
-                    indices[index + 2] = (uint)(vertex + 1);
-                    indices[index + 3] = (uint)(vertex + 1);
-                    indices[index + 4] = (uint)(vertex + stride);
-                    indices[index + 5] = (uint)(vertex + stride + 1);
+                    if (hasHoles)
+                    {
+                        int hx = Math.Min((int)(((x + 0.5f) / cells) * holeRes), holeRes - 1);
+                        int hy = Math.Min((int)(((y + 0.5f) / cells) * holeRes), holeRes - 1);
+                        if (holesMask![hy * holeRes + hx] == 0)
+                        {
+                            continue;
+                        }
+                    }
+
+                    indicesList.Add((uint)vertex);
+                    indicesList.Add((uint)(vertex + stride));
+                    indicesList.Add((uint)(vertex + 1));
+                    indicesList.Add((uint)(vertex + 1));
+                    indicesList.Add((uint)(vertex + stride));
+                    indicesList.Add((uint)(vertex + stride + 1));
                 }
             }
         }
-        return new TerrainPreviewMesh(positions, normals, uvs, indices);
+        return new TerrainPreviewMesh(positions, normals, uvs, indicesList.ToArray());
 
         float Height(int x, int y) => (ushort)heights[y * resolution + x] * heightScale;
     }
@@ -276,10 +429,27 @@ internal static class TerrainShaderPreview
         throw new InvalidDataException($"The terrain data has no field '{name}'.");
     }
 
+    private static bool TrySeekField(ObjectReader reader, List<TypeTreeNode> nodes, int[] next, int parent, int start, string name, out int fieldIndex)
+    {
+        long savedPos = reader.Position;
+        for (int i = start; i < next[parent]; i++)
+        {
+            if (nodes[i].m_Name == name)
+            {
+                fieldIndex = i;
+                return true;
+            }
+            TypeTreeHelper.SkipNode(nodes, next, reader, ref i);
+        }
+        reader.Position = savedPos;
+        fieldIndex = -1;
+        return false;
+    }
+
     private static PPtr<T>[] ReadReferences<T>(ObjectReader reader) where T : AssetStudio.Object
     {
         int count = reader.ReadInt32();
-        if (count is < 0 or > 256 || count * 12L > reader.byteStart + reader.byteSize - reader.Position)
+        if (count < 0 || count * 12L > reader.byteStart + reader.byteSize - reader.Position)
         {
             throw new InvalidDataException("A terrain reference array has an invalid length.");
         }

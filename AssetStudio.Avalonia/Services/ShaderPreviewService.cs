@@ -325,6 +325,8 @@ internal readonly record struct ShaderPreviewLight(NumericsVector3 Direction, Nu
 internal readonly record struct ShaderPreviewViewport(int X, int Y, int Size);
 internal enum ShaderPreviewGeometry { Sphere, Plane, Volume, Skybox, Particles, ScreenQuad, Text, UnitQuad, UiElements, Terrain }
 
+internal readonly record struct BuiltInAdditionalForwardAddDraw(LightType Kind, ShaderPreviewDraw Draw);
+
 internal sealed record ShaderPreviewScene(
     string ShaderName, ShaderPreviewGeometry Geometry, bool IsAnimated, IReadOnlyList<ShaderPreviewOperation> Operations,
     NumericsVector3 AmbientLinear, IReadOnlyList<ShaderPreviewLight> Lights,
@@ -363,6 +365,13 @@ internal sealed record ShaderPreviewScene(
     internal ShaderPreviewDraw? HdrpDistortionDraw { get; init; }
     internal ShaderPreviewDraw? ShadowCasterDraw { get; init; }
     internal ShaderPreviewDraw? ForwardAddDraw { get; init; }
+    internal ShaderPreviewDraw? ForwardAddSpotDraw { get; init; }
+    internal ShaderPreviewDraw? ForwardAddDirectionalDraw { get; init; }
+    internal ShaderPreviewDraw? DepthNormalsDraw { get; init; }
+    internal ShaderPreviewDraw? DepthOnlyDraw { get; init; }
+    internal IReadOnlyList<ShaderPreviewDraw>? AdditionalForwardAddDraws { get; init; }
+    internal IReadOnlyList<BuiltInAdditionalForwardAddDraw>? TypedAdditionalForwardAddDraws { get; init; }
+    internal IReadOnlyList<ShaderPreviewDraw>? AdditionalShadowCasterDraws { get; init; }
     internal bool FlatUvBake { get; init; }
     internal bool PreserveAlpha { get; init; }
     internal int? OutputSizeOverride { get; init; }

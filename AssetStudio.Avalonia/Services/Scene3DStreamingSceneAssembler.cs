@@ -526,7 +526,15 @@ public static class Scene3DStreamingSceneAssembler
         public bool ForwardPassIsBlend;
         public bool ForwardPassIsAdditive;
         public bool HasCullOff;
+        public List<RawPassStateSpec>? DynamicPassStates;
     }
+
+    private readonly record struct RawPassStateSpec(
+        SerializedShaderFloatValue? ColMask,
+        SerializedShaderFloatValue? SrcBlend,
+        SerializedShaderFloatValue? DestBlend,
+        SerializedShaderFloatValue? BlendOp,
+        SerializedShaderFloatValue? Culling);
 
     private sealed class MeshMetaRecord
     {
@@ -3162,60 +3170,95 @@ public static class Scene3DStreamingSceneAssembler
         };
 
         var parsedSubShaders = shader.m_ParsedForm?.m_SubShaders;
-        if (parsedSubShaders is { Length: > 0 } && parsedSubShaders[0] != null)
+        if (parsedSubShaders is { Length: > 0 })
         {
-            var sub0 = parsedSubShaders[0];
-            if (sub0.m_Tags?.tags != null)
+            SerializedSubShader? activeSub = null;
+            for (int si = 0; si < parsedSubShaders.Length; si++)
             {
-                for (int ti = 0; ti < sub0.m_Tags.tags.Length; ti++)
+                var candidate = parsedSubShaders[si];
+                if (candidate?.m_Passes == null) continue;
+                for (int pi = 0; pi < candidate.m_Passes.Length; pi++)
                 {
-                    var kv = sub0.m_Tags.tags[ti];
-                    if (string.Equals(kv.Key, "RenderType", StringComparison.OrdinalIgnoreCase))
+                    var pass = candidate.m_Passes[pi];
+                    if (pass != null && pass.m_Type == PassType.Normal && !Scene3DSceneBuilder.IsAuxiliaryShaderPass(pass))
                     {
-                        if (string.Equals(kv.Value, "TransparentCutout", StringComparison.OrdinalIgnoreCase))
-                            data.HasCutoutTag = true;
-                        else if (string.Equals(kv.Value, "Transparent", StringComparison.OrdinalIgnoreCase))
-                            data.HasTransparentTag = true;
-                    }
-                    else if (string.Equals(kv.Key, "Queue", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(kv.Value))
-                    {
-                        if (kv.Value.Contains("AlphaTest", StringComparison.OrdinalIgnoreCase))
-                            data.HasCutoutTag = true;
-                        else if (kv.Value.Contains("Transparent", StringComparison.OrdinalIgnoreCase)
-                            || kv.Value.Contains("Overlay", StringComparison.OrdinalIgnoreCase))
-                            data.HasTransparentTag = true;
+                        activeSub = candidate;
+                        break;
                     }
                 }
+                if (activeSub != null) break;
             }
+            activeSub ??= parsedSubShaders.FirstOrDefault(static s => s != null);
 
-            if (sub0.m_Passes != null)
+            if (activeSub != null)
             {
-                for (int pi = 0; pi < sub0.m_Passes.Length; pi++)
+                if (activeSub.m_Tags?.tags != null)
                 {
-                    var pass = sub0.m_Passes[pi];
-                    if (pass == null || pass.m_Type != PassType.Normal || Scene3DSceneBuilder.IsAuxiliaryShaderPass(pass)) continue;
-                    var state = pass.m_State;
-                    if (state == null) continue;
-                    bool writesColor = true;
-                    var rt0 = state.rtBlend is { Length: > 0 } ? state.rtBlend[0] : null;
-                    if (rt0?.colMask != null && string.IsNullOrEmpty(rt0.colMask.name) && rt0.colMask.val <= 0.5f)
+                    for (int ti = 0; ti < activeSub.m_Tags.tags.Length; ti++)
                     {
-                        writesColor = false;
-                    }
-                    if (writesColor && rt0?.destBlend != null && string.IsNullOrEmpty(rt0.destBlend.name) && rt0.destBlend.val >= 0.5f)
-                    {
-                        float srcVal = rt0.srcBlend != null && string.IsNullOrEmpty(rt0.srcBlend.name) ? rt0.srcBlend.val : 5f;
-                        float dstVal = rt0.destBlend.val;
-                        data.ForwardPassIsBlend = true;
-                        if (MathF.Abs(dstVal - 1f) < 0.25f && (MathF.Abs(srcVal - 1f) < 0.25f || MathF.Abs(srcVal - 5f) < 0.25f))
+                        var kv = activeSub.m_Tags.tags[ti];
+                        if (string.Equals(kv.Key, "RenderType", StringComparison.OrdinalIgnoreCase))
                         {
-                            data.ForwardPassIsAdditive = true;
+                            if (string.Equals(kv.Value, "TransparentCutout", StringComparison.OrdinalIgnoreCase))
+                                data.HasCutoutTag = true;
+                            else if (string.Equals(kv.Value, "Transparent", StringComparison.OrdinalIgnoreCase))
+                                data.HasTransparentTag = true;
+                        }
+                        else if (string.Equals(kv.Key, "Queue", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(kv.Value))
+                        {
+                            if (kv.Value.Contains("AlphaTest", StringComparison.OrdinalIgnoreCase))
+                                data.HasCutoutTag = true;
+                            else if (kv.Value.Contains("Transparent", StringComparison.OrdinalIgnoreCase)
+                                || kv.Value.Contains("Overlay", StringComparison.OrdinalIgnoreCase))
+                                data.HasTransparentTag = true;
                         }
                     }
-                    var cullState = state.culling;
-                    if (writesColor && cullState != null && string.IsNullOrEmpty(cullState.name) && cullState.val <= 0.5f)
+                }
+
+                if (activeSub.m_Passes != null)
+                {
+                    for (int pi = 0; pi < activeSub.m_Passes.Length; pi++)
                     {
-                        data.HasCullOff = true;
+                        var pass = activeSub.m_Passes[pi];
+                        if (pass == null || pass.m_Type != PassType.Normal || Scene3DSceneBuilder.IsAuxiliaryShaderPass(pass)) continue;
+                        var state = pass.m_State;
+                        if (state == null) continue;
+                        var rt0 = state.rtBlend is { Length: > 0 } ? state.rtBlend[0] : null;
+                        bool hasDynamicProp = rt0?.colMask is { name.Length: > 0 }
+                            || rt0?.srcBlend is { name.Length: > 0 }
+                            || rt0?.destBlend is { name.Length: > 0 }
+                            || rt0?.blendOp is { name.Length: > 0 }
+                            || state.culling is { name.Length: > 0 };
+                        if (hasDynamicProp)
+                        {
+                            (data.DynamicPassStates ??= []).Add(new RawPassStateSpec(
+                                rt0?.colMask,
+                                rt0?.srcBlend,
+                                rt0?.destBlend,
+                                rt0?.blendOp,
+                                state.culling));
+                            continue;
+                        }
+
+                        bool writesColor = true;
+                        if (rt0?.colMask != null && rt0.colMask.val <= 0.5f)
+                        {
+                            writesColor = false;
+                        }
+                        if (writesColor && rt0?.destBlend != null && rt0.destBlend.val >= 0.5f)
+                        {
+                            float srcVal = rt0.srcBlend != null ? rt0.srcBlend.val : 5f;
+                            float dstVal = rt0.destBlend.val;
+                            data.ForwardPassIsBlend = true;
+                            if (MathF.Abs(dstVal - 1f) < 0.25f && (MathF.Abs(srcVal - 1f) < 0.25f || MathF.Abs(srcVal - 5f) < 0.25f))
+                            {
+                                data.ForwardPassIsAdditive = true;
+                            }
+                        }
+                        if (writesColor && state.culling != null && state.culling.val <= 0.5f)
+                        {
+                            data.HasCullOff = true;
+                        }
                     }
                 }
             }
@@ -3267,13 +3310,15 @@ public static class Scene3DStreamingSceneAssembler
         string resolvedShaderName = string.Empty;
         string? mainTextureProperty = null;
 
+        RawShaderData? resolvedRawShader = null;
+
         for (int m = 0; m < chain.Count; m++)
         {
             var node = chain[m];
             if (node.HasCutoutKeyword || node.HasCutoutFloat) shaderHasCutoutTag = true;
             if (node.PreserveAlphaHint) preserveAlphaHint = true;
 
-            if (!hasRenderQueue && node.CustomRenderQueue > 0)
+            if (!hasRenderQueue && node.CustomRenderQueue >= 0)
             {
                 renderQueue = node.CustomRenderQueue;
                 hasRenderQueue = true;
@@ -3283,6 +3328,7 @@ public static class Scene3DStreamingSceneAssembler
             {
                 if (rawShaders.TryGetValue(node.ShaderRef, out var sh))
                 {
+                    resolvedRawShader = sh;
                     resolvedShaderName = sh.Name;
                     mainTextureProperty ??= sh.MainTextureProperty;
                     if (sh.HasCutoutTag) shaderHasCutoutTag = true;
@@ -3387,6 +3433,38 @@ public static class Scene3DStreamingSceneAssembler
             }
         }
 
+        if (resolvedRawShader?.DynamicPassStates is { Count: > 0 } dynamicStates)
+        {
+            for (int di = 0; di < dynamicStates.Count; di++)
+            {
+                var spec = dynamicStates[di];
+                bool writesColor = true;
+                if (Scene3DSceneBuilder.TryResolveShaderStateFloat(spec.ColMask, floats, out float colMaskVal) && colMaskVal <= 0.5f)
+                {
+                    writesColor = false;
+                }
+                if (writesColor && Scene3DSceneBuilder.TryResolveShaderStateFloat(spec.DestBlend, floats, out float dstVal) && dstVal >= 0.5f)
+                {
+                    float srcVal = Scene3DSceneBuilder.TryResolveShaderStateFloat(spec.SrcBlend, floats, out float parsedSrc) ? parsedSrc : 5f;
+                    float blendOpVal = Scene3DSceneBuilder.TryResolveShaderStateFloat(spec.BlendOp, floats, out float parsedOp) ? parsedOp : 0f;
+                    if (blendOpVal >= 0f)
+                    {
+                        shaderForwardPassIsBlend = true;
+                    }
+                    if (MathF.Abs(blendOpVal) < 0.25f
+                        && MathF.Abs(dstVal - 1f) < 0.25f
+                        && (MathF.Abs(srcVal - 1f) < 0.25f || MathF.Abs(srcVal - 5f) < 0.25f))
+                    {
+                        shaderForwardPassIsAdditive = true;
+                    }
+                }
+                if (writesColor && Scene3DSceneBuilder.TryResolveShaderStateFloat(spec.Culling, floats, out float cullVal) && cullVal <= 0.5f)
+                {
+                    shaderHasCullOff = true;
+                }
+            }
+        }
+
         var reconstructed = UnifiedMaterialReconstructor.ReconstructFromMergedProperties(
             materialName: rootRaw.Name,
             shaderName: resolvedShaderName,
@@ -3396,7 +3474,7 @@ public static class Scene3DStreamingSceneAssembler
             texEnvs: texEnvs,
             keywords: keywords,
             tags: tags,
-            renderQueue: renderQueue,
+            renderQueue: hasRenderQueue ? renderQueue : -1,
             unityVersion: rootRaw.UnityVersion,
             sourceFile: rootKey.FileName,
             pathId: rootKey.PathId);
@@ -4058,6 +4136,7 @@ public static class Scene3DStreamingSceneAssembler
             AlphaMode = effectiveAlpha,
             IsUnlit = isUnlit,
             IsDoubleSided = isDoubleSided,
+            RenderQueue = -1,
             BaseColor = baseColor,
             Albedo = baseColor,
             Roughness = syntheticPbr.Roughness,

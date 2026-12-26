@@ -243,20 +243,36 @@ internal sealed class Scene3DTerrainMaterialLoader
         string? addName = shader.m_ParsedForm?.m_Dependencies.FirstOrDefault(d => d.from == "AddPassShader")?.to;
         if (string.IsNullOrEmpty(addName))
         {
-            throw new NotSupportedException($"Terrain shader '{scene.ShaderName}' does not declare an additional layer pass.");
+            Logger.Warning($"Terrain shader '{scene.ShaderName}' does not declare an AddPassShader for {groupCount} layer groups; rendering primary layer group only.");
+            return scene;
         }
 
         var addShader = shader.m_Dependencies.Where(p => !p.IsNull)
             .Select(p => ReadTerrainReference(shader.assetsFile, p, ClassIDType.Shader, token))
-            .FirstOrDefault(s => ShaderPreviewReader.ReadName(s) == addName)
-            ?? throw new InvalidDataException($"Terrain shader dependency '{addName}' could not be resolved.");
+            .FirstOrDefault(s => ShaderPreviewReader.ReadName(s) == addName);
+        if (addShader == null)
+        {
+            Logger.Warning($"Terrain shader dependency '{addName}' could not be resolved for '{scene.ShaderName}'; rendering primary layer group only.");
+            return scene;
+        }
 
+        var addMaterial = CloneMaterialForShader(material, addShader);
         var draws = scene.Operations.ToList();
         var textures = new Dictionary<string, ShaderPreviewTexture>(scene.Textures, StringComparer.Ordinal);
         for (int group = 1; group < groupCount; group++)
         {
             var bindings = BindGroup(group);
-            var extra = prepare(addShader, null, options with { TerrainLayers = bindings });
+            ShaderPreviewScene extra;
+            try
+            {
+                extra = prepare(addShader, addMaterial, options with { TerrainLayers = bindings });
+            }
+            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException or InvalidOperationException)
+            {
+                Logger.Warning($"Terrain AddPassShader '{addName}' failed for layer group {group}: {ex.Message}");
+                continue;
+            }
+
             var sources = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var (name, texture) in extra.Textures)
             {
@@ -273,7 +289,8 @@ internal sealed class Scene3DTerrainMaterialLoader
             {
                 if (op is not ShaderPreviewDraw draw)
                 {
-                    throw new NotSupportedException($"Unsupported operation in terrain layer pass '{addName}'.");
+                    Logger.Warning($"Unsupported operation in terrain layer pass '{addName}' for layer group {group}.");
+                    continue;
                 }
                 var values = new Dictionary<string, Vec4>(bindings.Values, StringComparer.Ordinal);
                 if (draw.Values != null)
@@ -287,6 +304,32 @@ internal sealed class Scene3DTerrainMaterialLoader
             }
         }
         return scene with { Operations = draws, Textures = textures };
+
+        static Material CloneMaterialForShader(Material source, Shader targetShader)
+        {
+            var clone = (Material)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Material));
+            clone.assetsFile = source.assetsFile;
+            clone.m_PathID = source.m_PathID;
+            clone.type = ClassIDType.Material;
+            clone.m_Name = source.m_Name;
+            clone.version = source.version;
+            clone.m_Shader = new PPtr<Shader>(0, targetShader.m_PathID, targetShader.assetsFile);
+            clone.m_ValidKeywords = source.m_ValidKeywords;
+            clone.m_InvalidKeywords = source.m_InvalidKeywords;
+            clone.m_ModifiedSerializedProperties = [];
+            clone.m_LockedProperties = [];
+            clone.m_BuildTextureStacks = [];
+            clone.m_EnableInstancingVariants = source.m_EnableInstancingVariants;
+            clone.m_DoubleSidedGI = source.m_DoubleSidedGI;
+            clone.m_LightmapFlags = source.m_LightmapFlags;
+            clone.platform = source.platform;
+            clone.disabledShaderPasses = source.disabledShaderPasses;
+            clone.stringTagMap = source.stringTagMap;
+            clone.m_CustomRenderQueue = source.m_CustomRenderQueue;
+            clone.m_SavedProperties = source.m_SavedProperties;
+            clone.m_Parent = source.m_Parent;
+            return clone;
+        }
 
         Scene3DTerrainLayerBindings BindGroup(int group)
         {

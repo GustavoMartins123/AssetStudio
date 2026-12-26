@@ -21,6 +21,14 @@ internal static class BuiltInPipelineRules
         "SOFTPARTICLES_OFF"
     ];
 
+    internal static readonly string[] SurfaceModeKeywords =
+    [
+        "_ALPHATEST_ON",
+        "_ALPHABLEND_ON",
+        "_ALPHAPREMULTIPLY_ON",
+        "_ALPHAMODULATE_ON"
+    ];
+
     internal static bool IsBuiltInPipelineTag(string trimmedTag) =>
         trimmedTag.Equals("BuiltIn", StringComparison.OrdinalIgnoreCase)
         || trimmedTag.Equals("BuiltInPipeline", StringComparison.OrdinalIgnoreCase)

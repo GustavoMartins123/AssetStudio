@@ -4419,7 +4419,7 @@ public static class Scene3DSceneBuilder
         Material? curMat = mat;
         while (curMat != null && visitedMats.Add(curMat))
         {
-            if (customRenderQueue <= 0 && curMat.m_CustomRenderQueue > 0)
+            if (customRenderQueue < 0 && curMat.m_CustomRenderQueue >= 0)
             {
                 customRenderQueue = curMat.m_CustomRenderQueue;
             }
@@ -4520,7 +4520,8 @@ public static class Scene3DSceneBuilder
             out bool shaderHasTransparentTag,
             out bool shaderForwardPassIsBlend,
             out bool shaderForwardPassIsAdditive,
-            out bool shaderCullOff);
+            out bool shaderCullOff,
+            floatMap);
 
         bool isUnlit = reconstructed.IsUnlit
             || pbr.Workflow == MaterialPbrWorkflow.Unlit
@@ -4700,7 +4701,8 @@ public static class Scene3DSceneBuilder
         out bool shaderHasTransparentTag,
         out bool shaderForwardPassIsBlend,
         out bool shaderForwardPassIsAdditive,
-        out bool shaderCullOff)
+        out bool shaderCullOff,
+        IReadOnlyDictionary<string, float>? floatMap = null)
     {
         shaderHasCutoutTag = false;
         shaderHasTransparentTag = false;
@@ -4716,71 +4718,109 @@ public static class Scene3DSceneBuilder
             materialTags.TryGetValue("Queue", out queueTag);
         }
 
+        IReadOnlyDictionary<string, float>? effectiveFloats = floatMap;
         var shader = resolvedShader ?? ShaderPropertyMetadata.ResolveMaterialShader(mat);
         var subShaders = shader?.m_ParsedForm?.m_SubShaders;
-        if (subShaders is { Length: > 0 } && subShaders[0] != null)
+        if (subShaders is { Length: > 0 })
         {
-            var sub = subShaders[0];
-            if (sub.m_Tags?.tags != null)
+            SerializedSubShader? activeSub = null;
+            for (int s = 0; s < subShaders.Length; s++)
             {
-                for (int i = 0; i < sub.m_Tags.tags.Length; i++)
+                var candidate = subShaders[s];
+                if (candidate?.m_Passes == null)
                 {
-                    var kv = sub.m_Tags.tags[i];
-                    if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value))
+                    continue;
+                }
+
+                for (int p = 0; p < candidate.m_Passes.Length; p++)
+                {
+                    var pass = candidate.m_Passes[p];
+                    if (pass != null && pass.m_Type == PassType.Normal && !IsAuxiliaryShaderPass(pass))
                     {
-                        continue;
-                    }
-                    if (renderType == null && kv.Key.Equals("RenderType", StringComparison.OrdinalIgnoreCase))
-                    {
-                        renderType = kv.Value;
-                    }
-                    else if (queueTag == null && kv.Key.Equals("Queue", StringComparison.OrdinalIgnoreCase))
-                    {
-                        queueTag = kv.Value;
+                        activeSub = candidate;
+                        break;
                     }
                 }
-            }
-
-            if (sub.m_Passes != null)
-            {
-                for (int p = 0; p < sub.m_Passes.Length; p++)
+                if (activeSub != null)
                 {
-                    var pass = sub.m_Passes[p];
-                    if (pass == null || pass.m_Type != PassType.Normal || IsAuxiliaryShaderPass(pass))
-                    {
-                        continue;
-                    }
+                    break;
+                }
+            }
+            activeSub ??= subShaders.FirstOrDefault(static s => s != null);
 
-                    var state = pass.m_State;
-                    if (state == null)
+            if (activeSub != null)
+            {
+                if (activeSub.m_Tags?.tags != null)
+                {
+                    for (int i = 0; i < activeSub.m_Tags.tags.Length; i++)
                     {
-                        continue;
-                    }
-
-                    bool writesColor = true;
-                    if (state.rtBlend is { Length: > 0 } && state.rtBlend[0] != null)
-                    {
-                        var blend0 = state.rtBlend[0];
-                        if (blend0.colMask != null && string.IsNullOrEmpty(blend0.colMask.name) && blend0.colMask.val <= 0.5f)
+                        var kv = activeSub.m_Tags.tags[i];
+                        if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value))
                         {
-                            writesColor = false;
+                            continue;
+                        }
+                        if (renderType == null && kv.Key.Equals("RenderType", StringComparison.OrdinalIgnoreCase))
+                        {
+                            renderType = kv.Value;
+                        }
+                        else if (queueTag == null && kv.Key.Equals("Queue", StringComparison.OrdinalIgnoreCase))
+                        {
+                            queueTag = kv.Value;
+                        }
+                    }
+                }
+
+                if (activeSub.m_Passes != null)
+                {
+                    for (int p = 0; p < activeSub.m_Passes.Length; p++)
+                    {
+                        var pass = activeSub.m_Passes[p];
+                        if (pass == null || pass.m_Type != PassType.Normal || IsAuxiliaryShaderPass(pass))
+                        {
+                            continue;
                         }
 
-                        if (writesColor && blend0.destBlend != null && string.IsNullOrEmpty(blend0.destBlend.name) && blend0.destBlend.val >= 0.5f)
+                        var state = pass.m_State;
+                        if (state == null)
                         {
-                            float srcVal = blend0.srcBlend != null && string.IsNullOrEmpty(blend0.srcBlend.name) ? blend0.srcBlend.val : 5f;
-                            float dstVal = blend0.destBlend.val;
-                            shaderForwardPassIsBlend = true;
-                            if (MathF.Abs(dstVal - 1f) < 0.25f && (MathF.Abs(srcVal - 1f) < 0.25f || MathF.Abs(srcVal - 5f) < 0.25f))
+                            continue;
+                        }
+
+                        if (effectiveFloats == null && HasAnyNamedStateProperty(state))
+                        {
+                            effectiveFloats = BuildMaterialNumericLookup(mat);
+                        }
+
+                        bool writesColor = true;
+                        if (state.rtBlend is { Length: > 0 } && state.rtBlend[0] != null)
+                        {
+                            var blend0 = state.rtBlend[0];
+                            if (TryResolveShaderStateFloat(blend0.colMask, effectiveFloats, out float colMaskVal) && colMaskVal <= 0.5f)
                             {
-                                shaderForwardPassIsAdditive = true;
+                                writesColor = false;
+                            }
+
+                            if (writesColor && TryResolveShaderStateFloat(blend0.destBlend, effectiveFloats, out float dstVal) && dstVal >= 0.5f)
+                            {
+                                float srcVal = TryResolveShaderStateFloat(blend0.srcBlend, effectiveFloats, out float parsedSrc) ? parsedSrc : 5f;
+                                float blendOpVal = TryResolveShaderStateFloat(blend0.blendOp, effectiveFloats, out float parsedOp) ? parsedOp : 0f;
+                                if (blendOpVal >= 0f)
+                                {
+                                    shaderForwardPassIsBlend = true;
+                                }
+                                if (MathF.Abs(blendOpVal) < 0.25f
+                                    && MathF.Abs(dstVal - 1f) < 0.25f
+                                    && (MathF.Abs(srcVal - 1f) < 0.25f || MathF.Abs(srcVal - 5f) < 0.25f))
+                                {
+                                    shaderForwardPassIsAdditive = true;
+                                }
                             }
                         }
-                    }
 
-                    if (writesColor && state.culling != null && string.IsNullOrEmpty(state.culling.name) && state.culling.val <= 0.5f)
-                    {
-                        shaderCullOff = true;
+                        if (writesColor && TryResolveShaderStateFloat(state.culling, effectiveFloats, out float cullVal) && cullVal <= 0.5f)
+                        {
+                            shaderCullOff = true;
+                        }
                     }
                 }
             }
@@ -4802,7 +4842,7 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        int? effectiveQueue = customRenderQueue > 0 ? customRenderQueue : TryParseQueueTag(queueTag);
+        int? effectiveQueue = customRenderQueue >= 0 ? customRenderQueue : TryParseQueueTag(queueTag);
         if (!shaderHasCutoutTag && !shaderHasTransparentTag && effectiveQueue.HasValue)
         {
             if (effectiveQueue.Value >= 2900)
@@ -4814,6 +4854,102 @@ public static class Scene3DSceneBuilder
                 shaderHasCutoutTag = true;
             }
         }
+    }
+
+    internal static bool TryResolveShaderStateFloat(
+        SerializedShaderFloatValue? stateValue,
+        IReadOnlyDictionary<string, float>? floatMap,
+        out float resolved)
+    {
+        if (stateValue == null)
+        {
+            resolved = 0f;
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(stateValue.name))
+        {
+            resolved = stateValue.val;
+            return float.IsFinite(resolved);
+        }
+
+        if (floatMap == null)
+        {
+            resolved = 0f;
+            return false;
+        }
+
+        string propName = stateValue.name.Trim();
+        if (propName.Length >= 2 && propName[0] == '[' && propName[^1] == ']')
+        {
+            propName = propName[1..^1].Trim();
+        }
+
+        if (floatMap.TryGetValue(propName, out float mapped) && float.IsFinite(mapped))
+        {
+            resolved = mapped;
+            return true;
+        }
+
+        resolved = 0f;
+        return false;
+    }
+
+    private static bool HasAnyNamedStateProperty(SerializedShaderState state)
+    {
+        if (state.culling is { name.Length: > 0 } || state.zWrite is { name.Length: > 0 })
+        {
+            return true;
+        }
+
+        if (state.rtBlend is { Length: > 0 } && state.rtBlend[0] is { } b0)
+        {
+            return b0.srcBlend is { name.Length: > 0 }
+                || b0.destBlend is { name.Length: > 0 }
+                || b0.blendOp is { name.Length: > 0 }
+                || b0.colMask is { name.Length: > 0 };
+        }
+
+        return false;
+    }
+
+    private static Dictionary<string, float> BuildMaterialNumericLookup(Material mat)
+    {
+        var map = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+        var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
+        Material? cur = mat;
+        while (cur != null && visited.Add(cur))
+        {
+            if (cur.m_SavedProperties?.m_Floats is { } floats)
+            {
+                for (int i = 0; i < floats.Length; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(floats[i].Key))
+                    {
+                        map.TryAdd(floats[i].Key, floats[i].Value);
+                    }
+                }
+            }
+            if (cur.m_SavedProperties?.m_Ints is { } ints)
+            {
+                for (int i = 0; i < ints.Length; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(ints[i].Key))
+                    {
+                        map.TryAdd(ints[i].Key, ints[i].Value);
+                    }
+                }
+            }
+            if (cur.m_Parent != null && !cur.m_Parent.IsNull && cur.m_Parent.TryGet(out var parent))
+            {
+                cur = parent;
+            }
+            else
+            {
+                break;
+            }
+        }
+        return map;
     }
 
     internal static bool IsAuxiliaryShaderPass(SerializedPass pass)
@@ -4895,7 +5031,15 @@ public static class Scene3DSceneBuilder
             return false;
         }
 
+        if (shaderName.StartsWith("Particles/Standard Surface", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
         return shaderName.StartsWith("Particles/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("Legacy Shaders/Particles/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("Mobile/Particles/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("Mobile/Unlit", StringComparison.OrdinalIgnoreCase)
             || shaderName.StartsWith("Skybox/", StringComparison.OrdinalIgnoreCase)
             || shaderName.StartsWith("GUI/", StringComparison.OrdinalIgnoreCase)
             || shaderName.Equals("Font", StringComparison.OrdinalIgnoreCase)
@@ -5193,20 +5337,25 @@ public static class Scene3DSceneBuilder
         bool shaderCullOff = false,
         IEnumerable<string>? textureSlotNames = null)
     {
-        if (shaderCullOff || alphaMode == MaterialPbrAlphaMode.Mask || pbr?.IsDoubleSided == true)
+        if (shaderCullOff || pbr?.IsDoubleSided == true)
         {
             return true;
         }
 
         if (floats != null)
         {
-            if (floats.TryGetValue("_Cull", out var cull) && cull < 0.5f) return true;
-            if (floats.TryGetValue("_CullMode", out var cullMode) && cullMode < 0.5f) return true;
-            if (floats.TryGetValue("_CULL_MODE", out var cullModeUs) && cullModeUs < 0.5f) return true;
-            if (floats.TryGetValue("_CULLINGMODE", out var cullingMode) && cullingMode < 0.5f) return true;
-            if (floats.TryGetValue("_CullModeForward", out var cullFwd) && cullFwd < 0.5f) return true;
             if (floats.TryGetValue("_DoubleSidedEnable", out var dsEnable) && dsEnable >= 0.5f) return true;
-            if (floats.TryGetValue("_RenderFace", out var renderFace) && renderFace < 0.5f) return true;
+            if (floats.TryGetValue("_Cull", out var cull) && float.IsFinite(cull)) return cull < 0.5f;
+            if (floats.TryGetValue("_CullMode", out var cullMode) && float.IsFinite(cullMode)) return cullMode < 0.5f;
+            if (floats.TryGetValue("_CULL_MODE", out var cullModeUs) && float.IsFinite(cullModeUs)) return cullModeUs < 0.5f;
+            if (floats.TryGetValue("_CULLINGMODE", out var cullingMode) && float.IsFinite(cullingMode)) return cullingMode < 0.5f;
+            if (floats.TryGetValue("_CullModeForward", out var cullFwd) && float.IsFinite(cullFwd)) return cullFwd < 0.5f;
+            if (floats.TryGetValue("_RenderFace", out var renderFace) && float.IsFinite(renderFace)) return renderFace < 0.5f;
+        }
+
+        if (alphaMode == MaterialPbrAlphaMode.Mask)
+        {
+            return true;
         }
 
         if (HasFoliageTextureSlot(pbr, textureSlotNames))
@@ -5226,12 +5375,15 @@ public static class Scene3DSceneBuilder
         IReadOnlySet<string>? keywords = null)
     {
         if (!string.IsNullOrWhiteSpace(shaderName)
+            && !shaderName.StartsWith("Mobile/VertexLit", StringComparison.OrdinalIgnoreCase)
             && (shaderName.Contains("VertexColor", StringComparison.OrdinalIgnoreCase)
                 || shaderName.Contains("VertexColour", StringComparison.OrdinalIgnoreCase)
                 || shaderName.Contains("VertexLit", StringComparison.OrdinalIgnoreCase)
                 || shaderName.Contains("Vertex_Color", StringComparison.OrdinalIgnoreCase)
                 || shaderName.Contains("Vertex-Color", StringComparison.OrdinalIgnoreCase)
                 || shaderName.StartsWith("Particles/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Legacy Shaders/Particles/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Mobile/Particles/", StringComparison.OrdinalIgnoreCase)
                 || shaderName.StartsWith("Sprites/", StringComparison.OrdinalIgnoreCase)
                 || shaderName.StartsWith("UI/", StringComparison.OrdinalIgnoreCase)))
         {

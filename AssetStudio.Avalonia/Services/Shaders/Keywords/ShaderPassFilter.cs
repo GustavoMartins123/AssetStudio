@@ -84,16 +84,23 @@ internal static class ShaderPassFilter
         return false;
     }
 
-    internal static int ResolveRenderQueue(Material? material, ShaderPreviewSubShader subShader)
+    internal static int ResolveRenderQueue(Material? material, ShaderPreviewSubShader subShader) =>
+        ResolveRenderQueue(material, subShader, values: null);
+
+    internal static int ResolveRenderQueue(
+        Material? material,
+        ShaderPreviewSubShader subShader,
+        System.Collections.Generic.IReadOnlyDictionary<string, System.Numerics.Vector4>? values)
     {
         if (material != null && material.m_CustomRenderQueue >= 0)
         {
             return material.m_CustomRenderQueue;
         }
 
+        int queueOffset = ResolveQueueOffset(material, values);
         if (!subShader.Tags.TryGetValue("Queue", out string? queue) || queue.Length == 0)
         {
-            return 2000;
+            return 2000 + queueOffset;
         }
 
         int offsetIndex = queue.IndexOfAny(['+', '-']);
@@ -108,7 +115,43 @@ internal static class ShaderPassFilter
             "overlay" => 4000,
             var other => int.TryParse(other, NumberStyles.Integer, CultureInfo.InvariantCulture, out int number) ? number : 2000
         };
-        return baseQueue + offset;
+        return baseQueue + offset + queueOffset;
+    }
+
+    private static int ResolveQueueOffset(
+        Material? material,
+        System.Collections.Generic.IReadOnlyDictionary<string, System.Numerics.Vector4>? values)
+    {
+        if (values != null && values.TryGetValue("_QueueOffset", out var vecVal) && float.IsFinite(vecVal.X))
+        {
+            return (int)MathF.Round(vecVal.X);
+        }
+
+        var floats = material?.m_SavedProperties?.m_Floats;
+        if (floats != null)
+        {
+            for (int i = 0; i < floats.Length; i++)
+            {
+                if (string.Equals(floats[i].Key, "_QueueOffset", StringComparison.OrdinalIgnoreCase) && float.IsFinite(floats[i].Value))
+                {
+                    return (int)MathF.Round(floats[i].Value);
+                }
+            }
+        }
+
+        var ints = material?.m_SavedProperties?.m_Ints;
+        if (ints != null)
+        {
+            for (int i = 0; i < ints.Length; i++)
+            {
+                if (string.Equals(ints[i].Key, "_QueueOffset", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ints[i].Value;
+                }
+            }
+        }
+
+        return 0;
     }
 
     internal static string? GetFogKeyword(int fogMode) => fogMode switch

@@ -65,7 +65,11 @@ internal static class KeywordResolutionStage
             }
             else
             {
-                if (layerGroup.HasNormals) enabled.Add("_NORMALMAP");
+                if (layerGroup.HasNormals)
+                {
+                    enabled.Add("_NORMALMAP");
+                    AddIfDeclared(ctx.Reader, ctx.SubShader, "_TERRAIN_NORMAL_MAP", enabled);
+                }
                 if (layerGroup.HasMasks) enabled.Add("_MASKMAP");
                 if (layerGroup.LayerCount > 4) enabled.Remove("_TERRAIN_BLEND_HEIGHT");
                 enabled.Remove("_TERRAIN_INSTANCED_PERPIXEL_NORMAL");
@@ -85,6 +89,7 @@ internal static class KeywordResolutionStage
         if (ctx.TerrainMesh != null && ctx.Textures.ContainsKey("_Normal0"))
         {
             enabled.Add("_NORMALMAP");
+            AddIfDeclared(ctx.Reader, ctx.SubShader, "_TERRAIN_NORMAL_MAP", enabled);
         }
         if (ctx.LightingPass == BuiltInLightingPass.CollectShadows)
         {
@@ -205,5 +210,33 @@ internal static class KeywordResolutionStage
         ctx.MaterialKeywords = materialKeywords;
         ctx.EnabledKeywords = enabled;
         ctx.UnusedKeywords = unusedKeywords;
+    }
+
+    private static void AddIfDeclared(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        string keyword,
+        HashSet<string> enabled)
+    {
+        if (enabled.Contains(keyword))
+        {
+            return;
+        }
+
+        for (int i = 0; i < subShader.Passes.Count; i++)
+        {
+            var pass = subShader.Passes[i];
+            if (pass.Type != PassType.Normal || !pass.HasGraphicsProgram)
+            {
+                continue;
+            }
+
+            var declared = ShaderPassFilter.WithReaderLock(reader, () => reader.GetDeclaredKeywords(pass));
+            if (declared.Contains(keyword))
+            {
+                enabled.Add(keyword);
+                return;
+            }
+        }
     }
 }

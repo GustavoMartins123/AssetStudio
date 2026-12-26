@@ -136,6 +136,13 @@ internal sealed class ShaderPreparationContext
     // Auxiliary passes
     internal ShaderPreviewDraw? ShadowCasterDraw { get; set; }
     internal ShaderPreviewDraw? ForwardAddDraw { get; set; }
+    internal ShaderPreviewDraw? ForwardAddSpotDraw { get; set; }
+    internal ShaderPreviewDraw? ForwardAddDirectionalDraw { get; set; }
+    internal ShaderPreviewDraw? DepthNormalsDraw { get; set; }
+    internal ShaderPreviewDraw? DepthOnlyDraw { get; set; }
+    internal List<ShaderPreviewDraw>? AdditionalForwardAddDraws { get; set; }
+    internal List<BuiltInAdditionalForwardAddDraw>? TypedAdditionalForwardAddDraws { get; set; }
+    internal List<ShaderPreviewDraw>? AdditionalShadowCasterDraws { get; set; }
     internal ShaderPreviewDraw? HdrpDepthDraw { get; set; }
     internal ShaderPreviewDraw? HdrpDecalBufferDepthDraw { get; set; }
     internal ShaderPreviewDraw? HdrpDecalEmissiveDraw { get; set; }

@@ -166,6 +166,156 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         {
             enabledKeywords.Add("UNITY_HDR_ON");
         }
+
+        InferMaterialKeywords(reader, subShader, material, enabledKeywords, values, textureSlots);
+    }
+
+    private static void InferMaterialKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        Material? material,
+        HashSet<string> enabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        IReadOnlyDictionary<string, UnityTexEnv> textureSlots)
+    {
+        if (material == null)
+        {
+            return;
+        }
+
+        // Preserve author intent when a material explicitly records m_ValidKeywords.
+        if (material.m_ValidKeywords is { Length: > 0 })
+        {
+            return;
+        }
+
+        HashSet<string>? declared = null;
+        HashSet<string>? invalid = material.m_InvalidKeywords is { Length: > 0 } inv
+            ? new HashSet<string>(inv, StringComparer.Ordinal)
+            : null;
+
+        bool IsDeclaredAndAllowed(string keyword)
+        {
+            if (invalid != null && invalid.Contains(keyword))
+            {
+                return false;
+            }
+
+            declared ??= CollectSubShaderDeclaredKeywords(reader, subShader);
+            return declared.Contains(keyword);
+        }
+
+        if (!enabledKeywords.Overlaps(BuiltInPipelineRules.SurfaceModeKeywords)
+            && values.TryGetValue("_Mode", out var modeVal)
+            && float.IsFinite(modeVal.X))
+        {
+            string? modeKeyword = (int)MathF.Round(modeVal.X) switch
+            {
+                1 => "_ALPHATEST_ON",
+                2 => "_ALPHABLEND_ON",
+                3 => "_ALPHAPREMULTIPLY_ON",
+                4 => "_ALPHABLEND_ON",
+                5 => "_ALPHABLEND_ON",
+                6 => "_ALPHAMODULATE_ON",
+                _ => null
+            };
+            if (modeKeyword != null && IsDeclaredAndAllowed(modeKeyword))
+            {
+                enabledKeywords.Add(modeKeyword);
+            }
+        }
+
+        bool HasBoundTexture(string slot) =>
+            textureSlots.TryGetValue(slot, out var env) && env?.m_Texture != null && !env.m_Texture.IsNull;
+
+        if (HasBoundTexture("_BumpMap") || HasBoundTexture("_Normal0"))
+        {
+            AddIfAllowed("_NORMALMAP");
+        }
+        if (HasBoundTexture("_MetallicGlossMap"))
+        {
+            AddIfAllowed("_METALLICGLOSSMAP");
+        }
+        if (HasBoundTexture("_SpecGlossMap"))
+        {
+            AddIfAllowed("_SPECGLOSSMAP");
+        }
+        if (HasBoundTexture("_ParallaxMap"))
+        {
+            AddIfAllowed("_PARALLAXMAP");
+        }
+        bool emissionDisabledByGi = (material.m_LightmapFlags & 4u) != 0;
+        bool hasEmissiveGiFlag = (material.m_LightmapFlags & 3u) != 0;
+        if (!emissionDisabledByGi
+            && (HasBoundTexture("_EmissionMap")
+                || (hasEmissiveGiFlag
+                    && values.TryGetValue("_EmissionColor", out var em)
+                    && (em.X > 1e-4f || em.Y > 1e-4f || em.Z > 1e-4f))))
+        {
+            AddIfAllowed("_EMISSION");
+        }
+        if (HasBoundTexture("_DetailAlbedoMap") || HasBoundTexture("_DetailNormalMap"))
+        {
+            AddIfAllowed("_DETAIL_MULX2");
+        }
+        if (values.TryGetValue("_SmoothnessTextureChannel", out var smoothChannel) && smoothChannel.X >= 0.5f)
+        {
+            AddIfAllowed("_SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A");
+        }
+        if ((values.TryGetValue("_SoftParticlesEnabled", out var softParticles) && softParticles.X >= 0.5f)
+            || (values.TryGetValue("_CameraFadingEnabled", out var camFading) && camFading.X >= 0.5f))
+        {
+            AddIfAllowed("_FADING_ON");
+        }
+        if (values.TryGetValue("_ColorMode", out var colorMode) && float.IsFinite(colorMode.X))
+        {
+            switch ((int)MathF.Round(colorMode.X))
+            {
+                case 1:
+                case 2:
+                case 5:
+                    AddIfAllowed("_COLORADDSUBDIFF_ON");
+                    break;
+                case 3:
+                    AddIfAllowed("_COLOROVERLAY_ON");
+                    break;
+                case 4:
+                    AddIfAllowed("_COLORCOLOR_ON");
+                    break;
+            }
+        }
+        if (HasBoundTexture("_Normal0") || HasBoundTexture("_Normal1") || HasBoundTexture("_Normal2") || HasBoundTexture("_Normal3"))
+        {
+            AddIfAllowed("_TERRAIN_NORMAL_MAP");
+        }
+        if (HasBoundTexture("_Mask0") || HasBoundTexture("_MaskMap"))
+        {
+            AddIfAllowed("_MASKMAP");
+        }
+
+        void AddIfAllowed(string keyword)
+        {
+            if (IsDeclaredAndAllowed(keyword))
+            {
+                enabledKeywords.Add(keyword);
+            }
+        }
+    }
+
+    private static HashSet<string> CollectSubShaderDeclaredKeywords(ShaderPreviewReader reader, ShaderPreviewSubShader subShader)
+    {
+        var declared = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < subShader.Passes.Count; i++)
+        {
+            var pass = subShader.Passes[i];
+            if (pass.Type != PassType.Normal || !pass.HasGraphicsProgram)
+            {
+                continue;
+            }
+
+            declared.UnionWith(ShaderPassFilter.WithReaderLock(reader, () => reader.GetDeclaredKeywords(pass)));
+        }
+        return declared;
     }
 
     public ShaderPreviewTexture? TryProvideDefaultTexture(
@@ -421,6 +571,45 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             case "unity_RendererBounds_Max":
                 value = new NumericsVector4(1, 1, 1, 0);
                 return true;
+            case "unity_AmbientSky":
+            {
+                var sky = UrpRenderPipelineProvider.ComputeAmbientSky(ctx.Scene.AmbientLinear);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(sky, 1f)
+                    : new NumericsVector4(
+                        SoftUniformDefaults.LinearToSrgb(sky.X),
+                        SoftUniformDefaults.LinearToSrgb(sky.Y),
+                        SoftUniformDefaults.LinearToSrgb(sky.Z),
+                        1f);
+                return true;
+            }
+            case "unity_AmbientEquator":
+            {
+                var eq = UrpRenderPipelineProvider.ComputeAmbientEquator(ctx.Scene.AmbientLinear);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(eq, 1f)
+                    : new NumericsVector4(
+                        SoftUniformDefaults.LinearToSrgb(eq.X),
+                        SoftUniformDefaults.LinearToSrgb(eq.Y),
+                        SoftUniformDefaults.LinearToSrgb(eq.Z),
+                        1f);
+                return true;
+            }
+            case "unity_AmbientGround":
+            {
+                var gnd = UrpRenderPipelineProvider.ComputeAmbientGround(ctx.Scene.AmbientLinear);
+                value = ctx.Scene.LinearColorSpace
+                    ? new NumericsVector4(gnd, 1f)
+                    : new NumericsVector4(
+                        SoftUniformDefaults.LinearToSrgb(gnd.X),
+                        SoftUniformDefaults.LinearToSrgb(gnd.Y),
+                        SoftUniformDefaults.LinearToSrgb(gnd.Z),
+                        1f);
+                return true;
+            }
+            case "_WorldSpaceCameraPos":
+                value = new NumericsVector4(ctx.Eye, 1f);
+                return true;
             case "unity_IndirectSpecColor":
             {
                 var amb = ctx.Scene.AmbientLinear;
@@ -540,7 +729,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             }
         }
 
-        updated.Add(CreateDeferredResolveDraw(reader.Name, lights[0], gbuffer0, gbuffer2, gbuffer3));
+        updated.Add(CreateDeferredResolveDraw(reader.Name, lights[0], gbuffer0, gbuffer1, gbuffer2, gbuffer3));
         return updated;
     }
 
@@ -548,21 +737,27 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         string shaderName,
         ShaderPreviewLight light,
         ShaderPreviewRenderTarget gbuffer0,
+        ShaderPreviewRenderTarget gbuffer1,
         ShaderPreviewRenderTarget gbuffer2,
         ShaderPreviewRenderTarget gbuffer3)
     {
         var (vs, ps) = DeferredResolveBytecode.Value;
-        var cb = new ShaderPreviewBuffer("BuiltInDeferredResolveGlobals", Slot: 0, Size: 32,
+        var cb = new ShaderPreviewBuffer("BuiltInDeferredResolveGlobals", Slot: 0, Size: 96,
         [
             new ShaderPreviewParameter("_WorldSpaceLightPos0", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 0),
-            new ShaderPreviewParameter("_LightColor0", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 16)
+            new ShaderPreviewParameter("_LightColor0", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 16),
+            new ShaderPreviewParameter("_WorldSpaceCameraPos", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 32),
+            new ShaderPreviewParameter("unity_AmbientSky", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 48),
+            new ShaderPreviewParameter("unity_AmbientEquator", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 64),
+            new ShaderPreviewParameter("unity_AmbientGround", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 80)
         ]);
         var vertexStage = new ShaderPreviewStage(vs, [], []);
         var pixelStage = new ShaderPreviewStage(ps, [cb],
         [
             new ShaderPreviewTextureBinding("_GBuffer0", Slot: 0, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D),
-            new ShaderPreviewTextureBinding("_GBuffer2", Slot: 1, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D),
-            new ShaderPreviewTextureBinding("_GBuffer3", Slot: 2, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D)
+            new ShaderPreviewTextureBinding("_GBuffer1", Slot: 1, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D),
+            new ShaderPreviewTextureBinding("_GBuffer2", Slot: 2, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D),
+            new ShaderPreviewTextureBinding("_GBuffer3", Slot: 3, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D)
         ]);
         var state = new ShaderPreviewState
         {
@@ -578,11 +773,60 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             Inputs = new Dictionary<string, ShaderPreviewRenderTarget>(StringComparer.Ordinal)
             {
                 ["_GBuffer0"] = gbuffer0,
+                ["_GBuffer1"] = gbuffer1,
                 ["_GBuffer2"] = gbuffer2,
                 ["_GBuffer3"] = gbuffer3
             }
         };
     }
+
+    private const string DeferredResolvePixelDxbcBase64 =
+        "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";
 
     private static (byte[] Vertex, byte[] Pixel) BuildDeferredResolveDxbc()
     {
@@ -601,58 +845,13 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         ];
         vsWords[1] = (uint)vsWords.Length;
         byte[] vs = PackDxbc([("ISGN", vsIsgn), ("OSGN", vsOsgn), ("SHDR", ToBytes(vsWords))]);
-
-        // Unpacks Built-in GBuffer RT2 normal (n = rt2.xyz * 2 - 1), lights RT0 diffuse with Lambert + ambient, adds RT3 GI/emission.
-        byte[] psIsgn = BuildSignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
-        byte[] psOsgn = BuildSignatureChunk([("SV_Target", 0, 0, 3, 0, 15)]);
-        uint oneF = BitConverter.SingleToUInt32Bits(1.0f);
-        uint twoF = BitConverter.SingleToUInt32Bits(2.0f);
-        uint negOneF = BitConverter.SingleToUInt32Bits(-1.0f);
-        uint quarterF = BitConverter.SingleToUInt32Bits(0.25f);
-        uint zeroF = 0u;
-
-        uint[] psWords =
-        [
-            ((uint)ShaderPreviewProgramKind.Pixel << 16) | 0x0040u, 0u,
-            (4u << 24) | 89u, (2u << 20) | (8u << 12), 0u, 2u,
-            (3u << 24) | 90u, (1u << 20) | (6u << 12), 0u,
-            (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 0u, 0x5555u,
-            (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 1u, 0x5555u,
-            (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 2u, 0x5555u,
-            (3u << 24) | (2u << 11) | 98u, EncodeDst(1, 0x3), 1u,
-            (3u << 24) | 101u, EncodeDst(2, 0xF), 0u,
-            (2u << 24) | 104u, 4u,
-            // sample r0, r1, r2 from t0, t1, t2
-            (9u << 24) | 69u, EncodeDst(0, 0xF), 0u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 0u, (1u << 20) | (6u << 12), 0u,
-            (9u << 24) | 69u, EncodeDst(0, 0xF), 1u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 1u, (1u << 20) | (6u << 12), 0u,
-            (9u << 24) | 69u, EncodeDst(0, 0xF), 2u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 2u, (1u << 20) | (6u << 12), 0u,
-            // mad r1.xyz, r1.xyzx, l(2, 2, 2, 0), l(-1, -1, -1, 0)
-            (15u << 24) | 50u, EncodeDst(0, 0x7), 1u, EncodeSrc(0, 0x24), 1u, (2u << 0) | (4u << 12), twoF, twoF, twoF, zeroF, (2u << 0) | (4u << 12), negOneF, negOneF, negOneF, zeroF,
-            // dp3 r3.x, r1.xyzx, cb0[0].xyzx
-            (8u << 24) | 16u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x24), 1u, EncodeCbSrc(0x24), 0u, 0u,
-            // max r3.x, r3.x, l(0.25)
-            (7u << 24) | 52u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x00), 3u, (1u << 0) | (4u << 12), quarterF,
-            // mul r3.xyz, cb0[1].xyzx, r3.xxxx
-            (8u << 24) | 56u, EncodeDst(0, 0x7), 3u, EncodeCbSrc(0x24), 0u, 1u, EncodeSrc(0, 0x00), 3u,
-            // add r3.xyz, r3.xyzx, l(0.25, 0.25, 0.25, 0.0)
-            (10u << 24) | 0u, EncodeDst(0, 0x7), 3u, EncodeSrc(0, 0x24), 3u, (2u << 0) | (4u << 12), quarterF, quarterF, quarterF, zeroF,
-            // mad o0.xyz, r0.xyzx, r3.xyzx, r2.xyzx
-            (9u << 24) | 50u, EncodeDst(2, 0x7), 0u, EncodeSrc(0, 0x24), 0u, EncodeSrc(0, 0x24), 3u, EncodeSrc(0, 0x24), 2u,
-            // mov o0.w, l(1.0)
-            (5u << 24) | 54u, EncodeDst(2, 0x8), 0u, (1u << 0) | (4u << 12), oneF,
-            // ret
-            (1u << 24) | 62u
-        ];
-        psWords[1] = (uint)psWords.Length;
-        byte[] ps = PackDxbc([("ISGN", psIsgn), ("OSGN", psOsgn), ("SHDR", ToBytes(psWords))]);
+        byte[] ps = Convert.FromBase64String(DeferredResolvePixelDxbcBase64);
         return (vs, ps);
 
         static uint EncodeDst(uint regType, uint writeMask) =>
             (1u << 20) | (regType << 12) | (writeMask << 4) | 2u;
         static uint EncodeSrc(uint regType, uint swizzle) =>
             (1u << 20) | (regType << 12) | (swizzle << 4) | (1u << 2) | 2u;
-        static uint EncodeCbSrc(uint swizzle) =>
-            (2u << 20) | (8u << 12) | (swizzle << 4) | (1u << 2) | 2u;
         static byte[] ToBytes(uint[] words)
         {
             var bytes = new byte[words.Length * 4];
@@ -830,6 +1029,10 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         {
             return NumericsMatrix4x4.Identity;
         }
+        if (light.Kind == LightType.Spot)
+        {
+            return BuildSpotWorldToLightMatrix(light.DirectionOrPositionRH, light.EffectiveDirectionRH, light.Range, light.SpotAngle);
+        }
 
         var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
         float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
@@ -837,10 +1040,75 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         return NumericsMatrix4x4.CreateTranslation(-posLH) * NumericsMatrix4x4.CreateScale(invRange);
     }
 
+    internal static NumericsMatrix4x4 BuildSpotWorldToLightMatrix(
+        NumericsVector3 lightPosRH,
+        NumericsVector3 lightDirRH,
+        float range,
+        float spotAngleDegrees)
+    {
+        var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(lightPosRH);
+        var forward = UrpRenderPipelineProvider.ConvertDirectionRhToLh(lightDirRH, new NumericsVector3(0f, -1f, 0f));
+        var refUp = MathF.Abs(forward.Y) > 0.99f ? NumericsVector3.UnitZ : NumericsVector3.UnitY;
+        var right = NumericsVector3.Normalize(NumericsVector3.Cross(refUp, forward));
+        var up = NumericsVector3.Cross(forward, right);
+
+        float safeRange = float.IsFinite(range) && range > 1e-3f ? range : 10f;
+        float invRange = 1f / safeRange;
+        float clampedAngle = float.IsFinite(spotAngleDegrees) && spotAngleDegrees > 0f
+            ? Math.Clamp(spotAngleDegrees, 1f, 179f)
+            : 45f;
+        float halfAngleRad = clampedAngle * (0.5f * MathF.PI / 180f);
+        float tanHalf = MathF.Max(MathF.Tan(halfAngleRad), 1e-4f);
+        float xyScale = 0.5f * invRange / tanHalf;
+
+        var lightRot = new NumericsMatrix4x4(
+            right.X, up.X, forward.X, 0f,
+            right.Y, up.Y, forward.Y, 0f,
+            right.Z, up.Z, forward.Z, 0f,
+            0f, 0f, 0f, 1f);
+        var proj = new NumericsMatrix4x4(
+            xyScale, 0f, 0f, 0f,
+            0f, xyScale, 0f, 0f,
+            0f, 0f, invRange, invRange,
+            0f, 0f, 0f, 0f);
+        return NumericsMatrix4x4.CreateTranslation(-posLH) * lightRot * proj;
+    }
+
+    internal static ShaderPreviewTexture CreateDefaultSpotCookieTexture()
+    {
+        const int size = 64;
+        var pixels = new byte[size * size * 4];
+        float inv = 1f / (size - 1);
+        for (int y = 0; y < size; y++)
+        {
+            float v = y * inv * 2f - 1f;
+            for (int x = 0; x < size; x++)
+            {
+                float u = x * inv * 2f - 1f;
+                float dist = MathF.Sqrt(u * u + v * v);
+                float t = Math.Clamp((1f - dist) / 0.45f, 0f, 1f);
+                float cookie = t * t * (3f - 2f * t);
+                byte val = (byte)Math.Clamp(MathF.Round(cookie * 255f), 0f, 255f);
+                int offset = (y * size + x) * 4;
+                pixels[offset + 0] = val;
+                pixels[offset + 1] = val;
+                pixels[offset + 2] = val;
+                pixels[offset + 3] = val;
+            }
+        }
+
+        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels,
+            Filter: 1, Wrap: 1, Anisotropy: 1, MipBias: 0,
+            ArraySize: 1, Dimension: ShaderPreviewTextureDimension.Texture2D)
+        {
+            AssetCacheKey = "__builtin_spot_cookie_64"
+        };
+    }
+
     /// <summary>
     /// Computes Unity's Built-in <c>unity_Lightmap_HDR</c> decode instructions matching
     /// <c>DecodeLightmapRGBM</c> / <c>DecodeLightmapDoubleLDR</c> across Unity 5.6-2019.4+
-    /// (RGBM Linear: 5^2.2 = 34.493242, exp 2.2; RGBM Gamma: 5.0, exp 1.0;
+    /// (RGBM Linear: 5^2.2 = 34.493242, exp 2.2, alphaScale 1.0; RGBM Gamma: 5.0, exp 1.0;
     /// dLDR Linear: 2^2.2 = 4.5947938, exp 1.0; dLDR Gamma: 2.0, exp 1.0).
     /// </summary>
     internal static NumericsVector4 ComputeLightmapDecodeInstructions(bool isRgbM, bool linearColorSpace)
@@ -848,7 +1116,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         if (isRgbM)
         {
             return linearColorSpace
-                ? new NumericsVector4(34.493242f, 2.2f, 0f, 0f)
+                ? new NumericsVector4(34.493242f, 2.2f, 0f, 1f)
                 : new NumericsVector4(5.0f, 1.0f, 0f, 0f);
         }
         return linearColorSpace

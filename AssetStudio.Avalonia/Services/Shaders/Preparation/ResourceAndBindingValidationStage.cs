@@ -305,7 +305,6 @@ internal static class ResourceAndBindingValidationStage
         bool depthIndependent = draw.UseSceneDepthForOutput ||
             (pass.State.ZTest is ShaderPreviewDepth.Always or ShaderPreviewDepth.Off && pass.State.Stencil == null);
         if ((!depthIndependent && ((draw.Geometry ?? ctx.Geometry) != ShaderPreviewGeometry.ScreenQuad || pass.State.ZWrite)) ||
-            pass.State.AlphaToMask ||
             target.Size <= 0 || target.Size > maxSize || target.Height <= 0 || target.Height > maxSize ||
             target.MipLevels != 1 || target.ArraySize <= 0 ||
             (target.ArraySize > 1 && !depthIndependent))

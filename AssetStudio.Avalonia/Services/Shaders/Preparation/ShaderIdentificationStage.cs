@@ -35,7 +35,7 @@ internal static class ShaderIdentificationStage
         var sceneEffect = ctx.Unity2019_3 ? ScenePostProcessingPreview.Find(ctx.Reader.Name) : null;
         var volumetricEffect = ctx.Unity2019_3 ? VolumetricCameraPreview.Find(ctx.Reader.Name) : null;
         var cameraPreview = sceneEffect ?? volumetricEffect ?? (ctx.Shader != null && serialized ? SerializedCameraShaderPreview.Find(ctx.Reader.Name) : null);
-        var terrainPass = ctx.SceneOptions == null && ctx.Unity2019_3 ? TerrainShaderPreview.Find(ctx.Reader.Name) : null;
+        var terrainPass = ctx.SceneOptions == null && SupportsBuiltInTerrainPreview(ctx.Shader) ? TerrainShaderPreview.Find(ctx.Reader.Name) : null;
         if (terrainPass is TerrainPreviewPass.Basemap or TerrainPreviewPass.Normalmap or TerrainPreviewPass.HeightCopy or TerrainPreviewPass.LayerChannel)
         {
             cameraPreview = new SerializedCameraShaderPreview(ctx.Reader.Name, [0], false);
@@ -51,4 +51,7 @@ internal static class ShaderIdentificationStage
         ctx.UiElements = ctx.Unity2019_3 && ctx.Reader.Name == SerializedGuiShaderPreview.UiElements;
         ctx.IsShaderGraph = ShaderGraphRules.IsShaderGraphShader(ctx.Reader.Name, ctx.Shader);
     }
+
+    private static bool SupportsBuiltInTerrainPreview(Shader? shader) =>
+        shader?.version is [> 5, ..] or [5, >= 5, ..];
 }

@@ -27,48 +27,114 @@ internal static class AuxiliaryPassesStage
         PrepareUrpDepthNormals(ctx);
         PrepareHdrpDepthAndDecalBufferDepth(ctx);
         PrepareHdrpDistortion(ctx);
+        PrepareBuiltInDepthPasses(ctx);
         PrepareShadowCasterAndForwardAdd(ctx);
     }
 
     internal static void PreparePostAnimationAuxiliaryInputs(ShaderPreparationContext ctx)
     {
-        if (ctx.ShadowCasterDraw != null)
+        ctx.ShadowCasterDraw = PrepareOptionalDrawInputs(ctx, ctx.ShadowCasterDraw, "ShadowCasterInputsSkipped", "ShadowCaster");
+        ctx.ForwardAddDraw = PrepareOptionalDrawInputs(ctx, ctx.ForwardAddDraw, "ForwardAddInputsSkipped", "ForwardAdd");
+        ctx.ForwardAddSpotDraw = PrepareOptionalDrawInputs(ctx, ctx.ForwardAddSpotDraw, "ForwardAddSpotInputsSkipped", "ForwardAdd (Spot)");
+        ctx.ForwardAddDirectionalDraw = PrepareOptionalDrawInputs(ctx, ctx.ForwardAddDirectionalDraw, "ForwardAddDirectionalInputsSkipped", "ForwardAdd (Directional)");
+        ctx.DepthNormalsDraw = PrepareOptionalDrawInputs(ctx, ctx.DepthNormalsDraw, "DepthNormalsInputsSkipped", "DepthNormals");
+        ctx.DepthOnlyDraw = PrepareOptionalDrawInputs(ctx, ctx.DepthOnlyDraw, "DepthOnlyInputsSkipped", "DepthOnly");
+        if (ctx.TypedAdditionalForwardAddDraws is { Count: > 0 } typedForwardAdd)
         {
-            try
-            {
-                ResourceAndBindingValidationStage.PrepareInputs(ctx, ctx.ShadowCasterDraw, output: null);
-                ctx.ShadowCasterDraw = ResourceAndBindingValidationStage.EnsureInstancedDrawInputs(ctx, ctx.ShadowCasterDraw, "AuxiliaryPasses");
-            }
-            catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
-            {
-                ctx.Diagnostics.RecordDiagnostic(
-                    "ShadowCasterInputsSkipped",
-                    "AuxiliaryPasses",
-                    $"Skipped optional ShadowCaster pass inputs for '{ctx.ShadowCasterDraw.Pass.PassName}': {error.Message}",
-                    ShaderPreparationDiagnosticSeverity.Info,
-                    ctx.ShadowCasterDraw.Pass.PassName);
-                ctx.ShadowCasterDraw = null;
-            }
+            PrepareOptionalTypedForwardAddListInputs(ctx, typedForwardAdd, "ForwardAddInputsSkipped", "Additional ForwardAdd");
+            ctx.AdditionalForwardAddDraws = typedForwardAdd.Count > 0
+                ? typedForwardAdd.Select(static entry => entry.Draw).ToList()
+                : null;
+        }
+        else
+        {
+            PrepareOptionalDrawListInputs(ctx, ctx.AdditionalForwardAddDraws, "ForwardAddInputsSkipped", "Additional ForwardAdd");
+        }
+        PrepareOptionalDrawListInputs(ctx, ctx.AdditionalShadowCasterDraws, "ShadowCasterInputsSkipped", "Additional ShadowCaster");
+    }
+
+    private static ShaderPreviewDraw? PrepareOptionalDrawInputs(
+        ShaderPreparationContext ctx,
+        ShaderPreviewDraw? draw,
+        string diagnosticCode,
+        string label)
+    {
+        if (draw == null)
+        {
+            return null;
         }
 
-        if (ctx.ForwardAddDraw != null)
+        try
         {
-            try
+            ResourceAndBindingValidationStage.PrepareInputs(ctx, draw, output: null);
+            return ResourceAndBindingValidationStage.EnsureInstancedDrawInputs(ctx, draw, "AuxiliaryPasses");
+        }
+        catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+        {
+            ctx.Diagnostics.RecordDiagnostic(
+                diagnosticCode,
+                "AuxiliaryPasses",
+                $"Skipped optional {label} pass inputs for '{draw.Pass.PassName}': {error.Message}",
+                ShaderPreparationDiagnosticSeverity.Info,
+                draw.Pass.PassName);
+            return null;
+        }
+    }
+
+    private static void PrepareOptionalDrawListInputs(
+        ShaderPreparationContext ctx,
+        List<ShaderPreviewDraw>? draws,
+        string diagnosticCode,
+        string label)
+    {
+        if (draws == null || draws.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = draws.Count - 1; i >= 0; i--)
+        {
+            var prepared = PrepareOptionalDrawInputs(ctx, draws[i], diagnosticCode, label);
+            if (prepared == null)
             {
-                ResourceAndBindingValidationStage.PrepareInputs(ctx, ctx.ForwardAddDraw, output: null);
-                ctx.ForwardAddDraw = ResourceAndBindingValidationStage.EnsureInstancedDrawInputs(ctx, ctx.ForwardAddDraw, "AuxiliaryPasses");
+                draws.RemoveAt(i);
             }
-            catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+            else
             {
-                ctx.Diagnostics.RecordDiagnostic(
-                    "ForwardAddInputsSkipped",
-                    "AuxiliaryPasses",
-                    $"Skipped optional ForwardAdd pass inputs for '{ctx.ForwardAddDraw.Pass.PassName}': {error.Message}",
-                    ShaderPreparationDiagnosticSeverity.Info,
-                    ctx.ForwardAddDraw.Pass.PassName);
-                ctx.ForwardAddDraw = null;
+                draws[i] = prepared;
             }
         }
+    }
+
+    private static void PrepareOptionalTypedForwardAddListInputs(
+        ShaderPreparationContext ctx,
+        List<BuiltInAdditionalForwardAddDraw>? draws,
+        string diagnosticCode,
+        string label)
+    {
+        if (draws == null || draws.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = draws.Count - 1; i >= 0; i--)
+        {
+            var prepared = PrepareOptionalDrawInputs(ctx, draws[i].Draw, diagnosticCode, label);
+            if (prepared == null)
+            {
+                draws.RemoveAt(i);
+            }
+            else
+            {
+                draws[i] = draws[i] with { Draw = prepared };
+            }
+        }
+    }
+
+    private static void AddAdditionalForwardAdd(ShaderPreparationContext ctx, LightType kind, ShaderPreviewDraw draw)
+    {
+        (ctx.AdditionalForwardAddDraws ??= []).Add(draw);
+        (ctx.TypedAdditionalForwardAddDraws ??= []).Add(new BuiltInAdditionalForwardAddDraw(kind, draw));
     }
 
     private static void PrepareHdrpDecalEmissive(ShaderPreparationContext ctx)
@@ -328,6 +394,71 @@ internal static class AuxiliaryPassesStage
         }
     }
 
+    private static void PrepareBuiltInDepthPasses(ShaderPreparationContext ctx)
+    {
+        if (ctx.HdrpDecalProjector || ctx.UrpDecalProjector || ctx.ForceLinearSkybox || !ctx.IsBuiltInPipeline || ctx.SceneOptions == null
+            || ctx.Geometry is not (ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane or ShaderPreviewGeometry.Terrain or ShaderPreviewGeometry.Particles))
+        {
+            return;
+        }
+
+        ctx.DepthOnlyDraw = TryPrepareBuiltInDepthPass(ctx, ["DepthOnly"], "BuiltInDepthOnlySkipped");
+        ctx.DepthNormalsDraw = TryPrepareBuiltInDepthPass(ctx, ["DepthNormals", "DepthNormalsOnly"], "BuiltInDepthNormalsSkipped");
+    }
+
+    private static ShaderPreviewDraw? TryPrepareBuiltInDepthPass(
+        ShaderPreparationContext ctx,
+        string[] lightModes,
+        string diagnosticCode)
+    {
+        var predicate = ctx.EffectivePassPredicate ?? CompatibilityAndFallbackStage.IsSceneCompatiblePass;
+        var passes = ctx.Passes;
+        for (int i = 0; i < passes.Length; i++)
+        {
+            ctx.CancellationToken.ThrowIfCancellationRequested();
+            var (owner, ownerSub, definition) = passes[i];
+            if (definition.Type != PassType.Normal
+                || !definition.HasGraphicsProgram
+                || !lightModes.Any(mode => ShaderPassFilter.IsMode(definition, mode))
+                || ShaderPassFilter.IsShaderPassDisabled(ctx.Material, definition.Name)
+                || ShaderPassFilter.IsShaderPassDisabled(ctx.Material, definition.LightMode))
+            {
+                continue;
+            }
+
+            try
+            {
+                var depthKeywords = new HashSet<string>(ctx.EnabledKeywords, StringComparer.Ordinal);
+                depthKeywords.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
+                depthKeywords.ExceptWith(RenderPipelineKeywordMatcher.LightmapKeywords);
+                var pass = ShaderPassFilter.WithReaderLock(owner, () => RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                    owner, ownerSub, definition, depthKeywords, ctx.Values, ctx.PipelineProvider.AllowRelaxedKeywordMatching,
+                    allowedRuntimeKeywords: null, predicate));
+                if (!predicate(pass))
+                {
+                    continue;
+                }
+
+                var instancedPass = VariantSelectionStage.MaterialAllowsInstancing(ctx.Material, ctx.EnabledKeywords, ctx.Values)
+                    ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
+                        owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass)
+                    : null;
+                return new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedPass };
+            }
+            catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+            {
+                ctx.Diagnostics.RecordDiagnostic(
+                    diagnosticCode,
+                    "AuxiliaryPasses",
+                    $"Skipped optional Built-in depth pass '{definition.DisplayName}': {error.Message}",
+                    ShaderPreparationDiagnosticSeverity.Info,
+                    definition.DisplayName);
+            }
+        }
+
+        return null;
+    }
+
     private static void PrepareShadowCasterAndForwardAdd(ShaderPreparationContext ctx)
     {
         if (ctx.HdrpDecalProjector || ctx.UrpDecalProjector || ctx.SceneOptions == null || ctx.ForceLinearSkybox
@@ -338,20 +469,30 @@ internal static class AuxiliaryPassesStage
 
         if (!ShaderPassFilter.IsShaderPassDisabled(ctx.Material, "ShadowCaster"))
         {
-            ctx.ShadowCasterDraw = ctx.PipelineProvider.Kind == RenderPipelineKind.Hdrp
-                ? (ctx.HdrpColorPass is not null && HdrpPipelineRules.IsNonInstancedOrNonShadowPassMode(ctx.HdrpColorPass.LightMode)
-                    ? null
-                    : TryPrepareHdrpShadowCasterDraw(ctx))
-                : TryPrepareShadowCasterDraw(ctx);
+            if (ctx.PipelineProvider.Kind == RenderPipelineKind.Hdrp)
+            {
+                if (ctx.HdrpColorPass is not null && HdrpPipelineRules.IsNonInstancedOrNonShadowPassMode(ctx.HdrpColorPass.LightMode))
+                {
+                    ctx.ShadowCasterDraw = null;
+                }
+                else
+                {
+                    PrepareHdrpShadowCasterDraws(ctx);
+                }
+            }
+            else
+            {
+                PrepareShadowCasterDraws(ctx);
+            }
         }
 
         if (ctx.IsBuiltInPipeline && ctx.SceneOptions.EnableAdditionalLights && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, "ForwardAdd"))
         {
-            ctx.ForwardAddDraw = TryPrepareBuiltInForwardAddDraw(ctx);
+            PrepareBuiltInForwardAddDraws(ctx);
         }
     }
 
-    private static ShaderPreviewDraw? TryPrepareHdrpShadowCasterDraw(ShaderPreparationContext ctx)
+    private static void PrepareHdrpShadowCasterDraws(ShaderPreparationContext ctx)
     {
         var predicate = ctx.EffectivePassPredicate ?? CompatibilityAndFallbackStage.IsSceneCompatiblePass;
         var passes = ctx.Passes;
@@ -380,7 +521,15 @@ internal static class AuxiliaryPassesStage
                     ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
                         owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass)
                     : null;
-                return new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedPass };
+                var draw = new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedPass };
+                if (ctx.ShadowCasterDraw == null)
+                {
+                    ctx.ShadowCasterDraw = draw;
+                }
+                else
+                {
+                    (ctx.AdditionalShadowCasterDraws ??= []).Add(draw);
+                }
             }
             catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
             {
@@ -392,11 +541,9 @@ internal static class AuxiliaryPassesStage
                     definition.DisplayName);
             }
         }
-
-        return null;
     }
 
-    private static ShaderPreviewDraw? TryPrepareShadowCasterDraw(ShaderPreparationContext ctx)
+    private static void PrepareShadowCasterDraws(ShaderPreparationContext ctx)
     {
         var predicate = ctx.EffectivePassPredicate ?? CompatibilityAndFallbackStage.IsSceneCompatiblePass;
         var passes = ctx.Passes;
@@ -449,7 +596,15 @@ internal static class AuxiliaryPassesStage
                     ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
                         owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass)
                     : null;
-                return new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedPass };
+                var draw = new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedPass };
+                if (ctx.ShadowCasterDraw == null)
+                {
+                    ctx.ShadowCasterDraw = draw;
+                }
+                else
+                {
+                    (ctx.AdditionalShadowCasterDraws ??= []).Add(draw);
+                }
             }
             catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
             {
@@ -461,89 +616,175 @@ internal static class AuxiliaryPassesStage
                     definition.DisplayName);
             }
         }
-
-        return null;
     }
 
-    private static ShaderPreviewDraw? TryPrepareBuiltInForwardAddDraw(ShaderPreparationContext ctx)
+    private static void PrepareBuiltInForwardAddDraws(ShaderPreparationContext ctx)
     {
         var predicate = ctx.EffectivePassPredicate ?? CompatibilityAndFallbackStage.IsSceneCompatiblePass;
         var passes = ctx.Passes;
         var options = ctx.SceneOptions!;
+        string? fogKeyword = ShaderPassFilter.GetFogKeyword(options.FogMode);
+
         for (int i = 0; i < passes.Length; i++)
         {
             ctx.CancellationToken.ThrowIfCancellationRequested();
             var (owner, ownerSub, definition) = passes[i];
-            if (definition.Type != PassType.Normal || !definition.HasGraphicsProgram || !ShaderPassFilter.IsMode(definition, "ForwardAdd"))
+            if (definition.Type != PassType.Normal
+                || !definition.HasGraphicsProgram
+                || !ShaderPassFilter.IsMode(definition, "ForwardAdd")
+                || ShaderPassFilter.IsShaderPassDisabled(ctx.Material, definition.Name)
+                || ShaderPassFilter.IsShaderPassDisabled(ctx.Material, definition.LightMode))
             {
                 continue;
             }
 
-            try
+            var passDeclared = ShaderPassFilter.WithReaderLock(owner, () => new HashSet<string>(owner.GetKeywords(definition), StringComparer.Ordinal));
+            bool hasPoint = passDeclared.Contains("POINT");
+            bool hasSpot = passDeclared.Contains("SPOT");
+            bool hasSpotCookie = passDeclared.Contains("SPOT_COOKIE");
+            bool hasDirectional = passDeclared.Contains("DIRECTIONAL");
+
+            if (hasPoint)
             {
-                var passDeclared = ShaderPassFilter.WithReaderLock(owner, () => new HashSet<string>(owner.GetKeywords(definition), StringComparer.Ordinal));
-                var addKeywords = new HashSet<string>(ctx.EnabledKeywords, StringComparer.Ordinal);
-                addKeywords.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
-                addKeywords.ExceptWith(RenderPipelineKeywordMatcher.LightmapKeywords);
-                addKeywords.Remove("DIRECTIONAL");
-                addKeywords.Remove("SHADOWS_SCREEN");
-                addKeywords.Remove("VERTEXLIGHT_ON");
-                addKeywords.Remove("LIGHTMAP_OFF");
-                addKeywords.Remove("DIRLIGHTMAP_OFF");
-                addKeywords.Remove("DYNAMICLIGHTMAP_OFF");
-                addKeywords.Remove("FOG_LINEAR");
-                addKeywords.Remove("FOG_EXP");
-                addKeywords.Remove("FOG_EXP2");
-                addKeywords.Add("SHADOWS_OFF");
-
-                var allowed = new HashSet<string>(StringComparer.Ordinal);
-                if (passDeclared.Contains("POINT"))
+                var pointDraw = TryPrepareSingleForwardAddVariant(ctx, owner, ownerSub, definition, passDeclared, "POINT", fogKeyword, predicate);
+                if (pointDraw != null)
                 {
-                    addKeywords.Add("POINT");
-                    allowed.Add("POINT");
+                    if (ctx.ForwardAddDraw == null)
+                    {
+                        ctx.ForwardAddDraw = pointDraw;
+                    }
+                    else
+                    {
+                        AddAdditionalForwardAdd(ctx, LightType.Point, pointDraw);
+                    }
                 }
-                else if (passDeclared.Contains("SPOT"))
-                {
-                    addKeywords.Add("SPOT");
-                    allowed.Add("SPOT");
-                }
-                else if (passDeclared.Contains("DIRECTIONAL"))
-                {
-                    addKeywords.Add("DIRECTIONAL");
-                }
-
-                string? fogKeyword = ShaderPassFilter.GetFogKeyword(options.FogMode);
-                if (fogKeyword != null && passDeclared.Contains(fogKeyword))
-                {
-                    addKeywords.Add(fogKeyword);
-                    allowed.Add(fogKeyword);
-                }
-
-                var pass = ShaderPassFilter.WithReaderLock(owner, () => RenderPipelineKeywordMatcher.PreparePassBestMatch(
-                    owner, ownerSub, definition, addKeywords, ctx.Values, ctx.PipelineProvider.AllowRelaxedKeywordMatching, allowed, predicate));
-
-                if (!predicate(pass))
-                {
-                    continue;
-                }
-
-                var instancedPass = VariantSelectionStage.MaterialAllowsInstancing(ctx.Material, ctx.EnabledKeywords, ctx.Values)
-                    ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
-                        owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass)
-                    : null;
-                return new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedPass };
             }
-            catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+
+            if (hasSpot || hasSpotCookie)
             {
-                ctx.Diagnostics.RecordDiagnostic(
-                    "ForwardAddPassSkipped",
-                    "AuxiliaryPasses",
-                    $"Skipped optional Built-in ForwardAdd pass '{definition.DisplayName}': {error.Message}",
-                    ShaderPreparationDiagnosticSeverity.Info,
-                    definition.DisplayName);
+                ShaderPreviewDraw? spotDraw = null;
+                if (hasSpot)
+                {
+                    spotDraw = TryPrepareSingleForwardAddVariant(ctx, owner, ownerSub, definition, passDeclared, "SPOT", fogKeyword, predicate);
+                }
+                if (spotDraw == null && hasSpotCookie)
+                {
+                    spotDraw = TryPrepareSingleForwardAddVariant(ctx, owner, ownerSub, definition, passDeclared, "SPOT_COOKIE", fogKeyword, predicate);
+                }
+                if (spotDraw != null)
+                {
+                    if (ctx.ForwardAddSpotDraw == null)
+                    {
+                        ctx.ForwardAddSpotDraw = spotDraw;
+                    }
+                    else
+                    {
+                        AddAdditionalForwardAdd(ctx, LightType.Spot, spotDraw);
+                    }
+                }
+            }
+
+            if (hasDirectional)
+            {
+                var dirDraw = TryPrepareSingleForwardAddVariant(ctx, owner, ownerSub, definition, passDeclared, "DIRECTIONAL", fogKeyword, predicate);
+                if (dirDraw != null)
+                {
+                    if (ctx.ForwardAddDirectionalDraw == null)
+                    {
+                        ctx.ForwardAddDirectionalDraw = dirDraw;
+                    }
+                    else
+                    {
+                        AddAdditionalForwardAdd(ctx, LightType.Directional, dirDraw);
+                    }
+                }
+            }
+
+            if (!hasPoint && !hasSpot && !hasSpotCookie && !hasDirectional)
+            {
+                var genericDraw = TryPrepareSingleForwardAddVariant(ctx, owner, ownerSub, definition, passDeclared, lightKeyword: null, fogKeyword, predicate);
+                if (genericDraw != null)
+                {
+                    if (ctx.ForwardAddDraw == null)
+                    {
+                        ctx.ForwardAddDraw = genericDraw;
+                    }
+                    else
+                    {
+                        AddAdditionalForwardAdd(ctx, LightType.Point, genericDraw);
+                    }
+                }
             }
         }
+    }
 
-        return null;
+    private static ShaderPreviewDraw? TryPrepareSingleForwardAddVariant(
+        ShaderPreparationContext ctx,
+        ShaderPreviewReader owner,
+        ShaderPreviewSubShader ownerSub,
+        ShaderPreviewPassDefinition definition,
+        HashSet<string> passDeclared,
+        string? lightKeyword,
+        string? fogKeyword,
+        Func<LegacyShaderPreviewPass, bool> predicate)
+    {
+        try
+        {
+            var addKeywords = new HashSet<string>(ctx.EnabledKeywords, StringComparer.Ordinal);
+            addKeywords.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
+            addKeywords.ExceptWith(RenderPipelineKeywordMatcher.LightmapKeywords);
+            addKeywords.Remove("DIRECTIONAL");
+            addKeywords.Remove("DIRECTIONAL_COOKIE");
+            addKeywords.Remove("POINT");
+            addKeywords.Remove("POINT_COOKIE");
+            addKeywords.Remove("SPOT");
+            addKeywords.Remove("SPOT_COOKIE");
+            addKeywords.Remove("SHADOWS_SCREEN");
+            addKeywords.Remove("VERTEXLIGHT_ON");
+            addKeywords.Remove("LIGHTMAP_OFF");
+            addKeywords.Remove("DIRLIGHTMAP_OFF");
+            addKeywords.Remove("DYNAMICLIGHTMAP_OFF");
+            addKeywords.Remove("FOG_LINEAR");
+            addKeywords.Remove("FOG_EXP");
+            addKeywords.Remove("FOG_EXP2");
+            addKeywords.Add("SHADOWS_OFF");
+
+            var allowed = new HashSet<string>(StringComparer.Ordinal);
+            if (lightKeyword != null)
+            {
+                addKeywords.Add(lightKeyword);
+                allowed.Add(lightKeyword);
+            }
+
+            if (fogKeyword != null && passDeclared.Contains(fogKeyword))
+            {
+                addKeywords.Add(fogKeyword);
+                allowed.Add(fogKeyword);
+            }
+
+            var pass = ShaderPassFilter.WithReaderLock(owner, () => RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                owner, ownerSub, definition, addKeywords, ctx.Values, ctx.PipelineProvider.AllowRelaxedKeywordMatching, allowed, predicate));
+
+            if (!predicate(pass))
+            {
+                return null;
+            }
+
+            var instancedPass = VariantSelectionStage.MaterialAllowsInstancing(ctx.Material, ctx.EnabledKeywords, ctx.Values)
+                ? InstancedVariantSelector.TryPrepareInstancedPassVariant(
+                    owner, ownerSub, definition, pass, ctx.Values, predicate, CompatibilityAndFallbackStage.IsSceneCompatiblePass)
+                : null;
+            return new ShaderPreviewDraw(pass, ctx.Lights[0]) { InstancedPass = instancedPass };
+        }
+        catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+        {
+            ctx.Diagnostics.RecordDiagnostic(
+                "ForwardAddPassSkipped",
+                "AuxiliaryPasses",
+                $"Skipped optional Built-in ForwardAdd pass '{definition.DisplayName}' ({lightKeyword ?? "default"}): {error.Message}",
+                ShaderPreparationDiagnosticSeverity.Info,
+                definition.DisplayName);
+            return null;
+        }
     }
 }
