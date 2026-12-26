@@ -401,27 +401,38 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             LegacyShaderPreviewPass pass,
             SceneGpuPass gpu,
             bool frontCounterClockwise,
-            PreviewVertexLayoutKind vertexLayout = PreviewVertexLayoutKind.Monolithic240)
+            PreviewVertexLayoutKind vertexLayout = PreviewVertexLayoutKind.Monolithic240,
+            bool transparentAlphaAdd = false)
         {
-            var key = (pass, ColorTargetFormatsKey.Empty, frontCounterClockwise, vertexLayout);
+            var key = (pass, ColorTargetFormatsKey.Empty, frontCounterClockwise, vertexLayout, transparentAlphaAdd);
             if (_forwardAddPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
             }
 
             bool keepColorBlend = HasColorBlending(pass.State);
+            var desiredSrc = keepColorBlend
+                ? pass.State.Source
+                : (transparentAlphaAdd ? ShaderPreviewBlend.SrcAlpha : ShaderPreviewBlend.One);
+            var desiredDst = keepColorBlend ? pass.State.Destination : ShaderPreviewBlend.One;
+            var desiredOp = keepColorBlend ? pass.State.Operation : ShaderPreviewBlendOp.Add;
+            var desiredZTest = pass.State.ZTest == ShaderPreviewDepth.Equal
+                ? ShaderPreviewDepth.Equal
+                : ShaderPreviewDepth.LEqual;
+
             var state = pass.State with
             {
                 ZWrite = false,
-                ZTest = ShaderPreviewDepth.LEqual,
+                ZTest = desiredZTest,
                 Blend = true,
-                Source = keepColorBlend ? pass.State.Source : ShaderPreviewBlend.One,
-                Destination = keepColorBlend ? pass.State.Destination : ShaderPreviewBlend.One,
-                Operation = ShaderPreviewBlendOp.Add,
+                Source = desiredSrc,
+                Destination = desiredDst,
+                Operation = desiredOp,
                 SourceAlpha = ShaderPreviewBlend.Zero,
                 DestinationAlpha = ShaderPreviewBlend.One,
                 AlphaOperation = ShaderPreviewBlendOp.Add
             };
+
             var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, state, gpu.VertexAttributes,
                 depthOnly: false, frontCounterClockwise: frontCounterClockwise,
                 geometry: pass.Geometry, hull: pass.Hull, domain: pass.Domain,

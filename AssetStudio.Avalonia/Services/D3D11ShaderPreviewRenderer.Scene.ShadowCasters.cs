@@ -44,7 +44,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool drewRealShadowCaster = false;
                 if (!item.IsFallbackPbr && TryGetMaterial(item.MaterialKey, out var realMat) && realMat.ShadowCasterPass is { } shadowPass)
                 {
-                    if (allowInstancing && shadowPass.InstancedPass is { MaxBatchInstances: >= 2 } instShadowPass)
+                    bool hasExtraShadowPasses = realMat.AdditionalShadowCasterPasses is { Length: > 0 };
+                    if (allowInstancing && !hasExtraShadowPasses && shadowPass.InstancedPass is { MaxBatchInstances: >= 2 } instShadowPass)
                     {
                         int batchCount = 1;
                         while (idx + batchCount < culledSpan.Length
@@ -232,6 +233,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         LastFrameDirShadowDrawCount++;
                         LastFrameDrawCallCount++;
                         drewRealShadowCaster = true;
+                        if (hasExtraShadowPasses)
+                        {
+                            DrawAdditionalShadowCasterPasses(realMat, in item, in mesh, isMirrored, twoSidedCaster,
+                                frameCtx, lightView, lightOrthoRev, rebindPerDrawCbSlot, ref bindState, ref lastFallbackAlphaTex);
+                        }
                     }
                     catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
                     {
@@ -311,7 +317,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (useReal)
                     {
                         var shadowPass = realMat!.ShadowCasterPass!;
-                        if (allowInstancing && shadowPass.InstancedPass is { MaxBatchInstances: >= 2 } instShadowPass)
+                        bool hasExtraShadowPasses = realMat.AdditionalShadowCasterPasses is { Length: > 0 };
+                        if (allowInstancing && !hasExtraShadowPasses && shadowPass.InstancedPass is { MaxBatchInstances: >= 2 } instShadowPass)
                         {
                             while (cursor + batchCount < total
                                 && batchCount < instShadowPass.MaxBatchInstances
@@ -599,6 +606,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
                             LastFrameDirShadowDrawCount++;
                             LastFrameDrawCallCount++;
+                            if (realMat.AdditionalShadowCasterPasses is { Length: > 0 })
+                            {
+                                DrawAdditionalShadowCasterPasses(realMat, in item, in mesh, isMirrored, twoSidedCaster,
+                                    frameCtx, lightView, lightOrthoRev, rebindPerDrawCbSlot, ref bindState, ref lastFallbackAlphaTex);
+                            }
                         }
                         drewReal = true;
                     }
@@ -627,6 +639,132 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private void DrawAdditionalShadowCasterPasses(
+            SceneMaterial realMat,
+            in Scene3DShaderDraw item,
+            in SceneMesh mesh,
+            bool isMirrored,
+            bool twoSidedCaster,
+            SceneFrameContext frameCtx,
+            NumericsMatrix4x4 lightView,
+            NumericsMatrix4x4 lightOrthoRev,
+            bool rebindPerDrawCbSlot,
+            ref PassBindState bindState,
+            ref GpuTextureHandle lastFallbackAlphaTex)
+        {
+            if (realMat.AdditionalShadowCasterPasses is not { Length: > 0 } extraPasses)
+            {
+                return;
+            }
+
+            bool frontCcw = !isMirrored;
+            var matrixCache = new DrawMatrixCache
+            {
+                World = item.WorldUnity,
+                IsMirrored = isMirrored
+            };
+            var perDrawCtx = default(DrawContext);
+            perDrawCtx.Draw = item;
+            EnsureShadowCasterFrameValues(realMat, frameCtx);
+
+            for (int ep = 0; ep < extraPasses.Length; ep++)
+            {
+                var extraPass = extraPasses[ep];
+                try
+                {
+                    var cull = twoSidedCaster ? ShaderPreviewCull.Off : extraPass.Operation.Pass.State.Cull;
+                    var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: true, extraPass.Gpu.CanUseSplitDepth20);
+                    var pipe = GetRealShadowCasterPipeline(extraPass.Operation.Pass, extraPass.Gpu, cull, frontCcw, layout);
+                    if (!bindState.HasPipeline || bindState.LastPipeline != pipe)
+                    {
+                        _device.SetRenderPass(new PreviewRenderPassDesc(
+                            ColorTarget: default,
+                            DepthTarget: _shadowMap,
+                            Pipeline: pipe,
+                            ViewportX: 0,
+                            ViewportY: 0,
+                            ViewportWidth: ShadowMapSize,
+                            ViewportHeight: ShadowMapSize));
+                        bindState.HasPipeline = true;
+                        bindState.LastPipeline = pipe;
+                        bindState.LastMaterialPass = null;
+                    }
+
+                    var topology = extraPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
+                    BindMeshGeometry(in mesh, layout, topology, ref bindState);
+
+                    if (!ReferenceEquals(bindState.LastMaterialPass, extraPass))
+                    {
+                        BindCompiledStageResources(realMat, extraPass, extraPass.Vertex, ShaderPreviewProgramKind.Vertex,
+                            extraPass.Gpu.UnusedVertexParameter, lightView, lightOrthoRev, frameCtx.Eye,
+                            ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in perDrawCtx);
+                        BindCompiledStageResources(realMat, extraPass, extraPass.Fragment, ShaderPreviewProgramKind.Pixel,
+                            unusedVertexParameter: null, lightView, lightOrthoRev, frameCtx.Eye,
+                            ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in perDrawCtx);
+                        if (extraPass.Geometry != null)
+                        {
+                            BindCompiledStageResources(realMat, extraPass, extraPass.Geometry, ShaderPreviewProgramKind.Geometry,
+                                null, lightView, lightOrthoRev, frameCtx.Eye,
+                                ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in perDrawCtx);
+                        }
+                        if (extraPass.Hull != null)
+                        {
+                            BindCompiledStageResources(realMat, extraPass, extraPass.Hull, ShaderPreviewProgramKind.Hull,
+                                null, lightView, lightOrthoRev, frameCtx.Eye,
+                                ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in perDrawCtx);
+                        }
+                        if (extraPass.Domain != null)
+                        {
+                            BindCompiledStageResources(realMat, extraPass, extraPass.Domain, ShaderPreviewProgramKind.Domain,
+                                null, lightView, lightOrthoRev, frameCtx.Eye,
+                                ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in perDrawCtx);
+                        }
+                        bindState.LastMaterialPass = extraPass;
+                        bindState.InvalidateConstantBuffers();
+                    }
+
+                    if (extraPass.Vertex.PerDrawBuffers.Length > 0)
+                    {
+                        UpdateStagePerDrawBuffers(extraPass.Vertex, ShaderPreviewProgramKind.Vertex,
+                            ref matrixCache, lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref perDrawCtx, realMat.IsLinear);
+                    }
+                    if (extraPass.Fragment.PerDrawBuffers.Length > 0)
+                    {
+                        UpdateStagePerDrawBuffers(extraPass.Fragment, ShaderPreviewProgramKind.Pixel,
+                            ref matrixCache, lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref perDrawCtx, realMat.IsLinear);
+                    }
+                    if (extraPass.Geometry is { PerDrawBuffers.Length: > 0 } sgs)
+                    {
+                        UpdateStagePerDrawBuffers(sgs, ShaderPreviewProgramKind.Geometry,
+                            ref matrixCache, lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref perDrawCtx, realMat.IsLinear);
+                    }
+                    if (extraPass.Hull is { PerDrawBuffers.Length: > 0 } shs)
+                    {
+                        UpdateStagePerDrawBuffers(shs, ShaderPreviewProgramKind.Hull,
+                            ref matrixCache, lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref perDrawCtx, realMat.IsLinear);
+                    }
+                    if (extraPass.Domain is { PerDrawBuffers.Length: > 0 } sds)
+                    {
+                        UpdateStagePerDrawBuffers(sds, ShaderPreviewProgramKind.Domain,
+                            ref matrixCache, lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref perDrawCtx, realMat.IsLinear);
+                    }
+
+                    _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
+                    LastFrameDirShadowDrawCount++;
+                    LastFrameDrawCallCount++;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                {
+                    bindState = default;
+                    lastFallbackAlphaTex = default;
+                    if (_warnedPassErrors.Add((item.MaterialKey, $"ShadowCaster:{ep + 1}")))
+                    {
+                        Logger.Warning($"Additional shadow caster pass {ep + 1} failed and was skipped: {ex.Message}");
+                    }
+                }
+            }
+        }
+
         private void ResolveFallbackShadowCasterMaterial(
             in Scene3DShaderDraw item,
             bool twoSidedCaster,
@@ -647,10 +785,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (item.IsFallbackPbr && TryGetFallbackMaterial(item.MaterialKey, out var fbMat))
             {
                 bool fbAlphaClip = fbMat.Data.AlphaMode == 1 || fbMat.Data.AutoAlphaClip;
-                if (fbMat.Data.IsDoubleSided || fbAlphaClip)
-                {
-                    cull = ShaderPreviewCull.Off;
-                }
+                cull = twoSidedCaster
+                    ? ShaderPreviewCull.Off
+                    : fbMat.Data.CullMode ?? ((fbMat.Data.IsDoubleSided || fbMat.Data.AutoAlphaClip) ? ShaderPreviewCull.Off : ShaderPreviewCull.Back);
                 if (fbAlphaClip)
                 {
                     alphaClip = true;

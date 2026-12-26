@@ -309,7 +309,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 var tex = textures[i];
                 if (tex.DynamicKind is DynamicTextureKind.SpecCube0 or DynamicTextureKind.SpecCube1
-                    or DynamicTextureKind.Lightmap or DynamicTextureKind.LightmapDir or DynamicTextureKind.ShadowMask)
+                    or DynamicTextureKind.Lightmap or DynamicTextureKind.LightmapDir or DynamicTextureKind.ShadowMask
+                    or DynamicTextureKind.ForwardAddLightCookie or DynamicTextureKind.ForwardAddRadialLut)
                 {
                     var gpu = ResolveCompiledTexture(in tex, frameCtx, in drawCtx);
                     _device.SetTexture(kind, tex.Slot, gpu.Image);
@@ -432,9 +433,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ? ShadowMapTextureWithComparisonSampler
                         : tex.StaticTexture;
                 case DynamicTextureKind.ScreenSpaceShadowMap:
-                    return frameCtx.ScreenSpaceShadowReady && _screenSpaceShadowTarget.IsValid
-                        ? ScreenSpaceShadowTexture
-                        : tex.StaticTexture;
+                    if (frameCtx.ScreenSpaceShadowReady && _screenSpaceShadowTarget.IsValid)
+                    {
+                        return ScreenSpaceShadowTexture;
+                    }
+                    if (tex.StaticTexture.Image.IsValid)
+                    {
+                        return tex.StaticTexture;
+                    }
+                    EnsureFallbackPbrResources();
+                    return _fallbackWhiteTex;
                 case DynamicTextureKind.ReflectionProbeAtlas:
                     return frameCtx.ReflectionAtlas?.Texture ?? tex.StaticTexture;
                 case DynamicTextureKind.GlossyEnvironmentCube:
@@ -465,6 +473,39 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             : _urpCameraNormalsTexture.IsValid
                                 ? new(_urpCameraNormalsTexture, _depthCopy.Sampler)
                                 : new(EnsureHdrpWhite2D(), _depthCopy.Sampler);
+                case DynamicTextureKind.BuiltInCameraDepthNormals:
+                    if (!_warnedMissingDepthNormals)
+                    {
+                        _warnedMissingDepthNormals = true;
+                        Logger.Warning("Built-in shader reads _CameraDepthNormalsTexture without a rendered DepthNormals pass; binding neutral 1x1 fallback.");
+                    }
+                    if (!_builtinDepthNormalsFallbackTex.Image.IsValid)
+                    {
+                        var neutral = new ShaderPreviewTexture(
+                            Width: 1,
+                            Height: 1,
+                            MipCount: 1,
+                            Format: PreviewTextureFormat.Rgba8Unorm,
+                            BytesPerBlock: 4,
+                            BlockCompressed: false,
+                            Pixels: [128, 128, 0, 0],
+                            Filter: 0,
+                            Wrap: 1,
+                            Anisotropy: 1,
+                            MipBias: 0f);
+                        _builtinDepthNormalsFallbackTex = GetOrUploadSharedTexture(neutral, "__builtin_depth_normals_fallback", generateMips: false, retainReferenceCache: false);
+                    }
+                    return new(_builtinDepthNormalsFallbackTex.Image, EnsureLinearClampSampler());
+                case DynamicTextureKind.ForwardAddLightCookie:
+                    return drawCtx.ForwardAddSpotCookie.Image.IsValid
+                        ? drawCtx.ForwardAddSpotCookie
+                        : drawCtx.ForwardAddRadialLut.Image.IsValid
+                            ? drawCtx.ForwardAddRadialLut
+                            : tex.StaticTexture;
+                case DynamicTextureKind.ForwardAddRadialLut:
+                    return drawCtx.ForwardAddRadialLut.Image.IsValid
+                        ? drawCtx.ForwardAddRadialLut
+                        : tex.StaticTexture;
                 case DynamicTextureKind.UrpRenderingLayers:
                     return frameCtx.UrpRenderingLayersReady && _urpRenderingLayersTexture.IsValid
                         ? new(_urpRenderingLayersTexture, _depthCopy.Sampler)

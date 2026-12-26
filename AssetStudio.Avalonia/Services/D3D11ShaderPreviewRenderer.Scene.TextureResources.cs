@@ -451,6 +451,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             CollectCompiledPassTextureIds(mat.ShadowCasterPass, ids);
             CollectCompiledPassTextureIds(mat.ForwardAddPass, ids);
+            CollectCompiledPassTextureIds(mat.ForwardAddSpotPass, ids);
+            CollectCompiledPassTextureIds(mat.ForwardAddDirectionalPass, ids);
+            if (mat.AdditionalForwardAddPasses is { Length: > 0 } extraAddIds)
+            {
+                for (int i = 0; i < extraAddIds.Length; i++) CollectCompiledPassTextureIds(extraAddIds[i], ids);
+            }
+            if (mat.AdditionalShadowCasterPasses is { Length: > 0 } extraShadowIds)
+            {
+                for (int i = 0; i < extraShadowIds.Length; i++) CollectCompiledPassTextureIds(extraShadowIds[i], ids);
+            }
+            CollectCompiledPassTextureIds(mat.DepthOnlyPass, ids);
+            CollectCompiledPassTextureIds(mat.DepthNormalsPass, ids);
             CollectCompiledPassTextureIds(mat.HdrpDepthPass, ids);
             CollectCompiledPassTextureIds(mat.HdrpDecalBufferDepthPass, ids);
             CollectCompiledPassTextureIds(mat.HdrpDecalEmissivePass, ids);
@@ -468,6 +480,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             RecordCompiledPassTextureDistances(mat.ShadowCasterPass, distSq, map);
             RecordCompiledPassTextureDistances(mat.ForwardAddPass, distSq, map);
+            RecordCompiledPassTextureDistances(mat.ForwardAddSpotPass, distSq, map);
+            RecordCompiledPassTextureDistances(mat.ForwardAddDirectionalPass, distSq, map);
+            if (mat.AdditionalForwardAddPasses is { Length: > 0 } extraAddDists)
+            {
+                for (int i = 0; i < extraAddDists.Length; i++) RecordCompiledPassTextureDistances(extraAddDists[i], distSq, map);
+            }
+            if (mat.AdditionalShadowCasterPasses is { Length: > 0 } extraShadowDists)
+            {
+                for (int i = 0; i < extraShadowDists.Length; i++) RecordCompiledPassTextureDistances(extraShadowDists[i], distSq, map);
+            }
+            RecordCompiledPassTextureDistances(mat.DepthOnlyPass, distSq, map);
+            RecordCompiledPassTextureDistances(mat.DepthNormalsPass, distSq, map);
             RecordCompiledPassTextureDistances(mat.HdrpDepthPass, distSq, map);
             RecordCompiledPassTextureDistances(mat.HdrpDecalBufferDepthPass, distSq, map);
             RecordCompiledPassTextureDistances(mat.HdrpDecalEmissivePass, distSq, map);
@@ -1157,6 +1181,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             VisitPassAndInstanced(mat.ShadowCasterPass, visitor);
             VisitPassAndInstanced(mat.ForwardAddPass, visitor);
+            VisitPassAndInstanced(mat.ForwardAddSpotPass, visitor);
+            VisitPassAndInstanced(mat.ForwardAddDirectionalPass, visitor);
+            if (mat.AdditionalForwardAddPasses is { Length: > 0 } extraAddEnum)
+            {
+                for (int i = 0; i < extraAddEnum.Length; i++) VisitPassAndInstanced(extraAddEnum[i], visitor);
+            }
+            if (mat.AdditionalShadowCasterPasses is { Length: > 0 } extraShadowEnum)
+            {
+                for (int i = 0; i < extraShadowEnum.Length; i++) VisitPassAndInstanced(extraShadowEnum[i], visitor);
+            }
+            VisitPassAndInstanced(mat.DepthOnlyPass, visitor);
+            VisitPassAndInstanced(mat.DepthNormalsPass, visitor);
             VisitPassAndInstanced(mat.HdrpDepthPass, visitor);
             VisitPassAndInstanced(mat.HdrpDecalBufferDepthPass, visitor);
             VisitPassAndInstanced(mat.HdrpDecalEmissivePass, visitor);
@@ -1490,7 +1526,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         fb.StaticFlags,
                         fb.DoubleSided,
                         fb.Transparent,
-                        fb.RenderQueue)
+                        fb.RenderQueue,
+                        fb.PipelineStateKey)
                     {
                         DenseSlot = fb.DenseSlot,
                         LastOpaqueFrame = fb.LastOpaqueFrame,
@@ -1792,7 +1829,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         fb.StaticFlags,
                         fb.DoubleSided,
                         fb.Transparent,
-                        fb.RenderQueue)
+                        fb.RenderQueue,
+                        fb.PipelineStateKey)
                     {
                         DenseSlot = fb.DenseSlot,
                         LastOpaqueFrame = fb.LastOpaqueFrame,
@@ -2049,7 +2087,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             current.StaticFlags,
                             current.DoubleSided,
                             current.Transparent,
-                            current.RenderQueue)
+                            current.RenderQueue,
+                            current.PipelineStateKey)
                         {
                             DenseSlot = current.DenseSlot,
                             LastOpaqueFrame = current.LastOpaqueFrame,

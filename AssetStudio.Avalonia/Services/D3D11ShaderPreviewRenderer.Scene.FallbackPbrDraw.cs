@@ -31,7 +31,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
             var pass = SelectPbrPass(frameCtx, material, in drawCtx);
             bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
-            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, pass, ssr);
+            var pipeline = GetFallbackPbrPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
@@ -157,7 +157,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
             var pass = SelectPbrPass(frameCtx, material, in firstDrawCtx);
             bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
-            var pipeline = GetFallbackPbrInstancedPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, pass, ssr);
+            var pipeline = GetFallbackPbrInstancedPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
@@ -305,7 +305,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
             var pass = SelectPbrPass(frameCtx, material, in drawCtx);
             bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
-            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, pass, ssr);
+            var pipeline = GetFallbackPbrPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
@@ -360,7 +360,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
             var pass = SelectPbrPass(frameCtx, material, in firstDrawCtx);
             bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
-            var pipeline = GetFallbackPbrInstancedIndirectPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, pass, ssr);
+            var pipeline = GetFallbackPbrInstancedIndirectPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)

@@ -346,6 +346,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 case "_LightColor0" when isForwardAdd && param.ArraySize == 1:
                     kind = PerDrawVectorKind.ForwardAddLightColor;
                     return true;
+                case "unity_SpotDirection" when !isSrp && isForwardAdd && param.ArraySize == 1:
+                    kind = PerDrawVectorKind.ForwardAddSpotDirection;
+                    return true;
+                case "unity_FogColor" when !isSrp && isForwardAdd && param.ArraySize == 1:
+                    kind = PerDrawVectorKind.ForwardAddFogColor;
+                    return true;
             }
 
             return false;

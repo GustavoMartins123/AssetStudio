@@ -97,9 +97,27 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         if (PassRequiresExtraAttributes(scene.ShadowCasterDraw?.Pass)
             || PassRequiresExtraAttributes(scene.ForwardAddDraw?.Pass)
+            || PassRequiresExtraAttributes(scene.ForwardAddSpotDraw?.Pass)
+            || PassRequiresExtraAttributes(scene.ForwardAddDirectionalDraw?.Pass)
+            || PassRequiresExtraAttributes(scene.DepthNormalsDraw?.Pass)
+            || PassRequiresExtraAttributes(scene.DepthOnlyDraw?.Pass)
             || PassRequiresExtraAttributes(scene.HdrpDistortionDraw?.Pass))
         {
             return true;
+        }
+        if (scene.AdditionalForwardAddDraws is { Count: > 0 } extraAdd)
+        {
+            for (int i = 0; i < extraAdd.Count; i++)
+            {
+                if (PassRequiresExtraAttributes(extraAdd[i].Pass)) return true;
+            }
+        }
+        if (scene.AdditionalShadowCasterDraws is { Count: > 0 } extraShadow)
+        {
+            for (int i = 0; i < extraShadow.Count; i++)
+            {
+                if (PassRequiresExtraAttributes(extraShadow[i].Pass)) return true;
+            }
         }
 
         return false;
@@ -201,14 +219,29 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
     }
 
+    private static bool IsSupportedBuiltInCameraTexture(string name) =>
+        name is "_CameraDepthTexture" or "_CameraDepthNormalsTexture" or "_CameraOpaqueTexture";
+
     internal static bool SupportsSceneRendering(ShaderPreviewScene scene, out string reason)
     {
         bool isSrp = scene.UniversalPipeline || scene.PipelineKind != RenderPipelineKind.BuiltIn;
-        if ((scene.CameraTextures.Count != 0 && !isSrp) || scene.ImageEffect != null || scene.StereoLayout != null || scene.DepthBlitSamples != 0
+        if (scene.ImageEffect != null || scene.StereoLayout != null || scene.DepthBlitSamples != 0
             || scene.NoiseSettings != null || scene.LightingPass != BuiltInLightingPass.None)
         {
             reason = "the shader needs camera or post-processing inputs";
             return false;
+        }
+
+        if (!isSrp && scene.CameraTextures.Count != 0)
+        {
+            foreach (string camTex in scene.CameraTextures)
+            {
+                if (!IsSupportedBuiltInCameraTexture(camTex))
+                {
+                    reason = "the shader needs camera or post-processing inputs";
+                    return false;
+                }
+            }
         }
 
         if (scene.Geometry is not (ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane
@@ -254,7 +287,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     string source = draw.TextureSource(binding.Name);
                     if (!scene.Textures.ContainsKey(source)
                         && !grabTextures.Contains(source)
-                        && !(isSrp && scene.CameraTextures.Contains(source)))
+                        && !(scene.CameraTextures.Contains(source)
+                            && (isSrp || IsSupportedBuiltInCameraTexture(source))))
                     {
                         reason = $"texture '{binding.Name}' is provided by the camera";
                         return false;

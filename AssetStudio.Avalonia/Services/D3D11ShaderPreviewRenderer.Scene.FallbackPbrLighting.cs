@@ -253,6 +253,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (drawCtx.Lightmap is { Color.Image.IsValid: true } activeLm)
             {
                 flags |= FallbackSurfaceFlags.HasLightmap;
+                if (activeLm.HdrLinear.W > 0.5f && activeLm.HdrLinear.Y > 1.001f)
+                {
+                    flags |= FallbackSurfaceFlags.RgbMLightmap;
+                }
                 if (activeLm.Dir.Image.IsValid)
                 {
                     flags |= FallbackSurfaceFlags.HasDirLightmap;

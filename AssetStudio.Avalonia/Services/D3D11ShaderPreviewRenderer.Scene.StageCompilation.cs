@@ -358,10 +358,39 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 cancellationToken.ThrowIfCancellationRequested();
                 PrewarmDrawBindingPlans(scene, shadowDraw, isSrp, isForwardBase: false, isForwardAdd: false, allowSoft, grabTextures: null);
             }
-            if (!isSrp && scene.ForwardAddDraw is { } addDraw)
+            if (!isSrp)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                PrewarmDrawBindingPlans(scene, addDraw, isSrp: false, isForwardBase: false, isForwardAdd: true, allowSoft, grabTextures: null);
+                if (scene.ForwardAddDraw is { } addDraw)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    PrewarmDrawBindingPlans(scene, addDraw, isSrp: false, isForwardBase: false, isForwardAdd: true, allowSoft, grabTextures: null);
+                }
+                if (scene.ForwardAddSpotDraw is { } addSpotDraw)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    PrewarmDrawBindingPlans(scene, addSpotDraw, isSrp: false, isForwardBase: false, isForwardAdd: true, allowSoft, grabTextures: null);
+                }
+                if (scene.ForwardAddDirectionalDraw is { } addDirDraw)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    PrewarmDrawBindingPlans(scene, addDirDraw, isSrp: false, isForwardBase: false, isForwardAdd: true, allowSoft, grabTextures: null);
+                }
+                if (scene.TypedAdditionalForwardAddDraws is { Count: > 0 } typedAddDraws)
+                {
+                    for (int i = 0; i < typedAddDraws.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        PrewarmDrawBindingPlans(scene, typedAddDraws[i].Draw, isSrp: false, isForwardBase: false, isForwardAdd: true, allowSoft, grabTextures: null);
+                    }
+                }
+                else if (scene.AdditionalForwardAddDraws is { Count: > 0 } extraAddDraws)
+                {
+                    for (int i = 0; i < extraAddDraws.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        PrewarmDrawBindingPlans(scene, extraAddDraws[i], isSrp: false, isForwardBase: false, isForwardAdd: true, allowSoft, grabTextures: null);
+                    }
+                }
             }
             if (scene.HdrpDepthDraw is { } hdrpDepth)
             {
@@ -917,11 +946,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 else if (scene.CameraTextures.Contains(name))
                 {
-                    if (!isSrp)
-                    {
-                        throw new NotSupportedException($"texture '{binding.Name}' is provided by the camera");
-                    }
-                    var kind = !ShaderPreviewService.IsCameraDepthInput(name) ? DynamicTextureKind.CameraOpaque
+                    var kind = name.Equals("_CameraDepthNormalsTexture", StringComparison.Ordinal)
+                        ? DynamicTextureKind.BuiltInCameraDepthNormals
+                        : !ShaderPreviewService.IsCameraDepthInput(name) ? DynamicTextureKind.CameraOpaque
                         : binding.Dimension == ShaderPreviewTextureDimension.Texture2DArray ? DynamicTextureKind.CameraDepthArray
                         : DynamicTextureKind.CameraDepth;
                     compiledTextures[i] = new(binding.Slot, binding.SamplerSlot, kind, default);
@@ -965,6 +992,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 else
                 {
                     var dynKind = ClassifyDynamicTexture(name, binding.Dimension, scene.PipelineKind);
+                    if (isForwardAdd && !isSrp && binding.Dimension == ShaderPreviewTextureDimension.Texture2D)
+                    {
+                        if (string.Equals(name, "_LightTexture0", StringComparison.Ordinal))
+                        {
+                            dynKind = DynamicTextureKind.ForwardAddLightCookie;
+                        }
+                        else if (string.Equals(name, "_LightTextureB0", StringComparison.Ordinal))
+                        {
+                            dynKind = DynamicTextureKind.ForwardAddRadialLut;
+                        }
+                    }
                     ShaderPreviewRenderer.GpuTexture gpuTex = default;
                     if (!materialTextures.TryGetValue(name, out gpuTex))
                     {
@@ -973,14 +1011,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             gpuTex = GetOrUploadSharedTexture(texture, name);
                             materialTextures.Add(name, gpuTex);
                         }
-                        else if (dynKind is not DynamicTextureKind.SpecCube1)
+                        else if (dynKind is not (DynamicTextureKind.SpecCube1
+                            or DynamicTextureKind.ForwardAddLightCookie
+                            or DynamicTextureKind.ForwardAddRadialLut
+                            or DynamicTextureKind.ScreenSpaceShadowMap))
                         {
                             throw new InvalidDataException($"Texture '{binding.Name}' is unavailable in the scene.");
                         }
                     }
 
                     if (dynKind is DynamicTextureKind.SpecCube0 or DynamicTextureKind.SpecCube1
-                        or DynamicTextureKind.Lightmap or DynamicTextureKind.LightmapDir or DynamicTextureKind.ShadowMask)
+                        or DynamicTextureKind.Lightmap or DynamicTextureKind.LightmapDir or DynamicTextureKind.ShadowMask
+                        or DynamicTextureKind.ForwardAddLightCookie or DynamicTextureKind.ForwardAddRadialLut)
                     {
                         usesDynamicPerDrawTextures = true;
                     }

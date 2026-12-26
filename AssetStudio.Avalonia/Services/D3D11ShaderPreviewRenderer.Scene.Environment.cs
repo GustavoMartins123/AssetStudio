@@ -469,7 +469,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 var hdrLinear = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, entry.LightmapFormat, linearColorSpace: true);
                 var hdrGamma = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, entry.LightmapFormat, linearColorSpace: false);
-                float fallbackScale = entry.LightmapFormat == 8 || UrpRenderPipelineProvider.IsHdrTextureFormat(entry.ColorFormat) ? 1f : 2f;
+                float fallbackScale = hdrLinear.X;
                 _lightmaps[entry.Index] = new CompiledLightmap(entry.Index, colorGpu, dirGpu, maskGpu, hdrLinear, hdrGamma, fallbackScale);
             }
         }
@@ -600,23 +600,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var srcState = pass.State;
             // GetOrCreateGraphicsPipeline adapts standard-Z depth states to Reversed-Z (LEqual -> GEqual).
-            var zTest = useDepthTest ? ShaderPreviewDepth.LEqual : ShaderPreviewDepth.Always;
-            var state = srcState.Blend
-                ? srcState with
-                {
-                    Cull = ShaderPreviewCull.Off,
-                    ZTest = zTest,
-                    ZWrite = false,
-                    ZClip = true
-                }
-                : new ShaderPreviewState
-                {
-                    Cull = ShaderPreviewCull.Off,
-                    ZTest = zTest,
-                    ZWrite = false,
-                    ZClip = true,
-                    Blend = false
-                };
+            var zTest = !useDepthTest || srcState.ZTest == ShaderPreviewDepth.Always
+                ? ShaderPreviewDepth.Always
+                : ShaderPreviewDepth.LEqual;
+            var state = srcState with
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = zTest,
+                ZWrite = false,
+                ZClip = true
+            };
             var pipeline = GetOrCreateGraphicsPipeline(
                 pass.Vertex,
                 pass.Fragment,

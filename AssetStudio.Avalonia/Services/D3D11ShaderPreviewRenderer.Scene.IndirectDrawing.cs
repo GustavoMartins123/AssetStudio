@@ -243,14 +243,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                if (singleDrawn && !depthOnly && !isBuiltInDepthPrePass && !material.IsLinear
-                    && material.ForwardAddPass is { } forwardAddPass
+                if (singleDrawn && !depthOnly && !isBuiltInDepthPrePass
+                    && material.Scene.PipelineKind == RenderPipelineKind.BuiltIn
+                    && material.HasAnyForwardAddPass
                     && frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 } addLights)
                 {
                     DrawBuiltInForwardAddPasses(
                         colorTarget,
                         material,
-                        forwardAddPass,
                         in item,
                         in mesh,
                         ref rec.MatrixCache,
@@ -258,6 +258,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         frameCtx,
                         addLights,
                         rebindPerDrawCbSlot: false,
+                        transparentAlphaAdd: false,
                         _cullIndirectArgsBuffer,
                         argByteOffset);
                 }

@@ -22,123 +22,196 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private static readonly ShaderPreviewStage FallbackPbrInstancedIndirectVsStage =
             SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrInstancedIndirectVs);
 
-        private static readonly ShaderPreviewState FallbackPbrOpaqueBackState = new()
+        private static FallbackPbrPipelineStateKey ResolveFallbackPipelineStateKey(
+            FallbackPbrMaterialData data,
+            ShaderPreviewCull effectiveCull,
+            bool transparent)
         {
-            Cull = ShaderPreviewCull.Back,
-            ZTest = ShaderPreviewDepth.GEqual,
-            ZWrite = true,
-            ZClip = true,
-            Blend = false
-        };
+            bool zWrite = data.ZWrite ?? !transparent;
+            var zTest = data.ZTest ?? ShaderPreviewDepth.LEqual;
+            byte colorMask = data.ColorMask ?? 15;
+            bool alphaToMask = data.AlphaToMask;
 
-        private static readonly ShaderPreviewState FallbackPbrOpaqueDoubleSidedState = new()
-        {
-            Cull = ShaderPreviewCull.Off,
-            ZTest = ShaderPreviewDepth.GEqual,
-            ZWrite = true,
-            ZClip = true,
-            Blend = false
-        };
+            bool blendEnabled;
+            ShaderPreviewBlend src;
+            ShaderPreviewBlend dst;
+            ShaderPreviewBlend srcAlpha;
+            ShaderPreviewBlend dstAlpha;
+            var blendOp = data.BlendOp ?? ShaderPreviewBlendOp.Add;
+            var blendOpAlpha = blendOp;
 
-        private static readonly ShaderPreviewState FallbackPbrTransparentBackState = new()
-        {
-            Cull = ShaderPreviewCull.Back,
-            ZTest = ShaderPreviewDepth.GEqual,
-            ZWrite = false,
-            ZClip = true,
-            Blend = true,
-            Source = ShaderPreviewBlend.SrcAlpha,
-            Destination = ShaderPreviewBlend.OneMinusSrcAlpha,
-            SourceAlpha = ShaderPreviewBlend.One,
-            DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha,
-            Operation = ShaderPreviewBlendOp.Add,
-            AlphaOperation = ShaderPreviewBlendOp.Add
-        };
+            if (data.SrcBlend.HasValue || data.DstBlend.HasValue)
+            {
+                src = data.SrcBlend ?? ShaderPreviewBlend.One;
+                dst = data.DstBlend ?? ShaderPreviewBlend.Zero;
+                blendEnabled = !(src == ShaderPreviewBlend.One && dst == ShaderPreviewBlend.Zero && blendOp == ShaderPreviewBlendOp.Add);
+                bool isExplicitAdditiveOrMultiply = data.IsAdditiveBlend
+                    || data.IsMultiplyBlend
+                    || dst == ShaderPreviewBlend.One
+                    || src == ShaderPreviewBlend.DstColor
+                    || dst == ShaderPreviewBlend.SrcColor;
+                if (isExplicitAdditiveOrMultiply)
+                {
+                    srcAlpha = ShaderPreviewBlend.Zero;
+                    dstAlpha = ShaderPreviewBlend.One;
+                }
+                else
+                {
+                    srcAlpha = ShaderPreviewBlend.One;
+                    dstAlpha = blendEnabled ? ShaderPreviewBlend.OneMinusSrcAlpha : ShaderPreviewBlend.Zero;
+                }
+            }
+            else if (data.IsPremultipliedAlpha)
+            {
+                blendEnabled = true;
+                src = ShaderPreviewBlend.One;
+                dst = ShaderPreviewBlend.OneMinusSrcAlpha;
+                srcAlpha = ShaderPreviewBlend.One;
+                dstAlpha = ShaderPreviewBlend.OneMinusSrcAlpha;
+            }
+            else if (data.IsAdditiveBlend)
+            {
+                blendEnabled = true;
+                src = ShaderPreviewBlend.SrcAlpha;
+                dst = ShaderPreviewBlend.One;
+                srcAlpha = ShaderPreviewBlend.Zero;
+                dstAlpha = ShaderPreviewBlend.One;
+            }
+            else if (data.IsMultiplyBlend)
+            {
+                blendEnabled = true;
+                src = ShaderPreviewBlend.DstColor;
+                dst = ShaderPreviewBlend.Zero;
+                srcAlpha = ShaderPreviewBlend.Zero;
+                dstAlpha = ShaderPreviewBlend.One;
+            }
+            else if (data.AlphaMode == 2)
+            {
+                blendEnabled = true;
+                src = ShaderPreviewBlend.SrcAlpha;
+                dst = ShaderPreviewBlend.OneMinusSrcAlpha;
+                srcAlpha = ShaderPreviewBlend.One;
+                dstAlpha = ShaderPreviewBlend.OneMinusSrcAlpha;
+            }
+            else
+            {
+                blendEnabled = false;
+                src = ShaderPreviewBlend.One;
+                dst = ShaderPreviewBlend.Zero;
+                srcAlpha = ShaderPreviewBlend.One;
+                dstAlpha = ShaderPreviewBlend.Zero;
+            }
 
-        private static readonly ShaderPreviewState FallbackPbrTransparentDoubleSidedState = new()
-        {
-            Cull = ShaderPreviewCull.Off,
-            ZTest = ShaderPreviewDepth.GEqual,
-            ZWrite = false,
-            ZClip = true,
-            Blend = true,
-            Source = ShaderPreviewBlend.SrcAlpha,
-            Destination = ShaderPreviewBlend.OneMinusSrcAlpha,
-            SourceAlpha = ShaderPreviewBlend.One,
-            DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha,
-            Operation = ShaderPreviewBlendOp.Add,
-            AlphaOperation = ShaderPreviewBlendOp.Add
-        };
+            return new FallbackPbrPipelineStateKey(
+                CullMode: effectiveCull,
+                ZWrite: zWrite,
+                ZTest: zTest,
+                BlendEnabled: blendEnabled,
+                SrcBlend: src,
+                DstBlend: dst,
+                SrcBlendAlpha: srcAlpha,
+                DstBlendAlpha: dstAlpha,
+                BlendOp: blendOp,
+                BlendOpAlpha: blendOpAlpha,
+                ColorMask: colorMask,
+                AlphaToMask: alphaToMask);
+        }
 
-        private static ShaderPreviewState GetFallbackPbrState(bool doubleSided, bool transparent) =>
-            transparent
-                ? (doubleSided ? FallbackPbrTransparentDoubleSidedState : FallbackPbrTransparentBackState)
-                : (doubleSided ? FallbackPbrOpaqueDoubleSidedState : FallbackPbrOpaqueBackState);
+        private static ShaderPreviewState BuildFallbackPbrState(FallbackPbrPipelineStateKey key) =>
+            AdaptStateForReversedZ(new ShaderPreviewState
+            {
+                Cull = key.CullMode,
+                ZTest = key.ZTest,
+                ZWrite = key.ZWrite,
+                ZClip = true,
+                Blend = key.BlendEnabled,
+                Source = key.SrcBlend,
+                Destination = key.DstBlend,
+                SourceAlpha = key.SrcBlendAlpha,
+                DestinationAlpha = key.DstBlendAlpha,
+                Operation = key.BlendOp,
+                AlphaOperation = key.BlendOpAlpha,
+                ColorMask = key.ColorMask,
+                AlphaToMask = key.AlphaToMask
+            });
 
         private GpuGraphicsPipelineHandle GetOrCreateFallbackPbrPipeline(
+            Dictionary<FallbackPbrPipelineKey, GpuGraphicsPipelineHandle> cache,
             ShaderPreviewStage vertexStage,
-            bool doubleSided,
-            bool transparent,
+            FallbackPbrPipelineStateKey stateKey,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
             PbrPass pass,
             bool ssr)
         {
             var targetFormats = PbrTargetFormats(pass, ssr);
+            var formatsKey = ColorTargetFormatsKey.From(targetFormats);
+            var key = new FallbackPbrPipelineKey(
+                stateKey,
+                frontCounterClockwise,
+                vertexLayout,
+                pass,
+                ssr,
+                formatsKey,
+                SampleCount: 1);
+            if (cache.TryGetValue(key, out var cached))
+            {
+                return cached;
+            }
+
             var desc = new PreviewGraphicsPipelineDesc(
                 Vertex: vertexStage,
                 Fragment: GetPbrFragment(pass),
                 ColorTargetCount: targetFormats.Length,
                 ColorTargetFormats: targetFormats,
-                State: GetFallbackPbrState(doubleSided, transparent),
+                State: BuildFallbackPbrState(stateKey),
                 VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
                 DepthOnly: false,
                 FrontCounterClockwise: frontCounterClockwise,
                 VertexLayout: vertexLayout);
-            return GetOrCreateGraphicsPipelineCore(desc, isDeviceLifetime: true);
+            var pipeline = GetOrCreateGraphicsPipelineCore(desc, isDeviceLifetime: true);
+            cache.Add(key with { ColorTargetFormats = formatsKey.ToOwned() }, pipeline);
+            return pipeline;
         }
 
         private GpuGraphicsPipelineHandle GetFallbackPbrPipeline(
-            bool doubleSided,
-            bool transparent,
+            FallbackPbrPipelineStateKey stateKey,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
             PbrPass pass, bool ssr) =>
             GetOrCreateFallbackPbrPipeline(
+                _fallbackPbrPipelines,
                 FallbackPbrVsStage,
-                doubleSided,
-                transparent,
+                stateKey,
                 frontCounterClockwise,
                 vertexLayout,
                 pass,
                 ssr);
 
         private GpuGraphicsPipelineHandle GetFallbackPbrInstancedPipeline(
-            bool doubleSided,
-            bool transparent,
+            FallbackPbrPipelineStateKey stateKey,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
             PbrPass pass, bool ssr) =>
             GetOrCreateFallbackPbrPipeline(
+                _fallbackPbrInstancedPipelines,
                 FallbackPbrInstancedVsStage,
-                doubleSided,
-                transparent,
+                stateKey,
                 frontCounterClockwise,
                 vertexLayout,
                 pass,
                 ssr);
 
         private GpuGraphicsPipelineHandle GetFallbackPbrInstancedIndirectPipeline(
-            bool doubleSided,
-            bool transparent,
+            FallbackPbrPipelineStateKey stateKey,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
             PbrPass pass, bool ssr) =>
             GetOrCreateFallbackPbrPipeline(
+                _fallbackPbrInstancedIndirectPipelines,
                 FallbackPbrInstancedIndirectVsStage,
-                doubleSided,
-                transparent,
+                stateKey,
                 frontCounterClockwise,
                 vertexLayout,
                 pass,

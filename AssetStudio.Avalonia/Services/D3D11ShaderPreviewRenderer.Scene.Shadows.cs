@@ -561,6 +561,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ZWrite = true,
                 ZClip = pass.State.ZClip,
                 Blend = false,
+                AlphaToMask = pass.State.AlphaToMask,
                 OffsetFactor = useDefaultBias ? 1.5f : pass.State.OffsetFactor,
                 OffsetUnits = useDefaultBias ? 2 : pass.State.OffsetUnits
             };

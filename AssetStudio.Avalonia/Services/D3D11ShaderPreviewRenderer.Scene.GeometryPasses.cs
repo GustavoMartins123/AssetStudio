@@ -278,6 +278,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                             if (runDrawn)
                             {
+                                if (runMat.Scene.PipelineKind == RenderPipelineKind.BuiltIn
+                                    && runMat.HasAnyForwardAddPass
+                                    && frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 } gammaAddLights)
+                                {
+                                    DrawBuiltInForwardAddPasses(_builtinGammaTarget, runMat, in runItem, in runMesh, ref runMatrixCache, ref gammaBindState, frameCtx, gammaAddLights, rebindPerDrawCbSlot, transparentAlphaAdd: true);
+                                }
                                 rendered.Add(runItem.ItemIndex);
                             }
                             runEnd++;
@@ -355,10 +361,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             }
                         }
 
-                        if (batchDrawn && !material.IsLinear && material.ForwardAddPass is { } batchAddPass
+                        if (batchDrawn && material.Scene.PipelineKind == RenderPipelineKind.BuiltIn
+                            && material.HasAnyForwardAddPass
                             && frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 } batchAddLights)
                         {
-                            DrawBuiltInForwardAddBatch(colorTarget, material, batchAddPass, span, i, batchCount, isMirrored, in mesh, ref bindState, frameCtx, batchAddLights, rebindPerDrawCbSlot);
+                            DrawBuiltInForwardAddBatch(colorTarget, material, span, i, batchCount, isMirrored, in mesh, ref bindState, frameCtx, batchAddLights, rebindPerDrawCbSlot, transparentAlphaAdd: false);
                         }
 
                         if (batchDrawn)
@@ -412,11 +419,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                // Built-in ForwardAdd additive passes for up to 4 nearest point/spot lights.
-                if (drawn && !unifiedTransparentPass && !material.IsLinear && material.ForwardAddPass is { } forwardAddPass
+                if (drawn && material.Scene.PipelineKind == RenderPipelineKind.BuiltIn
+                    && material.HasAnyForwardAddPass
                     && frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 } addLights)
                 {
-                    DrawBuiltInForwardAddPasses(colorTarget, material, forwardAddPass, in item, in mesh, ref matrixCache, ref bindState, frameCtx, addLights, rebindPerDrawCbSlot);
+                    DrawBuiltInForwardAddPasses(colorTarget, material, in item, in mesh, ref matrixCache, ref bindState, frameCtx, addLights, rebindPerDrawCbSlot, transparentAlphaAdd: unifiedTransparentPass);
                 }
 
                 if (drawn)
@@ -613,7 +620,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                     else
                     {
-                        bool disableMdiForForwardAdd = !mat!.IsLinear && mat.ForwardAddPass != null && hasBuiltInAddLights;
+                        bool disableMdiForForwardAdd = mat!.Scene.PipelineKind == RenderPipelineKind.BuiltIn && mat.HasAnyForwardAddPass && hasBuiltInAddLights;
                         bool allowRealInstancing = allowInstancing && !isGammaRun;
                         if (useVulkanMdi && allowRealInstancing && !disableMdiForForwardAdd
                             && TryGetBatchableInstancedColorInfo(mat, out int maxMdiInstBatch)
@@ -941,6 +948,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             }
                             if (runDrawn)
                             {
+                                if (runMat.Scene.PipelineKind == RenderPipelineKind.BuiltIn
+                                    && runMat.HasAnyForwardAddPass
+                                    && frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 } ringGammaAddLights)
+                                {
+                                    DrawBuiltInForwardAddPasses(_builtinGammaTarget, runMat, in runItem, in runMesh, ref _chunkMatrixCaches[k], ref gammaBindState, frameCtx, ringGammaAddLights, rebindPerDrawCbSlot, transparentAlphaAdd: true);
+                                }
                                 rendered.Add(runItem.ItemIndex);
                             }
                         }
@@ -1093,10 +1106,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             }
                         }
 
-                        if (drawn && !unifiedTransparentPass && !material.IsLinear && material.ForwardAddPass is { } batchAddPass
+                        if (drawn && material.Scene.PipelineKind == RenderPipelineKind.BuiltIn
+                            && material.HasAnyForwardAddPass
                             && frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 } batchAddLights)
                         {
-                            DrawBuiltInForwardAddBatch(colorTarget, material, batchAddPass, span, firstIdx, batchCount, isMirrored, in mesh, ref bindState, frameCtx, batchAddLights, rebindPerDrawCbSlot);
+                            DrawBuiltInForwardAddBatch(colorTarget, material, span, firstIdx, batchCount, isMirrored, in mesh, ref bindState, frameCtx, batchAddLights, rebindPerDrawCbSlot, transparentAlphaAdd: unifiedTransparentPass);
                         }
 
                         if (drawn)
@@ -1145,10 +1159,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                     }
 
-                    if (drawn && !unifiedTransparentPass && !material.IsLinear && material.ForwardAddPass is { } forwardAddPass
+                    if (drawn && material.Scene.PipelineKind == RenderPipelineKind.BuiltIn
+                        && material.HasAnyForwardAddPass
                         && frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 } addLights)
                     {
-                        DrawBuiltInForwardAddPasses(colorTarget, material, forwardAddPass, in item, in mesh, ref _chunkMatrixCaches[k], ref bindState, frameCtx, addLights, rebindPerDrawCbSlot);
+                        DrawBuiltInForwardAddPasses(colorTarget, material, in item, in mesh, ref _chunkMatrixCaches[k], ref bindState, frameCtx, addLights, rebindPerDrawCbSlot, transparentAlphaAdd: unifiedTransparentPass);
                     }
 
                     if (drawn)

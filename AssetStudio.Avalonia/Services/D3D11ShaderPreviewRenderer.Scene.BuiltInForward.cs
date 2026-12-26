@@ -43,10 +43,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (item.IsFallbackPbr) continue;
                 var material = GetMaterialByKey(item.MaterialKey);
                 if (skipUrpDepthNormals && material.UrpDepthNormalsPass != null) continue;
-                if (material.Passes.Length == 0) continue;
-                var compiledPass = material.Passes[0];
+                var compiledPass = material.DepthOnlyPass ?? (material.Passes.Length > 0 ? material.Passes[0] : null);
+                if (compiledPass == null) continue;
                 var pass = compiledPass.Operation.Pass;
-                if (!pass.State.ZWrite || material.IsDepthPrepassAlphaTested) continue;
+                bool depthPassAlphaTested = material.IsDepthPrepassAlphaTested
+                    || (material.DepthOnlyPass != null && (pass.State.AlphaToMask
+                        || pass.Keywords.Contains("_ALPHATEST_ON", StringComparer.Ordinal)
+                        || ShaderPreviewRenderer.NeedsFragmentInDepthPass(pass.Fragment.Bytecode)));
+                if (!pass.State.ZWrite || depthPassAlphaTested) continue;
 
                 ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
                 bool isMirrored = IsMirroredTransform(item.WorldUnity);
@@ -209,10 +213,135 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private ShaderPreviewRenderer.GpuTexture EnsureDefaultSpotCookieTexture()
+        {
+            if (_defaultSpotCookieTex.Image.IsValid)
+            {
+                return _defaultSpotCookieTex;
+            }
+            var cookie = BuiltInRenderPipelineProvider.CreateDefaultSpotCookieTexture();
+            _defaultSpotCookieTex = GetOrUploadSharedTexture(cookie, "__builtin_spot_cookie", generateMips: false, retainReferenceCache: false);
+            return _defaultSpotCookieTex;
+        }
+
+        private ShaderPreviewRenderer.GpuTexture EnsureDefaultPointLightLutTexture()
+        {
+            if (_defaultPointLightLutTex.Image.IsValid)
+            {
+                return _defaultPointLightLutTex;
+            }
+            const int width = 64;
+            var pixels = new byte[width * 4];
+            for (int i = 0; i < width; i++)
+            {
+                float t = (i + 0.5f) / width;
+                float atten = 1f / (1f + 25f * t);
+                float fade = Math.Clamp((1f - t) / 0.2f, 0f, 1f);
+                byte v = (byte)Math.Clamp((int)MathF.Round(atten * fade * 255f), 0, 255);
+                int o = i * 4;
+                pixels[o] = v;
+                pixels[o + 1] = v;
+                pixels[o + 2] = v;
+                pixels[o + 3] = v;
+            }
+            var lut = new ShaderPreviewTexture(
+                width,
+                1,
+                MipCount: 1,
+                PreviewTextureFormat.Rgba8Unorm,
+                BytesPerBlock: 4,
+                BlockCompressed: false,
+                pixels,
+                Filter: 1,
+                Wrap: 1,
+                Anisotropy: 1,
+                MipBias: 0f);
+            _defaultPointLightLutTex = GetOrUploadSharedTexture(lut, "__builtin_point_lut", generateMips: false, retainReferenceCache: false);
+            return _defaultPointLightLutTex;
+        }
+
+        private static bool IsEligibleBuiltInForwardAddLight(Scene3DLightInfo? light) =>
+            light != null
+            && light.IsRealtimeContributor
+            && light.Kind is LightType.Point or LightType.Spot or LightType.Directional
+            && float.IsFinite(light.Intensity)
+            && light.Intensity > 1e-5f;
+
+        private static readonly Comparison<(float Score, int OriginalIndex, Scene3DLightInfo Light)> ForwardAddLightComparison =
+            static (a, b) =>
+            {
+                int cmp = b.Score.CompareTo(a.Score);
+                return cmp != 0 ? cmp : a.OriginalIndex.CompareTo(b.OriginalIndex);
+            };
+
+        private static CompiledPass? SelectBuiltInForwardAddPass(SceneMaterial material, LightType kind, out bool useSpotProjection)
+        {
+            if (kind == LightType.Spot)
+            {
+                if (material.ForwardAddSpotPass is { } spotPass)
+                {
+                    useSpotProjection = true;
+                    return spotPass;
+                }
+                useSpotProjection = false;
+                return material.ForwardAddPass;
+            }
+            useSpotProjection = false;
+            return kind == LightType.Directional ? material.ForwardAddDirectionalPass : material.ForwardAddPass;
+        }
+
+        private void PopulateForwardAddLightContext(
+            Scene3DLightInfo light,
+            bool isLinear,
+            bool useSpotProjection,
+            ref DrawContext drawCtx)
+        {
+            float intensity = MathF.Max(0f, light.Intensity);
+            var lightColor = isLinear ? SrgbVectorToLinear(light.EffectiveColorRgb) : light.EffectiveColorRgb;
+            drawCtx.IsForwardAddPass = true;
+            drawCtx.ForwardAddLightColor = new NumericsVector4(lightColor * intensity, 1f);
+
+            if (light.Kind == LightType.Directional)
+            {
+                var fwdLH = UrpRenderPipelineProvider.ConvertDirectionRhToLh(light.EffectiveDirectionRH, -NumericsVector3.UnitY);
+                drawCtx.ForwardAddLightPos = new NumericsVector4(-fwdLH, 0f);
+                drawCtx.ForwardAddWorldToLight = NumericsMatrix4x4.Identity;
+                drawCtx.ForwardAddSpotDirection = new NumericsVector4(0f, 0f, 1f, 0f);
+                drawCtx.ForwardAddSpotCookie = default;
+                drawCtx.ForwardAddRadialLut = default;
+                return;
+            }
+
+            var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
+            float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
+            drawCtx.ForwardAddLightPos = new NumericsVector4(posLH, 1f);
+            drawCtx.ForwardAddRadialLut = EnsureDefaultPointLightLutTexture();
+
+            if (light.Kind == LightType.Spot && useSpotProjection)
+            {
+                float spotAngle = float.IsFinite(light.SpotAngle) && light.SpotAngle > 0f
+                    ? Math.Clamp(light.SpotAngle, 1f, 179f)
+                    : 45f;
+                var fwdLH = UrpRenderPipelineProvider.ConvertDirectionRhToLh(light.EffectiveDirectionRH, -NumericsVector3.UnitZ);
+                drawCtx.ForwardAddWorldToLight = BuiltInRenderPipelineProvider.BuildSpotWorldToLightMatrix(
+                    light.DirectionOrPositionRH,
+                    light.EffectiveDirectionRH,
+                    range,
+                    spotAngle);
+                drawCtx.ForwardAddSpotDirection = new NumericsVector4(-fwdLH, 0f);
+                drawCtx.ForwardAddSpotCookie = EnsureDefaultSpotCookieTexture();
+            }
+            else
+            {
+                drawCtx.ForwardAddWorldToLight = BuiltInRenderPipelineProvider.BuildWorldToLightMatrix(light);
+                drawCtx.ForwardAddSpotDirection = new NumericsVector4(0f, 0f, 1f, 0f);
+                drawCtx.ForwardAddSpotCookie = default;
+            }
+        }
+
         private void DrawBuiltInForwardAddBatch(
             GpuTextureHandle colorTarget,
             SceneMaterial material,
-            CompiledPass forwardAddPass,
             ReadOnlySpan<Scene3DShaderDraw> items,
             int startIndex,
             int batchCount,
@@ -221,22 +350,27 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ref PassBindState bindState,
             SceneFrameContext frameCtx,
             IReadOnlyList<Scene3DLightInfo> additionalLights,
-            bool rebindPerDrawCbSlot)
+            bool rebindPerDrawCbSlot,
+            bool transparentAlphaAdd = false)
         {
             if (UsesInstancedDrawing
-                && forwardAddPass.InstancedPass is { MaxBatchInstances: >= 2 } instAddPass
-                && batchCount <= instAddPass.MaxBatchInstances
-                && additionalLights.Count <= MaxBuiltInForwardAddLightsPerDraw)
+                && material.ForwardAddPass is { InstancedPass: { MaxBatchInstances: >= 2 } instAddPass }
+                && material.AdditionalForwardAddPasses is not { Length: > 0 }
+                && batchCount <= instAddPass.MaxBatchInstances)
             {
                 bool canBatchAllLights = true;
                 int activeLightCount = 0;
                 for (int li = 0; li < additionalLights.Count; li++)
                 {
                     var light = additionalLights[li];
-                    if (light == null || !light.IsRealtimeContributor || light.Kind is not (LightType.Point or LightType.Spot)
-                        || !float.IsFinite(light.Intensity) || light.Intensity <= 1e-5f)
+                    if (!IsEligibleBuiltInForwardAddLight(light))
                     {
                         continue;
+                    }
+                    if (light.Kind != LightType.Point)
+                    {
+                        canBatchAllLights = false;
+                        break;
                     }
                     var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
                     float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
@@ -263,7 +397,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (activeLightCount == 0) return;
 
                     var addLayout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, instAddPass.Gpu.CanUseSplitDepth20);
-                    var addPipe = GetForwardAddPipeline(instAddPass.Operation.Pass, instAddPass.Gpu, frontCounterClockwise: !isMirrored, addLayout);
+                    var addPipe = GetForwardAddPipeline(instAddPass.Operation.Pass, instAddPass.Gpu, frontCounterClockwise: !isMirrored, addLayout, transparentAlphaAdd);
                     byte addStencilRef = instAddPass.Operation.Pass.State.Stencil?.Reference ?? 0;
                     if (!bindState.HasPipeline || bindState.LastPipeline != addPipe || bindState.LastStencilRef != addStencilRef)
                     {
@@ -285,6 +419,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     var drawCtx = default(DrawContext);
                     drawCtx.IsForwardAddPass = true;
+                    drawCtx.ForwardAddRadialLut = EnsureDefaultPointLightLutTexture();
                     if (!ReferenceEquals(bindState.LastMaterialPass, instAddPass))
                     {
                         EnsureMaterialFrameValues(material, frameCtx);
@@ -307,8 +442,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     for (int li = 0; li < additionalLights.Count; li++)
                     {
                         var light = additionalLights[li];
-                        if (light == null || !light.IsRealtimeContributor || light.Kind is not (LightType.Point or LightType.Spot)
-                            || !float.IsFinite(light.Intensity) || light.Intensity <= 1e-5f)
+                        if (!IsEligibleBuiltInForwardAddLight(light) || light.Kind != LightType.Point)
                         {
                             continue;
                         }
@@ -320,11 +454,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             continue;
                         }
 
-                        float intensity = MathF.Max(0f, light.Intensity);
-                        var lightColor = material.IsLinear ? SrgbVectorToLinear(light.EffectiveColorRgb) : light.EffectiveColorRgb;
-                        drawCtx.ForwardAddLightPos = new NumericsVector4(posLH, 1f);
-                        drawCtx.ForwardAddLightColor = new NumericsVector4(lightColor * intensity, 1f);
-                        drawCtx.ForwardAddWorldToLight = BuiltInRenderPipelineProvider.BuildWorldToLightMatrix(light);
+                        PopulateForwardAddLightContext(light, material.IsLinear, useSpotProjection: false, ref drawCtx);
                         long addSeq = ++_drawSeq;
 
                         if (instAddPass.Vertex.PerDrawBuffers.Length > 0)
@@ -360,14 +490,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     World = addItem.WorldUnity,
                     IsMirrored = isMirrored
                 };
-                DrawBuiltInForwardAddPasses(colorTarget, material, forwardAddPass, in addItem, in mesh, ref matCache, ref bindState, frameCtx, additionalLights, rebindPerDrawCbSlot);
+                DrawBuiltInForwardAddPasses(colorTarget, material, in addItem, in mesh, ref matCache, ref bindState, frameCtx, additionalLights, rebindPerDrawCbSlot, transparentAlphaAdd);
             }
         }
 
         private void DrawBuiltInForwardAddPasses(
             GpuTextureHandle colorTarget,
             SceneMaterial material,
-            CompiledPass forwardAddPass,
             in Scene3DShaderDraw item,
             in SceneMesh mesh,
             ref DrawMatrixCache matrixCache,
@@ -375,6 +504,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             SceneFrameContext frameCtx,
             IReadOnlyList<Scene3DLightInfo> additionalLights,
             bool rebindPerDrawCbSlot,
+            bool transparentAlphaAdd = false,
             GpuIndirectBufferHandle indirectArgs = default,
             int argByteOffset = 0)
         {
@@ -382,61 +512,139 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var centerLH = 0.5f * (minW + maxW);
             float drawRadius = 0.5f * NumericsVector3.Distance(minW, maxW);
 
-            _forwardAddLightsScratch.Clear();
-            Span<float> bestScores = stackalloc float[MaxBuiltInForwardAddLightsPerDraw];
-            for (int i = 0; i < additionalLights.Count; i++)
+            _forwardAddSortScratch.Clear();
+            try
             {
-                var light = additionalLights[i];
-                if (light == null || !light.IsRealtimeContributor || light.Kind is not (LightType.Point or LightType.Spot)
-                    || !float.IsFinite(light.Intensity) || light.Intensity <= 1e-5f)
+                for (int i = 0; i < additionalLights.Count; i++)
                 {
-                    continue;
+                    var light = additionalLights[i];
+                    if (!IsEligibleBuiltInForwardAddLight(light))
+                    {
+                        continue;
+                    }
+
+                    float score;
+                    if (light.Kind == LightType.Directional)
+                    {
+                        score = float.MaxValue;
+                    }
+                    else
+                    {
+                        var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
+                        float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
+                        float dist = NumericsVector3.Distance(centerLH, posLH);
+                        if (dist > range + drawRadius)
+                        {
+                            continue;
+                        }
+                        score = light.Intensity / (1f + dist * dist);
+                    }
+
+                    _forwardAddSortScratch.Add((score, i, light));
                 }
 
-                var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
-                float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
-                float dist = NumericsVector3.Distance(centerLH, posLH);
-                if (dist > range + drawRadius)
+                if (_forwardAddSortScratch.Count == 0)
                 {
-                    continue;
+                    return;
                 }
 
-                float score = light.Intensity / (1f + dist * dist);
-                if (_forwardAddLightsScratch.Count < MaxBuiltInForwardAddLightsPerDraw)
+                if (_forwardAddSortScratch.Count > 1)
                 {
-                    int insertAt = _forwardAddLightsScratch.Count;
-                    _forwardAddLightsScratch.Add(light);
-                    while (insertAt > 0 && bestScores[insertAt - 1] < score)
-                    {
-                        bestScores[insertAt] = bestScores[insertAt - 1];
-                        _forwardAddLightsScratch[insertAt] = _forwardAddLightsScratch[insertAt - 1];
-                        insertAt--;
-                    }
-                    bestScores[insertAt] = score;
-                    _forwardAddLightsScratch[insertAt] = light;
+                    CollectionsMarshal.AsSpan(_forwardAddSortScratch).Sort(ForwardAddLightComparison);
                 }
-                else if (score > bestScores[MaxBuiltInForwardAddLightsPerDraw - 1])
+
+                var drawCtx = default(DrawContext);
+                for (int li = 0; li < _forwardAddSortScratch.Count; li++)
                 {
-                    int insertAt = MaxBuiltInForwardAddLightsPerDraw - 1;
-                    while (insertAt > 0 && bestScores[insertAt - 1] < score)
+                    var light = _forwardAddSortScratch[li].Light;
+                    var selectedPass = SelectBuiltInForwardAddPass(material, light.Kind, out bool useSpotProjection);
+                    if (selectedPass == null)
                     {
-                        bestScores[insertAt] = bestScores[insertAt - 1];
-                        _forwardAddLightsScratch[insertAt] = _forwardAddLightsScratch[insertAt - 1];
-                        insertAt--;
+                        continue;
                     }
-                    bestScores[insertAt] = score;
-                    _forwardAddLightsScratch[insertAt] = light;
+
+                    PopulateForwardAddLightContext(light, material.IsLinear, useSpotProjection, ref drawCtx);
+                    IssueSingleBuiltInForwardAddPass(
+                        colorTarget,
+                        material,
+                        selectedPass,
+                        in mesh,
+                        ref matrixCache,
+                        ref bindState,
+                        frameCtx,
+                        ref drawCtx,
+                        rebindPerDrawCbSlot,
+                        transparentAlphaAdd,
+                        indirectArgs,
+                        argByteOffset);
+
+                    if (material.TypedAdditionalForwardAddPasses is { Length: > 0 } typedExtraPasses)
+                    {
+                        for (int ep = 0; ep < typedExtraPasses.Length; ep++)
+                        {
+                            var extra = typedExtraPasses[ep];
+                            if (extra.Kind == light.Kind && (light.Kind != LightType.Spot || useSpotProjection))
+                            {
+                                IssueSingleBuiltInForwardAddPass(
+                                    colorTarget,
+                                    material,
+                                    extra.Pass,
+                                    in mesh,
+                                    ref matrixCache,
+                                    ref bindState,
+                                    frameCtx,
+                                    ref drawCtx,
+                                    rebindPerDrawCbSlot,
+                                    transparentAlphaAdd,
+                                    indirectArgs,
+                                    argByteOffset);
+                            }
+                        }
+                    }
+                    else if (material.AdditionalForwardAddPasses is { Length: > 0 } extraPasses)
+                    {
+                        for (int ep = 0; ep < extraPasses.Length; ep++)
+                        {
+                            IssueSingleBuiltInForwardAddPass(
+                                colorTarget,
+                                material,
+                                extraPasses[ep],
+                                in mesh,
+                                ref matrixCache,
+                                ref bindState,
+                                frameCtx,
+                                ref drawCtx,
+                                rebindPerDrawCbSlot,
+                                transparentAlphaAdd,
+                                indirectArgs,
+                                argByteOffset);
+                        }
+                    }
                 }
             }
-
-            if (_forwardAddLightsScratch.Count == 0)
+            finally
             {
-                return;
+                _forwardAddSortScratch.Clear();
             }
+        }
 
-            var addLayout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, forwardAddPass.Gpu.CanUseSplitDepth20);
-            var addPipe = GetForwardAddPipeline(forwardAddPass.Operation.Pass, forwardAddPass.Gpu, frontCounterClockwise: !matrixCache.IsMirrored, addLayout);
-            byte addStencilRef = forwardAddPass.Operation.Pass.State.Stencil?.Reference ?? 0;
+        private void IssueSingleBuiltInForwardAddPass(
+            GpuTextureHandle colorTarget,
+            SceneMaterial material,
+            CompiledPass passToDraw,
+            in SceneMesh mesh,
+            ref DrawMatrixCache matrixCache,
+            ref PassBindState bindState,
+            SceneFrameContext frameCtx,
+            ref DrawContext drawCtx,
+            bool rebindPerDrawCbSlot,
+            bool transparentAlphaAdd,
+            GpuIndirectBufferHandle indirectArgs,
+            int argByteOffset)
+        {
+            var addLayout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, passToDraw.Gpu.CanUseSplitDepth20);
+            var addPipe = GetForwardAddPipeline(passToDraw.Operation.Pass, passToDraw.Gpu, frontCounterClockwise: !matrixCache.IsMirrored, addLayout, transparentAlphaAdd);
+            byte addStencilRef = passToDraw.Operation.Pass.State.Stencil?.Reference ?? 0;
             if (!bindState.HasPipeline || bindState.LastPipeline != addPipe || bindState.LastStencilRef != addStencilRef)
             {
                 var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
@@ -454,89 +662,84 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastStencilRef = addStencilRef;
             }
 
-            var topology = forwardAddPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
+            var topology = passToDraw.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
             BindMeshGeometry(in mesh, addLayout, topology, ref bindState);
 
-            var drawCtx = default(DrawContext);
-            drawCtx.IsForwardAddPass = true;
-            if (!ReferenceEquals(bindState.LastMaterialPass, forwardAddPass))
+            if (!ReferenceEquals(bindState.LastMaterialPass, passToDraw))
             {
                 EnsureMaterialFrameValues(material, frameCtx);
-                BindCompiledStageResources(material, forwardAddPass, forwardAddPass.Vertex, ShaderPreviewProgramKind.Vertex,
-                    forwardAddPass.Gpu.UnusedVertexParameter, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
+                BindCompiledStageResources(material, passToDraw, passToDraw.Vertex, ShaderPreviewProgramKind.Vertex,
+                    passToDraw.Gpu.UnusedVertexParameter, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
                     frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in drawCtx, ref bindState);
-                BindCompiledStageResources(material, forwardAddPass, forwardAddPass.Fragment, ShaderPreviewProgramKind.Pixel,
+                BindCompiledStageResources(material, passToDraw, passToDraw.Fragment, ShaderPreviewProgramKind.Pixel,
                     unusedVertexParameter: null, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
                     frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in drawCtx, ref bindState);
-                if (forwardAddPass.Geometry != null)
+                if (passToDraw.Geometry != null)
                 {
-                    BindCompiledStageResources(material, forwardAddPass, forwardAddPass.Geometry, ShaderPreviewProgramKind.Geometry,
+                    BindCompiledStageResources(material, passToDraw, passToDraw.Geometry, ShaderPreviewProgramKind.Geometry,
                         null, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
                         frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in drawCtx, ref bindState);
                 }
-                if (forwardAddPass.Hull != null)
+                if (passToDraw.Hull != null)
                 {
-                    BindCompiledStageResources(material, forwardAddPass, forwardAddPass.Hull, ShaderPreviewProgramKind.Hull,
+                    BindCompiledStageResources(material, passToDraw, passToDraw.Hull, ShaderPreviewProgramKind.Hull,
                         null, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
                         frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in drawCtx, ref bindState);
                 }
-                if (forwardAddPass.Domain != null)
+                if (passToDraw.Domain != null)
                 {
-                    BindCompiledStageResources(material, forwardAddPass, forwardAddPass.Domain, ShaderPreviewProgramKind.Domain,
+                    BindCompiledStageResources(material, passToDraw, passToDraw.Domain, ShaderPreviewProgramKind.Domain,
                         null, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
                         frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in drawCtx, ref bindState);
                 }
-                bindState.LastMaterialPass = forwardAddPass;
+                bindState.LastMaterialPass = passToDraw;
             }
-
-            for (int li = 0; li < _forwardAddLightsScratch.Count; li++)
+            else if (passToDraw.UsesDynamicPerDrawTextures)
             {
-                var light = _forwardAddLightsScratch[li];
-                var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
-                float intensity = MathF.Max(0f, light.Intensity);
-                var lightColor = material.IsLinear ? SrgbVectorToLinear(light.EffectiveColorRgb) : light.EffectiveColorRgb;
-                drawCtx.ForwardAddLightPos = new NumericsVector4(posLH, 1f);
-                drawCtx.ForwardAddLightColor = new NumericsVector4(lightColor * intensity, 1f);
-                drawCtx.ForwardAddWorldToLight = BuiltInRenderPipelineProvider.BuildWorldToLightMatrix(light);
-                long addDrawSeq = ++_drawSeq;
-
-                if (forwardAddPass.Vertex.PerDrawBuffers.Length > 0)
-                {
-                    UpdateStagePerDrawBuffers(forwardAddPass.Vertex, ShaderPreviewProgramKind.Vertex,
-                        ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, addDrawSeq);
-                }
-                if (forwardAddPass.Fragment.PerDrawBuffers.Length > 0)
-                {
-                    UpdateStagePerDrawBuffers(forwardAddPass.Fragment, ShaderPreviewProgramKind.Pixel,
-                        ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, addDrawSeq);
-                }
-                if (forwardAddPass.Geometry is { PerDrawBuffers.Length: > 0 } gs)
-                {
-                    UpdateStagePerDrawBuffers(gs, ShaderPreviewProgramKind.Geometry,
-                        ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, addDrawSeq);
-                }
-                if (forwardAddPass.Hull is { PerDrawBuffers.Length: > 0 } hs)
-                {
-                    UpdateStagePerDrawBuffers(hs, ShaderPreviewProgramKind.Hull,
-                        ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, addDrawSeq);
-                }
-                if (forwardAddPass.Domain is { PerDrawBuffers.Length: > 0 } ds)
-                {
-                    UpdateStagePerDrawBuffers(ds, ShaderPreviewProgramKind.Domain,
-                        ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, addDrawSeq);
-                }
-
-                if (indirectArgs.IsValid)
-                {
-                    _device.DrawIndexedInstancedIndirect(indirectArgs, argByteOffset);
-                    LastIndirectDrawCount++;
-                }
-                else
-                {
-                    _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
-                }
-                LastFrameDrawCallCount++;
+                RebindDynamicPerDrawTextures(passToDraw.Vertex, ShaderPreviewProgramKind.Vertex, frameCtx, in drawCtx);
+                RebindDynamicPerDrawTextures(passToDraw.Fragment, ShaderPreviewProgramKind.Pixel, frameCtx, in drawCtx);
+                if (passToDraw.Geometry != null) RebindDynamicPerDrawTextures(passToDraw.Geometry, ShaderPreviewProgramKind.Geometry, frameCtx, in drawCtx);
+                if (passToDraw.Hull != null) RebindDynamicPerDrawTextures(passToDraw.Hull, ShaderPreviewProgramKind.Hull, frameCtx, in drawCtx);
+                if (passToDraw.Domain != null) RebindDynamicPerDrawTextures(passToDraw.Domain, ShaderPreviewProgramKind.Domain, frameCtx, in drawCtx);
             }
+
+            long addDrawSeq = ++_drawSeq;
+            if (passToDraw.Vertex.PerDrawBuffers.Length > 0)
+            {
+                UpdateStagePerDrawBuffers(passToDraw.Vertex, ShaderPreviewProgramKind.Vertex,
+                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, addDrawSeq);
+            }
+            if (passToDraw.Fragment.PerDrawBuffers.Length > 0)
+            {
+                UpdateStagePerDrawBuffers(passToDraw.Fragment, ShaderPreviewProgramKind.Pixel,
+                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, addDrawSeq);
+            }
+            if (passToDraw.Geometry is { PerDrawBuffers.Length: > 0 } gs)
+            {
+                UpdateStagePerDrawBuffers(gs, ShaderPreviewProgramKind.Geometry,
+                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, addDrawSeq);
+            }
+            if (passToDraw.Hull is { PerDrawBuffers.Length: > 0 } hs)
+            {
+                UpdateStagePerDrawBuffers(hs, ShaderPreviewProgramKind.Hull,
+                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, addDrawSeq);
+            }
+            if (passToDraw.Domain is { PerDrawBuffers.Length: > 0 } ds)
+            {
+                UpdateStagePerDrawBuffers(ds, ShaderPreviewProgramKind.Domain,
+                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, addDrawSeq);
+            }
+
+            if (indirectArgs.IsValid)
+            {
+                _device.DrawIndexedInstancedIndirect(indirectArgs, argByteOffset);
+                LastIndirectDrawCount++;
+            }
+            else
+            {
+                _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
+            }
+            LastFrameDrawCallCount++;
         }
     }
 }

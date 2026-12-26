@@ -47,8 +47,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         // Vulkan Bindless + Multi-Draw Indirect state (disposed via DisposeVulkanMdiResources)
         private byte[]? _vkFallbackMdiVsSpirV;
         private readonly Dictionary<(PbrPass Pass, bool Bindless), byte[]> _vkFallbackMdiPsSpirV = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _vkFallbackMdiBindlessPipelines = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _vkFallbackMdiNonBindlessPipelines = new();
+        private readonly Dictionary<(FallbackPbrPipelineStateKey State, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _vkFallbackMdiBindlessPipelines = new();
+        private readonly Dictionary<(FallbackPbrPipelineStateKey State, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _vkFallbackMdiNonBindlessPipelines = new();
         private readonly Dictionary<GpuTextureHandle, uint> _vkBindlessSlotByHandle = new();
         private readonly List<GpuTextureHandle> _vkBindlessSlots = new();
         private GpuTextureHandle[] _vkBindlessBindScratch = Array.Empty<GpuTextureHandle>();
@@ -260,8 +260,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private GpuGraphicsPipelineHandle GetVulkanFallbackMdiPipeline(
             VulkanPreviewDevice vkDevice,
-            bool doubleSided,
-            bool transparent,
+            FallbackPbrPipelineStateKey stateKey,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
             bool bindless,
@@ -273,7 +272,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 InvalidateVulkanBindlessPipelines(vkDevice);
             }
 
-            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass, ssr);
+            var key = (stateKey, frontCounterClockwise, vertexLayout, pass, ssr);
             if (cache.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -309,29 +308,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 runtimeTexCount = _vkBindlessPipelineCapacity;
             }
 
-            var state = transparent
-                ? new ShaderPreviewState
-                {
-                    Cull = doubleSided ? ShaderPreviewCull.Off : ShaderPreviewCull.Back,
-                    ZTest = ShaderPreviewDepth.GEqual,
-                    ZWrite = false,
-                    ZClip = true,
-                    Blend = true,
-                    Source = ShaderPreviewBlend.SrcAlpha,
-                    Destination = ShaderPreviewBlend.OneMinusSrcAlpha,
-                    SourceAlpha = ShaderPreviewBlend.One,
-                    DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha,
-                    Operation = ShaderPreviewBlendOp.Add,
-                    AlphaOperation = ShaderPreviewBlendOp.Add
-                }
-                : new ShaderPreviewState
-                {
-                    Cull = doubleSided ? ShaderPreviewCull.Off : ShaderPreviewCull.Back,
-                    ZTest = ShaderPreviewDepth.GEqual,
-                    ZWrite = true,
-                    ZClip = true,
-                    Blend = false
-                };
+            var state = BuildFallbackPbrState(stateKey);
 
             var desc = new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrVs),
@@ -535,7 +512,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             if (!ReferenceEquals(candMat.HdrpLit, firstMat.HdrpLit))
                 return false;
-            if (candMat.DoubleSided != firstMat.DoubleSided || candMat.Transparent != firstMat.Transparent
+            if (candMat.PipelineStateKey != firstMat.PipelineStateKey || candMat.Transparent != firstMat.Transparent
                 || UsesHdrpLit(frameCtx, candMat) != UsesHdrpLit(frameCtx, firstMat))
             {
                 return false;
@@ -594,7 +571,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var layout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
             var pass = SelectPbrPass(frameCtx, firstMat, in firstDrawCtx);
             bool ssr = frameCtx.HdrpLitSsr && !firstMat.Transparent && pass != PbrPass.Standard;
-            var pipeline = GetVulkanFallbackMdiPipeline(vkDevice, firstMat.DoubleSided, firstMat.Transparent,
+            var pipeline = GetVulkanFallbackMdiPipeline(vkDevice, firstMat.PipelineStateKey,
                 frontCounterClockwise: !isMirrored, layout, bindless, pass, ssr);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;

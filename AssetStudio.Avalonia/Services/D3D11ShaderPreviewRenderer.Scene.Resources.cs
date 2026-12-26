@@ -752,7 +752,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _drawnTransparentsScratch.Clear();
                 _drawnUnblendedTransparentsScratch.Clear();
                 _drawnBlendedTransparentsScratch.Clear();
-                _forwardAddLightsScratch.Clear();
+                _forwardAddSortScratch.Clear();
+                _defaultSpotCookieTex = default;
+                _defaultPointLightLutTex = default;
+                _builtinDepthNormalsFallbackTex = default;
                 _urpDeferredBatchScratch.Clear();
                 _warnedPassErrors.Clear();
 
@@ -788,6 +791,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseHdrpDBuffer();
                     ReleaseBuffer(_gbufferResolveCb);
                     ReleaseBuffer(_urpGbufferResolveCb);
+                    ReleaseTexture(_builtinDeferredLightsTex);
+                    _builtinDeferredLightsTex = default;
+                    _builtinDeferredLightsTexHeight = 0;
+                    _builtinDeferredLightsScratch = Array.Empty<NumericsVector4>();
+                    _defaultSpotCookieTex = default;
+                    _defaultPointLightLutTex = default;
+                    _builtinDepthNormalsFallbackTex = default;
                     ReleaseBuffer(_builtinGbufferResolveCb);
                     ReleaseBuffer(_hdrpResolveCb);
                     ReleaseBuffer(_hdrpLightBuffer);
@@ -985,7 +995,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _drawnTransparentsScratch.Clear();
                 _drawnUnblendedTransparentsScratch.Clear();
                 _drawnBlendedTransparentsScratch.Clear();
-                _forwardAddLightsScratch.Clear();
+                _forwardAddSortScratch.Clear();
                 _warnedPassErrors.Clear();
                 _device.Dispose();
             }

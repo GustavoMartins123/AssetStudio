@@ -30,7 +30,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     internal sealed partial class SceneRenderer : IDisposable
     {
         private const int ProbeTargetSize = 128;
-        private const int MaxBuiltInForwardAddLightsPerDraw = 4;
         private static readonly NumericsMatrix4x4 ProbeProjection = ConvertProjectionToReversedZ(
             NumericsMatrix4x4.CreatePerspectiveFieldOfView(1f, 1f, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far),
             ShaderPreviewCamera.Near,
@@ -195,7 +194,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly Dictionary<(LegacyShaderPreviewPass Pass, ColorTargetFormatsKey ColorTargetFormats, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _singlePassHdrpGBufferPipelines = new();
         private readonly Dictionary<(LegacyShaderPreviewPass Pass, ColorTargetFormatsKey ColorTargetFormats, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _transparentPipelines = new();
         private readonly Dictionary<(LegacyShaderPreviewPass Pass, ColorTargetFormatsKey ColorTargetFormats, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _depthOnlyPipelines = new();
-        private readonly Dictionary<(LegacyShaderPreviewPass Pass, ColorTargetFormatsKey ColorTargetFormats, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _forwardAddPipelines = new();
+        private readonly Dictionary<(LegacyShaderPreviewPass Pass, ColorTargetFormatsKey ColorTargetFormats, bool FrontCcw, PreviewVertexLayoutKind Layout, bool TransparentAlphaAdd), GpuGraphicsPipelineHandle> _forwardAddPipelines = new();
         private readonly Dictionary<(int Length, ShaderContentDigest Digest), GpuBufferHandle> _sharedStaticConstantBuffers = new();
         private GpuBufferHandle _defaultVertexStreamBuffer;
         private sealed class InlineSamplerCache
@@ -280,8 +279,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly List<(Scene3DShaderDraw Item, SceneMaterial Material, CompiledPass Pass)> _drawnTransparentsScratch = new();
         private readonly List<(Scene3DShaderDraw Item, SceneMaterial Material, CompiledPass Pass)> _drawnUnblendedTransparentsScratch = new();
         private readonly List<(Scene3DShaderDraw Item, SceneMaterial Material, CompiledPass Pass)> _drawnBlendedTransparentsScratch = new();
-        private readonly List<Scene3DLightInfo> _forwardAddLightsScratch = new(MaxBuiltInForwardAddLightsPerDraw);
+        private readonly List<(float Score, int OriginalIndex, Scene3DLightInfo Light)> _forwardAddSortScratch = new();
         private readonly HashSet<(int MaterialKey, string PassName)> _warnedPassErrors = new();
+        private ShaderPreviewRenderer.GpuTexture _defaultSpotCookieTex;
+        private ShaderPreviewRenderer.GpuTexture _defaultPointLightLutTex;
+        private ShaderPreviewRenderer.GpuTexture _builtinDepthNormalsFallbackTex;
+        private bool _warnedMissingDepthNormals;
         private readonly Comparison<Scene3DShaderDraw> _transparentSortComparison;
         private readonly SceneFrameContext _frameContext = new();
         private bool _linearMaterials;

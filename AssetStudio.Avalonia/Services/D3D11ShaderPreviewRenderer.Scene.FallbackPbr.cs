@@ -48,6 +48,29 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        internal readonly record struct FallbackPbrPipelineStateKey(
+            ShaderPreviewCull CullMode,
+            bool ZWrite,
+            ShaderPreviewDepth ZTest,
+            bool BlendEnabled,
+            ShaderPreviewBlend SrcBlend,
+            ShaderPreviewBlend DstBlend,
+            ShaderPreviewBlend SrcBlendAlpha,
+            ShaderPreviewBlend DstBlendAlpha,
+            ShaderPreviewBlendOp BlendOp,
+            ShaderPreviewBlendOp BlendOpAlpha,
+            byte ColorMask,
+            bool AlphaToMask);
+
+        private readonly record struct FallbackPbrPipelineKey(
+            FallbackPbrPipelineStateKey State,
+            bool FrontCcw,
+            PreviewVertexLayoutKind Layout,
+            PbrPass Pass,
+            bool Ssr,
+            ColorTargetFormatsKey ColorTargetFormats,
+            int SampleCount);
+
         private sealed class FallbackSceneMaterial(
             FallbackPbrMaterialData data,
             ShaderPreviewRenderer.GpuTexture baseMap,
@@ -69,7 +92,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             FallbackSurfaceFlags staticFlags,
             bool doubleSided,
             bool transparent,
-            int renderQueue)
+            int renderQueue,
+            FallbackPbrPipelineStateKey pipelineStateKey)
         {
             public FallbackPbrMaterialData Data { get; } = data;
             public bool IsLit { get; } = !data.IsWater && !data.IsToon && !data.IsUnlit;
@@ -95,6 +119,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool DoubleSided { get; } = doubleSided;
             public bool Transparent { get; } = transparent;
             public int RenderQueue { get; } = renderQueue;
+            public FallbackPbrPipelineStateKey PipelineStateKey { get; } = pipelineStateKey;
             public int DenseSlot { get; set; }
             public long LastOpaqueFrame { get; set; }
             public ulong ShadowRevision { get; set; }
@@ -111,9 +136,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly Dictionary<(int TextureIndex, bool Srgb), ShaderPreviewRenderer.GpuTexture> _fallbackSceneTextures = new();
         private readonly Dictionary<(int TextureIndex, bool Srgb), PreviewTextureFormat> _fallbackSceneTextureFormats = new();
         private readonly Dictionary<int, FallbackSamplerKey> _fallbackSceneTextureSamplers = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _fallbackPbrPipelines = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _fallbackPbrInstancedPipelines = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _fallbackPbrInstancedIndirectPipelines = new();
+        private readonly Dictionary<FallbackPbrPipelineKey, GpuGraphicsPipelineHandle> _fallbackPbrPipelines = new();
+        private readonly Dictionary<FallbackPbrPipelineKey, GpuGraphicsPipelineHandle> _fallbackPbrInstancedPipelines = new();
+        private readonly Dictionary<FallbackPbrPipelineKey, GpuGraphicsPipelineHandle> _fallbackPbrInstancedIndirectPipelines = new();
         private readonly Dictionary<FallbackSamplerKey, GpuSamplerHandle> _fallbackMaterialSamplers = new();
 
         private GpuBufferHandle _fallbackFrameCb;
@@ -334,7 +359,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var heightSampler = heightSamplerKey == baseSamplerKey ? materialSampler : GetFallbackMaterialSampler(heightSamplerKey);
 
                 bool alphaClip = data.AlphaMode == 1 || data.AutoAlphaClip;
-                bool doubleSided = data.IsDoubleSided || alphaClip;
+                var effectiveCull = data.CullMode ?? ((data.IsDoubleSided || data.AutoAlphaClip) ? ShaderPreviewCull.Off : ShaderPreviewCull.Back);
+                bool doubleSided = effectiveCull == ShaderPreviewCull.Off;
                 float effectiveParallax = (float.IsFinite(data.ParallaxScale) && data.ParallaxScale > 1e-5f)
                     ? data.ParallaxScale
                     : ((float.IsFinite(data.HeightScale) && data.HeightScale > 1e-5f) ? data.HeightScale : 0f);
@@ -403,8 +429,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ownsExtendedCbBuffer = true;
                 }
 
-                bool transparent = data.AlphaMode == 2;
-                int queue = data.RenderQueue > 0 ? data.RenderQueue : (transparent ? 3000 : (alphaClip ? 2450 : 2000));
+                bool hasExplicitBlend = (data.SrcBlend.HasValue || data.DstBlend.HasValue)
+                    && !((data.SrcBlend ?? ShaderPreviewBlend.One) == ShaderPreviewBlend.One
+                        && (data.DstBlend ?? ShaderPreviewBlend.Zero) == ShaderPreviewBlend.Zero
+                        && (data.BlendOp ?? ShaderPreviewBlendOp.Add) == ShaderPreviewBlendOp.Add);
+                bool transparent = data.AlphaMode == 2
+                    || data.IsPremultipliedAlpha
+                    || data.IsAdditiveBlend
+                    || data.IsMultiplyBlend
+                    || hasExplicitBlend
+                    || data.RenderQueue > 2500;
+                int queue = data.RenderQueue >= 0 ? data.RenderQueue : (transparent ? 3000 : (alphaClip ? 2450 : 2000));
+                var pipelineStateKey = ResolveFallbackPipelineStateKey(data, effectiveCull, transparent);
                 var retainedData = (data.BaseMap != null || data.NormalMap != null || data.MaskMap != null || data.EmissionMap != null
                     || data.DetailAlbedoMap != null || data.DetailNormalMap != null || data.HeightMap != null || data.HdrpMaps.Length != 0)
                     ? data with
@@ -428,7 +464,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         materialSampler, normalSampler, maskSampler, emissionSampler,
                         detailAlbedoSampler, detailNormalSampler, heightSampler,
                         extendedCbBuffer, ownsExtendedCbBuffer,
-                        flags, doubleSided, transparent, queue)
+                        flags, doubleSided, transparent, queue, pipelineStateKey)
                     {
                         HdrpLit = data.HdrpLit is { } lit ? CreateHdrpLitResources(lit, data.HdrpMaps) : null
                     });
@@ -930,20 +966,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _fallbackSceneTextures.Clear();
             _fallbackSceneTextureFormats.Clear();
             _fallbackSceneTextureSamplers.Clear();
-            foreach (var pipeline in _fallbackPbrPipelines.Values)
-            {
-                ReleaseGraphicsPipeline(pipeline);
-            }
             _fallbackPbrPipelines.Clear();
-            foreach (var pipeline in _fallbackPbrInstancedPipelines.Values)
-            {
-                ReleaseGraphicsPipeline(pipeline);
-            }
             _fallbackPbrInstancedPipelines.Clear();
-            foreach (var pipeline in _fallbackPbrInstancedIndirectPipelines.Values)
-            {
-                ReleaseGraphicsPipeline(pipeline);
-            }
             _fallbackPbrInstancedIndirectPipelines.Clear();
         }
     }

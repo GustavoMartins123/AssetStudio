@@ -410,6 +410,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 case PerDrawVectorKind.ForwardAddLightColor:
                     if (drawCtx.IsForwardAddPass) WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.ForwardAddLightColor);
                     break;
+                case PerDrawVectorKind.ForwardAddSpotDirection:
+                    if (drawCtx.IsForwardAddPass) WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.ForwardAddSpotDirection);
+                    break;
+                case PerDrawVectorKind.ForwardAddFogColor:
+                    if (drawCtx.IsForwardAddPass) WriteVectorRaw(dest, slot.Offset, slot.Columns, NumericsVector4.Zero);
+                    break;
                 case PerDrawVectorKind.HdrpDecalLayerMask:
                     WriteUInt32VectorRaw(dest, slot.Offset, slot.Columns, drawCtx.HdrpDecalLayerMask);
                     break;

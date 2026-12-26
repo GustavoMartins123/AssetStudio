@@ -71,6 +71,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             BuiltInLightColor3,
             ForwardAddLightPos,
             ForwardAddLightColor,
+            ForwardAddSpotDirection,
+            ForwardAddFogColor,
             HdrpDecalLayerMask
         }
 
@@ -162,7 +164,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             UrpDBuffer0, UrpDBuffer1, UrpDBuffer2,
             UrpCameraNormals,
             UrpRenderingLayers,
-            UrpScreenSpaceOcclusion
+            UrpScreenSpaceOcclusion,
+            BuiltInCameraDepthNormals,
+            ForwardAddLightCookie,
+            ForwardAddRadialLut
         }
 
         [Flags]

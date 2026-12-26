@@ -258,6 +258,17 @@ internal sealed record FallbackPbrMaterialData(
     public float SubsurfaceMask { get; init; }
     public NumericsVector3 SubsurfaceColorLinear { get; init; } = NumericsVector3.One;
     public MaterialInstanceOverrides? InstanceOverrides { get; init; }
+    public ShaderPreviewCull? CullMode { get; init; }
+    public bool? ZWrite { get; init; }
+    public ShaderPreviewDepth? ZTest { get; init; }
+    public ShaderPreviewBlend? SrcBlend { get; init; }
+    public ShaderPreviewBlend? DstBlend { get; init; }
+    public ShaderPreviewBlendOp? BlendOp { get; init; }
+    public byte? ColorMask { get; init; }
+    public bool AlphaToMask { get; init; }
+    public bool IsPremultipliedAlpha { get; init; }
+    public bool IsAdditiveBlend { get; init; }
+    public bool IsMultiplyBlend { get; init; }
 
     public float ResolveMetallic(bool builtIn)
     {

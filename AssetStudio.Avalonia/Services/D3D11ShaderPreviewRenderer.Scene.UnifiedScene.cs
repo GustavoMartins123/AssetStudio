@@ -45,6 +45,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private bool _unifiedCacheAnyOpaqueSamplesCamera;
         private bool _unifiedCacheAnyTransparentSamplesCamera;
         private bool _unifiedCacheAnyBuiltInScreenSpaceShadow;
+        private bool _unifiedCacheAnyBuiltInLinearScreenSpaceShadow;
         private bool _unifiedCacheAnyHdrpForwardAo;
         private bool _unifiedCacheAnyUrpDepthNormalsMaterial;
         private bool _unifiedCacheAnyUrpSamplesCameraNormals;
@@ -170,6 +171,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool anyOpaqueSamplesCamera = false;
                 bool anyTransparentSamplesCamera = false;
                 bool anyBuiltInScreenSpaceShadow = false;
+                bool anyBuiltInLinearScreenSpaceShadow = false;
                 bool anyHdrpForwardAo = false;
                 bool anyUrpDepthNormalsMaterial = false;
                 bool anyUrpSamplesCameraNormals = false;
@@ -191,6 +193,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     anyOpaqueSamplesCamera = _unifiedCacheAnyOpaqueSamplesCamera;
                     anyTransparentSamplesCamera = _unifiedCacheAnyTransparentSamplesCamera;
                     anyBuiltInScreenSpaceShadow = _unifiedCacheAnyBuiltInScreenSpaceShadow;
+                    anyBuiltInLinearScreenSpaceShadow = _unifiedCacheAnyBuiltInLinearScreenSpaceShadow;
                     anyHdrpForwardAo = _unifiedCacheAnyHdrpForwardAo;
                     anyUrpDepthNormalsMaterial = _unifiedCacheAnyUrpDepthNormalsMaterial;
                     anyUrpSamplesCameraNormals = _unifiedCacheAnyUrpSamplesCameraNormals;
@@ -429,6 +432,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     nativeLinearCount++;
                                     anyHdrpForwardAo |= mat.UsesHdrpAmbientOcclusion;
                                     if (mat.HasCameraTextures) anyOpaqueSamplesCamera = true;
+                                    if (mat.UsesScreenSpaceShadow && mat.Scene.PipelineKind == RenderPipelineKind.BuiltIn)
+                                    {
+                                        anyBuiltInScreenSpaceShadow = true;
+                                        anyBuiltInLinearScreenSpaceShadow = true;
+                                    }
                                 }
                                 else
                                 {
@@ -472,6 +480,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _unifiedCacheAnyOpaqueSamplesCamera = anyOpaqueSamplesCamera;
                     _unifiedCacheAnyTransparentSamplesCamera = anyTransparentSamplesCamera;
                     _unifiedCacheAnyBuiltInScreenSpaceShadow = anyBuiltInScreenSpaceShadow;
+                    _unifiedCacheAnyBuiltInLinearScreenSpaceShadow = anyBuiltInLinearScreenSpaceShadow;
                     _unifiedCacheAnyHdrpForwardAo = anyHdrpForwardAo;
                     _unifiedCacheAnyUrpDepthNormalsMaterial = anyUrpDepthNormalsMaterial;
                     _unifiedCacheAnyUrpSamplesCameraNormals = anyUrpSamplesCameraNormals;
@@ -721,10 +730,36 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool separateLit = hasNativeOpaque && (frameCtx.HdrpLitApv || frameCtx.HdrpLitSsr ||
                     (frameCtx.HasHdrpLitDraws && frameCtx.PlanarReflectionReady));
                 int linearCount = separateLit ? nativeLinearCount : _opaqueLinearScratch.Count;
+                bool ranBuiltInLinearDepthPrePass = false;
+                if (frameCtx.ShadowActive && anyBuiltInLinearScreenSpaceShadow && linearCount > 0)
+                {
+                    if (gpuCullActive)
+                    {
+                        DrawOpaqueListGpuCulled(default, _opaqueLinearScratch, frameCtx, rendered, token, isBuiltInDepthPrePass: true);
+                        if (_opaqueGammaScratch.Count > 0)
+                        {
+                            DrawOpaqueListGpuCulled(default, _opaqueGammaScratch, frameCtx, rendered, token, isBuiltInDepthPrePass: true);
+                        }
+                        BuildHiZPyramid(_depthTexture, _currHiZTexture, frameCtx.Width, frameCtx.Height,
+                            IsReversedZProjection(in frameCtx.RenderProjection));
+                        ExecuteScreenSpaceShadowCollector(frameCtx);
+                        ranBuiltInLinearDepthPrePass = true;
+                    }
+                    else
+                    {
+                        DrawDepthPrePassForBuiltIn(_opaqueLinearScratch, frameCtx, token, skipUrpDepthNormals: true);
+                        if (_opaqueGammaScratch.Count > 0)
+                        {
+                            DrawDepthPrePassForBuiltIn(_opaqueGammaScratch, frameCtx, token);
+                        }
+                        ExecuteScreenSpaceShadowCollector(frameCtx);
+                    }
+                }
                 if (linearCount > 0)
                 {
                     if (gpuCullActive)
-                        DrawOpaqueListGpuCulled(_target, _opaqueLinearScratch, frameCtx, rendered, token, range: ..linearCount);
+                        DrawOpaqueListGpuCulled(_target, _opaqueLinearScratch, frameCtx, rendered, token,
+                            useCurrentDepthHiZSinglePass: ranBuiltInLinearDepthPrePass, range: ..linearCount);
                     else
                         DrawUnifiedList(_target, _opaqueLinearScratch, frameCtx, rendered, unifiedTransparentPass: false, token, ..linearCount);
                 }
@@ -744,7 +779,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (gpuCullActive)
                     {
                         bool ranBuiltInDepthPrePass = false;
-                        if (frameCtx.ShadowActive && anyBuiltInScreenSpaceShadow)
+                        if (frameCtx.ShadowActive && anyBuiltInScreenSpaceShadow && !frameCtx.ScreenSpaceShadowReady)
                         {
                             DrawOpaqueListGpuCulled(default, _opaqueGammaScratch, frameCtx, rendered, token, isBuiltInDepthPrePass: true);
                             BuildHiZPyramid(_depthTexture, _currHiZTexture, frameCtx.Width, frameCtx.Height,
@@ -762,7 +797,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                     else
                     {
-                        if (frameCtx.ShadowActive && anyBuiltInScreenSpaceShadow)
+                        if (frameCtx.ShadowActive && anyBuiltInScreenSpaceShadow && !frameCtx.ScreenSpaceShadowReady)
                         {
                             DrawDepthPrePassForBuiltIn(_opaqueGammaScratch, frameCtx, token);
                             ExecuteScreenSpaceShadowCollector(frameCtx);

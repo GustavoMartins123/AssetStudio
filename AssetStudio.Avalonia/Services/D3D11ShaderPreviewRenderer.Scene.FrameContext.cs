@@ -229,6 +229,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsMatrix4x4 ForwardAddWorldToLight;
             public NumericsVector4 ForwardAddLightPos;
             public NumericsVector4 ForwardAddLightColor;
+            public NumericsVector4 ForwardAddSpotDirection;
+            public ShaderPreviewRenderer.GpuTexture ForwardAddSpotCookie;
+            public ShaderPreviewRenderer.GpuTexture ForwardAddRadialLut;
             public bool IsForwardAddPass;
             public NumericsMatrix4x4 HdrpDecalNormalToWorld;
             public uint HdrpDecalLayerMask;
