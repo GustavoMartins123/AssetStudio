@@ -74,6 +74,7 @@ namespace AssetStudio.Indexing
         public bool IsToon { get; init; }
         public Scene3DShadingMode ShadingMode { get; init; } = Scene3DShadingMode.PbrApproximation;
         public System.Numerics.Vector3 EmissionColor { get; init; }
+        public float EmissiveExposureWeight { get; init; } = 1f;
         public string MaterialName { get; init; } = string.Empty;
         public string ShaderName { get; init; } = string.Empty;
         public string MaterialSourceFileName { get; init; } = string.Empty;
@@ -125,7 +126,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 3;
-        internal const int Scene3DLayoutCacheFormatVersion = 36;
+        internal const int Scene3DLayoutCacheFormatVersion = 37;
         private const int LegacySceneHierarchyCacheFormatVersion = 2;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
@@ -926,6 +927,16 @@ namespace AssetStudio.Indexing
                         InternMaterialName(decal.MaterialName);
                     }
                 }
+                if (preEnv.HdrpCustomPasses is { Count: > 0 } preCustomPasses)
+                {
+                    for (int cp = 0; cp < preCustomPasses.Count; cp++)
+                    {
+                        if (preCustomPasses[cp] is { FullScreenMaterial: { IsValid: true } passMatRef })
+                        {
+                            InternFileName(passMatRef.SourceFileName);
+                        }
+                    }
+                }
                 InternFileName(preEnv.SunLight.SourceFileName);
                 InternFileName(preEnv.CustomReflectionTexture.SourceFileName);
                 InternFileName(preEnv.GeneratedSkyboxReflectionTexture.SourceFileName);
@@ -1148,6 +1159,7 @@ namespace AssetStudio.Indexing
                     bw.Write(item.LightProbeUsage);
                     bw.Write(item.RenderingLayerMask);
                     bw.Write(item.IsVertexColorMaterial);
+                    bw.Write(item.EmissiveExposureWeight);
                     if (lodGroupCount > 0)
                     {
                         int lodGroupIndex = (uint)item.LodGroupIndex < (uint)lodGroupCount ? item.LodGroupIndex : -1;
@@ -1192,6 +1204,10 @@ namespace AssetStudio.Indexing
                     bw.Write(l.MixedLightingMode);
                     bw.Write(l.OcclusionMaskChannel);
                     bw.Write(l.IsBaked);
+                    bw.Write(l.LightUnit);
+                    bw.Write(l.LuxAtDistance);
+                    bw.Write(l.EnableSpotReflector);
+                    bw.Write(l.InteractsWithSky);
                     WriteGroups(bw, l.Groups);
                     bw.Write(l.Hdrp.HasValue);
                     if (l.Hdrp is { } hdLight)
@@ -1246,31 +1262,14 @@ namespace AssetStudio.Indexing
                     bw.Write(env.HdrpSettings.HasValue);
                     if (env.HdrpSettings is { } hdrp)
                     {
-                        bw.Write(hdrp.LightLayers);
-                        bw.Write(hdrp.Decals);
-                        bw.Write((byte)hdrp.DecalBufferCount);
-                        bw.Write(hdrp.DecalSurfaceGradient);
-                        bw.Write(hdrp.HighPrecisionDecalNormal);
-                        bw.Write(hdrp.DecalLayers);
-                        bw.Write(hdrp.DecalDrawDistance);
-                        bw.Write(hdrp.DirectionalShadowResolution0);
-                        bw.Write(hdrp.DirectionalShadowResolution1);
-                        bw.Write(hdrp.DirectionalShadowResolution2);
-                        bw.Write(hdrp.DirectionalShadowResolution3);
-                        bw.Write(hdrp.PunctualShadowResolution0);
-                        bw.Write(hdrp.PunctualShadowResolution1);
-                        bw.Write(hdrp.PunctualShadowResolution2);
-                        bw.Write(hdrp.PunctualShadowResolution3);
-                        bw.Write(hdrp.HdrpGeneration);
-                        bw.Write(hdrp.SubsurfaceSampleBudget);
-                        bw.Write(hdrp.SupportedLitShaderMode);
-                        bw.Write((byte)hdrp.Provenance);
+                        WriteHdrpFrameSettingsValue(bw, hdrp);
                     }
                     WriteCameras(bw, env.Cameras, InternFileName);
                     WriteGroupSelectors(bw, env.GroupSelectors);
                     WriteCameraVolumes(bw, env.CameraVolumes);
                     WriteHdrpVolumes(bw, env.HdrpVolumes, InternFileName);
                     WriteHdrpDecalProjectors(bw, env.HdrpDecalProjectors, InternFileName, InternMaterialName, originIndices);
+                    WriteHdrpCustomPasses(bw, env.HdrpCustomPasses, InternFileName);
                     WriteUrpSettings(bw, env.UrpSettings);
                     bw.Write(env.UrpDecalProjectors != null);
                     if (env.UrpDecalProjectors != null)
@@ -1663,6 +1662,7 @@ namespace AssetStudio.Indexing
                 byte lightProbeUsage = br.ReadByte();
                 uint renderingLayerMask = br.ReadUInt32();
                 bool isVertexColorMaterial = br.ReadBoolean();
+                float emissiveExposureWeight = br.ReadSingle();
                 int lodGroupIndex = -1;
                 uint lodMask = 0u;
                 if (lodGroupCount > 0)
@@ -1708,6 +1708,7 @@ namespace AssetStudio.Indexing
                     Roughness = roughness,
                     AlphaCutoff = alphaCutoff,
                     EmissionColor = emissionColor,
+                    EmissiveExposureWeight = float.IsFinite(emissiveExposureWeight) ? Math.Clamp(emissiveExposureWeight, 0f, 1f) : 1f,
                     MaterialName = (matNameIdx >= 0 && matNameIdx < materialNames.Length) ? materialNames[matNameIdx] : string.Empty,
                     ShaderName = (shaderNameIdx >= 0 && shaderNameIdx < shaderNames.Length) ? shaderNames[shaderNameIdx] : string.Empty,
                     MaterialSourceFileName = (matSfIdx >= 0 && matSfIdx < fileNames.Length) ? fileNames[matSfIdx] : string.Empty,
@@ -1774,6 +1775,10 @@ namespace AssetStudio.Indexing
                     int mixedLightingMode = br.ReadInt32();
                     int occlusionMaskChannel = br.ReadInt32();
                     bool isBaked = br.ReadBoolean();
+                    int lightUnit = br.ReadInt32();
+                    float luxAtDistance = br.ReadSingle();
+                    bool enableSpotReflector = br.ReadBoolean();
+                    bool interactsWithSky = br.ReadBoolean();
                     string lightSourceFile = (lightSfIdx >= 0 && lightSfIdx < fileNames.Length) ? fileNames[lightSfIdx] : string.Empty;
 
                     sceneLights.Add(new Scene3DLightInfo(
@@ -1804,7 +1809,14 @@ namespace AssetStudio.Indexing
                         BakingOutputLightmapType: bakingOutputLightmapType,
                         MixedLightingMode: mixedLightingMode,
                         OcclusionMaskChannel: occlusionMaskChannel,
-                        IsBaked: isBaked) { Groups = ReadGroups(br), Hdrp = br.ReadBoolean() ?
+                        IsBaked: isBaked)
+                    {
+                        LightUnit = lightUnit,
+                        LuxAtDistance = luxAtDistance,
+                        EnableSpotReflector = enableSpotReflector,
+                        InteractsWithSky = interactsWithSky,
+                        Groups = ReadGroups(br),
+                        Hdrp = br.ReadBoolean() ?
                             new Scene3DHdrpLight(
                                 Radius: br.ReadSingle(),
                                 FadeDistance: br.ReadSingle(),
@@ -1847,33 +1859,14 @@ namespace AssetStudio.Indexing
                 string activePipeline = br.ReadString();
                 string defaultRenderer = br.ReadString();
                 Scene3DHdrpFrameSettings? hdrp = br.ReadBoolean()
-                    ? new Scene3DHdrpFrameSettings(
-                        LightLayers: br.ReadBoolean(),
-                        Decals: br.ReadBoolean(),
-                        DecalBufferCount: br.ReadByte(),
-                        DecalSurfaceGradient: br.ReadBoolean(),
-                        HighPrecisionDecalNormal: br.ReadBoolean(),
-                        DecalLayers: br.ReadBoolean(),
-                        DecalDrawDistance: br.ReadSingle(),
-                        DirectionalShadowResolution0: br.ReadInt32(),
-                        DirectionalShadowResolution1: br.ReadInt32(),
-                        DirectionalShadowResolution2: br.ReadInt32(),
-                        DirectionalShadowResolution3: br.ReadInt32(),
-                        PunctualShadowResolution0: br.ReadInt32(),
-                        PunctualShadowResolution1: br.ReadInt32(),
-                        PunctualShadowResolution2: br.ReadInt32(),
-                        PunctualShadowResolution3: br.ReadInt32(),
-                        HdrpGeneration: br.ReadInt32(),
-                        SubsurfaceSampleBudget: ReadSubsurfaceSampleBudget(br),
-                        SupportedLitShaderMode: ReadSupportedLitShaderMode(br),
-                        Provenance: ReadProvenance(br)) : null;
-                if (hdrp is { DecalBufferCount: not (0 or 3 or 4) } or { Decals: true, DecalBufferCount: 0 })
-                    throw new InvalidDataException("Invalid HDRP decal buffer layout.");
+                    ? ReadHdrpFrameSettingsValue(br)
+                    : null;
                 var cameras = ReadCameras(br, fileNames, useIntStringIndices);
                 var groupSelectors = ReadGroupSelectors(br);
                 var cameraVolumes = ReadCameraVolumes(br);
                 var hdrpVolumes = ReadHdrpVolumes(br, fileNames, useIntStringIndices);
                 var hdrpDecalProjectors = ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins, useIntStringIndices);
+                var hdrpCustomPasses = ReadHdrpCustomPasses(br, fileNames, useIntStringIndices);
                 var urpSettings = ReadUrpSettings(br);
                 Scene3DHdrpDecalProjectorInfo[]? urpDecalProjectors = br.ReadBoolean()
                     ? ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins, useIntStringIndices)
@@ -1937,6 +1930,7 @@ namespace AssetStudio.Indexing
                     HdrpSettings = hdrp,
                     HdrpVolumes = hdrpVolumes,
                     HdrpDecalProjectors = hdrpDecalProjectors,
+                    HdrpCustomPasses = hdrpCustomPasses,
                     UrpSettings = urpSettings,
                     UrpDecalProjectors = urpDecalProjectors,
                     HeightFog = fog,
@@ -2383,6 +2377,10 @@ namespace AssetStudio.Indexing
                     bw.Write(lens.Shift.X);
                     bw.Write(lens.Shift.Y);
                     bw.Write(lens.GateFit);
+                    bw.Write(lens.Iso);
+                    bw.Write(lens.ShutterSpeed);
+                    bw.Write(lens.Aperture);
+                    bw.Write(lens.HasPhysicalExposure);
                 }
                 WriteGrading(bw, camera.Grading);
                 bw.Write(camera.Hdrp.HasValue);
@@ -2399,6 +2397,15 @@ namespace AssetStudio.Indexing
                     bw.Write((byte)hdCam.Provenance);
                     bw.Write(hdCam.CameraLitShaderMode);
                     bw.Write(hdCam.CustomRenderingSettings);
+                    bw.Write(hdCam.FrameSettingsOverride.HasValue);
+                    if (hdCam.FrameSettingsOverride is { } frameOverride)
+                    {
+                        WriteHdrpFrameSettingsValue(bw, frameOverride);
+                    }
+                    bw.Write(hdCam.StopNaNs);
+                    bw.Write(hdCam.AntialiasingMode);
+                    bw.Write(hdCam.Dithering);
+                    bw.Write(hdCam.ClearDepth);
                 }
                 bw.Write(camera.RendererIndex);
                 bw.Write((byte)camera.RenderingPath);
@@ -2449,8 +2456,19 @@ namespace AssetStudio.Indexing
                 float? size = br.ReadBoolean() ? br.ReadSingle() : null;
                 uint mask = br.ReadUInt32();
                 bool active = br.ReadBoolean(), main = br.ReadBoolean(), overlay = br.ReadBoolean();
-                var lens = br.ReadBoolean() ? new Scene3DPhysicalLens(br.ReadSingle(), new(br.ReadSingle(), br.ReadSingle()),
-                    new(br.ReadSingle(), br.ReadSingle()), br.ReadInt32()) : null;
+                var lens = br.ReadBoolean()
+                    ? new Scene3DPhysicalLens(
+                        br.ReadSingle(),
+                        new(br.ReadSingle(), br.ReadSingle()),
+                        new(br.ReadSingle(), br.ReadSingle()),
+                        br.ReadInt32())
+                    {
+                        Iso = br.ReadInt32(),
+                        ShutterSpeed = br.ReadSingle(),
+                        Aperture = br.ReadSingle(),
+                        HasPhysicalExposure = br.ReadBoolean()
+                    }
+                    : null;
                 var grading = ReadGrading(br);
                 Scene3DHdrpCameraData? hdCam = null;
                 if (br.ReadBoolean())
@@ -2462,17 +2480,36 @@ namespace AssetStudio.Indexing
                     uint volMask = br.ReadUInt32();
                     System.Numerics.Vector3? anchor = br.ReadBoolean() ? ReadVec3(br) : null;
                     uint probeMask = br.ReadUInt32();
+                    int sssBudget = ReadSubsurfaceSampleBudget(br);
+                    int supportedLitMode = ReadSupportedLitShaderMode(br);
+                    var provenance = ReadProvenance(br);
+                    int cameraLitMode = ReadSupportedLitShaderMode(br);
+                    bool customRenderingSettings = br.ReadBoolean();
+                    Scene3DHdrpFrameSettings? frameOverride = br.ReadBoolean()
+                        ? ReadHdrpFrameSettingsValue(br)
+                        : null;
+                    bool stopNaNs = br.ReadBoolean();
+                    int aaMode = br.ReadInt32();
+                    bool dithering = br.ReadBoolean();
+                    bool clearDepth = br.ReadBoolean();
                     hdCam = new Scene3DHdrpCameraData(
                         (Scene3DHdrpClearColorMode)clearByte,
                         bgHdr,
                         volMask,
                         anchor,
                         probeMask,
-                        ReadSubsurfaceSampleBudget(br),
-                        ReadSupportedLitShaderMode(br),
-                        ReadProvenance(br),
-                        ReadSupportedLitShaderMode(br),
-                        br.ReadBoolean());
+                        sssBudget,
+                        supportedLitMode,
+                        provenance,
+                        cameraLitMode,
+                        customRenderingSettings)
+                    {
+                        FrameSettingsOverride = frameOverride,
+                        StopNaNs = stopNaNs,
+                        AntialiasingMode = aaMode,
+                        Dithering = dithering,
+                        ClearDepth = clearDepth
+                    };
                 }
                 int rendererIndex = br.ReadInt32();
                 var renderingPath = ReadRequiredEnum<RenderPathKind>(br, "camera rendering path");
@@ -3131,6 +3168,11 @@ namespace AssetStudio.Indexing
                     bw.Write(dp.Ior);
                     bw.Write(dp.TransmissionMode);
                     bw.Write(dp.TexturingMode);
+                    bw.Write(dp.SmoothnessMultiplierA);
+                    bw.Write(dp.SmoothnessMultiplierB);
+                    bw.Write(dp.LobeMix);
+                    bw.Write(dp.DiffuseShadingPower);
+                    WriteVec3(bw, dp.BorderAttenuationColor);
                 }
             }
         }
@@ -3142,7 +3184,7 @@ namespace AssetStudio.Indexing
             uint defaultLayerMask = br.ReadUInt32();
             Scene3DHdrpVolume? defaultProfile = br.ReadBoolean() ? ReadHdrpVolume(br, fileNames, useIntStringIndices) : null;
             int count = br.ReadInt32();
-            if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 19)
+            if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 21)
                 throw new InvalidDataException("Invalid HDRP volume count.");
             var volumes = new Scene3DHdrpVolume[count];
             for (int i = 0; i < count; i++)
@@ -3150,7 +3192,7 @@ namespace AssetStudio.Indexing
                 volumes[i] = ReadHdrpVolume(br, fileNames, useIntStringIndices);
             }
             int dpCount = br.ReadInt32();
-            if (dpCount < 0 || dpCount > 256 || dpCount > (br.BaseStream.Length - br.BaseStream.Position) / 56)
+            if (dpCount < 0 || dpCount > (br.BaseStream.Length - br.BaseStream.Position) / 84)
                 throw new InvalidDataException("Invalid HDRP diffusion profile count.");
             Scene3DHdrpDiffusionProfile[]? diffProfiles = null;
             if (dpCount > 0)
@@ -3167,8 +3209,20 @@ namespace AssetStudio.Indexing
                     float ior = br.ReadSingle();
                     uint transMode = br.ReadUInt32();
                     uint texMode = br.ReadUInt32();
+                    float smoothnessMulA = br.ReadSingle();
+                    float smoothnessMulB = br.ReadSingle();
+                    float lobeMix = br.ReadSingle();
+                    float diffusePower = br.ReadSingle();
+                    var borderAttenuation = ReadVec3(br);
                     diffProfiles[i] = new Scene3DHdrpDiffusionProfile(
-                        hash, scatterDist, scatterMul, transTint, thicknessRemap, worldScale, ior, transMode, texMode);
+                        hash, scatterDist, scatterMul, transTint, thicknessRemap, worldScale, ior, transMode, texMode)
+                    {
+                        SmoothnessMultiplierA = smoothnessMulA,
+                        SmoothnessMultiplierB = smoothnessMulB,
+                        LobeMix = lobeMix,
+                        DiffuseShadingPower = diffusePower,
+                        BorderAttenuationColor = borderAttenuation
+                    };
                 }
             }
             return new Scene3DHdrpVolumeStack(defaultProfile, volumes, lensMode, defaultLayerMask, diffProfiles);
@@ -3188,21 +3242,27 @@ namespace AssetStudio.Indexing
                     WriteCollider(bw, volume.Colliders[i]);
             }
 
-            ushort flags = 0;
-            if (volume.VisualEnvironment != null) flags |= 1 << 0;
-            if (volume.HdriSky != null) flags |= 1 << 1;
-            if (volume.PhysicallyBasedSky != null) flags |= 1 << 2;
-            if (volume.GradientSky != null) flags |= 1 << 3;
-            if (volume.IndirectLighting != null) flags |= 1 << 4;
-            if (volume.Exposure != null) flags |= 1 << 5;
-            if (volume.Tonemapping != null) flags |= 1 << 6;
-            if (volume.ColorAdjustments != null) flags |= 1 << 7;
-            if (volume.ShadowSettings != null) flags |= 1 << 8;
-            if (volume.Fog != null) flags |= 1 << 9;
-            if (volume.Bloom != null) flags |= 1 << 10;
-            if (volume.Vignette != null) flags |= 1 << 11;
-            if (volume.AmbientOcclusion != null) flags |= 1 << 12;
-            if (volume.ContactShadows != null) flags |= 1 << 13;
+            uint flags = 0;
+            if (volume.VisualEnvironment != null) flags |= 1u << 0;
+            if (volume.HdriSky != null) flags |= 1u << 1;
+            if (volume.PhysicallyBasedSky != null) flags |= 1u << 2;
+            if (volume.GradientSky != null) flags |= 1u << 3;
+            if (volume.IndirectLighting != null) flags |= 1u << 4;
+            if (volume.Exposure != null) flags |= 1u << 5;
+            if (volume.Tonemapping != null) flags |= 1u << 6;
+            if (volume.ColorAdjustments != null) flags |= 1u << 7;
+            if (volume.ShadowSettings != null) flags |= 1u << 8;
+            if (volume.Fog != null) flags |= 1u << 9;
+            if (volume.Bloom != null) flags |= 1u << 10;
+            if (volume.Vignette != null) flags |= 1u << 11;
+            if (volume.AmbientOcclusion != null) flags |= 1u << 12;
+            if (volume.ContactShadows != null) flags |= 1u << 13;
+            if (volume.WhiteBalance != null) flags |= 1u << 14;
+            if (volume.LiftGammaGain != null) flags |= 1u << 15;
+            if (volume.ShadowsMidtonesHighlights != null) flags |= 1u << 16;
+            if (volume.ScreenSpaceReflection != null) flags |= 1u << 17;
+            if (volume.MicroShadows != null) flags |= 1u << 18;
+            if (volume.GlobalIllumination != null) flags |= 1u << 19;
             bw.Write(flags);
 
             if (volume.VisualEnvironment is { } ve)
@@ -3268,6 +3328,9 @@ namespace AssetStudio.Indexing
                 WriteNullableVec2(bw, exp.ProceduralCenter);
                 WriteNullableVec2(bw, exp.ProceduralRadii);
                 WriteNullableFloat(bw, exp.ProceduralSoftness);
+                WriteExposureCurve(bw, exp.CurveMap);
+                WriteExposureCurve(bw, exp.LimitMinCurveMap);
+                WriteExposureCurve(bw, exp.LimitMaxCurveMap);
             }
             if (volume.Tonemapping is { } tm)
             {
@@ -3352,6 +3415,50 @@ namespace AssetStudio.Indexing
                 WriteNullableFloat(bw, cs.ThicknessScale);
                 WriteNullableInt(bw, cs.SampleCount);
             }
+            if (volume.WhiteBalance is { } wb)
+            {
+                WriteNullableFloat(bw, wb.Temperature);
+                WriteNullableFloat(bw, wb.Tint);
+            }
+            if (volume.LiftGammaGain is { } lgg)
+            {
+                WriteNullableVec4(bw, lgg.Lift);
+                WriteNullableVec4(bw, lgg.Gamma);
+                WriteNullableVec4(bw, lgg.Gain);
+            }
+            if (volume.ShadowsMidtonesHighlights is { } smh)
+            {
+                WriteNullableVec4(bw, smh.Shadows);
+                WriteNullableVec4(bw, smh.Midtones);
+                WriteNullableVec4(bw, smh.Highlights);
+                WriteNullableFloat(bw, smh.ShadowsStart);
+                WriteNullableFloat(bw, smh.ShadowsEnd);
+                WriteNullableFloat(bw, smh.HighlightsStart);
+                WriteNullableFloat(bw, smh.HighlightsEnd);
+            }
+            if (volume.ScreenSpaceReflection is { } ssr)
+            {
+                WriteNullableBool(bw, ssr.Enabled);
+                WriteNullableInt(bw, ssr.Algorithm);
+                WriteNullableFloat(bw, ssr.MinSmoothness);
+                WriteNullableFloat(bw, ssr.SmoothnessFadeStart);
+                WriteNullableInt(bw, ssr.MaxRaySteps);
+                WriteNullableFloat(bw, ssr.ScreenFadeDistance);
+                WriteNullableFloat(bw, ssr.ObjectThickness);
+            }
+            if (volume.MicroShadows is { } ms)
+            {
+                WriteNullableBool(bw, ms.Enable);
+                WriteNullableFloat(bw, ms.Opacity);
+            }
+            if (volume.GlobalIllumination is { } gi)
+            {
+                WriteNullableBool(bw, gi.Enable);
+                WriteNullableInt(bw, gi.RaySteps);
+                WriteNullableFloat(bw, gi.MaxRayDistance);
+                WriteNullableFloat(bw, gi.DepthBufferThickness);
+                WriteNullableBool(bw, gi.FullResolution);
+            }
         }
 
         private static Scene3DHdrpVolume ReadHdrpVolume(BinaryReader br, string[] fileNames, bool useIntStringIndices)
@@ -3370,7 +3477,7 @@ namespace AssetStudio.Indexing
             for (int i = 0; i < colliderCount; i++)
                 colliders![i] = ReadCollider(br);
 
-            ushort flags = br.ReadUInt16();
+            uint flags = br.ReadUInt32();
             Scene3DHdrpVisualEnvironmentOverride? ve = null;
             Scene3DHdrpHdriSkyOverride? hdri = null;
             Scene3DHdrpPhysicallyBasedSkyOverride? pbs = null;
@@ -3385,6 +3492,12 @@ namespace AssetStudio.Indexing
             Scene3DHdrpVignetteOverride? vignette = null;
             Scene3DHdrpAoOverride? ao = null;
             Scene3DHdrpContactShadowsOverride? cs = null;
+            Scene3DUrpWhiteBalanceOverride? wb = null;
+            Scene3DUrpLiftGammaGainOverride? lgg = null;
+            Scene3DUrpShadowsMidtonesHighlightsOverride? smh = null;
+            Scene3DHdrpSsrOverride? ssr = null;
+            Scene3DHdrpMicroShadowsOverride? ms = null;
+            Scene3DHdrpGlobalIlluminationOverride? gi = null;
 
             if ((flags & (1 << 0)) != 0)
             {
@@ -3455,7 +3568,12 @@ namespace AssetStudio.Indexing
                     ReadNullableInt(br),
                     ReadNullableVec2(br),
                     ReadNullableVec2(br),
-                    ReadNullableFloat(br));
+                    ReadNullableFloat(br))
+                {
+                    CurveMap = ReadExposureCurve(br),
+                    LimitMinCurveMap = ReadExposureCurve(br),
+                    LimitMaxCurveMap = ReadExposureCurve(br)
+                };
             }
             if ((flags & (1 << 6)) != 0)
             {
@@ -3548,8 +3666,220 @@ namespace AssetStudio.Indexing
                     ReadNullableFloat(br),
                     ReadNullableInt(br));
             }
+            if ((flags & (1u << 14)) != 0)
+            {
+                wb = new Scene3DUrpWhiteBalanceOverride(
+                    Temperature: ReadNullableFloat(br),
+                    Tint: ReadNullableFloat(br));
+            }
+            if ((flags & (1u << 15)) != 0)
+            {
+                lgg = new Scene3DUrpLiftGammaGainOverride(
+                    Lift: ReadNullableVec4(br),
+                    Gamma: ReadNullableVec4(br),
+                    Gain: ReadNullableVec4(br));
+            }
+            if ((flags & (1u << 16)) != 0)
+            {
+                smh = new Scene3DUrpShadowsMidtonesHighlightsOverride(
+                    Shadows: ReadNullableVec4(br),
+                    Midtones: ReadNullableVec4(br),
+                    Highlights: ReadNullableVec4(br),
+                    ShadowsStart: ReadNullableFloat(br),
+                    ShadowsEnd: ReadNullableFloat(br),
+                    HighlightsStart: ReadNullableFloat(br),
+                    HighlightsEnd: ReadNullableFloat(br));
+            }
+            if ((flags & (1u << 17)) != 0)
+            {
+                ssr = new Scene3DHdrpSsrOverride(
+                    Enabled: ReadNullableBool(br),
+                    Algorithm: ReadNullableInt(br),
+                    MinSmoothness: ReadNullableFloat(br),
+                    SmoothnessFadeStart: ReadNullableFloat(br),
+                    MaxRaySteps: ReadNullableInt(br),
+                    ScreenFadeDistance: ReadNullableFloat(br),
+                    ObjectThickness: ReadNullableFloat(br));
+            }
+            if ((flags & (1u << 18)) != 0)
+            {
+                ms = new Scene3DHdrpMicroShadowsOverride(
+                    Enable: ReadNullableBool(br),
+                    Opacity: ReadNullableFloat(br));
+            }
+            if ((flags & (1u << 19)) != 0)
+            {
+                gi = new Scene3DHdrpGlobalIlluminationOverride(
+                    Enable: ReadNullableBool(br),
+                    RaySteps: ReadNullableInt(br),
+                    MaxRayDistance: ReadNullableFloat(br),
+                    DepthBufferThickness: ReadNullableFloat(br),
+                    FullResolution: ReadNullableBool(br));
+            }
 
-            return new Scene3DHdrpVolume(isGlobal, priority, weight, blendDistance, layer, colliders, ve, hdri, pbs, grad, ind, exp, tm, ca, sh, fog, bloom, vignette, ao, cs);
+            return new Scene3DHdrpVolume(isGlobal, priority, weight, blendDistance, layer, colliders, ve, hdri, pbs, grad, ind, exp, tm, ca, sh, fog, bloom, vignette, ao, cs)
+            {
+                WhiteBalance = wb,
+                LiftGammaGain = lgg,
+                ShadowsMidtonesHighlights = smh,
+                ScreenSpaceReflection = ssr,
+                MicroShadows = ms,
+                GlobalIllumination = gi
+            };
+        }
+
+        private static void WriteHdrpFrameSettingsValue(BinaryWriter bw, in Scene3DHdrpFrameSettings hdrp)
+        {
+            bw.Write(hdrp.LightLayers);
+            bw.Write(hdrp.Decals);
+            bw.Write((byte)hdrp.DecalBufferCount);
+            bw.Write(hdrp.DecalSurfaceGradient);
+            bw.Write(hdrp.HighPrecisionDecalNormal);
+            bw.Write(hdrp.DecalLayers);
+            bw.Write(hdrp.DecalDrawDistance);
+            bw.Write(hdrp.DirectionalShadowResolution0);
+            bw.Write(hdrp.DirectionalShadowResolution1);
+            bw.Write(hdrp.DirectionalShadowResolution2);
+            bw.Write(hdrp.DirectionalShadowResolution3);
+            bw.Write(hdrp.PunctualShadowResolution0);
+            bw.Write(hdrp.PunctualShadowResolution1);
+            bw.Write(hdrp.PunctualShadowResolution2);
+            bw.Write(hdrp.PunctualShadowResolution3);
+            bw.Write(hdrp.HdrpGeneration);
+            bw.Write(hdrp.SubsurfaceSampleBudget);
+            bw.Write(hdrp.SupportedLitShaderMode);
+            bw.Write((byte)hdrp.Provenance);
+        }
+
+        private static Scene3DHdrpFrameSettings ReadHdrpFrameSettingsValue(BinaryReader br)
+        {
+            var hdrp = new Scene3DHdrpFrameSettings(
+                LightLayers: br.ReadBoolean(),
+                Decals: br.ReadBoolean(),
+                DecalBufferCount: br.ReadByte(),
+                DecalSurfaceGradient: br.ReadBoolean(),
+                HighPrecisionDecalNormal: br.ReadBoolean(),
+                DecalLayers: br.ReadBoolean(),
+                DecalDrawDistance: br.ReadSingle(),
+                DirectionalShadowResolution0: br.ReadInt32(),
+                DirectionalShadowResolution1: br.ReadInt32(),
+                DirectionalShadowResolution2: br.ReadInt32(),
+                DirectionalShadowResolution3: br.ReadInt32(),
+                PunctualShadowResolution0: br.ReadInt32(),
+                PunctualShadowResolution1: br.ReadInt32(),
+                PunctualShadowResolution2: br.ReadInt32(),
+                PunctualShadowResolution3: br.ReadInt32(),
+                HdrpGeneration: br.ReadInt32(),
+                SubsurfaceSampleBudget: ReadSubsurfaceSampleBudget(br),
+                SupportedLitShaderMode: ReadSupportedLitShaderMode(br),
+                Provenance: ReadProvenance(br));
+            if (hdrp is { DecalBufferCount: not (0 or 3 or 4) } or { Decals: true, DecalBufferCount: 0 })
+                throw new InvalidDataException("Invalid HDRP decal buffer layout.");
+            return hdrp;
+        }
+
+        private static void WriteExposureCurve(BinaryWriter bw, IReadOnlyList<Scene3DHdrpExposureCurvePoint>? curve)
+        {
+            bw.Write(curve != null);
+            if (curve == null) return;
+            bw.Write(curve.Count);
+            for (int i = 0; i < curve.Count; i++)
+            {
+                bw.Write(curve[i].Time);
+                bw.Write(curve[i].Value);
+            }
+        }
+
+        private static Scene3DHdrpExposureCurvePoint[]? ReadExposureCurve(BinaryReader br)
+        {
+            if (!br.ReadBoolean()) return null;
+            int count = br.ReadInt32();
+            if (count < 0 || (long)count * 8 > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid HDRP exposure curve count.");
+            if (count == 0) return Array.Empty<Scene3DHdrpExposureCurvePoint>();
+            var points = new Scene3DHdrpExposureCurvePoint[count];
+            for (int i = 0; i < count; i++)
+            {
+                points[i] = new Scene3DHdrpExposureCurvePoint(br.ReadSingle(), br.ReadSingle());
+            }
+            return points;
+        }
+
+        private static void WriteHdrpCustomPasses(
+            BinaryWriter bw,
+            IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? passes,
+            Func<string?, int> internFileName)
+        {
+            bw.Write(passes != null);
+            if (passes == null) return;
+            bw.Write(passes.Count);
+            for (int i = 0; i < passes.Count; i++)
+            {
+                var p = passes[i];
+                bw.Write(p.Name ?? string.Empty);
+                bw.Write(p.ClassName ?? string.Empty);
+                bw.Write(p.AssemblyName ?? string.Empty);
+                bw.Write(p.InjectionPoint);
+                bw.Write(p.OrderIndex);
+                bw.Write(p.IsActive);
+                bw.Write((byte)p.SupportKind);
+                bw.Write(p.Detail ?? string.Empty);
+                WriteAssetRef(bw, p.FullScreenMaterial, internFileName);
+                bw.Write(p.FullScreenPassIndex);
+                WriteNullableString(bw, p.MaterialPassName);
+                bw.Write(p.LayerMask);
+                bw.Write(p.ClearFlags);
+                bw.Write(p.FadeRadius);
+            }
+        }
+
+        private static Scene3DHdrpCustomPassDescriptor[]? ReadHdrpCustomPasses(
+            BinaryReader br,
+            string[] fileNames,
+            bool useIntStringIndices)
+        {
+            if (!br.ReadBoolean()) return null;
+            int count = br.ReadInt32();
+            if (count == 0) return Array.Empty<Scene3DHdrpCustomPassDescriptor>();
+            if (count < 0 || (long)count * 36 > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid HDRP custom pass count.");
+
+            var result = new Scene3DHdrpCustomPassDescriptor[count];
+            for (int i = 0; i < count; i++)
+            {
+                string name = br.ReadString();
+                string className = br.ReadString();
+                string assemblyName = br.ReadString();
+                int injectionPoint = br.ReadInt32();
+                int orderIndex = br.ReadInt32();
+                bool isActive = br.ReadBoolean();
+                var supportKind = ReadRequiredEnum<Scene3DRendererFeatureSupportKind>(br, "HDRP custom pass support kind");
+                string detail = br.ReadString();
+                var fullScreenMaterial = ReadAssetRef(br, fileNames, useIntStringIndices);
+                int fullScreenPassIndex = br.ReadInt32();
+                string? materialPassName = ReadNullableString(br);
+                uint layerMask = br.ReadUInt32();
+                int clearFlags = br.ReadInt32();
+                float fadeRadius = br.ReadSingle();
+                result[i] = new Scene3DHdrpCustomPassDescriptor(
+                    Name: name,
+                    ClassName: className,
+                    AssemblyName: assemblyName,
+                    InjectionPoint: injectionPoint,
+                    OrderIndex: orderIndex,
+                    IsActive: isActive,
+                    SupportKind: supportKind,
+                    Detail: detail,
+                    FullScreenMaterial: fullScreenMaterial,
+                    FullScreenPassIndex: fullScreenPassIndex,
+                    LayerMask: layerMask,
+                    ClearFlags: clearFlags,
+                    FadeRadius: fadeRadius)
+                {
+                    MaterialPassName = materialPassName
+                };
+            }
+            return result;
         }
 
         private static void WriteHdrpDecalProjectors(
@@ -3751,7 +4081,9 @@ namespace AssetStudio.Indexing
             writer.Write(material != null);
             if (material == null) return;
             writer.Write((byte)material.Feature);
+            writer.Write((byte)material.SpecializedKind);
             writer.Write(material.CoatMask);
+            WriteVec4(writer, material.CoatMaskScaleOffset);
             writer.Write(material.Anisotropy);
             writer.Write(material.IridescenceMask);
             writer.Write(material.IridescenceThickness);
@@ -3760,6 +4092,19 @@ namespace AssetStudio.Indexing
             writer.Write(material.TransmissionMask);
             writer.Write(material.Thickness);
             WriteVec4(writer, material.ThicknessRemap);
+            WriteVec4(writer, material.MetallicSmoothnessRemap);
+            writer.Write(material.AoRemapMin);
+            writer.Write(material.AoRemapMax);
+            writer.Write(material.DetailAlbedoScale);
+            writer.Write(material.DetailNormalScale);
+            writer.Write(material.DetailSmoothnessScale);
+            WriteVec4(writer, material.SpecularColor);
+            writer.Write(material.EmissiveExposureWeight);
+            writer.Write(material.UseEmissiveIntensity);
+            writer.Write(material.EmissiveIntensity);
+            writer.Write(material.SpecializedFlags);
+            WriteVec4(writer, material.SpecializedParams0);
+            WriteVec4(writer, material.SpecializedParams1);
             WriteVec4(writer, material.LayerMaskScaleOffset);
             writer.Write((byte)material.VertexColorMode);
             writer.Write((byte)material.Layers.Length);
@@ -3805,7 +4150,9 @@ namespace AssetStudio.Indexing
             var material = new HdrpLitMaterial
             {
                 Feature = (HdrpLitFeature)reader.ReadByte(),
+                SpecializedKind = (HdrpSpecializedSurfaceKind)reader.ReadByte(),
                 CoatMask = reader.ReadSingle(),
+                CoatMaskScaleOffset = ReadVec4(reader),
                 Anisotropy = reader.ReadSingle(),
                 IridescenceMask = reader.ReadSingle(),
                 IridescenceThickness = reader.ReadSingle(),
@@ -3814,11 +4161,24 @@ namespace AssetStudio.Indexing
                 TransmissionMask = reader.ReadSingle(),
                 Thickness = reader.ReadSingle(),
                 ThicknessRemap = ReadVec4(reader),
+                MetallicSmoothnessRemap = ReadVec4(reader),
+                AoRemapMin = reader.ReadSingle(),
+                AoRemapMax = reader.ReadSingle(),
+                DetailAlbedoScale = reader.ReadSingle(),
+                DetailNormalScale = reader.ReadSingle(),
+                DetailSmoothnessScale = reader.ReadSingle(),
+                SpecularColor = ReadVec4(reader),
+                EmissiveExposureWeight = reader.ReadSingle(),
+                UseEmissiveIntensity = reader.ReadBoolean(),
+                EmissiveIntensity = reader.ReadSingle(),
+                SpecializedFlags = reader.ReadUInt32(),
+                SpecializedParams0 = ReadVec4(reader),
+                SpecializedParams1 = ReadVec4(reader),
                 LayerMaskScaleOffset = ReadVec4(reader),
                 VertexColorMode = reader.ReadByte()
             };
             int count = reader.ReadByte();
-            if (!Enum.IsDefined(material.Feature) || count > 4 || count == 1 || (count != 0) != (material.Feature == HdrpLitFeature.Layered))
+            if (!Enum.IsDefined(material.Feature) || !Enum.IsDefined(material.SpecializedKind) || count > 4 || count == 1 || (count != 0) != (material.Feature == HdrpLitFeature.Layered))
                 throw new InvalidDataException("Invalid HDRP material or layer count.");
             var layers = new HdrpLitLayer[count];
             if (count > 0)

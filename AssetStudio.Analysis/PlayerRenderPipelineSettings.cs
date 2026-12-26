@@ -25,10 +25,14 @@ internal static class PlayerRenderPipelineSettings
     internal const string UniversalCameraDataScriptHash = "7F127FED55657DC181275154E610AC08";
     internal const string LwrpPipelineAssetTypeHash = "1B78A74E82D9BB702AAF61FEDD85544E";
     internal const string LwrpCameraDataTypeHash = "0D094F570B6FE056A725FFFE926BDD3C";
+    internal const string Hdrp8PipelineHash = "151730E5936BA73E158096308F47B232";
+    internal const string Hdrp10PipelineHash = "1EA064293DB102474898D653FB8A2933";
     internal const string Hdrp12PipelineHash = "C79ACEF3BF6214F505489EC57E3B64CA";
     internal const string Hdrp13PipelineHash = "0ABB9CB736C08B77CA97FA55C3407CE0";
     internal const string Hdrp14PipelineHash = "E04B3D7EFB7B6B41B6C1FF110D89E84C";
     internal const string Hdrp17PipelineHash = "E98D183460D7C861AD1006792A079F16";
+    internal const string Hdrp17Point3PipelineHash = "382FA3B7EA833DC0D91DA310E16AB7D5";
+    internal const string Hdrp17Point5PipelineHash = "7609AB7EA20BD1779ED3683351E665A2";
 
     private const string Quality2018_2Hash = "8AC989E507458DE47A751D7E49CF8288";
     private const string Quality2018_4Hash = "D8933C976EEF2701287D157AD04D9AB3";
@@ -2556,7 +2560,9 @@ internal static class PlayerRenderPipelineSettings
     {
         summary = default;
         string oldHash = Convert.ToHexString(asset.serializedType?.m_OldTypeHash ?? []);
-        bool isKnownHdrpHash = oldHash is Hdrp12PipelineHash or Hdrp13PipelineHash or Hdrp14PipelineHash or Hdrp17PipelineHash;
+        bool isKnownHdrpHash = oldHash is Hdrp8PipelineHash or Hdrp10PipelineHash
+            or Hdrp12PipelineHash or Hdrp13PipelineHash or Hdrp14PipelineHash
+            or Hdrp17PipelineHash or Hdrp17Point3PipelineHash or Hdrp17Point5PipelineHash;
         bool isHdrpScript = script is
         {
             m_Namespace: "UnityEngine.Rendering.HighDefinition" or "UnityEngine.Experimental.Rendering.HDPipeline",
@@ -2634,11 +2640,51 @@ internal static class PlayerRenderPipelineSettings
             return false;
         }
 
+        if (oldHash == Hdrp17Point5PipelineHash)
+        {
+            if (TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: true, is17Point5: true, out int mode, out var vp))
+            {
+                summary = new StrippedHdrpAssetSummary(mode, "17.5", vp, SettingProvenance.SerializedProven);
+                return true;
+            }
+            return false;
+        }
+
+        if (oldHash == Hdrp17Point3PipelineHash)
+        {
+            if (TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: true, is17Point5: false, out int mode, out var vp))
+            {
+                summary = new StrippedHdrpAssetSummary(mode, "17.3", vp, SettingProvenance.SerializedProven);
+                return true;
+            }
+            return false;
+        }
+
         if (oldHash == Hdrp17PipelineHash)
         {
             if (TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: false, is17Point5: false, out int mode, out var vp))
             {
                 summary = new StrippedHdrpAssetSummary(mode, "17", vp, SettingProvenance.SerializedProven);
+                return true;
+            }
+            return false;
+        }
+
+        if (oldHash == Hdrp10PipelineHash)
+        {
+            if (TryReadHdrp10LitMode(reader, file, bodyStart, end, out int mode, out var vp))
+            {
+                summary = new StrippedHdrpAssetSummary(mode, "10", vp, SettingProvenance.SerializedProven);
+                return true;
+            }
+            return false;
+        }
+
+        if (oldHash == Hdrp8PipelineHash)
+        {
+            if (TryReadHdrp8LitMode(reader, file, bodyStart, end, out int mode, out var vp))
+            {
+                summary = new StrippedHdrpAssetSummary(mode, "8", vp, SettingProvenance.SerializedProven);
                 return true;
             }
             return false;
@@ -2654,18 +2700,26 @@ internal static class PlayerRenderPipelineSettings
             {
                 if (is17_5 && TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: true, is17Point5: true, out int mode175, out var vp175))
                 {
-                    summary = new StrippedHdrpAssetSummary(mode175, "17", vp175, SettingProvenance.SerializedProven);
+                    summary = new StrippedHdrpAssetSummary(mode175, "17.5", vp175, SettingProvenance.SerializedProven);
                     return true;
                 }
                 if (TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: true, is17Point5: false, out int mode173, out var vp173))
                 {
-                    summary = new StrippedHdrpAssetSummary(mode173, "17", vp173, SettingProvenance.SerializedProven);
+                    summary = new StrippedHdrpAssetSummary(mode173, "17.3", vp173, SettingProvenance.SerializedProven);
                     return true;
                 }
             }
             if (TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: false, is17Point5: false, out int mode17, out var vp17))
             {
-                summary = new StrippedHdrpAssetSummary(mode17, "17", vp17, SettingProvenance.SerializedProven);
+                string gen17 = minor switch
+                {
+                    >= 5 => "17.5",
+                    >= 3 => "17.3",
+                    2 => "17.2",
+                    1 => "17.1",
+                    _ => "17"
+                };
+                summary = new StrippedHdrpAssetSummary(mode17, gen17, vp17, SettingProvenance.SerializedProven);
                 return true;
             }
         }
@@ -2881,12 +2935,20 @@ internal static class PlayerRenderPipelineSettings
 
     private static string DetectHdrpGeneration(string oldHash, int[] version) => oldHash switch
     {
+        Hdrp17Point5PipelineHash => "17.5",
+        Hdrp17Point3PipelineHash => "17.3",
         Hdrp17PipelineHash => "17",
         Hdrp14PipelineHash => "14",
         Hdrp13PipelineHash => "13",
         Hdrp12PipelineHash => "12",
+        Hdrp10PipelineHash => "10",
+        Hdrp8PipelineHash => "8",
         _ => version switch
         {
+            [>= 6000, >= 5, ..] => "17.5",
+            [>= 6000, >= 3, ..] => "17.3",
+            [>= 6000, 2, ..] => "17.2",
+            [>= 6000, 1, ..] => "17.1",
             [>= 6000, ..] => "17",
             [2022, >= 2, ..] => "14",
             [2022, ..] => "13",

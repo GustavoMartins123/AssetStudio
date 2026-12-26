@@ -137,7 +137,9 @@ internal readonly record struct LegacyHdrpRenderPipelineSettings(
         PunctualShadowResolution1: PunctualShadowRes1,
         PunctualShadowResolution2: PunctualShadowRes2,
         PunctualShadowResolution3: PunctualShadowRes3,
-        HdrpGeneration: Generation);
+        HdrpGeneration: Generation,
+        SupportedLitShaderMode: SupportedLitShaderMode is >= 0 and <= 2 ? SupportedLitShaderMode : 2,
+        Provenance: SupportedLitShaderMode is >= 0 and <= 2 ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
 }
 
 internal readonly record struct LegacyHdrpFrameSettingsData(

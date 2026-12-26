@@ -7,7 +7,13 @@ using Vec4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Models;
 
-public sealed record Scene3DPhysicalLens(float FocalLength, Vec2 SensorSize, Vec2 Shift, int GateFit);
+public sealed record Scene3DPhysicalLens(float FocalLength, Vec2 SensorSize, Vec2 Shift, int GateFit)
+{
+    public int Iso { get; init; } = 200;
+    public float ShutterSpeed { get; init; } = 0.005f;
+    public float Aperture { get; init; } = 16f;
+    public bool HasPhysicalExposure { get; init; }
+}
 
 public readonly record struct Scene3DCameraGrading(uint LayerMask, Vec3? TriggerUnity);
 

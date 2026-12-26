@@ -12,6 +12,15 @@ namespace AssetStudio
         public int m_GateFitMode = 2;
         public Vector2 m_SensorSize = new Vector2(36f, 24f);
         public Vector2 m_LensShift;
+        public int m_Iso { get; set; } = 200;
+        public float m_ShutterSpeed { get; set; } = 0.005f;
+        public float m_Aperture { get; set; } = 16f;
+        public float m_FocusDistance { get; set; } = 10f;
+        public int m_BladeCount { get; set; } = 5;
+        public Vector2 m_Curvature { get; set; } = new Vector2(2f, 11f);
+        public float m_BarrelClipping { get; set; } = 0.25f;
+        public float m_Anamorphism { get; set; }
+        public bool HasSerializedPhysicalExposure { get; private set; }
         public float m_FocalLength = 50f;
         public Vector4 m_NormalizedViewPortRect = new Vector4(0f, 0f, 1f, 1f);
         public float m_NearClipPlane = 0.3f;
@@ -90,17 +99,18 @@ namespace AssetStudio
                 if (is2022_2OrUp)
                 {
                     EnsureRemainingBytes(reader, 56);
-                    _ = reader.ReadInt32();   // m_Iso
-                    _ = reader.ReadSingle();  // m_ShutterSpeed
-                    _ = reader.ReadSingle();  // m_Aperture
-                    _ = reader.ReadSingle();  // m_FocusDistance
+                    m_Iso = reader.ReadInt32();
+                    m_ShutterSpeed = reader.ReadSingle();
+                    m_Aperture = reader.ReadSingle();
+                    m_FocusDistance = reader.ReadSingle();
                     m_FocalLength = reader.ReadSingle();
-                    _ = reader.ReadInt32();   // m_BladeCount
-                    _ = reader.ReadVector2(); // m_Curvature
-                    _ = reader.ReadSingle();  // m_BarrelClipping
-                    _ = reader.ReadSingle();  // m_Anamorphism
+                    m_BladeCount = reader.ReadInt32();
+                    m_Curvature = reader.ReadVector2();
+                    m_BarrelClipping = reader.ReadSingle();
+                    m_Anamorphism = reader.ReadSingle();
                     m_SensorSize = reader.ReadVector2();
                     m_LensShift = reader.ReadVector2();
+                    HasSerializedPhysicalExposure = true;
                 }
                 else if (is2018_2OrUp)
                 {
@@ -194,9 +204,54 @@ namespace AssetStudio
                     m_LensShift = lensShift;
                 }
 
+                bool hasIso = TryReadInt(dict, "m_Iso", out var iso);
+                if (hasIso)
+                {
+                    m_Iso = iso;
+                }
+
+                bool hasShutterSpeed = TryReadFloat(dict, "m_ShutterSpeed", out var shutterSpeed);
+                if (hasShutterSpeed)
+                {
+                    m_ShutterSpeed = shutterSpeed;
+                }
+
+                bool hasAperture = TryReadFloat(dict, "m_Aperture", out var aperture);
+                if (hasAperture)
+                {
+                    m_Aperture = aperture;
+                }
+
+                HasSerializedPhysicalExposure = hasIso || hasShutterSpeed || hasAperture;
+
+                if (TryReadFloat(dict, "m_FocusDistance", out var focusDistance))
+                {
+                    m_FocusDistance = focusDistance;
+                }
+
                 if (TryReadFloat(dict, "m_FocalLength", out var focalLength))
                 {
                     m_FocalLength = focalLength;
+                }
+
+                if (TryReadInt(dict, "m_BladeCount", out var bladeCount))
+                {
+                    m_BladeCount = bladeCount;
+                }
+
+                if (TryReadVector2(dict, "m_Curvature", out var curvature))
+                {
+                    m_Curvature = curvature;
+                }
+
+                if (TryReadFloat(dict, "m_BarrelClipping", out var barrelClipping))
+                {
+                    m_BarrelClipping = barrelClipping;
+                }
+
+                if (TryReadFloat(dict, "m_Anamorphism", out var anamorphism))
+                {
+                    m_Anamorphism = anamorphism;
                 }
 
                 if (TryReadRect(dict, "m_NormalizedViewPortRect", out var viewport))

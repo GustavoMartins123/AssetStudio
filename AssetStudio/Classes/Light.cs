@@ -82,6 +82,10 @@ namespace AssetStudio
         public float m_ShadowRadius;
         public float m_ShadowAngle;
         public float m_ShapeRadius;
+        public int m_LightUnit { get; set; } = -1;
+        public bool HasSerializedLightUnit { get; private set; }
+        public float m_LuxAtDistance { get; set; } = 1f;
+        public bool m_EnableSpotReflector { get; set; }
         public bool IsTruncated { get; private set; }
 
         public bool Enabled => m_Enabled != 0;
@@ -286,9 +290,10 @@ namespace AssetStudio
                 if (is6000_0OrUp)
                 {
                     EnsureRemainingBytes(reader, 12);
-                    _ = reader.ReadInt32(); // m_LightUnit
-                    _ = reader.ReadSingle(); // m_LuxAtDistance
-                    _ = reader.ReadBoolean(); // m_EnableSpotReflector
+                    m_LightUnit = reader.ReadInt32();
+                    HasSerializedLightUnit = true;
+                    m_LuxAtDistance = reader.ReadSingle();
+                    m_EnableSpotReflector = reader.ReadBoolean();
                     reader.AlignStream();
                 }
             }
@@ -474,6 +479,22 @@ namespace AssetStudio
                 if (TryReadFloat(dict, "m_ShadowAngle", out var shadowAngle))
                 {
                     m_ShadowAngle = shadowAngle;
+                }
+
+                if (TryReadInt(dict, "m_LightUnit", out var lightUnit))
+                {
+                    m_LightUnit = lightUnit;
+                    HasSerializedLightUnit = true;
+                }
+
+                if (TryReadFloat(dict, "m_LuxAtDistance", out var luxAtDistance))
+                {
+                    m_LuxAtDistance = luxAtDistance;
+                }
+
+                if (TypeTreeHelper.TryExtractBoolean(dict, "m_EnableSpotReflector", out var enableSpotReflector))
+                {
+                    m_EnableSpotReflector = enableSpotReflector;
                 }
 
                 return true;

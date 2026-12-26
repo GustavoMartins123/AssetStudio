@@ -1344,7 +1344,7 @@ public static class Scene3DSceneBuilder
         var primary = activeDirectionals[0];
         var keyDir = ResolveSurfaceToLightDirection(primary.EffectiveDirectionRH, StudioKeyLightDirection);
         var primaryColor = ClampColor(primary.EffectiveColorRgb);
-        float keyIntensity = Math.Clamp(primary.Intensity, 0.2f, 2.5f);
+        float keyIntensity = hdrp ? MathF.Max(0f, primary.Intensity) : Math.Clamp(primary.Intensity, 0.2f, 2.5f);
         var keyColor = primaryColor * keyIntensity;
 
         System.Numerics.Vector3 fillDir;
@@ -1353,7 +1353,7 @@ public static class Scene3DSceneBuilder
         {
             var secondary = activeDirectionals[1];
             fillDir = ResolveSurfaceToLightDirection(secondary.EffectiveDirectionRH, ComputeOppositeFillDirection(keyDir));
-            float fillIntensity = Math.Clamp(secondary.Intensity * 0.5f, 0.15f, 1.0f);
+            float fillIntensity = hdrp ? MathF.Max(0f, secondary.Intensity * 0.5f) : Math.Clamp(secondary.Intensity * 0.5f, 0.15f, 1.0f);
             fillColor = ClampColor(secondary.EffectiveColorRgb) * fillIntensity;
         }
         else
@@ -1532,7 +1532,14 @@ public static class Scene3DSceneBuilder
             BakingOutputLightmapType: light.m_BakingOutput?.m_LightmapBakeType ?? LightBakingOutput.Realtime,
             MixedLightingMode: light.m_BakingOutput?.m_MixedLightingMode ?? 2,
             OcclusionMaskChannel: light.m_BakingOutput?.m_OcclusionMaskChannel ?? -1,
-            IsBaked: light.m_BakingOutput?.m_IsBaked == true);
+            IsBaked: light.m_BakingOutput?.m_IsBaked == true)
+        {
+            LightUnit = light.HasSerializedLightUnit && light.m_LightUnit >= 0
+                ? light.m_LightUnit
+                : -1,
+            LuxAtDistance = float.IsFinite(light.m_LuxAtDistance) && light.m_LuxAtDistance > 0f ? light.m_LuxAtDistance : 1f,
+            EnableSpotReflector = light.m_EnableSpotReflector
+        };
     }
 
     internal static IReadOnlyList<Scene3DLightInfo> FinalizeSceneLights(
@@ -1542,6 +1549,24 @@ public static class Scene3DSceneBuilder
         if (collectedLights == null || collectedLights.Count == 0)
         {
             return Array.Empty<Scene3DLightInfo>();
+        }
+
+        bool isHdrp = environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
+        if (isHdrp)
+        {
+            for (int i = 0; i < collectedLights.Count; i++)
+            {
+                var l = collectedLights[i];
+                if (!l.Hdrp.HasValue && l.LightUnit >= 0)
+                {
+                    float converted = Scene3DLightInfo.ConvertHdrpIntensityToPhysical(
+                        l.Kind, l.Intensity, l.LightUnit, l.LuxAtDistance, l.SpotAngle, l.EnableSpotReflector);
+                    if (converted != l.Intensity)
+                    {
+                        collectedLights[i] = l with { Intensity = converted };
+                    }
+                }
+            }
         }
 
         if (environment?.SunLight is { IsValid: true } sun)
@@ -1753,8 +1778,13 @@ public static class Scene3DSceneBuilder
 
         var cameraData = SceneCameraReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken,
             reflectionProbes, resolveRef, resolveMaterialMeta, alreadyOpenScope: alreadyOpenScope);
+        IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? hdrpCustomPasses =
+            cameraData.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition
+                ? SceneCameraReader.ReadHdrpCustomPasses(sceneFiles.OfType<SerializedFile>().ToArray(), resolveDiskPath, projectTypeTrees, cancellationToken, resolveRef, alreadyOpenScope)
+                : null;
         if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.HdrpVolumes == null
             && cameraData.HdrpDecalProjectors is not { Length: > 0 }
+            && hdrpCustomPasses is not { Count: > 0 }
             && cameraData.UrpSettings == null
             && cameraData.UrpRenderersByIndex is not { Count: > 0 }
             && cameraData.UrpDecalProjectors is not { Length: > 0 }
@@ -1812,6 +1842,7 @@ public static class Scene3DSceneBuilder
             HdrpSettings = cameraData.HdrpSettings,
             HdrpVolumes = cameraData.HdrpVolumes,
             HdrpDecalProjectors = cameraData.HdrpDecalProjectors ?? Array.Empty<Scene3DHdrpDecalProjectorInfo>(),
+            HdrpCustomPasses = hdrpCustomPasses,
             HeightFog = cameraData.HeightFog,
             PipelineDescriptor = cameraData.PipelineDescriptor,
             UrpRenderersByIndex = cameraData.UrpRenderersByIndex,
@@ -2760,6 +2791,7 @@ public static class Scene3DSceneBuilder
             MaskTextureIndex = entry.MaskTextureIndex,
             MaskPackingKind = entry.MaskTextureIndex >= 0 ? entry.MaskPackingKind : 0,
             HdrpLit = entry.HdrpLit,
+            EmissiveExposureWeight = float.IsFinite(entry.EmissiveExposureWeight) ? Math.Clamp(entry.EmissiveExposureWeight, 0f, 1f) : 1f,
             EmissionTextureIndex = entry.EmissionTextureIndex,
             Name = entry.Name,
             HierarchyPath = entry.HierarchyPath,
@@ -3709,6 +3741,7 @@ public static class Scene3DSceneBuilder
                             Ior = surface.Ior,
                             SubsurfaceMask = surface.SubsurfaceMask,
                             SubsurfaceColor = surface.SubsurfaceColor,
+                            EmissiveExposureWeight = surface.EmissiveExposureWeight,
                             InstanceOverrides = instanceOverrides,
                             Name = stringPool.Intern(string.IsNullOrWhiteSpace(go.m_Name) ? resolvedMesh.m_Name : go.m_Name),
                             HierarchyPath = path,
@@ -5266,17 +5299,28 @@ public static class Scene3DSceneBuilder
         }
 
         var emission = pbrEmission;
+        bool isSrgbLdrEmission = false;
+        float useEmIntRaw = 0f;
+        bool hasHdrpUseEmissiveIntensity = floats != null && floats.TryGetValue("_UseEmissiveIntensity", out useEmIntRaw);
+        bool useHdrpEmissiveIntensity = hasHdrpUseEmissiveIntensity && float.IsFinite(useEmIntRaw) && useEmIntRaw >= 0.5f;
         if (emission.LengthSquared() <= 1e-6f && colors != null)
         {
             Color? customCol = null;
-            bool isSrgbLdrEmission = false;
             if (colors.TryGetValue("_EmissionCol", out var c1)) customCol = c1;
             else if (colors.TryGetValue("_EmisColor", out var c2)) customCol = c2;
             else if (colors.TryGetValue("_EmmisiveColor", out var c3)) customCol = c3;
+            else if (hasHdrpUseEmissiveIntensity && !useHdrpEmissiveIntensity && colors.TryGetValue("_EmissiveColor", out var cHdr))
+            {
+                customCol = cHdr;
+            }
             else if (colors.TryGetValue("_EmissiveColorLDR", out var c4))
             {
                 customCol = c4;
                 isSrgbLdrEmission = true;
+            }
+            else if (colors.TryGetValue("_EmissiveColor", out var cHdrFallback))
+            {
+                customCol = cHdrFallback;
             }
             else if ((!isTmpShader || (keywords != null && keywords.Contains("GLOW_ON"))) && colors.TryGetValue("_GlowColor", out var c5)) customCol = c5;
 
@@ -5294,16 +5338,27 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        if (emission.LengthSquared() > 1e-6f && floats != null)
+        if (emission.LengthSquared() > 1e-6f && floats != null && pbrEmission.LengthSquared() <= 1e-6f)
         {
-            float intensity = 1f;
-            if (floats.TryGetValue("_EmissionIntensity", out var i0) && float.IsFinite(i0) && i0 > 0f) intensity = i0;
-            else if (floats.TryGetValue("_EmissionStrength", out var i1) && float.IsFinite(i1) && i1 > 0f) intensity = i1;
-            else if (floats.TryGetValue("_EmisIntensity", out var i2) && float.IsFinite(i2) && i2 > 0f) intensity = i2;
-            else if (floats.TryGetValue("_EmissionPower", out var i3) && float.IsFinite(i3) && i3 > 0f) intensity = i3;
-            if (MathF.Abs(intensity - 1f) > 1e-4f && pbrEmission.LengthSquared() <= 1e-6f)
+            if (isSrgbLdrEmission
+                && useHdrpEmissiveIntensity
+                && floats.TryGetValue("_EmissiveIntensity", out var hdrpEmInt)
+                && float.IsFinite(hdrpEmInt) && hdrpEmInt >= 0f)
             {
-                emission *= MathF.Max(0f, intensity);
+                emission *= hdrpEmInt;
+            }
+            else if (!hasHdrpUseEmissiveIntensity)
+            {
+                float intensity = 1f;
+                if (isSrgbLdrEmission && floats.TryGetValue("_EmissiveIntensity", out var iHdrp) && float.IsFinite(iHdrp) && iHdrp >= 0f) intensity = iHdrp;
+                else if (floats.TryGetValue("_EmissionIntensity", out var i0) && float.IsFinite(i0) && i0 > 0f) intensity = i0;
+                else if (floats.TryGetValue("_EmissionStrength", out var i1) && float.IsFinite(i1) && i1 > 0f) intensity = i1;
+                else if (floats.TryGetValue("_EmisIntensity", out var i2) && float.IsFinite(i2) && i2 > 0f) intensity = i2;
+                else if (floats.TryGetValue("_EmissionPower", out var i3) && float.IsFinite(i3) && i3 > 0f) intensity = i3;
+                if (MathF.Abs(intensity - 1f) > 1e-4f)
+                {
+                    emission *= intensity;
+                }
             }
         }
 
@@ -5313,6 +5368,18 @@ public static class Scene3DSceneBuilder
         }
 
         return emission;
+    }
+
+    internal static float ResolveEmissiveExposureWeight(IReadOnlyDictionary<string, float>? floats)
+    {
+        if (floats != null
+            && floats.TryGetValue("_EmissiveExposureWeight", out float weight)
+            && float.IsFinite(weight))
+        {
+            return Math.Clamp(weight, 0f, 1f);
+        }
+
+        return 1f;
     }
 
     public static int MapMaskPackingKind(MaskMapPackingKind packing, string? slotName = null) =>

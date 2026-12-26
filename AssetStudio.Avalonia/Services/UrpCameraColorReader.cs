@@ -665,7 +665,13 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 var forward = Vec3.Transform(Vec3.UnitZ, rotation);
                 var up = Vec3.Transform(Vec3.UnitY, rotation);
                 var lens = camera.m_ProjectionMatrixMode == 2 ? new Scene3DPhysicalLens(camera.m_FocalLength,
-                    new(camera.m_SensorSize.X, camera.m_SensorSize.Y), new(camera.m_LensShift.X, camera.m_LensShift.Y), camera.m_GateFitMode) : null;
+                    new(camera.m_SensorSize.X, camera.m_SensorSize.Y), new(camera.m_LensShift.X, camera.m_LensShift.Y), camera.m_GateFitMode)
+                {
+                    Iso = camera.m_Iso,
+                    ShutterSpeed = camera.m_ShutterSpeed,
+                    Aperture = camera.m_Aperture,
+                    HasPhysicalExposure = camera.HasSerializedPhysicalExposure
+                } : null;
                 var viewpoint = new Scene3DCameraInfo(new(file.fileName, camera.m_PathID, AssetHandle.BuildUniqueID(file, camera.m_PathID)), owner.m_Name,
                     MirrorX(position), MirrorX(forward), MirrorX(up), camera.m_NearClipPlane, camera.m_FarClipPlane, camera.m_FieldOfView,
                     camera.m_Orthographic ? camera.m_OrthographicSize : null, camera.m_CullingMask, camera.Enabled && IsActive(owner),

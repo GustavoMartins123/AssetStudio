@@ -845,7 +845,32 @@ public readonly record struct Scene3DHdrpCameraData(
     int SupportedLitShaderMode = 2,
     SettingProvenance Provenance = SettingProvenance.Default,
     int CameraLitShaderMode = -1,
-    bool CustomRenderingSettings = false);
+    bool CustomRenderingSettings = false)
+{
+    public Scene3DHdrpFrameSettings? FrameSettingsOverride { get; init; }
+    public bool StopNaNs { get; init; }
+    public int AntialiasingMode { get; init; }
+    public bool Dithering { get; init; }
+    public bool ClearDepth { get; init; } = true;
+}
+
+public sealed record Scene3DHdrpCustomPassDescriptor(
+    string Name,
+    string ClassName,
+    string AssemblyName,
+    int InjectionPoint,
+    int OrderIndex,
+    bool IsActive,
+    Scene3DRendererFeatureSupportKind SupportKind,
+    string Detail,
+    Scene3DAssetRef FullScreenMaterial = default,
+    int FullScreenPassIndex = 0,
+    uint LayerMask = uint.MaxValue,
+    int ClearFlags = 0,
+    float FadeRadius = 0f)
+{
+    public string? MaterialPassName { get; init; }
+}
 
 public readonly record struct Scene3DHdrpSkyBaseOverride(
     float? Rotation = null,
@@ -945,6 +970,8 @@ public sealed record Scene3DHdrpIndirectLightingOverride(
         || ReflectionProbeIntensityMultiplier.HasValue;
 }
 
+public readonly record struct Scene3DHdrpExposureCurvePoint(float Time, float Value);
+
 public sealed record Scene3DHdrpExposureOverride(
     Scene3DHdrpExposureMode? Mode = null,
     float? FixedExposure = null,
@@ -962,6 +989,10 @@ public sealed record Scene3DHdrpExposureOverride(
     System.Numerics.Vector2? ProceduralRadii = null,
     float? ProceduralSoftness = null)
 {
+    public IReadOnlyList<Scene3DHdrpExposureCurvePoint>? CurveMap { get; init; }
+    public IReadOnlyList<Scene3DHdrpExposureCurvePoint>? LimitMinCurveMap { get; init; }
+    public IReadOnlyList<Scene3DHdrpExposureCurvePoint>? LimitMaxCurveMap { get; init; }
+
     public bool HasAnyOverride =>
         Mode.HasValue
         || FixedExposure.HasValue
@@ -977,7 +1008,10 @@ public sealed record Scene3DHdrpExposureOverride(
         || TargetMidGray.HasValue
         || ProceduralCenter.HasValue
         || ProceduralRadii.HasValue
-        || ProceduralSoftness.HasValue;
+        || ProceduralSoftness.HasValue
+        || CurveMap is { Count: > 0 }
+        || LimitMinCurveMap is { Count: > 0 }
+        || LimitMaxCurveMap is { Count: > 0 };
 }
 
 public sealed record Scene3DHdrpTonemappingOverride(
@@ -1137,6 +1171,47 @@ public sealed record Scene3DHdrpContactShadowsOverride(
         || SampleCount.HasValue;
 }
 
+public readonly record struct Scene3DHdrpSsrOverride(
+    bool? Enabled = null,
+    int? Algorithm = null,
+    float? MinSmoothness = null,
+    float? SmoothnessFadeStart = null,
+    int? MaxRaySteps = null,
+    float? ScreenFadeDistance = null,
+    float? ObjectThickness = null)
+{
+    public bool HasAnyOverride =>
+        Enabled.HasValue
+        || Algorithm.HasValue
+        || MinSmoothness.HasValue
+        || SmoothnessFadeStart.HasValue
+        || MaxRaySteps.HasValue
+        || ScreenFadeDistance.HasValue
+        || ObjectThickness.HasValue;
+}
+
+public readonly record struct Scene3DHdrpMicroShadowsOverride(
+    bool? Enable = null,
+    float? Opacity = null)
+{
+    public bool HasAnyOverride => Enable.HasValue || Opacity.HasValue;
+}
+
+public readonly record struct Scene3DHdrpGlobalIlluminationOverride(
+    bool? Enable = null,
+    int? RaySteps = null,
+    float? MaxRayDistance = null,
+    float? DepthBufferThickness = null,
+    bool? FullResolution = null)
+{
+    public bool HasAnyOverride =>
+        Enable.HasValue
+        || RaySteps.HasValue
+        || MaxRayDistance.HasValue
+        || DepthBufferThickness.HasValue
+        || FullResolution.HasValue;
+}
+
 public readonly record struct Scene3DHdrpDiffusionProfile(
     uint Hash,
     System.Numerics.Vector3 ScatteringDistance,
@@ -1146,7 +1221,14 @@ public readonly record struct Scene3DHdrpDiffusionProfile(
     float WorldScale,
     float Ior,
     uint TransmissionMode,
-    uint TexturingMode);
+    uint TexturingMode)
+{
+    public float SmoothnessMultiplierA { get; init; } = 1f;
+    public float SmoothnessMultiplierB { get; init; } = 1f;
+    public float LobeMix { get; init; } = 0.5f;
+    public float DiffuseShadingPower { get; init; } = 1f;
+    public System.Numerics.Vector3 BorderAttenuationColor { get; init; } = System.Numerics.Vector3.One;
+}
 
 public sealed record Scene3DHdrpVolume(
     bool IsGlobal,
@@ -1170,6 +1252,13 @@ public sealed record Scene3DHdrpVolume(
     Scene3DHdrpAoOverride? AmbientOcclusion = null,
     Scene3DHdrpContactShadowsOverride? ContactShadows = null)
 {
+    public Scene3DUrpWhiteBalanceOverride? WhiteBalance { get; init; }
+    public Scene3DUrpLiftGammaGainOverride? LiftGammaGain { get; init; }
+    public Scene3DUrpShadowsMidtonesHighlightsOverride? ShadowsMidtonesHighlights { get; init; }
+    public Scene3DHdrpSsrOverride? ScreenSpaceReflection { get; init; }
+    public Scene3DHdrpMicroShadowsOverride? MicroShadows { get; init; }
+    public Scene3DHdrpGlobalIlluminationOverride? GlobalIllumination { get; init; }
+
     public bool HasAnyOverride =>
         VisualEnvironment is { HasAnyOverride: true }
         || HdriSky is { HasAnyOverride: true }
@@ -1184,7 +1273,13 @@ public sealed record Scene3DHdrpVolume(
         || Bloom is { HasAnyOverride: true }
         || Vignette is { HasAnyOverride: true }
         || AmbientOcclusion is { HasAnyOverride: true }
-        || ContactShadows is { HasAnyOverride: true };
+        || ContactShadows is { HasAnyOverride: true }
+        || WhiteBalance is { HasAnyOverride: true }
+        || LiftGammaGain is { HasAnyOverride: true }
+        || ShadowsMidtonesHighlights is { HasAnyOverride: true }
+        || ScreenSpaceReflection is { HasAnyOverride: true }
+        || MicroShadows is { HasAnyOverride: true }
+        || GlobalIllumination is { HasAnyOverride: true };
 }
 
 public sealed record Scene3DHdrpVolumeStack(
@@ -1312,12 +1407,48 @@ public sealed class Scene3DEnvironmentInfo
     public Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
     public Scene3DHdrpVolumeStack? HdrpVolumes { get; init; }
     public IReadOnlyList<Scene3DHdrpDecalProjectorInfo> HdrpDecalProjectors { get; init; } = Array.Empty<Scene3DHdrpDecalProjectorInfo>();
+    public IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? HdrpCustomPasses { get; init; }
     public Scene3DHeightFog? HeightFog { get; init; }
     public RenderPipelineDescriptor? PipelineDescriptor { get; init; }
     public IReadOnlyDictionary<int, Scene3DUrpRendererSettings>? UrpRenderersByIndex { get; init; }
     public IReadOnlyDictionary<int, string>? RendererNamesByIndex { get; init; }
     public IReadOnlyList<Scene3DRendererFeatureDescriptor> RendererFeatures { get; init; } = Array.Empty<Scene3DRendererFeatureDescriptor>();
     public SettingProvenance EnvironmentProvenance { get; init; } = SettingProvenance.Default;
+
+    public Scene3DHdrpFrameSettings? ResolveHdrpFrameSettingsForCamera(Scene3DCameraInfo? camera) =>
+        camera?.Hdrp?.FrameSettingsOverride ?? HdrpSettings;
+
+    public IReadOnlyList<Scene3DHdrpCustomPassDescriptor> GetUnavailableHdrpCustomPasses()
+    {
+        if (HdrpCustomPasses is not { Count: > 0 } passes)
+        {
+            return Array.Empty<Scene3DHdrpCustomPassDescriptor>();
+        }
+
+        var collected = new List<Scene3DHdrpCustomPassDescriptor>();
+        for (int i = 0; i < passes.Count; i++)
+        {
+            var pass = passes[i];
+            if (pass != null && pass.SupportKind == Scene3DRendererFeatureSupportKind.UnavailableCustomLogic)
+            {
+                collected.Add(pass);
+            }
+        }
+
+        if (collected.Count > 1)
+        {
+            collected.Sort(static (a, b) =>
+            {
+                int cmp = a.InjectionPoint.CompareTo(b.InjectionPoint);
+                if (cmp != 0) return cmp;
+                cmp = a.OrderIndex.CompareTo(b.OrderIndex);
+                if (cmp != 0) return cmp;
+                return StringComparer.Ordinal.Compare(a.Name, b.Name);
+            });
+        }
+
+        return collected;
+    }
 
     public IReadOnlyList<Scene3DRendererFeatureDescriptor> GetRendererFeaturesForCamera(Scene3DCameraInfo? camera)
     {
@@ -1562,12 +1693,39 @@ public sealed class Scene3DEnvironmentInfo
             RenderPipelineSignature.AppendNullableBool(sb, camera.AllowMsaa);
             RenderPipelineSignature.AppendBool(sb, camera.IsOverlay);
             RenderPipelineSignature.AppendByte(sb, (byte)camera.SettingsProvenance);
+            RenderPipelineSignature.AppendBool(sb, camera.Lens != null);
+            if (camera.Lens is { } lens)
+            {
+                RenderPipelineSignature.AppendInt(sb, lens.Iso);
+                RenderPipelineSignature.AppendSingle(sb, lens.ShutterSpeed);
+                RenderPipelineSignature.AppendSingle(sb, lens.Aperture);
+                RenderPipelineSignature.AppendBool(sb, lens.HasPhysicalExposure);
+            }
             RenderPipelineSignature.AppendBool(sb, camera.Hdrp.HasValue);
             if (camera.Hdrp is { } hdrpCam)
             {
+                RenderPipelineSignature.AppendInt(sb, (int)hdrpCam.ClearColorMode);
+                RenderPipelineSignature.AppendSingle(sb, hdrpCam.BackgroundColorHdr.X);
+                RenderPipelineSignature.AppendSingle(sb, hdrpCam.BackgroundColorHdr.Y);
+                RenderPipelineSignature.AppendSingle(sb, hdrpCam.BackgroundColorHdr.Z);
+                RenderPipelineSignature.AppendSingle(sb, hdrpCam.BackgroundColorHdr.W);
+                RenderPipelineSignature.AppendInt(sb, unchecked((int)hdrpCam.VolumeLayerMask));
+                RenderPipelineSignature.AppendBool(sb, hdrpCam.VolumeAnchorOverrideUnity.HasValue);
+                if (hdrpCam.VolumeAnchorOverrideUnity is { } anchor)
+                {
+                    RenderPipelineSignature.AppendSingle(sb, anchor.X);
+                    RenderPipelineSignature.AppendSingle(sb, anchor.Y);
+                    RenderPipelineSignature.AppendSingle(sb, anchor.Z);
+                }
+                RenderPipelineSignature.AppendInt(sb, unchecked((int)hdrpCam.ProbeLayerMask));
                 RenderPipelineSignature.AppendInt(sb, hdrpCam.SupportedLitShaderMode);
                 RenderPipelineSignature.AppendInt(sb, hdrpCam.CameraLitShaderMode);
                 RenderPipelineSignature.AppendBool(sb, hdrpCam.CustomRenderingSettings);
+                RenderPipelineSignature.AppendInt(sb, hdrpCam.SubsurfaceSampleBudget);
+                RenderPipelineSignature.AppendBool(sb, hdrpCam.StopNaNs);
+                RenderPipelineSignature.AppendInt(sb, hdrpCam.AntialiasingMode);
+                RenderPipelineSignature.AppendBool(sb, hdrpCam.Dithering);
+                RenderPipelineSignature.AppendBool(sb, hdrpCam.ClearDepth);
                 RenderPipelineSignature.AppendByte(sb, (byte)hdrpCam.Provenance);
             }
         }
@@ -1633,15 +1791,46 @@ public sealed class Scene3DEnvironmentInfo
             }
         }
 
-        RenderPipelineSignature.AppendBool(sb, HdrpSettings.HasValue);
-        if (HdrpSettings is { } h)
+        var effectiveHdrp = ResolveHdrpFrameSettingsForCamera(camera);
+        RenderPipelineSignature.AppendBool(sb, effectiveHdrp.HasValue);
+        if (effectiveHdrp is { } h)
         {
             RenderPipelineSignature.AppendInt(sb, h.HdrpGeneration);
             RenderPipelineSignature.AppendInt(sb, h.SupportedLitShaderMode);
             RenderPipelineSignature.AppendBool(sb, h.LightLayers);
             RenderPipelineSignature.AppendBool(sb, h.Decals);
             RenderPipelineSignature.AppendInt(sb, h.DecalBufferCount);
+            RenderPipelineSignature.AppendBool(sb, h.DecalSurfaceGradient);
+            RenderPipelineSignature.AppendBool(sb, h.HighPrecisionDecalNormal);
+            RenderPipelineSignature.AppendBool(sb, h.DecalLayers);
+            RenderPipelineSignature.AppendSingle(sb, h.DecalDrawDistance);
+            RenderPipelineSignature.AppendInt(sb, h.SubsurfaceSampleBudget);
             RenderPipelineSignature.AppendByte(sb, (byte)h.Provenance);
+        }
+
+        if (HdrpCustomPasses is { Count: > 0 } customPasses)
+        {
+            RenderPipelineSignature.AppendInt(sb, customPasses.Count);
+            for (int i = 0; i < customPasses.Count; i++)
+            {
+                var cp = customPasses[i];
+                RenderPipelineSignature.AppendString(sb, cp.Name);
+                RenderPipelineSignature.AppendString(sb, cp.ClassName);
+                RenderPipelineSignature.AppendString(sb, cp.AssemblyName);
+                RenderPipelineSignature.AppendInt(sb, cp.InjectionPoint);
+                RenderPipelineSignature.AppendInt(sb, cp.OrderIndex);
+                RenderPipelineSignature.AppendBool(sb, cp.IsActive);
+                RenderPipelineSignature.AppendInt(sb, (int)cp.SupportKind);
+                RenderPipelineSignature.AppendString(sb, cp.FullScreenMaterial.EffectiveUniqueId);
+                RenderPipelineSignature.AppendInt(sb, cp.FullScreenPassIndex);
+                RenderPipelineSignature.AppendInt(sb, unchecked((int)cp.LayerMask));
+                RenderPipelineSignature.AppendInt(sb, cp.ClearFlags);
+                RenderPipelineSignature.AppendSingle(sb, cp.FadeRadius);
+            }
+        }
+        else
+        {
+            RenderPipelineSignature.AppendInt(sb, 0);
         }
 
         return RenderPipelineSignature.ComputeSha256Hex(sb);
@@ -1789,6 +1978,10 @@ public sealed record Scene3DLightInfo(
     int OcclusionMaskChannel = -1,
     bool IsBaked = false)
 {
+    public int LightUnit { get; init; } = -1;
+    public float LuxAtDistance { get; init; } = 1f;
+    public bool EnableSpotReflector { get; init; }
+    public bool InteractsWithSky { get; init; } = true;
     public Scene3DGroupMembership[] Groups { get; init; } = [];
     public bool IsRealtimeContributor => IsEnabled && float.IsFinite(Intensity) && Intensity > 0f
         && (Kind is LightType.Directional or LightType.Spot or LightType.Point
@@ -1838,6 +2031,151 @@ public sealed record Scene3DLightInfo(
                 ? baseColor * CorrelatedColorTemperatureToRgb(ColorTemperature)
                 : baseColor;
         }
+    }
+
+    public System.Numerics.Vector3 EffectiveColorLinear
+    {
+        get
+        {
+            var baseLinear = new System.Numerics.Vector3(
+                SrgbToLinearChannel(float.IsFinite(ColorRgb.X) ? MathF.Max(0f, ColorRgb.X) : 1f),
+                SrgbToLinearChannel(float.IsFinite(ColorRgb.Y) ? MathF.Max(0f, ColorRgb.Y) : 1f),
+                SrgbToLinearChannel(float.IsFinite(ColorRgb.Z) ? MathF.Max(0f, ColorRgb.Z) : 1f));
+            return UseColorTemperature
+                ? baseLinear * CorrelatedColorTemperatureToLinearRgb(ColorTemperature)
+                : baseLinear;
+        }
+    }
+
+    public static float ConvertHdrpIntensityToPhysical(
+        LightType kind,
+        float intensity,
+        int lightUnit,
+        float luxAtDistance = 1f,
+        float outerSpotAngleDeg = 30f,
+        bool enableSpotReflector = false,
+        float shapeWidth = 1f,
+        float shapeHeight = 1f,
+        float shapeRadius = 0.5f,
+        int areaLightShape = 0,
+        float lensAttenuation = 1.2f)
+    {
+        if (!float.IsFinite(intensity) || intensity <= 0f)
+        {
+            return 0f;
+        }
+
+        if (kind == LightType.Directional)
+        {
+            return lightUnit switch
+            {
+                2 => intensity,
+                4 => MathF.Pow(2f, intensity) * 2.5f,
+                _ => intensity
+            };
+        }
+
+        if (kind is LightType.Area or LightType.Disc || (int)kind == 7)
+        {
+            float area = ResolveAreaLightSurfaceArea(kind, areaLightShape, shapeWidth, shapeHeight, shapeRadius);
+            return lightUnit switch
+            {
+                3 => intensity,
+                0 => area > 1e-6f ? intensity / (MathF.PI * area) : 0f,
+                1 => area > 1e-6f ? intensity / area : 0f,
+                4 => MathF.Pow(2f, intensity - 3f),
+                _ => intensity
+            };
+        }
+
+        if (kind is LightType.Point or LightType.Spot || (int)kind is 5 or 6)
+        {
+            switch (lightUnit)
+            {
+                case 1:
+                    return intensity;
+                case 0:
+                    if (kind == LightType.Spot && enableSpotReflector)
+                    {
+                        float halfAngleRad = Math.Clamp(float.IsFinite(outerSpotAngleDeg) ? outerSpotAngleDeg : 30f, 0.01f, 179.9f) * (MathF.PI / 360f);
+                        float solidAngle = 2f * MathF.PI * (1f - MathF.Cos(halfAngleRad));
+                        return intensity / MathF.Max(solidAngle, 1e-6f);
+                    }
+                    return intensity / (4f * MathF.PI);
+                case 2:
+                    float dist = float.IsFinite(luxAtDistance) && luxAtDistance > 0f ? luxAtDistance : 1f;
+                    return intensity * dist * dist;
+                case 4:
+                    return MathF.Pow(2f, intensity - 3f);
+                default:
+                    return intensity;
+            }
+        }
+
+        return intensity;
+
+        static float ResolveAreaLightSurfaceArea(LightType lightKind, int shape, float width, float height, float radius)
+        {
+            float w = float.IsFinite(width) ? MathF.Max(width, 0f) : 0f;
+            float h = float.IsFinite(height) ? MathF.Max(height, 0f) : 0f;
+            float r = float.IsFinite(radius) ? MathF.Max(radius, 0f) : 0f;
+            if (lightKind == LightType.Disc || shape == 2)
+            {
+                return MathF.PI * r * r;
+            }
+            if ((int)lightKind == 7 || shape == 1)
+            {
+                return 2f * MathF.PI * r * w;
+            }
+            return w * h;
+        }
+    }
+
+    public static System.Numerics.Vector3 CorrelatedColorTemperatureToLinearRgb(float kelvin)
+    {
+        float t = float.IsFinite(kelvin) ? Math.Clamp(kelvin, 1667f, 25000f) : 6570f;
+        float invT = 1f / t;
+        float invT2 = invT * invT;
+        float invT3 = invT2 * invT;
+
+        float x = t <= 4000f
+            ? -0.2661239e9f * invT3 - 0.2343589e6f * invT2 + 0.8776956e3f * invT + 0.179910f
+            : -3.0258469e9f * invT3 + 2.1070379e6f * invT2 + 0.2226347e3f * invT + 0.240390f;
+
+        float x2 = x * x;
+        float x3 = x2 * x;
+        float y = t <= 2222f
+            ? -1.1063814f * x3 - 1.34811020f * x2 + 2.18555832f * x - 0.20219683f
+            : t <= 4000f
+                ? -0.9549476f * x3 - 1.37418593f * x2 + 2.09137015f * x - 0.16748867f
+                : 3.0817580f * x3 - 5.87338670f * x2 + 3.75112997f * x - 0.37001483f;
+
+        if (!float.IsFinite(y) || y <= 1e-6f)
+        {
+            return System.Numerics.Vector3.One;
+        }
+
+        float xyzX = x / y;
+        float xyzZ = (1f - x - y) / y;
+
+        float r = MathF.Max(0f, 3.2404542f * xyzX - 1.5371385f - 0.4985314f * xyzZ);
+        float g = MathF.Max(0f, -0.9692660f * xyzX + 1.8760108f + 0.0415560f * xyzZ);
+        float b = MathF.Max(0f, 0.0556434f * xyzX - 0.2040259f + 1.0572252f * xyzZ);
+
+        float maxChannel = MathF.Max(r, MathF.Max(g, b));
+        if (maxChannel <= 1e-6f)
+        {
+            return System.Numerics.Vector3.One;
+        }
+
+        return new System.Numerics.Vector3(r / maxChannel, g / maxChannel, b / maxChannel);
+    }
+
+    private static float SrgbToLinearChannel(float c)
+    {
+        if (c <= 0f) return 0f;
+        if (c <= 0.04045f) return c / 12.92f;
+        return MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
     }
 
     public static System.Numerics.Vector3 CorrelatedColorTemperatureToRgb(float kelvin)
@@ -1958,6 +2296,7 @@ public sealed record Scene3DResolvedSurface(
     public float Ior { get; init; } = 1.5f;
     public float SubsurfaceMask { get; init; }
     public System.Numerics.Vector3 SubsurfaceColor { get; init; } = System.Numerics.Vector3.One;
+    public float EmissiveExposureWeight { get; init; } = 1f;
     public MaterialInstanceOverrides? InstanceOverrides { get; init; }
     public string DetailAlbedoTextureAssetId { get; init; } = string.Empty;
     public Texture2D? DirectDetailAlbedoTexture { get; init; }
@@ -2018,6 +2357,7 @@ public sealed class Scene3DRenderItem
     public float Ior { get; init; } = 1.5f;
     public float SubsurfaceMask { get; init; }
     public System.Numerics.Vector3 SubsurfaceColor { get; init; } = System.Numerics.Vector3.One;
+    public float EmissiveExposureWeight { get; init; } = 1f;
     public MaterialInstanceOverrides? InstanceOverrides { get; init; }
     public string Name { get; init; } = string.Empty;
     public string HierarchyPath { get; init; } = string.Empty;
