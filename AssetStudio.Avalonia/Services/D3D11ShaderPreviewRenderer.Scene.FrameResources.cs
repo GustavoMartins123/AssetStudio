@@ -24,17 +24,31 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     internal sealed partial class SceneRenderer
     {
         private readonly GpuTextureHandle[] _gbufferExtraTargets = new GpuTextureHandle[2];
+        private readonly GpuTextureHandle[] _urpGBufferShadowmaskExtra = new GpuTextureHandle[3];
+        private readonly GpuTextureHandle[] _urpGBufferLayersExtra = new GpuTextureHandle[3];
+        private readonly GpuTextureHandle[] _urpGBufferShadowmaskLayersExtra = new GpuTextureHandle[4];
+        private GpuTextureHandle _urpGbuffer5;
         private GpuGraphicsPipelineHandle _urpGbufferResolvePipeline;
         private GpuBufferHandle _urpGbufferResolveCb;
         private GpuSamplerHandle _urpGbufferResolveSampler;
         private bool _urpGbufferResolveInitialized;
         private readonly List<Scene3DShaderDraw> _urpDeferredBatchScratch = new();
 
-        private void EnsureGBufferTargets(int width, int height, bool lightLayers)
+        private void EnsureGBufferTargets(int width, int height, bool lightLayers, bool urpShadowmask = false, bool urpRenderingLayers = false)
         {
             if (_gbuffer0.IsValid && _gbufferWidth == width && _gbufferHeight == height)
             {
                 if (lightLayers && !_hdrpLightLayerTarget.IsValid) AllocateLightLayerTarget(width, height);
+                if (urpShadowmask && !_urpGbuffer5.IsValid) AllocateUrpGbuffer5Target(width, height);
+                if (urpRenderingLayers)
+                {
+                    EnsureUrpDepthNormalsTargets(width, height, withRenderingLayers: true);
+                    RefreshUrpGBufferExtraTargetArrays();
+                }
+                else if (urpShadowmask)
+                {
+                    RefreshUrpGBufferExtraTargetArrays();
+                }
                 return;
             }
 
@@ -51,8 +65,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _gbufferExtraTargets[0] = _gbuffer2;
             _gbufferExtraTargets[1] = _gbuffer3;
             if (lightLayers) AllocateLightLayerTarget(width, height);
+            if (urpShadowmask) AllocateUrpGbuffer5Target(width, height);
+            if (urpRenderingLayers) EnsureUrpDepthNormalsTargets(width, height, withRenderingLayers: true);
+            RefreshUrpGBufferExtraTargetArrays();
             _gbufferWidth = width;
             _gbufferHeight = height;
+        }
+
+        private void AllocateUrpGbuffer5Target(int width, int height)
+        {
+            _urpGbuffer5 = _device.CreateTexture(new PreviewTextureDesc(
+                width,
+                height,
+                PreviewTextureFormat.Rgba8Unorm,
+                PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            _device.TagTextureCategory(_urpGbuffer5, GpuMemoryCategory.RenderTargets);
+        }
+
+        private void RefreshUrpGBufferExtraTargetArrays()
+        {
+            _urpGBufferShadowmaskExtra[0] = _gbuffer2;
+            _urpGBufferShadowmaskExtra[1] = _gbuffer3;
+            _urpGBufferShadowmaskExtra[2] = _urpGbuffer5;
+            _urpGBufferLayersExtra[0] = _gbuffer2;
+            _urpGBufferLayersExtra[1] = _gbuffer3;
+            _urpGBufferLayersExtra[2] = _urpRenderingLayersTexture;
+            _urpGBufferShadowmaskLayersExtra[0] = _gbuffer2;
+            _urpGBufferShadowmaskLayersExtra[1] = _gbuffer3;
+            _urpGBufferShadowmaskLayersExtra[2] = _urpGbuffer5;
+            _urpGBufferShadowmaskLayersExtra[3] = _urpRenderingLayersTexture;
         }
 
         private void ReleaseGBufferTargets()
@@ -62,13 +103,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_gbuffer2);
             ReleaseTexture(_gbuffer3);
             ReleaseTexture(_hdrpLightLayerTarget);
+            ReleaseTexture(_urpGbuffer5);
             _hdrpLightLayerTarget = default;
+            _urpGbuffer5 = default;
             _gbuffer0 = default;
             _gbuffer1 = default;
             _gbuffer2 = default;
             _gbuffer3 = default;
             _gbufferExtraTargets[0] = default;
             _gbufferExtraTargets[1] = default;
+            Array.Clear(_urpGBufferShadowmaskExtra);
+            Array.Clear(_urpGBufferLayersExtra);
+            Array.Clear(_urpGBufferShadowmaskLayersExtra);
             _gbufferWidth = 0;
             _gbufferHeight = 0;
         }
@@ -100,7 +146,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 PreviewBufferKind.Constant,
                 mutable: true);
             _device.TagBufferCategory(_urpGbufferResolveCb, GpuMemoryCategory.ConstantBuffers);
-            _urpGbufferResolveSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+            _urpGbufferResolveSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 2, WrapMode: 1));
             _urpGbufferResolveInitialized = true;
         }
 

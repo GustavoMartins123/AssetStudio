@@ -62,9 +62,31 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 IsUrpScreenSpaceDecalProjector = scene.PipelineKind == RenderPipelineKind.Urp
                     && (primaryLightMode.Equals("DecalScreenSpaceProjector", StringComparison.OrdinalIgnoreCase)
                         || primaryLightMode.Equals("UniversalDecalScreenSpaceProjector", StringComparison.OrdinalIgnoreCase));
+                IsUrpGBufferDecalProjector = scene.PipelineKind == RenderPipelineKind.Urp
+                    && (primaryLightMode.Equals("DecalGBufferProjector", StringComparison.OrdinalIgnoreCase)
+                        || primaryLightMode.Equals("UniversalDecalGBufferProjector", StringComparison.OrdinalIgnoreCase));
                 IsUrpEmissiveOnlyDecalProjector = scene.PipelineKind == RenderPipelineKind.Urp
                     && primaryLightMode.Equals("DecalProjectorForwardEmissive", StringComparison.OrdinalIgnoreCase);
-                IsUrpDecalProjector = IsUrpDBufferDecalProjector || IsUrpScreenSpaceDecalProjector || IsUrpEmissiveOnlyDecalProjector;
+                IsUrpDBufferMeshDecal = scene.PipelineKind == RenderPipelineKind.Urp
+                    && (primaryLightMode.Equals("DBufferMesh", StringComparison.OrdinalIgnoreCase)
+                        || primaryLightMode.Equals("UniversalDecalDBufferMesh", StringComparison.OrdinalIgnoreCase));
+                IsUrpScreenSpaceMeshDecal = scene.PipelineKind == RenderPipelineKind.Urp
+                    && (primaryLightMode.Equals("DecalScreenSpaceMesh", StringComparison.OrdinalIgnoreCase)
+                        || primaryLightMode.Equals("UniversalDecalScreenSpaceMesh", StringComparison.OrdinalIgnoreCase));
+                IsUrpGBufferMeshDecal = scene.PipelineKind == RenderPipelineKind.Urp
+                    && (primaryLightMode.Equals("DecalGBufferMesh", StringComparison.OrdinalIgnoreCase)
+                        || primaryLightMode.Equals("UniversalDecalGBufferMesh", StringComparison.OrdinalIgnoreCase));
+                IsUrpEmissiveOnlyMeshDecal = scene.PipelineKind == RenderPipelineKind.Urp
+                    && primaryLightMode.Equals("DecalMeshForwardEmissive", StringComparison.OrdinalIgnoreCase);
+                IsUrpDecalProjector = IsUrpDBufferDecalProjector
+                    || IsUrpScreenSpaceDecalProjector
+                    || IsUrpGBufferDecalProjector
+                    || IsUrpEmissiveOnlyDecalProjector;
+                IsUrpMeshDecal = IsUrpDBufferMeshDecal
+                    || IsUrpScreenSpaceMeshDecal
+                    || IsUrpGBufferMeshDecal
+                    || IsUrpEmissiveOnlyMeshDecal;
+                UrpDBufferMrtCount = ComputeUrpDBufferMrtCount(passes, scene.UrpSettings);
                 UsesUrpCameraNormals = scene.PipelineKind == RenderPipelineKind.Urp
                     && passes.Any(static p => p.AnyTextureHasKind(DynamicTextureKind.UrpCameraNormals));
                 UsesUrpScreenSpaceOcclusion = scene.PipelineKind == RenderPipelineKind.Urp
@@ -233,6 +255,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public CompiledPass? UrpDepthNormalsPass { get; init; }
             public bool UrpDepthNormalsWritesRenderingLayers { get; init; }
             public CompiledPass? UrpDecalEmissivePass { get; init; }
+            public CompiledPass[]? PostDeferredAddPasses { get; init; }
+            public bool UrpDeferredHasShadowmask { get; init; }
+            public bool UrpDeferredWritesRenderingLayers { get; init; }
             public bool Transparent { get; }
             public bool IsLinear { get; }
             public bool IsDeferredGBuffer { get; }
@@ -241,7 +266,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool IsUrpDecalProjector { get; }
             public bool IsUrpDBufferDecalProjector { get; }
             public bool IsUrpScreenSpaceDecalProjector { get; }
+            public bool IsUrpGBufferDecalProjector { get; }
             public bool IsUrpEmissiveOnlyDecalProjector { get; }
+            public bool IsUrpMeshDecal { get; }
+            public bool IsUrpDBufferMeshDecal { get; }
+            public bool IsUrpScreenSpaceMeshDecal { get; }
+            public bool IsUrpGBufferMeshDecal { get; }
+            public bool IsUrpEmissiveOnlyMeshDecal { get; }
+            public int UrpDBufferMrtCount { get; }
             public bool UsesUrpCameraNormals { get; }
             public bool UsesUrpScreenSpaceOcclusion { get; }
             public bool UsesUrpDBuffer { get; }
@@ -427,7 +459,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 throw new NotSupportedException($"the shader draws {scene.Geometry} geometry");
             }
 
-            if (!TryExtractSceneDraws(scene, out var draws, out var grabTextures, out bool isDeferredGBuffer, out string extractReason))
+            if (!TryExtractSceneDraws(scene, out var draws, out var grabTextures, out bool isDeferredGBuffer, out var deferredAddDraws, out string extractReason))
             {
                 throw new NotSupportedException(extractReason);
             }
@@ -453,6 +485,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CompiledPass? urpDepthNormalsPass = null;
             bool urpDepthNormalsWritesRenderingLayers = false;
             CompiledPass? urpDecalEmissivePass = null;
+            List<CompiledPass>? postDeferredAddPasses = null;
+            bool urpDeferredHasShadowmask = false;
+            bool urpDeferredWritesRenderingLayers = false;
             CompiledPass? shadowCasterPass = null;
             Dictionary<string, NumericsVector4>? shadowCasterFrameValues = null;
             CompiledPass? forwardAddPass = null;
@@ -466,11 +501,30 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             PreviewTextureFormat[]? targetFormats;
             if (isDeferredGBuffer)
             {
-                targetFormats = scene.HdrpSettings is { LightLayers: true } ? HdrpLightLayerFormats : SceneGBufferFormats;
+                if (scene.HdrpSettings is { LightLayers: true })
+                {
+                    targetFormats = HdrpLightLayerFormats;
+                }
+                else if (scene.PipelineKind == RenderPipelineKind.Urp)
+                {
+                    ResolveUrpGBufferTargets(draws, out urpDeferredHasShadowmask, out urpDeferredWritesRenderingLayers, out targetFormats);
+                }
+                else
+                {
+                    targetFormats = SceneGBufferFormats;
+                }
             }
             else if (scene.IsHdrpDistortionOnly)
             {
                 targetFormats = HdrpDistortionFormats;
+            }
+            else if (scene.PipelineKind == RenderPipelineKind.Urp
+                && (draws[0].Pass.LightMode.Equals("DecalGBufferProjector", StringComparison.OrdinalIgnoreCase)
+                    || draws[0].Pass.LightMode.Equals("UniversalDecalGBufferProjector", StringComparison.OrdinalIgnoreCase)
+                    || draws[0].Pass.LightMode.Equals("DecalGBufferMesh", StringComparison.OrdinalIgnoreCase)
+                    || draws[0].Pass.LightMode.Equals("UniversalDecalGBufferMesh", StringComparison.OrdinalIgnoreCase)))
+            {
+                targetFormats = SceneGBufferFormats;
             }
             else if (scene.PipelineKind == RenderPipelineKind.Urp
                 && (draws[0].Pass.LightMode.Equals("DBufferProjector", StringComparison.OrdinalIgnoreCase)
@@ -478,15 +532,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     || draws[0].Pass.LightMode.Equals("DBufferMesh", StringComparison.OrdinalIgnoreCase)
                     || draws[0].Pass.LightMode.Equals("UniversalDecalDBufferMesh", StringComparison.OrdinalIgnoreCase)))
             {
-                int surfaceData = scene.UrpSettings?.DBufferSurfaceData ?? -1;
-                if (surfaceData < 0)
-                {
-                    if (draws[0].Pass.Keywords.Contains("_DBUFFER_MRT3", StringComparer.Ordinal)) surfaceData = 2;
-                    else if (draws[0].Pass.Keywords.Contains("_DBUFFER_MRT2", StringComparer.Ordinal)) surfaceData = 1;
-                    else if (draws[0].Pass.State.ColorTargetBlends is { Count: >= 3 }) surfaceData = 2;
-                    else if (draws[0].Pass.State.ColorTargetBlends is { Count: 2 }) surfaceData = 1;
-                    else surfaceData = 0;
-                }
+                int surfaceData = ComputeUrpDBufferSurfaceDataFromDraws(draws, scene.UrpSettings);
                 targetFormats = surfaceData switch
                 {
                     2 => UrpDBuffer3Formats,
@@ -559,7 +605,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         {
                             urpDepthNormalsWritesRenderingLayers =
                                 urpDepthNormalsDraw.Pass.Keywords.Contains("_WRITE_RENDERING_LAYERS", StringComparer.Ordinal)
-                                || scene.UrpSettings is { DecalLayers: true };
+                                && (!TryCountDxbcColorTargets(urpDepthNormalsDraw.Pass.Fragment?.Bytecode, out int dnTargets) || dnTargets >= 2);
                             var dnFormats = urpDepthNormalsWritesRenderingLayers
                                 ? UrpDepthNormalsWithLayersFormats
                                 : UrpDepthNormalsFormats;
@@ -569,6 +615,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         {
                             urpDepthNormalsPass = null;
                             urpDepthNormalsWritesRenderingLayers = false;
+                        }
+                    }
+                    if (deferredAddDraws is { Count: > 0 })
+                    {
+                        for (int dai = 0; dai < deferredAddDraws.Count; dai++)
+                        {
+                            try
+                            {
+                                var compiledAdd = CompileCameraPass(deferredAddDraws[dai], depthOnly: false, clearTargetFormats: true, deferPipelineCreation: true);
+                                (postDeferredAddPasses ??= []).Add(compiledAdd);
+                            }
+                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                            {
+                                Logger.Warning($"URP deferred add pass '{deferredAddDraws[dai].Pass.PassName}' skipped: {ex.Message}");
+                            }
                         }
                     }
                     if (scene.UrpDecalEmissiveDraw is { } urpDecalEmissiveDraw)
@@ -1020,6 +1081,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         UrpDepthNormalsPass = urpDepthNormalsPass,
                         UrpDepthNormalsWritesRenderingLayers = urpDepthNormalsWritesRenderingLayers,
                         UrpDecalEmissivePass = urpDecalEmissivePass,
+                        PostDeferredAddPasses = postDeferredAddPasses?.ToArray(),
+                        UrpDeferredHasShadowmask = urpDeferredHasShadowmask,
+                        UrpDeferredWritesRenderingLayers = urpDeferredWritesRenderingLayers,
                         UsesStencil = ComputeMaterialUsesStencil(
                             compiledPasses,
                             forwardAddPass,
@@ -1033,7 +1097,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             hdrpDecalEmissivePass,
                             urpDepthNormalsPass,
                             urpDecalEmissivePass,
-                            hdrpDistortionPass),
+                            hdrpDistortionPass)
+                            || (postDeferredAddPasses != null && postDeferredAddPasses.Any(static p => p.Operation.Pass.State.Stencil != null)),
                         CanUseSinglePassHdrpGBuffer = ComputeCanUseSinglePassHdrpGBuffer(
                             isDeferredGBuffer,
                             requiresHdrpDepthPrepass,
@@ -1083,6 +1148,199 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
             }
+        }
+
+        private static readonly PreviewTextureFormat[] UrpGBufferShadowmaskFormats =
+        [
+            PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureFormat.Rgba16Float,
+            PreviewTextureFormat.Rgba16Float,
+            PreviewTextureFormat.Rgba8Unorm
+        ];
+        private static readonly PreviewTextureFormat[] UrpGBufferLayersFormats =
+        [
+            PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureFormat.Rgba16Float,
+            PreviewTextureFormat.Rgba16Float,
+            PreviewTextureFormat.R8Unorm
+        ];
+        private static readonly PreviewTextureFormat[] UrpGBufferShadowmaskLayersFormats =
+        [
+            PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureFormat.Rgba16Float,
+            PreviewTextureFormat.Rgba16Float,
+            PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureFormat.R8Unorm
+        ];
+
+        private static bool TryCountDxbcColorTargets(byte[]? bytecode, out int colorTargetCount)
+        {
+            colorTargetCount = 0;
+            if (bytecode == null || bytecode.Length < 36
+                || bytecode[0] != (byte)'D' || bytecode[1] != (byte)'X'
+                || bytecode[2] != (byte)'B' || bytecode[3] != (byte)'C')
+            {
+                return false;
+            }
+
+            int chunkCount = BinaryPrimitives.ReadInt32LittleEndian(bytecode.AsSpan(28, 4));
+            if (chunkCount <= 0 || chunkCount > (bytecode.Length - 32) / 4)
+            {
+                return false;
+            }
+
+            for (int c = 0; c < chunkCount; c++)
+            {
+                uint offset = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan(32 + c * 4, 4));
+                if ((ulong)offset + 8UL > (ulong)bytecode.Length) continue;
+                int off = (int)offset;
+                bool isOsgn = bytecode[off] == (byte)'O' && bytecode[off + 1] == (byte)'S'
+                    && bytecode[off + 2] == (byte)'G' && bytecode[off + 3] == (byte)'N';
+                bool isOsg5 = bytecode[off] == (byte)'O' && bytecode[off + 1] == (byte)'S'
+                    && bytecode[off + 2] == (byte)'G' && bytecode[off + 3] == (byte)'5';
+                bool isOsg1 = bytecode[off] == (byte)'O' && bytecode[off + 1] == (byte)'S'
+                    && bytecode[off + 2] == (byte)'G' && bytecode[off + 3] == (byte)'1';
+                if (!isOsgn && !isOsg5 && !isOsg1) continue;
+
+                uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan(off + 4, 4));
+                ulong dataStart = (ulong)offset + 8UL;
+                if (chunkSize < 8u || dataStart + chunkSize > (ulong)bytecode.Length) return false;
+                ulong chunkEnd = dataStart + chunkSize;
+                uint paramCount = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan((int)dataStart, 4));
+                uint stride = isOsg1 ? 32u : (isOsg5 ? 28u : 24u);
+                uint nameFieldOffset = (isOsg5 || isOsg1) ? 4u : 0u;
+                int maxIndex = -1;
+                ulong elemBase = dataStart + 8UL;
+                for (uint p = 0; p < paramCount; p++)
+                {
+                    ulong elemStart = elemBase + (ulong)p * stride;
+                    if (elemStart + stride > chunkEnd) break;
+                    ulong entryOffset = elemStart + nameFieldOffset;
+                    uint nameRelOffset = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan((int)entryOffset, 4));
+                    uint semanticIndex = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan((int)(entryOffset + 4UL), 4));
+                    ulong nameAbs = dataStart + nameRelOffset;
+                    if (nameAbs >= dataStart && nameAbs + 9UL <= chunkEnd
+                        && bytecode.AsSpan((int)nameAbs, 9).SequenceEqual("SV_Target"u8)
+                        && (nameAbs + 9UL == chunkEnd || bytecode[(int)(nameAbs + 9UL)] == 0)
+                        && semanticIndex < int.MaxValue)
+                    {
+                        if ((int)semanticIndex > maxIndex) maxIndex = (int)semanticIndex;
+                    }
+                }
+                colorTargetCount = maxIndex >= 0 ? maxIndex + 1 : 0;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static void ResolveUrpGBufferTargets(
+            IReadOnlyList<ShaderPreviewDraw> draws,
+            out bool hasShadowmask,
+            out bool hasRenderingLayers,
+            out PreviewTextureFormat[] formats)
+        {
+            bool smKw = false;
+            bool rlKw = false;
+            int maxTargetCount = 0;
+            bool anyDxbc = false;
+            for (int i = 0; i < draws.Count; i++)
+            {
+                var kw = draws[i].Pass.Keywords;
+                for (int ki = 0; ki < kw.Count; ki++)
+                {
+                    if (string.Equals(kw[ki], "SHADOWS_SHADOWMASK", StringComparison.Ordinal)) smKw = true;
+                    else if (string.Equals(kw[ki], "_WRITE_RENDERING_LAYERS", StringComparison.Ordinal)) rlKw = true;
+                }
+                if (TryCountDxbcColorTargets(draws[i].Pass.Fragment?.Bytecode, out int targetCount))
+                {
+                    anyDxbc = true;
+                    if (targetCount > maxTargetCount) maxTargetCount = targetCount;
+                }
+            }
+
+            if (anyDxbc)
+            {
+                if (maxTargetCount >= 6)
+                {
+                    hasShadowmask = true;
+                    hasRenderingLayers = true;
+                }
+                else if (maxTargetCount == 5)
+                {
+                    if (rlKw && !smKw)
+                    {
+                        hasShadowmask = false;
+                        hasRenderingLayers = true;
+                    }
+                    else
+                    {
+                        hasShadowmask = true;
+                        hasRenderingLayers = false;
+                    }
+                }
+                else
+                {
+                    hasShadowmask = false;
+                    hasRenderingLayers = false;
+                }
+            }
+            else
+            {
+                hasShadowmask = smKw;
+                hasRenderingLayers = rlKw;
+            }
+
+            formats = (hasShadowmask, hasRenderingLayers) switch
+            {
+                (true, true) => UrpGBufferShadowmaskLayersFormats,
+                (true, false) => UrpGBufferShadowmaskFormats,
+                (false, true) => UrpGBufferLayersFormats,
+                _ => SceneGBufferFormats
+            };
+        }
+
+        private static int ComputeUrpDBufferSurfaceDataFromDraws(IReadOnlyList<ShaderPreviewDraw> draws, Scene3DUrpRendererSettings? urpSettings)
+        {
+            int surfaceData = urpSettings?.DBufferSurfaceData ?? -1;
+            if (surfaceData >= 0)
+            {
+                return Math.Clamp(surfaceData, 0, 2);
+            }
+            int detected = 0;
+            for (int i = 0; i < draws.Count; i++)
+            {
+                var pass = draws[i].Pass;
+                if (pass.Keywords.Contains("_DBUFFER_MRT3", StringComparer.Ordinal)) return 2;
+                if (pass.Keywords.Contains("_DBUFFER_MRT2", StringComparer.Ordinal)) detected = Math.Max(detected, 1);
+                if (pass.State.ColorTargetBlends is { Count: >= 3 }) return 2;
+                if (pass.State.ColorTargetBlends is { Count: 2 }) detected = Math.Max(detected, 1);
+            }
+            return detected;
+        }
+
+        private static int ComputeUrpDBufferMrtCount(CompiledPass[] passes, Scene3DUrpRendererSettings? urpSettings)
+        {
+            if (urpSettings is { DBufferSurfaceData: >= 0 and <= 2 } s)
+            {
+                return s.DBufferSurfaceData + 1;
+            }
+            int detected = 1;
+            for (int i = 0; i < passes.Length; i++)
+            {
+                var pass = passes[i].Operation.Pass;
+                for (int ki = 0; ki < pass.Keywords.Count; ki++)
+                {
+                    if (string.Equals(pass.Keywords[ki], "_DBUFFER_MRT3", StringComparison.Ordinal)) return 3;
+                    if (string.Equals(pass.Keywords[ki], "_DBUFFER_MRT2", StringComparison.Ordinal)) detected = Math.Max(detected, 2);
+                }
+                if (pass.State.ColorTargetBlends is { Count: >= 3 }) return 3;
+                if (pass.State.ColorTargetBlends is { Count: 2 }) detected = Math.Max(detected, 2);
+            }
+            return detected;
         }
 
         private static bool ComputeMaterialUsesStencil(

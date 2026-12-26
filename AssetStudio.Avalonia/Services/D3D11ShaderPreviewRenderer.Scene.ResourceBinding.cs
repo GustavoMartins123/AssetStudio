@@ -387,21 +387,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     case DynamicStructuredKind.ForwardPlusZBins:
                         if (_dynamicForwardPlusZBinSb.IsValid)
                         {
-                            if (sb.DeclaredStride == 0 || sb.DeclaredStride == 16)
+                            if (sb.DeclaredStride is 0 or 16)
                             {
                                 return _dynamicForwardPlusZBinSb;
                             }
-                            ReportStructuredStrideMismatch(in sb, "16");
+                            if (sb.DeclaredStride == 4)
+                            {
+                                if (_dynamicForwardPlusZBinSb4.IsValid)
+                                {
+                                    return _dynamicForwardPlusZBinSb4;
+                                }
+                            }
+                            ReportStructuredStrideMismatch(in sb, "4/16");
                         }
                         break;
                     case DynamicStructuredKind.ForwardPlusTiles:
                         if (_dynamicForwardPlusTileSb.IsValid)
                         {
-                            if (sb.DeclaredStride == 0 || sb.DeclaredStride == 16)
+                            if (sb.DeclaredStride is 0 or 16)
                             {
                                 return _dynamicForwardPlusTileSb;
                             }
-                            ReportStructuredStrideMismatch(in sb, "16");
+                            if (sb.DeclaredStride == 4)
+                            {
+                                if (_dynamicForwardPlusTileSb4.IsValid)
+                                {
+                                    return _dynamicForwardPlusTileSb4;
+                                }
+                            }
+                            ReportStructuredStrideMismatch(in sb, "4/16");
                         }
                         break;
                 }
@@ -466,13 +480,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     return tex.StaticTexture;
                 }
                 case DynamicTextureKind.UrpCameraNormals:
-                    return frameCtx.UrpDepthNormalsReady && _urpCameraNormalsTexture.IsValid
-                        ? new(_urpCameraNormalsTexture, _depthCopy.Sampler)
-                        : tex.StaticTexture.Image.IsValid
-                            ? tex.StaticTexture
-                            : _urpCameraNormalsTexture.IsValid
-                                ? new(_urpCameraNormalsTexture, _depthCopy.Sampler)
-                                : new(EnsureHdrpWhite2D(), _depthCopy.Sampler);
+                    if (frameCtx.UrpDepthNormalsReady && _urpCameraNormalsTexture.IsValid)
+                    {
+                        return new(_urpCameraNormalsTexture, _depthCopy.Sampler);
+                    }
+                    if (tex.StaticTexture.Image.IsValid)
+                    {
+                        return tex.StaticTexture;
+                    }
+                    return new(EnsureUrpNeutralCameraNormalsFallback(), EnsureLinearClampSampler());
                 case DynamicTextureKind.BuiltInCameraDepthNormals:
                     if (!_warnedMissingDepthNormals)
                     {

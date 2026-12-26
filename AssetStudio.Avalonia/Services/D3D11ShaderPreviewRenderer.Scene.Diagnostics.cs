@@ -24,8 +24,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Hdrp = 4
         }
 
+        [Flags]
+        private enum DeferredGBufferLayouts : byte
+        {
+            None = 0,
+            UrpRawSigned = 1 << 0,
+            UrpOctahedral = 1 << 1,
+            BuiltInUnorm = 1 << 2,
+            Hdrp = 1 << 3
+        }
+
         private readonly Dictionary<(bool DoubleSided, bool FrontCcw, PreviewVertexLayoutKind Layout, bool RawRgba8), GpuGraphicsPipelineHandle> _diagSurfacePipelines = new();
         private DeferredGBufferLayout _lastDeferredGBufferLayout;
+        private DeferredGBufferLayouts _lastDeferredGBufferLayouts;
+        internal bool LastFrameHadMixedUrpDeferredLayouts =>
+            (_lastDeferredGBufferLayouts & (DeferredGBufferLayouts.UrpRawSigned | DeferredGBufferLayouts.UrpOctahedral))
+            == (DeferredGBufferLayouts.UrpRawSigned | DeferredGBufferLayouts.UrpOctahedral);
         private GpuGraphicsPipelineHandle _diagFullscreenPipeline;
         private GpuBufferHandle _diagFrameCb;
         private GpuBufferHandle _diagObjectCb;
@@ -576,7 +590,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         passCb.Flags |= (uint)DiagnosticPassFlags.DeferredGBufferUnormNormals;
                     }
-                    else if (_lastDeferredGBufferLayout == DeferredGBufferLayout.UrpOctahedral)
+                    else if (_lastDeferredGBufferLayout == DeferredGBufferLayout.UrpOctahedral
+                        || ((_lastDeferredGBufferLayouts & DeferredGBufferLayouts.UrpOctahedral) != 0
+                            && (_lastDeferredGBufferLayouts & DeferredGBufferLayouts.UrpRawSigned) == 0))
                     {
                         passCb.Flags |= (uint)DiagnosticPassFlags.DeferredGBufferOctNormals;
                     }

@@ -263,9 +263,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         remaining = Math.Max(0L, targetBytes - reclaimedBytes);
                     }
 
-                    if (remaining > 0L && (_hdrpAoScratch.IsValid || _hdrpAoTexture.IsValid || _urpAoTexture.IsValid))
+                    if (remaining > 0L && (_hdrpAoScratch.IsValid || _hdrpAoTexture.IsValid || _urpAoTexture.IsValid || _urpAoScratch.IsValid))
                     {
-                        long aoBytes = (long)_hdrpAoWidth * _hdrpAoHeight * 8L + (long)_urpAoWidth * _urpAoHeight;
+                        long aoBytes = (long)_hdrpAoWidth * _hdrpAoHeight * 8L
+                            + (long)_urpAoWidth * _urpAoHeight
+                            + (_urpAoScratch.IsValid ? (long)_urpAoScratchWidth * _urpAoScratchHeight * 4L : 0L);
                         ReleaseAmbientOcclusionTargets();
                         reclaimedBytes = SaturatingAddLong(reclaimedBytes, aoBytes);
                         evictedCount++;
@@ -824,6 +826,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                     ReleaseBuffer(_dynamicForwardPlusZBinSb);
                     ReleaseBuffer(_dynamicForwardPlusTileSb);
+                    DisposeUrpFeatureAndForwardPlusResources();
                     ReleaseBuffer(_skyVertexBuffer);
                     ReleaseBuffer(_skyIndexBuffer);
                     ReleaseBuffer(_skyConstantBuffer);

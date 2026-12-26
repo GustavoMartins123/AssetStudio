@@ -170,6 +170,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool UrpRenderingLayersReady;
             public bool UrpSsaoReady;
             public float UrpSsaoDirectLightingStrength;
+            public bool UrpForwardPlusActive;
+            public bool UrpDeferredPlusActive;
+            public Scene3DUrpRendererSettings? ResolvedUrpSettings;
+            public IReadOnlyList<Scene3DRendererFeatureDescriptor>? ResolvedUrpFeatures;
 
             public NumericsVector4 FogParamsLinear;
             public NumericsVector4 FogColorLinear;
@@ -346,32 +350,61 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ctx.MainLightShadowNormalBias = 0.4f;
             }
 
-            var urpSettings = sceneLighting?.Environment?.UrpSettings;
+            var activeEnv = sceneLighting?.Environment;
+            var activeCam = sceneLighting?.Camera;
+            var urpSettings = activeEnv?.ResolveUrpSettingsForCamera(activeCam);
+            ctx.ResolvedUrpSettings = urpSettings;
+            ctx.ResolvedUrpFeatures = activeEnv?.GetRendererFeaturesForCamera(activeCam)
+                ?? urpSettings?.RendererFeatures;
             var additionalLights = sceneLighting?.AdditionalLights;
             bool isHdrpEnv = sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
+            bool isLwrpEnv = urpSettings is { UrpGeneration: >= 4 and <= 6 };
+            bool explicitNonClustered = urpSettings is { RenderingMode: 0 or 1 };
             bool urpForwardPlusActive = !isHdrpEnv
                 && (anyForwardPlusMaterial
-                    || urpSettings is { IsForwardPlus: true }
-                    || (additionalLights?.Count ?? 0) > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights
-                    || _reflectionProbes.Count > 2);
+                    || (!isLwrpEnv && urpSettings is { UsesClusteredLighting: true })
+                    || (!isLwrpEnv && !explicitNonClustered
+                        && ((additionalLights?.Count ?? 0) > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights
+                            || _reflectionProbes.Count > 2)));
+            ctx.UrpForwardPlusActive = urpForwardPlusActive;
+            ctx.UrpDeferredPlusActive = !isHdrpEnv && !isLwrpEnv && urpSettings is { IsDeferredPlus: true };
 
             if ((needsProbeAtlas || (urpForwardPlusActive && _reflectionProbes.Count > 0)) && options.UnifiedMode)
             {
                 ctx.ReflectionAtlas = GetProbeAtlas(token);
             }
 
-            // Pack additional lights (URP Forward + Forward+ with Z-bin/tile clustering and probe bounds), cached across unchanged frames
+            // Pack additional lights (URP Forward + Forward+ with aspect-aware Z-bin/tile clustering and probe bounds), cached across unchanged frames
             int probeCount = ctx.ReflectionAtlas?.Position.Length ?? 0;
             ForwardPlusClusterCamera? clusterCam = null;
             if (urpForwardPlusActive && ((additionalLights?.Count ?? 0) + probeCount) > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights)
             {
+                var (_, _, vpW, vpH, _) = ResolveCameraViewport(sceneLighting, width, height);
+                int clusterTilesX = 16;
+                int clusterTilesY = 9;
+                if (vpW > 0 && vpH > 0)
+                {
+                    float aspect = MathF.Max(0.1f, (float)vpW / vpH);
+                    if (aspect >= 1f)
+                    {
+                        clusterTilesY = Math.Max(1, (int)MathF.Round(MathF.Sqrt(144f / aspect)));
+                        clusterTilesX = Math.Max(1, (int)MathF.Round(clusterTilesY * aspect));
+                    }
+                    else
+                    {
+                        clusterTilesX = Math.Max(1, (int)MathF.Round(MathF.Sqrt(144f * aspect)));
+                        clusterTilesY = Math.Max(1, (int)MathF.Round(clusterTilesX / aspect));
+                    }
+                }
                 clusterCam = new ForwardPlusClusterCamera(
                     ViewLH: view,
                     ProjectionLH: renderProjection,
                     NearClip: near,
                     FarClip: far,
                     IsOrthographic: PipelineUniformContext.IsOrthographic(renderProjection),
-                    FlipScreenY: true);
+                    FlipScreenY: true,
+                    TileCountX: clusterTilesX,
+                    TileCountY: clusterTilesY);
             }
             ctx.PackedAdditionalLinear = isHdrpEnv
                 ? SceneFrameContext.EmptyUrpLights
@@ -381,6 +414,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if ((anyForwardPlusMaterial || urpForwardPlusActive) && (options.UnifiedMode || ctx.HasDynamicAdditionalLights))
             {
                 UploadForwardPlusStructuredBuffers(ctx.PackedAdditionalLinear);
+                UploadOrResizeMutableStructuredBuffer(
+                    ref _dynamicForwardPlusZBinSb4,
+                    ref _dynamicForwardPlusZBinSb4ByteLen,
+                    ctx.PackedAdditionalLinear.ZBinBufferBytes,
+                    stride: 4);
+                UploadOrResizeMutableStructuredBuffer(
+                    ref _dynamicForwardPlusTileSb4,
+                    ref _dynamicForwardPlusTileSb4ByteLen,
+                    ctx.PackedAdditionalLinear.TileBufferBytes,
+                    stride: 4);
             }
 
             bool isHdrp = anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;

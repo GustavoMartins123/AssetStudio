@@ -128,11 +128,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         out List<ShaderPreviewDraw> draws,
         out HashSet<string> grabTextures,
         out bool isDeferredGBuffer,
+        out string errorReason) =>
+        TryExtractSceneDraws(scene, out draws, out grabTextures, out isDeferredGBuffer, out _, out errorReason);
+
+    private static bool TryExtractSceneDraws(
+        ShaderPreviewScene scene,
+        out List<ShaderPreviewDraw> draws,
+        out HashSet<string> grabTextures,
+        out bool isDeferredGBuffer,
+        out List<ShaderPreviewDraw>? deferredAddPasses,
         out string errorReason)
     {
         draws = [with(capacity: scene.Operations.Count)];
         grabTextures = [with(StringComparer.Ordinal)];
         isDeferredGBuffer = false;
+        deferredAddPasses = null;
         errorReason = string.Empty;
 
         // Material previews resolve each GBuffer separately. A scene resolves all its opaque materials together.
@@ -159,10 +169,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         bool deferredWithResolve = allDraws.Length >= 2
             && allDraws[^1].Pass.PassName.Equals(resolveName, StringComparison.Ordinal)
             && allDraws[^1].Geometry == ShaderPreviewGeometry.ScreenQuad
-            && allDraws[..^1].All(d => d.Pass.LightMode.Equals(gbufferMode, StringComparison.OrdinalIgnoreCase));
+            && allDraws[..^1].Any(d => d.Pass.LightMode.Equals(gbufferMode, StringComparison.OrdinalIgnoreCase))
+            && allDraws[..^1].All(d => d.Pass.LightMode.Equals(gbufferMode, StringComparison.OrdinalIgnoreCase)
+                || (!hdrp && !builtIn && d.IsTerrainLayerAddPass));
         bool bareDeferred = !deferredWithResolve
             && allDraws.Length >= 1
-            && allDraws.All(d => d.Pass.LightMode.Equals(gbufferMode, StringComparison.OrdinalIgnoreCase));
+            && allDraws.Any(d => d.Pass.LightMode.Equals(gbufferMode, StringComparison.OrdinalIgnoreCase))
+            && allDraws.All(d => d.Pass.LightMode.Equals(gbufferMode, StringComparison.OrdinalIgnoreCase)
+                || (!hdrp && !builtIn && d.IsTerrainLayerAddPass));
 
         if (deferredWithResolve || bareDeferred)
         {
@@ -178,7 +192,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             for (int i = 0; i < drawLimit; i++)
             {
-                draws.Add(allDraws[i]);
+                var candidate = allDraws[i];
+                if (!hdrp && !builtIn && candidate.IsTerrainLayerAddPass
+                    && !candidate.Pass.LightMode.Equals(gbufferMode, StringComparison.OrdinalIgnoreCase))
+                {
+                    (deferredAddPasses ??= []).Add(candidate);
+                }
+                else
+                {
+                    draws.Add(candidate);
+                }
             }
             return true;
         }
@@ -252,9 +275,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return false;
         }
 
-        if (!TryExtractSceneDraws(scene, out var draws, out var grabTextures, out bool isDeferredGBuffer, out reason))
+        if (!TryExtractSceneDraws(scene, out var draws, out var grabTextures, out bool isDeferredGBuffer, out var deferredAddPasses, out reason))
         {
             return false;
+        }
+
+        if (deferredAddPasses is { Count: > 0 })
+        {
+            draws.AddRange(deferredAddPasses);
         }
 
         for (int i = 0; i < draws.Count; i++)

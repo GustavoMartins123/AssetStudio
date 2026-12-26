@@ -14,11 +14,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     {
         private const int MipsPerAtlasProbe = 7;
         internal const int MaxProbeAtlasDimension = 4096;
+        private const int MaxHardwareProbeAtlasDimension = 16384;
 
         internal static (int Width, int Height, int EffectiveMaxFaceSize, (int X, int Y)[] Locations, List<(int Probe, int Mip, int Size)> Tiles)
             ComputeProbeAtlasLayout(IReadOnlyList<(int FaceSize, int MipCount)> probes, int maxDimension = MaxProbeAtlasDimension)
         {
-            int cap = Math.Clamp(maxDimension, 16, 8192);
+            int cap = Math.Clamp(maxDimension, 16, MaxHardwareProbeAtlasDimension);
             int maxFaceCap = Math.Max(1, cap / 4);
             var tiles = new List<(int Probe, int Mip, int Size)>(probes.Count * MipsPerAtlasProbe);
 
@@ -115,7 +116,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     var size = p.BoxMaxUnity - p.BoxMinUnity;
                     return MathF.Abs(size.X * size.Y * size.Z);
                 })
-                .Take(64)
                 .ToArray();
             var atlas = new ProbeAtlas(probes.Length);
             var probeSizes = new (int FaceSize, int MipCount)[probes.Length];
@@ -136,8 +136,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 atlas.ClusterBounds[i] = new Pipelines.ForwardPlusProbeBounds(probe.BoxMinUnity - pad, probe.BoxMaxUnity + pad);
             }
 
-            var (width, height, _, locations, tiles) = ComputeProbeAtlasLayout(probeSizes, MaxProbeAtlasDimension);
-            if (width <= 0 || height <= 0 || width > MaxProbeAtlasDimension || height > MaxProbeAtlasDimension)
+            int atlasCap = MaxProbeAtlasDimension;
+            var (width, height, _, locations, tiles) = ComputeProbeAtlasLayout(probeSizes, atlasCap);
+            while ((width <= 0 || height <= 0 || width > atlasCap || height > atlasCap) && atlasCap < MaxHardwareProbeAtlasDimension)
+            {
+                atlasCap = Math.Min(MaxHardwareProbeAtlasDimension, atlasCap * 2);
+                (width, height, _, locations, tiles) = ComputeProbeAtlasLayout(probeSizes, atlasCap);
+            }
+            if (width <= 0 || height <= 0 || width > atlasCap || height > atlasCap)
             {
                 return null;
             }
@@ -173,7 +179,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             catch (Exception ex)
             {
-                Logger.Warning($"ProbeAtlas allocation ({width}x{height}) skipped: {ex.Message}");
+                Logger.Warning($"ProbeAtlas allocation ({width}x{height}) on {_device.BackendKind} skipped: {ex.Message}");
                 return null;
             }
             try

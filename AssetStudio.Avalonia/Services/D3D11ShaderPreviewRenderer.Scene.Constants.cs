@@ -229,9 +229,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 values.Remove("_SubtractiveShadowColor");
             }
 
-            // Additional lights count + Forward+ params
-            values["_AdditionalLightsCount"] = new NumericsVector4(
-                Math.Min(frameCtx.PackedAdditionalLinear.Count, UrpRenderPipelineProvider.MaxPerObjectAdditionalLights), 0f, 0f, 0f);
+            // Additional lights count + Forward+ params (full light count when Forward+/Clustered is active)
+            int visibleAdditionalLightCount = frameCtx.UrpForwardPlusActive
+                ? frameCtx.PackedAdditionalLinear.Count
+                : Math.Min(frameCtx.PackedAdditionalLinear.Count, UrpRenderPipelineProvider.MaxPerObjectAdditionalLights);
+            values["_AdditionalLightsCount"] = new NumericsVector4(visibleAdditionalLightCount, 0f, 0f, 0f);
             values["_FPParams0"] = frameCtx.PackedAdditionalLinear.FpParams0;
             values["_FPParams1"] = frameCtx.PackedAdditionalLinear.FpParams1;
             values["_FPParams2"] = frameCtx.PackedAdditionalLinear.FpParams2;

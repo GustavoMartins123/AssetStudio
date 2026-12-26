@@ -26,6 +26,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float DrawOrder,
             bool IsDBuffer,
             bool IsScreenSpace,
+            bool IsGBuffer,
             bool HasEmissive,
             bool IsEmissiveOnly);
 
@@ -35,12 +36,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return order != 0 ? order : a.SourceIndex.CompareTo(b.SourceIndex);
         };
 
+        private static readonly List<Scene3DShaderDraw> EmptyDrawList = [];
+
         private Scene3DHdrpDecalProjectorDraw[] _urpDecalProjectors = [];
         private readonly List<VisibleUrpProjector> _visibleUrpProjectorsScratch = new();
+        private readonly List<Scene3DShaderDraw> _urpDBufferMeshDecalsScratch = new();
+        private readonly List<Scene3DShaderDraw> _urpGBufferMeshDecalsScratch = new();
+        private readonly List<Scene3DShaderDraw> _urpScreenSpaceMeshDecalsScratch = new();
+        private readonly List<Scene3DShaderDraw> _urpEmissiveMeshDecalsScratch = new();
+        private readonly List<Scene3DRendererFeatureDescriptor> _sortedUrpFeaturesScratch = new();
+        private readonly Dictionary<int, SceneMaterial> _urpFeatureMaterials = new();
         private readonly List<int> _urpDepthNormalsIndicesScratch = new();
         private bool _anyVisibleUrpDBufferProjector;
         private bool _anyVisibleUrpScreenSpaceProjector;
+        private bool _anyVisibleUrpGBufferProjector;
         private bool _anyVisibleUrpEmissiveProjector;
+        private bool _anyVisibleUrpDBufferMeshDecal;
+        private bool _anyVisibleUrpGBufferMeshDecal;
+        private bool _anyVisibleUrpScreenSpaceMeshDecal;
+        private bool _anyVisibleUrpEmissiveMeshDecal;
         private readonly GpuTextureHandle[] _urpDBuffer = new GpuTextureHandle[3];
         private GpuTextureHandle[] _urpDBufferExtra = [];
         private int _urpDBufferWidth;
@@ -50,6 +64,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _urpCameraNormalsTexture;
         private int _urpCameraNormalsWidth;
         private int _urpCameraNormalsHeight;
+        private GpuTextureHandle _urpNeutralNormalsFallbackTex;
         private GpuTextureHandle _urpRenderingLayersTexture;
         private int _urpRenderingLayersWidth;
         private int _urpRenderingLayersHeight;
@@ -69,6 +84,190 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 copy[i] = projectors[i];
             }
             _urpDecalProjectors = copy;
+        }
+
+        public void SetUrpFeatureMaterial(int featureOrderKey, ShaderPreviewScene? scene)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_urpFeatureMaterials.Remove(featureOrderKey, out var previous))
+            {
+                using (_device.EnterContextScope())
+                {
+                    foreach (var cb in previous.OwnedConstantBuffers)
+                    {
+                        ReleaseBuffer(cb);
+                    }
+                }
+            }
+
+            if (scene == null)
+            {
+                return;
+            }
+
+            var compiled = CompileUrpFeatureMaterial(scene);
+            _urpFeatureMaterials[featureOrderKey] = compiled;
+        }
+
+        public void ClearUrpFeatureMaterials()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_urpFeatureMaterials.Count == 0)
+            {
+                return;
+            }
+            using (_device.EnterContextScope())
+            {
+                foreach (var mat in _urpFeatureMaterials.Values)
+                {
+                    foreach (var cb in mat.OwnedConstantBuffers)
+                    {
+                        ReleaseBuffer(cb);
+                    }
+                }
+            }
+            _urpFeatureMaterials.Clear();
+        }
+
+        internal void DisposeUrpFeatureAndForwardPlusResources()
+        {
+            foreach (var mat in _urpFeatureMaterials.Values)
+            {
+                foreach (var cb in mat.OwnedConstantBuffers)
+                {
+                    ReleaseBuffer(cb);
+                }
+            }
+            _urpFeatureMaterials.Clear();
+            ReleaseBuffer(_dynamicForwardPlusZBinSb4);
+            ReleaseBuffer(_dynamicForwardPlusTileSb4);
+            _dynamicForwardPlusZBinSb4 = default;
+            _dynamicForwardPlusTileSb4 = default;
+            _dynamicForwardPlusZBinSb4ByteLen = 0;
+            _dynamicForwardPlusTileSb4ByteLen = 0;
+            ReleaseTexture(_urpNeutralNormalsFallbackTex);
+            _urpNeutralNormalsFallbackTex = default;
+        }
+
+        private SceneMaterial CompileUrpFeatureMaterial(ShaderPreviewScene scene)
+        {
+            var draws = new List<ShaderPreviewDraw>(scene.Operations.Count);
+            var grabTextures = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < scene.Operations.Count; i++)
+            {
+                if (scene.Operations[i] is ShaderPreviewDraw d) draws.Add(d);
+                else if (scene.Operations[i] is ShaderPreviewGrab g) grabTextures.Add(g.TextureName);
+            }
+            if (draws.Count == 0)
+            {
+                throw new NotSupportedException("URP renderer feature material has no draw passes.");
+            }
+
+            bool isLinear = scene.LinearColorSpace;
+            bool isSrp = scene.UniversalPipeline || scene.PipelineKind != RenderPipelineKind.BuiltIn;
+            var sharedFrameValues = GetOrCreateSharedFrameValues(isLinear, scene.CameraTextures, grabTextures);
+            var ownedConstantBuffers = new List<GpuBufferHandle>();
+            var compiledPasses = new CompiledPass[draws.Count];
+            var materialTextures = new Dictionary<string, ShaderPreviewRenderer.GpuTexture>(StringComparer.Ordinal);
+            _probeFrameValuesScratch.Clear();
+            PopulateLegacyFrameValuesFromNames(_probeFrameValuesScratch, sharedFrameValues.CameraAndGrabTextures, isLinear,
+                ProbeTargetSize, ProbeTargetSize, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, sceneLighting: null);
+
+            bool committed = false;
+            try
+            {
+                using (_device.EnterContextScope())
+                {
+                    for (int i = 0; i < draws.Count; i++)
+                    {
+                        var draw = draws[i];
+                        if (HasUnsupportedScenePassVariant(draw.Pass, out string reason))
+                        {
+                            throw new NotSupportedException(reason);
+                        }
+                        var gpu = GetPassDeferred(draw.Pass);
+                        Dictionary<string, Vec4>? ownValuesTarget = null;
+                        IReadOnlyDictionary<string, Vec4> effectiveFrameValues = sharedFrameValues.Values;
+                        IReadOnlyDictionary<string, Vec4> effectiveProbeValues = _probeFrameValuesScratch;
+                        if (draw.Values is { Count: > 0 } ownValues)
+                        {
+                            ownValuesTarget = new Dictionary<string, Vec4>(_probeFrameValuesScratch, StringComparer.Ordinal);
+                            foreach (var (k, v) in ownValues) ownValuesTarget[k] = v;
+                            effectiveFrameValues = ownValuesTarget;
+                            effectiveProbeValues = ownValuesTarget;
+                        }
+                        var frameDraw = draw with { Values = effectiveFrameValues };
+                        var probeDraw = draw with { Values = effectiveProbeValues, Matrices = IdentityObjectMatrices };
+                        var vs = CompileStage(scene, draw, probeDraw, draw.Pass.Vertex, gpu.UnusedVertexParameter,
+                            gpu.VertexStructuredDecls, isSrp, materialTextures, ownedConstantBuffers, isForwardBase: false,
+                            grabTextures: grabTextures, stageKind: ShaderPreviewProgramKind.Vertex,
+                            passDomain: PerFramePassDomain.MainCamera, isLinear: isLinear);
+                        var ps = CompileStage(scene, draw, probeDraw, draw.Pass.Fragment, unusedVertexParameter: null,
+                            gpu.FragmentStructuredDecls, isSrp, materialTextures, ownedConstantBuffers, isForwardBase: false,
+                            grabTextures: grabTextures, stageKind: ShaderPreviewProgramKind.Pixel,
+                            passDomain: PerFramePassDomain.MainCamera, isLinear: isLinear);
+                        compiledPasses[i] = new CompiledPass(draw, frameDraw, ownValuesTarget, gpu, vs, ps, null, null, null);
+                    }
+
+                    var stripped = StripUploadedTexturePixels(scene);
+                    var material = new SceneMaterial(
+                        stripped,
+                        compiledPasses,
+                        shadowCasterPass: null,
+                        shadowCasterFrameValues: null,
+                        forwardAddPass: null,
+                        transparent: false,
+                        isLinear: isLinear,
+                        isDeferredGBuffer: false,
+                        usesScreenSpaceShadow: false,
+                        hasAlphaTestShadowFallback: false,
+                        alphaTestShadowBaseMap: default,
+                        alphaTestShadowUvST: new Vec4(1f, 1f, 0f, 0f),
+                        alphaTestShadowCutoff: 0.5f,
+                        alphaTestShadowAlphaScale: 1f,
+                        grabTextures: grabTextures,
+                        sharedFrameValues: sharedFrameValues,
+                        ownedConstantBuffers: ownedConstantBuffers);
+                    foreach (var kv in materialTextures)
+                    {
+                        material.Textures.Add(kv.Key, kv.Value);
+                    }
+                    committed = true;
+                    return material;
+                }
+            }
+            catch
+            {
+                if (!committed)
+                {
+                    using (_device.EnterContextScope())
+                    {
+                        foreach (var cb in ownedConstantBuffers) ReleaseBuffer(cb);
+                    }
+                }
+                throw;
+            }
+        }
+
+        private GpuTextureHandle EnsureUrpNeutralCameraNormalsFallback()
+        {
+            if (_urpNeutralNormalsFallbackTex.IsValid)
+            {
+                return _urpNeutralNormalsFallbackTex;
+            }
+
+            ReadOnlySpan<byte> neutralPixels = [0, 0, 0x00, 0x3C, 0, 0, 0, 0];
+            _urpNeutralNormalsFallbackTex = _device.CreateTexture(
+                new PreviewTextureDesc(
+                    Width: 1,
+                    Height: 1,
+                    Format: PreviewTextureFormat.Rgba16Float,
+                    Usage: PreviewTextureUsage.ShaderResource,
+                    MipLevels: 1,
+                    ArraySize: 1),
+                neutralPixels,
+                [new PreviewTextureSubresource(0, 8, 8, 8)]);
+            return _urpNeutralNormalsFallbackTex;
         }
 
         private void EnsureUrpDBuffer(int width, int height, int mrtCount)
@@ -139,7 +338,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _visibleUrpProjectorsScratch.Clear();
             _anyVisibleUrpDBufferProjector = false;
             _anyVisibleUrpScreenSpaceProjector = false;
+            _anyVisibleUrpGBufferProjector = false;
             _anyVisibleUrpEmissiveProjector = false;
+            _anyVisibleUrpDBufferMeshDecal = _urpDBufferMeshDecalsScratch.Count > 0;
+            _anyVisibleUrpGBufferMeshDecal = _urpGBufferMeshDecalsScratch.Count > 0;
+            _anyVisibleUrpScreenSpaceMeshDecal = _urpScreenSpaceMeshDecalsScratch.Count > 0;
+            _anyVisibleUrpEmissiveMeshDecal = _urpEmissiveMeshDecalsScratch.Count > 0;
 
             var projectors = _urpDecalProjectors;
             if (projectors.Length == 0)
@@ -177,15 +381,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 float drawOrder = mat.Scene.Values.TryGetValue("_DrawOrder", out var ov) ? ov.X : 0f;
                 bool isDBuffer = mat.IsUrpDBufferDecalProjector;
                 bool isScreenSpace = mat.IsUrpScreenSpaceDecalProjector;
+                bool isGBuffer = mat.IsUrpGBufferDecalProjector;
                 bool isEmissiveOnly = mat.IsUrpEmissiveOnlyDecalProjector;
                 bool hasEmissive = isEmissiveOnly || mat.UrpDecalEmissivePass != null;
 
                 _anyVisibleUrpDBufferProjector |= isDBuffer;
                 _anyVisibleUrpScreenSpaceProjector |= isScreenSpace;
+                _anyVisibleUrpGBufferProjector |= isGBuffer;
                 _anyVisibleUrpEmissiveProjector |= hasEmissive;
 
                 _visibleUrpProjectorsScratch.Add(new VisibleUrpProjector(
-                    i, entry.MaterialKey, proj, uniforms, drawOrder, isDBuffer, isScreenSpace, hasEmissive, isEmissiveOnly));
+                    i, entry.MaterialKey, proj, uniforms, drawOrder, isDBuffer, isScreenSpace, isGBuffer, hasEmissive, isEmissiveOnly));
             }
 
             if (_visibleUrpProjectorsScratch.Count > 1)
@@ -194,30 +400,120 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private static bool HasUrpFeatureKind(IReadOnlyList<Scene3DRendererFeatureDescriptor>? features, Scene3DUrpFeatureKind kind, out bool anyActive, out bool anyInactiveOnly)
+        {
+            anyActive = false;
+            anyInactiveOnly = false;
+            if (features == null || features.Count == 0)
+            {
+                return false;
+            }
+            bool found = false;
+            for (int i = 0; i < features.Count; i++)
+            {
+                if (features[i].Kind != kind) continue;
+                found = true;
+                if (features[i].IsActive) anyActive = true;
+            }
+            anyInactiveOnly = found && !anyActive;
+            return found;
+        }
+
+        private static bool HasUrpFeatureAtOrAfter(IReadOnlyList<Scene3DRendererFeatureDescriptor>? features, Scene3DUrpFeatureKind kind, int minEvent)
+        {
+            if (features == null) return false;
+            for (int i = 0; i < features.Count; i++)
+            {
+                var f = features[i];
+                if (f.IsActive && f.Kind == kind && f.RenderPassEvent >= minEvent)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasUrpFullScreenRequirement(IReadOnlyList<Scene3DRendererFeatureDescriptor>? features, int flagBit)
+        {
+            if (features == null) return false;
+            for (int i = 0; i < features.Count; i++)
+            {
+                var f = features[i];
+                if (f.IsActive && f.Kind == Scene3DUrpFeatureKind.FullScreenPass && (f.FullScreenRequirements & flagBit) != 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsUrpScreenSpaceShadowsActive(
+            Scene3DUrpRendererSettings? urpSettings,
+            IReadOnlyList<Scene3DRendererFeatureDescriptor>? urpFeatures,
+            bool anyUrpScreenSpaceShadow)
+        {
+            bool hasFeature = HasUrpFeatureKind(urpFeatures, Scene3DUrpFeatureKind.ScreenSpaceShadows, out bool active, out bool inactiveOnly);
+            if (hasFeature && active) return true;
+            if (anyUrpScreenSpaceShadow) return true;
+            if (urpSettings is { ScreenSpaceShadowsEnabled: true } && !inactiveOnly) return true;
+            return false;
+        }
+
+        private static bool IsUrpSsaoActive(
+            Scene3DUrpRendererSettings? urpSettings,
+            IReadOnlyList<Scene3DRendererFeatureDescriptor>? urpFeatures)
+        {
+            if (urpSettings is not { SsaoEnabled: true, SsaoIntensity: > 0.001f })
+            {
+                return false;
+            }
+            HasUrpFeatureKind(urpFeatures, Scene3DUrpFeatureKind.ScreenSpaceAmbientOcclusion, out _, out bool inactiveOnly);
+            return !inactiveOnly;
+        }
+
+        private static bool IsUrpSsaoAfterOpaque(
+            Scene3DUrpRendererSettings? urpSettings,
+            IReadOnlyList<Scene3DRendererFeatureDescriptor>? urpFeatures) =>
+            urpSettings is { SsaoAfterOpaque: true }
+            || HasUrpFeatureAtOrAfter(urpFeatures, Scene3DUrpFeatureKind.ScreenSpaceAmbientOcclusion, (int)UrpRenderPassEvent.AfterRenderingOpaques);
+
         private void RenderUrpPrepass(
             List<Scene3DShaderDraw> opaqueLinear,
             List<Scene3DShaderDraw> opaqueDeferred,
             SceneFrameContext frameCtx,
             bool anyUrpDepthNormalsMaterial,
             bool anyUrpSamplesCameraNormals,
+            bool anyUrpScreenSpaceShadow,
+            bool anyOpaqueSamplesCamera,
+            bool anySrpMaterial,
+            bool urpNeedsDepthTexture,
+            bool urpNeedsNormalsTexture,
+            CameraDepthViews depthViews,
             CancellationToken token,
-            List<Scene3DShaderDraw>? opaqueGamma = null)
+            List<Scene3DShaderDraw>? opaqueGamma = null,
+            bool skipGeometry = false)
         {
             frameCtx.UrpDepthNormalsReady = false;
             frameCtx.UrpRenderingLayersReady = false;
             frameCtx.UrpSsaoReady = false;
             frameCtx.UrpSsaoDirectLightingStrength = 0f;
 
-            if (frameCtx.IsHdrpScene)
+            if (frameCtx.IsHdrpScene || skipGeometry)
             {
                 _visibleUrpProjectorsScratch.Clear();
                 _anyVisibleUrpDBufferProjector = false;
                 _anyVisibleUrpScreenSpaceProjector = false;
+                _anyVisibleUrpGBufferProjector = false;
                 _anyVisibleUrpEmissiveProjector = false;
+                _anyVisibleUrpDBufferMeshDecal = false;
+                _anyVisibleUrpGBufferMeshDecal = false;
+                _anyVisibleUrpScreenSpaceMeshDecal = false;
+                _anyVisibleUrpEmissiveMeshDecal = false;
                 return;
             }
 
-            var urpSettings = frameCtx.SceneLighting?.Environment?.UrpSettings;
+            var urpSettings = frameCtx.ResolvedUrpSettings;
+            var urpFeatures = frameCtx.ResolvedUrpFeatures;
             CollectVisibleUrpDecalProjectors(frameCtx, urpSettings);
 
             int requiredDBufferCount = 0;
@@ -241,12 +537,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     var vis = _visibleUrpProjectorsScratch[i];
                     if (!vis.IsDBuffer) continue;
-                    var kw = GetMaterialByKey(vis.MaterialKey).Passes[0].Operation.Pass.Keywords;
-                    for (int ki = 0; ki < kw.Count; ki++)
-                    {
-                        if (string.Equals(kw[ki], "_DBUFFER_MRT3", StringComparison.Ordinal)) { requiredDBufferCount = Math.Max(requiredDBufferCount, 3); break; }
-                        if (string.Equals(kw[ki], "_DBUFFER_MRT2", StringComparison.Ordinal)) requiredDBufferCount = Math.Max(requiredDBufferCount, 2);
-                    }
+                    requiredDBufferCount = Math.Max(requiredDBufferCount, GetMaterialByKey(vis.MaterialKey).UrpDBufferMrtCount);
+                }
+            }
+            if (_anyVisibleUrpDBufferMeshDecal)
+            {
+                requiredDBufferCount = Math.Max(requiredDBufferCount, 1);
+                for (int i = 0; i < _urpDBufferMeshDecalsScratch.Count; i++)
+                {
+                    requiredDBufferCount = Math.Max(requiredDBufferCount, GetMaterialByKey(_urpDBufferMeshDecalsScratch[i].MaterialKey).UrpDBufferMrtCount);
                 }
             }
 
@@ -264,16 +563,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
-            bool ssaoEnabled = urpSettings is { SsaoEnabled: true, SsaoIntensity: > 0.001f };
+            bool ssaoEnabled = IsUrpSsaoActive(urpSettings, urpFeatures);
+            bool ssaoAfterOpaque = IsUrpSsaoAfterOpaque(urpSettings, urpFeatures);
+            bool sssActive = frameCtx.ShadowActive && IsUrpScreenSpaceShadowsActive(urpSettings, urpFeatures, anyUrpScreenSpaceShadow);
+            bool anyUrpDecals = _visibleUrpProjectorsScratch.Count > 0
+                || _anyVisibleUrpDBufferMeshDecal
+                || _anyVisibleUrpGBufferMeshDecal
+                || _anyVisibleUrpScreenSpaceMeshDecal
+                || _anyVisibleUrpEmissiveMeshDecal;
             bool needsDepthNormals = anyUrpDepthNormalsMaterial
                 && (ssaoEnabled
-                    || _visibleUrpProjectorsScratch.Count > 0
+                    || anyUrpDecals
                     || anyUrpSamplesCameraNormals
+                    || urpNeedsNormalsTexture
                     || urpSettings is { RequiresDepthNormalsPrepass: true });
 
             if (needsDepthNormals)
             {
-                bool writeRenderingLayers = urpSettings is { DecalLayers: true };
+                bool writeRenderingLayers = urpSettings is { DecalLayers: true } or { LightLayers: true };
                 EnsureUrpDepthNormalsTargets(frameCtx.Width, frameCtx.Height, writeRenderingLayers);
                 _device.ClearBindings();
                 _device.ClearColor(_urpCameraNormalsTexture, Vec4.Zero);
@@ -284,22 +591,30 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 Span<Vec4> frustumPlanes = stackalloc Vec4[6];
                 SceneVisibility.ExtractFrustumPlanes6(in frameCtx.ViewProj, IsReversedZProjection(in frameCtx.RenderProjection), frustumPlanes);
-                DrawUrpDepthNormalsPrepass(opaqueLinear, frameCtx, token, writeRenderingLayers, frustumPlanes);
-                DrawUrpDepthNormalsPrepass(opaqueDeferred, frameCtx, token, writeRenderingLayers, frustumPlanes);
+                bool wroteAnyRenderingLayers = false;
+                wroteAnyRenderingLayers |= DrawUrpDepthNormalsPrepass(opaqueLinear, frameCtx, token, writeRenderingLayers, frustumPlanes);
+                wroteAnyRenderingLayers |= DrawUrpDepthNormalsPrepass(opaqueDeferred, frameCtx, token, writeRenderingLayers, frustumPlanes);
                 if (opaqueGamma is { Count: > 0 })
                 {
-                    DrawUrpDepthNormalsPrepass(opaqueGamma, frameCtx, token, writeRenderingLayers, frustumPlanes);
+                    wroteAnyRenderingLayers |= DrawUrpDepthNormalsPrepass(opaqueGamma, frameCtx, token, writeRenderingLayers, frustumPlanes);
                 }
                 _device.ClearBindings();
 
                 frameCtx.UrpDepthNormalsReady = true;
-                frameCtx.UrpRenderingLayersReady = writeRenderingLayers;
+                frameCtx.UrpRenderingLayersReady = wroteAnyRenderingLayers;
             }
 
-            if (ssaoEnabled || _anyVisibleUrpDBufferProjector)
+            bool needDepthCopyBeforeOpaques = urpNeedsDepthTexture
+                || (anyOpaqueSamplesCamera && anySrpMaterial)
+                || _anyVisibleUrpDBufferProjector
+                || _anyVisibleUrpDBufferMeshDecal
+                || (ssaoEnabled && !ssaoAfterOpaque)
+                || sssActive;
+
+            if (needDepthCopyBeforeOpaques)
             {
-                // Populate depth for opaque URP materials that do not have a DepthNormals pass so
-                // both SSAO and DBuffer decals reconstruct depth accurately on every real opaque mesh.
+                // Populate depth for opaque materials that do not have a DepthNormals pass so depth copies,
+                // SSAO, screen-space shadows, and DBuffer decals reconstruct real scene depth before opaques.
                 DrawDepthPrePassForBuiltIn(opaqueLinear, frameCtx, token, skipUrpDepthNormals: needsDepthNormals);
                 DrawDepthPrePassForBuiltIn(opaqueDeferred, frameCtx, token, skipUrpDepthNormals: needsDepthNormals);
                 if (opaqueGamma is { Count: > 0 })
@@ -307,26 +622,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DrawDepthPrePassForBuiltIn(opaqueGamma, frameCtx, token, skipUrpDepthNormals: needsDepthNormals);
                 }
                 _device.ClearBindings();
+                CopyCameraDepth(depthViews | CameraDepthViews.Texture2D);
+                _device.ClearBindings();
             }
 
-            if (ssaoEnabled && urpSettings.HasValue)
+            if (sssActive && !frameCtx.ScreenSpaceShadowReady)
+            {
+                ExecuteScreenSpaceShadowCollector(frameCtx);
+            }
+
+            if (ssaoEnabled && !ssaoAfterOpaque && urpSettings.HasValue)
             {
                 RenderUrpSsao(frameCtx, urpSettings.Value);
             }
 
-            if (_anyVisibleUrpDBufferProjector)
+            if (_anyVisibleUrpDBufferProjector || _anyVisibleUrpDBufferMeshDecal)
             {
-                _device.ClearBindings();
-                CopyCameraDepth(CameraDepthViews.Texture2D);
-                _device.ClearBindings();
-
                 _urpDBufferDirty = true;
                 DrawVisibleUrpDBufferDecalProjectors(frameCtx, token, requiredDBufferCount);
+                DrawUrpMeshDecalList(_urpDBufferMeshDecalsScratch, _urpDBuffer[0],
+                    requiredDBufferCount >= 2 ? _urpDBuffer[1] : default,
+                    requiredDBufferCount >= 3 ? _urpDBufferExtra : null,
+                    frameCtx, token, "UrpDBufferMesh");
                 _device.ClearBindings();
             }
         }
 
-        private void DrawUrpDepthNormalsPrepass(
+        private bool DrawUrpDepthNormalsPrepass(
             List<Scene3DShaderDraw> items,
             SceneFrameContext frameCtx,
             CancellationToken token,
@@ -335,7 +657,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             if (items.Count == 0)
             {
-                return;
+                return false;
             }
 
             var span = CollectionsMarshal.AsSpan(items);
@@ -357,7 +679,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (_urpDepthNormalsIndicesScratch.Count == 0)
             {
-                return;
+                return false;
             }
 
             var idxSpan = CollectionsMarshal.AsSpan(_urpDepthNormalsIndicesScratch);
@@ -366,6 +688,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bindState.LastFallbackMaterialKey = int.MinValue;
             bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
+            bool wroteAnyRenderingLayers = false;
 
             for (int ci = 0; ci < idxSpan.Length; ci++)
             {
@@ -416,6 +739,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 useRingSlices: false,
                                 ref unusedSlice,
                                 indexMap: idxSpan);
+                            wroteAnyRenderingLayers |= secondaryTarget.IsValid;
                             ci += batchCount - 1;
                             continue;
                         }
@@ -455,6 +779,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         additionalColorTargets: null,
                         drawSeq: drawSeq,
                         depthOnly: false);
+                    wroteAnyRenderingLayers |= secondaryTarget.IsValid;
                 }
                 catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
                 {
@@ -467,6 +792,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
             }
+
+            return wroteAnyRenderingLayers;
         }
 
         private void DrawVisibleUrpDBufferDecalProjectors(SceneFrameContext frameCtx, CancellationToken token, int mrtCount)
@@ -539,16 +866,215 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private void RenderUrpPostOpaqueDecals(SceneFrameContext frameCtx, CancellationToken token)
+        private void DrawUrpMeshDecalList(
+            List<Scene3DShaderDraw> decals,
+            GpuTextureHandle colorTarget,
+            GpuTextureHandle secondary,
+            IReadOnlyList<GpuTextureHandle>? additional,
+            SceneFrameContext frameCtx,
+            CancellationToken token,
+            string warningTag)
         {
-            if (frameCtx.IsHdrpScene
-                || _visibleUrpProjectorsScratch.Count == 0
-                || (!_anyVisibleUrpScreenSpaceProjector && !_anyVisibleUrpEmissiveProjector))
+            if (decals.Count == 0)
             {
                 return;
             }
 
-            EnsureHdrpDecalCubeMesh();
+            var bindState = default(PassBindState);
+            bindState.LastLightmapIndex = int.MinValue;
+            bindState.LastFallbackMaterialKey = int.MinValue;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
+            for (int i = 0; i < decals.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var item = decals[i];
+                if (!TryGetMaterial(item.MaterialKey, out var material) || material.Passes.Length == 0)
+                {
+                    continue;
+                }
+                ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                var drawCtx = default(DrawContext);
+                ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
+                var matrixCache = new DrawMatrixCache
+                {
+                    World = item.WorldUnity,
+                    IsMirrored = IsMirroredTransform(item.WorldUnity)
+                };
+                long drawSeq = ++_drawSeq;
+                for (int p = 0; p < material.Passes.Length; p++)
+                {
+                    try
+                    {
+                        DrawRealObject(
+                            colorTarget: colorTarget,
+                            material,
+                            material.Passes[p],
+                            in mesh,
+                            ref matrixCache,
+                            ref bindState,
+                            frameCtx,
+                            ref drawCtx,
+                            useOverlayTransparentBlend: false,
+                            rebindPerDrawCbSlot,
+                            secondaryColorTarget: secondary,
+                            additionalColorTargets: additional,
+                            drawSeq: drawSeq,
+                            depthOnly: false);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    {
+                        bindState = default;
+                        bindState.LastLightmapIndex = int.MinValue;
+                        bindState.LastFallbackMaterialKey = int.MinValue;
+                        if (_warnedPassErrors.Add((item.MaterialKey, warningTag)))
+                        {
+                            Logger.Warning($"URP mesh decal pass ({warningTag}) skipped: {ex.Message}");
+                        }
+                    }
+                }
+            }
+        }
+
+        private void DrawUrpGBufferDecals(SceneFrameContext frameCtx, CancellationToken token, bool includeMeshDecals = true)
+        {
+            bool drawMesh = includeMeshDecals && _anyVisibleUrpGBufferMeshDecal;
+            if (frameCtx.IsHdrpScene || (!_anyVisibleUrpGBufferProjector && !drawMesh))
+            {
+                return;
+            }
+
+            if (_anyVisibleUrpGBufferProjector)
+            {
+                EnsureHdrpDecalCubeMesh();
+                var bindState = default(PassBindState);
+                bindState.LastLightmapIndex = int.MinValue;
+                bindState.LastFallbackMaterialKey = int.MinValue;
+                bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
+                for (int i = 0; i < _visibleUrpProjectorsScratch.Count; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var vis = _visibleUrpProjectorsScratch[i];
+                    if (!vis.IsGBuffer) continue;
+
+                    var material = GetMaterialByKey(vis.MaterialKey);
+                    var compiledPass = material.Passes[0];
+                    var drawCtx = default(DrawContext);
+                    drawCtx.HdrpDecalNormalToWorld = vis.Uniforms.NormalToWorld;
+                    drawCtx.HdrpDecalLayerMask = vis.Projector.DecalLayerMask;
+                    drawCtx.HasUrpLightIndices = true;
+                    drawCtx.UrpLightData = vis.Uniforms.UnityLightData;
+
+                    var matrixCache = new DrawMatrixCache
+                    {
+                        World = vis.Projector.DecalToWorldLH,
+                        IsMirrored = IsMirroredTransform(vis.Projector.DecalToWorldLH)
+                    };
+                    try
+                    {
+                        DrawRealObject(
+                            colorTarget: _gbuffer0,
+                            material,
+                            compiledPass,
+                            in _hdrpDecalCubeMesh,
+                            ref matrixCache,
+                            ref bindState,
+                            frameCtx,
+                            ref drawCtx,
+                            useOverlayTransparentBlend: false,
+                            rebindPerDrawCbSlot,
+                            secondaryColorTarget: _gbuffer1,
+                            additionalColorTargets: _gbufferExtraTargets,
+                            drawSeq: ++_drawSeq,
+                            depthOnly: false);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    {
+                        bindState = default;
+                        bindState.LastLightmapIndex = int.MinValue;
+                        bindState.LastFallbackMaterialKey = int.MinValue;
+                        if (_warnedPassErrors.Add((vis.MaterialKey, "UrpDecalGBufferProjector")))
+                        {
+                            Logger.Warning($"URP GBuffer DecalProjector pass skipped: {ex.Message}");
+                        }
+                    }
+                }
+            }
+
+            if (drawMesh)
+            {
+                DrawUrpMeshDecalList(_urpGBufferMeshDecalsScratch, _gbuffer0, _gbuffer1, _gbufferExtraTargets,
+                    frameCtx, token, "UrpDecalGBufferMesh");
+            }
+            _device.ClearBindings();
+        }
+
+        private void DrawUrpPostDeferredAddPasses(SceneFrameContext frameCtx, BitsetReadOnlySet rendered, CancellationToken token)
+        {
+            if (_urpPostDeferredAddScratch.Count == 0)
+            {
+                return;
+            }
+
+            var bindState = default(PassBindState);
+            bindState.LastLightmapIndex = int.MinValue;
+            bindState.LastFallbackMaterialKey = int.MinValue;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
+            for (int i = 0; i < _urpPostDeferredAddScratch.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var item = _urpPostDeferredAddScratch[i];
+                if (!TryGetMaterial(item.MaterialKey, out var mat) || mat.PostDeferredAddPasses is not { Length: > 0 } addPasses)
+                {
+                    continue;
+                }
+                ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                var drawCtx = default(DrawContext);
+                ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
+                var matrixCache = new DrawMatrixCache
+                {
+                    World = item.WorldUnity,
+                    IsMirrored = IsMirroredTransform(item.WorldUnity)
+                };
+                long drawSeq = ++_drawSeq;
+                bool drawn = false;
+                for (int p = 0; p < addPasses.Length; p++)
+                {
+                    try
+                    {
+                        DrawRealObject(_target, mat, addPasses[p], in mesh, ref matrixCache, ref bindState,
+                            frameCtx, ref drawCtx, useOverlayTransparentBlend: false, rebindPerDrawCbSlot,
+                            drawSeq: drawSeq, depthOnly: false);
+                        drawn = true;
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    {
+                        bindState = default;
+                        bindState.LastLightmapIndex = int.MinValue;
+                        bindState.LastFallbackMaterialKey = int.MinValue;
+                        if (_warnedPassErrors.Add((item.MaterialKey, addPasses[p].Operation.Pass.PassName)))
+                        {
+                            Logger.Warning($"URP post-deferred add pass '{addPasses[p].Operation.Pass.PassName}' skipped: {ex.Message}");
+                        }
+                    }
+                }
+                if (drawn)
+                {
+                    rendered.Add(item.ItemIndex);
+                }
+            }
+        }
+
+        private void RenderUrpPostOpaqueDecals(SceneFrameContext frameCtx, CancellationToken token)
+        {
+            if (frameCtx.IsHdrpScene
+                || (!_anyVisibleUrpScreenSpaceProjector
+                    && !_anyVisibleUrpEmissiveProjector
+                    && !_anyVisibleUrpScreenSpaceMeshDecal
+                    && !_anyVisibleUrpEmissiveMeshDecal))
+            {
+                return;
+            }
+
             _device.ClearBindings();
             CopyCameraDepth(CameraDepthViews.Texture2D);
             _device.ClearBindings();
@@ -560,6 +1086,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (_anyVisibleUrpScreenSpaceProjector)
             {
+                EnsureHdrpDecalCubeMesh();
                 for (int i = 0; i < _visibleUrpProjectorsScratch.Count; i++)
                 {
                     token.ThrowIfCancellationRequested();
@@ -611,8 +1138,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
+            if (_anyVisibleUrpScreenSpaceMeshDecal)
+            {
+                DrawUrpMeshDecalList(_urpScreenSpaceMeshDecalsScratch, _target, default, null, frameCtx, token, "UrpDecalScreenSpaceMesh");
+            }
+
             if (_anyVisibleUrpEmissiveProjector)
             {
+                EnsureHdrpDecalCubeMesh();
                 for (int i = 0; i < _visibleUrpProjectorsScratch.Count; i++)
                 {
                     token.ThrowIfCancellationRequested();
@@ -665,6 +1198,347 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
+            if (_anyVisibleUrpEmissiveMeshDecal)
+            {
+                DrawUrpMeshDecalList(_urpEmissiveMeshDecalsScratch, _target, default, null, frameCtx, token, "UrpDecalMeshForwardEmissive");
+            }
+
+            _device.ClearBindings();
+        }
+
+        private static ShaderPreviewDepth MapUnityCompareFunction(int compareFunc) => compareFunc switch
+        {
+            0 => ShaderPreviewDepth.Off,
+            1 => ShaderPreviewDepth.Never,
+            2 => ShaderPreviewDepth.Less,
+            3 => ShaderPreviewDepth.Equal,
+            4 => ShaderPreviewDepth.LEqual,
+            5 => ShaderPreviewDepth.Greater,
+            6 => ShaderPreviewDepth.NotEqual,
+            7 => ShaderPreviewDepth.GEqual,
+            8 => ShaderPreviewDepth.Always,
+            _ => ShaderPreviewDepth.LEqual
+        };
+
+        private static ShaderPreviewState ApplyRenderObjectsStateOverrides(ShaderPreviewState baseState, Scene3DRendererFeatureDescriptor feature)
+        {
+            var state = baseState;
+            if (feature.OverrideDepthState)
+            {
+                state = state with
+                {
+                    ZWrite = feature.WriteDepth,
+                    ZTest = MapUnityCompareFunction(feature.DepthCompareFunction)
+                };
+            }
+            if (feature.OverrideStencil)
+            {
+                byte stencilRef = (byte)Math.Clamp(feature.StencilRef, 0, 255);
+                var face = new ShaderPreviewStencilFace(
+                    ShaderPreviewDepth.Always,
+                    ShaderPreviewStencilOp.Replace,
+                    ShaderPreviewStencilOp.Keep,
+                    ShaderPreviewStencilOp.Keep);
+                state = state with
+                {
+                    Stencil = new ShaderPreviewStencil(stencilRef, 255, 255, face, face)
+                };
+            }
+            return state;
+        }
+
+        private void ExecuteUrpRendererFeaturesForWindow(
+            int minEventInclusive,
+            int maxEventInclusive,
+            SceneFrameContext frameCtx,
+            bool anyUrpDepthNormalsMaterial,
+            bool skipGeometryDraws,
+            CancellationToken token)
+        {
+            var urpSettings = frameCtx.ResolvedUrpSettings;
+            var features = frameCtx.ResolvedUrpFeatures;
+            if (frameCtx.IsHdrpScene || features == null || features.Count == 0)
+            {
+                return;
+            }
+
+            _sortedUrpFeaturesScratch.Clear();
+            for (int i = 0; i < features.Count; i++)
+            {
+                var f = features[i];
+                if (f.IsActive && f.RenderPassEvent >= minEventInclusive && f.RenderPassEvent <= maxEventInclusive)
+                {
+                    _sortedUrpFeaturesScratch.Add(f);
+                }
+            }
+            if (_sortedUrpFeaturesScratch.Count == 0)
+            {
+                return;
+            }
+            if (_sortedUrpFeaturesScratch.Count > 1)
+            {
+                _sortedUrpFeaturesScratch.Sort(static (a, b) =>
+                {
+                    int cmp = a.RenderPassEvent.CompareTo(b.RenderPassEvent);
+                    return cmp != 0 ? cmp : a.OrderIndex.CompareTo(b.OrderIndex);
+                });
+            }
+
+            for (int i = 0; i < _sortedUrpFeaturesScratch.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var feature = _sortedUrpFeaturesScratch[i];
+                switch (feature.Kind)
+                {
+                    case Scene3DUrpFeatureKind.ScreenSpaceShadows:
+                        if (frameCtx.ShadowActive && !frameCtx.ScreenSpaceShadowReady && _depthTexture.IsValid)
+                        {
+                            ExecuteScreenSpaceShadowCollector(frameCtx);
+                        }
+                        break;
+                    case Scene3DUrpFeatureKind.ScreenSpaceAmbientOcclusion:
+                        if (urpSettings is { SsaoEnabled: true, SsaoIntensity: > 0.001f } settings && !frameCtx.UrpSsaoReady)
+                        {
+                            RenderUrpSsao(frameCtx, settings);
+                        }
+                        break;
+                    case Scene3DUrpFeatureKind.RenderObjects:
+                        if (!skipGeometryDraws)
+                        {
+                            ExecuteUrpRenderObjectsFeature(feature, frameCtx, token);
+                        }
+                        break;
+                    case Scene3DUrpFeatureKind.FullScreenPass:
+                        ExecuteUrpFullScreenFeature(feature, frameCtx, anyUrpDepthNormalsMaterial, token);
+                        break;
+                }
+            }
+        }
+
+        private void ExecuteUrpRenderObjectsFeature(
+            Scene3DRendererFeatureDescriptor feature,
+            SceneFrameContext frameCtx,
+            CancellationToken token)
+        {
+            if (feature.LayerMask == 0)
+            {
+                return;
+            }
+            bool hasOverrideMat = _urpFeatureMaterials.TryGetValue(feature.OrderIndex, out var overrideMat)
+                && overrideMat.Passes.Length > 0;
+            if (!hasOverrideMat && !feature.OverrideDepthState && !feature.OverrideStencil)
+            {
+                return;
+            }
+
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
+            byte overrideStencilRef = (byte)Math.Clamp(feature.StencilRef, 0, 255);
+
+            if (feature.RenderQueueType == 1)
+            {
+                DrawList(_transparentScratch);
+            }
+            else
+            {
+                DrawList(_opaqueLinearScratch);
+                DrawList(_opaqueDeferredScratch);
+                DrawList(_opaqueGammaScratch);
+            }
+
+            void DrawList(List<Scene3DShaderDraw> list)
+            {
+                if (list.Count == 0) return;
+                var bindState = default(PassBindState);
+                bindState.LastLightmapIndex = int.MinValue;
+                bindState.LastFallbackMaterialKey = int.MinValue;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var item = list[i];
+                    if (feature.LayerMask != uint.MaxValue && ((1u << Math.Clamp(item.Layer, 0, 31)) & feature.LayerMask) == 0)
+                    {
+                        continue;
+                    }
+                    if (item.IsFallbackPbr && !hasOverrideMat) continue;
+                    SceneMaterial mat;
+                    CompiledPass compiledPass;
+                    if (hasOverrideMat)
+                    {
+                        mat = overrideMat!;
+                        int passIdx = Math.Clamp(feature.FullScreenPassIndex, 0, mat.Passes.Length - 1);
+                        compiledPass = mat.Passes[passIdx];
+                    }
+                    else if (TryGetMaterial(item.MaterialKey, out var itemMat) && itemMat.Passes.Length > 0)
+                    {
+                        if (itemMat.IsDeferredGBuffer)
+                        {
+                            continue;
+                        }
+                        mat = itemMat;
+                        compiledPass = mat.Passes[0];
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
+                    ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                    bool isMirrored = IsMirroredTransform(item.WorldUnity);
+                    var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, compiledPass.Gpu.CanUseSplitDepth20);
+                    var state = ApplyRenderObjectsStateOverrides(compiledPass.Operation.Pass.State, feature);
+                    var pipeline = GetOrCreateGraphicsPipeline(
+                        compiledPass.Operation.Pass.Vertex,
+                        compiledPass.Operation.Pass.Fragment,
+                        state,
+                        compiledPass.Gpu.VertexAttributes,
+                        depthOnly: false,
+                        frontCounterClockwise: !isMirrored,
+                        geometry: compiledPass.Operation.Pass.Geometry,
+                        hull: compiledPass.Operation.Pass.Hull,
+                        domain: compiledPass.Operation.Pass.Domain,
+                        targetFormats: null,
+                        vertexLayout: layout);
+
+                    byte stencilRef = feature.OverrideStencil ? overrideStencilRef : (state.Stencil?.Reference ?? 0);
+                    if (!bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != stencilRef)
+                    {
+                        _device.SetRenderPass(new PreviewRenderPassDesc(
+                            ColorTarget: _target,
+                            DepthTarget: _depthTexture,
+                            Pipeline: pipeline,
+                            ViewportX: vpX,
+                            ViewportY: vpY,
+                            ViewportWidth: vpW,
+                            ViewportHeight: vpH,
+                            StencilReference: stencilRef));
+                        bindState.HasPipeline = true;
+                        bindState.LastPipeline = pipeline;
+                        bindState.LastStencilRef = stencilRef;
+                    }
+
+                    var topology = compiledPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
+                    BindMeshGeometry(in mesh, layout, topology, ref bindState);
+
+                    var drawCtx = default(DrawContext);
+                    ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
+                    var matrixCache = new DrawMatrixCache { World = item.WorldUnity, IsMirrored = isMirrored };
+                    EnsureMaterialFrameValues(mat, frameCtx);
+                    BindCompiledStageResources(mat, compiledPass, compiledPass.Vertex, ShaderPreviewProgramKind.Vertex,
+                        compiledPass.Gpu.UnusedVertexParameter, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
+                        frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in drawCtx, ref bindState);
+                    BindCompiledStageResources(mat, compiledPass, compiledPass.Fragment, ShaderPreviewProgramKind.Pixel,
+                        unusedVertexParameter: null, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
+                        frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in drawCtx, ref bindState);
+                    long drawSeq = ++_drawSeq;
+                    if (compiledPass.Vertex.PerDrawBuffers.Length > 0)
+                    {
+                        UpdateStagePerDrawBuffers(compiledPass.Vertex, ShaderPreviewProgramKind.Vertex, ref matrixCache,
+                            frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, mat.IsLinear, ref bindState, drawSeq);
+                    }
+                    if (compiledPass.Fragment.PerDrawBuffers.Length > 0)
+                    {
+                        UpdateStagePerDrawBuffers(compiledPass.Fragment, ShaderPreviewProgramKind.Pixel, ref matrixCache,
+                            frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, mat.IsLinear, ref bindState, drawSeq);
+                    }
+                    _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
+                    LastFrameDrawCallCount++;
+                }
+            }
+        }
+
+        private void ExecuteUrpFullScreenFeature(
+            Scene3DRendererFeatureDescriptor feature,
+            SceneFrameContext frameCtx,
+            bool anyUrpDepthNormalsMaterial,
+            CancellationToken token)
+        {
+            if (!_urpFeatureMaterials.TryGetValue(feature.OrderIndex, out var fsMat) || fsMat.Passes.Length == 0)
+            {
+                return;
+            }
+
+            int req = feature.FullScreenRequirements;
+            if ((req & 1) != 0)
+            {
+                _device.ClearBindings();
+                CopyCameraDepth(CameraDepthViews.Texture2D);
+            }
+            if ((req & 2) != 0 && !frameCtx.UrpDepthNormalsReady && anyUrpDepthNormalsMaterial)
+            {
+                var urpSettings = frameCtx.ResolvedUrpSettings;
+                bool writeLayers = urpSettings is { DecalLayers: true } or { LightLayers: true };
+                EnsureUrpDepthNormalsTargets(frameCtx.Width, frameCtx.Height, writeLayers);
+                _device.ClearBindings();
+                _device.ClearColor(_urpCameraNormalsTexture, Vec4.Zero);
+                if (writeLayers) _device.ClearColor(_urpRenderingLayersTexture, Vec4.Zero);
+                Span<Vec4> planes = stackalloc Vec4[6];
+                SceneVisibility.ExtractFrustumPlanes6(in frameCtx.ViewProj, IsReversedZProjection(in frameCtx.RenderProjection), planes);
+                bool wroteAnyLayers = false;
+                wroteAnyLayers |= DrawUrpDepthNormalsPrepass(_opaqueLinearScratch, frameCtx, token, writeLayers, planes);
+                wroteAnyLayers |= DrawUrpDepthNormalsPrepass(_opaqueDeferredScratch, frameCtx, token, writeLayers, planes);
+                wroteAnyLayers |= DrawUrpDepthNormalsPrepass(_opaqueGammaScratch, frameCtx, token, writeLayers, planes);
+                _device.ClearBindings();
+                frameCtx.UrpDepthNormalsReady = true;
+                frameCtx.UrpRenderingLayersReady |= wroteAnyLayers;
+            }
+            if ((req & 4) != 0)
+            {
+                _device.ClearBindings();
+                CopyTargetToOpaqueCopy();
+            }
+
+            int passIdx = Math.Clamp(feature.FullScreenPassIndex, 0, fsMat.Passes.Length - 1);
+            var compiledPass = fsMat.Passes[passIdx];
+            var basePass = compiledPass.Operation.Pass;
+            var fsState = basePass.State with
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = ShaderPreviewDepth.Always,
+                ZWrite = false
+            };
+            bool useBuiltinFsVs = compiledPass.Gpu.VertexAttributes.Length > 0;
+            var vertexStage = useBuiltinFsVs
+                ? SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs)
+                : basePass.Vertex;
+            var attrs = useBuiltinFsVs
+                ? SceneRendererBuiltinShaders.FullscreenVertexAttributes
+                : compiledPass.Gpu.VertexAttributes;
+
+            var pipeline = GetOrCreateGraphicsPipeline(
+                vertexStage,
+                basePass.Fragment,
+                fsState,
+                attrs,
+                depthOnly: false,
+                frontCounterClockwise: true,
+                targetFormats: null);
+
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
+            _device.ClearBindings();
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _target,
+                DepthTarget: default,
+                Pipeline: pipeline,
+                ViewportX: vpX,
+                ViewportY: vpY,
+                ViewportWidth: vpW,
+                ViewportHeight: vpH));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            var drawCtx = default(DrawContext);
+            var bindState = default(PassBindState);
+            EnsureMaterialFrameValues(fsMat, frameCtx);
+            if (!useBuiltinFsVs)
+            {
+                BindCompiledStageResources(fsMat, compiledPass, compiledPass.Vertex, ShaderPreviewProgramKind.Vertex,
+                    compiledPass.Gpu.UnusedVertexParameter, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
+                    frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in drawCtx, ref bindState);
+            }
+            BindCompiledStageResources(fsMat, compiledPass, compiledPass.Fragment, ShaderPreviewProgramKind.Pixel,
+                unusedVertexParameter: null, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
+                frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in drawCtx, ref bindState);
+            _device.DrawVertices(3);
+            LastFrameDrawCallCount++;
             _device.ClearBindings();
         }
     }

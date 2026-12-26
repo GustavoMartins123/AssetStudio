@@ -24,7 +24,49 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
-        private void ResolveUrpGBuffer(SceneFrameContext frame, bool usesOctahedralNormals, bool needsFallbackIbl)
+        private int _cachedSpecCubeHandleId;
+        private SharedTextureKey _cachedSpecCubeKey;
+        private int _cachedSpecCubeMipCount;
+
+        private float ResolveSpecCubeMaxMip(GpuTextureHandle specCube)
+        {
+            if (!specCube.IsValid)
+            {
+                return 0f;
+            }
+            if (specCube == _bakedSkyboxCubemap || specCube == _defaultEnvSpecCube.Image)
+            {
+                return MathF.Max(0f, SkyboxCubemapMips - 1);
+            }
+            if (_cachedSpecCubeHandleId == specCube.Id
+                && _cachedSpecCubeMipCount > 0
+                && _sharedTextures.TryGetValue(_cachedSpecCubeKey, out var cachedGpu)
+                && cachedGpu.Image == specCube)
+            {
+                return MathF.Max(0f, _cachedSpecCubeMipCount - 1);
+            }
+            foreach (var kv in _sharedTextures)
+            {
+                if (kv.Value.Image == specCube)
+                {
+                    int mips = kv.Key.GenerateMips
+                        ? PreviewTextureFormatInfo.ComputeFullMipCount(Math.Max(1, kv.Key.Width), Math.Max(1, kv.Key.Height))
+                        : Math.Max(1, kv.Key.MipCount);
+                    _cachedSpecCubeHandleId = specCube.Id;
+                    _cachedSpecCubeKey = kv.Key;
+                    _cachedSpecCubeMipCount = mips;
+                    return MathF.Max(0f, mips - 1);
+                }
+            }
+            return MathF.Max(0f, SkyboxCubemapMips - 1);
+        }
+
+        private void ResolveUrpGBuffer(
+            SceneFrameContext frame,
+            bool usesOctahedralNormals,
+            bool needsFallbackIbl,
+            bool hasShadowmask = false,
+            bool hasRenderingLayers = false)
         {
             EnsureUrpDeferredResolveResources();
             EnsureFallbackPbrResources();
@@ -32,11 +74,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool shadowActive = frame.ShadowActive && _shadowMap.IsValid && frame.MainLightShadowStrength > 1e-4f;
             bool ssaoActive = frame.UrpSsaoReady && _urpAoTexture.IsValid;
             bool hasSpecCube = frame.DefaultSpecCube.Image.IsValid;
+            bool shadowmaskActive = hasShadowmask && _urpGbuffer5.IsValid;
+            bool renderingLayersActive = (hasRenderingLayers || frame.UrpRenderingLayersReady) && _urpRenderingLayersTexture.IsValid;
+            var urpSettings = frame.ResolvedUrpSettings;
+            bool useLightLayers = urpSettings is { LightLayers: true } && renderingLayersActive;
+            uint mainLightLayerMask = frame.SceneLighting?.MainLightInfo?.RenderingLayerMask ?? uint.MaxValue;
+            float specCubeMaxMip = ResolveSpecCubeMaxMip(frame.DefaultSpecCube.Image);
             int additionalCount = frame.PackedAdditionalLinear.Count;
             int fogMode = UrpDeferredLighting.ComputeFogMode(frame.ActiveFogMode, frame.Options.EnableFog);
             float ssaoDirectStrength = frame.UrpSsaoReady
                 ? frame.UrpSsaoDirectLightingStrength
-                : (frame.SceneLighting?.Environment?.UrpSettings?.SsaoDirectLightingStrength ?? 0.25f);
+                : (urpSettings?.SsaoDirectLightingStrength ?? 0.25f);
 
             Span<NumericsVector4> cb = stackalloc NumericsVector4[UrpDeferredLighting.SceneConstantVectorCount];
             UrpDeferredLighting.WriteSceneResolveConstants(
@@ -65,7 +113,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frame.FogParamsLinear,
                 fogMode,
                 frame.DefaultSpecCubeHdrLinear,
-                hasSpecCube);
+                hasSpecCube,
+                specCubeMaxMip: specCubeMaxMip,
+                hasShadowmask: shadowmaskActive,
+                hasRenderingLayers: renderingLayersActive,
+                mainLightLayerMask: mainLightLayerMask,
+                useLightLayers: useLightLayers,
+                // cb[19].w is reserved because ScenePixelBytecode evaluates the full unbounded _AdditionalLightsBuffer (t8)
+                // directly for both Deferred and Deferred+ while cluster buffers remain bound for forward-only passes
+                // composited after Deferred+ resolve.
+                isDeferredPlus: false);
             _device.UpdateBuffer<NumericsVector4>(_urpGbufferResolveCb, cb);
 
             var shadowTex = shadowActive ? _shadowMap : _fallbackEmptyShadowMap;
@@ -74,8 +131,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 : _fallbackShadowCmpSampler;
             var ssaoTex = ssaoActive ? _urpAoTexture : EnsureHdrpWhite2D();
             var specCubeTex = hasSpecCube ? frame.DefaultSpecCube.Image : EnsureHdrpBlackCube();
+            var shadowmaskTex = shadowmaskActive ? _urpGbuffer5 : _fallbackWhiteTex.Image;
+            var renderingLayersTex = renderingLayersActive ? _urpRenderingLayersTexture : _fallbackWhiteTex.Image;
             var additionalLightsSb = GetOrUpdateDynamicAdditionalLightsBuffer(
-                frame, UrpRenderPipelineProvider.AdditionalLightStructBytesLegacy);
+                frame, UrpRenderPipelineProvider.AdditionalLightStructBytesWithLayerMask);
 
             ReadOnlySpan<GpuTextureHandle> inputs =
             [
@@ -88,6 +147,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ssaoTex,
                 specCubeTex
             ];
+            ReadOnlySpan<(int Slot, GpuTextureHandle Texture)> extraTextures =
+            [
+                (9, shadowmaskTex),
+                (10, renderingLayersTex)
+            ];
             ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structured = [(8, additionalLightsSb)];
             DrawDeferredResolve(
                 frame,
@@ -96,6 +160,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 inputs,
                 sampler: _urpGbufferResolveSampler,
                 structuredInputs: structured,
+                extraTextures: extraTextures,
                 secondarySampler: shadowCmp);
         }
 
@@ -285,7 +350,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 fogParams,
                 fogColor,
                 new(convertGammaToLinear ? 1f : 0f, convertGammaToLinear ? 0f : 1f, isHdrDeferred ? 1f : 0f, fogMode),
-                new(addLightCount, MathF.Max(0f, SkyboxCubemapMips - 1), specHdr.X, specHdr.Y)
+                new(addLightCount, ResolveSpecCubeMaxMip(frame.DefaultSpecCube.Image), specHdr.X, specHdr.Y)
             ];
             _device.UpdateBuffer<NumericsVector4>(_builtinGbufferResolveCb, cb);
 

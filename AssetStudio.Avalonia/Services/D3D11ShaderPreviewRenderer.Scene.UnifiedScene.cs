@@ -46,6 +46,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private bool _unifiedCacheAnyTransparentSamplesCamera;
         private bool _unifiedCacheAnyBuiltInScreenSpaceShadow;
         private bool _unifiedCacheAnyBuiltInLinearScreenSpaceShadow;
+        private bool _unifiedCacheAnyUrpScreenSpaceShadow;
         private bool _unifiedCacheAnyHdrpForwardAo;
         private bool _unifiedCacheAnyUrpDepthNormalsMaterial;
         private bool _unifiedCacheAnyUrpSamplesCameraNormals;
@@ -161,7 +162,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var (vpX, vpY, vpW, vpH, isSubRect) = ResolveCameraViewport(sceneLighting, width, height);
                 var activeCam = sceneLighting?.Camera;
                 uint clearFlags = activeCam?.ClearFlags ?? Scene3DCameraInfo.ClearFlagsSkybox;
-                bool allowSkyboxForCamera = activeCam == null || (options.EnableSkybox && clearFlags == Scene3DCameraInfo.ClearFlagsSkybox);
+                bool isOverlayPass = options.IsOverlayPass;
+                bool preserveColorTarget = isOverlayPass || options.PreserveColorTarget;
+                bool skipCameraGeometry = activeCam != null && activeCam.CullingMask == 0;
+                bool allowSkyboxForCamera = !isOverlayPass && (activeCam == null || (options.EnableSkybox && clearFlags == Scene3DCameraInfo.ClearFlagsSkybox));
                 long frameId = ++_frameId;
                 TryRebindRestoredTextures();
 
@@ -172,6 +176,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool anyTransparentSamplesCamera = false;
                 bool anyBuiltInScreenSpaceShadow = false;
                 bool anyBuiltInLinearScreenSpaceShadow = false;
+                bool anyUrpScreenSpaceShadow = false;
                 bool anyHdrpForwardAo = false;
                 bool anyUrpDepthNormalsMaterial = false;
                 bool anyUrpSamplesCameraNormals = false;
@@ -194,6 +199,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     anyTransparentSamplesCamera = _unifiedCacheAnyTransparentSamplesCamera;
                     anyBuiltInScreenSpaceShadow = _unifiedCacheAnyBuiltInScreenSpaceShadow;
                     anyBuiltInLinearScreenSpaceShadow = _unifiedCacheAnyBuiltInLinearScreenSpaceShadow;
+                    anyUrpScreenSpaceShadow = _unifiedCacheAnyUrpScreenSpaceShadow;
                     anyHdrpForwardAo = _unifiedCacheAnyHdrpForwardAo;
                     anyUrpDepthNormalsMaterial = _unifiedCacheAnyUrpDepthNormalsMaterial;
                     anyUrpSamplesCameraNormals = _unifiedCacheAnyUrpSamplesCameraNormals;
@@ -226,6 +232,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _opaqueDeferredScratch.Clear();
                     _builtinDeferredScratch.Clear();
                     _hdrpDeferredScratch.Clear();
+                    _urpPostDeferredAddScratch.Clear();
+                    _urpDBufferMeshDecalsScratch.Clear();
+                    _urpGBufferMeshDecalsScratch.Clear();
+                    _urpScreenSpaceMeshDecalsScratch.Clear();
+                    _urpEmissiveMeshDecalsScratch.Clear();
                     _hdrpDecals.Clear();
                     _hdrpDistortionScratch.Clear();
                     _hdrpDecalSettings = null;
@@ -411,6 +422,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 }
                                 if (mat.IsHdrpMeshDecal)
                                     _hdrpDecals.Add(d);
+                                else if (mat.IsUrpMeshDecal)
+                                {
+                                    if (mat.IsUrpDBufferMeshDecal) _urpDBufferMeshDecalsScratch.Add(d);
+                                    else if (mat.IsUrpGBufferMeshDecal) _urpGBufferMeshDecalsScratch.Add(d);
+                                    else if (mat.IsUrpScreenSpaceMeshDecal) _urpScreenSpaceMeshDecalsScratch.Add(d);
+                                    else if (mat.IsUrpEmissiveOnlyMeshDecal) _urpEmissiveMeshDecalsScratch.Add(d);
+                                    if (mat.HasCameraTextures) anyOpaqueSamplesCamera = true;
+                                }
                                 else if (mat.Transparent)
                                 {
                                     _transparentScratch.Add(d);
@@ -424,7 +443,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                             ? _builtinDeferredScratch
                                             : _opaqueDeferredScratch;
                                     deferredTargetList.Add(d);
+                                    if (mat.Scene.PipelineKind == RenderPipelineKind.Urp && mat.PostDeferredAddPasses is { Length: > 0 })
+                                    {
+                                        _urpPostDeferredAddScratch.Add(d);
+                                    }
                                     if (mat.HasCameraTextures) anyOpaqueSamplesCamera = true;
+                                    if (mat.UsesScreenSpaceShadow && mat.Scene.PipelineKind == RenderPipelineKind.Urp)
+                                    {
+                                        anyUrpScreenSpaceShadow = true;
+                                    }
                                 }
                                 else if (mat.IsLinear)
                                 {
@@ -437,12 +464,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                         anyBuiltInScreenSpaceShadow = true;
                                         anyBuiltInLinearScreenSpaceShadow = true;
                                     }
+                                    else if (mat.UsesScreenSpaceShadow && mat.Scene.PipelineKind == RenderPipelineKind.Urp)
+                                    {
+                                        anyUrpScreenSpaceShadow = true;
+                                    }
                                 }
                                 else
                                 {
                                     _opaqueGammaScratch.Add(d);
                                     if (mat.HasCameraTextures) anyOpaqueSamplesCamera = true;
-                                    if (mat.UsesScreenSpaceShadow) anyBuiltInScreenSpaceShadow = true;
+                                    if (mat.UsesScreenSpaceShadow)
+                                    {
+                                        if (mat.Scene.PipelineKind == RenderPipelineKind.Urp)
+                                            anyUrpScreenSpaceShadow = true;
+                                        else
+                                            anyBuiltInScreenSpaceShadow = true;
+                                    }
                                 }
                             }
                         }
@@ -481,6 +518,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _unifiedCacheAnyTransparentSamplesCamera = anyTransparentSamplesCamera;
                     _unifiedCacheAnyBuiltInScreenSpaceShadow = anyBuiltInScreenSpaceShadow;
                     _unifiedCacheAnyBuiltInLinearScreenSpaceShadow = anyBuiltInLinearScreenSpaceShadow;
+                    _unifiedCacheAnyUrpScreenSpaceShadow = anyUrpScreenSpaceShadow;
                     _unifiedCacheAnyHdrpForwardAo = anyHdrpForwardAo;
                     _unifiedCacheAnyUrpDepthNormalsMaterial = anyUrpDepthNormalsMaterial;
                     _unifiedCacheAnyUrpSamplesCameraNormals = anyUrpSamplesCameraNormals;
@@ -538,9 +576,49 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     RenderPlanarReflectionPass(frameCtx, token);
                 }
 
-                // 2. Clear Depth (& Color, or draw skybox early only if an opaque material samples _CameraOpaqueTexture)
-                bool drawSkyboxEarly = anyOpaqueSamplesCamera;
-                if (activeCam == null)
+                // Clear depth (& color unless preserving the base camera target for an overlay stack pass)
+                var urpSettingsForFrame = frameCtx.IsHdrpScene ? null : frameCtx.ResolvedUrpSettings;
+                var urpFeaturesForFrame = frameCtx.IsHdrpScene ? null : frameCtx.ResolvedUrpFeatures;
+                bool urpNeedsDepthTexture = !frameCtx.IsHdrpScene
+                    && (activeCam?.RequiresDepthTextureOption switch
+                    {
+                        1 => true,
+                        0 => false,
+                        _ => urpSettingsForFrame is { RequireDepthTexture: true }
+                    } || HasUrpFullScreenRequirement(urpFeaturesForFrame, 1));
+                bool urpNeedsOpaqueTexture = !frameCtx.IsHdrpScene
+                    && (activeCam?.RequiresOpaqueTextureOption switch
+                    {
+                        1 => true,
+                        0 => false,
+                        _ => urpSettingsForFrame is { RequireOpaqueTexture: true }
+                    } || HasUrpFullScreenRequirement(urpFeaturesForFrame, 4));
+                bool urpNeedsNormalsTexture = !frameCtx.IsHdrpScene
+                    && (anyUrpSamplesCameraNormals
+                        || HasUrpFullScreenRequirement(urpFeaturesForFrame, 2));
+
+                bool drawSkyboxEarly = anyOpaqueSamplesCamera && !isOverlayPass;
+                if (preserveColorTarget)
+                {
+                    bool shouldClearDepth = isOverlayPass
+                        ? (options.OverlayClearDepth || unifiedTargetWasUninitialized)
+                        : (clearFlags != Scene3DCameraInfo.ClearFlagsNothing || unifiedTargetWasUninitialized);
+                    if (shouldClearDepth)
+                    {
+                        _device.ClearDepth(_depthTexture, 0f, clearStencil: _depthTargetHasStencil);
+                    }
+                    if (unifiedTargetWasUninitialized)
+                    {
+                        _device.ClearColor(_target, new NumericsVector4(0f, 0f, 0f, 1f));
+                    }
+                    if (anyOpaqueSamplesCamera)
+                    {
+                        _device.ClearBindings();
+                        CopyTargetToOpaqueCopy();
+                        CopyCameraDepth(depthViews);
+                    }
+                }
+                else if (activeCam == null)
                 {
                     _device.ClearDepth(_depthTexture, 0f, clearStencil: _depthTargetHasStencil);
 
@@ -682,7 +760,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 else
                 {
                     RenderUrpPrepass(_opaqueLinearScratch, _opaqueDeferredScratch, frameCtx,
-                        anyUrpDepthNormalsMaterial, anyUrpSamplesCameraNormals, token, _opaqueGammaScratch);
+                        anyUrpDepthNormalsMaterial, anyUrpSamplesCameraNormals, anyUrpScreenSpaceShadow,
+                        anyOpaqueSamplesCamera, anySrpMaterial, urpNeedsDepthTexture, urpNeedsNormalsTexture,
+                        depthViews, token, _opaqueGammaScratch, skipCameraGeometry);
+                    ExecuteUrpRendererFeaturesForWindow(
+                        (int)UrpRenderPassEvent.BeforeRendering,
+                        (int)UrpRenderPassEvent.BeforeRenderingOpaques,
+                        frameCtx,
+                        anyUrpDepthNormalsMaterial,
+                        skipCameraGeometry,
+                        token);
                 }
 
                 bool litAo = frameCtx.HasHdrpLitDraws && IsHdrpSsaoActive(frameCtx);
@@ -755,7 +842,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ExecuteScreenSpaceShadowCollector(frameCtx);
                     }
                 }
-                if (linearCount > 0)
+                bool urpDeferredFirst = !frameCtx.IsHdrpScene && _opaqueDeferredScratch.Count > 0;
+                if (!skipCameraGeometry && urpDeferredFirst)
+                {
+                    _lastDeferredGBufferLayout = DeferredGBufferLayout.None;
+                    _lastDeferredGBufferLayouts = DeferredGBufferLayouts.None;
+                    DrawDeferredOpaques(frameCtx, rendered, token,
+                        urpDeferredOverride: _opaqueDeferredScratch,
+                        builtinDeferredOverride: EmptyDrawList,
+                        hdrpDeferredOverride: EmptyDrawList,
+                        isMainCamera: true);
+                    DrawUrpPostDeferredAddPasses(frameCtx, rendered, token);
+                }
+
+                if (!skipCameraGeometry && linearCount > 0)
                 {
                     if (gpuCullActive)
                         DrawOpaqueListGpuCulled(_target, _opaqueLinearScratch, frameCtx, rendered, token,
@@ -764,17 +864,49 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         DrawUnifiedList(_target, _opaqueLinearScratch, frameCtx, rendered, unifiedTransparentPass: false, token, ..linearCount);
                 }
 
-                // Deferred opaque materials share scene depth with forward opaque materials.
-                _lastDeferredGBufferLayout = DeferredGBufferLayout.None;
-                DrawDeferredOpaques(frameCtx, rendered, token);
+                if (!skipCameraGeometry)
+                {
+                    if (urpDeferredFirst)
+                    {
+                        if (_builtinDeferredScratch.Count > 0 || _hdrpDeferredScratch.Count > 0)
+                        {
+                            DrawDeferredOpaques(frameCtx, rendered, token,
+                                urpDeferredOverride: EmptyDrawList,
+                                builtinDeferredOverride: _builtinDeferredScratch,
+                                hdrpDeferredOverride: _hdrpDeferredScratch,
+                                isMainCamera: true);
+                        }
+                    }
+                    else
+                    {
+                        _lastDeferredGBufferLayout = DeferredGBufferLayout.None;
+                        _lastDeferredGBufferLayouts = DeferredGBufferLayouts.None;
+                        DrawDeferredOpaques(frameCtx, rendered, token);
+                    }
+                }
 
                 if (IsHdrpSsaoActive(frameCtx) && !frameCtx.HdrpSsaoReady)
                 {
                     RenderHdrpSsao(frameCtx);
                 }
 
+                if (!frameCtx.IsHdrpScene)
+                {
+                    if (urpSettingsForFrame is { } urpAfterOp && IsUrpSsaoActive(urpAfterOp, urpFeaturesForFrame) && IsUrpSsaoAfterOpaque(urpAfterOp, urpFeaturesForFrame) && !frameCtx.UrpSsaoReady)
+                    {
+                        RenderUrpSsao(frameCtx, urpAfterOp);
+                    }
+                    ExecuteUrpRendererFeaturesForWindow(
+                        (int)UrpRenderPassEvent.BeforeRenderingOpaques + 1,
+                        (int)UrpRenderPassEvent.BeforeRenderingSkybox - 1,
+                        frameCtx,
+                        anyUrpDepthNormalsMaterial,
+                        skipCameraGeometry,
+                        token);
+                }
+
                 // 5. Built-in Gamma Opaque Pass (+ optional Screen-Space Shadow Collector + ForwardAdd + GPU Merge into _hdrTarget)
-                if (_opaqueGammaScratch.Count > 0)
+                if (!skipCameraGeometry && _opaqueGammaScratch.Count > 0)
                 {
                     if (gpuCullActive)
                     {
@@ -832,8 +964,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     EndGpuOcclusionOpaquePasses(frameCtx);
                 }
 
-                // 5.5 Render Real Scene Skybox (or gradient backdrop) AFTER opaques with Reversed-Z GEqual + ZWrite=false
-                // so hardware early-Z rejects every pixel covered by opaque geometry.
+                if (!frameCtx.IsHdrpScene)
+                {
+                    ExecuteUrpRendererFeaturesForWindow(
+                        (int)UrpRenderPassEvent.BeforeRenderingSkybox,
+                        (int)UrpRenderPassEvent.BeforeRenderingSkybox,
+                        frameCtx,
+                        anyUrpDepthNormalsMaterial,
+                        skipCameraGeometry,
+                        token);
+                }
+
+                // Render real scene skybox (or gradient backdrop) after opaques with Reversed-Z GEqual + ZWrite=false
                 if (!drawSkyboxEarly && allowSkyboxForCamera)
                 {
                     if (frameCtx.IsHdrpScene)
@@ -866,12 +1008,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                // 5.6 HDRP / URP Post-Opaque Decal passes (HDRP ForwardEmissive; URP Screen-Space + ForwardEmissive)
+                if (!frameCtx.IsHdrpScene)
+                {
+                    ExecuteUrpRendererFeaturesForWindow(
+                        (int)UrpRenderPassEvent.BeforeRenderingSkybox + 1,
+                        (int)UrpRenderPassEvent.BeforeRenderingTransparents - 1,
+                        frameCtx,
+                        anyUrpDepthNormalsMaterial,
+                        skipCameraGeometry,
+                        token);
+                }
+
+                // Post-opaque decal passes (HDRP ForwardEmissive; URP Screen-Space + ForwardEmissive projectors & mesh decals)
                 if (frameCtx.IsHdrpScene)
                 {
                     DrawHdrpDecalProjectorEmissive(frameCtx, token);
                 }
-                else
+                else if (!skipCameraGeometry)
                 {
                     RenderUrpPostOpaqueDecals(frameCtx, token);
                 }
@@ -916,21 +1069,49 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                // 6. Optional single GPU-to-GPU copy for refractive transparents/water (now contains Real Shaders + Fallback PBR + Skybox!)
-                if (anyTransparentSamplesCamera)
+                // Optional GPU copy for refractive transparents/water or explicit URP opaque/depth texture requirements
+                if (anyTransparentSamplesCamera || urpNeedsOpaqueTexture || urpNeedsDepthTexture)
                 {
                     _device.ClearBindings();
-                    CopyTargetToOpaqueCopy();
-                    CopyCameraDepth(depthViews);
+                    if (anyTransparentSamplesCamera || urpNeedsOpaqueTexture)
+                    {
+                        CopyTargetToOpaqueCopy();
+                    }
+                    if (anyTransparentSamplesCamera || urpNeedsDepthTexture)
+                    {
+                        CopyCameraDepth(depthViews | (urpNeedsDepthTexture ? CameraDepthViews.Texture2D : CameraDepthViews.None));
+                    }
                 }
 
-                // 7. Unified Transparent Pass (ALL real transparents + Fallback PBR transparents sorted back-to-front directly into _hdrTarget)
-                if (_transparentScratch.Count > 0)
+                if (!frameCtx.IsHdrpScene)
+                {
+                    ExecuteUrpRendererFeaturesForWindow(
+                        (int)UrpRenderPassEvent.BeforeRenderingTransparents,
+                        (int)UrpRenderPassEvent.BeforeRenderingTransparents,
+                        frameCtx,
+                        anyUrpDepthNormalsMaterial,
+                        skipCameraGeometry,
+                        token);
+                }
+
+                // Unified transparent pass sorted back-to-front directly into HDR target
+                if (!skipCameraGeometry && _transparentScratch.Count > 0)
                 {
                     DrawUnifiedList(_target, _transparentScratch, frameCtx, rendered, unifiedTransparentPass: true, token);
                 }
 
-                // 7.5 HDRP DistortionVectors (AccumulateDistortion + ApplyDistortion)
+                if (!frameCtx.IsHdrpScene)
+                {
+                    ExecuteUrpRendererFeaturesForWindow(
+                        (int)UrpRenderPassEvent.BeforeRenderingTransparents + 1,
+                        (int)UrpRenderPassEvent.BeforeRenderingPostProcessing - 1,
+                        frameCtx,
+                        anyUrpDepthNormalsMaterial,
+                        skipCameraGeometry,
+                        token);
+                }
+
+                // HDRP DistortionVectors (AccumulateDistortion + ApplyDistortion)
                 if (frameCtx.IsHdrpScene)
                 {
                     RenderHdrpDistortion(frameCtx, rendered, token);
@@ -955,6 +1136,83 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 else if (_diagPrePostTarget.IsValid)
                 {
                     ReleaseDiagnosticPrePostTarget();
+                }
+
+                if (options.SkipPostProcessing)
+                {
+                    LastFramePostProcessingMilliseconds = Stopwatch.GetElapsedTime(postProcessingStart).TotalMilliseconds;
+                    long skipCopyStart = Stopwatch.GetTimestamp();
+                    profiler?.BeginOutput();
+                    Half[]? skippedHdr = options.CaptureHdrPixels
+                        ? _readback.ReadRawHdrPixelsCopy(_target, width, height)
+                        : null;
+                    nint skippedSharedHandle = 0;
+                    int skippedSlot = -1;
+                    byte[] skippedPixels = Array.Empty<byte>();
+                    OpenGlPreviewDevice.PresentPacket? skippedGlPacket = null;
+                    if (options.RequireCpuReadback || options.UseSharedPresent || HasExternalPresentTarget)
+                    {
+                        OpenGlPreviewDevice.PresentSlot? skippedGlSlot = null;
+                        if (options.UseSharedPresent && _device is OpenGlPreviewDevice glSkip)
+                        {
+                            if (options.RequireCpuReadback)
+                                throw new InvalidOperationException("Shared OpenGL presentation cannot request a CPU copy.");
+                            skippedGlSlot = glSkip.AcquirePresentation(width, height);
+                            SetExternalPresentTarget(skippedGlSlot.Target);
+                        }
+                        skippedPixels = ExecuteGpuAcesTonemapAndPresent(
+                            _target,
+                            width,
+                            height,
+                            frameId,
+                            options,
+                            frameCtx,
+                            new Scene3DCameraColor(0f, 0f, 0f, Scene3DTonemapping.None, HdrGrading: false),
+                            out skippedSharedHandle,
+                            out skippedSlot,
+                            passThroughGamma: false);
+                        skippedGlPacket = skippedGlSlot?.Publish();
+                    }
+                    else
+                    {
+                        if (_device is D3D11PreviewDevice d3d11Skip && LastFrameInstancedInstanceCount > FallbackInstanceData.MaxInstances)
+                            d3d11Skip.Flush();
+                        else if (_device is VulkanPreviewDevice vulkanSkip)
+                            vulkanSkip.SubmitOffscreenFrame();
+                    }
+                    LastFrameFinalCopyMilliseconds = Stopwatch.GetElapsedTime(skipCopyStart).TotalMilliseconds;
+                    LastFrameGpuMetrics = profiler?.Complete();
+                    return new Scene3DShaderFrame(
+                        Width: width,
+                        Height: height,
+                        RgbaPixels: skippedPixels,
+                        Depth: CaptureDiagnosticDepthBufferIfRequested(frameCtx, in projection, options),
+                        RenderedItemIndices: rendered,
+                        TransparentRgbaPixels: null,
+                        TransparentDepth: null,
+                        SharedPresentHandle: skippedSharedHandle,
+                        PresentSlotIndex: skippedSlot,
+                        IsUnifiedSceneFrame: true,
+                        HdrRgbaPixels: skippedHdr,
+                        ObjectIdBuffer: null,
+                        MaterialIdBuffer: null,
+                        PrePostProcessingHdrRgba: prePostProcessingHdrRgba,
+                        ActiveDiagnosticMode: options.DiagnosticMode,
+                        IsPreExposedHdr: frameCtx.IsHdrpScene)
+                    {
+                        OpenGlPresentPacket = skippedGlPacket
+                    };
+                }
+
+                if (!frameCtx.IsHdrpScene)
+                {
+                    ExecuteUrpRendererFeaturesForWindow(
+                        (int)UrpRenderPassEvent.BeforeRenderingPostProcessing,
+                        (int)UrpRenderPassEvent.BeforeRenderingPostProcessing,
+                        frameCtx,
+                        anyUrpDepthNormalsMaterial,
+                        skipCameraGeometry,
+                        token);
                 }
 
                 // 7.55 Optional Post-Transparent Advanced HDR PostFX: Depth of Field & Camera Motion Blur
@@ -1007,6 +1265,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (frameCtx.AdvancedPostFx.HasSplitToning)
                 {
                     RenderAdvancedSplitToningPass(frameCtx);
+                }
+
+                if (!frameCtx.IsHdrpScene)
+                {
+                    ExecuteUrpRendererFeaturesForWindow(
+                        (int)UrpRenderPassEvent.BeforeRenderingPostProcessing + 1,
+                        int.MaxValue,
+                        frameCtx,
+                        anyUrpDepthNormalsMaterial,
+                        skipCameraGeometry,
+                        token);
                 }
 
                 LastFramePostProcessingMilliseconds = Stopwatch.GetElapsedTime(postProcessingStart).TotalMilliseconds;

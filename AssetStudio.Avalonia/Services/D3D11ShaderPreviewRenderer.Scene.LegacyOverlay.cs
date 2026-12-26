@@ -183,6 +183,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.PackedAdditionalLinear = SceneFrameContext.EmptyUrpLights;
                 frameCtx.UrpSsaoReady = false;
                 frameCtx.UrpSsaoDirectLightingStrength = 0f;
+                var legacyEnv = sceneLighting?.Environment;
+                var legacyCam = sceneLighting?.Camera;
+                frameCtx.ResolvedUrpSettings = legacyEnv?.ResolveUrpSettingsForCamera(legacyCam);
+                frameCtx.ResolvedUrpFeatures = legacyEnv?.GetRendererFeaturesForCamera(legacyCam)
+                    ?? frameCtx.ResolvedUrpSettings?.RendererFeatures;
                 frameCtx.ActiveFogMode = 0;
                 frameCtx.FogColorLinear = NumericsVector4.Zero;
                 frameCtx.FogParamsLinear = NumericsVector4.Zero;

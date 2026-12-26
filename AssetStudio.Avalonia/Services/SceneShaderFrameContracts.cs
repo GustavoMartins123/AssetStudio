@@ -109,7 +109,8 @@ internal readonly record struct Scene3DShaderDraw(
     Scene3DHeightFog? HeightFog = null,
     int SecondaryReflectionProbeIndex = -1,
     float ReflectionProbeBlendWeight = 1f,
-    bool UseHdrpProbeVolumes = false);
+    bool UseHdrpProbeVolumes = false,
+    int Layer = 0);
 
 internal readonly record struct Scene3DHdrpDecalProjectorDraw(
     int MaterialKey,
@@ -132,6 +133,11 @@ internal readonly record struct Scene3DShaderRenderOptions(
     bool CapturePrePostProcessingHdr = false,
     bool PreserveOutputAlpha = false)
 {
+    internal bool PreserveColorTarget { get; init; }
+    internal bool SkipPostProcessing { get; init; }
+    internal bool IsOverlayPass { get; init; }
+    internal bool OverlayClearDepth { get; init; }
+
     internal static Scene3DShaderRenderOptions LegacyDefault => new(
         EnableShadows: false,
         EnableSkybox: false,

@@ -274,6 +274,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly List<Scene3DShaderDraw> _opaqueDeferredScratch = new();
         private readonly List<Scene3DShaderDraw> _builtinDeferredScratch = new();
         private readonly List<Scene3DShaderDraw> _hdrpDeferredScratch = new();
+        private readonly List<Scene3DShaderDraw> _urpPostDeferredAddScratch = new();
         private readonly List<Scene3DShaderDraw> _opaqueGammaScratch = new();
         private readonly List<Scene3DShaderDraw> _transparentScratch = new();
         private readonly List<(Scene3DShaderDraw Item, SceneMaterial Material, CompiledPass Pass)> _drawnTransparentsScratch = new();
@@ -335,6 +336,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _dynamicForwardPlusZBinSbByteLen;
         private GpuBufferHandle _dynamicForwardPlusTileSb;
         private int _dynamicForwardPlusTileSbByteLen;
+        private GpuBufferHandle _dynamicForwardPlusZBinSb4;
+        private int _dynamicForwardPlusZBinSb4ByteLen;
+        private GpuBufferHandle _dynamicForwardPlusTileSb4;
+        private int _dynamicForwardPlusTileSb4ByteLen;
 
         private sealed class UploadedTextureRefEntry
         {
