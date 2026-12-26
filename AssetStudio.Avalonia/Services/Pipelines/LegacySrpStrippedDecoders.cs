@@ -55,7 +55,8 @@ internal readonly record struct LegacyUrpPipelineAssetData(
     float Cascade2Split,
     NumericsVector3 Cascade4Split,
     bool SoftShadowsSupported,
-    int ColorGradingMode);
+    int ColorGradingMode,
+    bool UseRenderingLayers = false);
 
 internal readonly record struct LegacyForwardRendererData(
     uint OpaqueLayerMask,
@@ -64,7 +65,10 @@ internal readonly record struct LegacyForwardRendererData(
     IReadOnlyList<SerializedPPtrRef> RendererFeatures,
     bool StencilOverride,
     int StencilReference,
-    int RenderingMode);
+    int RenderingMode,
+    long[]? RendererFeatureMap = null,
+    bool AccurateGbufferNormals = false,
+    bool IntermediateTextureMode = false);
 
 internal readonly record struct LegacyPostProcessVolumeData(
     bool IsGlobal,
@@ -374,7 +378,7 @@ internal static class LegacySrpStrippedDecoders
             RenderScale: renderScale,
             MainLightRenderingMode: ReadInt(fields, "m_MainLightRenderingMode", 1),
             MainLightShadowsSupported: ReadBool(fields, "m_MainLightShadowsSupported", true),
-            AdditionalLightsRenderingMode: ReadInt(fields, "m_AdditionalLightsRenderingMode", 2),
+            AdditionalLightsRenderingMode: ReadInt(fields, "m_AdditionalLightsRenderingMode", 1),
             AdditionalLightsPerObjectLimit: ReadInt(fields, "m_AdditionalLightsPerObjectLimit", 4),
             ShadowDistance: ReadFloat(fields, "m_ShadowDistance", 50f),
             CascadeCount: cascadeCount,
@@ -434,6 +438,7 @@ internal static class LegacySrpStrippedDecoders
             if (!r.TryReadPPtr(out var ptr) || ptr.FileId < 0) return false;
             renderers.Add(ptr);
         }
+        int postListStart = r.Position;
 
         if (!r.TryReadInt32(out int defaultIdx) || (rendererCount > 0 && (defaultIdx < 0 || defaultIdx >= rendererCount)))
         {
@@ -475,12 +480,13 @@ internal static class LegacySrpStrippedDecoders
             out int addLightLimit, out float shadowDist, out int cascadeCount, out float c2, out var c4, out bool softShadows);
 
         int colorGradingMode = ReadOptionalUrpColorGradingMode(ref r);
+        bool useRenderingLayers = ReadOptionalUrpUseRenderingLayers(body, version, postListStart + 100);
 
         result = new LegacyUrpPipelineAssetData(
             version, renderers, defaultIdx, reqDepth, reqOpaque, downsampling, terrainHoles,
             supportsHdr, msaa, renderScale,
             mainLightMode, mainLightShadows, addLightMode, addLightLimit,
-            shadowDist, cascadeCount, c2, c4, softShadows, colorGradingMode);
+            shadowDist, cascadeCount, c2, c4, softShadows, colorGradingMode, useRenderingLayers);
         return true;
     }
 
@@ -536,6 +542,7 @@ internal static class LegacySrpStrippedDecoders
             if (!r.TryReadPPtr(out var ptr)) return false;
             renderers.Add(ptr);
         }
+        int postListStart = r.Position;
 
         if (!r.TryReadInt32(out int defaultIdx) || (rendererCount > 0 && (defaultIdx < 0 || defaultIdx >= rendererCount)))
         {
@@ -553,12 +560,13 @@ internal static class LegacySrpStrippedDecoders
             out int addLightLimit, out float shadowDist, out int cascadeCount, out float c2, out var c4, out bool softShadows);
 
         int colorGradingMode = ReadOptionalUrpColorGradingMode(ref r);
+        bool useRenderingLayers = ReadOptionalUrpUseRenderingLayers(body, version, postListStart + 100);
 
         result = new LegacyUrpPipelineAssetData(
             version, renderers, defaultIdx, reqDepth, reqOpaque, downsampling, terrainHoles,
             supportsHdr, msaa, renderScale,
             mainLightMode, mainLightShadows, addLightMode, addLightLimit,
-            shadowDist, cascadeCount, c2, c4, softShadows, colorGradingMode);
+            shadowDist, cascadeCount, c2, c4, softShadows, colorGradingMode, useRenderingLayers);
         return true;
     }
 
@@ -592,14 +600,15 @@ internal static class LegacySrpStrippedDecoders
             RenderScale: renderScale,
             MainLightRenderingMode: ReadInt(fields, "m_MainLightRenderingMode", 1),
             MainLightShadowsSupported: ReadBool(fields, "m_MainLightShadowsSupported", true),
-            AdditionalLightsRenderingMode: ReadInt(fields, "m_AdditionalLightsRenderingMode", 2),
+            AdditionalLightsRenderingMode: ReadInt(fields, "m_AdditionalLightsRenderingMode", 1),
             AdditionalLightsPerObjectLimit: ReadInt(fields, "m_AdditionalLightsPerObjectLimit", 4),
             ShadowDistance: ReadFloat(fields, "m_ShadowDistance", 50f),
             CascadeCount: cascadeCount,
             Cascade2Split: ReadFloat(fields, "m_Cascade2Split", 0.25f),
             Cascade4Split: ReadVector3(fields, "m_Cascade4Split", new NumericsVector3(0.067f, 0.2f, 0.467f)),
             SoftShadowsSupported: ReadBool(fields, "m_SoftShadowsSupported", false),
-            ColorGradingMode: ReadInt(fields, "m_ColorGradingMode", 0));
+            ColorGradingMode: ReadInt(fields, "m_ColorGradingMode", 0),
+            UseRenderingLayers: ReadBool(fields, "m_UseRenderingLayers", ReadBool(fields, "m_SupportsLightLayers", false)));
         return true;
     }
 
@@ -638,12 +647,22 @@ internal static class LegacySrpStrippedDecoders
         }
 
         // Optional m_RendererFeatureMap (int64[])
+        long[]? featureMap = null;
         if (r.Remaining >= 4)
         {
             int saved = r.Position;
             if (r.TryReadInt32(out int mapCount) && mapCount == featureCount && (long)mapCount * 8 <= r.Remaining)
             {
-                r.Position += mapCount * 8;
+                featureMap = new long[mapCount];
+                for (int i = 0; i < mapCount; i++)
+                {
+                    if (!r.TryReadInt64(out featureMap[i]))
+                    {
+                        featureMap = null;
+                        r.Position = saved;
+                        break;
+                    }
+                }
             }
             else
             {
@@ -695,7 +714,7 @@ internal static class LegacySrpStrippedDecoders
             }
         }
 
-        result = new LegacyForwardRendererData(opaqueMask, transparentMask, postProcessData, features, stencilOverride, stencilRef, renderingMode);
+        result = new LegacyForwardRendererData(opaqueMask, transparentMask, postProcessData, features, stencilOverride, stencilRef, renderingMode, featureMap);
         return true;
     }
 
@@ -703,7 +722,7 @@ internal static class LegacySrpStrippedDecoders
     {
         result = default;
         var r = new SpanReader(body);
-        if (!r.TryReadInt32(out int featureCount) || featureCount is < 0 or > 256) return false;
+        if (!r.TryReadInt32(out int featureCount) || featureCount < 0) return false;
         if ((long)featureCount * 12 + 4 > r.Remaining) return false;
 
         var features = new List<SerializedPPtrRef>(featureCount);
@@ -714,7 +733,11 @@ internal static class LegacySrpStrippedDecoders
         }
 
         if (!r.TryReadInt32(out int mapCount) || mapCount != featureCount || (long)mapCount * 8 > r.Remaining) return false;
-        r.Position += mapCount * 8;
+        var featureMap = new long[mapCount];
+        for (int i = 0; i < mapCount; i++)
+        {
+            if (!r.TryReadInt64(out featureMap[i])) return false;
+        }
 
         // Real URP 7.x ForwardRendererData after m_RendererFeatureMap:
         // postProcessData(12B) + ShaderResources (5..11 PPtrs = 60..132B) + optional m_AssetVersion(4B)
@@ -741,7 +764,7 @@ internal static class LegacySrpStrippedDecoders
         if (!r.TryReadAlignedBool(out _)) return false; // m_ShadowTransparentReceive
         if (r.Remaining != 0) return false;
 
-        result = new LegacyForwardRendererData(opaqueMask, transparentMask, postProcessData, features, stencilOverride, stencilRef, RenderingMode: 0);
+        result = new LegacyForwardRendererData(opaqueMask, transparentMask, postProcessData, features, stencilOverride, stencilRef, RenderingMode: 0, featureMap);
         return true;
     }
 
@@ -759,7 +782,7 @@ internal static class LegacySrpStrippedDecoders
             if (!r.TryReadPPtr(out var hdrPtr) || hdrPtr.FileId < 0) return false;
         }
 
-        if (!r.TryReadInt32(out int featureCount) || featureCount is < 0 or > 256) return false;
+        if (!r.TryReadInt32(out int featureCount) || featureCount < 0) return false;
         if ((long)featureCount * 12 + 4 > r.Remaining) return false;
 
         var features = new List<SerializedPPtrRef>(featureCount);
@@ -770,7 +793,11 @@ internal static class LegacySrpStrippedDecoders
         }
 
         if (!r.TryReadInt32(out int mapCount) || mapCount != featureCount || (long)mapCount * 8 > r.Remaining) return false;
-        r.Position += mapCount * 8;
+        var featureMap = new long[mapCount];
+        for (int i = 0; i < mapCount; i++)
+        {
+            if (!r.TryReadInt64(out featureMap[i])) return false;
+        }
 
         if (!r.TryReadAlignedBool(out _)) return false; // m_UseNativeRenderPass
         // URP 12-14: postProcessData(12), xrSystemData(12), ShaderResources...
@@ -808,20 +835,32 @@ internal static class LegacySrpStrippedDecoders
                 if (!r.TryReadInt32(out int copyDepth) || copyDepth is < 0 or > 2) continue;
                 // URP 12/14: m_AccurateGbufferNormals immediately; URP 17.0: +8B depth formats; URP 17.7: +8B depth formats +4B m_ShadowmapStencil.
                 int afterCopyDepth = r.Position;
-                bool validTail = r.TryReadAlignedBool(out _);
+                bool accurateGbufferNormals = false;
+                bool intermediateTextureMode = false;
+                bool validTail = r.TryReadAlignedBool(out accurateGbufferNormals);
                 if (!validTail)
                 {
                     r.Position = afterCopyDepth;
-                    validTail = r.TrySkip(8) && r.TryReadAlignedBool(out _);
+                    validTail = r.TrySkip(8) && r.TryReadAlignedBool(out accurateGbufferNormals);
                 }
                 if (!validTail)
                 {
                     r.Position = afterCopyDepth;
-                    validTail = r.TrySkip(8) && r.TryReadAlignedBool(out _) && r.TryReadAlignedBool(out _);
+                    validTail = r.TrySkip(8) && r.TryReadAlignedBool(out _) && r.TryReadAlignedBool(out accurateGbufferNormals);
                 }
                 if (!validTail) continue;
+                if (r.Remaining >= 4)
+                {
+                    int savedBeforeInt = r.Position;
+                    if (r.TryReadInt32(out int rawInt) && rawInt is 0 or 1)
+                        intermediateTextureMode = rawInt != 0;
+                    else
+                        r.Position = savedBeforeInt;
+                }
 
-                result = new LegacyForwardRendererData(opaqueMask, transparentMask, postProcessData, features, stencilOverride, stencilRef, renderingMode);
+                result = new LegacyForwardRendererData(
+                    opaqueMask, transparentMask, postProcessData, features, stencilOverride, stencilRef, renderingMode,
+                    featureMap, accurateGbufferNormals, intermediateTextureMode);
                 return true;
             }
         }
@@ -900,12 +939,43 @@ internal static class LegacySrpStrippedDecoders
         out bool active,
         out float intensity,
         out float radius,
-        out float directLightingStrength)
+        out float directLightingStrength) =>
+        TryDecodeUrpSsaoFeature(
+            body,
+            out active,
+            out intensity,
+            out radius,
+            out directLightingStrength,
+            out _,
+            out _,
+            out _,
+            out _,
+            out _,
+            out _);
+
+    internal static bool TryDecodeUrpSsaoFeature(
+        ReadOnlySpan<byte> body,
+        out bool active,
+        out float intensity,
+        out float radius,
+        out float directLightingStrength,
+        out bool downsample,
+        out bool afterOpaque,
+        out int source,
+        out int normalSamples,
+        out int sampleCount,
+        out int aoMethod)
     {
         active = false;
         intensity = 0f;
         radius = 0.35f;
         directLightingStrength = 0.25f;
+        downsample = true;
+        afterOpaque = false;
+        source = 0;
+        normalSamples = 0;
+        sampleCount = 0;
+        aoMethod = 0;
         if (body.Length is < 32 or > 128) return false;
 
         var r = new SpanReader(body);
@@ -917,8 +987,8 @@ internal static class LegacySrpStrippedDecoders
         if (body.Length == 48)
         {
             if (r.TryReadPPtr(out var shaderPtr) && shaderPtr.FileId >= 0
-                && r.TryReadAlignedBool(out _) // Downsample
-                && r.TryReadAlignedBool(out _) // AfterOpaque
+                && r.TryReadAlignedBool(out bool ds12)
+                && r.TryReadAlignedBool(out bool ao12)
                 && r.TryReadInt32(out int src12) && src12 is 0 or 1
                 && r.TryReadInt32(out int ns12) && ns12 is >= 0 and <= 2
                 && r.TryReadFloat(out float int12) && float.IsFinite(int12) && int12 is >= 0f and <= 10f
@@ -930,6 +1000,12 @@ internal static class LegacySrpStrippedDecoders
                 intensity = int12;
                 directLightingStrength = dir12;
                 radius = rad12;
+                downsample = ds12;
+                afterOpaque = ao12;
+                source = src12;
+                normalSamples = ns12;
+                sampleCount = sc12;
+                aoMethod = 0;
                 return true;
             }
             r.Position = afterActive;
@@ -937,9 +1013,9 @@ internal static class LegacySrpStrippedDecoders
 
         // URP 14-17 (AOMethod + Downsample + AfterOpaque + Source + NormalSamples + Intensity + DirectLightingStrength + Radius).
         if (body.Length >= 44
-            && r.TryReadInt32(out int aoMethod) && aoMethod is 0 or 1
-            && r.TryReadAlignedBool(out _)
-            && r.TryReadAlignedBool(out _)
+            && r.TryReadInt32(out int aoMethod14) && aoMethod14 is 0 or 1
+            && r.TryReadAlignedBool(out bool ds14)
+            && r.TryReadAlignedBool(out bool ao14)
             && r.TryReadInt32(out int src14) && src14 is 0 or 1
             && r.TryReadInt32(out int ns14) && ns14 is >= 0 and <= 2
             && r.TryReadFloat(out float int14) && float.IsFinite(int14) && int14 is >= 0f and <= 10f
@@ -949,6 +1025,18 @@ internal static class LegacySrpStrippedDecoders
             intensity = int14;
             directLightingStrength = dir14;
             radius = rad14;
+            downsample = ds14;
+            afterOpaque = ao14;
+            source = src14;
+            normalSamples = ns14;
+            aoMethod = aoMethod14;
+            if (r.Remaining >= 12
+                && r.TryReadInt32(out int rawSamples) && rawSamples is >= 0 and <= 2
+                && r.TryReadInt32(out int rawBlur) && rawBlur is >= 0 and <= 2
+                && r.TryReadFloat(out float rawFalloff) && float.IsFinite(rawFalloff) && rawFalloff > 0f)
+            {
+                sampleCount = rawSamples switch { 0 => 12, 1 => 8, 2 => 4, _ => 0 };
+            }
             return true;
         }
 
@@ -2047,7 +2135,7 @@ internal static class LegacySrpStrippedDecoders
     {
         mainLightMode = 1;
         mainLightShadows = true;
-        addLightMode = 2;
+        addLightMode = 1;
         addLightLimit = 4;
         shadowDist = 50f;
         cascadeCount = 1;
@@ -2173,6 +2261,35 @@ internal static class LegacySrpStrippedDecoders
         }
 
         r.Position = saved;
+    }
+
+    private static bool ReadOptionalUrpUseRenderingLayers(ReadOnlySpan<byte> body, int assetVersion, int startOffset)
+    {
+        if (assetVersion < 8 || startOffset < 0 || startOffset > body.Length - 24)
+        {
+            return false;
+        }
+
+        // URP 12-17 layout: cookieResolution(pow2 128..4096), cookieFormat(0..16), useSRPBatcher(0/1),
+        // supportsDynamicBatching(0/1), mixedLightingSupported(0/1), supportsLightLayers/useRenderingLayers(0/1).
+        for (int pos = startOffset; pos + 24 <= body.Length; pos += 4)
+        {
+            int cookieRes = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos, 4));
+            if (cookieRes is not (128 or 256 or 512 or 1024 or 2048 or 4096))
+                continue;
+            int cookieFmt = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos + 4, 4));
+            if (cookieFmt is < 0 or > 16)
+                continue;
+            int srpBatcher = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos + 8, 4));
+            int dynBatch = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos + 12, 4));
+            int mixed = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos + 16, 4));
+            int lightLayers = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos + 20, 4));
+            if ((srpBatcher is 0 or 1) && (dynBatch is 0 or 1) && (mixed is 0 or 1) && (lightLayers is 0 or 1))
+            {
+                return lightLayers != 0;
+            }
+        }
+        return false;
     }
 
     private static int ReadOptionalUrpColorGradingMode(ref SpanReader r)
@@ -2820,6 +2937,14 @@ internal static class LegacySrpStrippedDecoders
         {
             if (Remaining < 8) { value = 0; return false; }
             value = BinaryPrimitives.ReadUInt64LittleEndian(_data.Slice(Position, 8));
+            Position += 8;
+            return true;
+        }
+
+        public bool TryReadInt64(out long value)
+        {
+            if (Remaining < 8) { value = 0; return false; }
+            value = BinaryPrimitives.ReadInt64LittleEndian(_data.Slice(Position, 8));
             Position += 8;
             return true;
         }

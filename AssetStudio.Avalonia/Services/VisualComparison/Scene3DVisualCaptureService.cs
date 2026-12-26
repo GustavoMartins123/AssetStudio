@@ -12,7 +12,9 @@ using System.Text;
 using System.Threading;
 using AssetStudio;
 using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Scene3D;
+using AssetStudio.Avalonia.Services.Shaders.Rules;
 using AssetStudio.Avalonia.Services.Vulkan;
 using AssetStudio.Models;
 
@@ -264,8 +266,71 @@ public sealed class Scene3DVisualCaptureService
     };
 
     private static Scene3DCameraInfo? FindActiveSceneCamera(Scene3DPreviewSnapshot snapshot) =>
-        snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true, IsMain: true })
+        snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true, IsMain: true, IsOverlay: false })
+        ?? snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true, IsOverlay: false })
         ?? snapshot.Environment?.Cameras.FirstOrDefault(static c => c is { IsActive: true });
+
+    private static IReadOnlyList<Scene3DCameraInfo> ResolveOverlayStackCameras(
+        Scene3DCameraInfo baseCamera,
+        Scene3DCameraInfo[]? allCameras)
+    {
+        if (baseCamera.IsOverlay
+            || baseCamera.OverlayStackCameras is not { Count: > 0 } overlayRefs
+            || allCameras is not { Length: > 0 })
+        {
+            return Array.Empty<Scene3DCameraInfo>();
+        }
+
+        var resolved = new List<Scene3DCameraInfo>(overlayRefs.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (baseCamera.Source.IsValid)
+        {
+            seen.Add(baseCamera.Source.EffectiveUniqueId);
+        }
+
+        for (int i = 0; i < overlayRefs.Count; i++)
+        {
+            var overlayRef = overlayRefs[i];
+            if (!overlayRef.IsValid)
+            {
+                continue;
+            }
+
+            string refUid = overlayRef.EffectiveUniqueId;
+            if (!seen.Add(refUid))
+            {
+                continue;
+            }
+
+            Scene3DCameraInfo? match = null;
+            for (int c = 0; c < allCameras.Length; c++)
+            {
+                var candidate = allCameras[c];
+                if (candidate == null || !candidate.IsActive || !candidate.IsOverlay)
+                {
+                    continue;
+                }
+
+                bool matches = (!string.IsNullOrWhiteSpace(overlayRef.AssetUniqueId)
+                        && !string.IsNullOrWhiteSpace(candidate.Source.AssetUniqueId)
+                        && string.Equals(overlayRef.AssetUniqueId, candidate.Source.AssetUniqueId, StringComparison.OrdinalIgnoreCase))
+                    || (candidate.Source.PathId == overlayRef.PathId
+                        && string.Equals(candidate.Source.SourceFileName, overlayRef.SourceFileName, StringComparison.OrdinalIgnoreCase));
+                if (matches)
+                {
+                    match = candidate;
+                    break;
+                }
+            }
+
+            if (match != null)
+            {
+                resolved.Add(match);
+            }
+        }
+
+        return resolved.Count > 0 ? resolved : Array.Empty<Scene3DCameraInfo>();
+    }
 
     private static VisualCameraSettings BuildVisualCameraSettingsFromSceneCamera(Scene3DCameraInfo sceneCam)
     {
@@ -465,277 +530,308 @@ public sealed class Scene3DVisualCaptureService
             }
         }
 
-        int realShaderDrawCount = 0;
-        int originalNativeDrawCount = 0;
-        int compatibleTranslationDrawCount = 0;
-        int fallbackPbrDrawCount = 0;
+        var drawClassificationByItemIndex = new Dictionary<int, (bool UsedRealShader, ShaderExecutionMode? ExecutionMode)>();
+        int hdrpPreparedCount = 0;
+        int urpPreparedCount = 0;
+        int lwrpPreparedCount = 0;
         bool hasTerrain = false;
         bool hasParticles = false;
         bool hasWorldSpaceUi = false;
-        uint cullingMask = activeCamera.CullingMask;
-        var forwardUnity = Vector3.Normalize(new Vector3(-activeCamera.ForwardRH.X, activeCamera.ForwardRH.Y, activeCamera.ForwardRH.Z));
-        var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(snapshot, activeCamera);
+        var overlayCameras = request.Camera == null
+            ? ResolveOverlayStackCameras(activeCamera, environment?.Cameras)
+            : Array.Empty<Scene3DCameraInfo>();
 
-        for (int i = 0; i < snapshot.Items.Count; i++)
+        void BuildDrawsForCamera(Scene3DCameraInfo targetCamera, Vector3 targetEyeUnity, List<Scene3DShaderDraw> targetDraws)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var item = snapshot.Items[i];
-            if (item == null || item.IsCollider || !item.IsActive)
-            {
-                continue;
-            }
-            if (item.Layer is >= 0 and < 32 && (cullingMask & (1u << item.Layer)) == 0)
-            {
-                continue;
-            }
+            uint cullingMask = targetCamera.CullingMask;
+            var forwardUnity = Vector3.Normalize(new Vector3(-targetCamera.ForwardRH.X, targetCamera.ForwardRH.Y, targetCamera.ForwardRH.Z));
+            var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(snapshot, targetCamera);
 
-            if (!string.IsNullOrEmpty(item.TerrainDataId))
+            for (int i = 0; i < snapshot.Items.Count; i++)
             {
-                hasTerrain = true;
-            }
-
-            int meshKey;
-            if (animMeshes.TryGetValue(item.Index, out var animatedFrame))
-            {
-                meshKey = Scene3DShaderKeyCodec.AnimatedShaderMeshKey(item.Index);
-                try
-                {
-                    var animatedMesh = Scene3DShaderAssetSession.BuildAnimatedMeshVertices(animatedFrame);
-                    renderer.AddMesh(meshKey, animatedMesh.Vertices, animatedMesh.Indices);
-                }
-                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException)
+                cancellationToken.ThrowIfCancellationRequested();
+                var item = snapshot.Items[i];
+                if (item == null || item.IsCollider || !item.IsActive)
                 {
                     continue;
                 }
-            }
-            else if (!TryEnsureMeshUploaded(renderer, session, snapshot, item.MeshIndex, uploadedMeshKeys, cancellationToken, out meshKey))
-            {
-                continue;
-            }
-
-            var worldRh = animTransforms.TryGetValue((item.SourceFileName, item.GameObjectPathId), out var overrideWorldRh)
-                ? overrideWorldRh
-                : item.WorldMatrix;
-            var worldUnity = Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(worldRh);
-            var centerRh = (item.WorldMin + item.WorldMax) * 0.5f;
-            var worldCenterUnity = new Vector3(-centerRh.X, centerRh.Y, centerRh.Z);
-            var worldBoundsExtentUnity = Vector3.Abs(item.WorldMax - item.WorldMin) * 0.5f;
-            float viewDepth = Vector3.Dot(worldCenterUnity - eyeUnity, forwardUnity);
-
-            bool usedRealShader = false;
-            int materialKey = 0;
-            bool isLightmapped = false;
-            bool hasDirLm = false;
-            bool hasShadowMask = false;
-            bool hasRealKey = false;
-            int candidateRealMatKey = 0;
-            if (!SceneMaterialVariants.IsSpriteFallbackRenderItem(item) && (item.MaterialPathId != 0 || item.GameObjectPathId != 0))
-            {
-                if (variants.TryGetRealMaterialKey(
-                    item,
-                    declaredLightmapsFrozen,
-                    uses2DRenderer: false,
-                    variantFogMode,
-                    variantEnableShadows,
-                    variantEnableAdditionalLights,
-                    device.BackendKind,
-                    pipelineOptions,
-                    out int realMatKey,
-                    out isLightmapped,
-                    out hasDirLm,
-                    out hasShadowMask))
+                if (item.Layer is >= 0 and < 32 && (cullingMask & (1u << item.Layer)) == 0)
                 {
-                    hasRealKey = true;
-                    candidateRealMatKey = realMatKey;
-                    if (!preparedRealMaterials.TryGetValue(realMatKey, out bool ready))
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(item.TerrainDataId))
+                {
+                    hasTerrain = true;
+                }
+
+                int meshKey;
+                if (animMeshes.TryGetValue(item.Index, out var animatedFrame))
+                {
+                    meshKey = Scene3DShaderKeyCodec.AnimatedShaderMeshKey(item.Index);
+                    try
                     {
-                        var basePrepOpts = new Scene3DShaderPrepareOptions(
-                            EnableShadows: request.EnableShadows && variantEnableShadows,
-                            EnableAdditionalLights: variantEnableAdditionalLights,
-                            EnableLightmap: isLightmapped,
-                            EnableDirLightmap: hasDirLm,
-                            EnableShadowmask: hasShadowMask,
-                            FogMode: variantFogMode)
+                        var animatedMesh = Scene3DShaderAssetSession.BuildAnimatedMeshVertices(animatedFrame);
+                        renderer.AddMesh(meshKey, animatedMesh.Vertices, animatedMesh.Indices);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException)
+                    {
+                        continue;
+                    }
+                }
+                else if (!TryEnsureMeshUploaded(renderer, session, snapshot, item.MeshIndex, uploadedMeshKeys, cancellationToken, out meshKey))
+                {
+                    continue;
+                }
+
+                var worldRh = animTransforms.TryGetValue((item.SourceFileName, item.GameObjectPathId), out var overrideWorldRh)
+                    ? overrideWorldRh
+                    : item.WorldMatrix;
+                var worldUnity = Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(worldRh);
+                var centerRh = (item.WorldMin + item.WorldMax) * 0.5f;
+                var worldCenterUnity = new Vector3(-centerRh.X, centerRh.Y, centerRh.Z);
+                var worldBoundsExtentUnity = Vector3.Abs(item.WorldMax - item.WorldMin) * 0.5f;
+                float viewDepth = Vector3.Dot(worldCenterUnity - targetEyeUnity, forwardUnity);
+
+                bool usedRealShader = false;
+                int materialKey = 0;
+                bool isLightmapped = false;
+                bool hasDirLm = false;
+                bool hasShadowMask = false;
+                bool hasRealKey = false;
+                int candidateRealMatKey = 0;
+                bool enableCamShadows = request.EnableShadows && targetCamera.RenderShadows && variantEnableShadows;
+                if (!SceneMaterialVariants.IsSpriteFallbackRenderItem(item) && (item.MaterialPathId != 0 || item.GameObjectPathId != 0))
+                {
+                    if (variants.TryGetRealMaterialKey(
+                        item,
+                        declaredLightmapsFrozen,
+                        uses2DRenderer: false,
+                        variantFogMode,
+                        enableCamShadows,
+                        variantEnableAdditionalLights,
+                        device.BackendKind,
+                        pipelineOptions,
+                        out int realMatKey,
+                        out isLightmapped,
+                        out hasDirLm,
+                        out hasShadowMask))
+                    {
+                        hasRealKey = true;
+                        candidateRealMatKey = realMatKey;
+                        if (!preparedRealMaterials.TryGetValue(realMatKey, out bool ready))
                         {
-                            ProjectLinearColorSpace = projectLinearColorSpace
-                        };
-                        var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(basePrepOpts, environment, activeCamera) ?? basePrepOpts;
-                        try
-                        {
-                            var prepared = session.TryPrepareMaterial(snapshot, item, cache, cancellationToken, prepOpts);
-                            if (prepared == null)
+                            var basePrepOpts = new Scene3DShaderPrepareOptions(
+                                EnableShadows: enableCamShadows,
+                                EnableAdditionalLights: variantEnableAdditionalLights,
+                                EnableLightmap: isLightmapped,
+                                EnableDirLightmap: hasDirLm,
+                                EnableShadowmask: hasShadowMask,
+                                FogMode: variantFogMode)
                             {
-                                string nullReason = $"Material '{item.MaterialName}' (shader '{item.ShaderName}') returned no prepared shader scene.";
-                                realMaterialFailureReasons[realMatKey] = nullReason;
+                                ProjectLinearColorSpace = projectLinearColorSpace
+                            };
+                            var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(basePrepOpts, environment, targetCamera) ?? basePrepOpts;
+                            try
+                            {
+                                var prepared = session.TryPrepareMaterial(snapshot, item, cache, cancellationToken, prepOpts);
+                                if (prepared == null)
+                                {
+                                    string nullReason = $"Material '{item.MaterialName}' (shader '{item.ShaderName}') returned no prepared shader scene.";
+                                    realMaterialFailureReasons[realMatKey] = nullReason;
+                                    var incomp = new ShaderVariantIncompatibility(
+                                        ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                                        item.ShaderName ?? item.MaterialName,
+                                        Stage: "MaterialPreparation",
+                                        Detail: nullReason);
+                                    sceneIncompatibilities.Add(incomp);
+                                    if (realMaterialIncompatibilities != null) realMaterialIncompatibilities[realMatKey] = [incomp];
+                                    Logger.Warning(nullReason);
+                                }
+                                else if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
+                                {
+                                    string reason = $"Shader '{prepared.Scene.ShaderName}' on '{item.MaterialName}' is incompatible with scene rendering: {unsupportedReason}";
+                                    realMaterialFailureReasons[realMatKey] = reason;
+                                    var incomp = new ShaderVariantIncompatibility(
+                                        ShaderResourceIncompatibilityKind.RenderStateIncompatible,
+                                        prepared.Scene.ShaderName,
+                                        Stage: "SceneRendering",
+                                        Detail: unsupportedReason);
+                                    sceneIncompatibilities.Add(incomp);
+                                    if (realMaterialIncompatibilities != null) realMaterialIncompatibilities[realMatKey] = [incomp];
+                                    Logger.Warning(reason);
+                                }
+                                else
+                                {
+                                    renderer.AddMaterial(realMatKey, prepared.Scene);
+                                    if (prepared.Scene.PipelineKind == RenderPipelineKind.Hdrp)
+                                    {
+                                        hdrpPreparedCount++;
+                                    }
+                                    else if (prepared.Scene.PipelineKind == RenderPipelineKind.Urp)
+                                    {
+                                        if (LwrpPipelineRules.IsLwrpShaderName(prepared.Scene.ShaderName))
+                                        {
+                                            lwrpPreparedCount++;
+                                        }
+                                        else
+                                        {
+                                            urpPreparedCount++;
+                                        }
+                                    }
+                                    if (realMaterialAttributions != null)
+                                    {
+                                        realMaterialAttributions[realMatKey] = ExtractRealMaterialAttributionInfo(prepared.Scene, device.BackendKind);
+                                    }
+                                    ready = true;
+                                }
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException)
+                            {
+                                string failReason = $"Shader preparation failed for '{item.MaterialName}' (shader '{item.ShaderName}'): {ex.GetType().Name}: {ex.Message}";
+                                realMaterialFailureReasons[realMatKey] = failReason;
                                 var incomp = new ShaderVariantIncompatibility(
-                                    ShaderResourceIncompatibilityKind.MissingShaderVariant,
+                                    ShaderResourceIncompatibilityKind.ValidationFailed,
                                     item.ShaderName ?? item.MaterialName,
                                     Stage: "MaterialPreparation",
-                                    Detail: nullReason);
+                                    Detail: $"{ex.GetType().Name}: {ex.Message}");
                                 sceneIncompatibilities.Add(incomp);
                                 if (realMaterialIncompatibilities != null) realMaterialIncompatibilities[realMatKey] = [incomp];
-                                Logger.Warning(nullReason);
+                                Logger.Warning(failReason);
+                                ready = false;
                             }
-                            else if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
+                            preparedRealMaterials[realMatKey] = ready;
+                        }
+
+                        if (ready)
+                        {
+                            materialKey = realMatKey;
+                            usedRealShader = true;
+                        }
+                    }
+                }
+
+                if (!usedRealShader)
+                {
+                    materialKey = Scene3DShaderKeyCodec.LiveOverrideFallbackMaterialKey(item.Index);
+                    if (preparedFallbackMaterials.Add(materialKey))
+                    {
+                        EnsureFallbackTexturesUploaded(
+                            renderer, session, snapshot, serializedFilesByName, item, cache,
+                            uploadedFallbackTextures, uploadedFallbackFormats, fallbackTextureMeta, fallbackTextureSamplers, fallbackNormalDescriptors,
+                            cancellationToken);
+                        var fallbackData = ScenePbrMaterials.BuildFallbackPbrMaterialData(item, liveOverride: null, fallbackTextureMeta, sessionTextureOverrides: null);
+                        fallbackData = EnrichFallbackMaterialData(fallbackData, item, fallbackTextureSamplers, fallbackNormalDescriptors);
+                        renderer.SetFallbackMaterial(materialKey, fallbackData);
+                        if (fallbackAttributionData != null)
+                        {
+                            fallbackAttributionData[materialKey] = fallbackData;
+                        }
+                    }
+                }
+
+                var probeSel = item.ReflectionProbeUsage != 0 && loadedProbeBounds.Count > 0
+                    ? SceneReflectionProbes.SelectDualReflectionProbes(worldCenterUnity, loadedProbeBounds, useProbeRotation: usedRealShader && renderer.UsesProbeRotation(materialKey))
+                    : new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
+
+                int lightmapIndex = declaredLightmaps.ContainsKey(item.LightmapIndex) ? item.LightmapIndex : -1;
+                targetDraws.Add(new Scene3DShaderDraw(
+                    ItemIndex: item.Index,
+                    MaterialKey: materialKey,
+                    MeshKey: meshKey,
+                    WorldUnity: worldUnity,
+                    ViewDepth: viewDepth,
+                    IsFallbackPbr: !usedRealShader,
+                    CastShadows: item.CastShadows,
+                    ReceiveShadows: item.ReceiveShadows,
+                    LightmapIndex: lightmapIndex,
+                    LightmapScaleOffset: item.LightmapScaleOffset,
+                    ReflectionProbeIndex: probeSel.PrimaryIndex,
+                    WorldCenterUnity: worldCenterUnity,
+                    WorldBoundsExtentUnity: worldBoundsExtentUnity,
+                    ShadowPassOnly: item.IsShadowsOnly,
+                    RenderingLayerMask: item.RenderingLayerMask,
+                    SecondaryReflectionProbeIndex: probeSel.SecondaryIndex,
+                    ReflectionProbeBlendWeight: probeSel.BlendWeight,
+                    UseHdrpProbeVolumes: !usedRealShader && IsHdrpPipeline(environment),
+                    Layer: item.Layer));
+
+                if (!item.IsShadowsOnly)
+                {
+                    ShaderExecutionMode? executionMode = usedRealShader
+                        && realMaterialAttributions != null
+                        && realMaterialAttributions.TryGetValue(materialKey, out var realAttr)
+                        ? realAttr.ExecutionMode
+                        : null;
+                    if (!drawClassificationByItemIndex.TryGetValue(item.Index, out var previousClassification)
+                        || (!previousClassification.UsedRealShader && usedRealShader))
+                    {
+                        drawClassificationByItemIndex[item.Index] = (usedRealShader, executionMode);
+                    }
+
+                    if (drawAttributionsByItemIndex != null && drawAttributionsByMaterialKey != null)
+                    {
+                        string fallbackReason = string.Empty;
+                        IReadOnlyList<ShaderVariantIncompatibility>? itemIncompatibilities = null;
+                        if (!usedRealShader)
+                        {
+                            if (hasRealKey && realMaterialFailureReasons.TryGetValue(candidateRealMatKey, out var mappedReason))
                             {
-                                string reason = $"Shader '{prepared.Scene.ShaderName}' on '{item.MaterialName}' is incompatible with scene rendering: {unsupportedReason}";
-                                realMaterialFailureReasons[realMatKey] = reason;
-                                var incomp = new ShaderVariantIncompatibility(
-                                    ShaderResourceIncompatibilityKind.RenderStateIncompatible,
-                                    prepared.Scene.ShaderName,
-                                    Stage: "SceneRendering",
-                                    Detail: unsupportedReason);
-                                sceneIncompatibilities.Add(incomp);
-                                if (realMaterialIncompatibilities != null) realMaterialIncompatibilities[realMatKey] = [incomp];
-                                Logger.Warning(reason);
+                                fallbackReason = mappedReason;
+                            }
+                            else if (SceneMaterialVariants.IsSpriteFallbackRenderItem(item))
+                            {
+                                fallbackReason = "Sprite fallback render item uses synthesized PBR shading.";
+                            }
+                            else if (item.MaterialPathId == 0 && item.GameObjectPathId == 0)
+                            {
+                                fallbackReason = "Render item has no serialized material or object reference.";
                             }
                             else
                             {
-                                renderer.AddMaterial(realMatKey, prepared.Scene);
-                                if (realMaterialAttributions != null)
-                                {
-                                    realMaterialAttributions[realMatKey] = ExtractRealMaterialAttributionInfo(prepared.Scene, device.BackendKind);
-                                }
-                                ready = true;
+                                fallbackReason = $"No real shader variant key resolved for material '{item.MaterialName}' (shader '{item.ShaderName}').";
+                            }
+                            if (hasRealKey && realMaterialIncompatibilities != null)
+                            {
+                                realMaterialIncompatibilities.TryGetValue(candidateRealMatKey, out itemIncompatibilities);
                             }
                         }
-                        catch (Exception ex) when (ex is not OperationCanceledException)
-                        {
-                            string failReason = $"Shader preparation failed for '{item.MaterialName}' (shader '{item.ShaderName}'): {ex.GetType().Name}: {ex.Message}";
-                            realMaterialFailureReasons[realMatKey] = failReason;
-                            var incomp = new ShaderVariantIncompatibility(
-                                ShaderResourceIncompatibilityKind.ValidationFailed,
-                                item.ShaderName ?? item.MaterialName,
-                                Stage: "MaterialPreparation",
-                                Detail: $"{ex.GetType().Name}: {ex.Message}");
-                            sceneIncompatibilities.Add(incomp);
-                            if (realMaterialIncompatibilities != null) realMaterialIncompatibilities[realMatKey] = [incomp];
-                            Logger.Warning(failReason);
-                            ready = false;
-                        }
-                        preparedRealMaterials[realMatKey] = ready;
+
+                        var attribution = BuildBundleDrawAttribution(
+                            item,
+                            materialKey,
+                            usedRealShader,
+                            isLightmapped,
+                            hasDirLm,
+                            hasShadowMask,
+                            variantFogMode,
+                            enableCamShadows,
+                            variantEnableAdditionalLights,
+                            defaultPipelineLabel,
+                            device.BackendKind.ToString(),
+                            fallbackReason,
+                            itemIncompatibilities,
+                            snapshot,
+                            serializedFilesByName!,
+                            materialObjectCache!,
+                            realMaterialAttributions!,
+                            fallbackAttributionData!);
+                        drawAttributionsByItemIndex.TryAdd(item.Index, attribution);
+                        drawAttributionsByMaterialKey.TryAdd(materialKey, attribution);
                     }
-
-                    if (ready)
-                    {
-                        materialKey = realMatKey;
-                        usedRealShader = true;
-                    }
-                }
-            }
-
-            if (!usedRealShader)
-            {
-                materialKey = Scene3DShaderKeyCodec.LiveOverrideFallbackMaterialKey(item.Index);
-                if (preparedFallbackMaterials.Add(materialKey))
-                {
-                    EnsureFallbackTexturesUploaded(
-                        renderer, session, snapshot, serializedFilesByName, item, cache,
-                        uploadedFallbackTextures, uploadedFallbackFormats, fallbackTextureMeta, fallbackTextureSamplers, fallbackNormalDescriptors,
-                        cancellationToken);
-                    var fallbackData = ScenePbrMaterials.BuildFallbackPbrMaterialData(item, liveOverride: null, fallbackTextureMeta, sessionTextureOverrides: null);
-                    fallbackData = EnrichFallbackMaterialData(fallbackData, item, fallbackTextureSamplers, fallbackNormalDescriptors);
-                    renderer.SetFallbackMaterial(materialKey, fallbackData);
-                    if (fallbackAttributionData != null)
-                    {
-                        fallbackAttributionData[materialKey] = fallbackData;
-                    }
-                }
-            }
-
-            var probeSel = item.ReflectionProbeUsage != 0 && loadedProbeBounds.Count > 0
-                ? SceneReflectionProbes.SelectDualReflectionProbes(worldCenterUnity, loadedProbeBounds, useProbeRotation: usedRealShader && renderer.UsesProbeRotation(materialKey))
-                : new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
-
-            int lightmapIndex = declaredLightmaps.ContainsKey(item.LightmapIndex) ? item.LightmapIndex : -1;
-            draws.Add(new Scene3DShaderDraw(
-                ItemIndex: item.Index,
-                MaterialKey: materialKey,
-                MeshKey: meshKey,
-                WorldUnity: worldUnity,
-                ViewDepth: viewDepth,
-                IsFallbackPbr: !usedRealShader,
-                CastShadows: item.CastShadows,
-                ReceiveShadows: item.ReceiveShadows,
-                LightmapIndex: lightmapIndex,
-                LightmapScaleOffset: item.LightmapScaleOffset,
-                ReflectionProbeIndex: probeSel.PrimaryIndex,
-                WorldCenterUnity: worldCenterUnity,
-                WorldBoundsExtentUnity: worldBoundsExtentUnity,
-                ShadowPassOnly: item.IsShadowsOnly,
-                RenderingLayerMask: item.RenderingLayerMask,
-                SecondaryReflectionProbeIndex: probeSel.SecondaryIndex,
-                ReflectionProbeBlendWeight: probeSel.BlendWeight,
-                UseHdrpProbeVolumes: !usedRealShader && IsHdrpPipeline(environment)));
-
-            if (!item.IsShadowsOnly)
-            {
-                if (usedRealShader)
-                {
-                    realShaderDrawCount++;
-                    if (realMaterialAttributions != null && realMaterialAttributions.TryGetValue(materialKey, out var realAttr))
-                    {
-                        if (realAttr.ExecutionMode == ShaderExecutionMode.OriginalNative) originalNativeDrawCount++;
-                        else if (realAttr.ExecutionMode == ShaderExecutionMode.CompatibleTranslation) compatibleTranslationDrawCount++;
-                    }
-                }
-                else
-                {
-                    fallbackPbrDrawCount++;
-                }
-
-                if (drawAttributionsByItemIndex != null && drawAttributionsByMaterialKey != null)
-                {
-                    string fallbackReason = string.Empty;
-                    IReadOnlyList<ShaderVariantIncompatibility>? itemIncompatibilities = null;
-                    if (!usedRealShader)
-                    {
-                        if (hasRealKey && realMaterialFailureReasons.TryGetValue(candidateRealMatKey, out var mappedReason))
-                        {
-                            fallbackReason = mappedReason;
-                        }
-                        else if (SceneMaterialVariants.IsSpriteFallbackRenderItem(item))
-                        {
-                            fallbackReason = "Sprite fallback render item uses synthesized PBR shading.";
-                        }
-                        else if (item.MaterialPathId == 0 && item.GameObjectPathId == 0)
-                        {
-                            fallbackReason = "Render item has no serialized material or object reference.";
-                        }
-                        else
-                        {
-                            fallbackReason = $"No real shader variant key resolved for material '{item.MaterialName}' (shader '{item.ShaderName}').";
-                        }
-                        if (hasRealKey && realMaterialIncompatibilities != null)
-                        {
-                            realMaterialIncompatibilities.TryGetValue(candidateRealMatKey, out itemIncompatibilities);
-                        }
-                    }
-
-                    var attribution = BuildBundleDrawAttribution(
-                        item,
-                        materialKey,
-                        usedRealShader,
-                        isLightmapped,
-                        hasDirLm,
-                        hasShadowMask,
-                        variantFogMode,
-                        request.EnableShadows && variantEnableShadows,
-                        variantEnableAdditionalLights,
-                        defaultPipelineLabel,
-                        device.BackendKind.ToString(),
-                        fallbackReason,
-                        itemIncompatibilities,
-                        snapshot,
-                        serializedFilesByName!,
-                        materialObjectCache!,
-                        realMaterialAttributions!,
-                        fallbackAttributionData!);
-                    drawAttributionsByItemIndex[item.Index] = attribution;
-                    drawAttributionsByMaterialKey.TryAdd(materialKey, attribution);
                 }
             }
         }
+
+        BuildDrawsForCamera(activeCamera, eyeUnity, draws);
+
+        var activeCameraFeatures = environment?.GetRendererFeaturesForCamera(activeCamera);
+        var preparedFeatureMaterials = new Dictionary<(string MaterialId, bool EnableShadows), ShaderPreviewScene?>();
+        bool baseEnableShadows = request.EnableShadows && activeCamera.RenderShadows && variantEnableShadows;
+        var appliedFeatureList = activeCameraFeatures;
+        ApplyUrpFeatureMaterials(
+            renderer, session, snapshot, environment, activeCameraFeatures, cache,
+            preparedFeatureMaterials, projectLinearColorSpace, baseEnableShadows, activeCamera, cancellationToken);
 
         bool enableSkybox = request.EnableSkybox
             && (!hasExplicitOrSceneCamera || activeCamera.ClearFlags == Scene3DCameraInfo.ClearFlagsSkybox);
@@ -792,29 +888,142 @@ public sealed class Scene3DVisualCaptureService
         }
 
         var startTimestamp = Stopwatch.GetTimestamp();
+        bool hasOverlays = overlayCameras.Count > 0;
+        var baseRenderOptions = hasOverlays
+            ? renderOptions with
+            {
+                EnableShadows = request.EnableShadows && activeCamera.RenderShadows,
+                SkipPostProcessing = true,
+                PreserveColorTarget = false,
+                IsOverlayPass = false,
+                OverlayClearDepth = true,
+                RequireCpuReadback = false,
+                CaptureHdrPixels = false,
+                CaptureIdBuffers = false,
+                CaptureDepthBuffer = false,
+                CapturePrePostProcessingHdr = false
+            }
+            : renderOptions with
+            {
+                EnableShadows = request.EnableShadows && activeCamera.RenderShadows
+            };
         var frame = renderer.Render(
             draws, viewUnity, projUnity, eyeUnity,
             request.Width, request.Height,
             request.AnimationTimeSeconds,
             cancellationToken,
-            renderOptions,
+            baseRenderOptions,
             sceneLighting: effectiveLighting,
             cameraNear: activeCamera.NearClip,
             cameraFar: activeCamera.FarClip);
+        var renderedIndices = new HashSet<int>(frame.RenderedItemIndices);
+        bool stackPostFxEnabled = activeCamera.RenderPostProcessing;
+        if (hasOverlays)
+        {
+            for (int overlayIdx = 0; overlayIdx < overlayCameras.Count; overlayIdx++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var overlayCamera = overlayCameras[overlayIdx];
+                bool isFinalPass = overlayIdx == overlayCameras.Count - 1;
+                stackPostFxEnabled |= overlayCamera.RenderPostProcessing;
+                var (overlayViewUnity, overlayProjUnity, overlayEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+                    overlayCamera.View,
+                    overlayCamera.Projection(request.Width, request.Height),
+                    overlayCamera.PositionRH);
+                var overlayDraws = new List<Scene3DShaderDraw>();
+                BuildDrawsForCamera(overlayCamera, overlayEyeUnity, overlayDraws);
+                var overlayLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
+                    snapshot.SceneLights,
+                    useSceneLights: snapshot.SceneLights.Count > 0,
+                    snapshot.Environment,
+                    overlayCamera.PositionRH) with
+                {
+                    Camera = overlayCamera
+                };
+                var overlayOptions = renderOptions with
+                {
+                    EnableShadows = request.EnableShadows && overlayCamera.RenderShadows,
+                    EnableSkybox = false,
+                    SkipPostProcessing = !isFinalPass,
+                    PreserveColorTarget = true,
+                    IsOverlayPass = true,
+                    OverlayClearDepth = overlayCamera.ClearDepth,
+                    RequireCpuReadback = isFinalPass,
+                    CaptureHdrPixels = isFinalPass && request.CaptureHdrPixels,
+                    CaptureIdBuffers = isFinalPass && request.CaptureIdBuffers,
+                    CaptureDepthBuffer = isFinalPass && request.CaptureDepthBuffer,
+                    CapturePrePostProcessingHdr = isFinalPass && request.CapturePrePostProcessingHdr
+                };
+                var overlayFeatures = environment?.GetRendererFeaturesForCamera(overlayCamera);
+                if (!ReferenceEquals(overlayFeatures, appliedFeatureList))
+                {
+                    renderer.ClearUrpFeatureMaterials();
+                    bool overlayEnableShadows = request.EnableShadows && overlayCamera.RenderShadows && variantEnableShadows;
+                    ApplyUrpFeatureMaterials(
+                        renderer, session, snapshot, environment, overlayFeatures, cache,
+                        preparedFeatureMaterials, projectLinearColorSpace, overlayEnableShadows, overlayCamera, cancellationToken);
+                    appliedFeatureList = overlayFeatures;
+                }
+                frame = renderer.Render(
+                    overlayDraws, overlayViewUnity, overlayProjUnity, overlayEyeUnity,
+                    request.Width, request.Height,
+                    request.AnimationTimeSeconds,
+                    cancellationToken,
+                    overlayOptions,
+                    sceneLighting: overlayLighting,
+                    cameraNear: overlayCamera.NearClip,
+                    cameraFar: overlayCamera.FarClip);
+                foreach (int itemIdx in frame.RenderedItemIndices)
+                {
+                    renderedIndices.Add(itemIdx);
+                }
+            }
+        }
         double renderDurationMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+
+        int realShaderDrawCount = 0;
+        int originalNativeDrawCount = 0;
+        int compatibleTranslationDrawCount = 0;
+        int fallbackPbrDrawCount = 0;
+        foreach (int itemIdx in renderedIndices)
+        {
+            if (!drawClassificationByItemIndex.TryGetValue(itemIdx, out var classification))
+            {
+                continue;
+            }
+            if (classification.UsedRealShader)
+            {
+                realShaderDrawCount++;
+                if (classification.ExecutionMode == ShaderExecutionMode.OriginalNative) originalNativeDrawCount++;
+                else if (classification.ExecutionMode == ShaderExecutionMode.CompatibleTranslation) compatibleTranslationDrawCount++;
+            }
+            else
+            {
+                fallbackPbrDrawCount++;
+            }
+        }
 
         ClassifyBundleProbes(manager.assetsFileList, snapshot, animMeshes.Count > 0 || animTransforms.Count > 0, out var collectedProbes, out var uncollectedProbes);
         if (collectedProbes.Contains(VisualReferenceProbeKind.Particles)) hasParticles = true;
         if (collectedProbes.Contains(VisualReferenceProbeKind.WorldSpaceUi3D)) hasWorldSpaceUi = true;
 
         bool fogActive = request.EnableFog && environment?.FogEnabled == true;
-        bool hasPostFx = environment?.CameraVolumes != null || environment?.HdrpVolumes != null;
+        bool hasPostFx = (environment?.CameraVolumes != null && stackPostFxEnabled) || environment?.HdrpVolumes != null;
         string tonemapMode = ResolveTonemappingMode(environment, eyeUnity);
         int shadowCascades = ResolveShadowCascades(environment);
         bool isSoftware = device.Capabilities.IsSoftwareRenderer;
         string deviceName = ResolveDeviceDisplayName(device);
         string resolvedColorSpace = effectiveLinearColorSpace ? "Linear" : "Gamma";
         bool hdrCaptureEnabled = request.CaptureHdrPixels || request.CapturePrePostProcessingHdr;
+        string? resolvedTracePipeline = !string.IsNullOrWhiteSpace(environment?.ActiveRenderPipeline)
+            ? environment.ActiveRenderPipeline
+            : hdrpPreparedCount > 0 && hdrpPreparedCount >= urpPreparedCount && hdrpPreparedCount >= lwrpPreparedCount
+                ? "HDRP"
+                : lwrpPreparedCount > urpPreparedCount
+                    ? "LWRP"
+                    : urpPreparedCount > 0
+                        ? "URP"
+                        : null;
 
         var trace = RendererPipelineTracer.CaptureSceneTrace(
             backendKind: device.BackendKind,
@@ -823,7 +1032,7 @@ public sealed class Scene3DVisualCaptureService
             sceneLighting: effectiveLighting,
             renderOptions: renderOptions,
             colorSpace: resolvedColorSpace,
-            renderPipeline: environment?.ActiveRenderPipeline,
+            renderPipeline: resolvedTracePipeline,
             realShaderDrawCount: realShaderDrawCount,
             fallbackPbrDrawCount: fallbackPbrDrawCount,
             hasActiveReflections: hasEnvironmentReflections || loadedProbeBounds.Count > 0,
@@ -836,7 +1045,8 @@ public sealed class Scene3DVisualCaptureService
             tonemappingMode: tonemapMode,
             originalNativeDrawCount: originalNativeDrawCount,
             compatibleTranslationDrawCount: compatibleTranslationDrawCount,
-            incompatibilities: sceneIncompatibilities.Count > 0 ? sceneIncompatibilities : null);
+            incompatibilities: sceneIncompatibilities.Count > 0 ? sceneIncompatibilities : null,
+            rendererFeatures: activeCameraFeatures);
 
         var conditions = new VisualCaptureConditions(
             BackendKind: device.BackendKind,
@@ -868,7 +1078,7 @@ public sealed class Scene3DVisualCaptureService
             Image: image,
             Conditions: conditions,
             PipelineTrace: trace,
-            RenderedDrawCount: frame.RenderedItemIndices.Count,
+            RenderedDrawCount: renderedIndices.Count,
             RealShaderDrawCount: realShaderDrawCount,
             FallbackPbrDrawCount: fallbackPbrDrawCount,
             RenderDurationMs: renderDurationMs,
@@ -1872,6 +2082,92 @@ public sealed class Scene3DVisualCaptureService
         }
 
         return hasReflections;
+    }
+
+    private static void ApplyUrpFeatureMaterials(
+        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        Scene3DShaderAssetSession session,
+        Scene3DPreviewSnapshot snapshot,
+        Scene3DEnvironmentInfo? environment,
+        IReadOnlyList<Scene3DRendererFeatureDescriptor>? features,
+        ShaderPreviewSceneCache cache,
+        Dictionary<(string MaterialId, bool EnableShadows), ShaderPreviewScene?> preparedFeatureMaterials,
+        bool? projectLinearColorSpace,
+        bool enableShadows,
+        Scene3DCameraInfo targetCamera,
+        CancellationToken cancellationToken)
+    {
+        if (features == null || features.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < features.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var feature = features[i];
+            if (feature == null
+                || !feature.IsActive
+                || feature.Kind is not (Scene3DUrpFeatureKind.RenderObjects or Scene3DUrpFeatureKind.FullScreenPass)
+                || !feature.OverrideMaterial.IsValid)
+            {
+                continue;
+            }
+
+            var matRef = feature.OverrideMaterial;
+            var cacheKey = (matRef.EffectiveUniqueId, enableShadows);
+            if (!preparedFeatureMaterials.TryGetValue(cacheKey, out var featureScene))
+            {
+                try
+                {
+                    var basePrepOpts = new Scene3DShaderPrepareOptions(EnableShadows: enableShadows)
+                    {
+                        ProjectLinearColorSpace = projectLinearColorSpace
+                    };
+                    var prepOpts = Scene3DShaderPrepareOptions.ForEnvironment(basePrepOpts, environment, targetCamera) ?? basePrepOpts;
+                    var featureItem = new Scene3DRenderItem
+                    {
+                        Name = feature.Name,
+                        MaterialName = feature.Name,
+                        SourceFileName = matRef.SourceFileName,
+                        MaterialSourceFileName = matRef.SourceFileName,
+                        MaterialPathId = matRef.PathId,
+                        MaterialAssetId = matRef.AssetUniqueId,
+                        MeshIndex = -1
+                    };
+                    var prepared = session.TryPrepareMaterial(snapshot, featureItem, cache, cancellationToken, prepOpts);
+                    if (prepared == null)
+                    {
+                        Logger.Warning($"URP renderer feature '{feature.Name}' override material '{matRef.EffectiveUniqueId}' returned no prepared shader scene.");
+                    }
+                    else if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared.Scene, out string unsupportedReason))
+                    {
+                        Logger.Warning($"URP renderer feature '{feature.Name}' override shader '{prepared.Scene.ShaderName}' is incompatible with scene rendering: {unsupportedReason}");
+                    }
+                    else
+                    {
+                        featureScene = prepared.Scene;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Logger.Warning($"URP renderer feature '{feature.Name}' override material preparation failed for '{matRef.EffectiveUniqueId}': {ex.GetType().Name}: {ex.Message}");
+                }
+                preparedFeatureMaterials[cacheKey] = featureScene;
+            }
+
+            if (featureScene != null)
+            {
+                try
+                {
+                    renderer.SetUrpFeatureMaterial(feature.OrderIndex, featureScene);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Logger.Warning($"URP renderer feature '{feature.Name}' failed to bind override material '{matRef.EffectiveUniqueId}': {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+        }
     }
 
     private static void UploadDecalProjectors(

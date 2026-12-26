@@ -292,6 +292,10 @@ internal sealed class Scene3DMaterialPreparer
         SingleFlightCache<ShaderContentDigest, PreparedScene3DShaderMaterial?>? preparedMaterialCache)
     {
         bool materialLocated = false;
+        if (options?.UrpSettings?.RendererFeatures is { Count: > 0 } urpFeatures)
+        {
+            _outcomes.RecordRendererFeatures(urpFeatures);
+        }
         int slot = (uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count
             ? Math.Max(0, snapshot.UniqueMeshes[item.MeshIndex].FirstSubMesh)
             : 0;
@@ -1515,6 +1519,47 @@ internal sealed class Scene3DMaterialPreparer
             builder.AppendBool(urp.ReflectionProbeBlending);
             builder.AppendBool(urp.ReflectionProbeBoxProjection);
             builder.AppendBool(urp.ReflectionProbeAtlas);
+            builder.AppendBool(urp.AccurateGbufferNormals);
+            builder.AppendInt32(urp.AdditionalLightsRenderingMode);
+            builder.AppendBool(urp.LightLayers);
+            builder.AppendBool(urp.RequireDepthTexture);
+            builder.AppendBool(urp.RequireOpaqueTexture);
+            builder.AppendBool(urp.ScreenSpaceShadowsEnabled);
+            builder.AppendBool(urp.SsaoAfterOpaque);
+            builder.AppendInt32(urp.SsaoSource);
+            builder.AppendBool(urp.SsaoDownsample);
+            builder.AppendInt32(urp.SsaoSampleCount);
+            builder.AppendInt32(urp.UrpGeneration);
+            if (urp.RendererFeatures is { Count: > 0 } rendererFeatures)
+            {
+                builder.AppendInt32(rendererFeatures.Count);
+                for (int i = 0; i < rendererFeatures.Count; i++)
+                {
+                    var f = rendererFeatures[i];
+                    builder.AppendUtf8(f.Name);
+                    builder.AppendUtf8(f.ClassName);
+                    builder.AppendUtf8(f.AssemblyName);
+                    builder.AppendInt32((int)f.Kind);
+                    builder.AppendBool(f.IsActive);
+                    builder.AppendInt32(f.RenderPassEvent);
+                    builder.AppendInt32(f.OrderIndex);
+                    builder.AppendInt32((int)f.SupportKind);
+                    builder.AppendInt32(unchecked((int)f.LayerMask));
+                    builder.AppendInt32(f.RenderQueueType);
+                    builder.AppendBool(f.OverrideDepthState);
+                    builder.AppendBool(f.WriteDepth);
+                    builder.AppendInt32(f.DepthCompareFunction);
+                    builder.AppendBool(f.OverrideStencil);
+                    builder.AppendInt32(f.StencilRef);
+                    builder.AppendInt32(f.FullScreenRequirements);
+                    builder.AppendUtf8(f.OverrideMaterial.EffectiveUniqueId);
+                    builder.AppendInt32(f.FullScreenPassIndex);
+                }
+            }
+            else
+            {
+                builder.AppendInt32(0);
+            }
         }
         else
         {

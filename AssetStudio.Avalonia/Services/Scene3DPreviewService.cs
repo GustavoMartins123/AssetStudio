@@ -1758,6 +1758,7 @@ public static class Scene3DSceneBuilder
             && cameraData.UrpSettings == null
             && cameraData.UrpRenderersByIndex is not { Count: > 0 }
             && cameraData.UrpDecalProjectors is not { Length: > 0 }
+            && cameraData.RendererFeatures is not { Count: > 0 }
             && cameraData.ShaderError == null
             && cameraData.PipelineDescriptor is not { Conflicts.Count: > 0 }
             && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition
@@ -1815,6 +1816,7 @@ public static class Scene3DSceneBuilder
             PipelineDescriptor = cameraData.PipelineDescriptor,
             UrpRenderersByIndex = cameraData.UrpRenderersByIndex,
             RendererNamesByIndex = cameraData.RendererNamesByIndex,
+            RendererFeatures = cameraData.RendererFeatures ?? Array.Empty<Scene3DRendererFeatureDescriptor>(),
             EnvironmentProvenance = cameraData.EnvironmentProvenance,
             HasRenderSettings = rs != null,
             SkyboxMaterial = rs != null ? ResolveOptional(rs.assetsFile, rs.m_SkyboxMaterial) : Scene3DAssetRef.Empty,

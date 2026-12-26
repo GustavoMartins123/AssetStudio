@@ -22,6 +22,7 @@ internal sealed class Scene3DShaderOutcomeTracker
     }
 
     private readonly ConcurrentDictionary<(string Key, string Reason), byte> _loggedWarnings = new();
+    private readonly ConcurrentDictionary<string, byte> _recordedRendererFeatures = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<(string Key, string Category), DiagnosticEntry> _sessionDiagnostics = new();
     private readonly ConcurrentDictionary<(string MaterialName, string ShaderName, ShaderPreviewFallbackKind Kind, string Reason), CounterBox> _shaderFallbackEntries = new();
     private readonly ConcurrentDictionary<string, ShaderVariantDiagnosticReport> _variantDiagnostics = new(StringComparer.Ordinal);
@@ -229,6 +230,58 @@ internal sealed class Scene3DShaderOutcomeTracker
             warnKey,
             "missing-material",
             $"Real shader view: material of '{item.Name}' could not be loaded ({diagnostic}).");
+    }
+
+    public void RecordRendererFeatures(IReadOnlyList<Scene3DRendererFeatureDescriptor>? features)
+    {
+        if (features == null || features.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < features.Count; i++)
+        {
+            var feature = features[i];
+            if (feature == null)
+            {
+                continue;
+            }
+
+            if (feature.SupportKind is Scene3DRendererFeatureSupportKind.Supported or Scene3DRendererFeatureSupportKind.Disabled)
+            {
+                continue;
+            }
+
+            string key = string.IsNullOrWhiteSpace(feature.AssemblyName)
+                ? $"{feature.ClassName}@{feature.RenderPassEvent}#{feature.OrderIndex}:{feature.Name}"
+                : $"{feature.AssemblyName}:{feature.ClassName}@{feature.RenderPassEvent}#{feature.OrderIndex}:{feature.Name}";
+            if (!_recordedRendererFeatures.TryAdd(key, 0))
+            {
+                continue;
+            }
+
+            switch (feature.SupportKind)
+            {
+                case Scene3DRendererFeatureSupportKind.UnavailableCustomLogic:
+                    LogWarningOnce(
+                        key,
+                        "unavailable-custom-feature",
+                        $"Renderer feature '{feature.Name}' ({feature.ClassName}, assembly '{feature.AssemblyName}', event {feature.RenderPassEvent}): {feature.Detail}");
+                    break;
+                case Scene3DRendererFeatureSupportKind.MissingResource:
+                    LogWarningOnce(
+                        key,
+                        "missing-feature-resource",
+                        $"Renderer feature '{feature.Name}' ({feature.ClassName}, event {feature.RenderPassEvent}): {feature.Detail}");
+                    break;
+                case Scene3DRendererFeatureSupportKind.PartiallySupported:
+                    RecordDiagnostic(
+                        key,
+                        "partial-renderer-feature",
+                        $"Renderer feature '{feature.Name}' ({feature.ClassName}, event {feature.RenderPassEvent}): {feature.Detail}");
+                    break;
+            }
+        }
     }
 
     public void RecordDiagnostic(string key, string category, string message)

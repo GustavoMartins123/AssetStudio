@@ -37,6 +37,10 @@ public sealed record Scene3DCameraInfo(Scene3DAssetRef Source, string Name, Vec3
     public float CameraDepth { get; init; }
     public int TargetDisplay { get; init; }
     public IReadOnlyList<Scene3DAssetRef>? OverlayStackCameras { get; init; }
+    public int RequiresDepthTextureOption { get; init; } = 2; // 0=Off, 1=On, 2=UsePipelineSettings
+    public int RequiresOpaqueTextureOption { get; init; } = 2; // 0=Off, 1=On, 2=UsePipelineSettings
+    public bool ClearDepth { get; init; } = true;
+    public bool StopNaN { get; init; } = false;
     public SettingProvenance SettingsProvenance { get; init; } = SettingProvenance.Default;
     public Matrix View => Matrix.CreateLookTo(PositionRH, ForwardRH, UpRH);
 

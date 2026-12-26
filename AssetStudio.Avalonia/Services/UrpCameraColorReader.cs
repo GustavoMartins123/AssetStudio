@@ -24,7 +24,8 @@ internal sealed record SceneCameraData(Scene3DCameraInfo[] Cameras, Scene3DCamer
     RenderPipelineDescriptor? PipelineDescriptor = null,
     IReadOnlyDictionary<int, Scene3DUrpRendererSettings>? UrpRenderersByIndex = null,
     IReadOnlyDictionary<int, string>? RendererNamesByIndex = null,
-    SettingProvenance EnvironmentProvenance = SettingProvenance.Default);
+    SettingProvenance EnvironmentProvenance = SettingProvenance.Default,
+    IReadOnlyList<Scene3DRendererFeatureDescriptor>? RendererFeatures = null);
 
 /// <summary>Reads native viewpoints and dispatches the active player pipeline while its assets are open.</summary>
 internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token,
@@ -58,7 +59,11 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         int AntialiasingMode = 0,
         int AntialiasingQuality = 1,
         Scene3DAssetRef[]? OverlayStackCameras = null,
-        SettingProvenance Provenance = SettingProvenance.Default);
+        SettingProvenance Provenance = SettingProvenance.Default,
+        int RequiresDepthTextureOption = 2,
+        int RequiresOpaqueTextureOption = 2,
+        bool ClearDepth = true,
+        bool StopNaN = false);
 
     private readonly record struct PipelineAssetCandidate(
         MonoBehaviour Asset,
@@ -353,6 +358,16 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         {
             if (isLightweightPipeline)
             {
+                int lwrpGenCode = ResolveUrpOrLwrpGenerationCode(pipelineAsset, isLightweightPipeline: true, pipelineFields, strippedLwrpData, strippedPipelineData);
+                bool lwrpReqDepth = pipelineFields != null
+                    ? ReadOptionalFlag(pipelineFields, "m_RequireDepthTexture", false)
+                    : (strippedLwrpData?.RequireDepthTexture ?? false);
+                bool lwrpReqOpaque = pipelineFields != null
+                    ? ReadOptionalFlag(pipelineFields, "m_RequireOpaqueTexture", false)
+                    : (strippedLwrpData?.RequireOpaqueTexture ?? false);
+                int lwrpAddLightsMode = pipelineFields != null && pipelineFields.Contains("m_AdditionalLightsRenderingMode") && pipelineFields["m_AdditionalLightsRenderingMode"] is int lwrpAlm && lwrpAlm is >= 0 and <= 2
+                    ? lwrpAlm
+                    : (strippedLwrpData?.AdditionalLightsRenderingMode ?? 1);
                 int lwrpCount = Math.Max(1, renderers.Length);
                 for (int rIdx = 0; rIdx < lwrpCount; rIdx++)
                 {
@@ -373,7 +388,14 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                         ReflectionProbeBlending: true,
                         ReflectionProbeBoxProjection: true,
                         ReflectionProbeAtlas: false,
-                        Provenance: strippedLwrpData.HasValue || pipelineFields != null ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
+                        Provenance: strippedLwrpData.HasValue || pipelineFields != null ? SettingProvenance.SerializedProven : SettingProvenance.Inferred)
+                    {
+                        AdditionalLightsRenderingMode = lwrpAddLightsMode,
+                        RequireDepthTexture = lwrpReqDepth,
+                        RequireOpaqueTexture = lwrpReqOpaque,
+                        UrpGeneration = lwrpGenCode,
+                        RendererFeatures = Array.Empty<Scene3DRendererFeatureDescriptor>()
+                    };
                     urpRenderersByIndex[rIdx] = lwrpSettings;
                     rendererNames.TryAdd(rIdx, rName);
                     rendererDescriptors.Add(new ResolvedRendererDescriptor(
@@ -460,6 +482,10 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 AntialiasingMode = additional.AntialiasingMode,
                 AntialiasingQuality = additional.AntialiasingQuality,
                 OverlayStackCameras = additional.OverlayStackCameras,
+                RequiresDepthTextureOption = additional.RequiresDepthTextureOption,
+                RequiresOpaqueTextureOption = additional.RequiresOpaqueTextureOption,
+                ClearDepth = additional.ClearDepth,
+                StopNaN = additional.StopNaN,
                 SettingsProvenance = camProvenance
             };
             if (source.Info.IsActive && !additional.IsOverlay && resolvedRendererIndex >= 0)
@@ -520,6 +546,15 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                     ReflectionProbeBoxProjection: true,
                     ReflectionProbeAtlas: false,
                     Provenance: strippedLwrpData.HasValue || pipelineFields != null ? SettingProvenance.SerializedProven : SettingProvenance.Inferred)
+                {
+                    AdditionalLightsRenderingMode = pipelineFields != null && pipelineFields.Contains("m_AdditionalLightsRenderingMode") && pipelineFields["m_AdditionalLightsRenderingMode"] is int fallbackLwrpAlm && fallbackLwrpAlm is >= 0 and <= 2
+                        ? fallbackLwrpAlm
+                        : (strippedLwrpData?.AdditionalLightsRenderingMode ?? 1),
+                    RequireDepthTexture = pipelineFields != null ? ReadOptionalFlag(pipelineFields, "m_RequireDepthTexture", false) : (strippedLwrpData?.RequireDepthTexture ?? false),
+                    RequireOpaqueTexture = pipelineFields != null ? ReadOptionalFlag(pipelineFields, "m_RequireOpaqueTexture", false) : (strippedLwrpData?.RequireOpaqueTexture ?? false),
+                    UrpGeneration = ResolveUrpOrLwrpGenerationCode(pipelineAsset, isLightweightPipeline: true, pipelineFields, strippedLwrpData, strippedPipelineData),
+                    RendererFeatures = Array.Empty<Scene3DRendererFeatureDescriptor>()
+                }
                 : ReadUrpRendererSettings(
                     pipelineAsset,
                     pipelineFields,
@@ -577,7 +612,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         {
             Family = isLightweightPipeline ? RenderPipelineFamily.Lwrp : RenderPipelineFamily.Urp,
             DisplayName = isLightweightPipeline ? PlayerRenderPipelineSettings.Lightweight : PlayerRenderPipelineSettings.Universal,
-            Generation = ResolveUrpOrLwrpGeneration(pipelineAsset, isLightweightPipeline, strippedLwrpData),
+            Generation = ResolveUrpOrLwrpGeneration(pipelineAsset, isLightweightPipeline, strippedLwrpData, pipelineFields, strippedPipelineData),
             RenderingPath = resolvedDefaultPath,
             ColorSpace = playerMetadata.ColorSpaceName,
             Platform = playerMetadata.Platform != BuildTarget.NoTarget && playerMetadata.Platform != BuildTarget.UnknownPlatform
@@ -605,7 +640,8 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             PipelineDescriptor: descriptor,
             UrpRenderersByIndex: urpRenderersByIndex,
             RendererNamesByIndex: rendererNames,
-            EnvironmentProvenance: envProvenance);
+            EnvironmentProvenance: envProvenance,
+            RendererFeatures: urpSettings.RendererFeatures ?? Array.Empty<Scene3DRendererFeatureDescriptor>());
     }
 
     private List<CameraSource> ReadCameras(SerializedFile[] files)
@@ -707,7 +743,11 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                             RendererIndex: lwrpCam.RendererIndex,
                             RenderPostProcessing: false,
                             RenderShadows: lwrpCam.RenderShadows,
-                            Provenance: SettingProvenance.SerializedProven);
+                            Provenance: SettingProvenance.SerializedProven,
+                            RequiresDepthTextureOption: lwrpCam.RequiresDepthTextureOption,
+                            RequiresOpaqueTextureOption: lwrpCam.RequiresOpaqueTextureOption,
+                            ClearDepth: true,
+                            StopNaN: false);
                     if (IsStrippedBehaviourWithoutSchema(data))
                         return new AdditionalCameraMetadata(
                             IsOverlay: false,
@@ -735,11 +775,46 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                         }
                     }
                     var strippedGrading = new Scene3DCameraGrading(cameraData.VolumeLayerMask, strippedTrigger);
-                    bool renderShadows = true;
-                    int aaMode = 0;
-                    int aaQuality = 1;
+                    bool renderShadows = cameraData.RenderShadows;
+                    int aaMode = cameraData.AntialiasingMode;
+                    int aaQuality = cameraData.AntialiasingQuality;
+                    int depthOpt = cameraData.RequiresDepthTextureOption;
+                    int opaqueOpt = cameraData.RequiresOpaqueTextureOption;
+                    bool clearDepth = cameraData.ClearDepth;
+                    bool stopNaN = cameraData.StopNaN;
                     Scene3DAssetRef[]? overlayCameras = null;
-                    TryReadStrippedUrpCameraExtras(data, out renderShadows, out aaMode, out aaQuality, out overlayCameras);
+                    if (cameraData.OverlayCameras is { Length: > 0 } decodedOverlays)
+                    {
+                        var refs = new List<Scene3DAssetRef>(decodedOverlays.Length);
+                        for (int idx = 0; idx < decodedOverlays.Length; idx++)
+                        {
+                            var cp = decodedOverlays[idx];
+                            var r = TryBuildCameraAssetRef(owner.assetsFile, new PPtr<Camera>(cp.m_FileID, cp.m_PathID, owner.assetsFile));
+                            if (r.IsValid) refs.Add(r);
+                        }
+                        if (refs.Count > 0) overlayCameras = refs.ToArray();
+                    }
+                    if (overlayCameras == null && aaMode == 0 && aaQuality == 1 && !stopNaN && clearDepth
+                        && TryReadStrippedUrpCameraExtras(
+                            data,
+                            out bool extraShadows,
+                            out int extraAa,
+                            out int extraAaq,
+                            out var extraOverlays,
+                            out int extraDepthOpt,
+                            out int extraOpaqueOpt,
+                            out bool extraClearDepth,
+                            out bool extraStopNaN))
+                    {
+                        renderShadows = extraShadows;
+                        aaMode = extraAa;
+                        aaQuality = extraAaq;
+                        overlayCameras ??= extraOverlays;
+                        if (depthOpt == 2) depthOpt = extraDepthOpt;
+                        if (opaqueOpt == 2) opaqueOpt = extraOpaqueOpt;
+                        clearDepth = extraClearDepth;
+                        stopNaN = extraStopNaN;
+                    }
                     return new AdditionalCameraMetadata(
                         IsOverlay: cameraData.IsOverlay,
                         Grading: strippedGrading,
@@ -750,7 +825,11 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                         AntialiasingMode: aaMode,
                         AntialiasingQuality: aaQuality,
                         OverlayStackCameras: overlayCameras,
-                        Provenance: SettingProvenance.SerializedProven);
+                        Provenance: SettingProvenance.SerializedProven,
+                        RequiresDepthTextureOption: depthOpt,
+                        RequiresOpaqueTextureOption: opaqueOpt,
+                        ClearDepth: clearDepth,
+                        StopNaN: stopNaN);
                 }
                 if (IsStrippedBehaviourWithoutSchema(data))
                     return new AdditionalCameraMetadata(
@@ -766,6 +845,10 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             {
                 int? lwrpRendererIndex = fields.Contains("m_RendererIndex") ? fields["m_RendererIndex"] as int? : null;
                 bool lwrpShadows = !fields.Contains("m_RenderShadows") || ReadOptionalFlag(fields, "m_RenderShadows", true);
+                int lwrpDepthOpt = fields.Contains("m_RequiresDepthTextureOption") && fields["m_RequiresDepthTextureOption"] is int ld && ld is >= 0 and <= 2 ? ld : 2;
+                int lwrpOpaqueOpt = fields.Contains("m_RequiresOpaqueTextureOption") && fields["m_RequiresOpaqueTextureOption"] is int lo && lo is >= 0 and <= 2 ? lo : 2;
+                bool lwrpClearDepth = !fields.Contains("m_ClearDepth") || ReadOptionalFlag(fields, "m_ClearDepth", true);
+                bool lwrpStopNaN = fields.Contains("m_StopNaN") && ReadOptionalFlag(fields, "m_StopNaN", false);
                 return new AdditionalCameraMetadata(
                     IsOverlay: false,
                     Grading: null,
@@ -773,7 +856,11 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                     RendererIndex: lwrpRendererIndex,
                     RenderPostProcessing: false,
                     RenderShadows: lwrpShadows,
-                    Provenance: SettingProvenance.SerializedProven);
+                    Provenance: SettingProvenance.SerializedProven,
+                    RequiresDepthTextureOption: lwrpDepthOpt,
+                    RequiresOpaqueTextureOption: lwrpOpaqueOpt,
+                    ClearDepth: lwrpClearDepth,
+                    StopNaN: lwrpStopNaN);
             }
             int kind = 0;
             if (fields.Contains("m_CameraType"))
@@ -782,9 +869,18 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                     throw Missing(data, "m_CameraType");
                 kind = parsedKind;
             }
+            else if (fields.Contains("m_RenderType"))
+            {
+                if (fields["m_RenderType"] is int legacyKind && legacyKind is 0 or 1)
+                    kind = legacyKind;
+            }
             int? rendererIndex = fields["m_RendererIndex"] as int?;
             if (fields.Contains("m_RendererIndex") && rendererIndex == null) throw Missing(data, "m_RendererIndex");
             bool renderShadowsField = !fields.Contains("m_RenderShadows") || ReadOptionalFlag(fields, "m_RenderShadows", true);
+            int depthOptField = fields.Contains("m_RequiresDepthTextureOption") && fields["m_RequiresDepthTextureOption"] is int df && df is >= 0 and <= 2 ? df : 2;
+            int opaqueOptField = fields.Contains("m_RequiresOpaqueTextureOption") && fields["m_RequiresOpaqueTextureOption"] is int of && of is >= 0 and <= 2 ? of : 2;
+            bool clearDepthField = !fields.Contains("m_ClearDepth") || ReadOptionalFlag(fields, "m_ClearDepth", true);
+            bool stopNaNField = fields.Contains("m_StopNaN") && ReadOptionalFlag(fields, "m_StopNaN", false);
             int aaModeField = fields.Contains("m_Antialiasing") && fields["m_Antialiasing"] is int aa ? aa : 0;
             int aaQualityField = fields.Contains("m_AntialiasingQuality") && fields["m_AntialiasingQuality"] is int aaq ? aaq : 1;
             Scene3DAssetRef[]? stackCameras = ReadOverlayStackCameras(owner.assetsFile, fields);
@@ -843,7 +939,11 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 AntialiasingMode: aaModeField,
                 AntialiasingQuality: aaQualityField,
                 OverlayStackCameras: stackCameras,
-                Provenance: SettingProvenance.SerializedProven);
+                Provenance: SettingProvenance.SerializedProven,
+                RequiresDepthTextureOption: depthOptField,
+                RequiresOpaqueTextureOption: opaqueOptField,
+                ClearDepth: clearDepthField,
+                StopNaN: stopNaNField);
         }
         return new AdditionalCameraMetadata(false, null, false, null);
     }
@@ -887,17 +987,25 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
     }
 
-    private void TryReadStrippedUrpCameraExtras(
+    private bool TryReadStrippedUrpCameraExtras(
         MonoBehaviour data,
         out bool renderShadows,
         out int aaMode,
         out int aaQuality,
-        out Scene3DAssetRef[]? overlayCameras)
+        out Scene3DAssetRef[]? overlayCameras,
+        out int depthOpt,
+        out int opaqueOpt,
+        out bool clearDepth,
+        out bool stopNaN)
     {
         renderShadows = true;
         aaMode = 0;
         aaQuality = 1;
         overlayCameras = null;
+        depthOpt = 2;
+        opaqueOpt = 2;
+        clearDepth = true;
+        stopNaN = false;
         try
         {
             var file = data.assetsFile;
@@ -905,17 +1013,19 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             {
                 long bodyStart = reader.Position;
                 if (end - bodyStart < 20)
-                    return (Ok: false, Shadows: true, AaMode: 0, AaQuality: 1, Cameras: (List<PPtr<Camera>>?)null);
+                    return (Ok: false, Shadows: true, DepthOpt: 2, OpaqueOpt: 2, AaMode: 0, AaQuality: 1, StopNaN: false, ClearDepth: true, Cameras: (List<PPtr<Camera>>?)null);
                 int rawShadows = reader.ReadInt32();
-                int depthOpt = reader.ReadInt32();
-                int opaqueOpt = reader.ReadInt32();
-                if ((rawShadows is not (0 or 1)) || depthOpt is < 0 or > 2 || opaqueOpt is < 0 or > 2)
-                    return (Ok: false, Shadows: true, AaMode: 0, AaQuality: 1, Cameras: (List<PPtr<Camera>>?)null);
+                int dOpt = reader.ReadInt32();
+                int oOpt = reader.ReadInt32();
+                if ((rawShadows is not (0 or 1)) || dOpt is < 0 or > 2 || oOpt is < 0 or > 2)
+                    return (Ok: false, Shadows: true, DepthOpt: 2, OpaqueOpt: 2, AaMode: 0, AaQuality: 1, StopNaN: false, ClearDepth: true, Cameras: (List<PPtr<Camera>>?)null);
                 bool shadows = rawShadows != 0;
                 bool isUrp7To9 = file.version is { Length: >= 2 } fv && fv[0] > 0 && (fv[0] < 2020 || (fv[0] == 2020 && fv[1] < 2));
                 List<PPtr<Camera>>? cams = null;
                 int aa = 0;
                 int aaq = 1;
+                bool sNaN = false;
+                bool cDepth = true;
                 bool stackedValid = false;
 
                 // Try URP 7.2+/10+/14+/17+ camera-stacking layout first and validate every pointer and tail field.
@@ -949,7 +1059,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                                 && (volTrigger.m_FileID != 0 || volTrigger.m_PathID == 0 || file.ObjectInfoDic.ContainsKey(volTrigger.m_PathID));
                             if (rendererIdx >= -1 && triggerValid)
                             {
-                                // URP 10-17 tail after m_VolumeTrigger: volumeFrameworkUpdateMode(4) + renderPostProcessing(4) + antialiasing(4) + antialiasingQuality(4).
+                                // URP 10-17 tail after m_VolumeTrigger: volumeFrameworkUpdateMode(4) + renderPostProcessing(4) + antialiasing(4) + antialiasingQuality(4) + stopNaN(4) + dithering(4) + clearDepth(4).
                                 if (!isUrp7To9 && end - reader.Position >= 8)
                                 {
                                     int updateMode = reader.ReadInt32();
@@ -958,19 +1068,10 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                                     {
                                         stackedValid = true;
                                         cams = candidateCams;
-                                        if (end - reader.Position >= 8)
-                                        {
-                                            int rawAa = reader.ReadInt32();
-                                            int rawAaq = reader.ReadInt32();
-                                            if (rawAa is >= 0 and <= 4 && rawAaq is >= 0 and <= 2)
-                                            {
-                                                aa = rawAa;
-                                                aaq = rawAaq;
-                                            }
-                                        }
+                                        ReadTrailingAaAndClearDepth(reader, end, ref aa, ref aaq, ref sNaN, ref cDepth);
                                     }
                                 }
-                                // URP 7.2-9.x tail after m_VolumeTrigger: renderPostProcessing(4) + antialiasing(4) + antialiasingQuality(4).
+                                // URP 7.2-9.x tail after m_VolumeTrigger: renderPostProcessing(4) + antialiasing(4) + antialiasingQuality(4) + stopNaN(4) + dithering(4) + clearDepth(4).
                                 else if (end - reader.Position >= 4)
                                 {
                                     int postByte = reader.ReadInt32();
@@ -978,16 +1079,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                                     {
                                         stackedValid = true;
                                         cams = candidateCams;
-                                        if (end - reader.Position >= 8)
-                                        {
-                                            int rawAa = reader.ReadInt32();
-                                            int rawAaq = reader.ReadInt32();
-                                            if (rawAa is >= 0 and <= 4 && rawAaq is >= 0 and <= 2)
-                                            {
-                                                aa = rawAa;
-                                                aaq = rawAaq;
-                                            }
-                                        }
+                                        ReadTrailingAaAndClearDepth(reader, end, ref aa, ref aaq, ref sNaN, ref cDepth);
                                     }
                                 }
                             }
@@ -1008,26 +1100,23 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                         int postByte = reader.ReadInt32();
                         if (rendererIdx >= -1
                             && volTrigger.m_FileID >= 0 && volTrigger.m_FileID <= (file.m_Externals?.Count ?? 0)
-                            && (postByte is 0 or 1)
-                            && end - reader.Position >= 8)
+                            && (postByte is 0 or 1))
                         {
-                            int rawAa = reader.ReadInt32();
-                            int rawAaq = reader.ReadInt32();
-                            if (rawAa is >= 0 and <= 4 && rawAaq is >= 0 and <= 2)
-                            {
-                                aa = rawAa;
-                                aaq = rawAaq;
-                            }
+                            ReadTrailingAaAndClearDepth(reader, end, ref aa, ref aaq, ref sNaN, ref cDepth);
                         }
                     }
                 }
 
-                return (Ok: true, Shadows: shadows, AaMode: aa, AaQuality: aaq, Cameras: cams);
+                return (Ok: true, Shadows: shadows, DepthOpt: dOpt, OpaqueOpt: oOpt, AaMode: aa, AaQuality: aaq, StopNaN: sNaN, ClearDepth: cDepth, Cameras: cams);
             });
-            if (!parsed.Ok) return;
+            if (!parsed.Ok) return false;
             renderShadows = parsed.Shadows;
+            depthOpt = parsed.DepthOpt;
+            opaqueOpt = parsed.OpaqueOpt;
             aaMode = parsed.AaMode;
             aaQuality = parsed.AaQuality;
+            stopNaN = parsed.StopNaN;
+            clearDepth = parsed.ClearDepth;
             if (parsed.Cameras is { Count: > 0 })
             {
                 var refs = new List<Scene3DAssetRef>(parsed.Cameras.Count);
@@ -1038,9 +1127,30 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 }
                 if (refs.Count > 0) overlayCameras = refs.ToArray();
             }
+            return true;
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException)
         {
+            return false;
+        }
+
+        static void ReadTrailingAaAndClearDepth(ObjectReader reader, long end, ref int aa, ref int aaq, ref bool stopNaN, ref bool clearDepth)
+        {
+            if (end - reader.Position < 8) return;
+            int rawAa = reader.ReadInt32();
+            int rawAaq = reader.ReadInt32();
+            if (rawAa is < 0 or > 4 || rawAaq is < 0 or > 2) return;
+            aa = rawAa;
+            aaq = rawAaq;
+            if (end - reader.Position < 4) return;
+            int rawStop = reader.ReadInt32();
+            if (rawStop is not (0 or 1)) return;
+            stopNaN = rawStop != 0;
+            if (end - reader.Position < 8) return;
+            int rawDithering = reader.ReadInt32();
+            int rawClearDepth = reader.ReadInt32();
+            if ((rawDithering is 0 or 1) && (rawClearDepth is 0 or 1))
+                clearDepth = rawClearDepth != 0;
         }
     }
 
@@ -1934,6 +2044,10 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         bool probeBlending = true;
         bool probeBoxProjection = true;
         bool probeAtlas = false;
+        int additionalLightsRenderingMode = 1;
+        bool lightLayers = false;
+        bool requireDepthTexture = false;
+        bool requireOpaqueTexture = false;
         SettingProvenance provenance = SettingProvenance.Default;
         if (pipelineFields != null)
         {
@@ -1944,6 +2058,16 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 probeBoxProjection = ReadOptionalFlag(pipelineFields, "m_ReflectionProbeBoxProjection", true);
             if (pipelineFields.Contains("m_ReflectionProbeAtlas"))
                 probeAtlas = ReadOptionalFlag(pipelineFields, "m_ReflectionProbeAtlas", false);
+            if (pipelineFields.Contains("m_AdditionalLightsRenderingMode") && pipelineFields["m_AdditionalLightsRenderingMode"] is int alm && alm is >= 0 and <= 2)
+                additionalLightsRenderingMode = alm;
+            if (pipelineFields.Contains("m_UseRenderingLayers"))
+                lightLayers = ReadOptionalFlag(pipelineFields, "m_UseRenderingLayers", false);
+            else if (pipelineFields.Contains("m_SupportsLightLayers"))
+                lightLayers = ReadOptionalFlag(pipelineFields, "m_SupportsLightLayers", false);
+            if (pipelineFields.Contains("m_RequireDepthTexture"))
+                requireDepthTexture = ReadOptionalFlag(pipelineFields, "m_RequireDepthTexture", false);
+            if (pipelineFields.Contains("m_RequireOpaqueTexture"))
+                requireOpaqueTexture = ReadOptionalFlag(pipelineFields, "m_RequireOpaqueTexture", false);
         }
         else if (strippedPipelineData.HasValue)
         {
@@ -1951,7 +2075,20 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             probeBlending = strippedPipelineData.Value.ReflectionProbeBlending;
             probeBoxProjection = strippedPipelineData.Value.ReflectionProbeBoxProjection;
             probeAtlas = strippedPipelineData.Value.ReflectionProbeAtlas;
+            additionalLightsRenderingMode = strippedPipelineData.Value.AdditionalLightsRenderingMode is >= 0 and <= 2
+                ? strippedPipelineData.Value.AdditionalLightsRenderingMode
+                : 1;
+            lightLayers = strippedPipelineData.Value.UseRenderingLayers;
+            requireDepthTexture = strippedPipelineData.Value.RequireDepthTexture;
+            requireOpaqueTexture = strippedPipelineData.Value.RequireOpaqueTexture;
         }
+
+        int urpGeneration = ResolveUrpOrLwrpGenerationCode(
+            pipelineAsset,
+            isLightweightPipeline: false,
+            pipelineFields,
+            strippedLwrpData: null,
+            strippedPipelineData);
 
         int renderingMode = 0;
         int decalTechnique = 0;
@@ -1963,12 +2100,18 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         float ssaoIntensity = 0f;
         float ssaoRadius = 0.35f;
         float ssaoDirectLightingStrength = 0.25f;
+        bool ssaoAfterOpaque = false;
+        int ssaoSource = 0;
+        bool ssaoDownsample = true;
+        int ssaoSampleCount = 0;
+        bool screenSpaceShadowsEnabled = false;
         bool accurateGbufferNormals = false;
         bool intermediateTextureMode = false;
         bool is2D = false;
         string rendererName = string.Empty;
         string scriptClassName = string.Empty;
         var featureClassNames = new List<string>();
+        var rendererFeatures = new List<Scene3DRendererFeatureDescriptor>();
 
         if ((uint)activeRendererIndex < (uint)renderers.Length && !renderers[activeRendererIndex].IsNull)
         {
@@ -2026,6 +2169,10 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                         {
                             if (!decodedAny || (renderingMode == 0 && decodedRenderer.RenderingMode is >= 0 and <= 3 && decodedRenderer.RenderingMode != 0))
                                 renderingMode = decodedRenderer.RenderingMode is >= 0 and <= 3 ? decodedRenderer.RenderingMode : 0;
+                            if (!accurateGbufferNormals && decodedRenderer.AccurateGbufferNormals)
+                                accurateGbufferNormals = true;
+                            if (!intermediateTextureMode && decodedRenderer.IntermediateTextureMode)
+                                intermediateTextureMode = true;
                             if (featurePtrs.Count == 0 && decodedRenderer.RendererFeatures.Count > 0)
                             {
                                 foreach (var fref in decodedRenderer.RendererFeatures)
@@ -2050,40 +2197,136 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                     provenance = SettingProvenance.Inferred;
                 }
 
-                foreach (var featurePtr in featurePtrs)
+                bool isDeferredRenderer = renderingMode is 1 or 3;
+                for (int orderIdx = 0; orderIdx < featurePtrs.Count; orderIdx++)
                 {
                     token.ThrowIfCancellationRequested();
+                    var featurePtr = featurePtrs[orderIdx];
                     try
                     {
                         var featureObj = Resolve(rendererObj.assetsFile, featurePtr);
                         var featureScript = Script(featureObj);
-                        if (!string.IsNullOrWhiteSpace(featureScript.m_ClassName))
-                            featureClassNames.Add(featureScript.m_ClassName);
-                        if (featureScript is { m_Namespace: Universal, m_ClassName: "DecalRendererFeature" })
+                        string className = featureScript.m_ClassName ?? string.Empty;
+                        string assemblyName = featureScript.m_AssemblyName ?? string.Empty;
+                        string fullClassName = string.IsNullOrWhiteSpace(featureScript.m_Namespace)
+                            ? className
+                            : $"{featureScript.m_Namespace}.{className}";
+                        string featureName = !string.IsNullOrWhiteSpace(featureObj.m_Name) ? featureObj.m_Name : className;
+                        if (!string.IsNullOrWhiteSpace(className))
+                            featureClassNames.Add(className);
+
+                        bool isUniversalNs = featureScript.m_Namespace is Universal or "UnityEngine.Experimental.Rendering.Universal";
+                        if (isUniversalNs && className == "DecalRendererFeature")
                         {
-                            ReadUrpDecalRendererFeature(
+                            bool dActive = ReadUrpDecalRendererFeature(
                                 featureObj,
                                 featureScript,
                                 ref decalTechnique,
                                 ref dBufferSurfaceData,
                                 ref decalLayers,
                                 ref decalNormalBlend,
-                                ref decalMaxDrawDistance);
+                                ref decalMaxDrawDistance,
+                                out int featureTech);
+                            int passEvent = featureTech == 2
+                                ? (isDeferredRenderer ? (int)UrpRenderPassEvent.AfterRenderingGbuffer : (int)UrpRenderPassEvent.AfterRenderingOpaques)
+                                : (int)UrpRenderPassEvent.BeforeRenderingOpaques;
+                            rendererFeatures.Add(new Scene3DRendererFeatureDescriptor(
+                                Name: featureName,
+                                ClassName: fullClassName,
+                                AssemblyName: assemblyName,
+                                Kind: Scene3DUrpFeatureKind.Decal,
+                                IsActive: dActive,
+                                RenderPassEvent: passEvent,
+                                OrderIndex: orderIdx,
+                                SupportKind: dActive ? Scene3DRendererFeatureSupportKind.Supported : Scene3DRendererFeatureSupportKind.Disabled,
+                                Detail: dActive
+                                    ? $"URP DecalRendererFeature active (technique={(featureTech == 2 ? "ScreenSpace" : "DBuffer")}, maxDrawDistance={decalMaxDrawDistance:0.##})."
+                                    : "URP DecalRendererFeature is disabled."));
                         }
-                        else if (featureScript is { m_Namespace: Universal, m_ClassName: "ScreenSpaceAmbientOcclusion" })
+                        else if (isUniversalNs && className == "ScreenSpaceAmbientOcclusion")
                         {
-                            ReadUrpSsaoFeature(
+                            bool sActive = ReadUrpSsaoFeature(
                                 featureObj,
                                 featureScript,
                                 ref ssaoEnabled,
                                 ref ssaoIntensity,
                                 ref ssaoRadius,
-                                ref ssaoDirectLightingStrength);
+                                ref ssaoDirectLightingStrength,
+                                ref ssaoAfterOpaque,
+                                ref ssaoSource,
+                                ref ssaoDownsample,
+                                ref ssaoSampleCount,
+                                out bool fAfterOpaque,
+                                out int fSource,
+                                out bool fDownsample,
+                                out int fSampleCount);
+                            int passEvent = fAfterOpaque
+                                ? (int)UrpRenderPassEvent.AfterRenderingOpaques
+                                : (int)UrpRenderPassEvent.BeforeRenderingOpaques;
+                            rendererFeatures.Add(new Scene3DRendererFeatureDescriptor(
+                                Name: featureName,
+                                ClassName: fullClassName,
+                                AssemblyName: assemblyName,
+                                Kind: Scene3DUrpFeatureKind.ScreenSpaceAmbientOcclusion,
+                                IsActive: sActive,
+                                RenderPassEvent: passEvent,
+                                OrderIndex: orderIdx,
+                                SupportKind: sActive ? Scene3DRendererFeatureSupportKind.Supported : Scene3DRendererFeatureSupportKind.Disabled,
+                                Detail: sActive
+                                    ? $"URP SSAO active (afterOpaque={fAfterOpaque}, source={(fSource == 1 ? "DepthNormals" : "Depth")}, downsample={fDownsample}, samples={fSampleCount})."
+                                    : "URP ScreenSpaceAmbientOcclusion is disabled."));
+                        }
+                        else if (isUniversalNs && className == "RenderObjects")
+                        {
+                            var desc = ReadUrpRenderObjectsFeature(featureObj, featureScript, orderIdx, featureName, fullClassName, assemblyName);
+                            rendererFeatures.Add(desc);
+                        }
+                        else if (isUniversalNs && className == "FullScreenPassRendererFeature")
+                        {
+                            var desc = ReadUrpFullScreenPassFeature(featureObj, featureScript, orderIdx, featureName, fullClassName, assemblyName);
+                            rendererFeatures.Add(desc);
+                        }
+                        else if (isUniversalNs && className == "ScreenSpaceShadows")
+                        {
+                            bool sssActive = ReadUrpScreenSpaceShadowsFeature(featureObj, featureScript);
+                            if (sssActive)
+                                screenSpaceShadowsEnabled = true;
+                            rendererFeatures.Add(new Scene3DRendererFeatureDescriptor(
+                                Name: featureName,
+                                ClassName: fullClassName,
+                                AssemblyName: assemblyName,
+                                Kind: Scene3DUrpFeatureKind.ScreenSpaceShadows,
+                                IsActive: sssActive,
+                                RenderPassEvent: (int)UrpRenderPassEvent.AfterRenderingPrePasses,
+                                OrderIndex: orderIdx,
+                                SupportKind: sssActive ? Scene3DRendererFeatureSupportKind.Supported : Scene3DRendererFeatureSupportKind.Disabled,
+                                Detail: sssActive
+                                    ? "URP ScreenSpaceShadows active."
+                                    : "URP ScreenSpaceShadows is disabled."));
+                        }
+                        else
+                        {
+                            var customDesc = ReadUrpCustomRendererFeature(featureObj, featureScript, orderIdx, featureName, fullClassName, assemblyName);
+                            rendererFeatures.Add(customDesc);
+                            if (customDesc.SupportKind == Scene3DRendererFeatureSupportKind.UnavailableCustomLogic)
+                            {
+                                Logger.Warning(customDesc.Detail);
+                            }
                         }
                     }
                     catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
                     {
                         Logger.Warning($"URP RendererFeature skipped: {ex.Message}");
+                        rendererFeatures.Add(new Scene3DRendererFeatureDescriptor(
+                            Name: $"MissingFeature[{orderIdx}]",
+                            ClassName: "UnresolvedRendererFeature",
+                            AssemblyName: string.Empty,
+                            Kind: Scene3DUrpFeatureKind.UnknownCustom,
+                            IsActive: false,
+                            RenderPassEvent: (int)UrpRenderPassEvent.AfterRenderingOpaques,
+                            OrderIndex: orderIdx,
+                            SupportKind: Scene3DRendererFeatureSupportKind.MissingResource,
+                            Detail: $"RendererFeature at index {orderIdx} could not be resolved: {ex.Message}"));
                     }
                 }
             }
@@ -2092,6 +2335,18 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 Logger.Warning($"URP UniversalRendererData metadata skipped: {ex.Message}");
                 provenance = SettingProvenance.Inferred;
             }
+        }
+
+        if (rendererFeatures.Count > 1)
+        {
+            rendererFeatures.Sort(static (a, b) =>
+            {
+                int cmp = a.RenderPassEvent.CompareTo(b.RenderPassEvent);
+                if (cmp != 0) return cmp;
+                cmp = a.OrderIndex.CompareTo(b.OrderIndex);
+                if (cmp != 0) return cmp;
+                return StringComparer.Ordinal.Compare(a.Name, b.Name);
+            });
         }
 
         var settings = new Scene3DUrpRendererSettings(
@@ -2108,7 +2363,21 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             ReflectionProbeBlending: probeBlending,
             ReflectionProbeBoxProjection: probeBoxProjection,
             ReflectionProbeAtlas: probeAtlas,
-            Provenance: provenance);
+            Provenance: provenance)
+        {
+            AccurateGbufferNormals = accurateGbufferNormals,
+            AdditionalLightsRenderingMode = additionalLightsRenderingMode,
+            LightLayers = lightLayers,
+            RequireDepthTexture = requireDepthTexture,
+            RequireOpaqueTexture = requireOpaqueTexture,
+            ScreenSpaceShadowsEnabled = screenSpaceShadowsEnabled,
+            SsaoAfterOpaque = ssaoAfterOpaque,
+            SsaoSource = ssaoSource,
+            SsaoDownsample = ssaoDownsample,
+            SsaoSampleCount = ssaoSampleCount,
+            UrpGeneration = urpGeneration,
+            RendererFeatures = rendererFeatures
+        };
         var descriptor = new ResolvedRendererDescriptor(
             Index: activeRendererIndex,
             Name: rendererName,
@@ -2121,27 +2390,33 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             AccurateGbufferNormals: accurateGbufferNormals,
             IntermediateTextureMode: intermediateTextureMode,
             FeatureClassNames: featureClassNames,
-            Provenance: provenance);
+            Provenance: provenance)
+        {
+            RendererFeatures = rendererFeatures
+        };
         return new UrpRendererInspection(settings, descriptor, rendererName);
     }
 
-    private void ReadUrpDecalRendererFeature(
+    private bool ReadUrpDecalRendererFeature(
         MonoBehaviour feature,
         MonoScript script,
         ref int decalTechnique,
         ref int dBufferSurfaceData,
         ref bool decalLayers,
         ref int decalNormalBlend,
-        ref float decalMaxDrawDistance)
+        ref float decalMaxDrawDistance,
+        out int resolvedFeatureTechnique)
     {
+        resolvedFeatureTechnique = 1;
         if (TryReadFields(feature, script, out var fields) && fields != null)
         {
             bool active = !fields.Contains("m_Active") || ReadOptionalFlag(fields, "m_Active", true);
-            if (!active) return;
             var settingsDict = fields.Contains("m_Settings") && fields["m_Settings"] is IDictionary s ? s : fields;
             int rawTech = settingsDict.Contains("technique") && settingsDict["technique"] is int t ? t : 0;
+            resolvedFeatureTechnique = rawTech == 2 ? 2 : 1;
+            if (!active) return false;
             // URP Automatic(0) resolves to DBuffer(1) on desktop DX11.
-            decalTechnique = rawTech == 2 ? 2 : 1;
+            decalTechnique = resolvedFeatureTechnique;
             float maxDist = ReadOptionalFloat(settingsDict, "maxDrawDistance", 1000f);
             decalMaxDrawDistance = float.IsFinite(maxDist) && maxDist > 0f ? maxDist : 1000f;
             decalLayers = ReadOptionalFlag(settingsDict, "decalLayers", false);
@@ -2155,46 +2430,74 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             {
                 decalNormalBlend = nb;
             }
-            return;
+            return true;
         }
 
-        if (PlayerRenderPipelineSettings.TryReadStrippedUrpDecalRendererFeature(feature, script, out var stripped)
-            && stripped.Active)
+        if (PlayerRenderPipelineSettings.TryReadStrippedUrpDecalRendererFeature(feature, script, out var stripped))
         {
-            decalTechnique = stripped.Technique == 2 ? 2 : 1;
+            resolvedFeatureTechnique = stripped.Technique == 2 ? 2 : 1;
+            if (!stripped.Active) return false;
+            decalTechnique = resolvedFeatureTechnique;
             decalMaxDrawDistance = stripped.MaxDrawDistance > 0f ? stripped.MaxDrawDistance : 1000f;
             decalLayers = stripped.DecalLayers;
             dBufferSurfaceData = stripped.DBufferSurfaceData;
             decalNormalBlend = stripped.ScreenSpaceNormalBlend;
-            return;
+            return true;
         }
 
         byte[] decalBody = ReadBinaryBody(feature, static (reader, end) => reader.ReadBytes(checked((int)(end - reader.Position))));
         if (LegacySrpStrippedDecoders.TryDecodeUrpDecalRendererFeature(
-                decalBody, out bool lActive, out int lTech, out float lDist, out bool lLayers, out int lSurf, out int lNorm)
-            && lActive)
+                decalBody, out bool lActive, out int lTech, out float lDist, out bool lLayers, out int lSurf, out int lNorm))
         {
-            decalTechnique = lTech == 2 ? 2 : 1;
+            resolvedFeatureTechnique = lTech == 2 ? 2 : 1;
+            if (!lActive) return false;
+            decalTechnique = resolvedFeatureTechnique;
             decalMaxDrawDistance = lDist > 0f ? lDist : 1000f;
             decalLayers = lLayers;
             dBufferSurfaceData = lSurf;
             decalNormalBlend = lNorm;
+            return true;
         }
+
+        return false;
     }
 
-    private void ReadUrpSsaoFeature(
+    private bool ReadUrpSsaoFeature(
         MonoBehaviour feature,
         MonoScript script,
         ref bool ssaoEnabled,
         ref float ssaoIntensity,
         ref float ssaoRadius,
-        ref float ssaoDirectLightingStrength)
+        ref float ssaoDirectLightingStrength,
+        ref bool ssaoAfterOpaque,
+        ref int ssaoSource,
+        ref bool ssaoDownsample,
+        ref int ssaoSampleCount,
+        out bool featureAfterOpaque,
+        out int featureSource,
+        out bool featureDownsample,
+        out int featureSampleCount)
     {
+        featureAfterOpaque = false;
+        featureSource = 0;
+        featureDownsample = true;
+        featureSampleCount = 0;
         if (TryReadFields(feature, script, out var fields) && fields != null)
         {
             bool active = !fields.Contains("m_Active") || ReadOptionalFlag(fields, "m_Active", true);
-            if (!active) return;
             var s = fields.Contains("m_Settings") && fields["m_Settings"] is IDictionary d ? d : fields;
+            featureAfterOpaque = ReadOptionalFlag(s, "AfterOpaque", false);
+            featureSource = s.Contains("Source") && s["Source"] is int src && src is 0 or 1 ? src : 0;
+            featureDownsample = ReadOptionalFlag(s, "Downsample", true);
+            if (s.Contains("SampleCount") && s["SampleCount"] is int sc && sc > 0)
+            {
+                featureSampleCount = sc;
+            }
+            else if (s.Contains("Samples") && s["Samples"] is int smp && smp is >= 0 and <= 2)
+            {
+                featureSampleCount = smp switch { 0 => 12, 1 => 8, 2 => 4, _ => 0 };
+            }
+            if (!active) return false;
             float intensity = ReadOptionalFloat(s, s.Contains("Intensity") ? "Intensity" : "m_Intensity", 0.5f);
             float radius = ReadOptionalFloat(s, s.Contains("Radius") ? "Radius" : "m_Radius", 0.35f);
             float direct = ReadOptionalFloat(s, s.Contains("DirectLightingStrength") ? "DirectLightingStrength" : "m_DirectLightingStrength", 0.25f);
@@ -2202,29 +2505,464 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             ssaoIntensity = float.IsFinite(intensity) ? Math.Clamp(intensity, 0f, 4f) : 0.5f;
             ssaoRadius = float.IsFinite(radius) ? Math.Clamp(radius, 0.01f, 5f) : 0.35f;
             ssaoDirectLightingStrength = float.IsFinite(direct) ? Math.Clamp(direct, 0f, 1f) : 0.25f;
-            return;
+            ssaoAfterOpaque = featureAfterOpaque;
+            ssaoSource = featureSource;
+            ssaoDownsample = featureDownsample;
+            ssaoSampleCount = featureSampleCount;
+            return true;
         }
 
-        if (PlayerRenderPipelineSettings.TryReadStrippedUrpSsaoFeature(feature, script, out var stripped)
-            && stripped.Active)
+        if (PlayerRenderPipelineSettings.TryReadStrippedUrpSsaoFeature(feature, script, out var stripped))
         {
+            featureAfterOpaque = stripped.AfterOpaque;
+            featureSource = stripped.Source;
+            featureDownsample = stripped.Downsample;
+            featureSampleCount = stripped.SampleCount;
+            if (!stripped.Active) return false;
             ssaoEnabled = true;
             ssaoIntensity = Math.Clamp(stripped.Intensity, 0f, 4f);
             ssaoRadius = Math.Clamp(stripped.Radius, 0.01f, 5f);
             ssaoDirectLightingStrength = Math.Clamp(stripped.DirectLightingStrength, 0f, 1f);
-            return;
+            ssaoAfterOpaque = featureAfterOpaque;
+            ssaoSource = featureSource;
+            ssaoDownsample = featureDownsample;
+            ssaoSampleCount = featureSampleCount;
+            return true;
         }
 
         byte[] ssaoBody = ReadBinaryBody(feature, static (reader, end) => reader.ReadBytes(checked((int)(end - reader.Position))));
         if (LegacySrpStrippedDecoders.TryDecodeUrpSsaoFeature(
-                ssaoBody, out bool lActive, out float lIntensity, out float lRadius, out float lDirect)
-            && lActive)
+                ssaoBody, out bool lActive, out float lIntensity, out float lRadius, out float lDirect,
+                out bool lDownsample, out bool lAfterOpaque, out int lSource, out _, out int lSampleCount, out _))
         {
+            featureAfterOpaque = lAfterOpaque;
+            featureSource = lSource;
+            featureDownsample = lDownsample;
+            featureSampleCount = lSampleCount;
+            if (!lActive) return false;
             ssaoEnabled = true;
             ssaoIntensity = Math.Clamp(lIntensity, 0f, 4f);
             ssaoRadius = Math.Clamp(lRadius, 0.01f, 5f);
             ssaoDirectLightingStrength = Math.Clamp(lDirect, 0f, 1f);
+            ssaoAfterOpaque = featureAfterOpaque;
+            ssaoSource = featureSource;
+            ssaoDownsample = featureDownsample;
+            ssaoSampleCount = featureSampleCount;
+            return true;
         }
+
+        return false;
+    }
+
+    private Scene3DRendererFeatureDescriptor ReadUrpRenderObjectsFeature(
+        MonoBehaviour feature,
+        MonoScript script,
+        int orderIndex,
+        string featureName,
+        string fullClassName,
+        string assemblyName)
+    {
+        if (TryReadFields(feature, script, out var fields) && fields != null)
+        {
+            var pass = SrpCustomPassReader.ReadUrpRendererFeature(fullClassName, fields, orderIndex);
+            var settings = fields.Contains("settings") && fields["settings"] is IDictionary s ? s : fields;
+            int queueType = 0;
+            uint layerMask = pass.LayerMask;
+            if (settings.Contains("filterSettings") && settings["filterSettings"] is IDictionary fs)
+            {
+                if (fs.Contains("RenderQueueType") && fs["RenderQueueType"] is int rq && rq is 0 or 1)
+                    queueType = rq;
+                if (fs.Contains("LayerMask"))
+                    layerMask = ReadMaskValue(fs["LayerMask"], layerMask);
+            }
+            bool overrideDepth = ReadOptionalFlag(settings, "overrideDepthState", false);
+            int depthFunc = settings.Contains("depthCompareFunction") && settings["depthCompareFunction"] is int dcf ? dcf : 4;
+            bool writeDepth = ReadOptionalFlag(settings, "enableWrite", true);
+            bool overrideStencil = false;
+            int stencilRef = 0;
+            if (settings.Contains("stencilSettings") && settings["stencilSettings"] is IDictionary st)
+            {
+                overrideStencil = ReadOptionalFlag(st, "overrideStencilState", false);
+                stencilRef = st.Contains("stencilReference") && st["stencilReference"] is int sr ? sr : 0;
+            }
+            var overrideMatRef = Scene3DAssetRef.Empty;
+            int overridePassIndex = settings.Contains("overrideMaterialPassIndex") && settings["overrideMaterialPassIndex"] is int mpi ? mpi : 0;
+            int overrideMode = settings.Contains("overrideMode") && settings["overrideMode"] is int om ? om : (pass.OverrideMaterial.IsNull ? 0 : 1);
+            if (!pass.OverrideMaterial.IsNull)
+            {
+                overrideMatRef = TryBuildMaterialAssetRef(feature.assetsFile, pass.OverrideMaterial.FileId, pass.OverrideMaterial.PathId);
+            }
+            var supportKind = !pass.Enabled
+                ? Scene3DRendererFeatureSupportKind.Disabled
+                : overrideMode == 1 && !pass.OverrideMaterial.IsNull && !overrideMatRef.IsValid
+                    ? Scene3DRendererFeatureSupportKind.MissingResource
+                    : overrideMode == 2
+                        ? Scene3DRendererFeatureSupportKind.PartiallySupported
+                        : Scene3DRendererFeatureSupportKind.Supported;
+            string detail = supportKind switch
+            {
+                Scene3DRendererFeatureSupportKind.Disabled => "URP RenderObjects feature is disabled.",
+                Scene3DRendererFeatureSupportKind.MissingResource => "URP RenderObjects override material is missing or unresolved.",
+                Scene3DRendererFeatureSupportKind.PartiallySupported => "URP RenderObjects uses overrideShader without an override material; geometry/state overrides preserved.",
+                _ => $"URP RenderObjects active (event={pass.InjectionPointName}, queue={(queueType == 1 ? "Transparent" : "Opaque")}, layerMask=0x{layerMask:X8})."
+            };
+            return new Scene3DRendererFeatureDescriptor(
+                Name: featureName,
+                ClassName: fullClassName,
+                AssemblyName: assemblyName,
+                Kind: Scene3DUrpFeatureKind.RenderObjects,
+                IsActive: pass.Enabled,
+                RenderPassEvent: pass.InjectionOrder,
+                OrderIndex: orderIndex,
+                SupportKind: supportKind,
+                Detail: detail,
+                LayerMask: layerMask,
+                RenderQueueType: queueType,
+                OverrideDepthState: overrideDepth,
+                WriteDepth: writeDepth,
+                DepthCompareFunction: depthFunc,
+                OverrideStencil: overrideStencil,
+                StencilRef: stencilRef,
+                OverrideMaterial: overrideMatRef,
+                FullScreenPassIndex: overridePassIndex);
+        }
+
+        // Stripped binary fallback for RenderObjects.
+        var file = feature.assetsFile;
+        var decoded = ReadBinaryBody(feature, (reader, end) =>
+        {
+            if (end - reader.Position < 20)
+                return ((bool Ok, bool Active, int Event, int QueueType, uint LayerMask, PPtr<Material> OverrideMat, int PassIndex, bool OverrideDepth, int DepthFunc, bool WriteDepth, bool OverrideStencil, int StencilRef, int OverrideMode)?)null;
+            bool active = ReadAlignedBool(reader, end);
+            if (!TrySkipAlignedUtf8String(reader, end)) // passTag
+                return null;
+            if (end - reader.Position < 12)
+                return null;
+            int passEvent = reader.ReadInt32();
+            int queueType = reader.ReadInt32();
+            uint layerMask = reader.ReadUInt32();
+            if (passEvent is < 0 or > 1000 || queueType is < 0 or > 1)
+                return null;
+            if (end - reader.Position < 4)
+                return null;
+            int passNamesCount = reader.ReadInt32();
+            if (passNamesCount < 0)
+                return null;
+            for (int i = 0; i < passNamesCount; i++)
+            {
+                if (!TrySkipAlignedUtf8String(reader, end))
+                    return null;
+            }
+            if (end - reader.Position < 28)
+                return null;
+            // CameraSettings is optional or located at the tail depending on URP version; read overrideMaterial(12) + passIndex(4).
+            var matPtr = new PPtr<Material>(reader);
+            int passIdx = reader.ReadInt32();
+            if (matPtr.m_FileID < 0 || matPtr.m_FileID > (file.m_Externals?.Count ?? 0) || passIdx < 0)
+                return null;
+            int overrideMode = matPtr.IsNull ? 0 : 1;
+            bool overrideDepth = false;
+            int depthFunc = 4;
+            bool writeDepth = true;
+            bool overrideStencil = false;
+            int stencilRef = 0;
+            // URP 14-17 includes overrideShader(12), overrideShaderPassIndex(4), overrideMode(4) before depth/stencil flags.
+            if (end - reader.Position >= 32)
+            {
+                long savePos = reader.Position;
+                var shPtr = new PPtr<Shader>(reader);
+                int shPassIdx = reader.ReadInt32();
+                int rawMode = reader.ReadInt32();
+                if (shPtr.m_FileID >= 0 && shPtr.m_FileID <= (file.m_Externals?.Count ?? 0) && shPassIdx >= 0 && rawMode is >= 0 and <= 2)
+                {
+                    overrideMode = rawMode;
+                }
+                else
+                {
+                    reader.Position = savePos;
+                }
+            }
+            if (end - reader.Position >= 12)
+            {
+                long saveDepth = reader.Position;
+                int rawOd = reader.ReadInt32();
+                int rawDcf = reader.ReadInt32();
+                int rawWd = reader.ReadInt32();
+                if ((rawOd is 0 or 1) && (rawDcf is >= 0 and <= 8) && (rawWd is 0 or 1))
+                {
+                    overrideDepth = rawOd != 0;
+                    depthFunc = rawDcf;
+                    writeDepth = rawWd != 0;
+                }
+                else
+                {
+                    reader.Position = saveDepth;
+                }
+            }
+            if (end - reader.Position >= 8)
+            {
+                int rawOs = reader.ReadInt32();
+                int rawSr = reader.ReadInt32();
+                if ((rawOs is 0 or 1) && (rawSr is >= 0 and <= 255))
+                {
+                    overrideStencil = rawOs != 0;
+                    stencilRef = rawSr;
+                }
+            }
+            return (true, active, passEvent, queueType, layerMask, matPtr, passIdx, overrideDepth, depthFunc, writeDepth, overrideStencil, stencilRef, overrideMode);
+        });
+
+        if (decoded is { Ok: true } d)
+        {
+            var matRef = !d.OverrideMat.IsNull ? TryBuildMaterialAssetRef(file, d.OverrideMat.m_FileID, d.OverrideMat.m_PathID) : Scene3DAssetRef.Empty;
+            var supportKind = !d.Active
+                ? Scene3DRendererFeatureSupportKind.Disabled
+                : d.OverrideMode == 1 && !d.OverrideMat.IsNull && !matRef.IsValid
+                    ? Scene3DRendererFeatureSupportKind.MissingResource
+                    : d.OverrideMode == 2
+                        ? Scene3DRendererFeatureSupportKind.PartiallySupported
+                        : Scene3DRendererFeatureSupportKind.Supported;
+            return new Scene3DRendererFeatureDescriptor(
+                Name: featureName,
+                ClassName: fullClassName,
+                AssemblyName: assemblyName,
+                Kind: Scene3DUrpFeatureKind.RenderObjects,
+                IsActive: d.Active,
+                RenderPassEvent: d.Event,
+                OrderIndex: orderIndex,
+                SupportKind: supportKind,
+                Detail: d.Active
+                    ? $"URP RenderObjects (stripped) active (event={d.Event}, queue={(d.QueueType == 1 ? "Transparent" : "Opaque")}, layerMask=0x{d.LayerMask:X8})."
+                    : "URP RenderObjects feature is disabled.",
+                LayerMask: d.LayerMask,
+                RenderQueueType: d.QueueType,
+                OverrideDepthState: d.OverrideDepth,
+                WriteDepth: d.WriteDepth,
+                DepthCompareFunction: d.DepthFunc,
+                OverrideStencil: d.OverrideStencil,
+                StencilRef: d.StencilRef,
+                OverrideMaterial: matRef,
+                FullScreenPassIndex: d.PassIndex);
+        }
+
+        return ReadUrpCustomRendererFeature(feature, script, orderIndex, featureName, fullClassName, assemblyName, Scene3DUrpFeatureKind.RenderObjects);
+    }
+
+    private Scene3DRendererFeatureDescriptor ReadUrpFullScreenPassFeature(
+        MonoBehaviour feature,
+        MonoScript script,
+        int orderIndex,
+        string featureName,
+        string fullClassName,
+        string assemblyName)
+    {
+        if (TryReadFields(feature, script, out var fields) && fields != null)
+        {
+            var pass = SrpCustomPassReader.ReadUrpRendererFeature(fullClassName, fields, orderIndex);
+            bool fetchColor = ReadOptionalFlag(fields, "fetchColorBuffer", false);
+            int requirements = fields.Contains("requirements") && fields["requirements"] is int req ? req : 0;
+            if (fetchColor) requirements |= 4;
+            int passIndex = fields.Contains("passIndex") && fields["passIndex"] is int pi && pi >= 0 ? pi : 0;
+            int injectionPoint = fields.Contains("injectionPoint") && fields["injectionPoint"] is int ip
+                ? ip
+                : pass.InjectionOrder;
+            var matRef = Scene3DAssetRef.Empty;
+            if (fields.Contains("passMaterial"))
+            {
+                var matPtr = Pointer<Material>(fields["passMaterial"], feature.assetsFile);
+                if (!matPtr.IsNull)
+                    matRef = TryBuildMaterialAssetRef(feature.assetsFile, matPtr.m_FileID, matPtr.m_PathID);
+            }
+            var supportKind = !pass.Enabled
+                ? Scene3DRendererFeatureSupportKind.Disabled
+                : !matRef.IsValid
+                    ? Scene3DRendererFeatureSupportKind.MissingResource
+                    : Scene3DRendererFeatureSupportKind.Supported;
+            string detail = supportKind switch
+            {
+                Scene3DRendererFeatureSupportKind.Disabled => "URP FullScreenPassRendererFeature is disabled.",
+                Scene3DRendererFeatureSupportKind.MissingResource => "URP FullScreenPassRendererFeature passMaterial is missing or unresolved.",
+                _ => $"URP FullScreenPassRendererFeature active (event={injectionPoint}, passIndex={passIndex}, requirements=0x{requirements:X})."
+            };
+            return new Scene3DRendererFeatureDescriptor(
+                Name: featureName,
+                ClassName: fullClassName,
+                AssemblyName: assemblyName,
+                Kind: Scene3DUrpFeatureKind.FullScreenPass,
+                IsActive: pass.Enabled,
+                RenderPassEvent: injectionPoint,
+                OrderIndex: orderIndex,
+                SupportKind: supportKind,
+                Detail: detail,
+                FullScreenRequirements: requirements,
+                OverrideMaterial: matRef,
+                FullScreenPassIndex: passIndex);
+        }
+
+        var file = feature.assetsFile;
+        var decoded = ReadBinaryBody(feature, (reader, end) =>
+        {
+            if (end - reader.Position < 32)
+                return ((bool Active, int InjectionPoint, int Requirements, PPtr<Material> PassMat, int PassIndex)?)null;
+            bool active = ReadAlignedBool(reader, end);
+            int injectionPoint = reader.ReadInt32();
+            bool fetchColor = ReadAlignedBool(reader, end);
+            int requirements = reader.ReadInt32();
+            var passMat = new PPtr<Material>(reader);
+            int passIndex = reader.ReadInt32();
+            if (injectionPoint is < 0 or > 1000
+                || requirements is < 0 or > 31
+                || passMat.m_FileID < 0 || passMat.m_FileID > (file.m_Externals?.Count ?? 0)
+                || passIndex < 0)
+            {
+                return null;
+            }
+            if (fetchColor) requirements |= 4;
+            return (active, injectionPoint, requirements, passMat, passIndex);
+        });
+
+        if (decoded is { } d)
+        {
+            var matRef = !d.PassMat.IsNull ? TryBuildMaterialAssetRef(file, d.PassMat.m_FileID, d.PassMat.m_PathID) : Scene3DAssetRef.Empty;
+            var supportKind = !d.Active
+                ? Scene3DRendererFeatureSupportKind.Disabled
+                : !matRef.IsValid
+                    ? Scene3DRendererFeatureSupportKind.MissingResource
+                    : Scene3DRendererFeatureSupportKind.Supported;
+            return new Scene3DRendererFeatureDescriptor(
+                Name: featureName,
+                ClassName: fullClassName,
+                AssemblyName: assemblyName,
+                Kind: Scene3DUrpFeatureKind.FullScreenPass,
+                IsActive: d.Active,
+                RenderPassEvent: d.InjectionPoint,
+                OrderIndex: orderIndex,
+                SupportKind: supportKind,
+                Detail: supportKind switch
+                {
+                    Scene3DRendererFeatureSupportKind.Disabled => "URP FullScreenPassRendererFeature is disabled.",
+                    Scene3DRendererFeatureSupportKind.MissingResource => "URP FullScreenPassRendererFeature passMaterial is missing or unresolved.",
+                    _ => $"URP FullScreenPassRendererFeature (stripped) active (event={d.InjectionPoint}, passIndex={d.PassIndex}, requirements=0x{d.Requirements:X})."
+                },
+                FullScreenRequirements: d.Requirements,
+                OverrideMaterial: matRef,
+                FullScreenPassIndex: d.PassIndex);
+        }
+
+        return ReadUrpCustomRendererFeature(feature, script, orderIndex, featureName, fullClassName, assemblyName, Scene3DUrpFeatureKind.FullScreenPass);
+    }
+
+    private bool ReadUrpScreenSpaceShadowsFeature(MonoBehaviour feature, MonoScript script)
+    {
+        if (TryReadFields(feature, script, out var fields) && fields != null)
+        {
+            return !fields.Contains("m_Active") || ReadOptionalFlag(fields, "m_Active", true);
+        }
+
+        return ReadBinaryBody(feature, static (reader, end) =>
+        {
+            if (end - reader.Position < 4) return false;
+            return ReadAlignedBool(reader, end);
+        });
+    }
+
+    private Scene3DRendererFeatureDescriptor ReadUrpCustomRendererFeature(
+        MonoBehaviour feature,
+        MonoScript script,
+        int orderIndex,
+        string featureName,
+        string fullClassName,
+        string assemblyName,
+        Scene3DUrpFeatureKind kind = Scene3DUrpFeatureKind.UnknownCustom)
+    {
+        if (TryReadFields(feature, script, out var fields) && fields != null)
+        {
+            var pass = SrpCustomPassReader.ReadUrpRendererFeature(fullClassName, fields, orderIndex);
+            var overrideMat = !pass.OverrideMaterial.IsNull
+                ? TryBuildMaterialAssetRef(feature.assetsFile, pass.OverrideMaterial.FileId, pass.OverrideMaterial.PathId)
+                : Scene3DAssetRef.Empty;
+            var supportKind = !pass.Enabled
+                ? Scene3DRendererFeatureSupportKind.Disabled
+                : Scene3DRendererFeatureSupportKind.UnavailableCustomLogic;
+            string detail = !pass.Enabled
+                ? $"Custom ScriptableRendererFeature '{fullClassName}' (assembly '{assemblyName}') is disabled."
+                : $"Custom ScriptableRendererFeature '{fullClassName}' (assembly '{assemblyName}') runtime C# logic is unavailable in the build.";
+            if (pass.Enabled && pass.MissingInputDiagnostics.Count > 0)
+            {
+                detail += $" Missing inputs: {string.Join("; ", pass.MissingInputDiagnostics.Select(static d => d.InputName))}.";
+            }
+            return new Scene3DRendererFeatureDescriptor(
+                Name: featureName,
+                ClassName: fullClassName,
+                AssemblyName: assemblyName,
+                Kind: kind,
+                IsActive: pass.Enabled,
+                RenderPassEvent: pass.InjectionOrder,
+                OrderIndex: orderIndex,
+                SupportKind: supportKind,
+                Detail: detail,
+                LayerMask: pass.LayerMask,
+                OverrideMaterial: overrideMat);
+        }
+
+        bool active = ReadBinaryBody(feature, static (reader, end) =>
+        {
+            if (end - reader.Position < 4) return true;
+            byte b = reader.ReadByte();
+            return b <= 1 ? b != 0 : true;
+        });
+        return new Scene3DRendererFeatureDescriptor(
+            Name: featureName,
+            ClassName: fullClassName,
+            AssemblyName: assemblyName,
+            Kind: kind,
+            IsActive: active,
+            RenderPassEvent: (int)UrpRenderPassEvent.AfterRenderingOpaques,
+            OrderIndex: orderIndex,
+            SupportKind: active ? Scene3DRendererFeatureSupportKind.UnavailableCustomLogic : Scene3DRendererFeatureSupportKind.Disabled,
+            Detail: active
+                ? $"Custom ScriptableRendererFeature '{fullClassName}' (assembly '{assemblyName}') runtime C# logic is unavailable in the build."
+                : $"Custom ScriptableRendererFeature '{fullClassName}' (assembly '{assemblyName}') is disabled.");
+    }
+
+    private Scene3DAssetRef TryBuildMaterialAssetRef(SerializedFile ownerFile, int fileId, long pathId)
+    {
+        if (pathId == 0) return Scene3DAssetRef.Empty;
+        if (resolveAssetRef != null)
+        {
+            var r = resolveAssetRef(ownerFile, fileId, pathId);
+            if (r.IsValid) return r;
+        }
+        try
+        {
+            var ptr = new PPtr<Material>(fileId, pathId, ownerFile);
+            var target = Target(ownerFile, ptr);
+            return new Scene3DAssetRef(target.fileName, pathId, AssetHandle.BuildUniqueID(target, pathId));
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            return new Scene3DAssetRef(ownerFile.fileName, pathId);
+        }
+    }
+
+    private static uint ReadMaskValue(object? raw, uint fallback) => raw switch
+    {
+        uint u => u,
+        int i => unchecked((uint)i),
+        IDictionary d when d.Contains("m_Bits") && d["m_Bits"] is uint bu => bu,
+        IDictionary d when d.Contains("m_Bits") && d["m_Bits"] is int bi => unchecked((uint)bi),
+        _ => fallback
+    };
+
+    private static bool TrySkipAlignedUtf8String(ObjectReader reader, long end)
+    {
+        if (end - reader.Position < sizeof(int)) return false;
+        int len = reader.ReadInt32();
+        if (len < 0) return false;
+        long aligned = ((long)len + 3L) & ~3L;
+        if (aligned > end - reader.Position) return false;
+        reader.Position += aligned;
+        return true;
     }
 
     private bool TryReadStrippedUniversalPipelineSafe(
@@ -2266,7 +3004,10 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 legacy.RequireDepthTexture,
                 legacy.RequireOpaqueTexture,
                 legacy.SupportsHdr,
-                legacy.ColorGradingMode);
+                legacy.ColorGradingMode,
+                AdditionalLightsRenderingMode: legacy.AdditionalLightsRenderingMode,
+                UseRenderingLayers: legacy.UseRenderingLayers,
+                AssetVersion: legacy.AssetVersion);
             return true;
         }
 
@@ -2674,24 +3415,70 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
     private static string ResolveUrpOrLwrpGeneration(
         MonoBehaviour pipelineAsset,
         bool isLightweightPipeline,
-        PlayerRenderPipelineSettings.StrippedLightweightPipelineData? strippedLwrpData)
+        PlayerRenderPipelineSettings.StrippedLightweightPipelineData? strippedLwrpData,
+        IDictionary? pipelineFields = null,
+        PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData = null)
     {
         var ver = pipelineAsset.assetsFile?.version;
+        int major = ver is { Length: > 0 } ? ver[0] : 0;
+        int minor = ver is { Length: > 1 } ? ver[1] : 0;
         if (isLightweightPipeline)
         {
-            if (strippedLwrpData.HasValue)
-                return strippedLwrpData.Value.AssetVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            return ver is { Length: > 0 } && ver[0] == 2018 ? "4" : "6";
+            int lwrpCode = ResolveUrpOrLwrpGenerationCode(pipelineAsset, true, pipelineFields, strippedLwrpData, strippedPipelineData);
+            return lwrpCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
-        if (ver is not { Length: > 0 } || ver[0] <= 0) return string.Empty;
-        int major = ver[0];
-        int minor = ver.Length > 1 ? ver[1] : 0;
         if (major >= 7000) return "17.7";
         if (major >= 6000) return minor >= 3 ? "17.3" : "17";
         if (major == 2022) return minor >= 2 ? "14" : "13";
         if (major == 2021) return "12";
         if (major == 2020) return minor >= 2 ? "10" : "8";
-        return "7";
+        if (major > 0) return "7";
+        int fallbackCode = ResolveUrpOrLwrpGenerationCode(pipelineAsset, false, pipelineFields, strippedLwrpData, strippedPipelineData);
+        return fallbackCode > 0 ? fallbackCode.ToString(System.Globalization.CultureInfo.InvariantCulture) : string.Empty;
+    }
+
+    private static int ResolveUrpOrLwrpGenerationCode(
+        MonoBehaviour pipelineAsset,
+        bool isLightweightPipeline,
+        IDictionary? pipelineFields,
+        PlayerRenderPipelineSettings.StrippedLightweightPipelineData? strippedLwrpData,
+        PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData)
+    {
+        var ver = pipelineAsset.assetsFile?.version;
+        int major = ver is { Length: > 0 } ? ver[0] : 0;
+        int minor = ver is { Length: > 1 } ? ver[1] : 0;
+        int assetVersion = 0;
+        if (pipelineFields != null && pipelineFields.Contains("k_AssetVersion") && pipelineFields["k_AssetVersion"] is int kv)
+            assetVersion = kv;
+        else if (strippedLwrpData.HasValue)
+            assetVersion = strippedLwrpData.Value.AssetVersion;
+        else if (strippedPipelineData.HasValue)
+            assetVersion = strippedPipelineData.Value.AssetVersion;
+
+        if (isLightweightPipeline)
+        {
+            if (major == 2018) return 4;
+            if (major == 2019) return minor <= 1 ? 5 : 6;
+            if (assetVersion > 0)
+            {
+                if (assetVersion <= 4) return 4;
+                if (assetVersion == 5) return 5;
+                return 6;
+            }
+            return 6;
+        }
+
+        if (major >= 6000) return 17;
+        if (major == 2022) return 14;
+        if (major == 2021) return 12;
+        if (major == 2020) return 10;
+        if (major == 2019) return 7;
+        if (assetVersion >= 12) return 17;
+        if (assetVersion >= 10) return 14;
+        if (assetVersion >= 7) return 12;
+        if (assetVersion >= 6) return 10;
+        if (assetVersion >= 4) return 7;
+        return 0;
     }
 
     private static string[] CollectSignatureFiles(SerializedFile[] sceneFiles, params SerializedFile?[] extras)

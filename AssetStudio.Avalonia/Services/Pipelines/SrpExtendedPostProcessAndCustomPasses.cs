@@ -961,7 +961,8 @@ internal static class SrpCustomPassReader
             ? s
             : fields;
 
-        int rawEvent = ReadInt(settings, "Event", ReadInt(settings, "renderPassEvent", (int)UrpRenderPassEvent.AfterRenderingOpaques));
+        int defaultEvent = (int)UrpRenderPassEvent.AfterRenderingOpaques;
+        int rawEvent = ReadInt(settings, "Event", ReadInt(settings, "renderPassEvent", ReadInt(settings, "injectionPoint", defaultEvent)));
         string eventName = Enum.IsDefined(typeof(UrpRenderPassEvent), rawEvent)
             ? ((UrpRenderPassEvent)rawEvent).ToString()
             : $"Custom({rawEvent})";

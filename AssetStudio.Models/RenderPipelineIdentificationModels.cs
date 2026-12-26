@@ -85,7 +85,10 @@ public sealed record ResolvedRendererDescriptor(
     bool AccurateGbufferNormals,
     bool IntermediateTextureMode,
     IReadOnlyList<string> FeatureClassNames,
-    SettingProvenance Provenance);
+    SettingProvenance Provenance)
+{
+    public IReadOnlyList<Scene3DRendererFeatureDescriptor> RendererFeatures { get; init; } = Array.Empty<Scene3DRendererFeatureDescriptor>();
+}
 
 public sealed record ResolvedPipelineConflict(
     string Category,
@@ -194,6 +197,30 @@ public sealed record RenderPipelineDescriptor
             for (int f = 0; f < r.FeatureClassNames.Count; f++)
             {
                 RenderPipelineSignature.AppendString(sb, r.FeatureClassNames[f]);
+            }
+            RenderPipelineSignature.AppendInt(sb, r.RendererFeatures.Count);
+            for (int f = 0; f < r.RendererFeatures.Count; f++)
+            {
+                var feat = r.RendererFeatures[f];
+                RenderPipelineSignature.AppendString(sb, feat.Name);
+                RenderPipelineSignature.AppendString(sb, feat.ClassName);
+                RenderPipelineSignature.AppendString(sb, feat.AssemblyName);
+                RenderPipelineSignature.AppendInt(sb, (int)feat.Kind);
+                RenderPipelineSignature.AppendBool(sb, feat.IsActive);
+                RenderPipelineSignature.AppendInt(sb, feat.RenderPassEvent);
+                RenderPipelineSignature.AppendInt(sb, feat.OrderIndex);
+                RenderPipelineSignature.AppendInt(sb, (int)feat.SupportKind);
+                RenderPipelineSignature.AppendString(sb, feat.Detail);
+                RenderPipelineSignature.AppendInt(sb, unchecked((int)feat.LayerMask));
+                RenderPipelineSignature.AppendInt(sb, feat.RenderQueueType);
+                RenderPipelineSignature.AppendBool(sb, feat.OverrideDepthState);
+                RenderPipelineSignature.AppendBool(sb, feat.WriteDepth);
+                RenderPipelineSignature.AppendInt(sb, feat.DepthCompareFunction);
+                RenderPipelineSignature.AppendBool(sb, feat.OverrideStencil);
+                RenderPipelineSignature.AppendInt(sb, feat.StencilRef);
+                RenderPipelineSignature.AppendInt(sb, feat.FullScreenRequirements);
+                RenderPipelineSignature.AppendString(sb, feat.OverrideMaterial.EffectiveUniqueId);
+                RenderPipelineSignature.AppendInt(sb, feat.FullScreenPassIndex);
             }
         }
         RenderPipelineSignature.AppendInt(sb, QualityLevels.Count);

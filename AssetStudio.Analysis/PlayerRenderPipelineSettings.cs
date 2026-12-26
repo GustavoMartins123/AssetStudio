@@ -57,7 +57,8 @@ internal static class PlayerRenderPipelineSettings
         PPtr<MonoBehaviour>[] RendererFeatures,
         bool AccurateGbufferNormals,
         bool IntermediateTextureMode,
-        bool Is2D);
+        bool Is2D,
+        long[]? RendererFeatureMap = null);
 
     internal readonly record struct StrippedHdrpAssetSummary(
         int SupportedLitShaderMode,
@@ -114,7 +115,8 @@ internal static class PlayerRenderPipelineSettings
         bool SupportsHdr,
         float RenderScale = 1f,
         int MsaaSampleCount = 1,
-        int AssetVersion = 4);
+        int AssetVersion = 4,
+        int AdditionalLightsRenderingMode = 1);
 
     internal readonly record struct StrippedLightweightCameraData(
         bool RenderShadows,
@@ -139,14 +141,25 @@ internal static class PlayerRenderPipelineSettings
         bool ReflectionProbeBlending = true,
         bool ReflectionProbeBoxProjection = true,
         bool ReflectionProbeAtlas = false,
-        PPtr<MonoBehaviour>? DefaultVolumeProfile = null);
+        PPtr<MonoBehaviour>? DefaultVolumeProfile = null,
+        int AdditionalLightsRenderingMode = 1,
+        bool UseRenderingLayers = false,
+        int AssetVersion = 0);
 
     internal readonly record struct StrippedUniversalCameraData(
         bool IsOverlay,
         int RendererIndex,
         uint VolumeLayerMask = 1u,
         PPtr<Transform>? VolumeTrigger = null,
-        bool RenderPostProcessing = false);
+        bool RenderPostProcessing = false,
+        bool RenderShadows = true,
+        int RequiresDepthTextureOption = 2,
+        int RequiresOpaqueTextureOption = 2,
+        bool StopNaN = false,
+        int AntialiasingMode = 0,
+        int AntialiasingQuality = 1,
+        PPtr<MonoBehaviour>[]? OverlayCameras = null,
+        bool ClearDepth = true);
 
     internal readonly record struct StrippedUniversalRendererData(
         int RenderingMode,
@@ -164,7 +177,13 @@ internal static class PlayerRenderPipelineSettings
         bool Active,
         float Intensity,
         float Radius,
-        float DirectLightingStrength);
+        float DirectLightingStrength,
+        bool Downsample = true,
+        bool AfterOpaque = false,
+        int Source = 0,
+        int NormalSamples = 0,
+        int SampleCount = 0,
+        int AOMethod = 0);
 
     internal static string PipelineName(MonoScript script) => (script.m_Namespace, script.m_ClassName) switch
     {
@@ -303,7 +322,9 @@ internal static class PlayerRenderPipelineSettings
             bool probeBlending = true;
             bool probeBoxProjection = true;
             bool probeAtlas = false;
-            TryScanReflectionProbeFlags(reader, postListStart, end, assetVersion, ref probeBlending, ref probeBoxProjection, ref probeAtlas);
+            int additionalLightsMode = 1;
+            TryScanReflectionProbeFlags(reader, postListStart, end, assetVersion, ref probeBlending, ref probeBoxProjection, ref probeAtlas, ref additionalLightsMode);
+            bool useRenderingLayers = TryScanUseRenderingLayers(reader, postListStart, end, assetVersion);
 
             PPtr<MonoBehaviour>? defaultVolumeProfile = null;
             if (assetVersion >= 12)
@@ -321,7 +342,10 @@ internal static class PlayerRenderPipelineSettings
                 probeBlending,
                 probeBoxProjection,
                 probeAtlas,
-                defaultVolumeProfile);
+                defaultVolumeProfile,
+                additionalLightsMode,
+                useRenderingLayers,
+                assetVersion);
             return true;
         }
 
@@ -387,13 +411,16 @@ internal static class PlayerRenderPipelineSettings
                             int colorGrading = 0;
                             if (TryScanColorGradingMode(reader, postListStart, end, out int scannedMode))
                                 colorGrading = scannedMode;
+                            int addLightsMode = TryScanLegacyAdditionalLightsMode(reader, postListStart + 24, end);
                             data = new StrippedUniversalPipelineData(
                                 renderers,
                                 defaultIdx,
                                 reqDepth != 0,
                                 reqOpaque != 0,
                                 hdr != 0,
-                                colorGrading);
+                                colorGrading,
+                                AdditionalLightsRenderingMode: addLightsMode,
+                                AssetVersion: assetVersion);
                             return true;
                         }
                     }
@@ -438,6 +465,7 @@ internal static class PlayerRenderPipelineSettings
                             int colorGrading = 0;
                             if (TryScanColorGradingMode(reader, afterSingle, end, out int scannedMode))
                                 colorGrading = scannedMode;
+                            int addLightsMode = TryScanLegacyAdditionalLightsMode(reader, afterSingle + 16, end);
                             var renderers = singlePtr.IsNull ? Array.Empty<PPtr<MonoBehaviour>>() : [singlePtr];
                             data = new StrippedUniversalPipelineData(
                                 renderers,
@@ -445,7 +473,9 @@ internal static class PlayerRenderPipelineSettings
                                 reqDepth != 0,
                                 reqOpaque != 0,
                                 supportsHdr,
-                                colorGrading);
+                                colorGrading,
+                                AdditionalLightsRenderingMode: addLightsMode,
+                                AssetVersion: assetVersion);
                             return true;
                         }
                     }
@@ -515,20 +545,23 @@ internal static class PlayerRenderPipelineSettings
                 float rs5 = BitConverter.Int32BitsToSingle(w5);
                 if ((w3 is 0 or 1) && (w4 is 0 or 1) && float.IsFinite(rs5) && rs5 is >= 0.05f and <= 4f && (w6 is 1 or 2 or 4 or 8))
                 {
-                    data = new StrippedLightweightPipelineData([], 0, reqDepth != 0, reqOpaque != 0, w4 != 0, rs5, w6, assetVersion);
+                    int addLightsMode = TryScanLegacyAdditionalLightsMode(reader, reader.Position, end);
+                    data = new StrippedLightweightPipelineData([], 0, reqDepth != 0, reqOpaque != 0, w4 != 0, rs5, w6, assetVersion, addLightsMode);
                     return true;
                 }
                 // Variant A2 (HDR at +16, RenderScale at +20, MSAA at +24):
                 float rs4 = BitConverter.Int32BitsToSingle(w4);
                 if ((w3 is 0 or 1) && float.IsFinite(rs4) && rs4 is >= 0.05f and <= 4f && (w5 is 1 or 2 or 4 or 8))
                 {
-                    data = new StrippedLightweightPipelineData([], 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs4, w5, assetVersion);
+                    int addLightsMode = TryScanLegacyAdditionalLightsMode(reader, bodyStart + 28, end);
+                    data = new StrippedLightweightPipelineData([], 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs4, w5, assetVersion, addLightsMode);
                     return true;
                 }
                 // Variant A3 (HDR at +16, MSAA at +20, RenderScale at +24):
                 if ((w3 is 0 or 1) && (w4 is 1 or 2 or 4 or 8) && float.IsFinite(rs5) && rs5 is >= 0.05f and <= 4f)
                 {
-                    data = new StrippedLightweightPipelineData([], 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs5, w4, assetVersion);
+                    int addLightsMode = TryScanLegacyAdditionalLightsMode(reader, bodyStart + 28, end);
+                    data = new StrippedLightweightPipelineData([], 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs5, w4, assetVersion, addLightsMode);
                     return true;
                 }
             }
@@ -554,14 +587,16 @@ internal static class PlayerRenderPipelineSettings
                     float rs5 = BitConverter.Int32BitsToSingle(w5);
                     if ((w3 is 0 or 1) && (w4 is 1 or 2 or 4 or 8) && float.IsFinite(rs5) && rs5 is >= 0.05f and <= 4f)
                     {
+                        int addLightsMode = TryScanLegacyAdditionalLightsMode(reader, reader.Position, end);
                         var renderers = rendererPtr.IsNull ? Array.Empty<PPtr<MonoBehaviour>>() : [rendererPtr];
-                        data = new StrippedLightweightPipelineData(renderers, 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs5, w4, assetVersion);
+                        data = new StrippedLightweightPipelineData(renderers, 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs5, w4, assetVersion, addLightsMode);
                         return true;
                     }
                     if ((w3 is 0 or 1) && float.IsFinite(rs4) && rs4 is >= 0.05f and <= 4f && (w5 is 1 or 2 or 4 or 8))
                     {
+                        int addLightsMode = TryScanLegacyAdditionalLightsMode(reader, reader.Position, end);
                         var renderers = rendererPtr.IsNull ? Array.Empty<PPtr<MonoBehaviour>>() : [rendererPtr];
-                        data = new StrippedLightweightPipelineData(renderers, 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs4, w5, assetVersion);
+                        data = new StrippedLightweightPipelineData(renderers, 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs4, w5, assetVersion, addLightsMode);
                         return true;
                     }
                 }
@@ -741,7 +776,12 @@ internal static class PlayerRenderPipelineSettings
                 throw new InvalidDataException($"Invalid UniversalAdditionalCameraData layout in '{file.fileName}' #{component.m_PathID}.");
             return !preferLegacyUrp7To9 && TryReadStrippedUrp7To9CameraDataBody(reader, file, bodyStart, end, out data);
         }
-        reader.Position += 3 * sizeof(int);
+        int rawRenderShadows = reader.ReadInt32();
+        int rawDepthOpt = reader.ReadInt32();
+        int rawOpaqueOpt = reader.ReadInt32();
+        bool renderShadows = rawRenderShadows is 0 or 1 ? rawRenderShadows != 0 : true;
+        int depthOpt = rawDepthOpt is >= 0 and <= 2 ? rawDepthOpt : 2;
+        int opaqueOpt = rawOpaqueOpt is >= 0 and <= 2 ? rawOpaqueOpt : 2;
         int cameraType = reader.ReadInt32();
         if (cameraType is not (0 or 1))
         {
@@ -762,7 +802,19 @@ internal static class PlayerRenderPipelineSettings
         if (matchedByLegacyHash && !matchedByScript && postCamerasBytes != urp14PostCamerasBytes)
             throw new InvalidDataException($"Invalid UniversalAdditionalCameraData layout in '{file.fileName}' #{component.m_PathID}.");
 
-        reader.Position += (long)cameraCount * 12;
+        PPtr<MonoBehaviour>[]? overlayCameras = null;
+        if (cameraCount > 0)
+        {
+            var list = new List<PPtr<MonoBehaviour>>(cameraCount);
+            for (int i = 0; i < cameraCount; i++)
+            {
+                var camPtr = new PPtr<MonoBehaviour>(reader);
+                if (!camPtr.IsNull && IsValidExternalFileId(file, camPtr.m_FileID))
+                    list.Add(camPtr);
+            }
+            if (list.Count > 0)
+                overlayCameras = list.ToArray();
+        }
         int rendererIndex = reader.ReadInt32();
         uint volumeLayerMask = reader.ReadUInt32();
         var volumeTrigger = new PPtr<Transform>(reader);
@@ -774,12 +826,52 @@ internal static class PlayerRenderPipelineSettings
             return !preferLegacyUrp7To9 && TryReadStrippedUrp7To9CameraDataBody(reader, file, bodyStart, end, out data);
         reader.AlignStream();
 
+        int aaMode = 0;
+        int aaQuality = 1;
+        bool stopNaN = false;
+        bool clearDepth = true;
+        if (end - reader.Position >= 8)
+        {
+            int rawAa = reader.ReadInt32();
+            int rawAaq = reader.ReadInt32();
+            if (rawAa is >= 0 and <= 4 && rawAaq is >= 0 and <= 2)
+            {
+                aaMode = rawAa;
+                aaQuality = rawAaq;
+                if (end - reader.Position >= 4)
+                {
+                    int rawStop = reader.ReadInt32();
+                    if (rawStop is 0 or 1)
+                    {
+                        stopNaN = rawStop != 0;
+                        if (end - reader.Position >= 8)
+                        {
+                            int rawDithering = reader.ReadInt32();
+                            int rawClearDepth = reader.ReadInt32();
+                            if ((rawDithering is 0 or 1) && (rawClearDepth is 0 or 1))
+                            {
+                                clearDepth = rawClearDepth != 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         data = new StrippedUniversalCameraData(
             cameraType == 1,
             rendererIndex,
             volumeLayerMask,
             volumeTrigger,
-            postByte != 0);
+            postByte != 0,
+            renderShadows,
+            depthOpt,
+            opaqueOpt,
+            stopNaN,
+            aaMode,
+            aaQuality,
+            overlayCameras,
+            clearDepth);
         return true;
     }
 
@@ -814,6 +906,7 @@ internal static class PlayerRenderPipelineSettings
                 if (postBytes >= 24)
                 {
                     bool ptrsValid = true;
+                    List<PPtr<MonoBehaviour>>? candidateCams = camCount > 0 ? new List<PPtr<MonoBehaviour>>(camCount) : null;
                     for (int i = 0; i < camCount; i++)
                     {
                         var camPtr = new PPtr<MonoBehaviour>(reader);
@@ -822,6 +915,8 @@ internal static class PlayerRenderPipelineSettings
                             ptrsValid = false;
                             break;
                         }
+                        if (!camPtr.IsNull)
+                            candidateCams!.Add(camPtr);
                     }
 
                     if (ptrsValid)
@@ -830,19 +925,56 @@ internal static class PlayerRenderPipelineSettings
                         uint volMask = reader.ReadUInt32();
                         var volTrigger = new PPtr<Transform>(reader);
                         int postProc = reader.ReadInt32();
+                        int aa = 0;
+                        int aaQ = 1;
+                        bool stopNaN = false;
+                        bool clearDepth = true;
                         bool aaValid = true;
                         if (end - reader.Position >= 8)
                         {
-                            int aa = reader.ReadInt32();
-                            int aaQ = reader.ReadInt32();
-                            aaValid = aa is >= 0 and <= 2 && aaQ is >= 0 and <= 2;
+                            int rawAa = reader.ReadInt32();
+                            int rawAaQ = reader.ReadInt32();
+                            aaValid = rawAa is >= 0 and <= 4 && rawAaQ is >= 0 and <= 2;
+                            if (aaValid)
+                            {
+                                aa = rawAa;
+                                aaQ = rawAaQ;
+                                if (end - reader.Position >= 4)
+                                {
+                                    int rawStop = reader.ReadInt32();
+                                    if (rawStop is 0 or 1)
+                                    {
+                                        stopNaN = rawStop != 0;
+                                        if (end - reader.Position >= 8)
+                                        {
+                                            int rawDithering = reader.ReadInt32();
+                                            int rawClearDepth = reader.ReadInt32();
+                                            if ((rawDithering is 0 or 1) && (rawClearDepth is 0 or 1))
+                                                clearDepth = rawClearDepth != 0;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if (rendererIdx >= -1
                             && IsValidExternalFileId(file, volTrigger.m_FileID)
                             && (postProc is 0 or 1)
                             && aaValid)
                         {
-                            data = new StrippedUniversalCameraData(camType == 1, rendererIdx, volMask, volTrigger, postProc != 0);
+                            data = new StrippedUniversalCameraData(
+                                camType == 1,
+                                rendererIdx,
+                                volMask,
+                                volTrigger,
+                                postProc != 0,
+                                renderShadows != 0,
+                                depthOpt,
+                                opaqueOpt,
+                                stopNaN,
+                                aa,
+                                aaQ,
+                                candidateCams is { Count: > 0 } ? candidateCams.ToArray() : null,
+                                clearDepth);
                             return true;
                         }
                     }
@@ -858,19 +990,56 @@ internal static class PlayerRenderPipelineSettings
             uint volMask = reader.ReadUInt32();
             var volTrigger = new PPtr<Transform>(reader);
             int postProc = reader.ReadInt32();
+            int aa = 0;
+            int aaQ = 1;
+            bool stopNaN = false;
+            bool clearDepth = true;
             bool aaValid = true;
             if (end - reader.Position >= 8)
             {
-                int aa = reader.ReadInt32();
-                int aaQ = reader.ReadInt32();
-                aaValid = aa is >= 0 and <= 2 && aaQ is >= 0 and <= 2;
+                int rawAa = reader.ReadInt32();
+                int rawAaQ = reader.ReadInt32();
+                aaValid = rawAa is >= 0 and <= 4 && rawAaQ is >= 0 and <= 2;
+                if (aaValid)
+                {
+                    aa = rawAa;
+                    aaQ = rawAaQ;
+                    if (end - reader.Position >= 4)
+                    {
+                        int rawStop = reader.ReadInt32();
+                        if (rawStop is 0 or 1)
+                        {
+                            stopNaN = rawStop != 0;
+                            if (end - reader.Position >= 8)
+                            {
+                                int rawDithering = reader.ReadInt32();
+                                int rawClearDepth = reader.ReadInt32();
+                                if ((rawDithering is 0 or 1) && (rawClearDepth is 0 or 1))
+                                    clearDepth = rawClearDepth != 0;
+                            }
+                        }
+                    }
+                }
             }
             if (rendererIdx >= -1
                 && IsValidExternalFileId(file, volTrigger.m_FileID)
                 && (postProc is 0 or 1)
                 && aaValid)
             {
-                data = new StrippedUniversalCameraData(false, rendererIdx, volMask, volTrigger, postProc != 0);
+                data = new StrippedUniversalCameraData(
+                    false,
+                    rendererIdx,
+                    volMask,
+                    volTrigger,
+                    postProc != 0,
+                    renderShadows != 0,
+                    depthOpt,
+                    opaqueOpt,
+                    stopNaN,
+                    aa,
+                    aaQ,
+                    OverlayCameras: null,
+                    ClearDepth: clearDepth);
                 return true;
             }
         }
@@ -936,14 +1105,16 @@ internal static class PlayerRenderPipelineSettings
                     : [0, 12, 24];
 
         PPtr<MonoBehaviour>[]? features = null;
+        long[]? featureMap = null;
         PPtr<MonoBehaviour>[]? emptyMappedFallback = null;
         foreach (int prefix in candidatePrefixes)
         {
-            if (TryReadRendererFeaturesAt(reader, file, bodyStart + prefix, end, out var parsedFeatures))
+            if (TryReadRendererFeaturesAt(reader, file, bodyStart + prefix, end, out var parsedFeatures, out var parsedMap))
             {
                 if (parsedFeatures.Length > 0)
                 {
                     features = parsedFeatures;
+                    featureMap = parsedMap;
                     break;
                 }
                 emptyMappedFallback ??= parsedFeatures;
@@ -975,7 +1146,7 @@ internal static class PlayerRenderPipelineSettings
             }
         }
 
-        data = new StrippedUniversalRendererDetails(renderingMode, features, accurateGbufferNormals, intermediateTextureMode, is2D);
+        data = new StrippedUniversalRendererDetails(renderingMode, features, accurateGbufferNormals, intermediateTextureMode, is2D, featureMap);
         return true;
     }
 
@@ -1123,7 +1294,28 @@ internal static class PlayerRenderPipelineSettings
                 && float.IsFinite(directStrength) && directStrength is >= 0f and <= 1f
                 && float.IsFinite(radius) && radius is >= 0f and <= 10f)
             {
-                data = new StrippedUrpSsaoFeatureData(active, intensity, radius, directStrength);
+                int sampleCount = 0;
+                if (end - reader.Position >= 12)
+                {
+                    int rawSamples = reader.ReadInt32();
+                    int rawBlur = reader.ReadInt32();
+                    float rawFalloff = reader.ReadSingle();
+                    if (rawSamples is >= 0 and <= 2 && rawBlur is >= 0 and <= 2 && float.IsFinite(rawFalloff) && rawFalloff > 0f)
+                    {
+                        sampleCount = rawSamples switch { 0 => 12, 1 => 8, 2 => 4, _ => 0 };
+                    }
+                }
+                data = new StrippedUrpSsaoFeatureData(
+                    active,
+                    intensity,
+                    radius,
+                    directStrength,
+                    downsample != 0,
+                    afterOpaque != 0,
+                    source,
+                    normalSamples,
+                    sampleCount,
+                    aoMethod);
                 return true;
             }
         }
@@ -1147,7 +1339,24 @@ internal static class PlayerRenderPipelineSettings
             && float.IsFinite(dir12) && dir12 is >= 0f and <= 1f
             && float.IsFinite(rad12) && rad12 is >= 0f and <= 10f)
         {
-            data = new StrippedUrpSsaoFeatureData(active, int12, rad12, dir12);
+            int sampleCount12 = 0;
+            if (end - reader.Position >= 4)
+            {
+                int rawCount = reader.ReadInt32();
+                if (rawCount is >= 1 and <= 64)
+                    sampleCount12 = rawCount;
+            }
+            data = new StrippedUrpSsaoFeatureData(
+                active,
+                int12,
+                rad12,
+                dir12,
+                ds12 != 0,
+                ao12 != 0,
+                src12,
+                ns12,
+                sampleCount12,
+                AOMethod: 0);
             return true;
         }
 
@@ -1276,7 +1485,8 @@ internal static class PlayerRenderPipelineSettings
         int assetVersion,
         ref bool probeBlending,
         ref bool probeBoxProjection,
-        ref bool probeAtlas)
+        ref bool probeAtlas,
+        ref int additionalLightsRenderingMode)
     {
         // Locate AdditionalLightsShadowResolutionTierLow/Medium/High (3 ascending power-of-2 resolutions in [128..4096]),
         // immediately followed by m_ReflectionProbeBlending, m_ReflectionProbeBoxProjection, and (URP 17.2+) m_ReflectionProbeAtlas.
@@ -1310,12 +1520,100 @@ internal static class PlayerRenderPipelineSettings
                         probeAtlas = nextWord != 0;
                     }
                 }
+
+                // Read m_AdditionalLightsRenderingMode immediately preceding the additional light shadow fields.
+                bool foundAdditionalLightsMode = false;
+                if (pos - 16 >= postListStart)
+                {
+                    reader.Position = pos - 16;
+                    int alMode = reader.ReadInt32();
+                    int alLimit = reader.ReadInt32();
+                    int alShadows = reader.ReadInt32();
+                    int alRes = reader.ReadInt32();
+                    if ((alMode is 0 or 1 or 2) && (alLimit is >= 0 and <= 256) && (alShadows is 0 or 1) && IsShadowResolutionPowerOfTwo(alRes))
+                    {
+                        additionalLightsRenderingMode = alMode;
+                        foundAdditionalLightsMode = true;
+                    }
+                }
+                if (!foundAdditionalLightsMode && pos - 20 >= postListStart)
+                {
+                    reader.Position = pos - 20;
+                    int alMode = reader.ReadInt32();
+                    int alLimit = reader.ReadInt32();
+                    int alShadows = reader.ReadInt32();
+                    int alRes = reader.ReadInt32();
+                    int alDepthBits = reader.ReadInt32();
+                    if ((alMode is 0 or 1 or 2) && (alLimit is >= 0 and <= 256) && (alShadows is 0 or 1) && IsShadowResolutionPowerOfTwo(alRes) && (alDepthBits is 0 or 16 or 24 or 32))
+                    {
+                        additionalLightsRenderingMode = alMode;
+                    }
+                }
                 return;
             }
         }
 
         static bool IsShadowResolutionPowerOfTwo(int v) =>
             v is 128 or 256 or 512 or 1024 or 2048 or 4096;
+    }
+
+    private static int TryScanLegacyAdditionalLightsMode(ObjectReader reader, long startPos, long end)
+    {
+        if (startPos < 0 || startPos + 16 > end)
+            return 1;
+
+        reader.Position = startPos;
+        int mainLightMode = reader.ReadInt32();
+        int mainLightShadows = reader.ReadInt32();
+        if ((mainLightMode is not (0 or 1 or 2)) || (mainLightShadows is not (0 or 1)))
+            return 1;
+
+        int nextWord = reader.ReadInt32();
+        if (nextWord is 128 or 256 or 512 or 1024 or 2048 or 4096 or 8192)
+        {
+            if (end - reader.Position >= 4)
+            {
+                int alMode = reader.ReadInt32();
+                if (alMode is 0 or 1 or 2)
+                    return alMode;
+            }
+        }
+        else if (nextWord is 0 or 1 or 2)
+        {
+            return nextWord;
+        }
+
+        return 1;
+    }
+
+    private static bool TryScanUseRenderingLayers(ObjectReader reader, long postListStart, long end, int assetVersion)
+    {
+        if (assetVersion < 8)
+            return false;
+
+        // URP 12-17 layout: cookieResolution(pow2 128..4096), cookieFormat(0..16), useSRPBatcher(0/1),
+        // supportsDynamicBatching(0/1), mixedLightingSupported(0/1), supportsLightLayers/useRenderingLayers(0/1).
+        long scanStart = postListStart + 100;
+        long scanEnd = end - 24;
+        for (long pos = scanStart; pos <= scanEnd; pos += 4)
+        {
+            reader.Position = pos;
+            int cookieRes = reader.ReadInt32();
+            if (cookieRes is not (128 or 256 or 512 or 1024 or 2048 or 4096))
+                continue;
+            int cookieFmt = reader.ReadInt32();
+            if (cookieFmt is < 0 or > 16)
+                continue;
+            int srpBatcher = reader.ReadInt32();
+            int dynBatch = reader.ReadInt32();
+            int mixed = reader.ReadInt32();
+            int lightLayers = reader.ReadInt32();
+            if ((srpBatcher is 0 or 1) && (dynBatch is 0 or 1) && (mixed is 0 or 1) && (lightLayers is 0 or 1))
+            {
+                return lightLayers != 0;
+            }
+        }
+        return false;
     }
 
     private static PPtr<MonoBehaviour>? TryScanUrp17AssetVolumeProfile(
@@ -1341,9 +1639,11 @@ internal static class PlayerRenderPipelineSettings
         SerializedFile file,
         long listOffset,
         long end,
-        out PPtr<MonoBehaviour>[] features)
+        out PPtr<MonoBehaviour>[] features,
+        out long[] featureMap)
     {
         features = [];
+        featureMap = [];
         if (listOffset < reader.byteStart || listOffset + 2 * sizeof(int) > end)
             return false;
 
@@ -1368,7 +1668,14 @@ internal static class PlayerRenderPipelineSettings
         if (mapCount != featCount)
             return false;
 
+        var parsedMap = new long[mapCount];
+        for (int i = 0; i < mapCount; i++)
+        {
+            parsedMap[i] = reader.ReadInt64();
+        }
+
         features = parsed;
+        featureMap = parsedMap;
         return true;
     }
 

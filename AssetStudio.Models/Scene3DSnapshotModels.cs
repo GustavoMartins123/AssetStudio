@@ -180,6 +180,46 @@ public readonly record struct Scene3DAssetRef(
 
 public enum Scene3DTonemapping { None, Neutral, Aces }
 
+public enum Scene3DRendererFeatureSupportKind
+{
+    Supported,
+    PartiallySupported,
+    Disabled,
+    UnavailableCustomLogic,
+    MissingResource
+}
+
+public enum Scene3DUrpFeatureKind
+{
+    UnknownCustom,
+    ScreenSpaceAmbientOcclusion,
+    Decal,
+    RenderObjects,
+    FullScreenPass,
+    ScreenSpaceShadows
+}
+
+public sealed record Scene3DRendererFeatureDescriptor(
+    string Name,
+    string ClassName,
+    string AssemblyName,
+    Scene3DUrpFeatureKind Kind,
+    bool IsActive,
+    int RenderPassEvent,
+    int OrderIndex,
+    Scene3DRendererFeatureSupportKind SupportKind,
+    string Detail,
+    uint LayerMask = uint.MaxValue,
+    int RenderQueueType = 0,
+    bool OverrideDepthState = false,
+    bool WriteDepth = true,
+    int DepthCompareFunction = 4,
+    bool OverrideStencil = false,
+    int StencilRef = 0,
+    int FullScreenRequirements = 0,
+    Scene3DAssetRef OverrideMaterial = default,
+    int FullScreenPassIndex = 0);
+
 public readonly record struct Scene3DUrpRendererSettings(
     int RenderingMode = 0, // 0=Forward, 1=Deferred, 2=ForwardPlus, 3=DeferredPlus
     int DecalTechnique = 0, // 0=None/Off, 1=DBuffer, 2=ScreenSpace
@@ -196,6 +236,19 @@ public readonly record struct Scene3DUrpRendererSettings(
     bool ReflectionProbeAtlas = false,
     SettingProvenance Provenance = SettingProvenance.Default)
 {
+    public bool AccurateGbufferNormals { get; init; } = false;
+    public int AdditionalLightsRenderingMode { get; init; } = 1; // 0=Disabled, 1=PerPixel, 2=PerVertex
+    public bool LightLayers { get; init; } = false;
+    public bool RequireDepthTexture { get; init; } = false;
+    public bool RequireOpaqueTexture { get; init; } = false;
+    public bool ScreenSpaceShadowsEnabled { get; init; } = false;
+    public bool SsaoAfterOpaque { get; init; } = false;
+    public int SsaoSource { get; init; } = 0; // 0=Depth, 1=DepthNormals
+    public bool SsaoDownsample { get; init; } = true;
+    public int SsaoSampleCount { get; init; } = 0;
+    public int UrpGeneration { get; init; } = 0; // 0=Auto, 4/5/6=LWRP, 7/10/12/14/17=URP
+    public IReadOnlyList<Scene3DRendererFeatureDescriptor>? RendererFeatures { get; init; }
+
     public bool IsDeferred => RenderingMode is 1 or 3;
     public bool IsDeferredPlus => RenderingMode == 3;
     public bool IsForwardPlus => RenderingMode == 2;
@@ -205,6 +258,98 @@ public readonly record struct Scene3DUrpRendererSettings(
     public bool UsesDBufferDecals => DecalTechnique == 1;
     public bool UsesScreenSpaceDecals => DecalTechnique == 2;
     public bool RequiresDepthNormalsPrepass => UsesScreenSpaceDecals || UsesDBufferDecals || SsaoEnabled;
+
+    public bool Equals(Scene3DUrpRendererSettings other)
+    {
+        if (RenderingMode != other.RenderingMode
+            || DecalTechnique != other.DecalTechnique
+            || DBufferSurfaceData != other.DBufferSurfaceData
+            || DecalLayers != other.DecalLayers
+            || DecalNormalBlend != other.DecalNormalBlend
+            || !DecalMaxDrawDistance.Equals(other.DecalMaxDrawDistance)
+            || SsaoEnabled != other.SsaoEnabled
+            || !SsaoIntensity.Equals(other.SsaoIntensity)
+            || !SsaoRadius.Equals(other.SsaoRadius)
+            || !SsaoDirectLightingStrength.Equals(other.SsaoDirectLightingStrength)
+            || ReflectionProbeBlending != other.ReflectionProbeBlending
+            || ReflectionProbeBoxProjection != other.ReflectionProbeBoxProjection
+            || ReflectionProbeAtlas != other.ReflectionProbeAtlas
+            || Provenance != other.Provenance
+            || AccurateGbufferNormals != other.AccurateGbufferNormals
+            || AdditionalLightsRenderingMode != other.AdditionalLightsRenderingMode
+            || LightLayers != other.LightLayers
+            || RequireDepthTexture != other.RequireDepthTexture
+            || RequireOpaqueTexture != other.RequireOpaqueTexture
+            || ScreenSpaceShadowsEnabled != other.ScreenSpaceShadowsEnabled
+            || SsaoAfterOpaque != other.SsaoAfterOpaque
+            || SsaoSource != other.SsaoSource
+            || SsaoDownsample != other.SsaoDownsample
+            || SsaoSampleCount != other.SsaoSampleCount
+            || UrpGeneration != other.UrpGeneration)
+        {
+            return false;
+        }
+
+        var left = RendererFeatures;
+        var right = other.RendererFeatures;
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+        int leftCount = left?.Count ?? 0;
+        int rightCount = right?.Count ?? 0;
+        if (leftCount != rightCount)
+        {
+            return false;
+        }
+        for (int i = 0; i < leftCount; i++)
+        {
+            if (!EqualityComparer<Scene3DRendererFeatureDescriptor>.Default.Equals(left![i], right![i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(RenderingMode);
+        hash.Add(DecalTechnique);
+        hash.Add(DBufferSurfaceData);
+        hash.Add(DecalLayers);
+        hash.Add(DecalNormalBlend);
+        hash.Add(DecalMaxDrawDistance);
+        hash.Add(SsaoEnabled);
+        hash.Add(SsaoIntensity);
+        hash.Add(SsaoRadius);
+        hash.Add(SsaoDirectLightingStrength);
+        hash.Add(ReflectionProbeBlending);
+        hash.Add(ReflectionProbeBoxProjection);
+        hash.Add(ReflectionProbeAtlas);
+        hash.Add(Provenance);
+        hash.Add(AccurateGbufferNormals);
+        hash.Add(AdditionalLightsRenderingMode);
+        hash.Add(LightLayers);
+        hash.Add(RequireDepthTexture);
+        hash.Add(RequireOpaqueTexture);
+        hash.Add(ScreenSpaceShadowsEnabled);
+        hash.Add(SsaoAfterOpaque);
+        hash.Add(SsaoSource);
+        hash.Add(SsaoDownsample);
+        hash.Add(SsaoSampleCount);
+        hash.Add(UrpGeneration);
+        if (RendererFeatures is { Count: > 0 } features)
+        {
+            hash.Add(features.Count);
+            for (int i = 0; i < features.Count; i++)
+            {
+                hash.Add(features[i]);
+            }
+        }
+        return hash.ToHashCode();
+    }
 }
 
 public readonly record struct Scene3DUrpBloomState(
@@ -1171,7 +1316,67 @@ public sealed class Scene3DEnvironmentInfo
     public RenderPipelineDescriptor? PipelineDescriptor { get; init; }
     public IReadOnlyDictionary<int, Scene3DUrpRendererSettings>? UrpRenderersByIndex { get; init; }
     public IReadOnlyDictionary<int, string>? RendererNamesByIndex { get; init; }
+    public IReadOnlyList<Scene3DRendererFeatureDescriptor> RendererFeatures { get; init; } = Array.Empty<Scene3DRendererFeatureDescriptor>();
     public SettingProvenance EnvironmentProvenance { get; init; } = SettingProvenance.Default;
+
+    public IReadOnlyList<Scene3DRendererFeatureDescriptor> GetRendererFeaturesForCamera(Scene3DCameraInfo? camera)
+    {
+        if (UrpRenderersByIndex != null
+            && camera != null
+            && camera.RendererIndex >= 0
+            && UrpRenderersByIndex.TryGetValue(camera.RendererIndex, out var cameraSettings))
+        {
+            return cameraSettings.RendererFeatures ?? Array.Empty<Scene3DRendererFeatureDescriptor>();
+        }
+
+        return ResolveUrpSettingsForCamera(camera)?.RendererFeatures ?? RendererFeatures;
+    }
+
+    public IReadOnlyList<Scene3DRendererFeatureDescriptor> GetUnavailableCustomFeatures()
+    {
+        var collected = new List<Scene3DRendererFeatureDescriptor>();
+        var seen = new HashSet<(string Name, string ClassName, string AssemblyName, int RenderPassEvent, int OrderIndex)>();
+
+        void AddFrom(IReadOnlyList<Scene3DRendererFeatureDescriptor>? list)
+        {
+            if (list == null) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                var feature = list[i];
+                if (feature == null || feature.SupportKind != Scene3DRendererFeatureSupportKind.UnavailableCustomLogic)
+                {
+                    continue;
+                }
+                if (seen.Add((feature.Name, feature.ClassName, feature.AssemblyName, feature.RenderPassEvent, feature.OrderIndex)))
+                {
+                    collected.Add(feature);
+                }
+            }
+        }
+
+        AddFrom(RendererFeatures);
+        if (UrpRenderersByIndex != null)
+        {
+            foreach (var settings in UrpRenderersByIndex.Values)
+            {
+                AddFrom(settings.RendererFeatures);
+            }
+        }
+
+        if (collected.Count > 1)
+        {
+            collected.Sort(static (a, b) =>
+            {
+                int cmp = a.RenderPassEvent.CompareTo(b.RenderPassEvent);
+                if (cmp != 0) return cmp;
+                cmp = a.OrderIndex.CompareTo(b.OrderIndex);
+                if (cmp != 0) return cmp;
+                return StringComparer.Ordinal.Compare(a.Name, b.Name);
+            });
+        }
+
+        return collected;
+    }
 
     public Scene3DUrpRendererSettings? ResolveUrpSettingsForCamera(Scene3DCameraInfo? camera)
     {
@@ -1385,6 +1590,47 @@ public sealed class Scene3DEnvironmentInfo
             RenderPipelineSignature.AppendBool(sb, u.ReflectionProbeBoxProjection);
             RenderPipelineSignature.AppendBool(sb, u.ReflectionProbeAtlas);
             RenderPipelineSignature.AppendByte(sb, (byte)u.Provenance);
+            RenderPipelineSignature.AppendBool(sb, u.AccurateGbufferNormals);
+            RenderPipelineSignature.AppendInt(sb, u.AdditionalLightsRenderingMode);
+            RenderPipelineSignature.AppendBool(sb, u.LightLayers);
+            RenderPipelineSignature.AppendBool(sb, u.RequireDepthTexture);
+            RenderPipelineSignature.AppendBool(sb, u.RequireOpaqueTexture);
+            RenderPipelineSignature.AppendBool(sb, u.ScreenSpaceShadowsEnabled);
+            RenderPipelineSignature.AppendBool(sb, u.SsaoAfterOpaque);
+            RenderPipelineSignature.AppendInt(sb, u.SsaoSource);
+            RenderPipelineSignature.AppendBool(sb, u.SsaoDownsample);
+            RenderPipelineSignature.AppendInt(sb, u.SsaoSampleCount);
+            RenderPipelineSignature.AppendInt(sb, u.UrpGeneration);
+            if (u.RendererFeatures is { Count: > 0 } features)
+            {
+                RenderPipelineSignature.AppendInt(sb, features.Count);
+                for (int i = 0; i < features.Count; i++)
+                {
+                    var f = features[i];
+                    RenderPipelineSignature.AppendString(sb, f.Name);
+                    RenderPipelineSignature.AppendString(sb, f.ClassName);
+                    RenderPipelineSignature.AppendString(sb, f.AssemblyName);
+                    RenderPipelineSignature.AppendInt(sb, (int)f.Kind);
+                    RenderPipelineSignature.AppendBool(sb, f.IsActive);
+                    RenderPipelineSignature.AppendInt(sb, f.RenderPassEvent);
+                    RenderPipelineSignature.AppendInt(sb, f.OrderIndex);
+                    RenderPipelineSignature.AppendInt(sb, (int)f.SupportKind);
+                    RenderPipelineSignature.AppendInt(sb, unchecked((int)f.LayerMask));
+                    RenderPipelineSignature.AppendInt(sb, f.RenderQueueType);
+                    RenderPipelineSignature.AppendBool(sb, f.OverrideDepthState);
+                    RenderPipelineSignature.AppendBool(sb, f.WriteDepth);
+                    RenderPipelineSignature.AppendInt(sb, f.DepthCompareFunction);
+                    RenderPipelineSignature.AppendBool(sb, f.OverrideStencil);
+                    RenderPipelineSignature.AppendInt(sb, f.StencilRef);
+                    RenderPipelineSignature.AppendInt(sb, f.FullScreenRequirements);
+                    RenderPipelineSignature.AppendString(sb, f.OverrideMaterial.EffectiveUniqueId);
+                    RenderPipelineSignature.AppendInt(sb, f.FullScreenPassIndex);
+                }
+            }
+            else
+            {
+                RenderPipelineSignature.AppendInt(sb, 0);
+            }
         }
 
         RenderPipelineSignature.AppendBool(sb, HdrpSettings.HasValue);

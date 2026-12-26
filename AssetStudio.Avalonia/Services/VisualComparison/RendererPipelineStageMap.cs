@@ -38,7 +38,32 @@ public sealed record RendererPipelineTraceReport(
     ShaderExecutionMode ExecutionMode = ShaderExecutionMode.OriginalNative,
     int OriginalNativeDrawCount = 0,
     int CompatibleTranslationDrawCount = 0,
-    IReadOnlyList<ShaderVariantIncompatibility>? Incompatibilities = null);
+    IReadOnlyList<ShaderVariantIncompatibility>? Incompatibilities = null,
+    IReadOnlyList<Scene3DRendererFeatureDescriptor>? RendererFeatures = null)
+{
+    public IReadOnlyList<Scene3DRendererFeatureDescriptor> UnavailableCustomFeatures
+    {
+        get
+        {
+            if (RendererFeatures == null || RendererFeatures.Count == 0)
+            {
+                return Array.Empty<Scene3DRendererFeatureDescriptor>();
+            }
+
+            List<Scene3DRendererFeatureDescriptor>? unavailable = null;
+            for (int i = 0; i < RendererFeatures.Count; i++)
+            {
+                var feature = RendererFeatures[i];
+                if (feature != null && feature.SupportKind == Scene3DRendererFeatureSupportKind.UnavailableCustomLogic)
+                {
+                    unavailable ??= new List<Scene3DRendererFeatureDescriptor>();
+                    unavailable.Add(feature);
+                }
+            }
+            return unavailable ?? (IReadOnlyList<Scene3DRendererFeatureDescriptor>)Array.Empty<Scene3DRendererFeatureDescriptor>();
+        }
+    }
+}
 
 public static class RendererPipelineTracer
 {
@@ -67,7 +92,8 @@ public static class RendererPipelineTracer
         ShaderExecutionMode? executionMode = null,
         int originalNativeDrawCount = 0,
         int compatibleTranslationDrawCount = 0,
-        IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities = null)
+        IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities = null,
+        IReadOnlyList<Scene3DRendererFeatureDescriptor>? rendererFeatures = null)
     {
         string resolvedPipeline = ResolvePipelineLabel(renderPipeline, sceneLighting);
         bool isHdrp = resolvedPipeline.Contains("HDRP", StringComparison.OrdinalIgnoreCase);
@@ -77,6 +103,9 @@ public static class RendererPipelineTracer
         bool hasSceneLights = sceneLighting is { UseSceneLights: true };
         bool hasFogSetting = enableFog && (sceneLighting?.Environment?.FogEnabled == true || sceneLighting?.Environment?.HeightFog != null);
         bool hasSkyMaterial = enableSkybox && sceneLighting?.Environment?.SkyboxMaterial.IsValid == true;
+        var effectiveFeatures = MergeRendererFeatures(
+            rendererFeatures ?? sceneLighting?.Environment?.GetRendererFeaturesForCamera(sceneLighting.Camera),
+            sceneLighting?.Environment?.GetUnavailableCustomFeatures());
         string backendDisplay = string.IsNullOrWhiteSpace(deviceName)
             ? backendKind.ToString()
             : $"{backendKind} ({deviceName})";
@@ -107,7 +136,7 @@ public static class RendererPipelineTracer
             BuildShadowsStage(resolvedPipeline, enableShadows, isHdrp, shadowCascades, sceneLighting),
             BuildReflectionsStage(resolvedPipeline, enableSkybox, hasSkyMaterial, hasActiveReflections, hasPlanarReflections, isHdrp),
             BuildPostProcessingStage(resolvedPipeline, hasActivePostProcessing, hasFogSetting, resolvedTonemap, isHdrp),
-            BuildCompositionStage(unifiedMode, hasActiveParticles, hasActiveTerrain, hasActiveWorldSpaceUi, isHdrp, isUrp),
+            BuildCompositionStage(unifiedMode, hasActiveParticles, hasActiveTerrain, hasActiveWorldSpaceUi, isHdrp, isUrp, effectiveFeatures),
             BuildPresentationStage(backendKind, isSoftwareBackend, captureHdrPixels)
         };
 
@@ -121,7 +150,8 @@ public static class RendererPipelineTracer
             ExecutionMode: resolvedExecutionMode,
             OriginalNativeDrawCount: originalNativeDrawCount,
             CompatibleTranslationDrawCount: compatibleTranslationDrawCount,
-            Incompatibilities: incompatibilities);
+            Incompatibilities: incompatibilities,
+            RendererFeatures: effectiveFeatures);
     }
 
     internal static RendererPipelineTraceReport CaptureSceneTrace(
@@ -145,7 +175,8 @@ public static class RendererPipelineTracer
         ShaderExecutionMode? executionMode = null,
         int originalNativeDrawCount = 0,
         int compatibleTranslationDrawCount = 0,
-        IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities = null) =>
+        IReadOnlyList<ShaderVariantIncompatibility>? incompatibilities = null,
+        IReadOnlyList<Scene3DRendererFeatureDescriptor>? rendererFeatures = null) =>
         CaptureSceneTrace(
             backendKind: backendKind,
             deviceName: deviceName,
@@ -171,7 +202,57 @@ public static class RendererPipelineTracer
             executionMode: executionMode,
             originalNativeDrawCount: originalNativeDrawCount,
             compatibleTranslationDrawCount: compatibleTranslationDrawCount,
-            incompatibilities: incompatibilities);
+            incompatibilities: incompatibilities,
+            rendererFeatures: rendererFeatures);
+
+    private static IReadOnlyList<Scene3DRendererFeatureDescriptor> MergeRendererFeatures(
+        IReadOnlyList<Scene3DRendererFeatureDescriptor>? primary,
+        IReadOnlyList<Scene3DRendererFeatureDescriptor>? unavailableExtras)
+    {
+        if ((primary == null || primary.Count == 0) && (unavailableExtras == null || unavailableExtras.Count == 0))
+        {
+            return Array.Empty<Scene3DRendererFeatureDescriptor>();
+        }
+
+        if (unavailableExtras == null || unavailableExtras.Count == 0)
+        {
+            return primary!;
+        }
+
+        var merged = new List<Scene3DRendererFeatureDescriptor>((primary?.Count ?? 0) + unavailableExtras.Count);
+        var seen = new HashSet<(string Name, string ClassName, string AssemblyName, int RenderPassEvent, int OrderIndex)>();
+        if (primary != null)
+        {
+            for (int i = 0; i < primary.Count; i++)
+            {
+                var f = primary[i];
+                if (f != null && seen.Add((f.Name, f.ClassName, f.AssemblyName, f.RenderPassEvent, f.OrderIndex)))
+                {
+                    merged.Add(f);
+                }
+            }
+        }
+        for (int i = 0; i < unavailableExtras.Count; i++)
+        {
+            var f = unavailableExtras[i];
+            if (f != null && seen.Add((f.Name, f.ClassName, f.AssemblyName, f.RenderPassEvent, f.OrderIndex)))
+            {
+                merged.Add(f);
+            }
+        }
+        if (merged.Count > 1)
+        {
+            merged.Sort(static (a, b) =>
+            {
+                int cmp = a.RenderPassEvent.CompareTo(b.RenderPassEvent);
+                if (cmp != 0) return cmp;
+                cmp = a.OrderIndex.CompareTo(b.OrderIndex);
+                if (cmp != 0) return cmp;
+                return StringComparer.Ordinal.Compare(a.Name, b.Name);
+            });
+        }
+        return merged;
+    }
 
     private static string ResolvePipelineLabel(string? explicitPipeline, Scene3DEffectiveLighting? sceneLighting)
     {
@@ -437,7 +518,8 @@ public static class RendererPipelineTracer
         bool hasActiveTerrain,
         bool hasActiveWorldSpaceUi,
         bool isHdrp,
-        bool isUrp)
+        bool isUrp,
+        IReadOnlyList<Scene3DRendererFeatureDescriptor> rendererFeatures)
     {
         var divergences = new List<string>();
         if (!isHdrp && !isUrp)
@@ -452,6 +534,30 @@ public static class RendererPipelineTracer
         {
             divergences.Add("Particle geometry reflects static simulated snapshot state at the requested simulation timestamp.");
         }
+        if (rendererFeatures.Count > 0)
+        {
+            for (int i = 0; i < rendererFeatures.Count; i++)
+            {
+                var feature = rendererFeatures[i];
+                if (feature == null) continue;
+                switch (feature.SupportKind)
+                {
+                    case Scene3DRendererFeatureSupportKind.UnavailableCustomLogic:
+                        divergences.Add($"[UnavailableCustomLogic] {feature.Name} ({feature.ClassName}, assembly={feature.AssemblyName}, event={feature.RenderPassEvent}): {feature.Detail}");
+                        break;
+                    case Scene3DRendererFeatureSupportKind.MissingResource:
+                        divergences.Add($"[MissingResource] {feature.Name} ({feature.ClassName}, event={feature.RenderPassEvent}): {feature.Detail}");
+                        break;
+                    case Scene3DRendererFeatureSupportKind.PartiallySupported:
+                        divergences.Add($"[PartiallySupported] {feature.Name} ({feature.ClassName}, event={feature.RenderPassEvent}): {feature.Detail}");
+                        break;
+                }
+            }
+        }
+
+        string inputsSummary = rendererFeatures.Count > 0
+            ? $"particles={hasActiveParticles}, terrain={hasActiveTerrain}, worldSpaceUi={hasActiveWorldSpaceUi}, rendererFeatures={rendererFeatures.Count}."
+            : $"particles={hasActiveParticles}, terrain={hasActiveTerrain}, worldSpaceUi={hasActiveWorldSpaceUi}.";
 
         return new RendererPipelineStageRecord(
             Stage: RendererPipelineStageKind.Composition,
@@ -459,7 +565,7 @@ public static class RendererPipelineTracer
             ActiveMode: unifiedMode
                 ? "Unified opaque + deferred + skybox + decals + transparent + distortion composition"
                 : "Legacy overlay composition",
-            InputsSummary: $"particles={hasActiveParticles}, terrain={hasActiveTerrain}, worldSpaceUi={hasActiveWorldSpaceUi}.",
+            InputsSummary: inputsSummary,
             OutputsSummary: "Composited HDR frame ready for final post-processing and resolve.",
             KnownDivergences: divergences);
     }
