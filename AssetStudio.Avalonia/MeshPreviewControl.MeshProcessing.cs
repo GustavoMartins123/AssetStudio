@@ -24,7 +24,9 @@ namespace AssetStudio.Avalonia
             Vector2[]? Uvs,
             int[]? SubMeshIndexCounts,
             Vector3 Min,
-            Vector3 Max);
+            Vector3 Max,
+            Vector2[]? Uv1s = null,
+            Vector4[]? Tangents = null);
 
         internal static MeshPreviewGeometrySnapshot BuildPreviewGeometrySnapshot(Mesh mesh)
         {
@@ -48,6 +50,8 @@ namespace AssetStudio.Avalonia
             var normals = ExtractMeshNormals(mesh.m_Normals, mesh.m_VertexCount);
             var colors = ExtractMeshColors(mesh.m_Colors, mesh.m_VertexCount);
             var uvs = BuildPreviewUvData(mesh.m_UV0, mesh.m_VertexCount);
+            var uv1s = BuildPreviewUvData(mesh.m_UV1, mesh.m_VertexCount);
+            var tangents = ExtractMeshTangents(mesh.m_Tangents, mesh.m_VertexCount);
             var subMeshCounts = BuildSubMeshIndexCounts(mesh, indices.Length);
 
             return new MeshPreviewGeometrySnapshot(
@@ -58,7 +62,9 @@ namespace AssetStudio.Avalonia
                 uvs,
                 subMeshCounts,
                 min,
-                max);
+                max,
+                uv1s,
+                tangents);
         }
 
         private static Vector3[] ExtractMeshVertices(float[] vertices, int vertexCount, out Vector3 min, out Vector3 max)
@@ -215,6 +221,23 @@ namespace AssetStudio.Avalonia
                 }
             }
 
+            Vector4[]? tangents = null;
+            if (part.Tangents != null)
+            {
+                tangents = new Vector4[part.Tangents.Length];
+                float detSign = det < 0f ? -1f : 1f;
+                for (var i = 0; i < tangents.Length; i++)
+                {
+                    var t = part.Tangents[i];
+                    var transformed = TransformDirection(matrix, new Vector3(t.X, t.Y, t.Z));
+                    float lenSq = transformed.LengthSquared;
+                    float w = float.IsFinite(t.W) ? t.W * detSign : detSign;
+                    tangents[i] = lenSq > 1e-10f && float.IsFinite(lenSq)
+                        ? new Vector4(Vector3.Normalize(transformed), w)
+                        : new Vector4(t.X, t.Y, t.Z, w);
+                }
+            }
+
             GetRobustMeshPreviewGeometryBounds(vertices, out var min, out var max);
             return new MeshPreviewPartGeometry(
                 vertices,
@@ -225,7 +248,9 @@ namespace AssetStudio.Avalonia
                 part.SubMeshIndexCounts,
                 min,
                 max,
-                part.FromCache);
+                part.FromCache,
+                part.Uv1s,
+                tangents);
         }
 
         private static Vector3 TransformPoint(float[] matrix, Vector3 point)
@@ -283,6 +308,42 @@ namespace AssetStudio.Avalonia
             }
 
             return normals;
+        }
+
+        private static Vector4[]? ExtractMeshTangents(float[]? tangents, int vertexCount)
+        {
+            if (tangents == null || vertexCount <= 0)
+            {
+                return null;
+            }
+
+            int componentCount = tangents.Length == vertexCount * 4 ? 4 : tangents.Length == vertexCount * 3 ? 3 : 0;
+            if (componentCount == 0)
+            {
+                return null;
+            }
+
+            var result = new Vector4[vertexCount];
+            for (int i = 0; i < vertexCount; i++)
+            {
+                int o = i * componentCount;
+                float tx = float.IsFinite(tangents[o]) ? tangents[o] : 0f;
+                float ty = float.IsFinite(tangents[o + 1]) ? tangents[o + 1] : 0f;
+                float tz = float.IsFinite(tangents[o + 2]) ? tangents[o + 2] : 0f;
+                float tw = componentCount == 4 && float.IsFinite(tangents[o + 3]) ? tangents[o + 3] : 1f;
+                float lenSq = tx * tx + ty * ty + tz * tz;
+                if (lenSq > 1e-8f)
+                {
+                    float inv = 1f / MathF.Sqrt(lenSq);
+                    result[i] = new Vector4(tx * inv, ty * inv, tz * inv, tw < 0f ? -1f : 1f);
+                }
+                else
+                {
+                    result[i] = new Vector4(0f, 0f, 0f, 0f);
+                }
+            }
+
+            return result;
         }
 
         private static Vector2[]? BuildPreviewUvData(float[]? uv, int vertexCount)

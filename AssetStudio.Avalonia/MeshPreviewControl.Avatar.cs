@@ -83,6 +83,8 @@ namespace AssetStudio.Avalonia
             public Vector3[] CalculatedNormals { get; init; } = Array.Empty<Vector3>();
             public Vector4[] Colors { get; init; } = Array.Empty<Vector4>();
             public Vector2[]? Uvs { get; init; }
+            public Vector2[]? Uv1s { get; init; }
+            public Vector4[]? Tangents { get; init; }
             public int[]? SubMeshIndexCounts { get; init; }
             public required Vector3[] SkeletonVertices { get; init; }
             public required int BoneLinesCount { get; init; }
@@ -122,6 +124,18 @@ namespace AssetStudio.Avalonia
             var sourceUvs = BuildPreviewUvData(m_Mesh.m_UV0, m_Mesh.m_VertexCount);
             uvs = RemapVector2Data(sourceUvs, referenceMesh.SourceVertexIndices);
             calculatedNormals = BuildCalculatedNormals(initialVertices ?? referenceMesh.Vertices, referenceMesh.Indices);
+        }
+
+        private static void BuildReferenceSurfaceExtraAttributes(
+            Mesh m_Mesh,
+            PreviewMeshGeometry referenceMesh,
+            out Vector2[]? uv1s,
+            out Vector4[]? tangents)
+        {
+            var sourceUv1s = BuildPreviewUvData(m_Mesh.m_UV1, m_Mesh.m_VertexCount);
+            uv1s = RemapVector2Data(sourceUv1s, referenceMesh.SourceVertexIndices);
+            var sourceTangents = ExtractMeshTangents(m_Mesh.m_Tangents, m_Mesh.m_VertexCount);
+            tangents = RemapVector4Data(sourceTangents, referenceMesh.SourceVertexIndices);
         }
 
         internal static PreparedAvatarPreviewGLData? PrepareStaticAvatarGLData(
@@ -171,6 +185,7 @@ namespace AssetStudio.Avalonia
                 out var calculatedNormals,
                 out var colors,
                 out var uvs);
+            BuildReferenceSurfaceExtraAttributes(m_Mesh, referenceMesh, out var uv1s, out var tangents);
 
             int boneLinesCount = 0;
             int jointPointsCount = 0;
@@ -203,6 +218,8 @@ namespace AssetStudio.Avalonia
                 CalculatedNormals = calculatedNormals,
                 Colors = colors,
                 Uvs = uvs,
+                Uv1s = uv1s,
+                Tangents = tangents,
                 SubMeshIndexCounts = referenceMesh.SubMeshIndexCounts ?? subMeshIndexCounts,
                 SkeletonVertices = skeletonVerts,
                 BoneLinesCount = boneLinesCount,
@@ -325,6 +342,7 @@ namespace AssetStudio.Avalonia
                 out var calculatedNormals,
                 out var colors,
                 out var uvs);
+            BuildReferenceSurfaceExtraAttributes(m_Mesh, referenceMesh, out var uv1s, out var tangents);
 
             Vector3[]? initialSkinnedNormals = initialFrameNormals;
             if (initialSkinnedNormals == null && localAnimatedMeshNormals != null && localAnimatedMeshNormals.Length > 0)
@@ -359,6 +377,8 @@ namespace AssetStudio.Avalonia
                 CalculatedNormals = calculatedNormals,
                 Colors = colors,
                 Uvs = uvs,
+                Uv1s = uv1s,
+                Tangents = tangents,
                 SubMeshIndexCounts = effectiveReferenceMesh.SubMeshIndexCounts ?? subMeshIndexCounts,
                 SkeletonVertices = skeletonVerts,
                 BoneLinesCount = boneLines,
@@ -447,13 +467,17 @@ namespace AssetStudio.Avalonia
             out Vector2[]? combinedUvs,
             out int[] combinedSubMeshCounts,
             out Vector3 rawMin,
-            out Vector3 rawMax)
+            out Vector3 rawMax,
+            out Vector2[]? combinedUv1s,
+            out Vector4[]? combinedTangents)
         {
             parts = new List<PreparedAvatarPartRuntime>();
             totalVertexCount = 0;
             combinedIndices = Array.Empty<int>();
             combinedColors = Array.Empty<Vector4>();
             combinedUvs = null;
+            combinedUv1s = null;
+            combinedTangents = null;
             combinedSubMeshCounts = Array.Empty<int>();
             rawMin = new Vector3(float.MaxValue);
             rawMax = new Vector3(float.MinValue);
@@ -466,10 +490,14 @@ namespace AssetStudio.Avalonia
             var seenPartKeys = new HashSet<string>(StringComparer.Ordinal);
             var partIndicesList = new List<int[]>();
             var partUvsList = new List<Vector2[]?>();
+            var partUv1sList = new List<Vector2[]?>();
+            var partTangentsList = new List<Vector4[]?>();
             var partColorsList = new List<Vector4[]>();
             var subMeshCounts = new List<int>();
             var totalIndexCount = 0;
             var anyHasUvs = false;
+            var anyHasUv1s = false;
+            var anyHasTangents = false;
 
             for (var specIdx = 0; specIdx < partSpecs.Count && parts.Count < MaxCompositeAvatarParts; specIdx++)
             {
@@ -533,6 +561,18 @@ namespace AssetStudio.Avalonia
                 {
                     anyHasUvs = true;
                 }
+                var sourceUv1s = BuildPreviewUvData(mesh.m_UV1, mesh.m_VertexCount);
+                var remappedUv1s = RemapVector2Data(sourceUv1s, referenceMesh.SourceVertexIndices);
+                if (remappedUv1s != null)
+                {
+                    anyHasUv1s = true;
+                }
+                var sourceTangents = ExtractMeshTangents(mesh.m_Tangents, mesh.m_VertexCount);
+                var remappedTangents = RemapVector4Data(sourceTangents, referenceMesh.SourceVertexIndices);
+                if (remappedTangents != null)
+                {
+                    anyHasTangents = true;
+                }
 
                 var effectiveSubMeshCounts = referenceMesh.SubMeshIndexCounts is { Length: > 0 }
                     ? referenceMesh.SubMeshIndexCounts
@@ -577,6 +617,8 @@ namespace AssetStudio.Avalonia
                 partIndicesList.Add(referenceMesh.Indices);
                 partColorsList.Add(remappedColors);
                 partUvsList.Add(remappedUvs);
+                partUv1sList.Add(remappedUv1s);
+                partTangentsList.Add(remappedTangents);
                 subMeshCounts.AddRange(effectiveSubMeshCounts);
                 totalVertexCount += runtime.VertexCount;
                 totalIndexCount += runtime.IndexCount;
@@ -592,6 +634,8 @@ namespace AssetStudio.Avalonia
             combinedIndices = new int[totalIndexCount];
             combinedColors = new Vector4[totalVertexCount];
             combinedUvs = anyHasUvs ? new Vector2[totalVertexCount] : null;
+            combinedUv1s = anyHasUv1s ? new Vector2[totalVertexCount] : null;
+            combinedTangents = anyHasTangents ? new Vector4[totalVertexCount] : null;
             for (var p = 0; p < parts.Count; p++)
             {
                 var part = parts[p];
@@ -599,6 +643,14 @@ namespace AssetStudio.Avalonia
                 if (combinedUvs != null && partUvsList[p] != null)
                 {
                     Array.Copy(partUvsList[p]!, 0, combinedUvs, part.VertexOffset, part.VertexCount);
+                }
+                if (combinedUv1s != null && partUv1sList[p] != null)
+                {
+                    Array.Copy(partUv1sList[p]!, 0, combinedUv1s, part.VertexOffset, part.VertexCount);
+                }
+                if (combinedTangents != null && partTangentsList[p] != null)
+                {
+                    Array.Copy(partTangentsList[p]!, 0, combinedTangents, part.VertexOffset, part.VertexCount);
                 }
 
                 var srcIndices = partIndicesList[p];
@@ -1179,7 +1231,9 @@ namespace AssetStudio.Avalonia
                     out var combinedUvs,
                     out var combinedSubMeshCounts,
                     out var rawMin,
-                    out var rawMax))
+                    out var rawMax,
+                    out var combinedUv1s,
+                    out var combinedTangents))
             {
                 return PrepareSkeletonOnlyAvatarGLData(bonePositions, parentIndices, boneNames, boneScale);
             }
@@ -1244,6 +1298,8 @@ namespace AssetStudio.Avalonia
                 CalculatedNormals = calculatedNormals,
                 Colors = combinedColors,
                 Uvs = combinedUvs,
+                Uv1s = combinedUv1s,
+                Tangents = combinedTangents,
                 SubMeshIndexCounts = combinedSubMeshCounts,
                 SkeletonVertices = skeletonVerts,
                 BoneLinesCount = boneLinesCount,
@@ -1282,7 +1338,9 @@ namespace AssetStudio.Avalonia
                 out var combinedUvs,
                 out var combinedSubMeshCounts,
                 out var rawMin,
-                out var rawMax);
+                out var rawMax,
+                out var combinedUv1s,
+                out var combinedTangents);
 
             var frameCount = Math.Min(frames.Length, skeletonWorldMatrices.Length);
             var animMin = new Vector3(float.MaxValue);
@@ -1456,6 +1514,8 @@ namespace AssetStudio.Avalonia
                 CalculatedNormals = calculatedNormals,
                 Colors = hasParts ? combinedColors : Array.Empty<Vector4>(),
                 Uvs = hasParts ? combinedUvs : null,
+                Uv1s = hasParts ? combinedUv1s : null,
+                Tangents = hasParts ? combinedTangents : null,
                 SubMeshIndexCounts = hasParts ? combinedSubMeshCounts : Array.Empty<int>(),
                 SkeletonVertices = skeletonVerts,
                 BoneLinesCount = boneLines,
@@ -1506,6 +1566,8 @@ namespace AssetStudio.Avalonia
                 ? prepared.Colors
                 : ExtractMeshColors(null, vertexData.Length);
             uvData = prepared.Uvs;
+            uv1Data = prepared.Uv1s;
+            tangentData = prepared.Tangents;
             previewSubMeshIndexCounts = prepared.SubMeshIndexCounts;
 
             boneLinesVertexCount = prepared.BoneLinesCount;
@@ -2211,6 +2273,8 @@ namespace AssetStudio.Avalonia
             normal2Data = null;
             colorData = null;
             uvData = null;
+            uv1Data = null;
+            tangentData = null;
             indiceData = null;
             materialTintOverrides = null;
             previewMaterialMode = false;
@@ -2837,6 +2901,8 @@ namespace AssetStudio.Avalonia
                 Vector3[]? rebuiltCalcNormals = null;
                 Vector4[]? rebuiltColors = null;
                 Vector2[]? rebuiltUvs = null;
+                Vector2[]? rebuiltUv1s = null;
+                Vector4[]? rebuiltTangents = null;
                 if (sourceMesh != null)
                 {
                     var initialVerts = rebuiltInitialVertices
@@ -2852,6 +2918,7 @@ namespace AssetStudio.Avalonia
                         out rebuiltCalcNormals,
                         out rebuiltColors,
                         out rebuiltUvs);
+                    BuildReferenceSurfaceExtraAttributes(sourceMesh, referenceMesh, out rebuiltUv1s, out rebuiltTangents);
                 }
 
                 global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -2947,6 +3014,8 @@ namespace AssetStudio.Avalonia
                     normal2Data = activeCalcNormals;
                     colorData = rebuiltColors ?? ExtractMeshColors(null, activeVertices.Length);
                     uvData = rebuiltUvs;
+                    uv1Data = rebuiltUv1s;
+                    tangentData = rebuiltTangents;
                     previewSubMeshIndexCounts = referenceMesh.SubMeshIndexCounts ?? subMeshIndexCounts;
                     animatedMeshVertices = rebuiltAnimatedVertices;
                     animatedMeshNormals = rebuiltAnimatedNormals;
@@ -3010,7 +3079,9 @@ namespace AssetStudio.Avalonia
                         out var combinedUvs,
                         out var combinedSubMeshCounts,
                         out var ignoredMin,
-                        out var ignoredMax))
+                        out var ignoredMax,
+                        out var combinedUv1s,
+                        out var combinedTangents))
                 {
                     return;
                 }
@@ -3161,6 +3232,8 @@ namespace AssetStudio.Avalonia
                     normal2Data = activeCalcNormals;
                     colorData = combinedColors;
                     uvData = combinedUvs;
+                    uv1Data = combinedUv1s;
+                    tangentData = combinedTangents;
                     previewSubMeshIndexCounts = combinedSubMeshCounts;
                     animatedMeshVertices = rebuiltAnimatedVertices;
                     animatedMeshNormals = rebuiltAnimatedNormals;

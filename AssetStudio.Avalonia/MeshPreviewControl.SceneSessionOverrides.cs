@@ -164,6 +164,8 @@ namespace AssetStudio.Avalonia
             public SessionTextureRequest Request { get; set; }
             public int GlTexId;
             public MaterialLiveTexturePayload? Uploaded;
+            public MaterialSamplerSettings? UploadedSampler;
+            public bool UploadedHasMipmaps;
         }
 
         private readonly record struct SessionTextureFrameEntry(int TextureIndex, int GlTexId, bool HasAlpha);
@@ -354,7 +356,12 @@ namespace AssetStudio.Avalonia
                 }
 
                 slot.Request = kvp.Value;
-                anyBound |= SyncSingleLiveOverrideTexture(kvp.Value.Payload, ref slot.Uploaded, ref slot.GlTexId);
+                anyBound |= SyncSingleLiveOverrideTexture(
+                    kvp.Value.Payload,
+                    ref slot.Uploaded,
+                    ref slot.UploadedSampler,
+                    ref slot.UploadedHasMipmaps,
+                    ref slot.GlTexId);
                 if (slot.GlTexId == 0)
                 {
                     continue;
@@ -432,6 +439,8 @@ namespace AssetStudio.Avalonia
             {
                 DeleteTextureIfCreated(ref slot.GlTexId);
                 slot.Uploaded = null;
+                slot.UploadedSampler = null;
+                slot.UploadedHasMipmaps = false;
             }
 
             sessionTextureSlots.Clear();
@@ -614,23 +623,43 @@ namespace AssetStudio.Avalonia
                 }
 
                 var ov = kvp.Value;
+                var reconOv = ov.Surface.Reconstructed;
+                var baseSampler = reconOv?.GetTextureBinding("BaseColor")?.Sampler;
+                var normalSampler = reconOv?.GetTextureBinding("Normal")?.Sampler;
+                var maskSampler = reconOv?.GetTextureBinding("MetallicRoughness")?.Sampler
+                    ?? reconOv?.GetTextureBinding("MaskMap")?.Sampler
+                    ?? reconOv?.GetTextureBinding("Occlusion")?.Sampler
+                    ?? reconOv?.GetTextureBinding("Specular")?.Sampler;
+                var emissionSampler = reconOv?.GetTextureBinding("Emission")?.Sampler;
                 anyBound |= SyncSingleLiveOverrideTexture(
                     ov.BaseColorTextureMode == LiveTextureOverrideMode.Replace ? ov.BaseColorTexture : null,
                     ref slot.UploadedBase,
-                    ref slot.BaseTexId);
+                    ref slot.UploadedBaseSampler,
+                    ref slot.UploadedBaseHasMipmaps,
+                    ref slot.BaseTexId,
+                    baseSampler);
                 slot.BaseHasAlpha = slot.BaseTexId != 0 && slot.UploadedBase is { HasAlpha: true };
                 anyBound |= SyncSingleLiveOverrideTexture(
                     ov.NormalTextureMode == LiveTextureOverrideMode.Replace ? ov.NormalTexture : null,
                     ref slot.UploadedNormal,
-                    ref slot.NormalTexId);
+                    ref slot.UploadedNormalSampler,
+                    ref slot.UploadedNormalHasMipmaps,
+                    ref slot.NormalTexId,
+                    normalSampler);
                 anyBound |= SyncSingleLiveOverrideTexture(
                     ov.MaskTextureMode == LiveTextureOverrideMode.Replace ? ov.MaskTexture : null,
                     ref slot.UploadedMask,
-                    ref slot.MaskTexId);
+                    ref slot.UploadedMaskSampler,
+                    ref slot.UploadedMaskHasMipmaps,
+                    ref slot.MaskTexId,
+                    maskSampler);
                 anyBound |= SyncSingleLiveOverrideTexture(
                     ov.EmissionTextureMode == LiveTextureOverrideMode.Replace ? ov.EmissionTexture : null,
                     ref slot.UploadedEmission,
-                    ref slot.EmissionTexId);
+                    ref slot.UploadedEmissionSampler,
+                    ref slot.UploadedEmissionHasMipmaps,
+                    ref slot.EmissionTexId,
+                    emissionSampler);
             }
 
             sessionMaterialSlotsFrame = sessionMaterialSlots.ToArray();
@@ -665,6 +694,14 @@ namespace AssetStudio.Avalonia
             slot.UploadedNormal = null;
             slot.UploadedMask = null;
             slot.UploadedEmission = null;
+            slot.UploadedBaseSampler = null;
+            slot.UploadedNormalSampler = null;
+            slot.UploadedMaskSampler = null;
+            slot.UploadedEmissionSampler = null;
+            slot.UploadedBaseHasMipmaps = false;
+            slot.UploadedNormalHasMipmaps = false;
+            slot.UploadedMaskHasMipmaps = false;
+            slot.UploadedEmissionHasMipmaps = false;
             slot.BaseHasAlpha = false;
         }
 

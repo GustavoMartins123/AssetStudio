@@ -91,15 +91,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             // Bind per-material textures only when material key changes.
             if (bindState.LastFallbackMaterialKey != draw.MaterialKey)
             {
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackBaseMapSlot,
-                    material.BaseMap.Image.IsValid ? material.BaseMap.Image : _fallbackWhiteTex.Image);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackNormalMapSlot,
-                    material.NormalMap.Image.IsValid ? material.NormalMap.Image : _fallbackNormalTex.Image);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackMaskMapSlot,
-                    material.MaskMap.Image.IsValid ? material.MaskMap.Image : _fallbackWhiteTex.Image);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionMapSlot,
-                    material.EmissionMap.Image.IsValid ? material.EmissionMap.Image : _fallbackWhiteTex.Image);
-                if (material.HdrpLit is { } lit) BindHdrpLitMaterial(frameCtx, lit);
+                BindFallbackMaterialTexturesAndExtendedState(material, matSampler, frameCtx, ref bindState);
                 bindState.LastFallbackMaterialKey = draw.MaterialKey;
             }
 
@@ -223,15 +215,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (bindState.LastFallbackMaterialKey != first.MaterialKey)
             {
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackBaseMapSlot,
-                    material.BaseMap.Image.IsValid ? material.BaseMap.Image : _fallbackWhiteTex.Image);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackNormalMapSlot,
-                    material.NormalMap.Image.IsValid ? material.NormalMap.Image : _fallbackNormalTex.Image);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackMaskMapSlot,
-                    material.MaskMap.Image.IsValid ? material.MaskMap.Image : _fallbackWhiteTex.Image);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionMapSlot,
-                    material.EmissionMap.Image.IsValid ? material.EmissionMap.Image : _fallbackWhiteTex.Image);
-                if (material.HdrpLit is { } lit) BindHdrpLitMaterial(frameCtx, lit);
+                BindFallbackMaterialTexturesAndExtendedState(material, matSampler, frameCtx, ref bindState);
                 bindState.LastFallbackMaterialKey = first.MaterialKey;
             }
 
@@ -453,15 +437,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (bindState.LastFallbackMaterialKey != materialKey)
             {
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackBaseMapSlot,
-                    material.BaseMap.Image.IsValid ? material.BaseMap.Image : _fallbackWhiteTex.Image);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackNormalMapSlot,
-                    material.NormalMap.Image.IsValid ? material.NormalMap.Image : _fallbackNormalTex.Image);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackMaskMapSlot,
-                    material.MaskMap.Image.IsValid ? material.MaskMap.Image : _fallbackWhiteTex.Image);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionMapSlot,
-                    material.EmissionMap.Image.IsValid ? material.EmissionMap.Image : _fallbackWhiteTex.Image);
-                if (material.HdrpLit is { } lit) BindHdrpLitMaterial(frameCtx, lit);
+                BindFallbackMaterialTexturesAndExtendedState(material, matSampler, frameCtx, ref bindState);
                 bindState.LastFallbackMaterialKey = materialKey;
             }
 
@@ -483,6 +459,52 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMaskSlot,
                     lm is { ShadowMask.Image.IsValid: true } ? lm.ShadowMask.Image : _fallbackWhiteTex.Image);
                 bindState.LastLightmapIndex = effectiveLmIdx;
+            }
+        }
+
+        private void BindFallbackMaterialTexturesAndExtendedState(
+            FallbackSceneMaterial material,
+            GpuSamplerHandle baseSampler,
+            SceneFrameContext frameCtx,
+            ref PassBindState bindState)
+        {
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackBaseMapSlot,
+                material.BaseMap.Image.IsValid ? material.BaseMap.Image : _fallbackWhiteTex.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackNormalMapSlot,
+                material.NormalMap.Image.IsValid ? material.NormalMap.Image : _fallbackNormalTex.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackMaskMapSlot,
+                material.MaskMap.Image.IsValid ? material.MaskMap.Image : _fallbackWhiteTex.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionMapSlot,
+                material.EmissionMap.Image.IsValid ? material.EmissionMap.Image : _fallbackWhiteTex.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackDetailAlbedoMapSlot,
+                material.DetailAlbedoMap.Image.IsValid ? material.DetailAlbedoMap.Image : _fallbackWhiteTex.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackDetailNormalMapSlot,
+                material.DetailNormalMap.Image.IsValid ? material.DetailNormalMap.Image : _fallbackNormalTex.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackHeightMapSlot,
+                material.HeightMap.Image.IsValid ? material.HeightMap.Image : _fallbackWhiteTex.Image);
+
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackNormalSamplerSlot,
+                material.NormalSampler.IsValid ? material.NormalSampler : baseSampler);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackMaskSamplerSlot,
+                material.MaskSampler.IsValid ? material.MaskSampler : baseSampler);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionSamplerSlot,
+                material.EmissionSampler.IsValid ? material.EmissionSampler : baseSampler);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackDetailAlbedoSamplerSlot,
+                material.DetailAlbedoSampler.IsValid ? material.DetailAlbedoSampler : baseSampler);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackDetailNormalSamplerSlot,
+                material.DetailNormalSampler.IsValid ? material.DetailNormalSampler : baseSampler);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackHeightSamplerSlot,
+                material.HeightSampler.IsValid ? material.HeightSampler : baseSampler);
+
+            var extCb = material.ExtendedCbBuffer.IsValid ? material.ExtendedCbBuffer : _fallbackDefaultExtendedCb;
+            if (extCb.IsValid)
+            {
+                SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, FallbackExtendedCb.Slot, extCb);
+            }
+
+            if (material.HdrpLit is { } lit)
+            {
+                BindHdrpLitMaterial(frameCtx, lit);
             }
         }
     }

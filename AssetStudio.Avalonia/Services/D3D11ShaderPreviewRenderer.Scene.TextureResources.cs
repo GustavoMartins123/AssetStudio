@@ -279,7 +279,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             BaseMap = 0,
             NormalMap = 1,
             MaskMap = 2,
-            EmissionMap = 3
+            EmissionMap = 3,
+            DetailAlbedoMap = 4,
+            DetailNormalMap = 5,
+            HeightMap = 6
         }
 
         private sealed class EvictedFallbackBinding(int slot, FallbackTextureSlotKind kind, FallbackSceneMaterial targetMaterial)
@@ -479,6 +482,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             AddTextureId(ids, fb.NormalMap.Image);
             AddTextureId(ids, fb.MaskMap.Image);
             AddTextureId(ids, fb.EmissionMap.Image);
+            AddTextureId(ids, fb.DetailAlbedoMap.Image);
+            AddTextureId(ids, fb.DetailNormalMap.Image);
+            AddTextureId(ids, fb.HeightMap.Image);
             if (fb.HdrpLit is { } hdrpLit)
             {
                 for (int t = 0; t < hdrpLit.Textures.Length; t++)
@@ -494,6 +500,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             RecordTextureMinDistance(map, fb.NormalMap.Image, distSq);
             RecordTextureMinDistance(map, fb.MaskMap.Image, distSq);
             RecordTextureMinDistance(map, fb.EmissionMap.Image, distSq);
+            RecordTextureMinDistance(map, fb.DetailAlbedoMap.Image, distSq);
+            RecordTextureMinDistance(map, fb.DetailNormalMap.Image, distSq);
+            RecordTextureMinDistance(map, fb.HeightMap.Image, distSq);
             if (fb.HdrpLit is { } hdrpLit)
             {
                 for (int t = 0; t < hdrpLit.Textures.Length; t++)
@@ -1418,6 +1427,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 for (int i = 0; i < removedFallbackKeys.Count; i++)
                 {
                     _fallbackSceneTextures.Remove(removedFallbackKeys[i]);
+                    _fallbackSceneTextureFormats.Remove(removedFallbackKeys[i]);
                 }
             }
 
@@ -1432,6 +1442,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool hitNormal = fb.NormalMap.Image == evictedHandle;
                 bool hitMask = fb.MaskMap.Image == evictedHandle;
                 bool hitEmission = fb.EmissionMap.Image == evictedHandle;
+                bool hitDetailAlbedo = fb.DetailAlbedoMap.Image == evictedHandle;
+                bool hitDetailNormal = fb.DetailNormalMap.Image == evictedHandle;
+                bool hitHeight = fb.HeightMap.Image == evictedHandle;
                 bool hitHdrp = false;
                 if (fb.HdrpLit is { } hdrpLit)
                 {
@@ -1449,12 +1462,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                if (!hitBase && !hitNormal && !hitMask && !hitEmission && !hitHdrp)
+                if (!hitBase && !hitNormal && !hitMask && !hitEmission && !hitDetailAlbedo && !hitDetailNormal && !hitHeight && !hitHdrp)
                 {
                     continue;
                 }
 
-                if (hitBase || hitNormal || hitMask || hitEmission)
+                if (hitBase || hitNormal || hitMask || hitEmission || hitDetailAlbedo || hitDetailNormal || hitHeight)
                 {
                     var replacement = new FallbackSceneMaterial(
                         fb.Data,
@@ -1462,7 +1475,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         hitNormal ? default : fb.NormalMap,
                         hitMask ? default : fb.MaskMap,
                         hitEmission ? default : fb.EmissionMap,
+                        hitDetailAlbedo ? default : fb.DetailAlbedoMap,
+                        hitDetailNormal ? default : fb.DetailNormalMap,
+                        hitHeight ? default : fb.HeightMap,
                         fb.MaterialSampler,
+                        fb.NormalSampler,
+                        fb.MaskSampler,
+                        fb.EmissionSampler,
+                        fb.DetailAlbedoSampler,
+                        fb.DetailNormalSampler,
+                        fb.HeightSampler,
+                        fb.ExtendedCbBuffer,
+                        fb.OwnsExtendedCbBuffer,
                         fb.StaticFlags,
                         fb.DoubleSided,
                         fb.Transparent,
@@ -1486,6 +1510,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             RecordEvictedFallbackBinding((fb.Data.MaskMapTextureIndex, false), s, FallbackTextureSlotKind.MaskMap, replacement);
                         if (hitEmission && fb.Data.EmissionMapTextureIndex >= 0)
                             RecordEvictedFallbackBinding((fb.Data.EmissionMapTextureIndex, true), s, FallbackTextureSlotKind.EmissionMap, replacement);
+                        if (hitDetailAlbedo && fb.Data.DetailAlbedoMapTextureIndex >= 0)
+                            RecordEvictedFallbackBinding((fb.Data.DetailAlbedoMapTextureIndex, true), s, FallbackTextureSlotKind.DetailAlbedoMap, replacement);
+                        if (hitDetailNormal && fb.Data.DetailNormalMapTextureIndex >= 0)
+                            RecordEvictedFallbackBinding((fb.Data.DetailNormalMapTextureIndex, false), s, FallbackTextureSlotKind.DetailNormalMap, replacement);
+                        if (hitHeight && fb.Data.HeightMapTextureIndex >= 0)
+                            RecordEvictedFallbackBinding((fb.Data.HeightMapTextureIndex, false), s, FallbackTextureSlotKind.HeightMap, replacement);
                     }
                 }
             }
@@ -1710,6 +1740,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 for (int i = 0; i < fallbackKeysToUpdate.Count; i++)
                 {
                     _fallbackSceneTextures[fallbackKeysToUpdate[i]] = newGpu;
+                    _fallbackSceneTextureFormats[fallbackKeysToUpdate[i]] = newKey.Format;
                 }
             }
 
@@ -1724,6 +1755,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool hitNormal = fb.NormalMap.Image == oldHandle;
                 bool hitMask = fb.MaskMap.Image == oldHandle;
                 bool hitEmission = fb.EmissionMap.Image == oldHandle;
+                bool hitDetailAlbedo = fb.DetailAlbedoMap.Image == oldHandle;
+                bool hitDetailNormal = fb.DetailNormalMap.Image == oldHandle;
+                bool hitHeight = fb.HeightMap.Image == oldHandle;
                 if (fb.HdrpLit is { } hdrpLit)
                 {
                     for (int t = 0; t < hdrpLit.Textures.Length; t++)
@@ -1735,7 +1769,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                if (hitBase || hitNormal || hitMask || hitEmission)
+                if (hitBase || hitNormal || hitMask || hitEmission || hitDetailAlbedo || hitDetailNormal || hitHeight)
                 {
                     var replacement = new FallbackSceneMaterial(
                         fb.Data,
@@ -1743,7 +1777,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         hitNormal ? newGpu : fb.NormalMap,
                         hitMask ? newGpu : fb.MaskMap,
                         hitEmission ? newGpu : fb.EmissionMap,
+                        hitDetailAlbedo ? newGpu : fb.DetailAlbedoMap,
+                        hitDetailNormal ? newGpu : fb.DetailNormalMap,
+                        hitHeight ? newGpu : fb.HeightMap,
                         fb.MaterialSampler,
+                        fb.NormalSampler,
+                        fb.MaskSampler,
+                        fb.EmissionSampler,
+                        fb.DetailAlbedoSampler,
+                        fb.DetailNormalSampler,
+                        fb.HeightSampler,
+                        fb.ExtendedCbBuffer,
+                        fb.OwnsExtendedCbBuffer,
                         fb.StaticFlags,
                         fb.DoubleSided,
                         fb.Transparent,
@@ -1989,7 +2034,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             binding.Kind == FallbackTextureSlotKind.NormalMap ? restoredGpu : current.NormalMap,
                             binding.Kind == FallbackTextureSlotKind.MaskMap ? restoredGpu : current.MaskMap,
                             binding.Kind == FallbackTextureSlotKind.EmissionMap ? restoredGpu : current.EmissionMap,
+                            binding.Kind == FallbackTextureSlotKind.DetailAlbedoMap ? restoredGpu : current.DetailAlbedoMap,
+                            binding.Kind == FallbackTextureSlotKind.DetailNormalMap ? restoredGpu : current.DetailNormalMap,
+                            binding.Kind == FallbackTextureSlotKind.HeightMap ? restoredGpu : current.HeightMap,
                             current.MaterialSampler,
+                            current.NormalSampler,
+                            current.MaskSampler,
+                            current.EmissionSampler,
+                            current.DetailAlbedoSampler,
+                            current.DetailNormalSampler,
+                            current.HeightSampler,
+                            current.ExtendedCbBuffer,
+                            current.OwnsExtendedCbBuffer,
                             current.StaticFlags,
                             current.DoubleSided,
                             current.Transparent,

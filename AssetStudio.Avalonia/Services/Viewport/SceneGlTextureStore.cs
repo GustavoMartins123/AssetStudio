@@ -5,10 +5,28 @@ using OpenTK.Graphics.OpenGL;
 
 namespace AssetStudio.Avalonia.Services.Viewport;
 
+internal readonly record struct GlSamplerCapabilities(
+    bool IsGles,
+    bool SupportsAnisotropy,
+    float MaxAnisotropy,
+    bool SupportsMirrorClampToEdge)
+{
+    public static GlSamplerCapabilities Default { get; } = new(
+        IsGles: false,
+        SupportsAnisotropy: false,
+        MaxAnisotropy: 1f,
+        SupportsMirrorClampToEdge: false);
+}
+
 /// <summary>Exclusive owner of base GL texture names. Edited texture views borrow
 /// these names and invalidate their cached index tables only when residency changes.</summary>
 internal sealed class SceneGlTextureStore
 {
+    private const TextureParameterName GlTextureMaxAnisotropy = (TextureParameterName)0x84FE;
+    private const GetPName GlMaxTextureMaxAnisotropy = (GetPName)0x84FF;
+    private const TextureParameterName GlTextureLodBias = (TextureParameterName)0x8501;
+    private const TextureWrapMode GlMirrorClampToEdge = (TextureWrapMode)0x8743;
+
     private struct TextureSlotMetadata
     {
         public int Width;
@@ -16,15 +34,440 @@ internal sealed class SceneGlTextureStore
         public int MipLevels;
         public PixelInternalFormat Format;
         public long ByteSize;
+        public MaterialSamplerSettings AppliedSampler;
+        public bool IsAlreadyLinear;
     }
 
+    private readonly record struct SamplerObjectKey(
+        int WrapU,
+        int WrapV,
+        int FilterMode,
+        int AnisoLevel,
+        int MipBiasBits,
+        bool HasMipmaps,
+        bool IsGles,
+        bool SupportsAnisotropy,
+        bool SupportsMirrorClampToEdge);
+
     private TextureSlotMetadata[]? _metadata;
+    private readonly Dictionary<SamplerObjectKey, int> _samplerObjects = new();
+    private bool _samplerObjectsUnavailable;
     private long _totalTextureBytes;
+    private GlSamplerCapabilities _samplerCaps;
+    private bool _samplerCapsInitialized;
 
     internal int[]? Ids { get; private set; }
     internal bool[]? Alpha { get; private set; }
     internal int Revision { get; private set; }
     internal long TotalTextureBytes => _totalTextureBytes;
+
+    internal void ConfigureCapabilities(bool isGles)
+    {
+        _samplerCaps = QuerySamplerCapabilities(isGles);
+        _samplerCapsInitialized = true;
+    }
+
+    internal GlSamplerCapabilities SamplerCapabilities => GetSamplerCapabilities();
+
+    private GlSamplerCapabilities GetSamplerCapabilities()
+    {
+        if (!_samplerCapsInitialized)
+        {
+            _samplerCaps = QuerySamplerCapabilities(isGles: false);
+            _samplerCapsInitialized = true;
+        }
+        return _samplerCaps;
+    }
+
+    internal static GlSamplerCapabilities QuerySamplerCapabilities(bool isGles)
+    {
+        bool supportsAniso = false;
+        float maxAniso = 1f;
+        bool supportsMirrorClamp = false;
+
+        try
+        {
+            int major = 0;
+            int minor = 0;
+            try
+            {
+                major = GL.GetInteger(GetPName.MajorVersion);
+                minor = GL.GetInteger(GetPName.MinorVersion);
+            }
+            catch
+            {
+            }
+
+            if (!isGles && (major > 4 || (major == 4 && minor >= 4)))
+            {
+                supportsMirrorClamp = true;
+            }
+            if (!isGles && (major > 4 || (major == 4 && minor >= 6)))
+            {
+                supportsAniso = true;
+            }
+
+            if (!supportsAniso || !supportsMirrorClamp)
+            {
+                int extCount = 0;
+                try { extCount = GL.GetInteger(GetPName.NumExtensions); } catch { }
+                if (extCount > 0)
+                {
+                    for (int i = 0; i < extCount; i++)
+                    {
+                        string? ext = GL.GetString(StringNameIndexed.Extensions, i);
+                        if (string.IsNullOrEmpty(ext)) continue;
+                        if (string.Equals(ext, "GL_EXT_texture_filter_anisotropic", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(ext, "GL_ARB_texture_filter_anisotropic", StringComparison.OrdinalIgnoreCase))
+                        {
+                            supportsAniso = true;
+                        }
+                        else if (string.Equals(ext, "GL_ARB_texture_mirror_clamp_to_edge", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(ext, "GL_EXT_texture_mirror_clamp_to_edge", StringComparison.OrdinalIgnoreCase))
+                        {
+                            supportsMirrorClamp = true;
+                        }
+                    }
+                }
+                else
+                {
+                    string? extensions = null;
+                    try { extensions = GL.GetString(StringName.Extensions); } catch { }
+                    if (!string.IsNullOrEmpty(extensions))
+                    {
+                        if (extensions.Contains("GL_EXT_texture_filter_anisotropic", StringComparison.OrdinalIgnoreCase)
+                            || extensions.Contains("GL_ARB_texture_filter_anisotropic", StringComparison.OrdinalIgnoreCase))
+                        {
+                            supportsAniso = true;
+                        }
+                        if (extensions.Contains("GL_ARB_texture_mirror_clamp_to_edge", StringComparison.OrdinalIgnoreCase)
+                            || extensions.Contains("GL_EXT_texture_mirror_clamp_to_edge", StringComparison.OrdinalIgnoreCase))
+                        {
+                            supportsMirrorClamp = true;
+                        }
+                    }
+                }
+            }
+
+            if (supportsAniso)
+            {
+                GL.GetFloat(GlMaxTextureMaxAnisotropy, out float queriedMax);
+                if (float.IsFinite(queriedMax) && queriedMax >= 1f)
+                {
+                    maxAniso = queriedMax;
+                }
+                else
+                {
+                    supportsAniso = false;
+                }
+            }
+        }
+        catch
+        {
+            supportsAniso = false;
+            maxAniso = 1f;
+            supportsMirrorClamp = false;
+        }
+
+        DrainGlErrors();
+        return new GlSamplerCapabilities(isGles, supportsAniso, maxAniso, supportsMirrorClamp);
+    }
+
+    internal static bool ShouldGenerateMipmaps(MaterialSamplerSettings? sampler)
+        => sampler == null || !sampler.HasExplicitSettings || sampler.FilterMode != 0;
+
+    internal static MaterialSamplerSettings NormalizeEffectiveSampler(MaterialSamplerSettings? sampler)
+        => sampler != null && sampler.HasExplicitSettings
+            ? sampler
+            : new MaterialSamplerSettings(
+                WrapU: 0,
+                WrapV: 0,
+                WrapW: 0,
+                FilterMode: 2,
+                AnisoLevel: 1,
+                MipBias: 0f,
+                HasExplicitSettings: false);
+
+    internal static bool AreSamplersEqual(MaterialSamplerSettings? a, MaterialSamplerSettings? b)
+    {
+        var na = NormalizeEffectiveSampler(a);
+        var nb = NormalizeEffectiveSampler(b);
+        return na.WrapU == nb.WrapU
+            && na.WrapV == nb.WrapV
+            && na.WrapW == nb.WrapW
+            && na.FilterMode == nb.FilterMode
+            && na.AnisoLevel == nb.AnisoLevel
+            && BitConverter.SingleToInt32Bits(na.MipBias) == BitConverter.SingleToInt32Bits(nb.MipBias)
+            && na.HasExplicitSettings == nb.HasExplicitSettings;
+    }
+
+    internal static void ApplySamplerSettings(
+        MaterialSamplerSettings? sampler,
+        GlSamplerCapabilities caps,
+        bool hasMipmaps)
+    {
+        var effective = NormalizeEffectiveSampler(sampler);
+        static TextureWrapMode MapWrap(int wrapMode, bool allowMirrorClamp) => wrapMode switch
+        {
+            1 => TextureWrapMode.ClampToEdge,
+            2 => TextureWrapMode.MirroredRepeat,
+            3 => allowMirrorClamp ? GlMirrorClampToEdge : TextureWrapMode.ClampToEdge,
+            _ => TextureWrapMode.Repeat
+        };
+
+        TextureWrapMode wrapS = MapWrap(effective.WrapU, caps.SupportsMirrorClampToEdge);
+        TextureWrapMode wrapT = MapWrap(effective.WrapV, caps.SupportsMirrorClampToEdge);
+
+        bool useAniso = caps.SupportsAnisotropy && effective.FilterMode > 0 && effective.AnisoLevel > 1;
+        TextureMagFilter magFilter;
+        TextureMinFilter minFilter;
+        if (effective.FilterMode == 0)
+        {
+            magFilter = TextureMagFilter.Nearest;
+            minFilter = hasMipmaps ? TextureMinFilter.NearestMipmapNearest : TextureMinFilter.Nearest;
+        }
+        else if (useAniso || effective.FilterMode >= 2)
+        {
+            magFilter = TextureMagFilter.Linear;
+            minFilter = hasMipmaps ? TextureMinFilter.LinearMipmapLinear : TextureMinFilter.Linear;
+        }
+        else
+        {
+            magFilter = TextureMagFilter.Linear;
+            minFilter = hasMipmaps ? TextureMinFilter.LinearMipmapNearest : TextureMinFilter.Linear;
+        }
+
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)minFilter);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)magFilter);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)wrapS);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)wrapT);
+
+        if (!caps.IsGles && float.IsFinite(effective.MipBias))
+        {
+            GL.TexParameter(TextureTarget.Texture2D, GlTextureLodBias, effective.MipBias);
+        }
+
+        if (caps.SupportsAnisotropy)
+        {
+            float targetAniso = useAniso ? Math.Clamp(effective.AnisoLevel, 1f, caps.MaxAnisotropy) : 1f;
+            GL.TexParameter(TextureTarget.Texture2D, GlTextureMaxAnisotropy, targetAniso);
+        }
+    }
+
+    internal bool IsSlotAlreadyLinear(int textureIndex)
+    {
+        var metadata = _metadata;
+        return metadata != null
+            && (uint)textureIndex < (uint)metadata.Length
+            && metadata[textureIndex].IsAlreadyLinear;
+    }
+
+    internal void ResetSamplerObjectsForContextLoss()
+    {
+        _samplerObjects.Clear();
+        _samplerObjectsUnavailable = false;
+    }
+
+    internal bool TryBindSlotSamplerObject(
+        int textureUnit,
+        int textureIndex,
+        MaterialSamplerSettings? sampler,
+        out int boundSamplerId,
+        out bool unboundTexture)
+    {
+        boundSamplerId = 0;
+        unboundTexture = false;
+
+        var ids = Ids;
+        var metadata = _metadata;
+        if (ids == null || metadata == null || (uint)textureIndex >= (uint)ids.Length)
+        {
+            return false;
+        }
+
+        int texId = ids[textureIndex];
+        if (texId == 0)
+        {
+            return false;
+        }
+
+        var effective = NormalizeEffectiveSampler(sampler);
+        ref var meta = ref metadata[textureIndex];
+        bool needsMipmaps = ShouldGenerateMipmaps(effective) && meta.MipLevels <= 1 && meta.Width > 0 && meta.Height > 0;
+        if (needsMipmaps)
+        {
+            GL.ActiveTexture(TextureUnit.Texture0 + textureUnit);
+            GL.BindTexture(TextureTarget.Texture2D, texId);
+            GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+            int fullMips = PreviewTextureFormatInfo.ComputeFullMipCount(meta.Width, meta.Height);
+            long bpp = meta.Format switch
+            {
+                PixelInternalFormat.Rgba32f => 16L,
+                PixelInternalFormat.Rgba16f => 8L,
+                _ => 4L
+            };
+            long newBytes = EstimateMipChainBytes(meta.Width, meta.Height, fullMips, bpp);
+            _totalTextureBytes = Math.Max(0L, SaturatingAdd(_totalTextureBytes - meta.ByteSize, newBytes));
+            meta.MipLevels = fullMips;
+            meta.ByteSize = newBytes;
+            GL.BindTexture(TextureTarget.Texture2D, 0);
+            unboundTexture = true;
+        }
+
+        if (_samplerObjectsUnavailable)
+        {
+            return false;
+        }
+
+        var caps = GetSamplerCapabilities();
+        bool hasMipmaps = meta.MipLevels > 1;
+        var key = new SamplerObjectKey(
+            effective.WrapU,
+            effective.WrapV,
+            effective.FilterMode,
+            effective.AnisoLevel,
+            BitConverter.SingleToInt32Bits(float.IsFinite(effective.MipBias) ? effective.MipBias : 0f),
+            hasMipmaps,
+            caps.IsGles,
+            caps.SupportsAnisotropy,
+            caps.SupportsMirrorClampToEdge);
+
+        if (!_samplerObjects.TryGetValue(key, out int samplerObj))
+        {
+            try
+            {
+                samplerObj = CreateSamplerObject(effective, caps, hasMipmaps);
+                if (samplerObj == 0)
+                {
+                    _samplerObjectsUnavailable = true;
+                    return false;
+                }
+                _samplerObjects[key] = samplerObj;
+            }
+            catch
+            {
+                _samplerObjectsUnavailable = true;
+                return false;
+            }
+        }
+
+        GL.BindSampler(textureUnit, samplerObj);
+        boundSamplerId = samplerObj;
+        return true;
+    }
+
+    private static int CreateSamplerObject(
+        MaterialSamplerSettings effective,
+        GlSamplerCapabilities caps,
+        bool hasMipmaps)
+    {
+        static TextureWrapMode MapWrap(int wrapMode, bool allowMirrorClamp) => wrapMode switch
+        {
+            1 => TextureWrapMode.ClampToEdge,
+            2 => TextureWrapMode.MirroredRepeat,
+            3 => allowMirrorClamp ? GlMirrorClampToEdge : TextureWrapMode.ClampToEdge,
+            _ => TextureWrapMode.Repeat
+        };
+
+        int samplerObj = GL.GenSampler();
+        if (samplerObj == 0)
+        {
+            return 0;
+        }
+
+        try
+        {
+            TextureWrapMode wrapS = MapWrap(effective.WrapU, caps.SupportsMirrorClampToEdge);
+            TextureWrapMode wrapT = MapWrap(effective.WrapV, caps.SupportsMirrorClampToEdge);
+            bool useAniso = caps.SupportsAnisotropy && effective.FilterMode > 0 && effective.AnisoLevel > 1;
+            TextureMagFilter magFilter;
+            TextureMinFilter minFilter;
+            if (effective.FilterMode == 0)
+            {
+                magFilter = TextureMagFilter.Nearest;
+                minFilter = hasMipmaps ? TextureMinFilter.NearestMipmapNearest : TextureMinFilter.Nearest;
+            }
+            else if (useAniso || effective.FilterMode >= 2)
+            {
+                magFilter = TextureMagFilter.Linear;
+                minFilter = hasMipmaps ? TextureMinFilter.LinearMipmapLinear : TextureMinFilter.Linear;
+            }
+            else
+            {
+                magFilter = TextureMagFilter.Linear;
+                minFilter = hasMipmaps ? TextureMinFilter.LinearMipmapNearest : TextureMinFilter.Linear;
+            }
+
+            GL.SamplerParameter(samplerObj, SamplerParameterName.TextureMinFilter, (int)minFilter);
+            GL.SamplerParameter(samplerObj, SamplerParameterName.TextureMagFilter, (int)magFilter);
+            GL.SamplerParameter(samplerObj, SamplerParameterName.TextureWrapS, (int)wrapS);
+            GL.SamplerParameter(samplerObj, SamplerParameterName.TextureWrapT, (int)wrapT);
+
+            if (!caps.IsGles && float.IsFinite(effective.MipBias))
+            {
+                GL.SamplerParameter(samplerObj, SamplerParameterName.TextureLodBias, effective.MipBias);
+            }
+
+            if (caps.SupportsAnisotropy)
+            {
+                float targetAniso = useAniso ? Math.Clamp(effective.AnisoLevel, 1f, caps.MaxAnisotropy) : 1f;
+                GL.SamplerParameter(samplerObj, SamplerParameterName.TextureMaxAnisotropyExt, targetAniso);
+            }
+
+            return samplerObj;
+        }
+        catch
+        {
+            try { GL.DeleteSampler(samplerObj); } catch { }
+            throw;
+        }
+    }
+
+    internal bool ApplySampler(int textureIndex, MaterialSamplerSettings? sampler)
+    {
+        var ids = Ids;
+        var metadata = _metadata;
+        if (ids == null || metadata == null || (uint)textureIndex >= (uint)ids.Length)
+        {
+            return false;
+        }
+
+        int texId = ids[textureIndex];
+        if (texId == 0)
+        {
+            return false;
+        }
+
+        var effective = NormalizeEffectiveSampler(sampler);
+        ref var meta = ref metadata[textureIndex];
+        bool needsMipmaps = ShouldGenerateMipmaps(effective) && meta.MipLevels <= 1 && meta.Width > 0 && meta.Height > 0;
+        if (!needsMipmaps && AreSamplersEqual(meta.AppliedSampler, effective))
+        {
+            return false;
+        }
+
+        GL.BindTexture(TextureTarget.Texture2D, texId);
+        if (needsMipmaps)
+        {
+            GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+            int fullMips = PreviewTextureFormatInfo.ComputeFullMipCount(meta.Width, meta.Height);
+            long bpp = meta.Format switch
+            {
+                PixelInternalFormat.Rgba32f => 16L,
+                PixelInternalFormat.Rgba16f => 8L,
+                _ => 4L
+            };
+            long newBytes = EstimateMipChainBytes(meta.Width, meta.Height, fullMips, bpp);
+            _totalTextureBytes = Math.Max(0L, SaturatingAdd(_totalTextureBytes - meta.ByteSize, newBytes));
+            meta.MipLevels = fullMips;
+            meta.ByteSize = newBytes;
+        }
+
+        ApplySamplerSettings(effective, GetSamplerCapabilities(), meta.MipLevels > 1);
+        meta.AppliedSampler = effective;
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+        return true;
+    }
 
     internal GpuMemoryCategoryBreakdown CaptureMemoryBreakdown() => new(TexturesBytes: _totalTextureBytes);
 
@@ -80,7 +523,8 @@ internal sealed class SceneGlTextureStore
         int width,
         int height,
         bool preserveAlpha,
-        bool isSrgb = false)
+        bool isSrgb = false,
+        MaterialSamplerSettings? sampler = null)
     {
         ArgumentNullException.ThrowIfNull(rgba);
         if (textureIndex < 0 || width <= 0 || height <= 0)
@@ -92,7 +536,7 @@ internal sealed class SceneGlTextureStore
         try
         {
             var internalFormat = isSrgb ? PixelInternalFormat.Srgb8Alpha8 : PixelInternalFormat.Rgba8;
-            return UploadOrUpgradeSlot(textureIndex, rgba, width, height, preserveAlpha, rejectDowngrade: true, internalFormat);
+            return UploadOrUpgradeSlot(textureIndex, rgba, width, height, preserveAlpha, rejectDowngrade: true, internalFormat, sampler);
         }
         finally
         {
@@ -105,7 +549,8 @@ internal sealed class SceneGlTextureStore
         Half[] rgba16,
         int width,
         int height,
-        bool preserveAlpha)
+        bool preserveAlpha,
+        MaterialSamplerSettings? sampler = null)
     {
         ArgumentNullException.ThrowIfNull(rgba16);
         if (textureIndex < 0 || width <= 0 || height <= 0)
@@ -124,7 +569,8 @@ internal sealed class SceneGlTextureStore
                 preserveAlpha,
                 PixelInternalFormat.Rgba16f,
                 PixelType.HalfFloat,
-                bytesPerPixel: 8L);
+                bytesPerPixel: 8L,
+                sampler);
         }
         finally
         {
@@ -137,7 +583,8 @@ internal sealed class SceneGlTextureStore
         float[] rgba32,
         int width,
         int height,
-        bool preserveAlpha)
+        bool preserveAlpha,
+        MaterialSamplerSettings? sampler = null)
     {
         ArgumentNullException.ThrowIfNull(rgba32);
         if (textureIndex < 0 || width <= 0 || height <= 0)
@@ -156,7 +603,8 @@ internal sealed class SceneGlTextureStore
                 preserveAlpha,
                 PixelInternalFormat.Rgba32f,
                 PixelType.Float,
-                bytesPerPixel: 16L);
+                bytesPerPixel: 16L,
+                sampler);
         }
         finally
         {
@@ -171,6 +619,18 @@ internal sealed class SceneGlTextureStore
         Alpha = null;
         _metadata = null;
         _totalTextureBytes = 0L;
+        if (_samplerObjects.Count > 0)
+        {
+            foreach (int samplerObj in _samplerObjects.Values)
+            {
+                if (samplerObj != 0)
+                {
+                    try { GL.DeleteSampler(samplerObj); } catch { }
+                }
+            }
+            _samplerObjects.Clear();
+        }
+        _samplerObjectsUnavailable = false;
         if (ids == null) return;
         Revision++;
         foreach (int id in ids)
@@ -182,7 +642,11 @@ internal sealed class SceneGlTextureStore
         }
     }
 
-    internal void Upload(List<PendingScene3DTextureUpload> texBatch, int expectedTextureSlots, int currentLoadId)
+    internal void Upload(
+        List<PendingScene3DTextureUpload> texBatch,
+        int expectedTextureSlots,
+        int currentLoadId,
+        IReadOnlyList<Scene3DTextureRef>? uniqueTextures = null)
     {
         if (texBatch.Count == 0) return;
         int maxIdx = expectedTextureSlots;
@@ -205,17 +669,21 @@ internal sealed class SceneGlTextureStore
                     continue;
                 }
 
+                MaterialSamplerSettings? sampler = uniqueTextures != null && (uint)item.TextureIndex < (uint)uniqueTextures.Count
+                    ? uniqueTextures[item.TextureIndex].Sampler
+                    : null;
+
                 if (item.HighPrecisionTexture is { } hpTex)
                 {
                     if (TryConvertHighPrecisionToTopDownFloat(hpTex, out Half[]? halves, out float[]? floats))
                     {
                         if (halves != null)
                         {
-                            UpgradeFloatTexture(item.TextureIndex, halves, hpTex.Width, hpTex.Height, item.PreserveAlpha);
+                            UpgradeFloatTexture(item.TextureIndex, halves, hpTex.Width, hpTex.Height, item.PreserveAlpha, sampler);
                         }
                         else if (floats != null)
                         {
-                            UpgradeFloatTexture(item.TextureIndex, floats, hpTex.Width, hpTex.Height, item.PreserveAlpha);
+                            UpgradeFloatTexture(item.TextureIndex, floats, hpTex.Width, hpTex.Height, item.PreserveAlpha, sampler);
                         }
                     }
                     continue;
@@ -226,7 +694,7 @@ internal sealed class SceneGlTextureStore
                     continue;
                 }
 
-                UploadOrUpgradeSlot(item.TextureIndex, item.Rgba, item.Width, item.Height, item.PreserveAlpha, rejectDowngrade: false);
+                UploadOrUpgradeSlot(item.TextureIndex, item.Rgba, item.Width, item.Height, item.PreserveAlpha, rejectDowngrade: false, PixelInternalFormat.Rgba8, sampler);
             }
         }
         finally
@@ -424,17 +892,21 @@ internal sealed class SceneGlTextureStore
         int height,
         bool preserveAlpha,
         bool rejectDowngrade,
-        PixelInternalFormat internalFormat = PixelInternalFormat.Rgba8)
+        PixelInternalFormat internalFormat = PixelInternalFormat.Rgba8,
+        MaterialSamplerSettings? sampler = null)
     {
         if (Ids == null || _metadata == null || (uint)textureIndex >= (uint)Ids.Length)
         {
             return false;
         }
 
-        int mipCount = PreviewTextureFormatInfo.ComputeFullMipCount(width, height);
+        var effectiveSampler = NormalizeEffectiveSampler(sampler);
+        bool generateMips = ShouldGenerateMipmaps(effectiveSampler);
+        int mipCount = generateMips ? PreviewTextureFormatInfo.ComputeFullMipCount(width, height) : 1;
         long estimatedBytes = EstimateMipChainBytes(width, height, mipCount, bytesPerPixel: 4L);
         int existingId = Ids[textureIndex];
         var existingMeta = _metadata[textureIndex];
+        bool isAlreadyLinear = internalFormat == PixelInternalFormat.Srgb8Alpha8;
 
         if (rejectDowngrade && existingId != 0 && (width < existingMeta.Width || height < existingMeta.Height))
         {
@@ -459,8 +931,18 @@ internal sealed class SceneGlTextureStore
                 PixelFormat.Rgba,
                 PixelType.UnsignedByte,
                 rgba);
-            GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+            if (generateMips)
+            {
+                GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+            }
             CheckGlError("SceneGlTextureStore.Upload.SubImage", estimatedBytes);
+
+            if (!AreSamplersEqual(existingMeta.AppliedSampler, effectiveSampler))
+            {
+                ApplySamplerSettings(effectiveSampler, GetSamplerCapabilities(), generateMips);
+                existingMeta.AppliedSampler = effectiveSampler;
+                _metadata[textureIndex] = existingMeta;
+            }
 
             Alpha![textureIndex] = preserveAlpha && MeshPreviewControl.HasTransparentPixels(rgba);
             Revision++;
@@ -488,14 +970,14 @@ internal sealed class SceneGlTextureStore
                     PixelFormat.Rgba,
                     PixelType.UnsignedByte,
                     rgba);
-                GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+                if (generateMips)
+                {
+                    GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+                }
                 CheckGlError("SceneGlTextureStore.Upload", estimatedBytes);
             });
 
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.LinearMipmapLinear);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
+            ApplySamplerSettings(effectiveSampler, GetSamplerCapabilities(), generateMips);
             bool alpha = preserveAlpha && MeshPreviewControl.HasTransparentPixels(rgba);
             int previous = Ids[textureIndex];
             long previousBytes = existingMeta.ByteSize;
@@ -507,7 +989,9 @@ internal sealed class SceneGlTextureStore
                 Height = height,
                 MipLevels = mipCount,
                 Format = internalFormat,
-                ByteSize = estimatedBytes
+                ByteSize = estimatedBytes,
+                AppliedSampler = effectiveSampler,
+                IsAlreadyLinear = isAlreadyLinear
             };
             _totalTextureBytes = Math.Max(0L, SaturatingAdd(_totalTextureBytes - previousBytes, estimatedBytes));
             Revision++;
@@ -529,7 +1013,8 @@ internal sealed class SceneGlTextureStore
         bool preserveAlpha,
         PixelInternalFormat internalFormat,
         PixelType pixelType,
-        long bytesPerPixel)
+        long bytesPerPixel,
+        MaterialSamplerSettings? sampler = null)
         where T : unmanaged
     {
         if (Ids == null || _metadata == null || (uint)textureIndex >= (uint)Ids.Length)
@@ -537,7 +1022,9 @@ internal sealed class SceneGlTextureStore
             return false;
         }
 
-        int mipCount = PreviewTextureFormatInfo.ComputeFullMipCount(width, height);
+        var effectiveSampler = NormalizeEffectiveSampler(sampler);
+        bool generateMips = ShouldGenerateMipmaps(effectiveSampler);
+        int mipCount = generateMips ? PreviewTextureFormatInfo.ComputeFullMipCount(width, height) : 1;
         long estimatedBytes = EstimateMipChainBytes(width, height, mipCount, bytesPerPixel);
         var existingMeta = _metadata[textureIndex];
 
@@ -562,14 +1049,14 @@ internal sealed class SceneGlTextureStore
                     PixelFormat.Rgba,
                     pixelType,
                     pixels);
-                GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+                if (generateMips)
+                {
+                    GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+                }
                 CheckGlError("SceneGlTextureStore.UploadFloat", estimatedBytes);
             });
 
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.LinearMipmapLinear);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
+            ApplySamplerSettings(effectiveSampler, GetSamplerCapabilities(), generateMips);
             int previous = Ids[textureIndex];
             long previousBytes = existingMeta.ByteSize;
             Ids[textureIndex] = texId;
@@ -580,7 +1067,9 @@ internal sealed class SceneGlTextureStore
                 Height = height,
                 MipLevels = mipCount,
                 Format = internalFormat,
-                ByteSize = estimatedBytes
+                ByteSize = estimatedBytes,
+                AppliedSampler = effectiveSampler,
+                IsAlreadyLinear = true
             };
             _totalTextureBytes = Math.Max(0L, SaturatingAdd(_totalTextureBytes - previousBytes, estimatedBytes));
             Revision++;

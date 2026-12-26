@@ -127,10 +127,30 @@ namespace AssetStudio.Avalonia
         private MaterialLiveTexturePayload? uploadedLiveNormalPayload;
         private MaterialLiveTexturePayload? uploadedLiveMaskPayload;
         private MaterialLiveTexturePayload? uploadedLiveEmissionPayload;
+        private MaterialLiveTexturePayload? uploadedLiveDetailAlbedoPayload;
+        private MaterialLiveTexturePayload? uploadedLiveDetailNormalPayload;
+        private MaterialLiveTexturePayload? uploadedLiveHeightPayload;
+        private MaterialSamplerSettings? uploadedLiveBaseSampler;
+        private MaterialSamplerSettings? uploadedLiveNormalSampler;
+        private MaterialSamplerSettings? uploadedLiveMaskSampler;
+        private MaterialSamplerSettings? uploadedLiveEmissionSampler;
+        private MaterialSamplerSettings? uploadedLiveDetailAlbedoSampler;
+        private MaterialSamplerSettings? uploadedLiveDetailNormalSampler;
+        private MaterialSamplerSettings? uploadedLiveHeightSampler;
+        private bool uploadedLiveBaseHasMipmaps;
+        private bool uploadedLiveNormalHasMipmaps;
+        private bool uploadedLiveMaskHasMipmaps;
+        private bool uploadedLiveEmissionHasMipmaps;
+        private bool uploadedLiveDetailAlbedoHasMipmaps;
+        private bool uploadedLiveDetailNormalHasMipmaps;
+        private bool uploadedLiveHeightHasMipmaps;
         private int liveOverrideBaseTexId;
         private int liveOverrideNormalTexId;
         private int liveOverrideMaskTexId;
         private int liveOverrideEmissionTexId;
+        private int liveOverrideDetailAlbedoTexId;
+        private int liveOverrideDetailNormalTexId;
+        private int liveOverrideHeightTexId;
         private bool liveOverrideBaseHasAlpha;
         private bool pendingLiveOverrideGpuSync;
 
@@ -2443,6 +2463,7 @@ namespace AssetStudio.Avalonia
             }
 
             _sceneMeshes.Release();
+            _scenePass.ReleaseExtraMeshBuffers();
         }
 
         private void CleanupScene3DLiveOverrideTextures()
@@ -2451,10 +2472,30 @@ namespace AssetStudio.Avalonia
             DeleteTextureIfCreated(ref liveOverrideNormalTexId);
             DeleteTextureIfCreated(ref liveOverrideMaskTexId);
             DeleteTextureIfCreated(ref liveOverrideEmissionTexId);
+            DeleteTextureIfCreated(ref liveOverrideDetailAlbedoTexId);
+            DeleteTextureIfCreated(ref liveOverrideDetailNormalTexId);
+            DeleteTextureIfCreated(ref liveOverrideHeightTexId);
             uploadedLiveBasePayload = null;
             uploadedLiveNormalPayload = null;
             uploadedLiveMaskPayload = null;
             uploadedLiveEmissionPayload = null;
+            uploadedLiveDetailAlbedoPayload = null;
+            uploadedLiveDetailNormalPayload = null;
+            uploadedLiveHeightPayload = null;
+            uploadedLiveBaseSampler = null;
+            uploadedLiveNormalSampler = null;
+            uploadedLiveMaskSampler = null;
+            uploadedLiveEmissionSampler = null;
+            uploadedLiveDetailAlbedoSampler = null;
+            uploadedLiveDetailNormalSampler = null;
+            uploadedLiveHeightSampler = null;
+            uploadedLiveBaseHasMipmaps = false;
+            uploadedLiveNormalHasMipmaps = false;
+            uploadedLiveMaskHasMipmaps = false;
+            uploadedLiveEmissionHasMipmaps = false;
+            uploadedLiveDetailAlbedoHasMipmaps = false;
+            uploadedLiveDetailNormalHasMipmaps = false;
+            uploadedLiveHeightHasMipmaps = false;
             liveOverrideBaseHasAlpha = false;
             lock (scene3DUploadLock)
             {
@@ -2498,17 +2539,19 @@ namespace AssetStudio.Avalonia
         {
             SceneUploadQueue.Batch batch;
             int expectedMeshSlots, expectedTextureSlots;
+            IReadOnlyList<Scene3DTextureRef>? snapshotTextures;
             lock (scene3DUploadLock)
             {
                 batch = _uploads.TakeLocked();
                 expectedMeshSlots = activeSceneSnapshot?.UniqueMeshCount ?? 0;
                 expectedTextureSlots = activeSceneSnapshot?.UniqueTextureCount ?? 0;
+                snapshotTextures = activeSceneSnapshot?.UniqueTextures;
             }
             Scene3DStreamingSceneAssembler.NotifyUploadQueueDrained();
 
             try
             {
-                UploadSceneBatch(in batch, expectedMeshSlots, expectedTextureSlots);
+                UploadSceneBatch(in batch, expectedMeshSlots, expectedTextureSlots, snapshotTextures);
             }
             finally
             {
@@ -2516,7 +2559,11 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        private void UploadSceneBatch(in SceneUploadQueue.Batch batch, int expectedMeshSlots, int expectedTextureSlots)
+        private void UploadSceneBatch(
+            in SceneUploadQueue.Batch batch,
+            int expectedMeshSlots,
+            int expectedTextureSlots,
+            IReadOnlyList<Scene3DTextureRef>? snapshotTextures = null)
         {
             int currentLoadId = batch.Generation;
             var cpuMeshes = batch.Full;
@@ -2615,6 +2662,10 @@ namespace AssetStudio.Avalonia
                         }
 
                         UploadSingleSceneGpuMesh(currentLoadId, item.MeshIndex, payload.InterleavedPosNormUv, payload.Indices, payload.OccluderMesh);
+                        if (payload.Uv1 != null && _sceneMeshes.Meshes != null && (uint)item.MeshIndex < (uint)_sceneMeshes.Meshes.Length)
+                        {
+                            _scenePass.AttachMeshUv1(_sceneMeshes.Meshes[item.MeshIndex], payload.Uv1, item.MeshIndex);
+                        }
                         occludersUpdated = true;
                     }
 
@@ -2633,7 +2684,7 @@ namespace AssetStudio.Avalonia
                 }
             }
 
-            _sceneTextures.Upload(texBatch, expectedTextureSlots, currentLoadId);
+            _sceneTextures.Upload(texBatch, expectedTextureSlots, currentLoadId, snapshotTextures);
 
             SyncLiveOverrideGpuTextures();
         }
@@ -2673,12 +2724,46 @@ namespace AssetStudio.Avalonia
                 ? liveOverride.EmissionTexture
                 : null;
 
+            var reconLive = liveOverride.Surface.Reconstructed;
+            var baseSampler = reconLive?.GetTextureBinding("BaseColor")?.Sampler;
+            var normalSampler = reconLive?.GetTextureBinding("Normal")?.Sampler;
+            var maskSampler = reconLive?.GetTextureBinding("MetallicRoughness")?.Sampler
+                ?? reconLive?.GetTextureBinding("MaskMap")?.Sampler
+                ?? reconLive?.GetTextureBinding("Occlusion")?.Sampler
+                ?? reconLive?.GetTextureBinding("Specular")?.Sampler;
+            var emissionSampler = reconLive?.GetTextureBinding("Emission")?.Sampler;
+            var detailAlbedoSampler = reconLive?.GetTextureBinding("DetailAlbedo")?.Sampler;
+            var detailNormalSampler = reconLive?.GetTextureBinding("DetailNormal")?.Sampler;
+            var heightSampler = reconLive?.GetTextureBinding("Height")?.Sampler;
+
+            MaterialLiveTexturePayload? desiredDetailAlbedo = null;
+            SceneDrawPlanner.TryResolveSecondaryTextureOverride(
+                liveOverride,
+                reconLive?.GetTextureBinding("DetailAlbedo")?.PropertyName,
+                Services.Scene3D.SceneMaterialResolver.DetailAlbedoTextureSlotOrder,
+                out desiredDetailAlbedo);
+            MaterialLiveTexturePayload? desiredDetailNormal = null;
+            SceneDrawPlanner.TryResolveSecondaryTextureOverride(
+                liveOverride,
+                reconLive?.GetTextureBinding("DetailNormal")?.PropertyName,
+                Services.Scene3D.SceneMaterialResolver.DetailNormalTextureSlotOrder,
+                out desiredDetailNormal);
+            MaterialLiveTexturePayload? desiredHeight = null;
+            SceneDrawPlanner.TryResolveSecondaryTextureOverride(
+                liveOverride,
+                reconLive?.GetTextureBinding("Height")?.PropertyName,
+                Services.Scene3D.SceneMaterialResolver.HeightTextureSlotOrder,
+                out desiredHeight);
+
             bool anyBound = false;
-            anyBound |= SyncSingleLiveOverrideTexture(desiredBase, ref uploadedLiveBasePayload, ref liveOverrideBaseTexId);
+            anyBound |= SyncSingleLiveOverrideTexture(desiredBase, ref uploadedLiveBasePayload, ref uploadedLiveBaseSampler, ref uploadedLiveBaseHasMipmaps, ref liveOverrideBaseTexId, baseSampler);
             liveOverrideBaseHasAlpha = liveOverrideBaseTexId != 0 && uploadedLiveBasePayload is { HasAlpha: true };
-            anyBound |= SyncSingleLiveOverrideTexture(desiredNormal, ref uploadedLiveNormalPayload, ref liveOverrideNormalTexId);
-            anyBound |= SyncSingleLiveOverrideTexture(desiredMask, ref uploadedLiveMaskPayload, ref liveOverrideMaskTexId);
-            anyBound |= SyncSingleLiveOverrideTexture(desiredEmission, ref uploadedLiveEmissionPayload, ref liveOverrideEmissionTexId);
+            anyBound |= SyncSingleLiveOverrideTexture(desiredNormal, ref uploadedLiveNormalPayload, ref uploadedLiveNormalSampler, ref uploadedLiveNormalHasMipmaps, ref liveOverrideNormalTexId, normalSampler);
+            anyBound |= SyncSingleLiveOverrideTexture(desiredMask, ref uploadedLiveMaskPayload, ref uploadedLiveMaskSampler, ref uploadedLiveMaskHasMipmaps, ref liveOverrideMaskTexId, maskSampler);
+            anyBound |= SyncSingleLiveOverrideTexture(desiredEmission, ref uploadedLiveEmissionPayload, ref uploadedLiveEmissionSampler, ref uploadedLiveEmissionHasMipmaps, ref liveOverrideEmissionTexId, emissionSampler);
+            anyBound |= SyncSingleLiveOverrideTexture(desiredDetailAlbedo, ref uploadedLiveDetailAlbedoPayload, ref uploadedLiveDetailAlbedoSampler, ref uploadedLiveDetailAlbedoHasMipmaps, ref liveOverrideDetailAlbedoTexId, detailAlbedoSampler);
+            anyBound |= SyncSingleLiveOverrideTexture(desiredDetailNormal, ref uploadedLiveDetailNormalPayload, ref uploadedLiveDetailNormalSampler, ref uploadedLiveDetailNormalHasMipmaps, ref liveOverrideDetailNormalTexId, detailNormalSampler);
+            anyBound |= SyncSingleLiveOverrideTexture(desiredHeight, ref uploadedLiveHeightPayload, ref uploadedLiveHeightSampler, ref uploadedLiveHeightHasMipmaps, ref liveOverrideHeightTexId, heightSampler);
 
             if (anyBound)
             {
@@ -2686,18 +2771,37 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        private static bool SyncSingleLiveOverrideTexture(
+        private bool SyncSingleLiveOverrideTexture(
             MaterialLiveTexturePayload? desired,
             ref MaterialLiveTexturePayload? uploaded,
-            ref int glTexId)
+            ref MaterialSamplerSettings? uploadedSampler,
+            ref bool uploadedHasMipmaps,
+            ref int glTexId,
+            MaterialSamplerSettings? sampler = null)
         {
             if (ReferenceEquals(desired, uploaded))
             {
-                return false;
+                if (glTexId == 0 || desired == null || SceneGlTextureStore.AreSamplersEqual(uploadedSampler, sampler))
+                {
+                    return false;
+                }
+
+                bool needsMipmaps = SceneGlTextureStore.ShouldGenerateMipmaps(sampler) && !uploadedHasMipmaps;
+                GL.BindTexture(TextureTarget.Texture2D, glTexId);
+                if (needsMipmaps)
+                {
+                    GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+                    uploadedHasMipmaps = true;
+                }
+                SceneGlTextureStore.ApplySamplerSettings(sampler, _sceneTextures.SamplerCapabilities, uploadedHasMipmaps);
+                uploadedSampler = sampler;
+                return true;
             }
 
             DeleteTextureIfCreated(ref glTexId);
             uploaded = desired;
+            uploadedSampler = null;
+            uploadedHasMipmaps = false;
             if (desired == null || desired.RgbaBytes == null || desired.Width <= 0 || desired.Height <= 0)
             {
                 uploaded = null;
@@ -2711,29 +2815,44 @@ namespace AssetStudio.Avalonia
                 return false;
             }
 
-            glTexId = UploadLiveOverrideSceneTexture(desired);
-            return glTexId != 0;
+            bool generateMips = SceneGlTextureStore.ShouldGenerateMipmaps(sampler);
+            glTexId = UploadLiveOverrideSceneTexture(desired, sampler, _sceneTextures.SamplerCapabilities);
+            if (glTexId != 0)
+            {
+                uploadedSampler = sampler;
+                uploadedHasMipmaps = generateMips;
+                return true;
+            }
+
+            return false;
         }
 
-        private static int UploadLiveOverrideSceneTexture(MaterialLiveTexturePayload payload)
+        private static int UploadLiveOverrideSceneTexture(
+            MaterialLiveTexturePayload payload,
+            MaterialSamplerSettings? sampler,
+            GlSamplerCapabilities samplerCaps)
         {
+            bool generateMips = SceneGlTextureStore.ShouldGenerateMipmaps(sampler);
             int texId = GL.GenTexture();
             GL.BindTexture(TextureTarget.Texture2D, texId);
             GL.TexImage2D(
                 TextureTarget.Texture2D,
                 0,
-                PixelInternalFormat.Rgba,
+                PixelInternalFormat.Rgba8,
                 payload.Width,
                 payload.Height,
                 0,
                 PixelFormat.Rgba,
                 PixelType.UnsignedByte,
                 payload.RgbaBytes);
-            GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.LinearMipmapLinear);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
+            if (generateMips)
+            {
+                GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+            }
+            SceneGlTextureStore.ApplySamplerSettings(
+                sampler,
+                samplerCaps,
+                generateMips);
             return texId;
         }
 
@@ -2749,6 +2868,7 @@ namespace AssetStudio.Avalonia
                 var occluders = EnsureOccluderArrayCapacityLocked(loadId, meshIndex + 1);
                 occluders[meshIndex] = occluderMesh;
             }
+            _scenePass.EvictExtraMeshBuffers(meshIndex);
             _sceneMeshes.Replace(meshIndex, interleavedPosNormUv, indices, isGles);
         }
 
@@ -2982,7 +3102,8 @@ namespace AssetStudio.Avalonia
                 _visibility.Visible, gpuMeshes, animatedItemMeshIndices, gpuTextures, gpuTexAlpha,
                 enableSceneTextures, usePbrShader, isUnifiedSingle, liveOverride, transformOverrides, sessionSlots,
                 singleAssetTints, liveOverrideBaseTexId, liveOverrideNormalTexId, liveOverrideMaskTexId,
-                liveOverrideEmissionTexId, liveOverrideBaseHasAlpha);
+                liveOverrideEmissionTexId, liveOverrideBaseHasAlpha, snapshot.UniqueTextures,
+                liveOverrideDetailAlbedoTexId, liveOverrideDetailNormalTexId, liveOverrideHeightTexId);
 
             int visibleTotal = visibleOpaque + visibleOverlay;
             int telemetryVisible = unifiedPresented ? (visibleUnified + visibleOverlay) : visibleTotal;
@@ -3053,10 +3174,15 @@ namespace AssetStudio.Avalonia
 
                 _scenePass.Draw(snapshot, _drawPlan, _sceneMeshes, gpuMeshes, gpuTextures, gpuTexAlpha,
                     sessionSlots, new SceneLiveTextureBindings(liveOverrideBaseTexId, liveOverrideNormalTexId,
-                        liveOverrideMaskTexId, liveOverrideEmissionTexId, liveOverrideBaseHasAlpha),
+                        liveOverrideMaskTexId, liveOverrideEmissionTexId, liveOverrideBaseHasAlpha)
+                    {
+                        DetailAlbedo = liveOverrideDetailAlbedoTexId,
+                        DetailNormal = liveOverrideDetailNormalTexId,
+                        Height = liveOverrideHeightTexId
+                    },
                     ref glView, ref glProj, activeCamPos, activeProgram, usePbrShader, enableSceneTextures,
                     isUnifiedSingle, wireFrameMode, effectiveGlDisplayMode, effectiveGlMeshDebugMode, _scene3DUseSceneLights,
-                    isGles, supportsBaseInstanceDraw, Scene3DResolveMeshForDebug, effectiveGlDiagnosticMode);
+                    isGles, supportsBaseInstanceDraw, Scene3DResolveMeshForDebug, effectiveGlDiagnosticMode, _sceneTextures);
             }
 
             if (!isUnifiedSingle && !unifiedPresented && IsSceneShaderCompositeAllowedForCurrentModes(_scene3DDisplayMode) && sceneShaderFrame != null)
@@ -3090,7 +3216,7 @@ namespace AssetStudio.Avalonia
             }
 
             GL.Disable(EnableCap.CullFace);
-            for (int unit = 3; unit >= 0; unit--)
+            for (int unit = 6; unit >= 0; unit--)
             {
                 GL.ActiveTexture(TextureUnit.Texture0 + unit);
                 GL.BindTexture(TextureTarget.Texture2D, 0);

@@ -296,7 +296,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     0f,
                     0f,
                     isMirrored ? -1f : 1f),
-                LightmapST = drawCtx.LightmapST,
+                LightmapST = (drawCtx.LightmapST.X == 0f && drawCtx.LightmapST.Y == 0f)
+                    ? new NumericsVector4(1f, 1f, 0f, 0f)
+                    : drawCtx.LightmapST,
                 BaseColor = data.BaseColorLinear,
                 EmissionColor = emissionColor,
                 UvScaleOffset = uvSt,

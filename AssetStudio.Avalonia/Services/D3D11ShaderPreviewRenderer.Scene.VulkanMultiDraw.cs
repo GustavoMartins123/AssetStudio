@@ -439,6 +439,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return baseCmd;
         }
 
+        private const FallbackSurfaceFlags ExtendedMdiBypassFlags =
+            FallbackSurfaceFlags.SpecularWorkflow
+            | FallbackSurfaceFlags.HasDetailAlbedoMap
+            | FallbackSurfaceFlags.HasDetailNormalMap
+            | FallbackSurfaceFlags.HasHeightMap
+            | FallbackSurfaceFlags.HasClearCoat
+            | FallbackSurfaceFlags.HasAnisotropy
+            | FallbackSurfaceFlags.HasTransmission
+            | FallbackSurfaceFlags.HasSubsurface;
+
+        private static bool RequiresExtendedFallbackBinding(FallbackSceneMaterial material) =>
+            material.OwnsExtendedCbBuffer
+            || (material.StaticFlags & ExtendedMdiBypassFlags) != 0
+            || material.DetailAlbedoMap.Image.IsValid
+            || material.DetailNormalMap.Image.IsValid
+            || material.HeightMap.Image.IsValid;
+
         private bool TryBuildFallbackMdiDrawData(
             VulkanPreviewDevice vkDevice,
             in Scene3DShaderDraw draw,
@@ -449,6 +466,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool bindless,
             out FallbackMdiDrawData data)
         {
+            if (RequiresExtendedFallbackBinding(material))
+            {
+                data = default;
+                return false;
+            }
+
             data = new FallbackMdiDrawData
             {
                 ObjectCb = BuildFallbackObjectCb(in draw, material, frameCtx, in drawCtx, isMirrored)
@@ -506,6 +529,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return false;
             }
             candMat = GetFallbackMaterialByKey(candidate.MaterialKey);
+            if (RequiresExtendedFallbackBinding(candMat))
+            {
+                return false;
+            }
             if (!ReferenceEquals(candMat.HdrpLit, firstMat.HdrpLit))
                 return false;
             if (candMat.DoubleSided != firstMat.DoubleSided || candMat.Transparent != firstMat.Transparent
@@ -595,6 +622,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
                 _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowCmpSamplerSlot, shadowCmp);
                 _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot, _fallbackLinearClampSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackNormalSamplerSlot, matSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackMaskSamplerSlot, matSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionSamplerSlot, matSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackDetailAlbedoSamplerSlot, matSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackDetailNormalSamplerSlot, matSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackHeightSamplerSlot, matSampler);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackDetailAlbedoMapSlot, _fallbackWhiteTex.Image);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackDetailNormalMapSlot, _fallbackNormalTex.Image);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackHeightMapSlot, _fallbackWhiteTex.Image);
+                if (_fallbackDefaultExtendedCb.IsValid)
+                {
+                    SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, FallbackExtendedCb.Slot, _fallbackDefaultExtendedCb);
+                }
                 BindHdrpLitTexture(frameCtx, firstMat);
 
                 bindState.IsFallbackBound = true;

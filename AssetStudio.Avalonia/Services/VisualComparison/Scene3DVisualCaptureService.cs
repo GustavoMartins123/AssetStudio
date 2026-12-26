@@ -429,10 +429,13 @@ public sealed class Scene3DVisualCaptureService
         var preparedRealMaterials = new Dictionary<int, bool>();
         var realMaterialAttributions = captureAttributions ? new Dictionary<int, RealMaterialAttributionInfo>() : null;
         var fallbackTextureMeta = new Dictionary<int, Scene3DFallbackTextureMetadata>();
+        var fallbackTextureSamplers = new Dictionary<int, MaterialSamplerSettings>();
+        var fallbackNormalDescriptors = new Dictionary<int, NormalMapDescriptor>();
         var uploadedFallbackTextures = new HashSet<(int TextureIndex, bool Srgb)>();
+        var uploadedFallbackFormats = new Dictionary<(int TextureIndex, bool Srgb), PreviewTextureFormat>();
         var preparedFallbackMaterials = new HashSet<int>();
         var fallbackAttributionData = captureAttributions ? new Dictionary<int, FallbackPbrMaterialData>() : null;
-        var serializedFilesByName = captureAttributions ? BuildSerializedFileLookup(manager.assetsFileList) : null;
+        var serializedFilesByName = BuildSerializedFileLookup(manager.assetsFileList);
         var materialObjectCache = captureAttributions ? new Dictionary<(string FileName, long PathId), Material?>() : null;
         var drawAttributionsByItemIndex = captureAttributions ? new Dictionary<int, Scene3DDrawAttribution>() : null;
         var drawAttributionsByMaterialKey = captureAttributions ? new Dictionary<int, Scene3DDrawAttribution>() : null;
@@ -581,8 +584,12 @@ public sealed class Scene3DVisualCaptureService
                 materialKey = Scene3DShaderKeyCodec.LiveOverrideFallbackMaterialKey(item.Index);
                 if (preparedFallbackMaterials.Add(materialKey))
                 {
-                    EnsureFallbackTexturesUploaded(renderer, session, snapshot, item, cache, uploadedFallbackTextures, fallbackTextureMeta, cancellationToken);
+                    EnsureFallbackTexturesUploaded(
+                        renderer, session, snapshot, serializedFilesByName, item, cache,
+                        uploadedFallbackTextures, uploadedFallbackFormats, fallbackTextureMeta, fallbackTextureSamplers, fallbackNormalDescriptors,
+                        cancellationToken);
                     var fallbackData = ScenePbrMaterials.BuildFallbackPbrMaterialData(item, liveOverride: null, fallbackTextureMeta, sessionTextureOverrides: null);
+                    fallbackData = EnrichFallbackMaterialData(fallbackData, item, fallbackTextureSamplers, fallbackNormalDescriptors);
                     renderer.SetFallbackMaterial(materialKey, fallbackData);
                     if (fallbackAttributionData != null)
                     {
@@ -1905,40 +1912,160 @@ public sealed class Scene3DVisualCaptureService
         D3D11ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
+        Dictionary<string, SerializedFile> serializedFilesByName,
         Scene3DRenderItem item,
         ShaderPreviewSceneCache cache,
         HashSet<(int TextureIndex, bool Srgb)> uploaded,
+        Dictionary<(int TextureIndex, bool Srgb), PreviewTextureFormat> uploadedFormats,
         Dictionary<int, Scene3DFallbackTextureMetadata> textureMeta,
+        Dictionary<int, MaterialSamplerSettings> textureSamplers,
+        Dictionary<int, NormalMapDescriptor> normalDescriptors,
         CancellationToken cancellationToken)
     {
-        UploadSingleFallbackTexture(renderer, session, snapshot, item.TextureIndex, srgb: true, item.PreserveAlpha, cache, uploaded, textureMeta, cancellationToken);
-        UploadSingleFallbackTexture(renderer, session, snapshot, item.NormalTextureIndex, srgb: false, preserveAlpha: false, cache, uploaded, textureMeta, cancellationToken);
-        UploadSingleFallbackTexture(renderer, session, snapshot, item.MaskTextureIndex, srgb: false, preserveAlpha: false, cache, uploaded, textureMeta, cancellationToken);
-        UploadSingleFallbackTexture(renderer, session, snapshot, item.EmissionTextureIndex, srgb: true, preserveAlpha: false, cache, uploaded, textureMeta, cancellationToken);
+        UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, item.TextureIndex, srgb: true, item.PreserveAlpha, isNormalMap: false, propertyName: "_BaseMap", shaderName: item.ShaderName, normalScale: 1f, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
+        UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, item.NormalTextureIndex, srgb: false, preserveAlpha: false, isNormalMap: true, propertyName: "_BumpMap", shaderName: item.ShaderName, normalScale: item.NormalScale, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
+        UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, item.MaskTextureIndex, srgb: false, preserveAlpha: false, isNormalMap: false, propertyName: "_MaskMap", shaderName: item.ShaderName, normalScale: 1f, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
+        UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, item.EmissionTextureIndex, srgb: true, preserveAlpha: false, isNormalMap: false, propertyName: "_EmissionMap", shaderName: item.ShaderName, normalScale: 1f, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
+        UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, item.DetailAlbedoTextureIndex, srgb: true, preserveAlpha: false, isNormalMap: false, propertyName: "_DetailAlbedoMap", shaderName: item.ShaderName, normalScale: 1f, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
+        UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, item.DetailNormalTextureIndex, srgb: false, preserveAlpha: false, isNormalMap: true, propertyName: "_DetailNormalMap", shaderName: item.ShaderName, normalScale: item.DetailNormalScale, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
+        UploadSingleFallbackTexture(renderer, session, snapshot, serializedFilesByName, item.HeightTextureIndex, srgb: false, preserveAlpha: false, isNormalMap: false, propertyName: "_HeightMap", shaderName: item.ShaderName, normalScale: 1f, cache, uploaded, uploadedFormats, textureMeta, textureSamplers, normalDescriptors, cancellationToken);
+    }
+
+    private static Texture2D? TryResolveSourceTexture2D(
+        Scene3DPreviewSnapshot snapshot,
+        Dictionary<string, SerializedFile> serializedFilesByName,
+        int textureIndex)
+    {
+        if (snapshot.DirectTexturesByIndex != null
+            && snapshot.DirectTexturesByIndex.TryGetValue(textureIndex, out var directTex)
+            && directTex != null)
+        {
+            return directTex;
+        }
+
+        var texRef = snapshot.UniqueTextures[textureIndex];
+        if (!string.IsNullOrWhiteSpace(texRef.AssetUniqueId))
+        {
+            int hashIdx = texRef.AssetUniqueId.LastIndexOf('#');
+            if (hashIdx > 0 && long.TryParse(texRef.AssetUniqueId.AsSpan(hashIdx + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out long pathId))
+            {
+                var filePart = texRef.AssetUniqueId[..hashIdx];
+                if ((serializedFilesByName.TryGetValue(filePart, out var sf)
+                        || serializedFilesByName.TryGetValue(Path.GetFileName(filePart), out sf))
+                    && sf.TryGetObject(pathId, out var obj)
+                    && obj is Texture2D resolvedTex)
+                {
+                    return resolvedTex;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static void ClassifyFallbackNormalDescriptor(
+        Texture2D sourceTex2d,
+        PreviewTextureFormat uploadedFormat,
+        int textureIndex,
+        string propertyName,
+        string? shaderName,
+        float normalScale,
+        Dictionary<int, NormalMapDescriptor> normalDescriptors)
+    {
+        var fmt = sourceTex2d.m_TextureFormat;
+        bool isRawDxt5 = fmt is TextureFormat.DXT5 or TextureFormat.DXT5Crunched;
+        if (isRawDxt5)
+        {
+            if (uploadedFormat != PreviewTextureFormat.Bc3Unorm)
+            {
+                return;
+            }
+
+            using var rawSample = sourceTex2d.ConvertToImage(flip: false, unpackNormalMap: false);
+            if (rawSample != null)
+            {
+                normalDescriptors[textureIndex] = NormalMapReconstruction.Classify(
+                    fmt,
+                    sourceTex2d.m_Name,
+                    propertyName,
+                    shaderName,
+                    decodedBgraSample: rawSample.GetPixelSpan(),
+                    normalScale: normalScale);
+            }
+            else
+            {
+                var fallbackDesc = NormalMapReconstruction.Classify(
+                    fmt,
+                    sourceTex2d.m_Name,
+                    propertyName,
+                    shaderName,
+                    normalScale: normalScale);
+                normalDescriptors[textureIndex] = fallbackDesc.Encoding == NormalMapEncoding.Dxt5nm
+                    ? fallbackDesc with { Encoding = NormalMapEncoding.TangentRgb, ReconstructZ = false }
+                    : fallbackDesc;
+            }
+
+            return;
+        }
+
+        normalDescriptors[textureIndex] = NormalMapReconstruction.Classify(
+            fmt,
+            sourceTex2d.m_Name,
+            propertyName,
+            shaderName,
+            normalScale: normalScale);
     }
 
     private static void UploadSingleFallbackTexture(
         D3D11ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
+        Dictionary<string, SerializedFile> serializedFilesByName,
         int textureIndex,
         bool srgb,
         bool preserveAlpha,
+        bool isNormalMap,
+        string propertyName,
+        string? shaderName,
+        float normalScale,
         ShaderPreviewSceneCache cache,
         HashSet<(int TextureIndex, bool Srgb)> uploaded,
+        Dictionary<(int TextureIndex, bool Srgb), PreviewTextureFormat> uploadedFormats,
         Dictionary<int, Scene3DFallbackTextureMetadata> textureMeta,
+        Dictionary<int, MaterialSamplerSettings> textureSamplers,
+        Dictionary<int, NormalMapDescriptor> normalDescriptors,
         CancellationToken cancellationToken)
     {
-        if (textureIndex < 0 || textureIndex >= snapshot.UniqueTextures.Count || uploaded.Contains((textureIndex, srgb)))
+        if (textureIndex < 0 || textureIndex >= snapshot.UniqueTextures.Count)
         {
             return;
         }
 
+        bool alreadyUploaded = uploaded.Contains((textureIndex, srgb));
+        if (alreadyUploaded)
+        {
+            if (isNormalMap
+                && !normalDescriptors.ContainsKey(textureIndex)
+                && uploadedFormats.TryGetValue((textureIndex, srgb), out var existingFormat))
+            {
+                var existingTex2d = TryResolveSourceTexture2D(snapshot, serializedFilesByName, textureIndex);
+                if (existingTex2d != null)
+                {
+                    ClassifyFallbackNormalDescriptor(
+                        existingTex2d, existingFormat, textureIndex, propertyName, shaderName, normalScale, normalDescriptors);
+                }
+            }
+
+            return;
+        }
+
         ShaderPreviewTexture? decoded = null;
+        Texture2D? sourceTex2d = null;
         try
         {
             if (snapshot.DirectTexturesByIndex != null && snapshot.DirectTexturesByIndex.TryGetValue(textureIndex, out var directTex) && directTex != null)
             {
+                sourceTex2d = directTex;
                 decoded = ShaderPreviewService.ReadTexture(directTex, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: srgb, cache);
             }
             else
@@ -1950,6 +2077,13 @@ public sealed class Scene3DVisualCaptureService
                     if (hashIdx > 0 && long.TryParse(texRef.AssetUniqueId.AsSpan(hashIdx + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out long pathId))
                     {
                         var filePart = texRef.AssetUniqueId[..hashIdx];
+                        if ((serializedFilesByName.TryGetValue(filePart, out var sf)
+                                || serializedFilesByName.TryGetValue(Path.GetFileName(filePart), out sf))
+                            && sf.TryGetObject(pathId, out var obj)
+                            && obj is Texture2D resolvedTex)
+                        {
+                            sourceTex2d = resolvedTex;
+                        }
                         var assetRef = new Scene3DAssetRef(filePart, pathId, texRef.AssetUniqueId);
                         decoded = session.TryPrepareTexture(assetRef, linearColorSpace: srgb, cache, cancellationToken, out _);
                     }
@@ -1967,8 +2101,33 @@ public sealed class Scene3DVisualCaptureService
             return;
         }
 
+        if (sourceTex2d != null)
+        {
+            var samplerSettings = MaterialSamplerSettings.FromTexture(sourceTex2d);
+            if (samplerSettings.HasExplicitSettings)
+            {
+                textureSamplers[textureIndex] = samplerSettings;
+                decoded = decoded with
+                {
+                    Filter = Math.Clamp(samplerSettings.FilterMode, 0, 2),
+                    Wrap = Math.Clamp(samplerSettings.WrapU, 0, 3),
+                    WrapV = Math.Clamp(samplerSettings.WrapV, 0, 3),
+                    WrapW = Math.Clamp(samplerSettings.WrapW, 0, 3),
+                    Anisotropy = Math.Clamp(samplerSettings.AnisoLevel, 1, 16),
+                    MipBias = float.IsFinite(samplerSettings.MipBias) ? Math.Clamp(samplerSettings.MipBias, -16f, 16f) : 0f
+                };
+            }
+
+            if (isNormalMap)
+            {
+                ClassifyFallbackNormalDescriptor(
+                    sourceTex2d, decoded.Format, textureIndex, propertyName, shaderName, normalScale, normalDescriptors);
+            }
+        }
+
         renderer.UploadFallbackSceneTexture(textureIndex, decoded, srgb);
         uploaded.Add((textureIndex, srgb));
+        uploadedFormats[(textureIndex, srgb)] = decoded.Format;
         bool hasTransparent = decoded.Format == PreviewTextureFormat.Rgba8Unorm && ScenePbrMaterials.HasTransparentPixels(decoded.Pixels);
         textureMeta.TryGetValue(textureIndex, out var existing);
         textureMeta[textureIndex] = new Scene3DFallbackTextureMetadata(
@@ -1979,6 +2138,80 @@ public sealed class Scene3DVisualCaptureService
             HasSrgbGpu: existing.HasSrgbGpu || srgb,
             HasLinearGpu: existing.HasLinearGpu || !srgb,
             Version: existing.Version + 1);
+    }
+
+    private static FallbackPbrMaterialData EnrichFallbackMaterialData(
+        FallbackPbrMaterialData data,
+        Scene3DRenderItem item,
+        Dictionary<int, MaterialSamplerSettings> textureSamplers,
+        Dictionary<int, NormalMapDescriptor> normalDescriptors)
+    {
+        static MaterialSamplerSettings? ResolveSlotSampler(
+            MaterialSamplerSettings? existing,
+            int texIdx,
+            Dictionary<int, MaterialSamplerSettings> samplers) =>
+            existing is { HasExplicitSettings: true }
+                ? existing
+                : (texIdx >= 0 && samplers.TryGetValue(texIdx, out var found) ? found : existing);
+
+        var baseSampler = ResolveSlotSampler(data.BaseSampler, item.TextureIndex, textureSamplers);
+        var normalSampler = ResolveSlotSampler(data.NormalSampler, item.NormalTextureIndex, textureSamplers);
+        var maskSampler = ResolveSlotSampler(data.MaskSampler, item.MaskTextureIndex, textureSamplers);
+        var emissionSampler = ResolveSlotSampler(data.EmissionSampler, item.EmissionTextureIndex, textureSamplers);
+        var detailAlbedoSampler = ResolveSlotSampler(data.DetailAlbedoSampler, item.DetailAlbedoTextureIndex, textureSamplers);
+        var detailNormalSampler = ResolveSlotSampler(data.DetailNormalSampler, item.DetailNormalTextureIndex, textureSamplers);
+        var heightSampler = ResolveSlotSampler(data.HeightSampler, item.HeightTextureIndex, textureSamplers);
+
+        static NormalMapDescriptor? ResolveNormalDescriptor(
+            NormalMapDescriptor? existing,
+            int texIdx,
+            Dictionary<int, NormalMapDescriptor> descriptors)
+        {
+            if (texIdx < 0 || !descriptors.TryGetValue(texIdx, out var found))
+            {
+                return existing;
+            }
+
+            if (existing == null)
+            {
+                return found;
+            }
+
+            var space = existing.Space == NormalMapSpace.ObjectSpace ? existing.Space : found.Space;
+            var encoding = space == NormalMapSpace.ObjectSpace ? NormalMapEncoding.ObjectSpaceRgb : found.Encoding;
+            var orientation = existing.VerticalOrientation == NormalMapVerticalOrientation.DirectXNegativeY
+                ? existing.VerticalOrientation
+                : found.VerticalOrientation;
+            return found with
+            {
+                Encoding = encoding,
+                Space = space,
+                VerticalOrientation = orientation,
+                ReconstructZ = space != NormalMapSpace.ObjectSpace && found.ReconstructZ,
+                Scale = float.IsFinite(existing.Scale) ? existing.Scale : found.Scale
+            };
+        }
+
+        var normalDesc = ResolveNormalDescriptor(data.NormalMapDescriptor, item.NormalTextureIndex, normalDescriptors);
+        var detailNormalDesc = ResolveNormalDescriptor(data.DetailNormalMapDescriptor, item.DetailNormalTextureIndex, normalDescriptors);
+
+        int wrapU = data.WrapU >= 0 ? data.WrapU : (baseSampler is { HasExplicitSettings: true, WrapU: >= 0 } ? baseSampler.WrapU : -1);
+        int wrapV = data.WrapV >= 0 ? data.WrapV : (baseSampler is { HasExplicitSettings: true, WrapV: >= 0 } ? baseSampler.WrapV : -1);
+
+        return data with
+        {
+            WrapU = wrapU,
+            WrapV = wrapV,
+            BaseSampler = baseSampler,
+            NormalSampler = normalSampler,
+            MaskSampler = maskSampler,
+            EmissionSampler = emissionSampler,
+            DetailAlbedoSampler = detailAlbedoSampler,
+            DetailNormalSampler = detailNormalSampler,
+            HeightSampler = heightSampler,
+            NormalMapDescriptor = normalDesc,
+            DetailNormalMapDescriptor = detailNormalDesc
+        };
     }
 
     private static (Dictionary<(string File, long PathId), Matrix4x4> Transforms, Dictionary<int, Scene3DAnimatedMeshFrame> Meshes)

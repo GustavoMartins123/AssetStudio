@@ -535,7 +535,7 @@ internal sealed unsafe class OpenGlTextureUploader(
         uint wrapV = MapWrap(desc.EffectiveWrapV);
         uint wrapW = MapWrap(desc.EffectiveWrapW);
 
-        bool useAniso = desc.FilterMode > 0 && desc.Anisotropy > 1;
+        bool useAniso = desc.FilterMode > 0 && desc.Anisotropy > 1 && _caps.SupportsAnisotropy;
         uint minFilter;
         uint magFilter;
         if (useAniso)

@@ -73,6 +73,8 @@ namespace AssetStudio.Avalonia
                 Vector3[] localNormal2Data;
                 Vector4[] localColorData;
                 Vector2[]? localUvData;
+                Vector2[]? localUv1Data = null;
+                Vector4[]? localTangentData = null;
                 int[]? localPreviewSubMeshIndexCounts;
                 Matrix4 localModelMatrixData;
                 MeshPreviewGeometryCache? cacheToPersist = null;
@@ -96,6 +98,8 @@ namespace AssetStudio.Avalonia
                     localNormalData = ExtractMeshNormals(m_Normals, m_VertexCount);
                     localColorData = ExtractMeshColors(m_Colors, m_VertexCount);
                     localUvData = uvs ?? BuildPreviewUvData(m_Mesh.m_UV0, m_VertexCount);
+                    localUv1Data = BuildPreviewUvData(m_Mesh.m_UV1, m_VertexCount);
+                    localTangentData = ExtractMeshTangents(m_Mesh.m_Tangents, m_VertexCount);
                     localPreviewSubMeshIndexCounts = BuildSubMeshIndexCounts(m_Mesh, localIndiceData.Length);
 
                     if (densityPercent < PreviewMeshSimplifier.MaxDensityPercent - 0.01f)
@@ -109,6 +113,8 @@ namespace AssetStudio.Avalonia
                             localNormalData = RemapVector3Data(localNormalData, simplified.SourceVertexIndices);
                             localColorData = RemapVector4Data(localColorData, simplified.SourceVertexIndices) ?? localColorData;
                             localUvData = RemapVector2Data(localUvData, simplified.SourceVertexIndices);
+                            localUv1Data = RemapVector2Data(localUv1Data, simplified.SourceVertexIndices);
+                            localTangentData = RemapVector4Data(localTangentData, simplified.SourceVertexIndices);
                         }
                     }
 
@@ -148,7 +154,9 @@ namespace AssetStudio.Avalonia
                     localUvData,
                     localPreviewSubMeshIndexCounts,
                     hasSubMeshTextures,
-                    loadedFromCache);
+                    loadedFromCache,
+                    localUv1Data,
+                    localTangentData);
 
                 if (cacheToPersist != null && currentLoadId == meshLoadCounter)
                 {
@@ -286,6 +294,12 @@ namespace AssetStudio.Avalonia
                 Vector2[]? localUvData = parts.Any(part => part.Uvs != null && part.Uvs.Length == part.Vertices.Length)
                     ? new Vector2[totalVertexCount]
                     : null;
+                Vector2[]? localUv1Data = parts.Any(part => part.Uv1s != null && part.Uv1s.Length == part.Vertices.Length)
+                    ? new Vector2[totalVertexCount]
+                    : null;
+                Vector4[]? localTangentData = parts.Any(part => part.Tangents != null && part.Tangents.Length == part.Vertices.Length)
+                    ? new Vector4[totalVertexCount]
+                    : null;
 
                 var vertexOffset = 0;
                 var indexOffset = 0;
@@ -302,6 +316,16 @@ namespace AssetStudio.Avalonia
                     if (localUvData != null && part.Uvs != null)
                     {
                         Array.Copy(part.Uvs, 0, localUvData, vertexOffset, part.Uvs.Length);
+                    }
+
+                    if (localUv1Data != null && part.Uv1s != null)
+                    {
+                        Array.Copy(part.Uv1s, 0, localUv1Data, vertexOffset, part.Uv1s.Length);
+                    }
+
+                    if (localTangentData != null && part.Tangents != null)
+                    {
+                        Array.Copy(part.Tangents, 0, localTangentData, vertexOffset, part.Tangents.Length);
                     }
 
                     for (var i = 0; i < part.Indices.Length; i++)
@@ -335,7 +359,9 @@ namespace AssetStudio.Avalonia
                     localUvData,
                     localPreviewSubMeshIndexCounts,
                     hasSubMeshTextures,
-                    loadedFromCache);
+                    loadedFromCache,
+                    localUv1Data,
+                    localTangentData);
 
                 if (pendingCacheSaves != null && pendingCacheSaves.Count > 0 && currentLoadId == meshLoadCounter)
                 {
@@ -406,7 +432,9 @@ namespace AssetStudio.Avalonia
             Vector2[]? localUvData,
             int[]? localPreviewSubMeshIndexCounts,
             bool hasSubMeshTextures,
-            bool loadedFromCache)
+            bool loadedFromCache,
+            Vector2[]? localUv1Data = null,
+            Vector4[]? localTangentData = null)
         {
             global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             {
@@ -426,6 +454,8 @@ namespace AssetStudio.Avalonia
                 normal2Data = localNormal2Data;
                 colorData = localColorData;
                 uvData = localUvData;
+                uv1Data = localUv1Data;
+                tangentData = localTangentData;
                 previewSubMeshIndexCounts = localPreviewSubMeshIndexCounts;
                 if (hasSubMeshTextures)
                 {
@@ -461,6 +491,8 @@ namespace AssetStudio.Avalonia
             var localNormalData = ExtractMeshNormals(mesh.m_Normals, mesh.m_VertexCount);
             var localColorData = ExtractMeshColors(mesh.m_Colors, mesh.m_VertexCount);
             var localUvData = uvs ?? BuildPreviewUvData(mesh.m_UV0, mesh.m_VertexCount);
+            var localUv1Data = BuildPreviewUvData(mesh.m_UV1, mesh.m_VertexCount);
+            var localTangentData = ExtractMeshTangents(mesh.m_Tangents, mesh.m_VertexCount);
             var localPreviewSubMeshIndexCounts = BuildSubMeshIndexCounts(mesh, localIndiceData.Length);
 
             if (densityPercent < PreviewMeshSimplifier.MaxDensityPercent - 0.01f)
@@ -474,6 +506,8 @@ namespace AssetStudio.Avalonia
                     localNormalData = RemapVector3Data(localNormalData, simplified.SourceVertexIndices);
                     localColorData = RemapVector4Data(localColorData, simplified.SourceVertexIndices) ?? localColorData;
                     localUvData = RemapVector2Data(localUvData, simplified.SourceVertexIndices);
+                    localUv1Data = RemapVector2Data(localUv1Data, simplified.SourceVertexIndices);
+                    localTangentData = RemapVector4Data(localTangentData, simplified.SourceVertexIndices);
                 }
             }
 
@@ -503,7 +537,10 @@ namespace AssetStudio.Avalonia
                 localUvData,
                 localPreviewSubMeshIndexCounts,
                 min,
-                max);
+                max,
+                fromCache: false,
+                uv1s: localUv1Data,
+                tangents: localTangentData);
         }
 
         private void GenerateSphere(int latitudes, int longitudes)
@@ -513,6 +550,8 @@ namespace AssetStudio.Avalonia
             normal2Data = (Vector3[])vertexData.Clone();
             normalData = (Vector3[])vertexData.Clone();
             uvData = Array.ConvertAll(uvs, uv => new Vector2(uv.X, uv.Y));
+            uv1Data = null;
+            tangentData = null;
             indiceData = indices;
 
             colorData = new Vector4[vertexData.Length];
@@ -533,6 +572,22 @@ namespace AssetStudio.Avalonia
                 Vector3 min,
                 Vector3 max,
                 bool fromCache = false)
+                : this(vertices, indices, normals, colors, uvs, subMeshIndexCounts, min, max, fromCache, uv1s: null, tangents: null)
+            {
+            }
+
+            public MeshPreviewPartGeometry(
+                Vector3[] vertices,
+                int[] indices,
+                Vector3[]? normals,
+                Vector4[] colors,
+                Vector2[]? uvs,
+                int[]? subMeshIndexCounts,
+                Vector3 min,
+                Vector3 max,
+                bool fromCache,
+                Vector2[]? uv1s,
+                Vector4[]? tangents)
             {
                 Vertices = vertices;
                 Indices = indices;
@@ -543,6 +598,8 @@ namespace AssetStudio.Avalonia
                 Min = min;
                 Max = max;
                 FromCache = fromCache;
+                Uv1s = uv1s;
+                Tangents = tangents;
             }
 
             public Vector3[] Vertices { get; }
@@ -550,6 +607,8 @@ namespace AssetStudio.Avalonia
             public Vector3[]? Normals { get; }
             public Vector4[] Colors { get; }
             public Vector2[]? Uvs { get; }
+            public Vector2[]? Uv1s { get; }
+            public Vector4[]? Tangents { get; }
             public int[]? SubMeshIndexCounts { get; }
             public Vector3 Min { get; }
             public Vector3 Max { get; }

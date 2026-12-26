@@ -5,6 +5,76 @@ using AssetStudio.Avalonia.ViewModels;
 
 namespace AssetStudio.Avalonia.Services.Viewport;
 
+internal readonly record struct SceneSamplerBatchKey(
+    int WrapU,
+    int WrapV,
+    int WrapW,
+    int FilterMode,
+    int AnisoLevel,
+    int MipBiasBits,
+    bool HasExplicit)
+{
+    public static SceneSamplerBatchKey From(MaterialSamplerSettings? sampler)
+    {
+        if (sampler == null || !sampler.HasExplicitSettings)
+        {
+            return default;
+        }
+        return new SceneSamplerBatchKey(
+            sampler.WrapU,
+            sampler.WrapV,
+            sampler.WrapW,
+            sampler.FilterMode,
+            sampler.AnisoLevel,
+            BitConverter.SingleToInt32Bits(float.IsFinite(sampler.MipBias) ? sampler.MipBias : 0f),
+            true);
+    }
+
+    public MaterialSamplerSettings? ToSettings()
+        => HasExplicit
+            ? new MaterialSamplerSettings(
+                WrapU,
+                WrapV,
+                WrapW,
+                FilterMode,
+                AnisoLevel,
+                BitConverter.Int32BitsToSingle(MipBiasBits),
+                true)
+            : null;
+}
+
+internal readonly record struct SceneMaterialBatchParams(
+    int NormalEncoding,
+    int DetailNormalEncoding,
+    float OcclusionStrength,
+    System.Numerics.Vector2 MetallicRemap,
+    System.Numerics.Vector2 AoRemap,
+    System.Numerics.Vector2 SmoothnessRemap,
+    System.Numerics.Vector3 SpecularColorLinear,
+    System.Numerics.Vector4 NormalUvScaleOffset,
+    System.Numerics.Vector4 MaskUvScaleOffset,
+    System.Numerics.Vector4 EmissionUvScaleOffset,
+    System.Numerics.Vector4 DetailUvScaleOffset,
+    System.Numerics.Vector4 HeightUvScaleOffset,
+    float DetailAlbedoScale,
+    float DetailNormalScale,
+    float HeightScale,
+    float ParallaxScale,
+    float ClearCoat,
+    float ClearCoatRoughness,
+    float Anisotropy,
+    float Transmission,
+    float Ior,
+    float SubsurfaceMask,
+    System.Numerics.Vector3 SubsurfaceColorLinear,
+    SceneSamplerBatchKey BaseSampler,
+    SceneSamplerBatchKey NormalSampler,
+    SceneSamplerBatchKey MaskSampler,
+    SceneSamplerBatchKey EmissionSampler,
+    SceneSamplerBatchKey DetailAlbedoSampler,
+    SceneSamplerBatchKey DetailNormalSampler,
+    SceneSamplerBatchKey HeightSampler);
+
 internal readonly record struct SceneBatchKey(
     int MeshIndex,
     int TexIndex,
@@ -16,7 +86,12 @@ internal readonly record struct SceneBatchKey(
     bool IsDoubleSided,
     bool IsToon,
     int NormalScaleQuantized,
-    int ShadingMode);
+    int ShadingMode,
+    int DetailAlbedoTexIndex = -1,
+    int DetailNormalTexIndex = -1,
+    int HeightTexIndex = -1,
+    int MaterialFlags = 0,
+    SceneMaterialBatchParams Extended = default);
 
 internal readonly struct SceneDrawSpan
 {
@@ -52,6 +127,14 @@ internal sealed class SessionMaterialSlot
     public MaterialLiveTexturePayload? UploadedNormal;
     public MaterialLiveTexturePayload? UploadedMask;
     public MaterialLiveTexturePayload? UploadedEmission;
+    public MaterialSamplerSettings? UploadedBaseSampler;
+    public MaterialSamplerSettings? UploadedNormalSampler;
+    public MaterialSamplerSettings? UploadedMaskSampler;
+    public MaterialSamplerSettings? UploadedEmissionSampler;
+    public bool UploadedBaseHasMipmaps;
+    public bool UploadedNormalHasMipmaps;
+    public bool UploadedMaskHasMipmaps;
+    public bool UploadedEmissionHasMipmaps;
     public bool BaseHasAlpha;
 }
 
@@ -59,11 +142,30 @@ internal sealed class SessionMaterialSlot
 /// Slots and resident mesh handles are borrowed for Build/Pack only. No GL context is needed.</summary>
 internal sealed class SceneDrawPlanner
 {
+    internal const int BatchFlagNormalFlipGreen = 1 << 0;
+    internal const int BatchFlagDetailNormalFlipGreen = 1 << 1;
+    internal const int BatchFlagSmoothnessFromAlbedoAlpha = 1 << 2;
+    internal const int BatchFlagIsSpecularWorkflow = 1 << 3;
+    internal const int BatchFlagBaseUsesUv1 = 1 << 4;
+    internal const int BatchFlagDetailUsesUv1 = 1 << 5;
+    internal const int BatchFlagHasDetailAlbedo = 1 << 6;
+    internal const int BatchFlagHasDetailNormal = 1 << 7;
+    internal const int BatchFlagHasHeight = 1 << 8;
+    internal const int BatchFlagHasClearCoat = 1 << 9;
+    internal const int BatchFlagHasAnisotropy = 1 << 10;
+    internal const int BatchFlagHasTransmission = 1 << 11;
+    internal const int BatchFlagHasSubsurface = 1 << 12;
+
+    private static readonly System.Numerics.Vector2 IdentityRemap = new(0f, 1f);
+
     private const int InstanceFloatStride = 32; // 16 mat4 + 4 tint + 4 uvScaleOffset + 4 pbrParams + 4 emissionAndMode
     internal const int LiveOverrideBaseTexSentinel = -2;
     internal const int LiveOverrideNormalTexSentinel = -3;
     internal const int LiveOverrideMaskTexSentinel = -4;
     internal const int LiveOverrideEmissionTexSentinel = -5;
+    internal const int LiveOverrideDetailAlbedoTexSentinel = -6;
+    internal const int LiveOverrideDetailNormalTexSentinel = -7;
+    internal const int LiveOverrideHeightTexSentinel = -8;
     internal const int SessionOverrideSentinelBase = -100;
     private const int SessionOverrideChannelCount = 4;
     private const int SessionChannelBase = 0;
@@ -146,6 +248,9 @@ internal sealed class SceneDrawPlanner
             int texId1,
             int texId2,
             int texId3,
+            int texId4,
+            int texId5,
+            int texId6,
             bool tex0HasAlpha)
         {
             Item = item;
@@ -155,6 +260,9 @@ internal sealed class SceneDrawPlanner
             TexId1 = texId1;
             TexId2 = texId2;
             TexId3 = texId3;
+            TexId4 = texId4;
+            TexId5 = texId5;
+            TexId6 = texId6;
             Tex0HasAlpha = tex0HasAlpha;
         }
 
@@ -165,6 +273,9 @@ internal sealed class SceneDrawPlanner
         public int TexId1 { get; }
         public int TexId2 { get; }
         public int TexId3 { get; }
+        public int TexId4 { get; }
+        public int TexId5 { get; }
+        public int TexId6 { get; }
         public bool Tex0HasAlpha { get; }
     }
 
@@ -247,6 +358,8 @@ internal sealed class SceneDrawPlanner
                 NormalTexture = null;
                 MaskTexture = null;
                 EmissionTexture = null;
+                ShaderTextureOverrides = null;
+                Surface = null;
                 return;
             }
 
@@ -275,6 +388,8 @@ internal sealed class SceneDrawPlanner
             NormalTexture = ov.NormalTexture;
             MaskTexture = ov.MaskTexture;
             EmissionTexture = ov.EmissionTexture;
+            ShaderTextureOverrides = ov.ShaderTextureOverrides;
+            Surface = ov.Surface;
         }
 
         public bool HasValue { get; }
@@ -302,6 +417,8 @@ internal sealed class SceneDrawPlanner
         public MaterialLiveTexturePayload? NormalTexture { get; }
         public MaterialLiveTexturePayload? MaskTexture { get; }
         public MaterialLiveTexturePayload? EmissionTexture { get; }
+        public IReadOnlyDictionary<string, MaterialLiveTexturePayload?>? ShaderTextureOverrides { get; }
+        public MaterialPbrSurface? Surface { get; }
 
         public bool Matches(MaterialLivePreviewOverride? ov)
         {
@@ -333,8 +450,38 @@ internal sealed class SceneDrawPlanner
                 && ReferenceEquals(NormalTexture, ov.NormalTexture)
                 && ReferenceEquals(MaskTexture, ov.MaskTexture)
                 && ReferenceEquals(EmissionTexture, ov.EmissionTexture)
+                && ShaderTextureOverridesMatch(ShaderTextureOverrides, ov.ShaderTextureOverrides)
+                && ReferenceEquals(Surface, ov.Surface)
                 && string.Equals(MaterialSourceFileName, ov.MaterialSourceFileName, StringComparison.Ordinal)
                 && string.Equals(MaterialName, ov.MaterialName, StringComparison.Ordinal);
+        }
+
+        private static bool ShaderTextureOverridesMatch(
+            IReadOnlyDictionary<string, MaterialLiveTexturePayload?>? a,
+            IReadOnlyDictionary<string, MaterialLiveTexturePayload?>? b)
+        {
+            if (ReferenceEquals(a, b))
+            {
+                return true;
+            }
+            int countA = a?.Count ?? 0;
+            int countB = b?.Count ?? 0;
+            if (countA != countB)
+            {
+                return false;
+            }
+            if (countA == 0)
+            {
+                return true;
+            }
+            foreach (var kvp in a!)
+            {
+                if (!b!.TryGetValue(kvp.Key, out var otherVal) || !ReferenceEquals(kvp.Value, otherVal))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 
@@ -398,11 +545,16 @@ internal sealed class SceneDrawPlanner
     private bool _cachedEnableSceneTextures;
     private bool _cachedUsePbrShader;
     private bool _cachedIsUnifiedSingle;
+    private IReadOnlyList<Scene3DTextureRef>? _cachedUniqueTextures;
+    private int _cachedUniqueTexturesCount;
     private MaterialOverrideSnapshot _cachedLiveOverride;
     private int _cachedLiveBaseTexId;
     private int _cachedLiveNormalTexId;
     private int _cachedLiveMaskTexId;
     private int _cachedLiveEmissionTexId;
+    private int _cachedLiveDetailAlbedoTexId;
+    private int _cachedLiveDetailNormalTexId;
+    private int _cachedLiveHeightTexId;
     private bool _cachedLiveBaseHasAlpha;
     private int _cachedVisibleOpaque;
     private int _cachedVisibleOverlay;
@@ -524,13 +676,18 @@ internal sealed class SceneDrawPlanner
         MaterialLivePreviewOverride? liveOverride, Scene3DLiveTransformOverride[] transformOverrides,
         SessionMaterialSlot[] sessionSlots, OpenTK.Mathematics.Vector4[]? singleAssetTints,
         int liveOverrideBaseTexId, int liveOverrideNormalTexId, int liveOverrideMaskTexId, int liveOverrideEmissionTexId,
-        bool liveOverrideBaseHasAlpha)
+        bool liveOverrideBaseHasAlpha,
+        IReadOnlyList<Scene3DTextureRef>? uniqueTextures = null,
+        int liveOverrideDetailAlbedoTexId = 0,
+        int liveOverrideDetailNormalTexId = 0,
+        int liveOverrideHeightTexId = 0)
     {
         if (MatchesCachedBuild(
             sceneFrustumVisibleScratch, gpuMeshes, animatedItemMeshIndices, gpuTextures, gpuTexAlpha,
             enableSceneTextures, usePbrShader, isUnifiedSingle, liveOverride, transformOverrides,
             sessionSlots, singleAssetTints, liveOverrideBaseTexId, liveOverrideNormalTexId,
-            liveOverrideMaskTexId, liveOverrideEmissionTexId, liveOverrideBaseHasAlpha))
+            liveOverrideMaskTexId, liveOverrideEmissionTexId, liveOverrideBaseHasAlpha, uniqueTextures,
+            liveOverrideDetailAlbedoTexId, liveOverrideDetailNormalTexId, liveOverrideHeightTexId))
         {
             return (_cachedVisibleOpaque, _cachedVisibleOverlay);
         }
@@ -569,12 +726,15 @@ internal sealed class SceneDrawPlanner
             int texId1 = usePbrShader ? ResolveUploadedTexId(gpuTextures, item.NormalTextureIndex) : 0;
             int texId2 = usePbrShader ? ResolveUploadedTexId(gpuTextures, item.MaskTextureIndex) : 0;
             int texId3 = usePbrShader ? ResolveUploadedTexId(gpuTextures, item.EmissionTextureIndex) : 0;
+            int texId4 = usePbrShader ? ResolveUploadedTexId(gpuTextures, item.DetailAlbedoTextureIndex) : 0;
+            int texId5 = usePbrShader ? ResolveUploadedTexId(gpuTextures, item.DetailNormalTextureIndex) : 0;
+            int texId6 = usePbrShader ? ResolveUploadedTexId(gpuTextures, item.HeightTextureIndex) : 0;
             bool tex0HasAlpha = enableSceneTextures
                 && texId0 != 0
                 && gpuTexAlpha != null
                 && (uint)item.TextureIndex < (uint)gpuTexAlpha.Length
                 && gpuTexAlpha[item.TextureIndex];
-            _cachedItemStates.Add(new CachedItemState(item, effectiveMeshIdx, gpuMesh, texId0, texId1, texId2, texId3, tex0HasAlpha));
+            _cachedItemStates.Add(new CachedItemState(item, effectiveMeshIdx, gpuMesh, texId0, texId1, texId2, texId3, texId4, texId5, texId6, tex0HasAlpha));
 
             if (gpuMesh == null)
             {
@@ -631,8 +791,40 @@ internal sealed class SceneDrawPlanner
 
             float effectiveNormalScale = isLiveOverridden ? itemOverride!.NormalScale : item.NormalScale;
             int normalScaleQuantized = effectiveNormalIdx != -1
-                ? Math.Clamp((int)MathF.Round(effectiveNormalScale * 100f), 0, 400)
+                ? QuantizeSignedNormalScale(effectiveNormalScale)
                 : 100;
+
+            int origDetailAlbedoIdx = usePbrShader && texId4 != 0 ? item.DetailAlbedoTextureIndex : -1;
+            int origDetailNormalIdx = usePbrShader && texId5 != 0 ? item.DetailNormalTextureIndex : -1;
+            int origHeightIdx = usePbrShader && texId6 != 0 ? item.HeightTextureIndex : -1;
+            var effectiveRecon = (isLiveOverridden ? itemOverride!.Surface.Reconstructed : null) ?? item.ReconstructedMaterial;
+            int effectiveDetailAlbedoIdx = (usePbrShader && isLiveOverridden)
+                ? ResolveSecondaryLiveChannelTexIndex(
+                    itemOverride!,
+                    effectiveRecon?.GetTextureBinding("DetailAlbedo")?.PropertyName,
+                    Services.Scene3D.SceneMaterialResolver.DetailAlbedoTextureSlotOrder,
+                    LiveOverrideDetailAlbedoTexSentinel,
+                    liveOverrideDetailAlbedoTexId,
+                    origDetailAlbedoIdx)
+                : origDetailAlbedoIdx;
+            int effectiveDetailNormalIdx = (usePbrShader && isLiveOverridden)
+                ? ResolveSecondaryLiveChannelTexIndex(
+                    itemOverride!,
+                    effectiveRecon?.GetTextureBinding("DetailNormal")?.PropertyName,
+                    Services.Scene3D.SceneMaterialResolver.DetailNormalTextureSlotOrder,
+                    LiveOverrideDetailNormalTexSentinel,
+                    liveOverrideDetailNormalTexId,
+                    origDetailNormalIdx)
+                : origDetailNormalIdx;
+            int effectiveHeightIdx = (usePbrShader && isLiveOverridden)
+                ? ResolveSecondaryLiveChannelTexIndex(
+                    itemOverride!,
+                    effectiveRecon?.GetTextureBinding("Height")?.PropertyName,
+                    Services.Scene3D.SceneMaterialResolver.HeightTextureSlotOrder,
+                    LiveOverrideHeightTexSentinel,
+                    liveOverrideHeightTexId,
+                    origHeightIdx)
+                : origHeightIdx;
 
             int effectiveMaskPackingKind = 0;
             if (effectiveMaskIdx != -1)
@@ -661,6 +853,20 @@ internal sealed class SceneDrawPlanner
                 effectiveTintW *= singleAssetTints[item.Index].W;
             }
 
+            BuildExtendedBatchState(
+                item,
+                isLiveOverridden ? itemOverride : null,
+                effectiveTexIdx,
+                effectiveNormalIdx,
+                effectiveMaskIdx,
+                effectiveEmissionIdx,
+                effectiveDetailAlbedoIdx,
+                effectiveDetailNormalIdx,
+                effectiveHeightIdx,
+                uniqueTextures,
+                out int materialFlags,
+                out SceneMaterialBatchParams extendedParams);
+
             var bucketKey = new SceneBatchKey(
                 MeshIndex: effectiveMeshIdx,
                 TexIndex: effectiveTexIdx,
@@ -672,7 +878,12 @@ internal sealed class SceneDrawPlanner
                 IsDoubleSided: effectiveIsDoubleSided,
                 IsToon: effectiveIsToon,
                 NormalScaleQuantized: normalScaleQuantized,
-                ShadingMode: effectiveShadingMode);
+                ShadingMode: effectiveShadingMode,
+                DetailAlbedoTexIndex: effectiveDetailAlbedoIdx,
+                DetailNormalTexIndex: effectiveDetailNormalIdx,
+                HeightTexIndex: effectiveHeightIdx,
+                MaterialFlags: materialFlags,
+                Extended: extendedParams);
 
             bool texHasAlpha = enableSceneTextures
                 && (effectiveTexIdx == LiveOverrideBaseTexSentinel
@@ -734,7 +945,8 @@ internal sealed class SceneDrawPlanner
             liveOverrideBaseTexId, liveOverrideNormalTexId, liveOverrideMaskTexId,
             liveOverrideEmissionTexId, liveOverrideBaseHasAlpha,
             transformOverrides, sessionSlots, singleAssetTints,
-            visibleOpaque, visibleOverlay);
+            visibleOpaque, visibleOverlay, uniqueTextures,
+            liveOverrideDetailAlbedoTexId, liveOverrideDetailNormalTexId, liveOverrideHeightTexId);
 
         return (visibleOpaque, visibleOverlay);
     }
@@ -959,6 +1171,69 @@ internal sealed class SceneDrawPlanner
             _ => fallbackOriginalIdx
         };
 
+    internal static bool TryResolveSecondaryTextureOverride(
+        MaterialLivePreviewOverride? liveOverride,
+        string? bindingPropertyName,
+        ReadOnlySpan<string> slotOrder,
+        out MaterialLiveTexturePayload? payload)
+    {
+        payload = null;
+        if (liveOverride == null || liveOverride.ShaderTextureOverrides.Count == 0)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(bindingPropertyName)
+            && liveOverride.ShaderTextureOverrides.TryGetValue(bindingPropertyName, out payload))
+        {
+            return true;
+        }
+
+        for (int i = 0; i < slotOrder.Length; i++)
+        {
+            if (liveOverride.ShaderTextureOverrides.TryGetValue(slotOrder[i], out payload))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int ResolveSecondaryLiveChannelTexIndex(
+        MaterialLivePreviewOverride liveOverride,
+        string? bindingPropertyName,
+        ReadOnlySpan<string> slotOrder,
+        int sentinel,
+        int liveGlTexId,
+        int fallbackOriginalIdx)
+    {
+        if (!TryResolveSecondaryTextureOverride(liveOverride, bindingPropertyName, slotOrder, out var payload))
+        {
+            return fallbackOriginalIdx;
+        }
+
+        if (payload == null)
+        {
+            return -1;
+        }
+
+        return liveGlTexId != 0 ? sentinel : fallbackOriginalIdx;
+    }
+
+    private static int QuantizeSignedNormalScale(float scale)
+    {
+        if (!float.IsFinite(scale))
+        {
+            return 100;
+        }
+
+        double scaled = Math.Round((double)scale * 100.0);
+        if (scaled >= int.MaxValue) return int.MaxValue;
+        if (scaled <= int.MinValue) return int.MinValue;
+        return (int)scaled;
+    }
+
     private void BuildOverrideLookups(
         Scene3DLiveTransformOverride[] transformOverrides,
         SessionMaterialSlot[] sessionSlots)
@@ -1161,18 +1436,27 @@ internal sealed class SceneDrawPlanner
         int liveNormalTexId,
         int liveMaskTexId,
         int liveEmissionTexId,
-        bool liveBaseHasAlpha)
+        bool liveBaseHasAlpha,
+        IReadOnlyList<Scene3DTextureRef>? uniqueTextures,
+        int liveDetailAlbedoTexId,
+        int liveDetailNormalTexId,
+        int liveHeightTexId)
     {
         if (!_buildCacheValid
             || visibleItems.Count != _cachedItemStates.Count
             || _cachedEnableSceneTextures != enableSceneTextures
             || _cachedUsePbrShader != usePbrShader
             || _cachedIsUnifiedSingle != isUnifiedSingle
+            || !ReferenceEquals(_cachedUniqueTextures, uniqueTextures)
+            || _cachedUniqueTexturesCount != (uniqueTextures?.Count ?? 0)
             || !_cachedLiveOverride.Matches(liveOverride)
             || _cachedLiveBaseTexId != liveBaseTexId
             || _cachedLiveNormalTexId != liveNormalTexId
             || _cachedLiveMaskTexId != liveMaskTexId
             || _cachedLiveEmissionTexId != liveEmissionTexId
+            || _cachedLiveDetailAlbedoTexId != liveDetailAlbedoTexId
+            || _cachedLiveDetailNormalTexId != liveDetailNormalTexId
+            || _cachedLiveHeightTexId != liveHeightTexId
             || _cachedLiveBaseHasAlpha != liveBaseHasAlpha
             || !TransformOverridesMatch(transformOverrides)
             || !SessionSlotsMatch(sessionSlots)
@@ -1218,7 +1502,10 @@ internal sealed class SceneDrawPlanner
             {
                 if (ResolveUploadedTexId(gpuTextures, item.NormalTextureIndex) != cached.TexId1
                     || ResolveUploadedTexId(gpuTextures, item.MaskTextureIndex) != cached.TexId2
-                    || ResolveUploadedTexId(gpuTextures, item.EmissionTextureIndex) != cached.TexId3)
+                    || ResolveUploadedTexId(gpuTextures, item.EmissionTextureIndex) != cached.TexId3
+                    || ResolveUploadedTexId(gpuTextures, item.DetailAlbedoTextureIndex) != cached.TexId4
+                    || ResolveUploadedTexId(gpuTextures, item.DetailNormalTextureIndex) != cached.TexId5
+                    || ResolveUploadedTexId(gpuTextures, item.HeightTextureIndex) != cached.TexId6)
                 {
                     return false;
                 }
@@ -1298,16 +1585,25 @@ internal sealed class SceneDrawPlanner
         SessionMaterialSlot[] sessionSlots,
         OpenTK.Mathematics.Vector4[]? singleAssetTints,
         int visibleOpaque,
-        int visibleOverlay)
+        int visibleOverlay,
+        IReadOnlyList<Scene3DTextureRef>? uniqueTextures,
+        int liveDetailAlbedoTexId,
+        int liveDetailNormalTexId,
+        int liveHeightTexId)
     {
         _cachedEnableSceneTextures = enableSceneTextures;
         _cachedUsePbrShader = usePbrShader;
         _cachedIsUnifiedSingle = isUnifiedSingle;
+        _cachedUniqueTextures = uniqueTextures;
+        _cachedUniqueTexturesCount = uniqueTextures?.Count ?? 0;
         _cachedLiveOverride = new MaterialOverrideSnapshot(liveOverride);
         _cachedLiveBaseTexId = liveBaseTexId;
         _cachedLiveNormalTexId = liveNormalTexId;
         _cachedLiveMaskTexId = liveMaskTexId;
         _cachedLiveEmissionTexId = liveEmissionTexId;
+        _cachedLiveDetailAlbedoTexId = liveDetailAlbedoTexId;
+        _cachedLiveDetailNormalTexId = liveDetailNormalTexId;
+        _cachedLiveHeightTexId = liveHeightTexId;
         _cachedLiveBaseHasAlpha = liveBaseHasAlpha;
         _cachedVisibleOpaque = visibleOpaque;
         _cachedVisibleOverlay = visibleOverlay;
@@ -1397,6 +1693,173 @@ internal sealed class SceneDrawPlanner
         dst[offset + 29] = em.Y;
         dst[offset + 30] = em.Z;
         dst[offset + 31] = useOverride ? liveOverride!.AlphaMode : item.AlphaMode;
+    }
+
+    private static void BuildExtendedBatchState(
+        Scene3DRenderItem item,
+        MaterialLivePreviewOverride? liveOverride,
+        int effectiveTexIdx,
+        int effectiveNormalIdx,
+        int effectiveMaskIdx,
+        int effectiveEmissionIdx,
+        int effectiveDetailAlbedoIdx,
+        int effectiveDetailNormalIdx,
+        int effectiveHeightIdx,
+        IReadOnlyList<Scene3DTextureRef>? uniqueTextures,
+        out int flags,
+        out SceneMaterialBatchParams extended)
+    {
+        var recon = liveOverride?.Surface.Reconstructed ?? item.ReconstructedMaterial;
+        var liveSurface = liveOverride != null
+            && (liveOverride.Surface.Reconstructed != null || !string.IsNullOrEmpty(liveOverride.Surface.ShaderName))
+            ? liveOverride.Surface
+            : null;
+
+        static MaterialSamplerSettings? LookupRefSampler(IReadOnlyList<Scene3DTextureRef>? refs, int idx)
+            => refs != null && idx >= 0 && idx < refs.Count ? refs[idx].Sampler : null;
+
+        static NormalMapDescriptor? LookupRefNormal(IReadOnlyList<Scene3DTextureRef>? refs, int idx)
+            => refs != null && idx >= 0 && idx < refs.Count ? refs[idx].NormalDescriptor : null;
+
+        static int EncodeNormal(NormalMapDescriptor? descriptor) => descriptor == null
+            ? 0
+            : descriptor.Space == NormalMapSpace.ObjectSpace || descriptor.Encoding == NormalMapEncoding.ObjectSpaceRgb
+                ? 2
+                : 0;
+
+        static bool ShouldFlipGreen(NormalMapDescriptor? descriptor)
+            => descriptor != null
+                && descriptor.Space != NormalMapSpace.ObjectSpace
+                && descriptor.Encoding != NormalMapEncoding.ObjectSpaceRgb
+                && descriptor.VerticalOrientation == NormalMapVerticalOrientation.DirectXNegativeY;
+
+        static System.Numerics.Vector4 SafeSt(System.Numerics.Vector4 st)
+            => MathF.Abs(st.X) <= 1e-6f && MathF.Abs(st.Y) <= 1e-6f
+                ? new System.Numerics.Vector4(
+                    1f,
+                    1f,
+                    float.IsFinite(st.Z) ? st.Z : 0f,
+                    float.IsFinite(st.W) ? st.W : 0f)
+                : st;
+
+        static System.Numerics.Vector2 SafeRemap(System.Numerics.Vector2 r)
+            => r.X == 0f && r.Y == 0f ? IdentityRemap : r;
+
+        static System.Numerics.Vector4 BindingSt(MaterialTextureBinding? b, System.Numerics.Vector4 fallback)
+            => b != null ? SafeSt(new System.Numerics.Vector4(b.Scale.X, b.Scale.Y, b.Offset.X, b.Offset.Y)) : SafeSt(fallback);
+
+        static float SrgbToLinearChannel(float c)
+        {
+            float x = MathF.Max(c, 0f);
+            return x <= 0.04045f ? x / 12.92f : MathF.Pow((x + 0.055f) / 1.055f, 2.4f);
+        }
+
+        static System.Numerics.Vector3 SrgbToLinear(System.Numerics.Vector3 c)
+            => new(SrgbToLinearChannel(c.X), SrgbToLinearChannel(c.Y), SrgbToLinearChannel(c.Z));
+
+        var baseBinding = recon?.GetTextureBinding("BaseColor");
+        var normalBinding = recon?.GetTextureBinding("Normal");
+        var maskBinding = recon?.GetTextureBinding("MetallicRoughness")
+            ?? recon?.GetTextureBinding("MaskMap")
+            ?? recon?.GetTextureBinding("Occlusion")
+            ?? recon?.GetTextureBinding("Specular");
+        var emissionBinding = recon?.GetTextureBinding("Emission");
+        var detailAlbedoBinding = recon?.GetTextureBinding("DetailAlbedo");
+        var detailNormalBinding = recon?.GetTextureBinding("DetailNormal");
+        var heightBinding = recon?.GetTextureBinding("Height");
+
+        var normalDesc = normalBinding?.NormalMap ?? item.NormalMapDescriptor ?? LookupRefNormal(uniqueTextures, effectiveNormalIdx);
+        var detailNormalDesc = detailNormalBinding?.NormalMap ?? item.DetailNormalMapDescriptor ?? LookupRefNormal(uniqueTextures, effectiveDetailNormalIdx);
+
+        int normalEncoding = EncodeNormal(normalDesc);
+        int detailNormalEncoding = EncodeNormal(detailNormalDesc);
+
+        int baseUvChannel = baseBinding?.UvChannel ?? item.BaseUvChannel;
+        int detailUvChannel = detailAlbedoBinding?.UvChannel ?? detailNormalBinding?.UvChannel ?? item.DetailUvChannel;
+        int effectiveMaskKindForSmoothness = liveOverride != null
+            ? (liveOverride.MaskPackingKind > 0 ? liveOverride.MaskPackingKind : item.MaskPackingKind)
+            : item.MaskPackingKind;
+        bool smoothnessFromAlbedoAlpha = (recon != null && recon.SmoothnessTextureChannel == 1)
+            || item.SmoothnessFromAlbedoAlpha
+            || effectiveMaskKindForSmoothness == 9;
+        bool isSpecularWorkflow = liveSurface != null
+            ? (liveSurface.Workflow == MaterialPbrWorkflow.SpecularGlossiness || (recon?.Workflow == MaterialPbrWorkflow.SpecularGlossiness))
+            : item.IsSpecularWorkflow;
+
+        float occlusionStrength = liveSurface != null ? liveSurface.OcclusionStrength : item.OcclusionStrength;
+        var metallicRemap = liveSurface != null
+            ? SafeRemap(new System.Numerics.Vector2(liveSurface.MetallicRemapMin, liveSurface.MetallicRemapMax))
+            : SafeRemap(item.MetallicRemap);
+        var aoRemap = liveSurface != null
+            ? SafeRemap(new System.Numerics.Vector2(liveSurface.AoRemapMin, liveSurface.AoRemapMax))
+            : SafeRemap(item.AoRemap);
+        var smoothnessRemap = liveSurface != null
+            ? SafeRemap(new System.Numerics.Vector2(liveSurface.SmoothnessRemapMin, liveSurface.SmoothnessRemapMax))
+            : SafeRemap(item.SmoothnessRemap);
+
+        var specSrgb = liveSurface != null ? liveSurface.SpecularColor : item.SpecularColor;
+        var specLinear = SrgbToLinear(specSrgb);
+        var sssLinear = SrgbToLinear(item.SubsurfaceColor);
+
+        float detailAlbedoScale = recon != null
+            ? Services.Scene3D.SceneMaterialResolver.ResolveDetailAlbedoScale(recon, floatMap: null, item.DetailAlbedoScale)
+            : item.DetailAlbedoScale;
+        float detailNormalScale = recon != null ? recon.DetailNormal : item.DetailNormalScale;
+        float heightScale = recon != null ? recon.Height : item.HeightScale;
+        float parallaxScale = recon != null ? recon.Parallax : item.ParallaxScale;
+        float clearCoat = liveSurface != null ? liveSurface.ClearCoat : item.ClearCoat;
+        float clearCoatRoughness = liveSurface != null ? liveSurface.ClearCoatRoughness : item.ClearCoatRoughness;
+        float anisotropy = recon != null ? recon.Anisotropy : item.Anisotropy;
+        float transmission = liveSurface != null ? liveSurface.Transmission : item.Transmission;
+        float ior = liveSurface != null ? liveSurface.Ior : item.Ior;
+        float sssMask = recon != null ? recon.SubsurfaceScattering : item.SubsurfaceMask;
+
+        flags = 0;
+        if (ShouldFlipGreen(normalDesc)) flags |= BatchFlagNormalFlipGreen;
+        if (ShouldFlipGreen(detailNormalDesc)) flags |= BatchFlagDetailNormalFlipGreen;
+        if (smoothnessFromAlbedoAlpha) flags |= BatchFlagSmoothnessFromAlbedoAlpha;
+        if (isSpecularWorkflow) flags |= BatchFlagIsSpecularWorkflow;
+        if (baseUvChannel == 1) flags |= BatchFlagBaseUsesUv1;
+        if (detailUvChannel == 1) flags |= BatchFlagDetailUsesUv1;
+        if (effectiveDetailAlbedoIdx != -1) flags |= BatchFlagHasDetailAlbedo;
+        if (effectiveDetailNormalIdx != -1) flags |= BatchFlagHasDetailNormal;
+        if (effectiveHeightIdx != -1) flags |= BatchFlagHasHeight;
+        if (clearCoat > 1e-4f) flags |= BatchFlagHasClearCoat;
+        if (MathF.Abs(anisotropy) > 1e-4f) flags |= BatchFlagHasAnisotropy;
+        if (transmission > 1e-4f) flags |= BatchFlagHasTransmission;
+        if (sssMask > 1e-4f) flags |= BatchFlagHasSubsurface;
+
+        extended = new SceneMaterialBatchParams(
+            NormalEncoding: normalEncoding,
+            DetailNormalEncoding: detailNormalEncoding,
+            OcclusionStrength: Math.Clamp(occlusionStrength, 0f, 1f),
+            MetallicRemap: metallicRemap,
+            AoRemap: aoRemap,
+            SmoothnessRemap: smoothnessRemap,
+            SpecularColorLinear: specLinear,
+            NormalUvScaleOffset: BindingSt(normalBinding, item.NormalUvScaleOffset),
+            MaskUvScaleOffset: BindingSt(maskBinding, item.MaskUvScaleOffset),
+            EmissionUvScaleOffset: BindingSt(emissionBinding, item.EmissionUvScaleOffset),
+            DetailUvScaleOffset: BindingSt(detailAlbedoBinding ?? detailNormalBinding, item.DetailUvScaleOffset),
+            HeightUvScaleOffset: BindingSt(heightBinding, item.HeightUvScaleOffset),
+            DetailAlbedoScale: detailAlbedoScale,
+            DetailNormalScale: detailNormalScale,
+            HeightScale: heightScale,
+            ParallaxScale: parallaxScale,
+            ClearCoat: Math.Clamp(clearCoat, 0f, 1f),
+            ClearCoatRoughness: Math.Clamp(clearCoatRoughness, 0.04f, 1f),
+            Anisotropy: Math.Clamp(anisotropy, -1f, 1f),
+            Transmission: Math.Clamp(transmission, 0f, 1f),
+            Ior: MathF.Max(ior, 1.001f),
+            SubsurfaceMask: Math.Clamp(sssMask, 0f, 1f),
+            SubsurfaceColorLinear: sssLinear,
+            BaseSampler: SceneSamplerBatchKey.From(baseBinding?.Sampler ?? item.BaseSampler ?? LookupRefSampler(uniqueTextures, effectiveTexIdx)),
+            NormalSampler: SceneSamplerBatchKey.From(normalBinding?.Sampler ?? item.NormalSampler ?? LookupRefSampler(uniqueTextures, effectiveNormalIdx)),
+            MaskSampler: SceneSamplerBatchKey.From(maskBinding?.Sampler ?? item.MaskSampler ?? LookupRefSampler(uniqueTextures, effectiveMaskIdx)),
+            EmissionSampler: SceneSamplerBatchKey.From(emissionBinding?.Sampler ?? item.EmissionSampler ?? LookupRefSampler(uniqueTextures, effectiveEmissionIdx)),
+            DetailAlbedoSampler: SceneSamplerBatchKey.From(detailAlbedoBinding?.Sampler ?? item.DetailAlbedoSampler ?? LookupRefSampler(uniqueTextures, effectiveDetailAlbedoIdx)),
+            DetailNormalSampler: SceneSamplerBatchKey.From(detailNormalBinding?.Sampler ?? item.DetailNormalSampler ?? LookupRefSampler(uniqueTextures, effectiveDetailNormalIdx)),
+            HeightSampler: SceneSamplerBatchKey.From(heightBinding?.Sampler ?? item.HeightSampler ?? LookupRefSampler(uniqueTextures, effectiveHeightIdx)));
     }
 
     private static int EncodeSessionSentinel(int slotIndex, int channel)
