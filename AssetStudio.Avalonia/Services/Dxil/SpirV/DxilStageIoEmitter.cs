@@ -101,6 +101,42 @@ internal sealed class DxilStageIoEmitter
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, globalVar, val);
                 continue;
             }
+            if (info.IsBuiltIn && info.BuiltInKind == SpirVBuiltIn.SampleMask)
+            {
+                uint globalVar = info.RowGlobalVarIds[0];
+                if (!flushedGlobals.Add(globalVar)) continue;
+                uint val = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Load, _ctx.TUint, val, info.RowShadowVarIds[0]);
+                uint ptrMask = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, _ctx.GetPointerType(SpirVStorageClass.Output, _ctx.TUint), ptrMask, globalVar, _ctx.CInt0);
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, ptrMask, val);
+                continue;
+            }
+            if (info.IsBuiltIn && info.BuiltInKind is SpirVBuiltIn.ClipDistance or SpirVBuiltIn.CullDistance)
+            {
+                int memberIdx = info.BuiltInKind == SpirVBuiltIn.ClipDistance
+                    ? 1
+                    : (_ctx.OutClipDistVar != 0 ? 2 : 1);
+                var map = info.BuiltInKind == SpirVBuiltIn.ClipDistance ? _ctx.ClipDistOutputMap : _ctx.CullDistOutputMap;
+                if (!map.TryGetValue(info.Elem.Id, out var range)) continue;
+                uint ptrFloat = _ctx.GetPointerType(SpirVStorageClass.Output, _ctx.TFloat);
+                for (int r = 0; r < info.RowShadowVarIds.Length; r++)
+                {
+                    uint vecVal = _ctx.AllocId();
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Load, _ctx.TVec4, vecVal, info.RowShadowVarIds[r]);
+                    for (uint c = 0; c < (uint)Math.Max(1, info.Elem.Cols); c++)
+                    {
+                        uint compIdx = range.BaseIndex + (uint)(r * Math.Max(1, info.Elem.Cols)) + c;
+                        if (compIdx >= range.BaseIndex + range.Count) break;
+                        uint f = _ctx.AllocId();
+                        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.CompositeExtract, _ctx.TFloat, f, vecVal, (uint)info.Elem.StartCol + c);
+                        uint dstPtr = _ctx.AllocId();
+                        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, ptrFloat, dstPtr, _ctx.VsPerVertexVar, _ctx.ConstS32(memberIdx), _ctx.ConstU32(compIdx));
+                        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, dstPtr, f);
+                    }
+                }
+                continue;
+            }
             uint vecType = _types.Vec4ForComp(info.CompSpvType);
             for (int r = 0; r < info.RowGlobalVarIds.Length; r++)
             {
@@ -170,6 +206,14 @@ internal sealed class DxilStageIoEmitter
                 }
                 uint u = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Select, _ctx.TUint, u, b, _ctx.CUint1, _ctx.CUint0);
+                return new SpvVal(u, SpvScalarKind.Uint, 32);
+            }
+            if (sig.BuiltInKind == SpirVBuiltIn.SampleMask)
+            {
+                uint ptrMask = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, _ctx.GetPointerType(SpirVStorageClass.Input, _ctx.TUint), ptrMask, rowVarId, _ctx.CInt0);
+                uint u = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Load, _ctx.TUint, u, ptrMask);
                 return new SpvVal(u, SpvScalarKind.Uint, 32);
             }
             if (sig.BuiltInKind == SpirVBuiltIn.FragCoord)
@@ -248,6 +292,12 @@ internal sealed class DxilStageIoEmitter
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, shadowVarId, s);
             return;
         }
+        if (sig.IsBuiltIn && sig.BuiltInKind == SpirVBuiltIn.SampleMask)
+        {
+            uint u = _ctx.CoerceScalar(val, SpvScalarKind.Uint);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, shadowVarId, u);
+            return;
+        }
         if (sig.IsBuiltIn && sig.BuiltInKind == SpirVBuiltIn.FragDepth)
         {
             uint f = _ctx.CoerceScalar(val, SpvScalarKind.Float);
@@ -296,8 +346,14 @@ internal sealed class DxilStageIoEmitter
 
     private int ComputeSignatureLocation(int startRow, int rowOffset)
     {
-        long loc = (long)Math.Max(0, startRow) + rowOffset;
-        if (loc < 0 || loc > int.MaxValue)
+        if (startRow < 0)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                $"DXIL signature element has unallocated negative StartRow ({startRow}).");
+        }
+        long loc = (long)startRow + rowOffset;
+        if (loc > int.MaxValue)
         {
             throw SpirVTranslationDiagnostics.InvalidBytecode(
                 _ctx.StageName,
@@ -350,14 +406,52 @@ internal sealed class DxilStageIoEmitter
             _ctx.InputSigs[elem.Id] = new InputSigInfo(elem, rowVars, compType, false, 0u);
         }
 
-        // gl_PerVertex for SV_Position
+        // gl_PerVertex for SV_Position, SV_ClipDistance, SV_CullDistance
+        uint clipCount = 0u;
+        uint cullCount = 0u;
+        foreach (var elem in _ctx.Reflection.Outputs)
+        {
+            uint elemCount = (uint)(Math.Max(1, elem.Rows) * Math.Max(1, elem.Cols));
+            if (elem.SemanticKind == DxilSemanticKind.ClipDistance || elem.SemanticName.Equals("SV_ClipDistance", StringComparison.OrdinalIgnoreCase))
+            {
+                _ctx.ClipDistOutputMap[elem.Id] = (clipCount, elemCount);
+                clipCount += elemCount;
+            }
+            else if (elem.SemanticKind == DxilSemanticKind.CullDistance || elem.SemanticName.Equals("SV_CullDistance", StringComparison.OrdinalIgnoreCase))
+            {
+                _ctx.CullDistOutputMap[elem.Id] = (cullCount, elemCount);
+                cullCount += elemCount;
+            }
+        }
+
         uint perVertStruct = _ctx.AllocId();
-        SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.TypeStruct, perVertStruct, _ctx.TVec4);
+        Span<uint> perVertMembers = stackalloc uint[3];
+        int memberCount = 0;
+        perVertMembers[memberCount++] = _ctx.TVec4;
+        uint clipMember = uint.MaxValue;
+        uint cullMember = uint.MaxValue;
+        if (clipCount > 0u)
+        {
+            _ctx.AddCapability(SpirVCapability.ClipDistance);
+            clipMember = (uint)memberCount;
+            perVertMembers[memberCount++] = _ctx.GetArrayType(_ctx.TFloat, clipCount);
+        }
+        if (cullCount > 0u)
+        {
+            _ctx.AddCapability(SpirVCapability.CullDistance);
+            cullMember = (uint)memberCount;
+            perVertMembers[memberCount++] = _ctx.GetArrayType(_ctx.TFloat, cullCount);
+        }
+        SpirVModuleBuilder.EmitPrefixed(_ctx.Types, SpirVOp.TypeStruct, perVertStruct, perVertMembers[..memberCount]);
         _ctx.Decorate(perVertStruct, SpirVDecoration.Block);
         _ctx.MemberDecorate(perVertStruct, 0u, SpirVDecoration.BuiltIn, SpirVBuiltIn.Position);
+        if (clipMember != uint.MaxValue) _ctx.MemberDecorate(perVertStruct, clipMember, SpirVDecoration.BuiltIn, SpirVBuiltIn.ClipDistance);
+        if (cullMember != uint.MaxValue) _ctx.MemberDecorate(perVertStruct, cullMember, SpirVDecoration.BuiltIn, SpirVBuiltIn.CullDistance);
         uint ptrPerVert = _ctx.GetPointerType(SpirVStorageClass.Output, perVertStruct);
         _ctx.VsPerVertexVar = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrPerVert, _ctx.VsPerVertexVar, SpirVStorageClass.Output);
+        if (clipMember != uint.MaxValue) _ctx.OutClipDistVar = _ctx.VsPerVertexVar;
+        if (cullMember != uint.MaxValue) _ctx.OutCullDistVar = _ctx.VsPerVertexVar;
         _ctx.InterfaceVars.Add(_ctx.VsPerVertexVar);
         _ctx.VsPosShadowVar = _ctx.AllocFuncVar(_ctx.TVec4, _ctx.CVec4PosInit);
 
@@ -367,6 +461,32 @@ internal sealed class DxilStageIoEmitter
             if (elem.SemanticKind == DxilSemanticKind.Position || elem.SemanticName.Equals("SV_Position", StringComparison.OrdinalIgnoreCase))
             {
                 _ctx.OutputSigs[elem.Id] = new OutputSigInfo(elem, [_ctx.VsPerVertexVar], [_ctx.VsPosShadowVar], _ctx.TFloat, true, SpirVBuiltIn.Position);
+                continue;
+            }
+            if (elem.SemanticKind == DxilSemanticKind.ClipDistance || elem.SemanticName.Equals("SV_ClipDistance", StringComparison.OrdinalIgnoreCase))
+            {
+                int rowsClip = Math.Max(1, elem.Rows);
+                var clipGlobals = new uint[rowsClip];
+                var clipShadows = new uint[rowsClip];
+                for (int r = 0; r < rowsClip; r++)
+                {
+                    clipGlobals[r] = _ctx.VsPerVertexVar;
+                    clipShadows[r] = _ctx.AllocFuncVar(_ctx.TVec4, _ctx.CVec4Zero);
+                }
+                _ctx.OutputSigs[elem.Id] = new OutputSigInfo(elem, clipGlobals, clipShadows, _ctx.TFloat, true, SpirVBuiltIn.ClipDistance);
+                continue;
+            }
+            if (elem.SemanticKind == DxilSemanticKind.CullDistance || elem.SemanticName.Equals("SV_CullDistance", StringComparison.OrdinalIgnoreCase))
+            {
+                int rowsCull = Math.Max(1, elem.Rows);
+                var cullGlobals = new uint[rowsCull];
+                var cullShadows = new uint[rowsCull];
+                for (int r = 0; r < rowsCull; r++)
+                {
+                    cullGlobals[r] = _ctx.VsPerVertexVar;
+                    cullShadows[r] = _ctx.AllocFuncVar(_ctx.TVec4, _ctx.CVec4Zero);
+                }
+                _ctx.OutputSigs[elem.Id] = new OutputSigInfo(elem, cullGlobals, cullShadows, _ctx.TFloat, true, SpirVBuiltIn.CullDistance);
                 continue;
             }
             if (elem.SemanticKind == DxilSemanticKind.RenderTargetArrayIndex || elem.SemanticName.Equals("SV_RenderTargetArrayIndex", StringComparison.OrdinalIgnoreCase))
@@ -400,7 +520,7 @@ internal sealed class DxilStageIoEmitter
             {
                 if (_ctx.OutViewportVar == 0)
                 {
-                    if (!_ctx.Profile.SupportsShaderOutputLayer)
+                    if (!_ctx.Profile.SupportsShaderOutputViewportIndex)
                     {
                         throw SpirVTranslationDiagnostics.CapabilityRequired(
                             _ctx.StageName,
@@ -491,6 +611,16 @@ internal sealed class DxilStageIoEmitter
                 _ctx.InputSigs[elem.Id] = new InputSigInfo(elem, [_ctx.PsPrimIdVar], _ctx.TInt, true, SpirVBuiltIn.PrimitiveId);
                 continue;
             }
+            if (elem.SemanticKind == DxilSemanticKind.Coverage || elem.SemanticName.Equals("SV_Coverage", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_ctx.PsCoverageInVar == 0)
+                {
+                    uint arr = _ctx.GetArrayType(_ctx.TUint, 1u);
+                    _ctx.PsCoverageInVar = _ctx.DeclareBuiltInInput(arr, SpirVBuiltIn.SampleMask);
+                }
+                _ctx.InputSigs[elem.Id] = new InputSigInfo(elem, [_ctx.PsCoverageInVar], _ctx.TUint, true, SpirVBuiltIn.SampleMask);
+                continue;
+            }
 
             int rows = Math.Max(1, elem.Rows);
             uint compType = _types.MapComponentSpvType(elem.ComponentType);
@@ -536,6 +666,17 @@ internal sealed class DxilStageIoEmitter
                     _ => SpirVExecutionMode.DepthReplacing
                 };
                 _ctx.OutputSigs[elem.Id] = new OutputSigInfo(elem, [_ctx.PsDepthVar], [_ctx.PsDepthShadowVar], _ctx.TFloat, true, SpirVBuiltIn.FragDepth);
+                continue;
+            }
+            if (elem.SemanticKind == DxilSemanticKind.Coverage || elem.SemanticName.Equals("SV_Coverage", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_ctx.PsCoverageOutVar == 0)
+                {
+                    uint arr = _ctx.GetArrayType(_ctx.TUint, 1u);
+                    _ctx.PsCoverageOutVar = _ctx.DeclareBuiltInOutput(arr, SpirVBuiltIn.SampleMask);
+                    _ctx.PsCoverageOutShadowVar = _ctx.AllocFuncVar(_ctx.TUint, _ctx.CUint0);
+                }
+                _ctx.OutputSigs[elem.Id] = new OutputSigInfo(elem, [_ctx.PsCoverageOutVar], [_ctx.PsCoverageOutShadowVar], _ctx.TUint, true, SpirVBuiltIn.SampleMask);
                 continue;
             }
 

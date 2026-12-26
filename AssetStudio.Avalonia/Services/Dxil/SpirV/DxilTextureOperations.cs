@@ -139,6 +139,14 @@ internal sealed class DxilTextureOperations
         ops[count++] = coord;
         if (isCmp)
         {
+            int cmpChanOp = _ctx.RequireOperand(inst, 9);
+            if (!_ctx.IsUndefValue(cmpChanOp) && _ctx.TryGetConstantInt32(cmpChanOp, out int cmpChannel) && cmpChannel != 0)
+            {
+                throw SpirVTranslationDiagnostics.UnsupportedFeature(
+                    _ctx.StageName,
+                    "TextureGatherCmpChannel",
+                    $"DXIL textureGatherCmp channel {cmpChannel} is not supported by SPIR-V OpImageDrefGather (only channel 0).");
+            }
             uint dref = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 10)), SpvScalarKind.Float);
             ops[count++] = dref;
             if (hasOffset) { ops[count++] = SpirVImageOperands.ConstOffset; ops[count++] = offsetId; }

@@ -246,7 +246,10 @@ internal sealed record GlslImageBinding(
     DxbcResourceDimension Dimension,
     DxbcReturnType ReturnType,
     DxbcImageFormat Format,
-    bool IsReadWrite);
+    bool IsReadWrite)
+{
+    internal string? ExplicitGlslFormat { get; init; }
+}
 
 internal sealed record GlslFragmentOutputBinding(
     int TargetIndex,
@@ -281,7 +284,10 @@ internal sealed record TranslatedGraphicsProgram(
     IReadOnlyList<GlslStorageBufferBinding> StorageBuffers,
     IReadOnlyList<GlslFragmentOutputBinding> FragmentOutputs,
     bool WritesDepth,
-    int TessellationControlPoints);
+    int TessellationControlPoints)
+{
+    public IReadOnlyList<string> InterfaceDiagnostics { get; init; } = [];
+}
 
 internal sealed record DxbcComputeTranslationRequest(
     byte[] ComputeBytecode,

@@ -73,6 +73,46 @@ namespace AssetStudio.Avalonia.Services.Vulkan
         bool SupportsImageCubeArray,
         bool SupportsShaderOutputLayer = true)
     {
+        private readonly bool? _supportsShaderOutputViewportIndex;
+
+        public bool SupportsShaderOutputViewportIndex
+        {
+            get => _supportsShaderOutputViewportIndex ?? SupportsShaderOutputLayer;
+            init => _supportsShaderOutputViewportIndex = value;
+        }
+
+        public uint MaxBoundDescriptorSets { get; init; } = 0u;
+
+        public bool Equals(VulkanShaderTargetProfile other) =>
+            TargetApiVersion == other.TargetApiVersion &&
+            MaxSpirVVersion == other.MaxSpirVVersion &&
+            SupportsBindlessTextures == other.SupportsBindlessTextures &&
+            SupportsClipControlZeroToOne == other.SupportsClipControlZeroToOne &&
+            SupportsGeometryShader == other.SupportsGeometryShader &&
+            SupportsTessellationShader == other.SupportsTessellationShader &&
+            SupportsFragmentStoresAndAtomics == other.SupportsFragmentStoresAndAtomics &&
+            SupportsImageCubeArray == other.SupportsImageCubeArray &&
+            SupportsShaderOutputLayer == other.SupportsShaderOutputLayer &&
+            SupportsShaderOutputViewportIndex == other.SupportsShaderOutputViewportIndex &&
+            MaxBoundDescriptorSets == other.MaxBoundDescriptorSets;
+
+        public override int GetHashCode()
+        {
+            var hash = new System.HashCode();
+            hash.Add(TargetApiVersion);
+            hash.Add(MaxSpirVVersion);
+            hash.Add(SupportsBindlessTextures);
+            hash.Add(SupportsClipControlZeroToOne);
+            hash.Add(SupportsGeometryShader);
+            hash.Add(SupportsTessellationShader);
+            hash.Add(SupportsFragmentStoresAndAtomics);
+            hash.Add(SupportsImageCubeArray);
+            hash.Add(SupportsShaderOutputLayer);
+            hash.Add(SupportsShaderOutputViewportIndex);
+            hash.Add(MaxBoundDescriptorSets);
+            return hash.ToHashCode();
+        }
+
         internal static VulkanShaderTargetProfile DefaultVulkan11 => new(
             TargetApiVersion: 0x00401000u,
             MaxSpirVVersion: 0x00010300u,

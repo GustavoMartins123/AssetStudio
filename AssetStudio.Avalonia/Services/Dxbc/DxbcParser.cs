@@ -37,6 +37,7 @@ internal static class DxbcParser
         List<DxbcSignatureElement> inputs = [];
         List<DxbcSignatureElement> outputs = [];
         List<DxbcSignatureElement> patchConstants = [];
+        DxbcRdefInfo? rdef = null;
 
         for (int i = 0; i < chunkCount; i++)
         {
@@ -86,6 +87,10 @@ internal static class DxbcParser
             else if (fourCc.SequenceEqual("PSG1"u8))
             {
                 patchConstants = DxbcSignatureParser.ParseSignature(payload, entrySize: 32, hasStream: true);
+            }
+            else if (fourCc.SequenceEqual("RDEF"u8))
+            {
+                rdef = DxbcRdefParser.TryParse(payload);
             }
         }
 
@@ -204,7 +209,7 @@ internal static class DxbcParser
 
             if (DxbcOpcode.IsDeclaration(opcode))
             {
-                DxbcDeclarationParser.ParseDeclaration(opcode, controls, words, cursor, instEnd, declState);
+                DxbcDeclarationParser.ParseDeclaration(opcode, controls, words, cursor, instEnd, declState, major, minor);
                 pos = instEnd;
                 continue;
             }
@@ -266,7 +271,10 @@ internal static class DxbcParser
             declState.GsInputPrimitive,
             declState.GsOutputTopology,
             declState.GsMaxOutputVertices,
-            instructions);
+            instructions)
+        {
+            Rdef = rdef
+        };
     }
 
     private static int SignExtend4(uint value) => (value & 8u) != 0 ? (int)(value | 0xFFFFFFF0u) : (int)value;

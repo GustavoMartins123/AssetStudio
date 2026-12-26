@@ -35,7 +35,7 @@ internal sealed class DxilBufferAndMemoryOperations
                 "CBufferLoadLegacyReturnType",
                 $"DXIL cbufferLoadLegacy return type ({retTy.Kind} with {retTy.MemberTypeIds.Length} fields) is not supported; only 4x32-bit cbufferRet loads are supported.");
         }
-        bool isFloat = false;
+        bool[] memberIsFloat = new bool[4];
         for (int m = 0; m < 4; m++)
         {
             var mTy = _ctx.Module.GetType(retTy.MemberTypeIds[m]);
@@ -48,7 +48,7 @@ internal sealed class DxilBufferAndMemoryOperations
                     "CBufferLoadLegacyMemberType",
                     $"DXIL cbufferLoadLegacy member type {mTy.Kind} ({mTy.BitWidth}-bit) is not supported in SPIR-V 1.0 (only 32-bit float/int/uint).");
             }
-            if (m == 0) isFloat = mIsFloat;
+            memberIsFloat[m] = mIsFloat;
         }
 
         uint regIndex = _ctx.CoerceScalar(_ctx.EvalValue(_ctx.RequireOperand(inst, 2)), SpvScalarKind.Uint);
@@ -61,7 +61,7 @@ internal sealed class DxilBufferAndMemoryOperations
         {
             uint comp = _ctx.AllocId();
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.CompositeExtract, _ctx.TFloat, comp, vec, (uint)c);
-            if (isFloat)
+            if (memberIsFloat[c])
             {
                 fields[c] = new SpvVal(comp, SpvScalarKind.Float, 32);
             }
@@ -72,7 +72,7 @@ internal sealed class DxilBufferAndMemoryOperations
                 fields[c] = new SpvVal(u, SpvScalarKind.Uint, 32);
             }
         }
-        return new SpvVal(0u, isFloat ? SpvScalarKind.Float : SpvScalarKind.Uint, 32, IsAggregate: true, Fields: fields);
+        return new SpvVal(0u, memberIsFloat[0] ? SpvScalarKind.Float : SpvScalarKind.Uint, 32, IsAggregate: true, Fields: fields);
     }
 
     internal SpvVal EmitCBufferLoad(LlvmInstruction inst, LlvmType retTy)
@@ -150,8 +150,60 @@ internal sealed class DxilBufferAndMemoryOperations
             out var bufKind,
             out uint strideBytes);
 
-        uint baseWordIdx = ComputeBufferWordIndex(bufKind, strideBytes, idxOp, _ctx.RequireOperand(inst, 3));
-        int mask = isRaw ? _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 4)) : 0xF;
+        int coord1Op = _ctx.RequireOperand(inst, 3);
+        uint baseWordIdx = ComputeBufferWordIndex(bufKind, strideBytes, idxOp, coord1Op);
+        int mask;
+        uint dynByteOff = 0u;
+        bool useDynamicStrideGuard = false;
+        if (isRaw)
+        {
+            mask = _ctx.GetConstantInt32(_ctx.RequireOperand(inst, 4));
+        }
+        else if (bufKind == DxilResourceKind.StructuredBuffer && strideBytes > 0u)
+        {
+            if (_ctx.IsUndefValue(coord1Op))
+            {
+                mask = 0;
+                for (int c = 0; c < 4; c++)
+                {
+                    if ((ulong)(c + 1) * 4UL <= strideBytes)
+                    {
+                        mask |= 1 << c;
+                    }
+                }
+            }
+            else if (_ctx.TryGetConstantInt32(coord1Op, out int constOff))
+            {
+                mask = 0;
+                if (constOff >= 0)
+                {
+                    for (int c = 0; c < 4; c++)
+                    {
+                        if ((ulong)(uint)constOff + (ulong)(c + 1) * 4UL <= strideBytes)
+                        {
+                            mask |= 1 << c;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                dynByteOff = _ctx.CoerceScalar(_ctx.EvalValue(coord1Op), SpvScalarKind.Uint);
+                useDynamicStrideGuard = true;
+                mask = 0;
+                for (int c = 0; c < 4; c++)
+                {
+                    if ((ulong)(c + 1) * 4UL <= strideBytes)
+                    {
+                        mask |= 1 << c;
+                    }
+                }
+            }
+        }
+        else
+        {
+            mask = 0xF;
+        }
 
         bool isFloat = retTy.Kind == LlvmTypeKind.Struct && retTy.MemberTypeIds.Length > 0
             && _ctx.Module.GetType(retTy.MemberTypeIds[0]).Kind is LlvmTypeKind.Float or LlvmTypeKind.Half;
@@ -166,10 +218,36 @@ internal sealed class DxilBufferAndMemoryOperations
                     : new SpvVal(_ctx.CUint0, SpvScalarKind.Uint, 32);
                 continue;
             }
-            uint wordIdx = c == 0 ? baseWordIdx : _ctx.AddUint(baseWordIdx, _ctx.ConstU32((uint)c));
-            uint ptr = _resources.EmitSsboWordPointer(ssboVarId, isDynArr, descIdx, isNonUniform, wordIdx);
-            uint word = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Load, _ctx.TUint, word, ptr);
+            uint word;
+            if (useDynamicStrideGuard)
+            {
+                uint maxValidByteOff = strideBytes - (uint)(c + 1) * 4u;
+                uint inBounds = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ULessThanEqual, _ctx.TBool, inBounds, dynByteOff, _ctx.ConstU32(maxValidByteOff));
+                uint loadLbl = _ctx.AllocId();
+                uint zeroLbl = _ctx.AllocId();
+                uint mergeLbl = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, mergeLbl, SpirVSelectionControl.None);
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, inBounds, loadLbl, zeroLbl);
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, loadLbl);
+                uint wordIdx = c == 0 ? baseWordIdx : _ctx.AddUint(baseWordIdx, _ctx.ConstU32((uint)c));
+                uint ptr = _resources.EmitSsboWordPointer(ssboVarId, isDynArr, descIdx, isNonUniform, wordIdx);
+                uint loadedWord = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Load, _ctx.TUint, loadedWord, ptr);
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, mergeLbl);
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, zeroLbl);
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, mergeLbl);
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, mergeLbl);
+                word = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Phi, _ctx.TUint, word, loadedWord, loadLbl, _ctx.CUint0, zeroLbl);
+            }
+            else
+            {
+                uint wordIdx = c == 0 ? baseWordIdx : _ctx.AddUint(baseWordIdx, _ctx.ConstU32((uint)c));
+                uint ptr = _resources.EmitSsboWordPointer(ssboVarId, isDynArr, descIdx, isNonUniform, wordIdx);
+                word = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Load, _ctx.TUint, word, ptr);
+            }
             if (isFloat)
             {
                 uint f = _ctx.AllocId();

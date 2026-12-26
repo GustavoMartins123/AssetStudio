@@ -308,7 +308,10 @@ internal sealed record DxilCBufferField(
     int Columns,
     bool IsMatrix,
     int ArraySize,
-    int ParameterType);
+    int ParameterType)
+{
+    public bool IsRowMajor { get; init; }
+}
 
 internal sealed record DxilRdefConstantBuffer(
     string Name,
@@ -447,12 +450,12 @@ internal sealed record DxilReflectionInfo(
                 var field = cb.Fields[f];
                 parameters[f] = new ShaderPreviewParameter(
                     field.Name,
-                    field.ByteOffset,
+                    field.ParameterType,
                     field.Rows,
                     field.Columns,
                     field.IsMatrix,
                     field.ArraySize,
-                    field.ParameterType);
+                    field.ByteOffset);
             }
             string name = string.IsNullOrEmpty(cb.Name) ? $"cb{cb.LowerBound}" : cb.Name;
             result[i] = new ShaderPreviewBuffer(name, SafeToInt32(cb.LowerBound, "CBuffer.LowerBound"), size, parameters)
@@ -560,7 +563,7 @@ internal sealed record DxilReflectionInfo(
                 return SafeToInt32(s.LowerBound, "Sampler.LowerBound");
             }
         }
-        return Samplers.Count > 0 ? SafeToInt32(Samplers[0].LowerBound, "Sampler.LowerBound") : -1;
+        return -1;
     }
 
     internal static bool TryMapTextureDimension(DxilResourceKind kind, out ShaderPreviewTextureDimension dim, out bool isMultiSampled)

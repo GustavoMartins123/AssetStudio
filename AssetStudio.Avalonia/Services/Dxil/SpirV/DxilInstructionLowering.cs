@@ -542,6 +542,26 @@ internal sealed class DxilInstructionLowering
                 return new SpvVal(_ctx.CoerceScalar(src, SpvScalarKind.Float), SpvScalarKind.Float, 32);
             case 11: // BITCAST
             {
+                if (dstTy.Kind == LlvmTypeKind.Half && src.ScalarKind == SpvScalarKind.Uint)
+                {
+                    uint u = _ctx.CoerceScalar(src, SpvScalarKind.Uint);
+                    uint v2 = _ctx.AllocId();
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ExtInst, _ctx.TVec2, v2, _ctx.GlslExtId, SpirVGlslStd450Op.UnpackHalf2x16, u);
+                    uint f = _ctx.AllocId();
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.CompositeExtract, _ctx.TFloat, f, v2, 0u);
+                    return new SpvVal(f, SpvScalarKind.Float, 32);
+                }
+                if (dstTy.Kind == LlvmTypeKind.Integer && dstTy.BitWidth == 16 && src.ScalarKind == SpvScalarKind.Float)
+                {
+                    uint f = _ctx.CoerceScalar(src, SpvScalarKind.Float);
+                    uint v2 = _ctx.AllocId();
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.CompositeConstruct, _ctx.TVec2, v2, f, _ctx.CFloat0);
+                    uint packed = _ctx.AllocId();
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ExtInst, _ctx.TUint, packed, _ctx.GlslExtId, SpirVGlslStd450Op.PackHalf2x16, v2);
+                    uint lo = _ctx.AllocId();
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BitwiseAnd, _ctx.TUint, lo, packed, _ctx.ConstU32(0xFFFFu));
+                    return new SpvVal(lo, SpvScalarKind.Uint, 16);
+                }
                 if (dstTy.Kind is LlvmTypeKind.Float or LlvmTypeKind.Half)
                 {
                     if (src.ScalarKind == SpvScalarKind.Float) return src;

@@ -169,9 +169,22 @@ internal static class SpirVBinaryValidator
             bool inFunction = false;
             bool inBlock = false;
             bool blockTerminated = false;
+            bool hasGroupDecorations = false;
             int functionCount = 0;
             int basicBlockCount = 0;
             int blocksInCurrentFunction = 0;
+            var structTypes = new Dictionary<uint, uint[]>();
+            var matrixTypes = new HashSet<uint>();
+            var arrayTypes = new Dictionary<uint, uint>();
+            var runtimeArrayTypes = new Dictionary<uint, uint>();
+            var pointerTypes = new Dictionary<uint, (uint StorageClass, uint PointeeType)>();
+            var blockTypes = new HashSet<uint>();
+            var arrayStrideTypes = new HashSet<uint>();
+            var memberBuiltIns = new HashSet<(uint StructId, uint MemberIdx)>();
+            var memberOffsets = new HashSet<(uint StructId, uint MemberIdx)>();
+            var memberMatrixStrides = new HashSet<(uint StructId, uint MemberIdx)>();
+            var memberMajorOrder = new HashSet<(uint StructId, uint MemberIdx)>();
+            var interfaceBlockVars = new List<(uint PtrTypeId, uint StorageClass)>();
 
             while (cursor < wordCount)
             {
@@ -500,6 +513,28 @@ internal static class SpirVBinaryValidator
                         {
                             return false;
                         }
+                        if (opcode == SpirVOp.TypeStruct)
+                        {
+                            int memberCount = len - 2;
+                            var members = memberCount > 0 ? words.Slice(cursor + 2, memberCount).ToArray() : Array.Empty<uint>();
+                            structTypes[words[cursor + 1]] = members;
+                        }
+                        else if (opcode == SpirVOp.TypeMatrix && len >= 4)
+                        {
+                            matrixTypes.Add(words[cursor + 1]);
+                        }
+                        else if (opcode == SpirVOp.TypeArray && len >= 4)
+                        {
+                            arrayTypes[words[cursor + 1]] = words[cursor + 2];
+                        }
+                        else if (opcode == SpirVOp.TypeRuntimeArray && len == 3)
+                        {
+                            runtimeArrayTypes[words[cursor + 1]] = words[cursor + 2];
+                        }
+                        else if (opcode == SpirVOp.TypePointer && len >= 4)
+                        {
+                            pointerTypes[words[cursor + 1]] = (words[cursor + 2], words[cursor + 3]);
+                        }
                         break;
 
                     case SpirVOp.TypeForwardPointer:
@@ -731,6 +766,10 @@ internal static class SpirVBinaryValidator
                             error = $"Non-Function OpVariable (storage class {words[cursor + 3]}) at word {cursor} cannot appear inside a function.";
                             return false;
                         }
+                        else if (words[cursor + 3] is SpirVStorageClass.Uniform or SpirVStorageClass.StorageBuffer or SpirVStorageClass.PushConstant)
+                        {
+                            interfaceBlockVars.Add((words[cursor + 1], words[cursor + 3]));
+                        }
                         break;
 
                     case SpirVOp.Decorate:
@@ -751,6 +790,18 @@ internal static class SpirVBinaryValidator
                             error = $"Decoration target ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
                             return false;
                         }
+                        if (opcode == SpirVOp.Decorate)
+                        {
+                            uint dec = words[cursor + 2];
+                            if (dec is SpirVDecoration.Block or SpirVDecoration.BufferBlock)
+                            {
+                                blockTypes.Add(words[cursor + 1]);
+                            }
+                            else if (dec == SpirVDecoration.ArrayStride && len >= 4)
+                            {
+                                arrayStrideTypes.Add(words[cursor + 1]);
+                            }
+                        }
                         break;
 
                     case SpirVOp.MemberDecorate:
@@ -770,9 +821,30 @@ internal static class SpirVBinaryValidator
                             error = $"Decoration target ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
                             return false;
                         }
+                        if (opcode == SpirVOp.MemberDecorate)
+                        {
+                            uint dec = words[cursor + 3];
+                            if (dec == SpirVDecoration.BuiltIn)
+                            {
+                                memberBuiltIns.Add((words[cursor + 1], words[cursor + 2]));
+                            }
+                            else if (dec == SpirVDecoration.Offset && len >= 5)
+                            {
+                                memberOffsets.Add((words[cursor + 1], words[cursor + 2]));
+                            }
+                            else if (dec == SpirVDecoration.MatrixStride && len >= 5)
+                            {
+                                memberMatrixStrides.Add((words[cursor + 1], words[cursor + 2]));
+                            }
+                            else if (dec is SpirVDecoration.ColMajor or SpirVDecoration.RowMajor)
+                            {
+                                memberMajorOrder.Add((words[cursor + 1], words[cursor + 2]));
+                            }
+                        }
                         break;
 
                     case SpirVOp.GroupDecorate:
+                        hasGroupDecorations = true;
                         if (inFunction)
                         {
                             error = $"Module-scope SPIR-V annotation OpGroupDecorate at word {cursor} cannot appear inside a function.";
@@ -794,6 +866,7 @@ internal static class SpirVBinaryValidator
                         break;
 
                     case SpirVOp.GroupMemberDecorate:
+                        hasGroupDecorations = true;
                         if (inFunction)
                         {
                             error = $"Module-scope SPIR-V annotation OpGroupMemberDecorate at word {cursor} cannot appear inside a function.";
@@ -880,6 +953,27 @@ internal static class SpirVBinaryValidator
                         error = $"SPIR-V OpEntryPoint references undefined interface ID %{ifaceId}.";
                         return false;
                     }
+                }
+            }
+
+            if (!hasGroupDecorations && interfaceBlockVars.Count > 0)
+            {
+                if (!ValidateInterfaceBlockLayouts(
+                    interfaceBlockVars,
+                    pointerTypes,
+                    structTypes,
+                    matrixTypes,
+                    arrayTypes,
+                    runtimeArrayTypes,
+                    blockTypes,
+                    arrayStrideTypes,
+                    memberBuiltIns,
+                    memberOffsets,
+                    memberMatrixStrides,
+                    memberMajorOrder,
+                    out error))
+                {
+                    return false;
                 }
             }
 
@@ -1085,6 +1179,167 @@ internal static class SpirVBinaryValidator
         }
 
         return fallbackSet!.Contains(id);
+    }
+
+    private static bool ValidateInterfaceBlockLayouts(
+        List<(uint PtrTypeId, uint StorageClass)> interfaceBlockVars,
+        Dictionary<uint, (uint StorageClass, uint PointeeType)> pointerTypes,
+        Dictionary<uint, uint[]> structTypes,
+        HashSet<uint> matrixTypes,
+        Dictionary<uint, uint> arrayTypes,
+        Dictionary<uint, uint> runtimeArrayTypes,
+        HashSet<uint> blockTypes,
+        HashSet<uint> arrayStrideTypes,
+        HashSet<(uint StructId, uint MemberIdx)> memberBuiltIns,
+        HashSet<(uint StructId, uint MemberIdx)> memberOffsets,
+        HashSet<(uint StructId, uint MemberIdx)> memberMatrixStrides,
+        HashSet<(uint StructId, uint MemberIdx)> memberMajorOrder,
+        out string? error)
+    {
+        error = null;
+        var validatedStructs = new HashSet<uint>();
+        var visitingStructs = new HashSet<uint>();
+
+        for (int i = 0; i < interfaceBlockVars.Count; i++)
+        {
+            var (ptrTypeId, storageClass) = interfaceBlockVars[i];
+            if (!pointerTypes.TryGetValue(ptrTypeId, out var ptrInfo))
+            {
+                continue;
+            }
+
+            uint baseType = ptrInfo.PointeeType;
+            while (arrayTypes.TryGetValue(baseType, out uint arrElem) ||
+                   runtimeArrayTypes.TryGetValue(baseType, out arrElem))
+            {
+                baseType = arrElem;
+            }
+
+            if (!structTypes.ContainsKey(baseType))
+            {
+                continue;
+            }
+
+            if (!blockTypes.Contains(baseType))
+            {
+                error = $"SPIR-V interface block struct %{baseType} (storage class {storageClass}) is missing Block or BufferBlock decoration.";
+                return false;
+            }
+
+            if (!ValidateLayoutStructRecursive(
+                baseType,
+                structTypes,
+                matrixTypes,
+                arrayTypes,
+                runtimeArrayTypes,
+                arrayStrideTypes,
+                memberBuiltIns,
+                memberOffsets,
+                memberMatrixStrides,
+                memberMajorOrder,
+                validatedStructs,
+                visitingStructs,
+                out error))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ValidateLayoutStructRecursive(
+        uint structId,
+        Dictionary<uint, uint[]> structTypes,
+        HashSet<uint> matrixTypes,
+        Dictionary<uint, uint> arrayTypes,
+        Dictionary<uint, uint> runtimeArrayTypes,
+        HashSet<uint> arrayStrideTypes,
+        HashSet<(uint StructId, uint MemberIdx)> memberBuiltIns,
+        HashSet<(uint StructId, uint MemberIdx)> memberOffsets,
+        HashSet<(uint StructId, uint MemberIdx)> memberMatrixStrides,
+        HashSet<(uint StructId, uint MemberIdx)> memberMajorOrder,
+        HashSet<uint> validatedStructs,
+        HashSet<uint> visitingStructs,
+        out string? error)
+    {
+        error = null;
+        if (validatedStructs.Contains(structId) || !visitingStructs.Add(structId))
+        {
+            return true;
+        }
+
+        uint[] members = structTypes[structId];
+        for (int m = 0; m < members.Length; m++)
+        {
+            uint memberIdx = (uint)m;
+            if (memberBuiltIns.Contains((structId, memberIdx)))
+            {
+                continue;
+            }
+
+            if (!memberOffsets.Contains((structId, memberIdx)))
+            {
+                error = $"SPIR-V layout struct %{structId} member {memberIdx} is missing required Offset decoration.";
+                return false;
+            }
+
+            uint memberType = members[m];
+            while (true)
+            {
+                if (arrayTypes.TryGetValue(memberType, out uint elemType) ||
+                    runtimeArrayTypes.TryGetValue(memberType, out elemType))
+                {
+                    if (!arrayStrideTypes.Contains(memberType))
+                    {
+                        error = $"SPIR-V layout array type %{memberType} referenced by struct %{structId} member {memberIdx} is missing required ArrayStride decoration.";
+                        return false;
+                    }
+                    memberType = elemType;
+                    continue;
+                }
+                break;
+            }
+
+            if (matrixTypes.Contains(memberType))
+            {
+                if (!memberMatrixStrides.Contains((structId, memberIdx)))
+                {
+                    error = $"SPIR-V layout struct %{structId} matrix member {memberIdx} is missing required MatrixStride decoration.";
+                    return false;
+                }
+                if (!memberMajorOrder.Contains((structId, memberIdx)))
+                {
+                    error = $"SPIR-V layout struct %{structId} matrix member {memberIdx} is missing required ColMajor or RowMajor decoration.";
+                    return false;
+                }
+            }
+
+            if (structTypes.ContainsKey(memberType))
+            {
+                if (!ValidateLayoutStructRecursive(
+                    memberType,
+                    structTypes,
+                    matrixTypes,
+                    arrayTypes,
+                    runtimeArrayTypes,
+                    arrayStrideTypes,
+                    memberBuiltIns,
+                    memberOffsets,
+                    memberMatrixStrides,
+                    memberMajorOrder,
+                    validatedStructs,
+                    visitingStructs,
+                    out error))
+                {
+                    return false;
+                }
+            }
+        }
+
+        visitingStructs.Remove(structId);
+        validatedStructs.Add(structId);
+        return true;
     }
 
     private static bool TryGetStandardResultIdWord(uint opcode, int len, out int wordIndex)

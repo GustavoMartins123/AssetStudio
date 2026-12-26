@@ -95,7 +95,7 @@ internal static class DxbcOperandDecoder
         }
         else if (opType == DxbcOperandType.Immediate64)
         {
-            int count = compCount == 4 ? 4 : 2;
+            int count = compCount == 4 ? 8 : 2;
             if (cursor + count > limit)
             {
                 throw new InvalidDataException("Truncated DXBC immediate64 operand.");

@@ -44,7 +44,7 @@ internal static class DxilMetadataReflection
         {
             throw new NotSupportedException($"DXIL shader kind '{shaderKind}' is not supported.");
         }
-        if (smMajor != 6 || smMinor > 8)
+        if (smMajor != 6)
         {
             throw new NotSupportedException($"Unsupported DXIL shader model {smMajor}.{smMinor}.");
         }
@@ -682,6 +682,7 @@ internal static class DxilMetadataReflection
                     int byteOffset = 0;
                     int rows = 1, cols = 4, arraySize = 1, paramType = 0;
                     bool isMatrix = false;
+                    bool isRowMajor = false;
 
                     int memberIdx = f - 1;
                     if (memberIdx < structTy.MemberTypeIds.Length)
@@ -705,15 +706,34 @@ internal static class DxilMetadataReflection
                             var matNode = module.GetMetadata(fieldAnn.Operands[t + 1]);
                             if (matNode is { Kind: LlvmMetadataKind.Node or LlvmMetadataKind.DistinctNode, Operands.Length: >= 2 })
                             {
-                                rows = (int)(TryGetMdInt(module, matNode.Operands[0]) ?? 4L);
-                                cols = (int)(TryGetMdInt(module, matNode.Operands[1]) ?? 4L);
+                                rows = Math.Max(1, (int)(TryGetMdInt(module, matNode.Operands[0]) ?? 4L));
+                                cols = Math.Max(1, (int)(TryGetMdInt(module, matNode.Operands[1]) ?? 4L));
+                                if (matNode.Operands.Length >= 3)
+                                {
+                                    isRowMajor = (TryGetMdInt(module, matNode.Operands[2]) ?? 0L) == 1L;
+                                }
                                 isMatrix = true;
                             }
                         }
                     }
 
-                    int byteSize = rows * cols * 4 * Math.Max(1, arraySize);
-                    fields.Add(new DxilCBufferField(fieldName, byteOffset, byteSize, rows, cols, isMatrix, arraySize, paramType));
+                    int elemSize;
+                    if (isMatrix)
+                    {
+                        int majorCount = isRowMajor ? rows : cols;
+                        int minorCount = isRowMajor ? cols : rows;
+                        elemSize = (Math.Max(1, majorCount) - 1) * 16 + Math.Max(1, minorCount) * 4;
+                    }
+                    else
+                    {
+                        elemSize = (Math.Max(1, rows) - 1) * 16 + Math.Max(1, cols) * 4;
+                    }
+                    int effectiveArray = Math.Max(1, arraySize);
+                    int byteSize = effectiveArray > 1 ? 16 * (effectiveArray - 1) + elemSize : elemSize;
+                    fields.Add(new DxilCBufferField(fieldName, byteOffset, byteSize, rows, cols, isMatrix, arraySize, paramType)
+                    {
+                        IsRowMajor = isRowMajor
+                    });
                 }
 
                 map[structTy.Name] = fields;

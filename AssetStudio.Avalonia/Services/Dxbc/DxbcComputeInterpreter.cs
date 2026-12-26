@@ -928,29 +928,80 @@ internal static class DxbcComputeInterpreter
     {
         var ops = inst.Operands;
         int mip = Math.Max(0, ReadInt4(ctx, state, ops[1]).X);
-        int slot = ops[2].Indices.Length > 0 ? (int)ops[2].Indices[0].Immediate : 0;
-        if (ctx.Bindings.InputTextures == null || !ctx.Bindings.InputTextures.TryGetValue(slot, out var tex))
+        var resOp = ops[2];
+        int slot = resOp.Indices.Length > 0 ? (int)resOp.Indices[0].Immediate : 0;
+        bool isUav = resOp.Type == DxbcOperandType.UnorderedAccessView;
+
+        int w = 0, h = 0, d = 0, mips = 0;
+        if (isUav)
         {
-            WriteUInt4(state, ops[0], default);
-            return;
+            var dim = ctx.UavDecls.TryGetValue(slot, out var ud) ? ud.Dimension : DxbcResourceDimension.Texture2D;
+            if (dim is DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.RawBuffer or DxbcResourceDimension.Buffer)
+            {
+                if (ctx.Bindings.OutputBuffers != null && ctx.Bindings.OutputBuffers.TryGetValue(slot, out var uBuf))
+                {
+                    int byteLen = uBuf.Data.Length;
+                    w = dim == DxbcResourceDimension.RawBuffer
+                        ? byteLen
+                        : (uBuf.Stride > 0 ? byteLen / uBuf.Stride : (ud != null && ud.Stride > 0 ? byteLen / (int)ud.Stride : byteLen / 4));
+                }
+            }
+            else if (ctx.Bindings.OutputTextures != null && ctx.Bindings.OutputTextures.TryGetValue(slot, out var uTex))
+            {
+                w = Math.Max(1, uTex.Width >> mip);
+                h = Math.Max(1, uTex.Height >> mip);
+                d = dim is DxbcResourceDimension.Texture2DArray or DxbcResourceDimension.TextureCubeArray
+                    ? Math.Max(1, uTex.ArraySize)
+                    : (uTex.ArraySize > 1 ? uTex.ArraySize : 0);
+                mips = uTex.MipCount;
+            }
+            else
+            {
+                WriteUInt4(state, ops[0], default);
+                return;
+            }
         }
-        int w = Math.Max(1, tex.Width >> mip);
-        int h = Math.Max(1, tex.Height >> mip);
-        int d = tex.ArraySize > 1 ? tex.ArraySize : 0;
-        int mips = tex.MipCount;
+        else
+        {
+            var dim = ctx.ResDecls.TryGetValue(slot, out var rd) ? rd.Dimension : DxbcResourceDimension.Texture2D;
+            if (dim is DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.RawBuffer or DxbcResourceDimension.Buffer)
+            {
+                if (ctx.Bindings.InputBuffers != null && ctx.Bindings.InputBuffers.TryGetValue(slot, out var iBuf))
+                {
+                    int byteLen = iBuf.Data.Length;
+                    w = dim == DxbcResourceDimension.RawBuffer
+                        ? byteLen
+                        : (iBuf.Stride > 0 ? byteLen / iBuf.Stride : (rd != null && rd.Stride > 0 ? byteLen / (int)rd.Stride : byteLen / 4));
+                }
+            }
+            else if (ctx.Bindings.InputTextures != null && ctx.Bindings.InputTextures.TryGetValue(slot, out var tex))
+            {
+                w = Math.Max(1, tex.Width >> mip);
+                h = Math.Max(1, tex.Height >> mip);
+                d = dim is DxbcResourceDimension.Texture2DArray or DxbcResourceDimension.TextureCubeArray
+                    ? Math.Max(1, tex.ArraySize)
+                    : (tex.ArraySize > 1 ? tex.ArraySize : 0);
+                mips = tex.MipCount;
+            }
+            else
+            {
+                WriteUInt4(state, ops[0], default);
+                return;
+            }
+        }
 
         uint mode = inst.Controls & 3u;
         if (mode == 2u)
         {
-            WriteUInt4(state, ops[0], SwizzleUInt4(new UReg4((uint)w, (uint)h, (uint)d, (uint)mips), ops[2]));
+            WriteUInt4(state, ops[0], SwizzleUInt4(new UReg4((uint)w, (uint)h, (uint)d, (uint)mips), resOp));
         }
         else if (mode == 1u)
         {
-            WriteFloat4(state, ops[0], SwizzleReg4(new Reg4(1f / w, 1f / h, d > 0 ? 1f / d : 0f, mips), ops[2]), saturate: false);
+            WriteFloat4(state, ops[0], SwizzleReg4(new Reg4(w > 0 ? 1f / w : 0f, h > 0 ? 1f / h : 0f, d > 0 ? 1f / d : 0f, mips), resOp), saturate: false);
         }
         else
         {
-            WriteFloat4(state, ops[0], SwizzleReg4(new Reg4(w, h, d, mips), ops[2]), saturate: false);
+            WriteFloat4(state, ops[0], SwizzleReg4(new Reg4(w, h, d, mips), resOp), saturate: false);
         }
     }
 
@@ -1414,7 +1465,7 @@ internal static class DxbcComputeInterpreter
                 {
                     raw = default;
                 }
-                return raw;
+                break;
             case DxbcOperandType.ConstantBuffer:
             {
                 if (op.Indices.Length >= 2)

@@ -158,16 +158,31 @@ internal sealed record DxbcSignatureElement(
     byte ReadWriteMask,
     uint Stream = 0);
 
-internal sealed record DxbcConstantBufferDecl(int Slot, int Vec4Count, bool DynamicIndexed);
+internal sealed record DxbcConstantBufferDecl(int Slot, int Vec4Count, bool DynamicIndexed)
+{
+    public uint Space { get; init; }
+    public uint UpperBound { get; init; }
+    public uint RangeId { get; init; }
+}
 
 internal sealed record DxbcResourceDecl(
     int Slot,
     DxbcResourceDimension Dimension,
     DxbcReturnType ReturnType,
     uint SampleCount,
-    uint Stride);
+    uint Stride)
+{
+    public uint Space { get; init; }
+    public uint UpperBound { get; init; }
+    public uint RangeId { get; init; }
+}
 
-internal sealed record DxbcSamplerDecl(int Slot, bool IsComparison);
+internal sealed record DxbcSamplerDecl(int Slot, bool IsComparison)
+{
+    public uint Space { get; init; }
+    public uint UpperBound { get; init; }
+    public uint RangeId { get; init; }
+}
 
 internal sealed record DxbcUavDecl(
     int Slot,
@@ -175,7 +190,12 @@ internal sealed record DxbcUavDecl(
     DxbcReturnType ReturnType,
     uint Stride,
     bool GloballyCoherent,
-    bool HasCounter);
+    bool HasCounter)
+{
+    public uint Space { get; init; }
+    public uint UpperBound { get; init; }
+    public uint RangeId { get; init; }
+}
 
 internal sealed record DxbcTgsmDecl(int Slot, uint Stride, uint Count, bool IsStructured);
 
@@ -313,6 +333,7 @@ internal sealed record DxbcProgram(
     uint GeometryMaxOutputVertices,
     IReadOnlyList<DxbcInstruction> Instructions)
 {
+    public DxbcRdefInfo? Rdef { get; init; }
     public bool UsesDiscard { get; } = ComputeUsesDiscard(Stage, Instructions);
 
     private static bool ComputeUsesDiscard(DxbcShaderStage stage, IReadOnlyList<DxbcInstruction> instructions)

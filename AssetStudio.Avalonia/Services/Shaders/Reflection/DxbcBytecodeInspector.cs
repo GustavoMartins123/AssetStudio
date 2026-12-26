@@ -90,18 +90,60 @@ internal static class DxbcBytecodeInspector
                 break;
             }
 
-            // DclResourceStructured (opcode 162): [opcode, operandToken, slotIndex, byteStride]
-            if (opcode == OpcodeDclResourceStructured && words == 4u && (token & 0x80000000u) == 0)
+            if (opcode == OpcodeDclResourceStructured)
             {
-                uint operand = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 4)..]);
-                if (((operand >> 20) & 3u) == 1u && (operand & 0x9FC00000u) == 0)
+                int instEnd = pos + (int)words * 4;
+                int cursor = pos + 4;
+                uint prev = token;
+                while ((prev & 0x80000000u) != 0)
                 {
-                    uint slot = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 8)..]);
-                    uint declared = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 12)..]);
-                    if ((int)slot == targetSlot && declared is >= 4u and <= 4096u && (declared & 3u) == 0)
+                    if (cursor + 4 > instEnd)
                     {
-                        stride = (int)declared;
-                        return true;
+                        break;
+                    }
+                    prev = BinaryPrimitives.ReadUInt32LittleEndian(program[cursor..]);
+                    cursor += 4;
+                }
+
+                if (cursor + 4 <= instEnd)
+                {
+                    uint operand = BinaryPrimitives.ReadUInt32LittleEndian(program[cursor..]);
+                    cursor += 4;
+                    bool opExtended = (operand & 0x80000000u) != 0;
+                    while (opExtended && cursor + 4 <= instEnd)
+                    {
+                        uint ext = BinaryPrimitives.ReadUInt32LittleEndian(program[cursor..]);
+                        cursor += 4;
+                        opExtended = (ext & 0x80000000u) != 0;
+                    }
+
+                    uint indexDim = (operand >> 20) & 3u;
+                    bool valid = !opExtended && indexDim is 1u or 3u;
+                    uint slot = 0u;
+                    for (uint d = 0; valid && d < indexDim; d++)
+                    {
+                        uint repr = (operand >> (22 + (int)d * 3)) & 7u;
+                        if (repr != 0u || cursor + 4 > instEnd)
+                        {
+                            valid = false;
+                            break;
+                        }
+                        uint val = BinaryPrimitives.ReadUInt32LittleEndian(program[cursor..]);
+                        cursor += 4;
+                        if ((indexDim == 1u && d == 0) || (indexDim == 3u && d == 1))
+                        {
+                            slot = val;
+                        }
+                    }
+
+                    if (valid && cursor + 4 <= instEnd)
+                    {
+                        uint declared = BinaryPrimitives.ReadUInt32LittleEndian(program[cursor..]);
+                        if ((int)slot == targetSlot && declared >= 4u && declared <= int.MaxValue && (declared & 3u) == 0)
+                        {
+                            stride = (int)declared;
+                            return true;
+                        }
                     }
                 }
             }
@@ -340,12 +382,13 @@ internal static class DxbcBytecodeInspector
 
         bool hasDim0Imm = false;
         bool hasDim1Imm = false;
+        bool dim1Relative = false;
         uint dim0Val = 0;
         uint dim1Val = 0;
 
         for (int d = 0; d < (int)indexDim; d++)
         {
-            uint repr = (op >> (22 + d * 3)) & 7u;
+            uint repr = (op >> (22 + d * 3)) & 0x7u;
             switch (repr)
             {
                 case 0u: // IMMEDIATE32
@@ -378,6 +421,10 @@ internal static class DxbcBytecodeInspector
                 }
                 case 2u: // RELATIVE
                 {
+                    if (d == 1)
+                    {
+                        dim1Relative = true;
+                    }
                     if (!TryParseOperand(program, ref idx, instEnd, targets, ref readsTarget))
                     {
                         return false;
@@ -399,6 +446,7 @@ internal static class DxbcBytecodeInspector
                     else if (d == 1)
                     {
                         hasDim1Imm = true;
+                        dim1Relative = true;
                         dim1Val = v;
                     }
                     if (!TryParseOperand(program, ref idx, instEnd, targets, ref readsTarget))
@@ -409,6 +457,10 @@ internal static class DxbcBytecodeInspector
                 }
                 case 4u: // IMMEDIATE64_PLUS_RELATIVE
                 {
+                    if (d == 1)
+                    {
+                        dim1Relative = true;
+                    }
                     if (idx + 2 > instEnd)
                     {
                         return false;
@@ -425,11 +477,11 @@ internal static class DxbcBytecodeInspector
             }
         }
 
-        if (opType == 8u && indexDim == 2u && hasDim0Imm && hasDim1Imm) // CONSTANT_BUFFER
+        if (opType == 8u && indexDim == 2u && hasDim0Imm) // CONSTANT_BUFFER
         {
             for (int i = 0; i < targets.Length; i++)
             {
-                if (targets[i].Slot == dim0Val && targets[i].Register == dim1Val)
+                if (targets[i].Slot == dim0Val && (dim1Relative || (hasDim1Imm && targets[i].Register == dim1Val)))
                 {
                     readsTarget = true;
                     break;

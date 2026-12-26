@@ -2030,13 +2030,16 @@ internal static class LlvmBitcodeReader
             int shift = 0;
             ulong contBit = 1UL << (chunkWidth - 1);
             ulong dataMask = contBit - 1UL;
-            for (int iter = 0; iter < 16; iter++)
+            while (shift < 64)
             {
                 ulong chunk = ReadFixed(chunkWidth);
-                if (shift < 64)
+                ulong data = chunk & dataMask;
+                int remainingBits = 64 - shift;
+                if (remainingBits < chunkWidth - 1 && (data >> remainingBits) != 0UL)
                 {
-                    result |= (chunk & dataMask) << shift;
+                    throw new InvalidDataException("LLVM VBR integer exceeded 64-bit bounds.");
                 }
+                result |= data << shift;
                 if ((chunk & contBit) == 0UL)
                 {
                     return result;

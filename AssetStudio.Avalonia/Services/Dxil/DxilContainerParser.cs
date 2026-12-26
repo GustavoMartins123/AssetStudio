@@ -164,9 +164,9 @@ internal static class DxilContainerParser
             throw new InvalidDataException(error ?? "Malformed DXIL program header.");
         }
 
-        if (header.ShaderModelMajor != 6 || header.ShaderModelMinor > 8)
+        if (header.ShaderModelMajor != 6)
         {
-            throw new NotSupportedException($"Unsupported DXIL shader model {header.ShaderModelMajor}.{header.ShaderModelMinor} (supported: 6.0-6.8).");
+            throw new NotSupportedException($"Unsupported DXIL shader model {header.ShaderModelMajor}.{header.ShaderModelMinor} (supported: 6.x).");
         }
 
         ulong bitcodeStartU = 8UL + header.BitcodeOffset;
@@ -385,12 +385,6 @@ internal static class DxilContainerParser
                 threadsY = ReadUInt(payload, rt + 40);
                 threadsZ = ReadUInt(payload, rt + 44);
             }
-            else if (shaderStage == (byte)DxilShaderKind.Compute && runtimeInfoSize >= 40)
-            {
-                threadsX = info0;
-                threadsY = info1;
-                threadsZ = info2;
-            }
         }
         if (runtimeInfoSize >= 52)
         {
@@ -485,7 +479,7 @@ internal static class DxilContainerParser
         int rbEntrySize = isRd11 ? 40 : 32;
 
         var cbs = new List<DxilRdefConstantBuffer>();
-        if (cbCount <= 4096 && cbOffset + (ulong)cbCount * 24 <= (ulong)payload.Length)
+        if ((ulong)cbOffset + (ulong)cbCount * 24UL <= (ulong)payload.Length)
         {
             for (uint i = 0; i < cbCount; i++)
             {
@@ -497,7 +491,7 @@ internal static class DxilContainerParser
                 int cbSize = rawCbSize <= int.MaxValue ? (int)rawCbSize : throw new InvalidDataException($"Invalid DXIL RDEF constant buffer size {rawCbSize}.");
                 var fields = new List<DxilCBufferField>();
                 int varEntrySize = isRd11 ? 40 : 24;
-                if (varCount <= 4096 && varOffset + (ulong)varCount * (uint)varEntrySize <= (ulong)payload.Length)
+                if ((ulong)varOffset + (ulong)varCount * (uint)varEntrySize <= (ulong)payload.Length)
                 {
                     for (uint v = 0; v < varCount; v++)
                     {
@@ -514,6 +508,7 @@ internal static class DxilContainerParser
                         uint typeOffset = ReadUInt(payload, vPos + 16);
                         int rows = 1, cols = 4, arraySize = 1, paramType = 0;
                         bool isMatrix = false;
+                        bool isRowMajor = false;
                         if ((ulong)typeOffset + 16UL <= (ulong)payload.Length)
                         {
                             ushort varClass = BinaryPrimitives.ReadUInt16LittleEndian(payload[(int)typeOffset..]);
@@ -523,6 +518,7 @@ internal static class DxilContainerParser
                             int elements = BinaryPrimitives.ReadUInt16LittleEndian(payload[((int)typeOffset + 8)..]);
                             arraySize = elements > 0 ? elements : 1;
                             isMatrix = varClass is 2 or 3; // matrix_rows / matrix_columns
+                            isRowMajor = varClass == 2;
                             paramType = varType switch
                             {
                                 1 => 2, // bool -> int
@@ -531,7 +527,10 @@ internal static class DxilContainerParser
                                 _ => 0 // float
                             };
                         }
-                        fields.Add(new DxilCBufferField(varName, startOffset, varSize, rows, cols, isMatrix, arraySize, paramType));
+                        fields.Add(new DxilCBufferField(varName, startOffset, varSize, rows, cols, isMatrix, arraySize, paramType)
+                        {
+                            IsRowMajor = isRowMajor
+                        });
                     }
                 }
                 cbs.Add(new DxilRdefConstantBuffer(name, cbSize, fields));
@@ -539,7 +538,7 @@ internal static class DxilContainerParser
         }
 
         var bindings = new List<DxilRdefResourceBinding>();
-        if (rbCount <= 4096 && rbOffset + (ulong)rbCount * (uint)rbEntrySize <= (ulong)payload.Length)
+        if ((ulong)rbOffset + (ulong)rbCount * (uint)rbEntrySize <= (ulong)payload.Length)
         {
             for (uint i = 0; i < rbCount; i++)
             {
@@ -602,7 +601,7 @@ internal static class DxilContainerParser
         }
         var slice = data[offset..];
         int end = slice.IndexOf((byte)0);
-        if (end < 0 || end > 1024)
+        if (end < 0)
         {
             return null;
         }

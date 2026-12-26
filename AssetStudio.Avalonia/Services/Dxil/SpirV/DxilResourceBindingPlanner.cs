@@ -14,6 +14,7 @@ internal sealed class DxilResourceBindingPlanner
 {
     private readonly DxilTranslationContext _ctx;
     private readonly DxilTypeResolver _types;
+    private readonly System.Collections.Generic.HashSet<int> _comparisonHandleIds = new();
 
     internal DxilResourceBindingPlanner(DxilTranslationContext ctx, DxilTypeResolver types)
     {
@@ -23,6 +24,14 @@ internal sealed class DxilResourceBindingPlanner
 
     internal void PreScanHandlesAndCapabilities()
     {
+        uint maxStaticSpace = 0u;
+        foreach (var cb in _ctx.Reflection.ConstantBuffers) maxStaticSpace = Math.Max(maxStaticSpace, cb.Space);
+        foreach (var srv in _ctx.Reflection.ShaderResourceViews) maxStaticSpace = Math.Max(maxStaticSpace, srv.Space);
+        foreach (var uav in _ctx.Reflection.UnorderedAccessViews) maxStaticSpace = Math.Max(maxStaticSpace, uav.Space);
+        foreach (var samp in _ctx.Reflection.Samplers) maxStaticSpace = Math.Max(maxStaticSpace, samp.Space);
+        _ctx.DynamicHeapSetBase = maxStaticSpace == uint.MaxValue ? uint.MaxValue : Math.Max(1u, maxStaticSpace + 1u);
+
+        var comparisonHandleIds = new System.Collections.Generic.List<int>();
         foreach (var bb in _ctx.Entry.BasicBlocks)
         {
             foreach (var inst in bb.Instructions)
@@ -44,13 +53,7 @@ internal sealed class DxilResourceBindingPlanner
                         var cls = (DxilResourceClass)_ctx.GetConstantInt32(_ctx.RequireOperand(inst, 1));
                         uint rangeId = (uint)_ctx.GetConstantInt32(_ctx.RequireOperand(inst, 2));
                         var decl = FindResourceByRangeId(cls, rangeId);
-                        if (decl.Space != 0)
-                        {
-                            throw SpirVTranslationDiagnostics.UnsupportedFeature(
-                                _ctx.StageName,
-                                "RegisterSpace",
-                                $"DXIL resource '{decl.Name}' uses register space {decl.Space}; only register space 0 is supported.");
-                        }
+                        ValidateRegisterSpace(decl.Space, decl.Name);
                         bool nonUniform = inst.OperandValueIds.Length >= 5
                             && _ctx.TryGetConstantInt32(inst.OperandValueIds[4], out int nu57) && nu57 != 0;
                         int idxOp57 = _ctx.RequireOperand(inst, 3);
@@ -103,13 +106,7 @@ internal sealed class DxilResourceBindingPlanner
                     case 217: // CreateHandleFromBinding(217, ResBind{lower,upper,space,class}, index, nonUniform)
                     {
                         ParseResBindConstant(_ctx.RequireOperand(inst, 1), out uint lower, out uint upper, out uint space, out var cls);
-                        if (space != 0)
-                        {
-                            throw SpirVTranslationDiagnostics.UnsupportedFeature(
-                                _ctx.StageName,
-                                "RegisterSpace",
-                                $"DXIL SM 6.6 resource binding uses register space {space}; only register space 0 is supported.");
-                        }
+                        ValidateRegisterSpace(space, $"{cls}[{lower}..{upper}]");
                         bool nonUniform = inst.OperandValueIds.Length >= 4
                             && _ctx.TryGetConstantInt32(inst.OperandValueIds[3], out int nu217) && nu217 != 0;
                         int idxOp217 = _ctx.RequireOperand(inst, 2);
@@ -193,9 +190,18 @@ internal sealed class DxilResourceBindingPlanner
                         {
                             EnsureDescriptorIndexingSupport(DxilResourceClass.Sampler, DxilResourceKind.Sampler, nonUniformEffective);
                         }
+                        if (isSampler && _ctx.DynamicHeapSetBase == uint.MaxValue)
+                        {
+                            throw SpirVTranslationDiagnostics.UnsupportedFeature(
+                                _ctx.StageName,
+                                "RegisterSpace",
+                                $"DXIL resource '{heapKind}' overflows supported Vulkan descriptor set indices.");
+                        }
+                        uint heapSet = isSampler ? _ctx.DynamicHeapSetBase + 1u : _ctx.DynamicHeapSetBase;
+                        ValidateRegisterSpace(heapSet, heapKind);
                         _ctx.Handles[inst.Id] = new ResolvedHandle(
                             initialCls,
-                            Space: isSampler ? 2u : 1u,
+                            Space: heapSet,
                             Slot: dynamicIdx ? 0u : (uint)Math.Max(0, constHeapIdx),
                             RangeId: uint.MaxValue,
                             KindHint: initialKind,
@@ -295,6 +301,13 @@ internal sealed class DxilResourceBindingPlanner
                         };
                         break;
                     }
+                    case 64: // SampleCmp
+                    case 65: // SampleCmpLevelZero
+                    case 74: // TextureGatherCmp
+                    {
+                        comparisonHandleIds.Add(_ctx.RequireOperand(inst, 1));
+                        break;
+                    }
                     case 72: // GetDimensions
                         _ctx.AddCapability(SpirVCapability.ImageQuery);
                         break;
@@ -338,6 +351,35 @@ internal sealed class DxilResourceBindingPlanner
                 }
             }
         }
+
+        for (int i = 0; i < comparisonHandleIds.Count; i++)
+        {
+            int cmpHandleId = comparisonHandleIds[i];
+            if (_ctx.Handles.TryGetValue(cmpHandleId, out var cmpHandle) && cmpHandle.ResourceClass == DxilResourceClass.Srv)
+            {
+                if (cmpHandle.IsDynamicHeap)
+                {
+                    _comparisonHandleIds.Add(cmpHandleId);
+                    continue;
+                }
+                _ctx.ComparisonSrvSlots.Add((cmpHandle.Space, cmpHandle.IsDynamicBinding ? cmpHandle.BaseLowerBound : cmpHandle.Slot));
+                if (cmpHandle.RangeId != uint.MaxValue)
+                {
+                    _ctx.ComparisonSrvRanges.Add((cmpHandle.Space, cmpHandle.RangeId));
+                }
+            }
+        }
+    }
+
+    private void ValidateRegisterSpace(uint space, string resourceName)
+    {
+        if (_ctx.Profile.MaxBoundDescriptorSets > 0u && space >= _ctx.Profile.MaxBoundDescriptorSets)
+        {
+            throw SpirVTranslationDiagnostics.UnsupportedFeature(
+                _ctx.StageName,
+                "RegisterSpace",
+                $"DXIL resource '{resourceName}' uses register space {space}, exceeding profile maxBoundDescriptorSets ({_ctx.Profile.MaxBoundDescriptorSets}).");
+        }
     }
 
     internal void DeclareResources()
@@ -349,13 +391,7 @@ internal sealed class DxilResourceBindingPlanner
         {
             if (IsDynamicallyIndexedBinding(DxilResourceClass.CBuffer, cb.Space, cb.LowerBound, cb.RangeSize))
             {
-                if (cb.Space != 0)
-                {
-                    throw SpirVTranslationDiagnostics.UnsupportedFeature(
-                        _ctx.StageName,
-                        "RegisterSpace",
-                        $"DXIL resource '{cb.Name}' in register space {cb.Space} is not supported (only space 0).");
-                }
+                ValidateRegisterSpace(cb.Space, cb.Name);
                 continue;
             }
             ValidateResourceRange(cb);
@@ -378,8 +414,8 @@ internal sealed class DxilResourceBindingPlanner
                 uint ptrStruct = _ctx.GetPointerType(SpirVStorageClass.Uniform, structType);
                 uint varId = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrStruct, varId, SpirVStorageClass.Uniform);
-                _ctx.EmitName(varId, $"cb{slot}_0");
-                _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, 0u);
+                _ctx.EmitName(varId, $"cb{slot}_{cb.Space}");
+                _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, cb.Space);
                 _ctx.Decorate(
                     varId,
                     SpirVDecoration.Binding,
@@ -395,13 +431,7 @@ internal sealed class DxilResourceBindingPlanner
         {
             if (IsDynamicallyIndexedBinding(DxilResourceClass.Srv, srv.Space, srv.LowerBound, srv.RangeSize))
             {
-                if (srv.Space != 0)
-                {
-                    throw SpirVTranslationDiagnostics.UnsupportedFeature(
-                        _ctx.StageName,
-                        "RegisterSpace",
-                        $"DXIL resource '{srv.Name}' in register space {srv.Space} is not supported (only space 0).");
-                }
+                ValidateRegisterSpace(srv.Space, srv.Name);
                 continue;
             }
             ValidateResourceRange(srv);
@@ -421,7 +451,7 @@ internal sealed class DxilResourceBindingPlanner
                 SrvResource res;
                 if (isBuf)
                 {
-                    uint varId = DeclareSsboVariable(binding, $"t{slot}", nonWritable: true);
+                    uint varId = DeclareSsboVariable(srv.Space, binding, $"t{slot}", nonWritable: true);
                     res = new SrvResource(srv, IsBufferSsbo: true, varId, 0u, 0u, _ctx.TUint);
                 }
                 else if (isTypedBuf)
@@ -433,7 +463,7 @@ internal sealed class DxilResourceBindingPlanner
                     uint varId = _ctx.AllocId();
                     SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrImg, varId, SpirVStorageClass.UniformConstant);
                     _ctx.EmitName(varId, $"t{slot}");
-                    _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, 0u);
+                    _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, srv.Space);
                     _ctx.Decorate(varId, SpirVDecoration.Binding, binding);
                     res = new SrvResource(srv, IsBufferSsbo: false, varId, imgType, 0u, sampledType, IsTypedBuffer: true);
                 }
@@ -441,13 +471,14 @@ internal sealed class DxilResourceBindingPlanner
                 {
                     var (dim, arrayed, ms) = _types.MapImageDimension(srv.Kind, isStorage: false);
                     uint sampledType = _types.MapComponentSpvType(srv.ElementType);
-                    uint imgType = _ctx.GetImageType(sampledType, dim, depth: 0u, arrayed, ms, sampled: 1u, format: SpirVImageFormat.Unknown);
+                    uint depthFlag = _ctx.ComparisonSrvSlots.Contains((srv.Space, slot)) || _ctx.ComparisonSrvRanges.Contains((srv.Space, srv.RangeId)) ? 2u : 0u;
+                    uint imgType = _ctx.GetImageType(sampledType, dim, depth: depthFlag, arrayed, ms, sampled: 1u, format: SpirVImageFormat.Unknown);
                     uint sampImgType = _ctx.GetSampledImageType(imgType);
                     uint ptrImg = _ctx.GetPointerType(SpirVStorageClass.UniformConstant, imgType);
                     uint varId = _ctx.AllocId();
                     SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrImg, varId, SpirVStorageClass.UniformConstant);
                     _ctx.EmitName(varId, $"t{slot}");
-                    _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, 0u);
+                    _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, srv.Space);
                     _ctx.Decorate(varId, SpirVDecoration.Binding, binding);
                     res = new SrvResource(srv, IsBufferSsbo: false, varId, imgType, sampImgType, sampledType);
                 }
@@ -461,13 +492,7 @@ internal sealed class DxilResourceBindingPlanner
         {
             if (IsDynamicallyIndexedBinding(DxilResourceClass.Sampler, samp.Space, samp.LowerBound, samp.RangeSize))
             {
-                if (samp.Space != 0)
-                {
-                    throw SpirVTranslationDiagnostics.UnsupportedFeature(
-                        _ctx.StageName,
-                        "RegisterSpace",
-                        $"DXIL resource '{samp.Name}' in register space {samp.Space} is not supported (only space 0).");
-                }
+                ValidateRegisterSpace(samp.Space, samp.Name);
                 continue;
             }
             ValidateResourceRange(samp);
@@ -478,7 +503,7 @@ internal sealed class DxilResourceBindingPlanner
                 uint varId = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, _ctx.TPtrUnifSampler, varId, SpirVStorageClass.UniformConstant);
                 _ctx.EmitName(varId, $"s{slot}");
-                _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, 0u);
+                _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, samp.Space);
                 _ctx.Decorate(varId, SpirVDecoration.Binding, binding);
                 var res = new SamplerResource(samp, varId);
                 if (i == 0) _ctx.SamplerByRangeId[samp.RangeId] = res;
@@ -498,13 +523,7 @@ internal sealed class DxilResourceBindingPlanner
         {
             if (IsDynamicallyIndexedBinding(DxilResourceClass.Uav, uav.Space, uav.LowerBound, uav.RangeSize))
             {
-                if (uav.Space != 0)
-                {
-                    throw SpirVTranslationDiagnostics.UnsupportedFeature(
-                        _ctx.StageName,
-                        "RegisterSpace",
-                        $"DXIL resource '{uav.Name}' in register space {uav.Space} is not supported (only space 0).");
-                }
+                ValidateRegisterSpace(uav.Space, uav.Name);
                 continue;
             }
             ValidateResourceRange(uav);
@@ -524,7 +543,7 @@ internal sealed class DxilResourceBindingPlanner
                 UavResource res;
                 if (isBuf)
                 {
-                    uint varId = DeclareSsboVariable(binding, $"u{slot}", nonWritable: false);
+                    uint varId = DeclareSsboVariable(uav.Space, binding, $"u{slot}", nonWritable: false);
                     res = new UavResource(uav, IsBufferSsbo: true, varId, 0u, _ctx.TUint);
                 }
                 else if (isTypedBuf)
@@ -536,7 +555,7 @@ internal sealed class DxilResourceBindingPlanner
                     uint varId = _ctx.AllocId();
                     SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrImg, varId, SpirVStorageClass.UniformConstant);
                     _ctx.EmitName(varId, $"u{slot}");
-                    _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, 0u);
+                    _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, uav.Space);
                     _ctx.Decorate(varId, SpirVDecoration.Binding, binding);
                     res = new UavResource(uav, IsBufferSsbo: false, varId, imgType, sampledType, IsTypedBuffer: true);
                 }
@@ -549,7 +568,7 @@ internal sealed class DxilResourceBindingPlanner
                     uint varId = _ctx.AllocId();
                     SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrImg, varId, SpirVStorageClass.UniformConstant);
                     _ctx.EmitName(varId, $"u{slot}");
-                    _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, 0u);
+                    _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, uav.Space);
                     _ctx.Decorate(varId, SpirVDecoration.Binding, binding);
                     res = new UavResource(uav, IsBufferSsbo: false, varId, imgType, sampledType);
                 }
@@ -635,9 +654,14 @@ internal sealed class DxilResourceBindingPlanner
             EnsureDescriptorIndexingSupport(DxilResourceClass.Srv, kind, h.IsNonUniform);
             var (dim, arrayed, ms) = _types.MapImageDimension(kind, isStorage: false);
             sampledCompType = _types.MapComponentSpvType(h.CompHint);
-            uint imgType = _ctx.GetImageType(sampledCompType, dim, depth: 0u, arrayed, ms, sampled: 1u, format: SpirVImageFormat.Unknown);
+            bool isComparison = h.IsDynamicHeap
+                ? _comparisonHandleIds.Contains(handleValId)
+                : (_ctx.ComparisonSrvSlots.Contains((h.Space, h.IsDynamicBinding ? h.BaseLowerBound : h.Slot))
+                    || (h.RangeId != uint.MaxValue && _ctx.ComparisonSrvRanges.Contains((h.Space, h.RangeId))));
+            uint depthFlag = isComparison ? 2u : 0u;
+            uint imgType = _ctx.GetImageType(sampledCompType, dim, depth: depthFlag, arrayed, ms, sampled: 1u, format: SpirVImageFormat.Unknown);
             sampledImgTypeId = _ctx.GetSampledImageType(imgType);
-            uint arrVarId = GetOrCreateDynamicImageArray(h, kind, sampledCompType, imgType, isStorage: false);
+            uint arrVarId = GetOrCreateDynamicImageArray(h, kind, sampledCompType, imgType, isStorage: false, isComparison: isComparison);
             uint descIdx = ComputeDynamicDescriptorIndex(h);
             uint ptrImg = _ctx.AllocId();
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, _ctx.GetPointerType(SpirVStorageClass.UniformConstant, imgType), ptrImg, arrVarId, descIdx);
@@ -966,13 +990,7 @@ internal sealed class DxilResourceBindingPlanner
 
     private void ValidateResourceRange(DxilResourceDecl decl)
     {
-        if (decl.Space != 0)
-        {
-            throw SpirVTranslationDiagnostics.UnsupportedFeature(
-                _ctx.StageName,
-                "RegisterSpace",
-                $"DXIL resource '{decl.Name}' in register space {decl.Space} is not supported (only space 0).");
-        }
+        ValidateRegisterSpace(decl.Space, decl.Name);
         if (decl.RangeSize == 0 || decl.RangeSize == uint.MaxValue)
         {
             throw SpirVTranslationDiagnostics.UnsupportedFeature(
@@ -990,7 +1008,7 @@ internal sealed class DxilResourceBindingPlanner
         }
     }
 
-    private uint DeclareSsboVariable(uint binding, string name, bool nonWritable)
+    private uint DeclareSsboVariable(uint set, uint binding, string name, bool nonWritable)
     {
         uint rtArr = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.TypeRuntimeArray, rtArr, _ctx.TUint);
@@ -1004,7 +1022,7 @@ internal sealed class DxilResourceBindingPlanner
         uint varId = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrSsbo, varId, _ctx.SsboStorageClass);
         _ctx.EmitName(varId, name);
-        _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, 0u);
+        _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, set);
         _ctx.Decorate(varId, SpirVDecoration.Binding, binding);
         return varId;
     }
@@ -1089,22 +1107,28 @@ internal sealed class DxilResourceBindingPlanner
         return rawIdx;
     }
 
-    private (uint Set, uint Binding) ComputeDynamicDescriptorBinding(ResolvedHandle h, DxilResourceKind kind, uint sampledCompType, bool isStorage)
+    private (uint Set, uint Binding) ComputeDynamicDescriptorBinding(
+        ResolvedHandle h,
+        DxilResourceKind kind,
+        uint sampledCompType,
+        bool isStorage,
+        bool isComparison = false)
     {
         if (h.IsDynamicHeap)
         {
+            uint heapSet = _ctx.DynamicHeapSetBase;
             if (h.IsSamplerHeap || h.ResourceClass == DxilResourceClass.Sampler)
             {
-                return (2u, 0u);
+                return (heapSet + 1u, 0u);
             }
             uint compSlot = sampledCompType == _ctx.TInt ? 1u : (sampledCompType == _ctx.TUint ? 2u : 0u);
-            if (h.ResourceClass == DxilResourceClass.CBuffer) return (1u, 0u);
+            if (h.ResourceClass == DxilResourceClass.CBuffer) return (heapSet, 0u);
             if (kind is DxilResourceKind.StructuredBuffer or DxilResourceKind.RawBuffer)
             {
-                return (1u, isStorage ? 2u : 1u);
+                return (heapSet, isStorage ? 2u : 1u);
             }
-            uint baseOff = isStorage ? 128u : 16u;
-            return (1u, baseOff + (uint)kind * 4u + compSlot);
+            uint baseOff = isStorage ? 128u : (isComparison ? 256u : 16u);
+            return (heapSet, baseOff + (uint)kind * 4u + compSlot);
         }
 
         int bank = h.ResourceClass switch
@@ -1115,7 +1139,7 @@ internal sealed class DxilResourceBindingPlanner
             DxilResourceClass.Uav => SpirVDescriptorBindings.UavBank,
             _ => SpirVDescriptorBindings.SrvBank
         };
-        return (0u, (uint)SpirVDescriptorBindings.ComputeD3DRegisterBinding((int)_ctx.Reflection.Stage, bank, SafeSlotInt(h.BaseLowerBound, "DynamicHandle")));
+        return (h.Space, (uint)SpirVDescriptorBindings.ComputeD3DRegisterBinding((int)_ctx.Reflection.Stage, bank, SafeSlotInt(h.BaseLowerBound, "DynamicHandle")));
     }
 
     private int SafeSlotInt(uint slot, string kind)
@@ -1129,9 +1153,15 @@ internal sealed class DxilResourceBindingPlanner
         return (int)slot;
     }
 
-    private uint GetOrCreateDynamicImageArray(ResolvedHandle h, DxilResourceKind kind, uint sampledCompType, uint imgTypeId, bool isStorage)
+    private uint GetOrCreateDynamicImageArray(
+        ResolvedHandle h,
+        DxilResourceKind kind,
+        uint sampledCompType,
+        uint imgTypeId,
+        bool isStorage,
+        bool isComparison = false)
     {
-        var (set, binding) = ComputeDynamicDescriptorBinding(h, kind, sampledCompType, isStorage);
+        var (set, binding) = ComputeDynamicDescriptorBinding(h, kind, sampledCompType, isStorage, isComparison);
         var key = (set, binding, imgTypeId, isStorage);
         if (_ctx.DynamicImageArrays.TryGetValue(key, out uint varId)) return varId;
 
@@ -1139,7 +1169,8 @@ internal sealed class DxilResourceBindingPlanner
         uint ptrRtArr = _ctx.GetPointerType(SpirVStorageClass.UniformConstant, rtArr);
         varId = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrRtArr, varId, SpirVStorageClass.UniformConstant);
-        _ctx.EmitName(varId, h.IsDynamicHeap ? $"heap_{(isStorage ? "uav" : "srv")}_{kind}" : $"dyn_{(isStorage ? "u" : "t")}{h.BaseLowerBound}");
+        string heapLabel = isStorage ? "heap_uav" : (isComparison ? "heap_srv_cmp" : "heap_srv");
+        _ctx.EmitName(varId, h.IsDynamicHeap ? $"{heapLabel}_{kind}" : $"dyn_{(isStorage ? "u" : "t")}{h.BaseLowerBound}");
         _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, set);
         _ctx.Decorate(varId, SpirVDecoration.Binding, binding);
         _ctx.DynamicImageArrays[key] = varId;

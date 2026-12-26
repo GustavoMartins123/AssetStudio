@@ -28,6 +28,8 @@ internal sealed record ImmutableGlslGraphicsTranslation(
     bool WritesDepth,
     int TessellationControlPoints)
 {
+    internal ImmutableArray<string> InterfaceDiagnostics { get; init; } = ImmutableArray<string>.Empty;
+
     internal static ImmutableGlslGraphicsTranslation FromTranslated(TranslatedGraphicsProgram program)
     {
         ArgumentNullException.ThrowIfNull(program);
@@ -45,7 +47,10 @@ internal sealed record ImmutableGlslGraphicsTranslation(
             ToImmutableArraySafe(program.StorageBuffers),
             ToImmutableArraySafe(program.FragmentOutputs),
             program.WritesDepth,
-            program.TessellationControlPoints);
+            program.TessellationControlPoints)
+        {
+            InterfaceDiagnostics = ToImmutableArraySafe(program.InterfaceDiagnostics)
+        };
     }
 
     internal TranslatedGraphicsProgram ToTranslatedGraphicsProgram() =>
@@ -63,7 +68,10 @@ internal sealed record ImmutableGlslGraphicsTranslation(
             StorageBuffers,
             FragmentOutputs,
             WritesDepth,
-            TessellationControlPoints);
+            TessellationControlPoints)
+        {
+            InterfaceDiagnostics = InterfaceDiagnostics.IsDefaultOrEmpty ? [] : InterfaceDiagnostics
+        };
 
     internal long EstimateByteSize()
     {
@@ -77,6 +85,13 @@ internal sealed record ImmutableGlslGraphicsTranslation(
         bytes += (long)CombinedSamplers.Length * 80L;
         bytes += (long)StorageBuffers.Length * 80L;
         bytes += (long)FragmentOutputs.Length * 48L;
+        if (!InterfaceDiagnostics.IsDefaultOrEmpty)
+        {
+            for (int i = 0; i < InterfaceDiagnostics.Length; i++)
+            {
+                bytes += InterfaceDiagnostics[i] != null ? (long)InterfaceDiagnostics[i].Length * sizeof(char) : 0L;
+            }
+        }
         return bytes;
     }
 
@@ -136,6 +151,16 @@ internal sealed record ImmutableGlslComputeTranslation(
         bytes += (long)CombinedSamplers.Length * 80L;
         bytes += (long)StorageBuffers.Length * 80L;
         bytes += (long)Images.Length * 80L;
+        if (!Images.IsDefaultOrEmpty)
+        {
+            for (int i = 0; i < Images.Length; i++)
+            {
+                if (Images[i].ExplicitGlslFormat is { } fmt)
+                {
+                    bytes += (long)fmt.Length * sizeof(char);
+                }
+            }
+        }
         return bytes;
     }
 
@@ -150,7 +175,8 @@ internal sealed record ImmutableGlslComputeTranslation(
 internal static class GlslTranslationSerializer
 {
     private const uint Magic = 0x4C534C47u;
-    private const uint FormatVersion = 1u;
+    private const uint LegacyFormatVersion = 1u;
+    private const uint FormatVersion = 2u;
     private const byte KindGraphics = 1;
     private const byte KindCompute = 2;
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -179,6 +205,7 @@ internal static class GlslTranslationSerializer
         WriteFragmentOutputs(writer, translation.FragmentOutputs);
         writer.Write(translation.WritesDepth);
         writer.Write(translation.TessellationControlPoints);
+        WriteDiagnostics(writer, translation.InterfaceDiagnostics);
 
         writer.Flush();
         return stream.ToArray();
@@ -218,7 +245,7 @@ internal static class GlslTranslationSerializer
         {
             using var reader = new BinaryReader(stream, StrictUtf8, leaveOpen: true);
 
-            if (!ReadHeader(reader, stream, KindGraphics))
+            if (!ReadHeader(reader, stream, KindGraphics, out uint formatVersion))
             {
                 return false;
             }
@@ -237,6 +264,9 @@ internal static class GlslTranslationSerializer
             var fragmentOutputs = ReadFragmentOutputs(reader, stream);
             bool writesDepth = reader.ReadBoolean();
             int tessControlPoints = reader.ReadInt32();
+            ImmutableArray<string> interfaceDiagnostics = formatVersion >= FormatVersion
+                ? ReadDiagnostics(reader, stream)
+                : ImmutableArray<string>.Empty;
 
             if (stream.Position != stream.Length)
             {
@@ -257,7 +287,10 @@ internal static class GlslTranslationSerializer
                 storageBuffers,
                 fragmentOutputs,
                 writesDepth,
-                tessControlPoints);
+                tessControlPoints)
+            {
+                InterfaceDiagnostics = interfaceDiagnostics
+            };
             return true;
         }
         catch (Exception ex) when (ex is EndOfStreamException or InvalidDataException or IOException or ArgumentException)
@@ -324,7 +357,7 @@ internal static class GlslTranslationSerializer
         {
             using var reader = new BinaryReader(stream, StrictUtf8, leaveOpen: true);
 
-            if (!ReadHeader(reader, stream, KindCompute))
+            if (!ReadHeader(reader, stream, KindCompute, out uint formatVersion))
             {
                 return false;
             }
@@ -337,7 +370,7 @@ internal static class GlslTranslationSerializer
             var uniformBuffers = ReadUniformBuffers(reader, stream);
             var combinedSamplers = ReadCombinedSamplers(reader, stream);
             var storageBuffers = ReadStorageBuffers(reader, stream);
-            var images = ReadImages(reader, stream);
+            var images = ReadImages(reader, stream, includeExplicitFormat: formatVersion >= FormatVersion);
 
             if (stream.Position != stream.Length)
             {
@@ -362,8 +395,9 @@ internal static class GlslTranslationSerializer
         }
     }
 
-    private static bool ReadHeader(BinaryReader reader, Stream stream, byte expectedKind)
+    private static bool ReadHeader(BinaryReader reader, Stream stream, byte expectedKind, out uint formatVersion)
     {
+        formatVersion = 0u;
         if (stream.Length < 9)
         {
             return false;
@@ -371,7 +405,12 @@ internal static class GlslTranslationSerializer
         uint magic = reader.ReadUInt32();
         uint version = reader.ReadUInt32();
         byte kind = reader.ReadByte();
-        return magic == Magic && version == FormatVersion && kind == expectedKind;
+        if (magic != Magic || kind != expectedKind || (version != LegacyFormatVersion && version != FormatVersion))
+        {
+            return false;
+        }
+        formatVersion = version;
+        return true;
     }
 
     private static void WriteProfile(BinaryWriter writer, GlslTargetProfile profile)
@@ -631,6 +670,32 @@ internal static class GlslTranslationSerializer
         return builder.MoveToImmutable();
     }
 
+    private static void WriteDiagnostics(BinaryWriter writer, ImmutableArray<string> items)
+    {
+        if (items.IsDefaultOrEmpty)
+        {
+            writer.Write(0);
+            return;
+        }
+        writer.Write(items.Length);
+        for (int i = 0; i < items.Length; i++)
+        {
+            WriteUtf8String(writer, items[i]);
+        }
+    }
+
+    private static ImmutableArray<string> ReadDiagnostics(BinaryReader reader, Stream stream)
+    {
+        int count = ReadBoundedCount(reader, stream, minBytesPerElement: 4);
+        if (count == 0) return ImmutableArray<string>.Empty;
+        var builder = ImmutableArray.CreateBuilder<string>(count);
+        for (int i = 0; i < count; i++)
+        {
+            builder.Add(ReadUtf8String(reader, stream));
+        }
+        return builder.MoveToImmutable();
+    }
+
     private static void WriteImages(BinaryWriter writer, ImmutableArray<GlslImageBinding> items)
     {
         writer.Write(items.Length);
@@ -644,24 +709,34 @@ internal static class GlslTranslationSerializer
             writer.Write((uint)item.ReturnType);
             writer.Write((int)item.Format);
             writer.Write(item.IsReadWrite);
+            WriteUtf8String(writer, item.ExplicitGlslFormat ?? string.Empty);
         }
     }
 
-    private static ImmutableArray<GlslImageBinding> ReadImages(BinaryReader reader, Stream stream)
+    private static ImmutableArray<GlslImageBinding> ReadImages(BinaryReader reader, Stream stream, bool includeExplicitFormat)
     {
-        int count = ReadBoundedCount(reader, stream, minBytesPerElement: 25);
+        int count = ReadBoundedCount(reader, stream, minBytesPerElement: includeExplicitFormat ? 29 : 25);
         if (count == 0) return ImmutableArray<GlslImageBinding>.Empty;
         var builder = ImmutableArray.CreateBuilder<GlslImageBinding>(count);
         for (int i = 0; i < count; i++)
         {
-            builder.Add(new GlslImageBinding(
-                reader.ReadInt32(),
-                reader.ReadInt32(),
-                ReadUtf8String(reader, stream),
-                ReadEnumUInt32<DxbcResourceDimension>(reader),
-                ReadEnumUInt32<DxbcReturnType>(reader),
-                ReadEnum<DxbcImageFormat>(reader),
-                reader.ReadBoolean()));
+            int slot = reader.ReadInt32();
+            int unit = reader.ReadInt32();
+            string name = ReadUtf8String(reader, stream);
+            var dim = ReadEnumUInt32<DxbcResourceDimension>(reader);
+            var retType = ReadEnumUInt32<DxbcReturnType>(reader);
+            var fmt = ReadEnum<DxbcImageFormat>(reader);
+            bool isRw = reader.ReadBoolean();
+            string? explicitFmt = null;
+            if (includeExplicitFormat)
+            {
+                string raw = ReadUtf8String(reader, stream);
+                explicitFmt = raw.Length == 0 ? null : raw;
+            }
+            builder.Add(new GlslImageBinding(slot, unit, name, dim, retType, fmt, isRw)
+            {
+                ExplicitGlslFormat = explicitFmt
+            });
         }
         return builder.MoveToImmutable();
     }

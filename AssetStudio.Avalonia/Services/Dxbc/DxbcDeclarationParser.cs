@@ -43,8 +43,11 @@ internal static class DxbcDeclarationParser
         uint[] words,
         int cursor,
         int instEnd,
-        DxbcDeclarationState state)
+        DxbcDeclarationState state,
+        int majorVersion = 5,
+        int minorVersion = 0)
     {
+        bool isSm51 = majorVersion > 5 || (majorVersion == 5 && minorVersion >= 1);
         switch (opcode)
         {
             case DxbcOpcode.DclTemps:
@@ -80,15 +83,28 @@ internal static class DxbcDeclarationParser
             case DxbcOpcode.DclConstantBuffer:
             {
                 var op = DxbcOperandDecoder.ReadOperand(words, ref cursor, instEnd);
-                int slot = op.Indices.Length > 0 ? (int)op.Indices[0].Immediate : 0;
-                uint rawVec4Count = op.Indices.Length > 1 ? op.Indices[1].Immediate : 1u;
+                bool hasRange = isSm51 && op.Indices.Length >= 3;
+                uint rangeId = hasRange ? op.Indices[0].Immediate : 0u;
+                int slot = hasRange
+                    ? unchecked((int)op.Indices[1].Immediate)
+                    : (op.Indices.Length > 0 ? unchecked((int)op.Indices[0].Immediate) : 0);
+                uint upperBound = hasRange ? op.Indices[2].Immediate : unchecked((uint)slot);
+                uint rawVec4Count = hasRange
+                    ? (cursor < instEnd ? words[cursor++] : 1u)
+                    : (op.Indices.Length > 1 ? op.Indices[1].Immediate : 1u);
+                uint space = isSm51 && cursor < instEnd ? words[cursor] : 0u;
                 if (rawVec4Count > MaxConstantBufferVec4s)
                 {
                     throw new InvalidDataException($"DXBC constant buffer size {rawVec4Count} exceeds D3D11 limit ({MaxConstantBufferVec4s}).");
                 }
                 int vec4Count = (int)rawVec4Count;
                 bool dynamicIndexed = (controls & 1u) != 0;
-                state.ConstantBuffers.Add(new DxbcConstantBufferDecl(slot, vec4Count, dynamicIndexed));
+                state.ConstantBuffers.Add(new DxbcConstantBufferDecl(slot, vec4Count, dynamicIndexed)
+                {
+                    Space = space,
+                    UpperBound = upperBound,
+                    RangeId = rangeId
+                });
                 break;
             }
 
@@ -97,36 +113,80 @@ internal static class DxbcDeclarationParser
                 var dim = (DxbcResourceDimension)(controls & 0x1Fu);
                 uint sampleCount = (controls >> 5) & 0x7Fu;
                 var op = DxbcOperandDecoder.ReadOperand(words, ref cursor, instEnd);
-                int slot = op.Indices.Length > 0 ? (int)op.Indices[0].Immediate : 0;
-                uint retToken = cursor < instEnd ? words[cursor] : 0x5555u;
+                bool hasRange = isSm51 && op.Indices.Length >= 3;
+                uint rangeId = hasRange ? op.Indices[0].Immediate : 0u;
+                int slot = hasRange
+                    ? unchecked((int)op.Indices[1].Immediate)
+                    : (op.Indices.Length > 0 ? unchecked((int)op.Indices[0].Immediate) : 0);
+                uint upperBound = hasRange ? op.Indices[2].Immediate : unchecked((uint)slot);
+                uint retToken = cursor < instEnd ? words[cursor++] : 0x5555u;
+                uint space = isSm51 && cursor < instEnd ? words[cursor] : 0u;
                 var retType = (DxbcReturnType)(retToken & 0xFu);
-                state.Resources.Add(new DxbcResourceDecl(slot, dim, retType, sampleCount, Stride: 0));
+                state.Resources.Add(new DxbcResourceDecl(slot, dim, retType, sampleCount, Stride: 0)
+                {
+                    Space = space,
+                    UpperBound = upperBound,
+                    RangeId = rangeId
+                });
                 break;
             }
 
             case DxbcOpcode.DclResourceRaw:
             {
                 var op = DxbcOperandDecoder.ReadOperand(words, ref cursor, instEnd);
-                int slot = op.Indices.Length > 0 ? (int)op.Indices[0].Immediate : 0;
-                state.Resources.Add(new DxbcResourceDecl(slot, DxbcResourceDimension.RawBuffer, DxbcReturnType.UInt, 0, Stride: 4));
+                bool hasRange = isSm51 && op.Indices.Length >= 3;
+                uint rangeId = hasRange ? op.Indices[0].Immediate : 0u;
+                int slot = hasRange
+                    ? unchecked((int)op.Indices[1].Immediate)
+                    : (op.Indices.Length > 0 ? unchecked((int)op.Indices[0].Immediate) : 0);
+                uint upperBound = hasRange ? op.Indices[2].Immediate : unchecked((uint)slot);
+                uint space = isSm51 && cursor < instEnd ? words[cursor] : 0u;
+                state.Resources.Add(new DxbcResourceDecl(slot, DxbcResourceDimension.RawBuffer, DxbcReturnType.UInt, 0, Stride: 4)
+                {
+                    Space = space,
+                    UpperBound = upperBound,
+                    RangeId = rangeId
+                });
                 break;
             }
 
             case DxbcOpcode.DclResourceStructured:
             {
                 var op = DxbcOperandDecoder.ReadOperand(words, ref cursor, instEnd);
-                int slot = op.Indices.Length > 0 ? (int)op.Indices[0].Immediate : 0;
-                uint stride = cursor < instEnd ? words[cursor] : 4;
-                state.Resources.Add(new DxbcResourceDecl(slot, DxbcResourceDimension.StructuredBuffer, DxbcReturnType.Mixed, 0, stride));
+                bool hasRange = isSm51 && op.Indices.Length >= 3;
+                uint rangeId = hasRange ? op.Indices[0].Immediate : 0u;
+                int slot = hasRange
+                    ? unchecked((int)op.Indices[1].Immediate)
+                    : (op.Indices.Length > 0 ? unchecked((int)op.Indices[0].Immediate) : 0);
+                uint upperBound = hasRange ? op.Indices[2].Immediate : unchecked((uint)slot);
+                uint stride = cursor < instEnd ? words[cursor++] : 4;
+                uint space = isSm51 && cursor < instEnd ? words[cursor] : 0u;
+                state.Resources.Add(new DxbcResourceDecl(slot, DxbcResourceDimension.StructuredBuffer, DxbcReturnType.Mixed, 0, stride)
+                {
+                    Space = space,
+                    UpperBound = upperBound,
+                    RangeId = rangeId
+                });
                 break;
             }
 
             case DxbcOpcode.DclSampler:
             {
                 var op = DxbcOperandDecoder.ReadOperand(words, ref cursor, instEnd);
-                int slot = op.Indices.Length > 0 ? (int)op.Indices[0].Immediate : 0;
+                bool hasRange = isSm51 && op.Indices.Length >= 3;
+                uint rangeId = hasRange ? op.Indices[0].Immediate : 0u;
+                int slot = hasRange
+                    ? unchecked((int)op.Indices[1].Immediate)
+                    : (op.Indices.Length > 0 ? unchecked((int)op.Indices[0].Immediate) : 0);
+                uint upperBound = hasRange ? op.Indices[2].Immediate : unchecked((uint)slot);
+                uint space = isSm51 && cursor < instEnd ? words[cursor] : 0u;
                 uint mode = controls & 0xFu;
-                state.Samplers.Add(new DxbcSamplerDecl(slot, IsComparison: mode == 1));
+                state.Samplers.Add(new DxbcSamplerDecl(slot, IsComparison: mode == 1)
+                {
+                    Space = space,
+                    UpperBound = upperBound,
+                    RangeId = rangeId
+                });
                 break;
             }
 
@@ -134,31 +194,66 @@ internal static class DxbcDeclarationParser
             {
                 var dim = (DxbcResourceDimension)(controls & 0x1Fu);
                 bool coherent = ((controls >> 5) & 1u) != 0;
+                bool hasCounter = ((controls >> 12) & 1u) != 0;
                 var op = DxbcOperandDecoder.ReadOperand(words, ref cursor, instEnd);
-                int slot = op.Indices.Length > 0 ? (int)op.Indices[0].Immediate : 0;
-                uint retToken = cursor < instEnd ? words[cursor] : 0x5555u;
+                bool hasRange = isSm51 && op.Indices.Length >= 3;
+                uint rangeId = hasRange ? op.Indices[0].Immediate : 0u;
+                int slot = hasRange
+                    ? unchecked((int)op.Indices[1].Immediate)
+                    : (op.Indices.Length > 0 ? unchecked((int)op.Indices[0].Immediate) : 0);
+                uint upperBound = hasRange ? op.Indices[2].Immediate : unchecked((uint)slot);
+                uint retToken = cursor < instEnd ? words[cursor++] : 0x5555u;
+                uint space = isSm51 && cursor < instEnd ? words[cursor] : 0u;
                 var retType = (DxbcReturnType)(retToken & 0xFu);
-                state.Uavs.Add(new DxbcUavDecl(slot, dim, retType, Stride: 0, coherent, HasCounter: false));
+                state.Uavs.Add(new DxbcUavDecl(slot, dim, retType, Stride: 0, coherent, hasCounter)
+                {
+                    Space = space,
+                    UpperBound = upperBound,
+                    RangeId = rangeId
+                });
                 break;
             }
 
             case DxbcOpcode.DclUavRaw:
             {
                 bool coherent = ((controls >> 5) & 1u) != 0;
+                bool hasCounter = ((controls >> 12) & 1u) != 0;
                 var op = DxbcOperandDecoder.ReadOperand(words, ref cursor, instEnd);
-                int slot = op.Indices.Length > 0 ? (int)op.Indices[0].Immediate : 0;
-                state.Uavs.Add(new DxbcUavDecl(slot, DxbcResourceDimension.RawBuffer, DxbcReturnType.UInt, Stride: 4, coherent, HasCounter: false));
+                bool hasRange = isSm51 && op.Indices.Length >= 3;
+                uint rangeId = hasRange ? op.Indices[0].Immediate : 0u;
+                int slot = hasRange
+                    ? unchecked((int)op.Indices[1].Immediate)
+                    : (op.Indices.Length > 0 ? unchecked((int)op.Indices[0].Immediate) : 0);
+                uint upperBound = hasRange ? op.Indices[2].Immediate : unchecked((uint)slot);
+                uint space = isSm51 && cursor < instEnd ? words[cursor] : 0u;
+                state.Uavs.Add(new DxbcUavDecl(slot, DxbcResourceDimension.RawBuffer, DxbcReturnType.UInt, Stride: 4, coherent, hasCounter)
+                {
+                    Space = space,
+                    UpperBound = upperBound,
+                    RangeId = rangeId
+                });
                 break;
             }
 
             case DxbcOpcode.DclUavStructured:
             {
                 bool coherent = ((controls >> 5) & 1u) != 0;
-                bool hasCounter = ((controls >> 6) & 1u) != 0;
+                bool hasCounter = ((controls >> 12) & 1u) != 0;
                 var op = DxbcOperandDecoder.ReadOperand(words, ref cursor, instEnd);
-                int slot = op.Indices.Length > 0 ? (int)op.Indices[0].Immediate : 0;
-                uint stride = cursor < instEnd ? words[cursor] : 4;
-                state.Uavs.Add(new DxbcUavDecl(slot, DxbcResourceDimension.StructuredBuffer, DxbcReturnType.Mixed, stride, coherent, hasCounter));
+                bool hasRange = isSm51 && op.Indices.Length >= 3;
+                uint rangeId = hasRange ? op.Indices[0].Immediate : 0u;
+                int slot = hasRange
+                    ? unchecked((int)op.Indices[1].Immediate)
+                    : (op.Indices.Length > 0 ? unchecked((int)op.Indices[0].Immediate) : 0);
+                uint upperBound = hasRange ? op.Indices[2].Immediate : unchecked((uint)slot);
+                uint stride = cursor < instEnd ? words[cursor++] : 4;
+                uint space = isSm51 && cursor < instEnd ? words[cursor] : 0u;
+                state.Uavs.Add(new DxbcUavDecl(slot, DxbcResourceDimension.StructuredBuffer, DxbcReturnType.Mixed, stride, coherent, hasCounter)
+                {
+                    Space = space,
+                    UpperBound = upperBound,
+                    RangeId = rangeId
+                });
                 break;
             }
 

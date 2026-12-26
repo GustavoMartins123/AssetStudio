@@ -183,6 +183,9 @@ internal sealed class DxilTranslationContext
 
     // Pre-scanned DXIL handles (LLVM ValueId -> ResolvedHandle)
     internal Dictionary<int, ResolvedHandle> Handles { get; } = new();
+    internal HashSet<(uint Space, uint Slot)> ComparisonSrvSlots { get; } = new();
+    internal HashSet<(uint Space, uint RangeId)> ComparisonSrvRanges { get; } = new();
+    internal uint DynamicHeapSetBase { get; set; } = 1u;
 
     // Workgroup globals & function-scope allocas
     internal Dictionary<int, (uint VarId, uint PointeeSpvType, int PointeeLlvmTypeId, uint StorageClass)> MemVars { get; } = new();
@@ -205,6 +208,13 @@ internal sealed class DxilTranslationContext
     internal uint PsDepthVar { get; set; }
     internal uint PsDepthShadowVar { get; set; }
     internal uint PsDepthMode { get; set; }
+    internal uint PsCoverageInVar { get; set; }
+    internal uint PsCoverageOutVar { get; set; }
+    internal uint PsCoverageOutShadowVar { get; set; }
+    internal uint OutClipDistVar { get; set; }
+    internal uint OutCullDistVar { get; set; }
+    internal Dictionary<int, (uint BaseIndex, uint Count)> ClipDistOutputMap { get; } = new();
+    internal Dictionary<int, (uint BaseIndex, uint Count)> CullDistOutputMap { get; } = new();
     internal uint CsGlobalIdVar { get; set; }
     internal uint CsWorkgroupIdVar { get; set; }
     internal uint CsLocalIdVar { get; set; }
