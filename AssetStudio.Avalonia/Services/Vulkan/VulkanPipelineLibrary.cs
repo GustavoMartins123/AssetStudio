@@ -613,11 +613,14 @@ internal sealed unsafe class VulkanPipelineLibrary(
             LineWidth = 1f
         };
 
+        bool alphaToCoverage = state.AlphaToMask
+            && rpKey.SampleBits > VK_SAMPLE_COUNT_1_BIT
+            && rpKey.ColorCount > 0;
         var multisampleState = new VkPipelineMultisampleStateCreateInfo
         {
             SType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
             RasterizationSamples = rpKey.SampleBits,
-            AlphaToCoverageEnable = state.AlphaToMask ? VK_TRUE : VK_FALSE
+            AlphaToCoverageEnable = alphaToCoverage ? VK_TRUE : VK_FALSE
         };
 
         bool depthEnabled = hasDepth && (state.ZWrite || state.ZTest != ShaderPreviewDepth.Off);

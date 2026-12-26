@@ -1299,7 +1299,9 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         SetScissorTest(false);
         SetViewport(pass.ViewportX, pass.ViewportY, pass.ViewportWidth, pass.ViewportHeight);
         ApplyGraphicsState(pipeline.Desc.State, pipeline.Desc.ColorTargetBlends,
-            pipeline.Desc.Multisampled || pipeline.Desc.DepthBlitSamples > 1, pass.StencilReference,
+            pipeline.Desc.Multisampled || pipeline.Desc.DepthBlitSamples > 1,
+            hasColorTargets: drawBufCount > 0 && !pipeline.Desc.DepthOnly,
+            pass.StencilReference,
             pipeline.Desc.FrontCounterClockwise);
 
         if (pass.AppendTarget.IsValid)
@@ -3984,50 +3986,70 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         slot = new IndexedBufferShadow(glBuffer, 0, 0, 1);
     }
 
-    private void AttachFboColorKey(uint attachment, FboAttachmentKey color)
+    private static bool IsArrayOrVolumeGlTarget(uint target) =>
+        target is GlDispatchTable.GL_TEXTURE_2D_ARRAY
+            or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY
+            or GlDispatchTable.GL_TEXTURE_3D
+            or GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+
+    private static bool IsLayeredGlTarget(uint target) =>
+        target == GlDispatchTable.GL_TEXTURE_CUBE_MAP || IsArrayOrVolumeGlTarget(target);
+
+    private static bool CanAttachLayered(GlTextureResource tex, int mipLevel) => tex.Target switch
     {
-        if (color.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
+        GlDispatchTable.GL_TEXTURE_CUBE_MAP => true,
+        GlDispatchTable.GL_TEXTURE_3D => Math.Max(1, tex.Desc.Depth >> mipLevel) > 1,
+        GlDispatchTable.GL_TEXTURE_2D_ARRAY
+            or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY
+            or GL_TEXTURE_2D_MULTISAMPLE_ARRAY => tex.Desc.ArraySize > 1,
+        _ => false
+    };
+
+    private static int ResolveEffectiveSlice(GlTextureResource tex, int requestedSlice, bool isLayeredPass) =>
+        requestedSlice >= 0
+            ? requestedSlice
+            : (IsLayeredGlTarget(tex.Target) ? (isLayeredPass ? -1 : 0) : -1);
+
+    private void AttachFboAttachmentKey(uint attachment, FboAttachmentKey att)
+    {
+        if (att.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
         {
-            if (color.ArraySlice >= 0)
+            if (att.ArraySlice >= 0)
             {
                 _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment,
-                    GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + (uint)color.ArraySlice, color.GlTexture, color.MipLevel);
+                    GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + (uint)att.ArraySlice, att.GlTexture, att.MipLevel);
             }
             else
             {
-                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, color.GlTexture, color.MipLevel);
+                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, att.GlTexture, att.MipLevel);
             }
         }
-        else if (color.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY or GlDispatchTable.GL_TEXTURE_3D)
+        else if (IsArrayOrVolumeGlTarget(att.Target))
         {
-            if (color.ArraySlice >= 0)
+            if (att.ArraySlice >= 0)
             {
-                _gl.FramebufferTextureLayer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, color.GlTexture, color.MipLevel, color.ArraySlice);
+                _gl.FramebufferTextureLayer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, att.GlTexture, att.MipLevel, att.ArraySlice);
             }
             else
             {
-                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, color.GlTexture, color.MipLevel);
+                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, att.GlTexture, att.MipLevel);
             }
         }
         else
         {
-            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, color.Target, color.GlTexture, color.MipLevel);
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, att.Target, att.GlTexture, att.MipLevel);
         }
     }
+
+    private void AttachFboColorKey(uint attachment, FboAttachmentKey color) =>
+        AttachFboAttachmentKey(attachment, color);
 
     private void AttachFboDepthKey(FboAttachmentKey depth)
     {
         uint attachment = depth.IsDepthStencil
             ? GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT
             : GlDispatchTable.GL_DEPTH_ATTACHMENT;
-        if (depth.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
-        {
-            _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, depth.GlTexture, 0);
-        }
-        else
-        {
-            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, depth.Target, depth.GlTexture, 0);
-        }
+        AttachFboAttachmentKey(attachment, depth);
     }
 
     private void Attach2DOrMsaa(uint fbo, uint fboTarget, uint attachment, GlTextureResource tex, int mip, int slice)
@@ -4047,7 +4069,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     }
 
     private void ApplyGraphicsState(ShaderPreviewState state, IReadOnlyList<PreviewRenderTargetBlendDesc>? targetBlends,
-        bool multisample, byte stencilReference, bool frontCounterClockwise = true)
+        bool multisample, bool hasColorTargets, byte stencilReference, bool frontCounterClockwise = true)
     {
         bool ccw = _profile.FlipClipY ? !frontCounterClockwise : frontCounterClockwise;
         uint frontFace = ccw ? GlDispatchTable.GL_CCW : GlDispatchTable.GL_CW;
@@ -4125,7 +4147,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _shadowMultisampleEnabled = multisample;
         }
 
-        bool effectiveAlphaToCov = state.AlphaToMask && multisample;
+        bool effectiveAlphaToCov = state.AlphaToMask && multisample && hasColorTargets;
         if (!_hasShadowAlphaToCov || _shadowAlphaToCovEnabled != effectiveAlphaToCov)
         {
             if (effectiveAlphaToCov) _gl.Enable(GlDispatchTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
@@ -4381,13 +4403,17 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
         public static FboCacheKey CreateColorOnly(GlTextureResource tex, int arraySlice, int mipLevel)
         {
-            var c0 = new FboAttachmentKey(tex.GlTexture, tex.Target, arraySlice, mipLevel, IsDepthStencil: false);
+            bool isLayered = arraySlice < 0 && CanAttachLayered(tex, mipLevel);
+            int effectiveSlice = ResolveEffectiveSlice(tex, arraySlice, isLayered);
+            var c0 = new FboAttachmentKey(tex.GlTexture, tex.Target, effectiveSlice, mipLevel, IsDepthStencil: false);
             return new FboCacheKey(c0, default, default, default, default, default, default, default, default, colorCount: 1, hasDepth: false);
         }
 
         public static FboCacheKey CreateDepthOnly(GlTextureResource tex)
         {
-            var depth = new FboAttachmentKey(tex.GlTexture, tex.Target, -1, 0,
+            bool isLayered = CanAttachLayered(tex, mipLevel: 0);
+            int effectiveSlice = ResolveEffectiveSlice(tex, requestedSlice: -1, isLayered);
+            var depth = new FboAttachmentKey(tex.GlTexture, tex.Target, effectiveSlice, 0,
                 IsDepthStencil: IsDepthStencilTexture(tex));
             return new FboCacheKey(default, default, default, default, default, default, default, default, depth, colorCount: 0, hasDepth: true);
         }
@@ -4428,9 +4454,14 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         private FboAttachmentKey _depth;
         private int _colorCount;
         private bool _hasDepth;
+        private bool _hasNonLayeredAttachment;
 
         public void SetColor(int index, GlTextureResource tex, int arraySlice, int mipLevel)
         {
+            if (arraySlice >= 0 || !CanAttachLayered(tex, mipLevel))
+            {
+                _hasNonLayeredAttachment = true;
+            }
             var att = new FboAttachmentKey(tex.GlTexture, tex.Target, arraySlice, mipLevel, IsDepthStencil: false);
             switch (index)
             {
@@ -4449,12 +4480,36 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
         public void SetDepth(GlTextureResource tex)
         {
+            if (!CanAttachLayered(tex, mipLevel: 0))
+            {
+                _hasNonLayeredAttachment = true;
+            }
             _depth = new FboAttachmentKey(tex.GlTexture, tex.Target, -1, 0,
                 IsDepthStencil: IsDepthStencilTexture(tex));
             _hasDepth = true;
         }
 
-        public FboCacheKey Build() => new(_c0, _c1, _c2, _c3, _c4, _c5, _c6, _c7, _depth, _colorCount, _hasDepth);
+        private static FboAttachmentKey ResolveBuiltAttachment(FboAttachmentKey att, bool isLayeredPass) =>
+            att.GlTexture != 0 && att.ArraySlice < 0 && IsLayeredGlTarget(att.Target)
+                ? att with { ArraySlice = isLayeredPass ? -1 : 0 }
+                : att;
+
+        public FboCacheKey Build()
+        {
+            bool isLayeredPass = !_hasNonLayeredAttachment && (_colorCount > 0 || _hasDepth);
+            return new(
+                ResolveBuiltAttachment(_c0, isLayeredPass),
+                ResolveBuiltAttachment(_c1, isLayeredPass),
+                ResolveBuiltAttachment(_c2, isLayeredPass),
+                ResolveBuiltAttachment(_c3, isLayeredPass),
+                ResolveBuiltAttachment(_c4, isLayeredPass),
+                ResolveBuiltAttachment(_c5, isLayeredPass),
+                ResolveBuiltAttachment(_c6, isLayeredPass),
+                ResolveBuiltAttachment(_c7, isLayeredPass),
+                _hasDepth ? ResolveBuiltAttachment(_depth, isLayeredPass) : default,
+                _colorCount,
+                _hasDepth);
+        }
     }
 
     [Flags]

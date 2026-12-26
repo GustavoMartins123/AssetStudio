@@ -115,10 +115,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
             hull = desc.Hull != null ? GetOrCreateShader(desc.Hull.Bytecode, ShaderPreviewProgramKind.Hull) : 0;
             domain = desc.Domain != null ? GetOrCreateShader(desc.Domain.Bytecode, ShaderPreviewProgramKind.Domain) : 0;
             blend = desc.DepthOnly
-                ? (desc.State.AlphaToMask
-                    ? CreateBlend(desc.State with { Blend = false, ColorMask = 0 }, targetBlends: null)
-                    : 0)
-                : CreateBlend(desc.State, desc.ColorTargetBlends);
+                ? 0
+                : CreateBlend(desc.State, desc.ColorTargetBlends, desc.Multisampled);
             depth = CreateDepth(desc.State);
             rasterizer = GetOrCreateRasterizerState(new RasterizerDesc
             {
@@ -263,7 +261,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         };
     }
 
-    private nint CreateBlend(ShaderPreviewState state, IReadOnlyList<PreviewRenderTargetBlendDesc>? targetBlends)
+    private nint CreateBlend(ShaderPreviewState state, IReadOnlyList<PreviewRenderTargetBlendDesc>? targetBlends, bool multisampled)
     {
         var baseTarget = new BlendTarget
         {
@@ -278,7 +276,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         };
         var desc = new BlendDesc
         {
-            AlphaToCoverage = state.AlphaToMask ? 1 : 0,
+            AlphaToCoverage = state.AlphaToMask && multisampled ? 1 : 0,
             IndependentBlend = targetBlends is { Count: > 0 } ? 1 : 0,
             Target = baseTarget
         };
