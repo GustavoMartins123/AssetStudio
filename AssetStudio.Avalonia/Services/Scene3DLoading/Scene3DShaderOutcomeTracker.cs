@@ -8,6 +8,11 @@ using AssetStudio;
 
 namespace AssetStudio.Avalonia.Services.Scene3DLoading;
 
+internal interface ISceneEffectDiagnosticLog
+{
+    void LogPreviewRestriction(string message);
+}
+
 internal sealed class Scene3DShaderOutcomeTracker
 {
     private sealed class CounterBox
@@ -232,6 +237,8 @@ internal sealed class Scene3DShaderOutcomeTracker
             $"Real shader view: material of '{item.Name}' could not be loaded ({diagnostic}).");
     }
 
+    internal ILogger? RendererFeatureLogger { get; init; }
+
     public void RecordRendererFeatures(IReadOnlyList<Scene3DRendererFeatureDescriptor>? features)
     {
         if (features == null || features.Count == 0)
@@ -263,13 +270,17 @@ internal sealed class Scene3DShaderOutcomeTracker
             switch (feature.SupportKind)
             {
                 case Scene3DRendererFeatureSupportKind.UnavailableCustomLogic:
-                    LogWarningOnce(
-                        key,
-                        "unavailable-custom-feature",
-                        $"Renderer feature '{feature.Name}' ({feature.ClassName}, assembly '{feature.AssemblyName}', event {feature.RenderPassEvent}): {feature.Detail}");
+                    string message = $"Renderer feature '{feature.Name}' ({feature.ClassName}, assembly '{feature.AssemblyName}', event {feature.RenderPassEvent}): {feature.Detail}";
+                    RecordDiagnostic(key, "unavailable-custom-feature", message);
+                    // The HUD already presents these restrictions. Keep them in the session log
+                    // without overwriting the current loading status or a resource failure.
+                    if (RendererFeatureLogger is ISceneEffectDiagnosticLog log)
+                        log.LogPreviewRestriction(message);
+                    else
+                        RendererFeatureLogger?.Log(LoggerEvent.Warning, message);
                     break;
                 case Scene3DRendererFeatureSupportKind.MissingResource:
-                    LogWarningOnce(
+                    RecordFeatureWarning(
                         key,
                         "missing-feature-resource",
                         $"Renderer feature '{feature.Name}' ({feature.ClassName}, event {feature.RenderPassEvent}): {feature.Detail}");
@@ -282,6 +293,12 @@ internal sealed class Scene3DShaderOutcomeTracker
                     break;
             }
         }
+    }
+
+    private void RecordFeatureWarning(string key, string category, string message)
+    {
+        RecordDiagnostic(key, category, message);
+        RendererFeatureLogger?.Log(LoggerEvent.Warning, message);
     }
 
     public void RecordHdrpCustomPasses(IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? customPasses)

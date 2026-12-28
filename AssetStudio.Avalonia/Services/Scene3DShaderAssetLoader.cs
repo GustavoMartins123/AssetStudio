@@ -135,7 +135,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         }
 
         _diskPathResolver = new AssetDiskPathResolver(mainAssetsManager, resolveDiskPathByFileName, isProjectScanComplete);
-        _outcomes = new Scene3DShaderOutcomeTracker();
+        _outcomes = new Scene3DShaderOutcomeTracker { RendererFeatureLogger = mainAssetsManager.InstanceLogger };
         _bundleStore = new EphemeralBundleStore(
             mainAssetsManager,
             _diskPathResolver,

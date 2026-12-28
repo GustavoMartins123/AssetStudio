@@ -1402,15 +1402,30 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
             d.Contains("MyCustomOutlineFeature", StringComparison.Ordinal)
             && d.Contains("Assembly-CSharp", StringComparison.Ordinal));
 
-        var tracker = new Scene3DShaderOutcomeTracker();
+        var logger = new FeatureLogger();
+        var tracker = new Scene3DShaderOutcomeTracker { RendererFeatureLogger = logger };
+        tracker.RecordRendererFeatures(data.RendererFeatures);
         tracker.RecordRendererFeatures(data.RendererFeatures);
         Assert.Contains(tracker.GetSessionDiagnostics(), static d =>
             d.Category == "unavailable-custom-feature"
             && d.Message.Contains("MyCustomOutlineFeature", StringComparison.Ordinal)
             && d.Message.Contains("Assembly-CSharp", StringComparison.Ordinal));
+        var warning = Assert.Single(logger.Warnings, static s => s.Contains("MyCustomOutlineFeature", StringComparison.Ordinal));
+        Assert.Contains(unavailable.Detail, warning, StringComparison.Ordinal);
+        Assert.Contains("AssetStudio", warning, StringComparison.Ordinal);
 
         RunRendererFeaturesLiveGpuCheck();
         RunPreparedNullEmptySlotGuardCheck();
+    }
+
+    private sealed class FeatureLogger : ILogger
+    {
+        public List<string> Warnings { get; } = [];
+
+        public void Log(LoggerEvent loggerEvent, string message)
+        {
+            if (loggerEvent == LoggerEvent.Warning) Warnings.Add(message);
+        }
     }
 
     [Fact]

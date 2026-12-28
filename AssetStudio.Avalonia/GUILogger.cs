@@ -6,11 +6,12 @@ using System.Text;
 using System.Threading;
 using AssetStudio;
 using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services.Scene3DLoading;
 using Avalonia.Controls;
 
 namespace AssetStudio.Avalonia
 {
-    class GUILogger : ILogger, ISessionLogStore, IDisposable
+    class GUILogger : ILogger, ISessionLogStore, ISceneEffectDiagnosticLog, IDisposable
     {
         private const int RecentRingCapacity = 256;
         private const int SpillFlushBatchSize = 64;
@@ -75,6 +76,8 @@ namespace AssetStudio.Avalonia
         }
 
         public static bool IsInteractivePresentationSuppressed => InteractiveSuppressionDepth.Value > 0;
+
+        void ISceneEffectDiagnosticLog.LogPreviewRestriction(string message) => AddMessage(LoggerEvent.Warning, message);
 
         public void Log(LoggerEvent loggerEvent, string message)
         {
