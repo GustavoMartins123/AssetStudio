@@ -325,6 +325,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 isPureRenderingLayerOnly);
         }
 
+        private static ShaderPreviewParameter? FindMatchingParam(ShaderPreviewParameter[] parameters, int offset, bool isMatrix)
+        {
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                if (parameters[i].Offset == offset && parameters[i].IsMatrix == isMatrix)
+                {
+                    return parameters[i];
+                }
+            }
+            return null;
+        }
+
         private static bool IsSameUnusedVertexParameter(ShaderPreviewParameter param, ShaderPreviewParameter? unusedVertexParameter) =>
             unusedVertexParameter != null
             && (ReferenceEquals(param, unusedVertexParameter)
@@ -498,6 +510,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool anyNeedsModelView = false;
             bool anyNeedsItmv = false;
             bool allowSoft = scene.PipelineProvider?.AllowSoftUniformFallbacks == true || scene.UniversalPipeline;
+            StageCbReadInfo? stageCbReads = null;
+            if (stage.Bytecode is { Length: >= 32 } && TryCollectStageCbReadInfo(stage.Bytecode, out var parsedReads))
+            {
+                stageCbReads = parsedReads;
+            }
 
             for (int i = 0; i < stageBuffers.Length; i++)
             {
@@ -521,12 +538,97 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool needsInverseWorld = plan.NeedsInverseWorld;
                 bool needsModelView = plan.NeedsModelView;
                 bool needsItmv = plan.NeedsItmv;
+                bool isShadowOrLayerOnly = plan.IsShadowOrLayerOnly;
+                bool isPureRenderingLayerOnly = plan.IsPureRenderingLayerOnly;
+                // Unity may supply a shared layout for a slot missing from this stage's bytecode.
+                // Only prune individual ranges when the stage declares the slot itself.
+                if (stageCbReads != null && (matrixSlotArray is { Length: > 0 } || vectorSlotArray is { Length: > 0 })
+                    && stageCbReads.IsSlotDeclared(buffer.Slot)
+                    && !stageCbReads.IsSlotPotentiallyUnbounded(buffer.Slot))
+                {
+                    if (matrixSlotArray is { Length: > 0 })
+                    {
+                        List<PerDrawMatrixSlot>? liveMats = null;
+                        bool filteredAny = false;
+                        for (int s = 0; s < matrixSlotArray.Length; s++)
+                        {
+                            var ms = matrixSlotArray[s];
+                            bool keep = true;
+                            var matParam = FindMatchingParam(buffer.Parameters, ms.Offset, isMatrix: true);
+                            if (matParam != null && TryComputeParameterVec4Span(matParam, alignedSize, out int firstV, out int lastV))
+                            {
+                                keep = stageCbReads.IsRangeRead(buffer.Slot, firstV, lastV);
+                            }
+                            if (keep)
+                            {
+                                liveMats?.Add(ms);
+                            }
+                            else if (!filteredAny)
+                            {
+                                filteredAny = true;
+                                liveMats = new List<PerDrawMatrixSlot>(matrixSlotArray.Length - 1);
+                                for (int prev = 0; prev < s; prev++) liveMats.Add(matrixSlotArray[prev]);
+                            }
+                        }
+                        if (filteredAny)
+                        {
+                            matrixSlotArray = liveMats!.Count == 0 ? null : liveMats.ToArray();
+                        }
+                    }
+
+                    if (vectorSlotArray is { Length: > 0 })
+                    {
+                        List<PerDrawVectorSlot>? liveVecs = null;
+                        bool filteredAny = false;
+                        for (int s = 0; s < vectorSlotArray.Length; s++)
+                        {
+                            var vs = vectorSlotArray[s];
+                            int firstV = vs.Offset >> 4;
+                            int lastV = (vs.Offset + 16 * Math.Max(0, vs.ArraySize - 1) + Math.Max(1, (int)vs.Columns) * 4 - 1) >> 4;
+                            bool keep = stageCbReads.IsRangeRead(buffer.Slot, firstV, lastV);
+                            if (keep)
+                            {
+                                liveVecs?.Add(vs);
+                            }
+                            else if (!filteredAny)
+                            {
+                                filteredAny = true;
+                                liveVecs = new List<PerDrawVectorSlot>(vectorSlotArray.Length - 1);
+                                for (int prev = 0; prev < s; prev++) liveVecs.Add(vectorSlotArray[prev]);
+                            }
+                        }
+                        if (filteredAny)
+                        {
+                            vectorSlotArray = liveVecs!.Count == 0 ? null : liveVecs.ToArray();
+                        }
+                    }
+
+                    needsInverseWorld = false;
+                    needsModelView = false;
+                    needsItmv = false;
+                    if (matrixSlotArray != null)
+                    {
+                        for (int s = 0; s < matrixSlotArray.Length; s++)
+                        {
+                            var mk = matrixSlotArray[s].Kind;
+                            needsInverseWorld |= mk == PerDrawMatrixKind.WorldToObject;
+                            needsModelView |= mk is PerDrawMatrixKind.ModelView or PerDrawMatrixKind.ModelViewProjection or PerDrawMatrixKind.InverseTransposeModelView;
+                            needsItmv |= mk == PerDrawMatrixKind.InverseTransposeModelView;
+                        }
+                    }
+                    isShadowOrLayerOnly = (matrixSlotArray == null || matrixSlotArray.Length == 0)
+                        && vectorSlotArray is { Length: > 0 }
+                        && vectorSlotArray.All(static v => v.Kind is PerDrawVectorKind.MainLightShadowParams or PerDrawVectorKind.RenderingLayer);
+                    isPureRenderingLayerOnly = !needsFrameRefresh
+                        && (matrixSlotArray == null || matrixSlotArray.Length == 0)
+                        && vectorSlotArray is { Length: > 0 }
+                        && vectorSlotArray.All(static v => v.Kind == PerDrawVectorKind.RenderingLayer);
+                }
                 var bufferParams = buffer.Parameters;
 
                 CompiledConstantBuffer compiled;
                 if (matrixSlotArray is { Length: > 0 } || vectorSlotArray is { Length: > 0 })
                 {
-                    bool isShadowOrLayerOnly = plan.IsShadowOrLayerOnly;
                     var pureGlobalKey = isShadowOrLayerOnly
                         ? TryBuildPureGlobalKey(buffer, alignedSize, scene, draw, unusedVertexParameter,
                             passDomain, effectiveLinear, isForwardBase, isForwardAdd, allowSoft, grabTextures)
@@ -793,7 +895,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
 
                         var scratchData = new byte[alignedSize];
-                        bool isPureRenderingLayerOnly = plan.IsPureRenderingLayerOnly;
                         if (isPureRenderingLayerOnly)
                         {
                             for (int s = 0; s < vectorSlotArray!.Length; s++)
@@ -1014,7 +1115,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         else if (dynKind is not (DynamicTextureKind.SpecCube1
                             or DynamicTextureKind.ForwardAddLightCookie
                             or DynamicTextureKind.ForwardAddRadialLut
-                            or DynamicTextureKind.ScreenSpaceShadowMap))
+                            or DynamicTextureKind.ScreenSpaceShadowMap
+                            or DynamicTextureKind.DynamicLightmap
+                            or DynamicTextureKind.DynamicLightmapDir
+                            or DynamicTextureKind.ProbeVolumeSH
+                            or DynamicTextureKind.ApvResIndex
+                            or DynamicTextureKind.ApvResCellIndices
+                            or DynamicTextureKind.ApvResL0L1Rx
+                            or DynamicTextureKind.ApvResL1GL1Ry
+                            or DynamicTextureKind.ApvResL1BL1Rz
+                            or DynamicTextureKind.ApvResValidity
+                            or DynamicTextureKind.ApvResSkyOcclusion
+                            or DynamicTextureKind.ApvResSkyShadingDirectionIndices))
                         {
                             throw new InvalidDataException($"Texture '{binding.Name}' is unavailable in the scene.");
                         }
@@ -1022,6 +1134,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     if (dynKind is DynamicTextureKind.SpecCube0 or DynamicTextureKind.SpecCube1
                         or DynamicTextureKind.Lightmap or DynamicTextureKind.LightmapDir or DynamicTextureKind.ShadowMask
+                        or DynamicTextureKind.DynamicLightmap or DynamicTextureKind.DynamicLightmapDir
+                        or DynamicTextureKind.ProbeVolumeSH
                         or DynamicTextureKind.ForwardAddLightCookie or DynamicTextureKind.ForwardAddRadialLut)
                     {
                         usesDynamicPerDrawTextures = true;

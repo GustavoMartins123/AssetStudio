@@ -60,8 +60,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool vertexHasInstancedTransform,
             bool hasPerInstanceRenderingLayer,
             bool hasPerInstanceLightmapST,
+            bool hasPerInstanceDynamicLightmapST,
+            bool hasPerInstanceLightProbeSh,
             bool hasScalarRenderingLayer,
             bool hasScalarLightmapST,
+            bool hasScalarDynamicLightmapST,
+            bool hasScalarProbeSh,
+            bool hasScalarProbesOcclusion,
             bool hasScalarUrpLightIndices,
             bool hasScalarBuiltInVertexLights,
             InstancedArrayPlanTemplate[]? dynamicArrayTemplates,
@@ -78,7 +83,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool needsItmv)
         {
             public static readonly InstancedBufferBindingPlan RejectedPlan = new(
-                rejected: true, 0, int.MaxValue, false, false, false, false, false, false, false,
+                rejected: true, 0, int.MaxValue, false, false, false, false, false, false, false, false, false, false, false, false,
                 null, null, null, null, null, null, null, 0, false, false, false, false);
 
             public bool Rejected { get; } = rejected;
@@ -87,8 +92,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool VertexHasInstancedTransform { get; } = vertexHasInstancedTransform;
             public bool HasPerInstanceRenderingLayer { get; } = hasPerInstanceRenderingLayer;
             public bool HasPerInstanceLightmapST { get; } = hasPerInstanceLightmapST;
+            public bool HasPerInstanceDynamicLightmapST { get; } = hasPerInstanceDynamicLightmapST;
+            public bool HasPerInstanceLightProbeSh { get; } = hasPerInstanceLightProbeSh;
             public bool HasScalarRenderingLayer { get; } = hasScalarRenderingLayer;
             public bool HasScalarLightmapST { get; } = hasScalarLightmapST;
+            public bool HasScalarDynamicLightmapST { get; } = hasScalarDynamicLightmapST;
+            public bool HasScalarProbeSh { get; } = hasScalarProbeSh;
+            public bool HasScalarProbesOcclusion { get; } = hasScalarProbesOcclusion;
             public bool HasScalarUrpLightIndices { get; } = hasScalarUrpLightIndices;
             public bool HasScalarBuiltInVertexLights { get; } = hasScalarBuiltInVertexLights;
             public InstancedArrayPlanTemplate[]? DynamicArrayTemplates { get; } = dynamicArrayTemplates;
@@ -190,8 +200,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool vertexHasInstancedTransform = false;
             bool hasPerInstanceRenderingLayer = false;
             bool hasPerInstanceLightmapST = false;
+            bool hasPerInstanceDynamicLightmapST = false;
+            bool hasPerInstanceLightProbeSh = false;
             bool hasScalarRenderingLayer = false;
             bool hasScalarLightmapST = false;
+            bool hasScalarDynamicLightmapST = false;
+            bool hasScalarProbeSh = false;
+            bool hasScalarProbesOcclusion = false;
             bool hasScalarUrpLightIndices = false;
             bool hasScalarBuiltInVertexLights = false;
 
@@ -315,6 +330,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 "unity_WorldTransformParams" => InstancedFieldKind.WorldTransformParams,
                                 "unity_RenderingLayer" when isSrp => InstancedFieldKind.RenderingLayer,
                                 "unity_LightmapST" => InstancedFieldKind.LightmapST,
+                                "unity_DynamicLightmapST" => InstancedFieldKind.DynamicLightmapST,
+                                "unity_SHAr" => InstancedFieldKind.ShAr,
+                                "unity_SHAg" => InstancedFieldKind.ShAg,
+                                "unity_SHAb" => InstancedFieldKind.ShAb,
+                                "unity_SHBr" => InstancedFieldKind.ShBr,
+                                "unity_SHBg" => InstancedFieldKind.ShBg,
+                                "unity_SHBb" => InstancedFieldKind.ShBb,
+                                "unity_SHC" => InstancedFieldKind.ShC,
+                                "unity_ProbesOcclusion" => InstancedFieldKind.ProbesOcclusion,
                                 _ => null
                             };
 
@@ -328,6 +352,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                                 if (vk == InstancedFieldKind.RenderingLayer) hasPerInstanceRenderingLayer = true;
                                 else if (vk == InstancedFieldKind.LightmapST) hasPerInstanceLightmapST = true;
+                                else if (vk == InstancedFieldKind.DynamicLightmapST) hasPerInstanceDynamicLightmapST = true;
+                                else if (vk is >= InstancedFieldKind.ShAr and <= InstancedFieldKind.ProbesOcclusion) hasPerInstanceLightProbeSh = true;
 
                                 fields ??= [];
                                 fields.Add(new InstancedFieldSlot(member.RelativeOffset, 1, (byte)member.Columns, (byte)member.Type, vk));
@@ -425,6 +451,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         case PerDrawVectorKind.LightmapST:
                             hasScalarLightmapST = true;
                             break;
+                        case PerDrawVectorKind.DynamicLightmapST:
+                            hasScalarDynamicLightmapST = true;
+                            break;
+                        case PerDrawVectorKind.ShAr:
+                        case PerDrawVectorKind.ShAg:
+                        case PerDrawVectorKind.ShAb:
+                        case PerDrawVectorKind.ShBr:
+                        case PerDrawVectorKind.ShBg:
+                        case PerDrawVectorKind.ShBb:
+                        case PerDrawVectorKind.ShC:
+                            hasScalarProbeSh = true;
+                            break;
+                        case PerDrawVectorKind.ProbesOcclusion:
+                            hasScalarProbesOcclusion = true;
+                            break;
                         case PerDrawVectorKind.LightData:
                         case PerDrawVectorKind.LightIndices:
                             hasScalarUrpLightIndices = true;
@@ -489,8 +530,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 vertexHasInstancedTransform,
                 hasPerInstanceRenderingLayer,
                 hasPerInstanceLightmapST,
+                hasPerInstanceDynamicLightmapST,
+                hasPerInstanceLightProbeSh,
                 hasScalarRenderingLayer,
                 hasScalarLightmapST,
+                hasScalarDynamicLightmapST,
+                hasScalarProbeSh,
+                hasScalarProbesOcclusion,
                 hasScalarUrpLightIndices,
                 hasScalarBuiltInVertexLights,
                 dynamicArrayTemplates?.ToArray(),
@@ -600,8 +646,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 analysis.VertexHasInstancedTransform |= plan.VertexHasInstancedTransform;
                 analysis.HasPerInstanceRenderingLayer |= plan.HasPerInstanceRenderingLayer;
                 analysis.HasPerInstanceLightmapST |= plan.HasPerInstanceLightmapST;
+                analysis.HasPerInstanceDynamicLightmapST |= plan.HasPerInstanceDynamicLightmapST;
+                analysis.HasPerInstanceLightProbeSh |= plan.HasPerInstanceLightProbeSh;
                 analysis.HasScalarRenderingLayer |= plan.HasScalarRenderingLayer;
                 analysis.HasScalarLightmapST |= plan.HasScalarLightmapST;
+                analysis.HasScalarDynamicLightmapST |= plan.HasScalarDynamicLightmapST;
+                analysis.HasScalarProbeSh |= plan.HasScalarProbeSh;
+                analysis.HasScalarProbesOcclusion |= plan.HasScalarProbesOcclusion;
                 analysis.HasScalarUrpLightIndices |= plan.HasScalarUrpLightIndices;
                 analysis.HasScalarBuiltInVertexLights |= plan.HasScalarBuiltInVertexLights;
 

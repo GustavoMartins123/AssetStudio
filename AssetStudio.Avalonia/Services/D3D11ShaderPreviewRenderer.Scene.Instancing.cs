@@ -34,7 +34,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             InverseTransposeModelView,
             WorldTransformParams,
             RenderingLayer,
-            LightmapST
+            LightmapST,
+            DynamicLightmapST,
+            ShAr,
+            ShAg,
+            ShAb,
+            ShBr,
+            ShBg,
+            ShBb,
+            ShC,
+            ProbesOcclusion
         }
 
         private readonly record struct InstancedFieldSlot(
@@ -70,17 +79,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private int ComputeInstancedBufferSliceBytes(CompiledConstantBuffer cb, int instanceCount)
         {
+            if (instanceCount < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(instanceCount), instanceCount, "Instance count must be non-negative.");
+            }
             int maxEnd = cb.InstancedStaticPrefixEnd;
             if (cb.InstanceCountSlot is { } countSlot)
             {
-                maxEnd = Math.Max(maxEnd, countSlot.Offset + sizeof(uint));
+                if (countSlot.Offset < 0)
+                {
+                    throw new InvalidOperationException($"Invalid instance count slot offset ({countSlot.Offset}).");
+                }
+                int countEnd = checked(countSlot.Offset + sizeof(uint));
+                if (countEnd > maxEnd) maxEnd = countEnd;
             }
             if (cb.InstancedArrays is { Length: > 0 } dynArrays)
             {
                 for (int a = 0; a < dynArrays.Length; a++)
                 {
-                    var arr = dynArrays[a];
-                    int end = arr.BaseOffset + instanceCount * arr.ElementStride;
+                    int end = ComputeInstancedArrayRequiredEnd(dynArrays[a], instanceCount);
                     if (end > maxEnd) maxEnd = end;
                 }
             }
@@ -88,13 +105,103 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 for (int a = 0; a < uniArrays.Length; a++)
                 {
-                    var arr = uniArrays[a];
-                    int end = arr.BaseOffset + instanceCount * arr.ElementStride;
+                    int end = ComputeInstancedArrayRequiredEnd(uniArrays[a], instanceCount);
                     if (end > maxEnd) maxEnd = end;
                 }
             }
-            int clamped = Math.Min(cb.InstancedAlignedSize, Math.Max(16, maxEnd));
-            return Math.Min(CbRingMaxSliceBytes, AlignCbRingSize(clamped));
+            int clamped = Math.Max(16, maxEnd);
+            if (clamped > cb.InstancedAlignedSize)
+            {
+                throw new InvalidOperationException(
+                    $"Required instanced constant buffer slice ({clamped} bytes) exceeds buffer capacity ({cb.InstancedAlignedSize} bytes) for {instanceCount} instances.");
+            }
+            int aligned = AlignCbRingSize(clamped);
+            if (aligned > CbRingMaxSliceBytes)
+            {
+                throw new InvalidOperationException(
+                    $"Aligned instanced constant buffer slice ({aligned} bytes) exceeds ring slice limit ({CbRingMaxSliceBytes} bytes) for {instanceCount} instances.");
+            }
+            return aligned;
+        }
+
+        private static void ValidateInstancedBufferDestination(
+            int destLength,
+            CompiledConstantBuffer cb,
+            int instanceCount)
+        {
+            if (instanceCount < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(instanceCount), instanceCount, "Instance count must be non-negative.");
+            }
+            if (cb.InstancedStaticPrefixEnd > 0 && cb.BaseData != null)
+            {
+                int prefixLen = Math.Min(cb.InstancedStaticPrefixEnd, cb.BaseData.Length);
+                if (prefixLen > destLength)
+                {
+                    throw new ArgumentException(
+                        $"Destination buffer ({destLength} bytes) is smaller than required static prefix ({prefixLen} bytes).",
+                        "dest");
+                }
+            }
+            else if (!cb.HasInstancedDynamicArrays && cb.BaseData != null && cb.BaseData.Length > destLength)
+            {
+                throw new ArgumentException(
+                    $"Destination buffer ({destLength} bytes) is smaller than required base data ({cb.BaseData.Length} bytes).",
+                    "dest");
+            }
+            if (cb.InstanceCountSlot is { } countSlot)
+            {
+                int countEnd = checked(countSlot.Offset + sizeof(uint));
+                if (countSlot.Offset < 0 || countEnd > destLength)
+                {
+                    throw new ArgumentException(
+                        $"Destination buffer ({destLength} bytes) cannot hold instance count slot ending at {countEnd}.",
+                        "dest");
+                }
+            }
+            if (cb.UniformInstancedArrays is { Length: > 0 } uniArrays)
+            {
+                for (int a = 0; a < uniArrays.Length; a++)
+                {
+                    ValidateInstancedArrayBounds(destLength, uniArrays[a], instanceCount);
+                }
+            }
+            if (cb.InstancedArrays is { Length: > 0 } dynArrays)
+            {
+                for (int a = 0; a < dynArrays.Length; a++)
+                {
+                    ValidateInstancedArrayBounds(destLength, dynArrays[a], instanceCount);
+                }
+            }
+        }
+
+        private static int ComputeInstancedArrayRequiredEnd(CompiledInstancedArrayPlan arr, int instanceCount)
+        {
+            if (instanceCount > arr.MaxInstances)
+            {
+                throw new ArgumentOutOfRangeException(nameof(instanceCount), instanceCount,
+                    $"Instance count ({instanceCount}) exceeds instanced array capacity ({arr.MaxInstances}).");
+            }
+            if (arr.BaseOffset < 0 || arr.ElementStride <= 0)
+            {
+                throw new InvalidOperationException(
+                    $"Invalid instanced array layout (base={arr.BaseOffset}, stride={arr.ElementStride}).");
+            }
+            return checked(arr.BaseOffset + checked(instanceCount * arr.ElementStride));
+        }
+
+        private static void ValidateInstancedArrayBounds(
+            int destLength,
+            CompiledInstancedArrayPlan arr,
+            int instanceCount)
+        {
+            int requiredEnd = ComputeInstancedArrayRequiredEnd(arr, instanceCount);
+            if (requiredEnd > destLength)
+            {
+                throw new ArgumentException(
+                    $"Destination buffer ({destLength} bytes) is smaller than required instanced array end ({requiredEnd} bytes) for {instanceCount} instances.",
+                    "dest");
+            }
         }
 
         private static void ReplicateUniformInstancedArrays(Span<byte> dest, CompiledInstancedArrayPlan[] uniformArrays)

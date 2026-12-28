@@ -38,7 +38,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ModelViewProjection,
             InverseTransposeModelView,
             WorldToLight,
-            HdrpDecalNormalToWorld
+            HdrpDecalNormalToWorld,
+            ProbeVolumeWorldToObject
         }
 
         private enum PerDrawVectorKind : byte
@@ -48,6 +49,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             RenderingLayer,
             LightmapST,
             LightmapHdr,
+            DynamicLightmapST,
+            DynamicLightmapHdr,
+            ShAr,
+            ShAg,
+            ShAb,
+            ShBr,
+            ShBg,
+            ShBb,
+            ShC,
+            ProbesOcclusion,
+            OcclusionMaskSelector,
+            ProbeVolumeParams,
+            ProbeVolumeMin,
+            ProbeVolumeSizeInv,
             LightData,
             LightIndices,
             SpecCube0Hdr,
@@ -180,7 +195,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             UrpScreenSpaceOcclusion,
             BuiltInCameraDepthNormals,
             ForwardAddLightCookie,
-            ForwardAddRadialLut
+            ForwardAddRadialLut,
+            DynamicLightmap,
+            DynamicLightmapDir,
+            ProbeVolumeSH,
+            ApvResIndex,
+            ApvResCellIndices,
+            ApvResL0L1Rx,
+            ApvResL1GL1Ry,
+            ApvResL1BL1Rz,
+            ApvResValidity,
+            ApvResSkyOcclusion,
+            ApvResSkyShadingDirectionIndices
         }
 
         [Flags]
@@ -355,6 +381,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 || (geometry != null && StageUsesPerDrawLightmap(geometry))
                 || (hull != null && StageUsesPerDrawLightmap(hull))
                 || (domain != null && StageUsesPerDrawLightmap(domain));
+            public bool UsesPerDrawLightProbes { get; } =
+                StageUsesPerDrawLightProbes(vertex) || StageUsesPerDrawLightProbes(fragment)
+                || (geometry != null && StageUsesPerDrawLightProbes(geometry))
+                || (hull != null && StageUsesPerDrawLightProbes(hull))
+                || (domain != null && StageUsesPerDrawLightProbes(domain));
             public bool UsesReceiveShadows { get; } =
                 StageUsesReceiveShadows(vertex) || StageUsesReceiveShadows(fragment)
                 || (geometry != null && StageUsesReceiveShadows(geometry))
@@ -364,8 +395,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int MaxBatchInstances { get; init; }
             public bool HasPerInstanceRenderingLayer { get; init; }
             public bool HasPerInstanceLightmapST { get; init; }
+            public bool HasPerInstanceDynamicLightmapST { get; init; }
+            public bool HasPerInstanceLightProbeSh { get; init; }
             public bool RequiresSameRenderingLayer { get; init; }
             public bool RequiresSameLightmapST { get; init; }
+            public bool RequiresSameDynamicLightmapST { get; init; }
+            public bool HasScalarProbeSh { get; init; }
+            public bool HasScalarProbesOcclusion { get; init; }
             public bool HasScalarUrpLightIndices { get; init; }
             public bool HasScalarBuiltInVertexLights { get; init; }
 
@@ -402,7 +438,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var textures = stage.Textures;
                 for (int i = 0; i < textures.Length; i++)
                 {
-                    if (textures[i].DynamicKind is DynamicTextureKind.Lightmap or DynamicTextureKind.LightmapDir or DynamicTextureKind.ShadowMask)
+                    if (textures[i].DynamicKind is DynamicTextureKind.Lightmap or DynamicTextureKind.LightmapDir or DynamicTextureKind.ShadowMask
+                        or DynamicTextureKind.DynamicLightmap or DynamicTextureKind.DynamicLightmapDir)
                     {
                         return true;
                     }
@@ -414,7 +451,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (vectors == null) continue;
                     for (int v = 0; v < vectors.Length; v++)
                     {
-                        if (vectors[v].Kind is PerDrawVectorKind.LightmapST or PerDrawVectorKind.LightmapHdr)
+                        if (vectors[v].Kind is PerDrawVectorKind.LightmapST or PerDrawVectorKind.LightmapHdr
+                            or PerDrawVectorKind.DynamicLightmapST or PerDrawVectorKind.DynamicLightmapHdr)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            private static bool StageUsesPerDrawLightProbes(CompiledStage stage)
+            {
+                var textures = stage.Textures;
+                for (int i = 0; i < textures.Length; i++)
+                {
+                    if (textures[i].DynamicKind == DynamicTextureKind.ProbeVolumeSH)
+                    {
+                        return true;
+                    }
+                }
+                var perDraw = stage.PerDrawBuffers;
+                for (int i = 0; i < perDraw.Length; i++)
+                {
+                    var vectors = perDraw[i].PerDrawVectors;
+                    if (vectors == null) continue;
+                    for (int v = 0; v < vectors.Length; v++)
+                    {
+                        if (vectors[v].Kind is PerDrawVectorKind.ShAr or PerDrawVectorKind.ShAg or PerDrawVectorKind.ShAb
+                            or PerDrawVectorKind.ShBr or PerDrawVectorKind.ShBg or PerDrawVectorKind.ShBb or PerDrawVectorKind.ShC
+                            or PerDrawVectorKind.ProbesOcclusion or PerDrawVectorKind.OcclusionMaskSelector
+                            or PerDrawVectorKind.ProbeVolumeParams or PerDrawVectorKind.ProbeVolumeMin or PerDrawVectorKind.ProbeVolumeSizeInv)
                         {
                             return true;
                         }

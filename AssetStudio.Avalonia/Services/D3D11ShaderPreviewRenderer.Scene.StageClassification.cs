@@ -130,6 +130,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 };
             }
 
+            if (dimension == ShaderPreviewTextureDimension.Texture3D)
+            {
+                return name switch
+                {
+                    "unity_ProbeVolumeSH" => DynamicTextureKind.ProbeVolumeSH,
+                    "_APVResIndex" => DynamicTextureKind.ApvResIndex,
+                    "_APVResL0_L1Rx" => DynamicTextureKind.ApvResL0L1Rx,
+                    "_APVResL1G_L1Ry" => DynamicTextureKind.ApvResL1GL1Ry,
+                    "_APVResL1B_L1Rz" => DynamicTextureKind.ApvResL1BL1Rz,
+                    "_APVResValidity" => DynamicTextureKind.ApvResValidity,
+                    "_SkyOcclusionTexL0L1" => DynamicTextureKind.ApvResSkyOcclusion,
+                    "_SkyShadingDirectionIndicesTex" => DynamicTextureKind.ApvResSkyShadingDirectionIndices,
+                    _ => DynamicTextureKind.None
+                };
+            }
+
             if (dimension == ShaderPreviewTextureDimension.Texture2D)
             {
                 return name switch
@@ -140,6 +156,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     "unity_Lightmap" => DynamicTextureKind.Lightmap,
                     "unity_LightmapInd" => DynamicTextureKind.LightmapDir,
                     "unity_ShadowMask" => DynamicTextureKind.ShadowMask,
+                    "unity_DynamicLightmap" => DynamicTextureKind.DynamicLightmap,
+                    "unity_DynamicDirectionality" => DynamicTextureKind.DynamicLightmapDir,
+                    "_APVResCellIndices" => DynamicTextureKind.ApvResCellIndices,
                     _ => DynamicTextureKind.None
                 };
             }
@@ -239,6 +258,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 case HdrpRenderPipelineProvider.NormalToWorldUniform when param.ArraySize == 1:
                     kind = PerDrawMatrixKind.HdrpDecalNormalToWorld;
                     return true;
+                case "unity_ProbeVolumeWorldToObject":
+                    kind = PerDrawMatrixKind.ProbeVolumeWorldToObject;
+                    return true;
                 default:
                     return false;
             }
@@ -308,6 +330,48 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     return true;
                 case "unity_Lightmap_HDR":
                     kind = PerDrawVectorKind.LightmapHdr;
+                    return true;
+                case "unity_DynamicLightmapST":
+                    kind = PerDrawVectorKind.DynamicLightmapST;
+                    return true;
+                case "unity_DynamicLightmap_HDR":
+                    kind = PerDrawVectorKind.DynamicLightmapHdr;
+                    return true;
+                case "unity_SHAr":
+                    kind = PerDrawVectorKind.ShAr;
+                    return true;
+                case "unity_SHAg":
+                    kind = PerDrawVectorKind.ShAg;
+                    return true;
+                case "unity_SHAb":
+                    kind = PerDrawVectorKind.ShAb;
+                    return true;
+                case "unity_SHBr":
+                    kind = PerDrawVectorKind.ShBr;
+                    return true;
+                case "unity_SHBg":
+                    kind = PerDrawVectorKind.ShBg;
+                    return true;
+                case "unity_SHBb":
+                    kind = PerDrawVectorKind.ShBb;
+                    return true;
+                case "unity_SHC":
+                    kind = PerDrawVectorKind.ShC;
+                    return true;
+                case "unity_ProbesOcclusion":
+                    kind = PerDrawVectorKind.ProbesOcclusion;
+                    return true;
+                case "unity_OcclusionMaskSelector":
+                    kind = PerDrawVectorKind.OcclusionMaskSelector;
+                    return true;
+                case "unity_ProbeVolumeParams":
+                    kind = PerDrawVectorKind.ProbeVolumeParams;
+                    return true;
+                case "unity_ProbeVolumeMin":
+                    kind = PerDrawVectorKind.ProbeVolumeMin;
+                    return true;
+                case "unity_ProbeVolumeSizeInv":
+                    kind = PerDrawVectorKind.ProbeVolumeSizeInv;
                     return true;
                 case "unity_LightData" when isSrp:
                     kind = PerDrawVectorKind.LightData;
@@ -813,6 +877,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 or "_CascadeShadowSplitSpheres2"
                 or "_CascadeShadowSplitSpheres3"
                 or "_CascadeShadowSplitSphereRadii"
+                or "unity_ShadowSplitSpheres0"
+                or "unity_ShadowSplitSpheres1"
+                or "unity_ShadowSplitSpheres2"
+                or "unity_ShadowSplitSpheres3"
+                or "unity_ShadowSplitSqRadii"
+                or "_MainLightShadowFadeParams"
                 or "_ShadowBias"
                 or "_LightDirection"
                 or "_LightPosition"
@@ -822,6 +892,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 or "_LightSplitsNear"
                 or "_LightSplitsFar"
                 or "_SubtractiveShadowColor"
+                or "unity_ShadowColor"
                 or "_AdditionalLightsCount"
                 or "_AdditionalLightsPosition"
                 or "_AdditionalLightsColor"
@@ -866,6 +937,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 or "_GlossyEnvironmentCubeMap_HDR"
                 or "unity_Lightmap_HDR"
                 or "unity_LightmapST"
+                or "unity_DynamicLightmap_HDR"
+                or "unity_DynamicLightmapST"
                 or "unity_LightmapFade"
                 or "_WorldSpaceLightPos0"
                 or "_LightColor0"
@@ -876,6 +949,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 or "unity_SHBg"
                 or "unity_SHBb"
                 or "unity_SHC"
+                or "unity_ProbesOcclusion"
+                or "unity_OcclusionMaskSelector"
+                or "unity_ProbeVolumeParams"
+                or "unity_ProbeVolumeMin"
+                or "unity_ProbeVolumeSizeInv"
                 or "unity_AmbientSky"
                 or "unity_AmbientEquator"
                 or "unity_AmbientGround"

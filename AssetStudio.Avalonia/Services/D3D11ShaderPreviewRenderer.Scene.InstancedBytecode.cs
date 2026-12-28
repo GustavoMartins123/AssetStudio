@@ -31,8 +31,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool Rejected;
             public bool HasPerInstanceRenderingLayer;
             public bool HasPerInstanceLightmapST;
+            public bool HasPerInstanceDynamicLightmapST;
+            public bool HasPerInstanceLightProbeSh;
             public bool HasScalarRenderingLayer;
             public bool HasScalarLightmapST;
+            public bool HasScalarDynamicLightmapST;
+            public bool HasScalarProbeSh;
+            public bool HasScalarProbesOcclusion;
             public bool HasScalarUrpLightIndices;
             public bool HasScalarBuiltInVertexLights;
         }
@@ -110,8 +115,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     MaxBatchInstances = analysis.MaxBatchInstances,
                     HasPerInstanceRenderingLayer = analysis.HasPerInstanceRenderingLayer,
                     HasPerInstanceLightmapST = analysis.HasPerInstanceLightmapST,
+                    HasPerInstanceDynamicLightmapST = analysis.HasPerInstanceDynamicLightmapST,
+                    HasPerInstanceLightProbeSh = analysis.HasPerInstanceLightProbeSh,
                     RequiresSameRenderingLayer = analysis.HasScalarRenderingLayer,
                     RequiresSameLightmapST = analysis.HasScalarLightmapST,
+                    RequiresSameDynamicLightmapST = analysis.HasScalarDynamicLightmapST,
+                    HasScalarProbeSh = analysis.HasScalarProbeSh,
+                    HasScalarProbesOcclusion = analysis.HasScalarProbesOcclusion,
                     HasScalarUrpLightIndices = analysis.HasScalarUrpLightIndices,
                     HasScalarBuiltInVertexLights = analysis.HasScalarBuiltInVertexLights
                 };

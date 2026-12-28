@@ -298,6 +298,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool UsesPerDrawLightmap { get; }
             public bool UsesForwardPlusBuffers { get; }
             public bool HasAlphaTestShadowFallback { get; }
+            public bool AlphaTestShadowMapEvicted { get; set; }
+            public string? AlphaTestShadowTextureName { get; init; }
             public ShaderPreviewRenderer.GpuTexture AlphaTestShadowBaseMap { get; set; }
             public NumericsVector4 AlphaTestShadowUvST { get; }
             public float AlphaTestShadowCutoff { get; }
@@ -813,30 +815,64 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                         if (!transparent
                             && !scene.IsHdrpDistortionOnly
-                            && targetFormatsOverride != HdrpDistortionFormats
-                            && draw.InstancedPass is { } rawInstPass
-                            && !HasUnsupportedScenePassVariant(rawInstPass, out _))
+                            && targetFormatsOverride != HdrpDistortionFormats)
                         {
-                            var instPassToCompile = forceColorWriteMask && rawInstPass.State.ColorMask == 0
-                                ? rawInstPass with { State = rawInstPass.State with { ColorMask = 15, Blend = false } }
-                                : rawInstPass;
-                            mainPass.InstancedPass = TryCompileInstancedCompanionPass(
-                                scene,
-                                draw,
-                                instPassToCompile,
-                                ownValuesTarget,
-                                effectiveFrameValues,
-                                effectiveProbeValues,
-                                materialTextures,
-                                ownedConstantBuffers,
-                                isSrp,
-                                isForwardBase,
-                                isForwardAdd: false,
-                                isLinear,
-                                depthOnly,
-                                effectiveFormats,
-                                grabTextures,
-                                PerFramePassDomain.MainCamera);
+                            CompiledPass? compiledInst = null;
+                            if (draw.InstancedPass is { } rawInstPass
+                                && !HasUnsupportedScenePassVariant(rawInstPass, out _))
+                            {
+                                var instPassToCompile = forceColorWriteMask && rawInstPass.State.ColorMask == 0
+                                    ? rawInstPass with { State = rawInstPass.State with { ColorMask = 15, Blend = false } }
+                                    : rawInstPass;
+                                compiledInst = TryCompileInstancedCompanionPass(
+                                    scene,
+                                    draw,
+                                    instPassToCompile,
+                                    ownValuesTarget,
+                                    effectiveFrameValues,
+                                    effectiveProbeValues,
+                                    materialTextures,
+                                    ownedConstantBuffers,
+                                    isSrp,
+                                    isForwardBase,
+                                    isForwardAdd: false,
+                                    isLinear,
+                                    depthOnly,
+                                    effectiveFormats,
+                                    grabTextures,
+                                    PerFramePassDomain.MainCamera);
+                            }
+
+                            if (compiledInst == null
+                                && !draw.Pass.LightMode.Equals("MotionVectors", StringComparison.OrdinalIgnoreCase)
+                                && TrySynthesizeInstancedPass(
+                                    draw.Pass,
+                                    isSrp,
+                                    isForwardBase,
+                                    isForwardAdd: false,
+                                    allowSoft: scene.PipelineProvider?.AllowSoftUniformFallbacks == true || scene.UniversalPipeline,
+                                    out var synthInstPass))
+                            {
+                                compiledInst = TryCompileInstancedCompanionPass(
+                                    scene,
+                                    draw,
+                                    synthInstPass,
+                                    ownValuesTarget,
+                                    effectiveFrameValues,
+                                    effectiveProbeValues,
+                                    materialTextures,
+                                    ownedConstantBuffers,
+                                    isSrp,
+                                    isForwardBase,
+                                    isForwardAdd: false,
+                                    isLinear,
+                                    depthOnly,
+                                    effectiveFormats,
+                                    grabTextures,
+                                    PerFramePassDomain.MainCamera);
+                            }
+
+                            mainPass.InstancedPass = compiledInst;
                         }
 
                         return mainPass;
@@ -876,10 +912,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     stageKind: ShaderPreviewProgramKind.Domain, passDomain: PerFramePassDomain.ShadowCaster, isLinear: isLinear)
                                 : null;
                             shadowCasterPass = new CompiledPass(rawShadowDraw, shadowFrameDraw, null, shadowGpu, sv, sf, sg, sh, sd);
+                            CompiledPass? compiledInstShadow = null;
                             if (rawShadowDraw.InstancedPass is { } rawInstShadow
                                 && !HasUnsupportedScenePassVariant(rawInstShadow, out _))
                             {
-                                shadowCasterPass.InstancedPass = TryCompileInstancedCompanionPass(
+                                compiledInstShadow = TryCompileInstancedCompanionPass(
                                     scene,
                                     rawShadowDraw,
                                     rawInstShadow,
@@ -897,6 +934,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     grabTextures: null,
                                     PerFramePassDomain.ShadowCaster);
                             }
+                            if (compiledInstShadow == null
+                                && TrySynthesizeInstancedPass(
+                                    rawShadowDraw.Pass,
+                                    isSrp,
+                                    isForwardBase: false,
+                                    isForwardAdd: false,
+                                    allowSoft: scene.PipelineProvider?.AllowSoftUniformFallbacks == true || scene.UniversalPipeline,
+                                    out var synthShadowPass))
+                            {
+                                compiledInstShadow = TryCompileInstancedCompanionPass(
+                                    scene,
+                                    rawShadowDraw,
+                                    synthShadowPass,
+                                    ownValuesTarget: null,
+                                    scFrameValues,
+                                    _probeFrameValuesScratch,
+                                    materialTextures,
+                                    shadowCbs,
+                                    isSrp,
+                                    isForwardBase: false,
+                                    isForwardAdd: false,
+                                    isLinear,
+                                    depthOnly: true,
+                                    effectiveFormats: null,
+                                    grabTextures: null,
+                                    PerFramePassDomain.ShadowCaster);
+                            }
+                            shadowCasterPass.InstancedPass = compiledInstShadow;
                             shadowCasterFrameValues = scFrameValues;
                             ownedConstantBuffers.AddRange(shadowCbs);
                         }
@@ -942,10 +1007,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     stageKind: ShaderPreviewProgramKind.Domain, passDomain: PerFramePassDomain.MainCamera, isLinear: isLinear)
                                 : null;
                             var compiledAdd = new CompiledPass(addDraw, addFrameDraw, null, addGpu, av, af, ag, ah, ad);
+                            CompiledPass? compiledInstAdd = null;
                             if (addDraw.InstancedPass is { } rawInstAdd
                                 && !HasUnsupportedScenePassVariant(rawInstAdd, out _))
                             {
-                                compiledAdd.InstancedPass = TryCompileInstancedCompanionPass(
+                                compiledInstAdd = TryCompileInstancedCompanionPass(
                                     scene,
                                     addDraw,
                                     rawInstAdd,
@@ -963,6 +1029,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     grabTextures: grabTextures,
                                     PerFramePassDomain.MainCamera);
                             }
+                            if (compiledInstAdd == null
+                                && TrySynthesizeInstancedPass(
+                                    addDraw.Pass,
+                                    isSrp: false,
+                                    isForwardBase: false,
+                                    isForwardAdd: true,
+                                    allowSoft: scene.PipelineProvider?.AllowSoftUniformFallbacks == true || scene.UniversalPipeline,
+                                    out var synthAddPass))
+                            {
+                                compiledInstAdd = TryCompileInstancedCompanionPass(
+                                    scene,
+                                    addDraw,
+                                    synthAddPass,
+                                    ownValuesTarget: null,
+                                    frameValues,
+                                    _probeFrameValuesScratch,
+                                    materialTextures,
+                                    addCbs,
+                                    isSrp: false,
+                                    isForwardBase: false,
+                                    isForwardAdd: true,
+                                    isLinear,
+                                    depthOnly: false,
+                                    effectiveFormats: null,
+                                    grabTextures: grabTextures,
+                                    PerFramePassDomain.MainCamera);
+                            }
+                            compiledAdd.InstancedPass = compiledInstAdd;
                             ownedConstantBuffers.AddRange(addCbs);
                             return compiledAdd;
                         }
@@ -1078,28 +1172,65 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
 
                     bool hadPreviousMaterial = TryGetMaterial(key, out var previousMaterial);
-                    // Detect cutout fallback metadata for built-in shadow caster if ShadowCasterPass is unavailable.
+                    // Detect cutout fallback metadata for built-in/URP/HDRP shadow casters if ShadowCasterPass is unavailable.
+                    bool hdrpAlphaTest = scene.Values.TryGetValue("_AlphaCutoffEnable", out var acEnVal) && acEnVal.X > 0.5f;
                     bool hasAlphaTest = draws.Any(static d =>
                         d.Pass.Keywords.Contains("_ALPHATEST_ON", StringComparer.Ordinal))
                         || scene.RenderQueue is >= 2450 and < 2500
-                        || (scene.Values.TryGetValue("_Mode", out var modeVal) && MathF.Abs(modeVal.X - 1f) < 0.01f);
+                        || (scene.Values.TryGetValue("_Mode", out var modeVal) && MathF.Abs(modeVal.X - 1f) < 0.01f)
+                        || hdrpAlphaTest;
                     ShaderPreviewRenderer.GpuTexture alphaTestTex = default;
+                    string? alphaTestTexName = null;
                     var alphaTestUvSt = new NumericsVector4(1f, 1f, 0f, 0f);
                     float alphaTestCutoff = 0.5f;
                     float alphaTestAlphaScale = 1f;
                     if (hasAlphaTest)
                     {
-                        if (materialTextures.TryGetValue("_BaseMap", out var baseMapTex))
+                        if (scene.PipelineKind == RenderPipelineKind.Hdrp && materialTextures.TryGetValue("_BaseColorMap", out var baseColorMapTex))
+                        {
+                            alphaTestTex = baseColorMapTex;
+                            alphaTestTexName = "_BaseColorMap";
+                            if (scene.Values.TryGetValue("_BaseColorMap_ST", out var st)) alphaTestUvSt = st;
+                        }
+                        else if (materialTextures.TryGetValue("_BaseMap", out var baseMapTex))
                         {
                             alphaTestTex = baseMapTex;
+                            alphaTestTexName = "_BaseMap";
                             if (scene.Values.TryGetValue("_BaseMap_ST", out var st)) alphaTestUvSt = st;
+                        }
+                        else if (materialTextures.TryGetValue("_BaseColorMap", out var fallbackBaseColorMapTex))
+                        {
+                            alphaTestTex = fallbackBaseColorMapTex;
+                            alphaTestTexName = "_BaseColorMap";
+                            if (scene.Values.TryGetValue("_BaseColorMap_ST", out var st)) alphaTestUvSt = st;
                         }
                         else if (materialTextures.TryGetValue("_MainTex", out var mainTex))
                         {
                             alphaTestTex = mainTex;
+                            alphaTestTexName = "_MainTex";
                             if (scene.Values.TryGetValue("_MainTex_ST", out var st)) alphaTestUvSt = st;
                         }
-                        if (scene.Values.TryGetValue("_Cutoff", out var cut)) alphaTestCutoff = Math.Clamp(cut.X, 0f, 1f);
+
+                        bool useHdrpCutoff = scene.PipelineKind == RenderPipelineKind.Hdrp || hdrpAlphaTest;
+                        if (useHdrpCutoff
+                            && scene.Values.TryGetValue("_UseShadowThreshold", out var useShCut) && useShCut.X > 0.5f
+                            && scene.Values.TryGetValue("_AlphaCutoffShadow", out var shCut))
+                        {
+                            alphaTestCutoff = Math.Clamp(shCut.X, 0f, 1f);
+                        }
+                        else if (useHdrpCutoff && scene.Values.TryGetValue("_AlphaCutoff", out var hdrpCut))
+                        {
+                            alphaTestCutoff = Math.Clamp(hdrpCut.X, 0f, 1f);
+                        }
+                        else if (scene.Values.TryGetValue("_Cutoff", out var cut))
+                        {
+                            alphaTestCutoff = Math.Clamp(cut.X, 0f, 1f);
+                        }
+                        else if (scene.Values.TryGetValue("_AlphaCutoff", out var fallbackCut))
+                        {
+                            alphaTestCutoff = Math.Clamp(fallbackCut.X, 0f, 1f);
+                        }
+
                         if (scene.Values.TryGetValue("_BaseColor", out var bc) && bc.W > 0f) alphaTestAlphaScale = bc.W;
                         else if (scene.Values.TryGetValue("_Color", out var c) && c.W > 0f) alphaTestAlphaScale = c.W;
                     }
@@ -1131,6 +1262,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         AdditionalForwardAddPasses = additionalForwardAddPasses?.ToArray(),
                         TypedAdditionalForwardAddPasses = typedAdditionalForwardAddPasses?.ToArray(),
                         AdditionalShadowCasterPasses = additionalShadowCasterPasses?.ToArray(),
+                        AlphaTestShadowTextureName = alphaTestTexName,
                         DepthNormalsPass = depthNormalsPass,
                         DepthOnlyPass = depthOnlyPass,
                         HdrpDepthPass = hdrpDepthPass,
