@@ -445,6 +445,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             var effectiveProductivityStore = productivityStore ?? workspaceLayout?.Store ?? new WorkspaceProductivityStore();
             LocalizationService = localizationService ?? new LocalizationService(Options.PreferredCulture);
+            Scene3DPreview.AttachEffectsLocalization(LocalizationService);
             KeyboardShortcuts = keyboardShortcuts ?? new KeyboardShortcutRegistry();
             Localization = new LocalizationViewModel(LocalizationService, KeyboardShortcuts);
             WorkspaceLayout = workspaceLayout ?? new WorkspaceLayoutViewModel(effectiveProductivityStore, LocalizationService);
@@ -3313,6 +3314,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SessionRecovery.Dispose();
             WorkspaceTabs.Dispose();
             WorkspaceLayout.Dispose();
+            Scene3DPreview.DetachEffectsLocalization();
             Localization.Dispose();
             if (_ownsTaskCenterService)
             {

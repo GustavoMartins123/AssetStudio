@@ -56,7 +56,7 @@ public sealed record Scene3DCameraChoice(string Label, Scene3DCameraInfo? Camera
     public override string ToString() => Label;
 }
 
-public sealed class Scene3DPreviewViewModel : ViewModelBase
+public sealed partial class Scene3DPreviewViewModel : ViewModelBase
 {
     private bool _isSceneModeActive;
     private bool _isLoading;
@@ -315,6 +315,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             () => IsControlsOverlayExpanded = !IsControlsOverlayExpanded);
         ToggleLayersExpandedCommand = new RelayCommand(
             () => IsLayersExpanded = !IsLayersExpanded);
+        ToggleEffectsExpandedCommand = new RelayCommand(
+            () => IsEffectsExpanded = !IsEffectsExpanded);
     }
 
     public event Action? FiltersChanged;
@@ -373,6 +375,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             OnPropertyChanged();
             OnPropertyChanged(nameof(IsShaderViewEnabled));
             OnPropertyChanged(nameof(CanToggleShaderView));
+            NotifyEffectPreviewAvailability();
             ShaderViewStatusText = string.Empty;
             ShaderViewToggled?.Invoke(IsShaderViewEnabled);
             UpdateInactiveShaderStatus();
@@ -727,6 +730,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     private void ExitSceneModeCore()
     {
+        ResetEffects();
         ResetWalkAndOverlayState();
         IsControlsOverlayExpanded = true;
         IsLayersExpanded = true;
@@ -858,6 +862,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         {
             if (SetProperty(ref _isControlsOverlayExpanded, value))
             {
+                if (!value) IsEffectsExpanded = false;
                 OnPropertyChanged(nameof(IsControlsOverlayCollapsed));
                 OnPropertyChanged(nameof(ControlsOverlayToggleText));
                 OnPropertyChanged(nameof(ControlsOverlayToggleToolTip));
@@ -1756,6 +1761,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         {
             if (value == null || !SetProperty(ref _selectedCamera, value)) return;
             OnPropertyChanged(nameof(IsStudioCamera));
+            RefreshEffects();
             NotifyViewChanged();
         }
     }
@@ -2286,6 +2292,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public void LoadSnapshot(Scene3DPreviewSnapshot snapshot, string? projectRoot = null, bool raiseFiltersChanged = true)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        ResetEffects();
         ClearSelectionCore(raiseClearedEvent: false);
         _currentSnapshot = snapshot;
         if (!string.Equals(_cameraProjectRoot, projectRoot, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
@@ -2371,6 +2378,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public void ClearScene(bool clearProjectCameras = false)
     {
+        ResetEffects();
         ResetWalkAndOverlayState();
         IsControlsOverlayExpanded = true;
         IsLayersExpanded = true;

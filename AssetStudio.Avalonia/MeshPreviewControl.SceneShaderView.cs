@@ -445,6 +445,7 @@ void main()
         private volatile bool lastShaderFrameGpuOcclusionActive;
         private bool lastObservedShaderUseSceneLights = true;
         private bool lastObservedShaderEnableShadows = true;
+        private bool lastObservedPreviewAllEffects;
         private bool lastObservedShaderEnableSkybox = true;
         private bool lastObservedShaderEnableSceneFog = true;
         private bool lastObservedShaderEnableLodGroups = true;
@@ -711,6 +712,12 @@ void main()
             var vm = activeSceneViewModel;
             if (vm != null)
             {
+                if (vm.PreviewAllEffects != lastObservedPreviewAllEffects)
+                {
+                    lastObservedPreviewAllEffects = vm.PreviewAllEffects;
+                    changed = true;
+                }
+
                 if (vm.EnableShadows != lastObservedShaderEnableShadows)
                 {
                     lastObservedShaderEnableShadows = vm.EnableShadows;
@@ -1769,6 +1776,7 @@ void main()
                 DiagnosticBufferMode: _scene3DDiagnosticBufferMode)
             {
                 ActivatedItems = activatedItems,
+                PreviewAllEffects = vm.PreviewAllEffects
             };
         }
 
