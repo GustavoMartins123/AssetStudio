@@ -88,6 +88,7 @@ public sealed record Scene3DShaderFrame(
 {
     internal VulkanZeroCopyFramePacket? VulkanPresentPacket { get; init; }
     internal OpenGlPreviewDevice.PresentPacket? OpenGlPresentPacket { get; init; }
+    internal bool IsGpuOcclusionActive { get; init; }
 }
 
 internal readonly record struct Scene3DShaderDraw(

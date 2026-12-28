@@ -815,13 +815,34 @@ public sealed class LodGroupSceneSupportTests
         Assert.True(MeshPreviewControl.ShouldRunCpuOcclusionCulling(isUnifiedSingle: false, isShaderViewEnabled: true, Scene3DDisplayMode.Wireframe, enableOcclusionCulling: true));
         Assert.False(MeshPreviewControl.ShouldRunCpuOcclusionCulling(isUnifiedSingle: false, isShaderViewEnabled: false, Scene3DDisplayMode.LitPbr, enableOcclusionCulling: false));
 
-        // Verify ViewModel telemetry LOD badge formatting (omitted when 0, shown when > 0).
+        // Verify ViewModel telemetry LOD and GPU occlusion badge formatting.
         vm.UpdateTelemetry(10, 5, 2, 1);
         Assert.Equal(0, vm.CulledByLodCount);
+        Assert.False(vm.IsGpuOcclusionActive);
+        Assert.Contains("Occluded: 1", vm.StatsSummaryText, StringComparison.Ordinal);
         Assert.DoesNotContain("LOD:", vm.StatsSummaryText, StringComparison.Ordinal);
+        Assert.DoesNotContain("LOD1+:", vm.StatsSummaryText, StringComparison.Ordinal);
+
         vm.UpdateTelemetry(10, 5, 2, 1, 350);
         Assert.Equal(350, vm.CulledByLodCount);
+        Assert.Contains("| LOD1+: 350", vm.StatsSummaryText, StringComparison.Ordinal);
+
+        vm.EnableLodGroups = true;
         Assert.Contains("| LOD: 350", vm.StatsSummaryText, StringComparison.Ordinal);
+
+        vm.UpdateTelemetry(10, 5, 2, 0, 350, isGpuOcclusionActive: true);
+        Assert.True(vm.IsGpuOcclusionActive);
+        Assert.Contains("Occluded: GPU", vm.StatsSummaryText, StringComparison.Ordinal);
+        Assert.Contains("| LOD: 350", vm.StatsSummaryText, StringComparison.Ordinal);
+
+        vm.EnableLodGroups = false;
+        Assert.Contains("Occluded: GPU", vm.StatsSummaryText, StringComparison.Ordinal);
+        Assert.Contains("| LOD1+: 350", vm.StatsSummaryText, StringComparison.Ordinal);
+
+        vm.UpdateTelemetry(10, 5, 2, 0, 0, isGpuOcclusionActive: false);
+        Assert.False(vm.IsGpuOcclusionActive);
+        Assert.Contains("Occluded: 0", vm.StatsSummaryText, StringComparison.Ordinal);
+        Assert.DoesNotContain("LOD", vm.StatsSummaryText, StringComparison.Ordinal);
 
         // Verify clean scene-swap memory release in LoadFullScene3DStreaming.
         var uploadedFrame = new Scene3DShaderFrame(4, 4, new byte[64], new float[16], new HashSet<int> { 0 }, IsUnifiedSceneFrame: true);

@@ -1466,7 +1466,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ActiveDiagnosticMode: options.DiagnosticMode,
                     IsPreExposedHdr: frameCtx.IsHdrpScene)
                 {
-                    OpenGlPresentPacket = openGlPacket
+                    OpenGlPresentPacket = openGlPacket,
+                    IsGpuOcclusionActive = LastGpuHiZBuildActive
                 };
             }
         }

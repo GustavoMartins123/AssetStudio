@@ -200,7 +200,8 @@ internal sealed class Scene3DTerrainVegetationBatcher
         ReadOnlySpan<byte> holeMask = default,
         int holeCellsX = 0,
         int holeCellsZ = 0,
-        float lodBias = 1f)
+        float lodBias = 1f,
+        bool enableLodGroups = true)
     {
         for (int i = 0; i < _activeBatches.Count; i++)
         {
@@ -240,7 +241,9 @@ internal sealed class Scene3DTerrainVegetationBatcher
             float radius = MathF.Max(0.1f, proto.BoundingRadius * MathF.Max(0.1f, maxScale));
 
             float dist = Vec3.Distance(cameraEye, inst.WorldPosition);
-            float effectiveCull = proto.CullDistance > 0f ? proto.CullDistance * safeLodBias : float.PositiveInfinity;
+            float effectiveCull = enableLodGroups && proto.CullDistance > 0f
+                ? proto.CullDistance * safeLodBias
+                : float.PositiveInfinity;
             if (dist > effectiveCull)
             {
                 CulledByDistanceCount++;
@@ -253,7 +256,9 @@ internal sealed class Scene3DTerrainVegetationBatcher
                 continue;
             }
 
-            int lod = ResolveLodLevel(dist, proto.Lod0MaxDistance * safeLodBias, proto.Lod1MaxDistance * safeLodBias);
+            int lod = enableLodGroups
+                ? ResolveLodLevel(dist, proto.Lod0MaxDistance * safeLodBias, proto.Lod1MaxDistance * safeLodBias)
+                : 0;
             var key = (proto.PrototypeId, lod);
             if (!_activeBatchMap.TryGetValue(key, out var batch))
             {

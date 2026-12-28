@@ -34,7 +34,8 @@ internal sealed class SceneVisibilityScratch
         in System.Numerics.Matrix4x4 projection,
         System.Numerics.Vector3 cameraPos,
         bool enableLodGroups,
-        ref uint[] scratch)
+        ref uint[] scratch,
+        bool includeInactive = false)
     {
         int lodCount = accelerator.LodGroupCount;
         if (lodCount <= 0)
@@ -49,7 +50,7 @@ internal sealed class SceneVisibilityScratch
 
         Scene3DCullingAccelerator.ExtractLodProjectionParameters(in projection, out float fovYRad, out bool isOrtho, out float orthoSize);
         var span = scratch.AsSpan(0, lodCount);
-        accelerator.EvaluateActiveLodMasks(cameraPos, fovYRad, isOrtho, orthoSize, enableLodGroups, lodBias: 1f, span);
+        accelerator.EvaluateActiveLodMasks(cameraPos, fovYRad, isOrtho, orthoSize, enableLodGroups, lodBias: 1f, includeInactive, span);
         return span;
     }
 }
@@ -111,14 +112,15 @@ internal sealed class SceneVisibilityPipeline
         int culledFrustum = 0, culledFilter = 0, culledLod = 0;
         var items = snapshot.Items;
         int meshCount = gpuMeshes?.Length ?? 0;
+        bool includeInactive = filters == null || filters.ShowInactiveObjects;
         var activeLodMasks = SceneVisibilityScratch.EvaluateSceneActiveLodMasks(
             accelerator,
             in sysProj,
             activeCamPos,
             filters == null || filters.EnableLodGroups,
-            ref _scratch.LodMasks);
+            ref _scratch.LodMasks,
+            includeInactive);
         bool hasLodMasks = !activeLodMasks.IsEmpty;
-        bool includeInactive = filters == null || filters.ShowInactiveObjects;
         int scanCount = includeInactive ? accelerator.TotalCount : accelerator.ActiveCount;
         bool hasOutOfRangeLayers = false;
         ulong visibleLayerMask = filters != null

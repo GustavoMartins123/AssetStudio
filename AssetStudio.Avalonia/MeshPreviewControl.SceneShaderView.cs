@@ -438,6 +438,7 @@ void main()
         private int lastSyncedVmDisplayModeIndex;
         private bool lastSyncedVmUseSceneLights = true;
         private Scene3DDisplayMode lastObservedShaderDisplayMode = Scene3DDisplayMode.LitPbr;
+        private volatile bool lastShaderFrameGpuOcclusionActive;
         private bool lastObservedShaderUseSceneLights = true;
         private bool lastObservedShaderEnableShadows = true;
         private bool lastObservedShaderEnableSkybox = true;
@@ -937,6 +938,7 @@ void main()
                     pendingReleaseSceneShaderTextures = true;
                 pendingScene3DShaderFrame = frame;
                 pendingScene3DShaderViewProj = frame != null ? renderedViewProj : null;
+                lastShaderFrameGpuOcclusionActive = frame is { IsGpuOcclusionActive: true };
             }
 
             RequestOpenGlFrameIfNeeded();
@@ -1072,14 +1074,15 @@ void main()
                     Volatile.Read(ref sceneOccluderMeshVersion));
 
             var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+            bool includeInactive = filters.ShowInactiveObjects;
             var activeLodMasks = SceneVisibilityScratch.EvaluateSceneActiveLodMasks(
                 accelerator,
                 in projection,
                 eye,
                 filters.EnableLodGroups,
-                ref _shaderVisibility.LodMasks);
+                ref _shaderVisibility.LodMasks,
+                includeInactive);
             bool hasLodMasks = !activeLodMasks.IsEmpty;
-            bool includeInactive = filters.ShowInactiveObjects;
             int scanCount = includeInactive ? accelerator.TotalCount : accelerator.ActiveCount;
             bool enableFrustum = filters.EnableFrustumCulling;
             bool enableShadows = vm.EnableShadows;
@@ -1103,6 +1106,8 @@ void main()
             }
 
             ulong visibleLayerMask = Scene3DCullingAccelerator.BuildVisibleLayerMask(filters.VisibleLayers, out bool hasOutOfRangeLayers);
+            bool hasLayerFilter = filters.VisibleLayers != null;
+            int culledOcclusion = 0;
             var visible = AcquireSceneShaderViewItemBuffer(snapshot, Math.Min(Math.Max(scanCount, 64), 2048));
             HashSet<int>? liveEditedItems = null;
             float activeShadowDistance = ResolveActiveShadowDistance(snapshot.Environment, effectiveLighting.MainLightInfo, camera.NearPlane, camera.FarPlane);
@@ -1189,6 +1194,7 @@ void main()
                             && (flags & Scene3DCullingAccelerator.FlagFollowsCamera) == 0
                             && !(hasAnimatedMeshes && animatedMeshes.ContainsKey(logicalIdx)))
                         {
+                            culledOcclusion++;
                             if (enableShadows
                                 && (flags & Scene3DCullingAccelerator.FlagCastShadows) != 0
                                 && (flags & Scene3DCullingAccelerator.FlagIsAlphaBlend) == 0)
@@ -1433,6 +1439,7 @@ void main()
                             && (flags & Scene3DCullingAccelerator.FlagFollowsCamera) == 0
                             && !(hasAnimatedMeshes && animatedMeshes.ContainsKey(logicalIdx)))
                         {
+                            culledOcclusion++;
                             if (enableShadows
                                 && (flags & Scene3DCullingAccelerator.FlagCastShadows) != 0
                                 && (flags & Scene3DCullingAccelerator.FlagIsAlphaBlend) == 0)
@@ -1553,7 +1560,7 @@ void main()
 
             if (NativeScenePresentationActive)
             {
-                int totalItems = snapshot.Items.Count;
+                int totalItems = accelerator.TotalCount;
                 int visibleRenderers = 0;
                 for (int vi = 0; vi < visible.Count; vi++)
                 {
@@ -1562,12 +1569,168 @@ void main()
                         visibleRenderers++;
                     }
                 }
-                int culledFrustum = enableFrustum && filters.ShowRenderers && scanCount > 0
-                    ? Math.Max(0, scanCount - (includeInactive ? _shaderVisibility.Frustum.TotalPassedCount : _shaderVisibility.Frustum.ActivePassedCount))
+
+                int culledFilter;
+                int culledLod = 0;
+                if (!filters.ShowRenderers)
+                {
+                    culledFilter = totalItems;
+                }
+                else
+                {
+                    int inactiveItems = includeInactive ? 0 : accelerator.InactiveCount;
+                    int scannedColliders = includeInactive
+                        ? accelerator.ColliderCount
+                        : (accelerator.ColliderCount - accelerator.InactiveColliderTotalCount);
+                    culledFilter = inactiveItems + scannedColliders;
+
+                    if (!hasLayerFilter && !hasLodMasks)
+                    {
+                        var counts = accelerator.GetOrBuildRendererTelemetryCounts();
+                        culledFilter += includeInactive ? counts.TotalShadowsOnlyTotal : counts.ActiveShadowsOnlyTotal;
+                    }
+                    else
+                    {
+                        var telemetry = accelerator.GetOrBuildLayerAndLodTelemetry();
+                        var nonShByLayer = includeInactive ? telemetry.TotalNonShadowsByLayer : telemetry.ActiveNonShadowsByLayer;
+                        var shByLayer = includeInactive ? telemetry.TotalShadowsOnlyByLayer : telemetry.ActiveShadowsOnlyByLayer;
+                        for (int layer = 0; layer < 65; layer++)
+                        {
+                            int nonSh = nonShByLayer[layer];
+                            int sh = shByLayer[layer];
+                            if ((nonSh | sh) == 0)
+                            {
+                                continue;
+                            }
+
+                            bool layerVisible = layer == 64 ? !hasLayerFilter : (((visibleLayerMask >> layer) & 1UL) != 0);
+                            if (!layerVisible)
+                            {
+                                culledFilter += nonSh + sh;
+                            }
+                            else
+                            {
+                                culledFilter += sh;
+                            }
+                        }
+
+                        if (hasOutOfRangeLayers && hasLayerFilter && telemetry.TotalNonShadowsByLayer[64] + telemetry.TotalShadowsOnlyByLayer[64] > 0)
+                        {
+                            for (int slot = 0; slot < scanCount; slot++)
+                            {
+                                uint oFlags = flagsSpan[slot];
+                                if ((oFlags & Scene3DCullingAccelerator.FlagOutOfRangeLayer) == 0
+                                    || (oFlags & Scene3DCullingAccelerator.FlagIsCollider) != 0)
+                                {
+                                    continue;
+                                }
+
+                                if (filters.VisibleLayers!.Contains(snapshotItems[origIndexSpan[slot]].Layer)
+                                    && (oFlags & Scene3DCullingAccelerator.FlagIsShadowsOnly) == 0)
+                                {
+                                    culledFilter--;
+                                }
+                            }
+                        }
+
+                        if (hasLodMasks && telemetry.LodBuckets.Length > 0)
+                        {
+                            var offsets = telemetry.LodGroupBucketOffsets;
+                            var buckets = telemetry.LodBuckets;
+                            int groupLimit = Math.Min(offsets.Length - 1, activeLodMasks.Length);
+                            for (int g = 0; g < offsets.Length - 1; g++)
+                            {
+                                uint activeMask = g < groupLimit ? activeLodMasks[g] : 0u;
+                                int start = offsets[g];
+                                int end = offsets[g + 1];
+                                for (int b = start; b < end; b++)
+                                {
+                                    ref readonly var bucket = ref buckets[b];
+                                    bool bucketLayerVisible = bucket.Layer == 64
+                                        ? !hasLayerFilter
+                                        : (((visibleLayerMask >> bucket.Layer) & 1UL) != 0);
+                                    if (!bucketLayerVisible || bucket.IsShadowsOnly || (bucket.LodMask & activeMask) != 0u)
+                                    {
+                                        continue;
+                                    }
+
+                                    culledLod += includeInactive ? bucket.TotalAllCount : bucket.ActiveAllCount;
+                                }
+                            }
+
+                            if (hasOutOfRangeLayers && hasLayerFilter && telemetry.TotalNonShadowsByLayer[64] > 0)
+                            {
+                                for (int slot = 0; slot < scanCount; slot++)
+                                {
+                                    uint oFlags = flagsSpan[slot];
+                                    if ((oFlags & Scene3DCullingAccelerator.FlagOutOfRangeLayer) == 0
+                                        || (oFlags & (Scene3DCullingAccelerator.FlagIsCollider | Scene3DCullingAccelerator.FlagIsShadowsOnly)) != 0)
+                                    {
+                                        continue;
+                                    }
+
+                                    if (filters.VisibleLayers!.Contains(snapshotItems[origIndexSpan[slot]].Layer)
+                                        && !accelerator.PassesLodMask(slot, activeLodMasks))
+                                    {
+                                        culledLod++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (_shaderVisibility.Overrides.Count > 0)
+                    {
+                        for (int mi = 0; mi < _shaderVisibility.Overrides.Count; mi++)
+                        {
+                            var (oSlot, transformOverride) = _shaderVisibility.Overrides[mi];
+                            uint oFlags = flagsSpan[oSlot];
+                            bool oIsCollider = (oFlags & Scene3DCullingAccelerator.FlagIsCollider) != 0;
+                            bool oIsShadowsOnly = (oFlags & Scene3DCullingAccelerator.FlagIsShadowsOnly) != 0;
+                            bool oLayerVisible = accelerator.MatchesLayerFilter(oSlot, visibleLayerMask, hasOutOfRangeLayers, filters.VisibleLayers);
+
+                            if (!includeInactive && oSlot >= accelerator.ActiveCount)
+                            {
+                                culledFilter--;
+                            }
+                            else if (oIsCollider || !oLayerVisible || oIsShadowsOnly)
+                            {
+                                culledFilter--;
+                            }
+                            else if (hasLodMasks && !accelerator.PassesLodMask(oSlot, activeLodMasks))
+                            {
+                                culledLod--;
+                            }
+
+                            var oItem = snapshotItems[origIndexSpan[oSlot]];
+                            ComputeEffectiveWorldBounds(oItem, snapshot, transformOverride, out _, out _, out _, out bool effectiveActive);
+                            if (oIsCollider || (!effectiveActive && !includeInactive) || !oLayerVisible || oIsShadowsOnly)
+                            {
+                                culledFilter++;
+                            }
+                            else if (hasLodMasks && !accelerator.PassesLodMask(oSlot, activeLodMasks))
+                            {
+                                culledLod++;
+                            }
+                        }
+                    }
+                }
+
+                culledFilter = Math.Max(0, culledFilter);
+                culledLod = Math.Max(0, culledLod);
+                int culledFrustum = enableFrustum
+                    ? Math.Max(0, totalItems - visibleRenderers - culledFilter - culledLod - culledOcclusion)
                     : 0;
-                int culledOcclusion = usePublishedOcclusion ? occlusionSnapshot!.OccludedCount : 0;
-                int remainingCulled = Math.Max(0, totalItems - visibleRenderers - culledFrustum - culledOcclusion);
-                vm.UpdateTelemetry(visibleRenderers, culledFrustum, remainingCulled, culledOcclusion, 0);
+                bool gpuOcclusionActive = filters.EnableOcclusionCulling
+                    && culledOcclusion == 0
+                    && sceneShaderGpuHiZActive
+                    && lastShaderFrameGpuOcclusionActive
+                    && !ShouldRunCpuOcclusionCulling(
+                        isUnifiedSingle: false,
+                        isShaderViewEnabled: vm.IsShaderViewEnabled,
+                        displayMode: ResolveCurrentScene3DDisplayMode(),
+                        enableOcclusionCulling: filters.EnableOcclusionCulling);
+                vm.UpdateTelemetry(visibleRenderers, culledFrustum, culledFilter, culledOcclusion, culledLod, gpuOcclusionActive);
             }
 
             var walkAvatar = CaptureNativeWalkAvatarGpuPayload(view);

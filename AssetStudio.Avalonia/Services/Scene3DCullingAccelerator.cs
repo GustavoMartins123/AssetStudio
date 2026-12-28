@@ -2196,6 +2196,7 @@ public sealed class Scene3DCullingAccelerator
     private readonly float[] _lodWorldSize;
     private readonly float[][] _lodThresholds;
     private readonly uint[] _lodFirstNonEmptyTierMask;
+    private readonly uint[] _lodFirstNonEmptyAllTierMask;
     private readonly bool[] _lodEnabled;
     private readonly int[] _itemLodGroupIndex;
     private readonly uint[] _itemLodMask;
@@ -2326,6 +2327,7 @@ public sealed class Scene3DCullingAccelerator
             _lodWorldSize = new float[lodGroupCount];
             _lodThresholds = new float[lodGroupCount][];
             _lodFirstNonEmptyTierMask = new uint[lodGroupCount];
+            _lodFirstNonEmptyAllTierMask = new uint[lodGroupCount];
             _lodEnabled = new bool[lodGroupCount];
             for (int g = 0; g < lodGroupCount; g++)
             {
@@ -2336,6 +2338,7 @@ public sealed class Scene3DCullingAccelerator
                 _lodWorldSize[g] = float.IsFinite(lg.WorldSize) && lg.WorldSize > 0f ? lg.WorldSize : 0f;
                 _lodThresholds[g] = lg.ScreenRelativeTransitionHeights ?? Array.Empty<float>();
                 _lodFirstNonEmptyTierMask[g] = 1u;
+                _lodFirstNonEmptyAllTierMask[g] = 1u;
                 _lodEnabled[g] = lg.Enabled;
             }
         }
@@ -2347,6 +2350,7 @@ public sealed class Scene3DCullingAccelerator
             _lodWorldSize = Array.Empty<float>();
             _lodThresholds = Array.Empty<float[]>();
             _lodFirstNonEmptyTierMask = Array.Empty<uint>();
+            _lodFirstNonEmptyAllTierMask = Array.Empty<uint>();
             _lodEnabled = Array.Empty<bool>();
         }
 
@@ -2492,9 +2496,13 @@ public sealed class Scene3DCullingAccelerator
         {
             for (int g = 0; g < lodGroupCount; g++)
             {
-                uint present = activePresentByGroup![g] != 0u ? activePresentByGroup[g] : allPresentByGroup![g];
-                _lodFirstNonEmptyTierMask[g] = present != 0u
-                    ? (1u << BitOperations.TrailingZeroCount(present))
+                uint activePresent = activePresentByGroup![g] != 0u ? activePresentByGroup[g] : allPresentByGroup![g];
+                _lodFirstNonEmptyTierMask[g] = activePresent != 0u
+                    ? (1u << BitOperations.TrailingZeroCount(activePresent))
+                    : 1u;
+                uint allPresent = allPresentByGroup![g];
+                _lodFirstNonEmptyAllTierMask[g] = allPresent != 0u
+                    ? (1u << BitOperations.TrailingZeroCount(allPresent))
                     : 1u;
             }
         }
@@ -2560,6 +2568,23 @@ public sealed class Scene3DCullingAccelerator
         bool enableLodGroups,
         float lodBias,
         Span<uint> groupActiveMask)
+        => EvaluateActiveLodMasks(cameraPos, fovYRad, isOrtho, orthoSize, enableLodGroups, lodBias, includeInactive: false, groupActiveMask);
+
+    /// <summary>
+    /// Evaluates active LOD tier bitmasks for all scene <see cref="Scene3DLodGroupInfo"/> entries into
+    /// <paramref name="groupActiveMask"/> with zero heap allocations. When <paramref name="enableLodGroups"/>
+    /// is <see langword="false"/>, selects the lowest populated tier index across all items when
+    /// <paramref name="includeInactive"/> is <see langword="true"/>, or across active items otherwise.
+    /// </summary>
+    public void EvaluateActiveLodMasks(
+        Vector3 cameraPos,
+        float fovYRad,
+        bool isOrtho,
+        float orthoSize,
+        bool enableLodGroups,
+        float lodBias,
+        bool includeInactive,
+        Span<uint> groupActiveMask)
     {
         int count = Math.Min(_lodGroupCount, groupActiveMask.Length);
         if (count <= 0)
@@ -2570,7 +2595,7 @@ public sealed class Scene3DCullingAccelerator
         var enabledArr = _lodEnabled;
         if (!enableLodGroups)
         {
-            var firstNonEmptyArr = _lodFirstNonEmptyTierMask;
+            var firstNonEmptyArr = includeInactive ? _lodFirstNonEmptyAllTierMask : _lodFirstNonEmptyTierMask;
             for (int g = 0; g < count; g++)
             {
                 groupActiveMask[g] = enabledArr[g] ? firstNonEmptyArr[g] : uint.MaxValue;

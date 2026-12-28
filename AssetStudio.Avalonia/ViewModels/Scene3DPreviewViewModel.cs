@@ -83,6 +83,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private int _visibleItemCount;
     private int _culledByFrustumCount;
     private int _culledByOcclusionCount;
+    private bool _isGpuOcclusionActive;
     private int _culledByFilterCount;
     private int _culledByLodCount;
     private string _cameraPositionText = "Pos: (0.0, 0.0, 0.0)";
@@ -1819,6 +1820,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         {
             if (SetProperty(ref _enableLodGroups, value))
             {
+                OnPropertyChanged(nameof(StatsSummaryText));
                 FiltersChanged?.Invoke();
             }
         }
@@ -1953,13 +1955,36 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         }
     }
 
-    public string StatsSummaryText => _culledByLodCount > 0
-        ? string.Create(
-            CultureInfo.InvariantCulture,
-            $"Visible: {_visibleItemCount}/{_totalItemCount} | Frustum: {_culledByFrustumCount} | Occluded: {_culledByOcclusionCount} | Filtered: {_culledByFilterCount} | LOD: {_culledByLodCount}")
-        : string.Create(
-            CultureInfo.InvariantCulture,
-            $"Visible: {_visibleItemCount}/{_totalItemCount} | Frustum: {_culledByFrustumCount} | Occluded: {_culledByOcclusionCount} | Filtered: {_culledByFilterCount}");
+    public bool IsGpuOcclusionActive
+    {
+        get => _isGpuOcclusionActive;
+        private set
+        {
+            if (SetProperty(ref _isGpuOcclusionActive, value))
+                OnPropertyChanged(nameof(StatsSummaryText));
+        }
+    }
+
+    public string StatsSummaryText
+    {
+        get
+        {
+            string occludedText = _isGpuOcclusionActive && _culledByOcclusionCount == 0
+                ? "GPU"
+                : _culledByOcclusionCount.ToString(CultureInfo.InvariantCulture);
+            if (_culledByLodCount > 0)
+            {
+                string lodLabel = _enableLodGroups ? "LOD" : "LOD1+";
+                return string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Visible: {_visibleItemCount}/{_totalItemCount} | Frustum: {_culledByFrustumCount} | Occluded: {occludedText} | Filtered: {_culledByFilterCount} | {lodLabel}: {_culledByLodCount}");
+            }
+
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"Visible: {_visibleItemCount}/{_totalItemCount} | Frustum: {_culledByFrustumCount} | Occluded: {occludedText} | Filtered: {_culledByFilterCount}");
+        }
+    }
 
     public string CameraPositionText
     {
@@ -2306,6 +2331,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         VisibleItemCount = snapshot.Items.Count;
         CulledByFrustumCount = 0;
         CulledByOcclusionCount = 0;
+        IsGpuOcclusionActive = false;
         CulledByFilterCount = 0;
         CulledByLodCount = 0;
 
@@ -2366,6 +2392,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         VisibleItemCount = 0;
         CulledByFrustumCount = 0;
         CulledByOcclusionCount = 0;
+        IsGpuOcclusionActive = false;
         CulledByFilterCount = 0;
         CulledByLodCount = 0;
         LayerFilters.Clear();
@@ -2423,18 +2450,22 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     }
 
     public void UpdateTelemetry(int visibleCount, int culledByFrustum, int culledByFilter)
-        => UpdateTelemetry(visibleCount, culledByFrustum, culledByFilter, 0, 0);
+        => UpdateTelemetry(visibleCount, culledByFrustum, culledByFilter, 0, 0, isGpuOcclusionActive: false);
 
     public void UpdateTelemetry(int visibleCount, int culledByFrustum, int culledByFilter, int culledByOcclusion)
-        => UpdateTelemetry(visibleCount, culledByFrustum, culledByFilter, culledByOcclusion, 0);
+        => UpdateTelemetry(visibleCount, culledByFrustum, culledByFilter, culledByOcclusion, 0, isGpuOcclusionActive: false);
 
     public void UpdateTelemetry(int visibleCount, int culledByFrustum, int culledByFilter, int culledByOcclusion, int culledByLod)
+        => UpdateTelemetry(visibleCount, culledByFrustum, culledByFilter, culledByOcclusion, culledByLod, isGpuOcclusionActive: false);
+
+    public void UpdateTelemetry(int visibleCount, int culledByFrustum, int culledByFilter, int culledByOcclusion, int culledByLod, bool isGpuOcclusionActive)
     {
         VisibleItemCount = visibleCount;
         CulledByFrustumCount = culledByFrustum;
         CulledByFilterCount = culledByFilter;
         CulledByOcclusionCount = culledByOcclusion;
         CulledByLodCount = culledByLod;
+        IsGpuOcclusionActive = isGpuOcclusionActive;
     }
 
     public void UpdateCameraReadout(System.Numerics.Vector3 position)
