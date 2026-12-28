@@ -823,7 +823,8 @@ public sealed class Scene3DRenderPerformanceTests
 
         public string BackendName => "BufferTracking";
         public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.Direct3D11;
-        public PreviewDeviceCapabilities Capabilities { get; } = new(true, true, true, true, true, true, true, 4, true);
+        public PreviewDeviceCapabilities Capabilities { get; } = new(
+            true, true, true, true, true, true, true, 4, true, MaxTexture2DDimension: 16384);
         public IDisposable EnterContextScope() => NoOpScope.Instance;
 
         public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0)

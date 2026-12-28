@@ -161,7 +161,8 @@ internal sealed unsafe class D3D11Hardware : IDisposable
                 SupportsInstancedDrawing: true,
                 SupportsIndirectDrawing: true,
                 SupportsIndex16: true,
-                SupportsIndexBufferOffset: true);
+                SupportsIndexBufferOffset: true,
+                MaxTexture2DDimension: QueryMaxTexture2DDimension(_device));
         }
         catch
         {
@@ -171,6 +172,18 @@ internal sealed unsafe class D3D11Hardware : IDisposable
             Release(_device);
             throw;
         }
+    }
+
+    private static int QueryMaxTexture2DDimension(nint device)
+    {
+        uint featureLevel = ((delegate* unmanaged[Stdcall]<nint, uint>)Slot(device, 37))(device);
+        return featureLevel switch
+        {
+            >= 0xB000u => 16384,
+            >= 0xA000u => 8192,
+            >= 0x9300u => 4096,
+            _ => 2048
+        };
     }
 
     private static nint QueryDeviceContext1(nint context)

@@ -640,7 +640,8 @@ internal sealed record PreviewDeviceCapabilities(
     PreviewZeroCopyHandleType ZeroCopyHandleType = PreviewZeroCopyHandleType.None,
     bool SupportsZeroCopyExternalSemaphores = false,
     bool SupportsEtc2 = false,
-    bool SupportsAstcLdr = false)
+    bool SupportsAstcLdr = false,
+    int MaxTexture2DDimension = 0)
 {
     public bool SupportsMultiDrawIndirect => MaxMultiDrawIndirectCount > 1;
     public bool SupportsBindlessTextures => MaxBindlessTextures > 0;

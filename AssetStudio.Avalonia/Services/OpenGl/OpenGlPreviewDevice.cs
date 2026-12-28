@@ -497,12 +497,21 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
         _resources = new OpenGlResourceTable(_gl);
         int uboAlignment = 256;
+        int maxColorAttachments;
+        int maxTextureSize;
         ShaderContentDigest programBinaryStampDigest;
         bool useProgramBinaryDiskCache = false;
         try
         {
             using (_context.EnterScope())
             {
+                maxColorAttachments = _gl.GetInteger(GlDispatchTable.GL_MAX_COLOR_ATTACHMENTS);
+                maxTextureSize = _gl.GetInteger(GlDispatchTable.GL_MAX_TEXTURE_SIZE);
+                if (maxColorAttachments <= 0 || maxTextureSize <= 0)
+                {
+                    throw new InvalidOperationException(
+                        $"OpenGL reported invalid device limits (GL_MAX_COLOR_ATTACHMENTS={maxColorAttachments}, GL_MAX_TEXTURE_SIZE={maxTextureSize}).");
+                }
                 _profile = _profile with
                 {
                     TextureLimits = new GlslTextureLimits(
@@ -573,12 +582,6 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             throw;
         }
 
-        int maxColorAttachments = _gl.GetInteger(GlDispatchTable.GL_MAX_COLOR_ATTACHMENTS);
-        if (maxColorAttachments <= 0)
-        {
-            maxColorAttachments = 8;
-        }
-
         Capabilities = new PreviewDeviceCapabilities(
             SupportsCompute: true, // Native GL 4.3+ compute OR pure-C# DxbcComputeInterpreter fallback on GL 4.1
             SupportsAppendBuffer: _profile.SupportsShaderStorageBuffers &&
@@ -602,7 +605,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             SupportsIndex16: true,
             SupportsIndexBufferOffset: true,
             SupportsEtc2: _caps.SupportsEtc2,
-            SupportsAstcLdr: _caps.SupportsAstcLdr);
+            SupportsAstcLdr: _caps.SupportsAstcLdr,
+            MaxTexture2DDimension: maxTextureSize);
         _bufferAllocator = new(_gl, _profile, _resources, Capabilities.SupportsAppendBuffer);
         _textureUploader = new(_context, _gl, _caps, _resources);
         _pipelines = new(_gl, _caps, _profile, _resources, Capabilities.SupportsAppendBuffer, programBinaryStampDigest, useProgramBinaryDiskCache);

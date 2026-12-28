@@ -58,6 +58,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal const uint GL_MAJOR_VERSION = 0x821B;
     internal const uint GL_MINOR_VERSION = 0x821C;
     internal const uint GL_NUM_EXTENSIONS = 0x821D;
+    internal const uint GL_MAX_TEXTURE_SIZE = 0x0D33;
     internal const uint GL_MAX_SAMPLES = 0x8D57;
     internal const uint GL_MAX_COLOR_TEXTURE_SAMPLES = 0x910E;
     internal const uint GL_MAX_DEPTH_TEXTURE_SAMPLES = 0x910F;
