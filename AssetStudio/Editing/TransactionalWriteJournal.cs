@@ -766,7 +766,8 @@ public static class TransactionalWriteJournal
             AutoLoadExternalDependencies = false,
             LazyLoading = false,
             ReportInputFailures = false,
-            DecompressionCache = null
+            DecompressionCache = null,
+            InstanceLogger = new DummyLogger()
         };
 
         try
@@ -893,7 +894,8 @@ public static class TransactionalWriteJournal
                 AutoLoadExternalDependencies = false,
                 LazyLoading = false,
                 ReportInputFailures = false,
-                DecompressionCache = null
+                DecompressionCache = null,
+                InstanceLogger = new DummyLogger()
             };
             try
             {

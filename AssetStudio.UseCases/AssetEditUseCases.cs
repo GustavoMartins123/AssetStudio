@@ -661,7 +661,8 @@ public static class AssetEditUseCases
                     AutoLoadExternalDependencies = false,
                     AutoLoadCatalogDependencies = false,
                     ReportInputFailures = false,
-                    LazyLoading = true
+                    LazyLoading = true,
+                    InstanceLogger = new DummyLogger()
                 };
                 am.LoadFiles(split?.LogicalPath ?? fullPath);
                 if (am.assetsFileList.Count == 0)

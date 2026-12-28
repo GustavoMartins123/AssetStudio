@@ -1251,7 +1251,7 @@ public static class Texture2DEditor
 
     private static void VerifyTextureOnDisk(string path, long pathId, Texture2DReplacementSpec expected)
     {
-        using var am = new AssetsManager();
+        using var am = new AssetsManager { InstanceLogger = new DummyLogger() };
         am.LoadFiles(path);
 
         SerializedFile? ownerFile = null;

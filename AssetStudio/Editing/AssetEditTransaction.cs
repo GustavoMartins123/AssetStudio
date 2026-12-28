@@ -2572,7 +2572,8 @@ public static class AssetEditTransaction
             AutoLoadExternalDependencies = false,
             LazyLoading = false,
             ReportInputFailures = false,
-            DecompressionCache = null
+            DecompressionCache = null,
+            InstanceLogger = new DummyLogger()
         };
 
         try

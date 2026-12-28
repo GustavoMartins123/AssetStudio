@@ -30,7 +30,7 @@ public static partial class MeshEditor
     private static void VerifyMeshOnDisk(string path, string? entry, long pathId, MeshReplacementSpec expected,
         VertexWriteProof? proof)
     {
-        using var manager = new AssetsManager();
+        using var manager = new AssetsManager { InstanceLogger = new DummyLogger() };
         manager.LoadFiles(path);
         var file = ResolveVerificationFile(manager, path, entry);
         var mesh = file.Objects.OfType<Mesh>().SingleOrDefault(m => m.m_PathID == pathId)

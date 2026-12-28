@@ -1938,7 +1938,8 @@ public static class EditRoundTripVerifier
         AutoLoadExternalDependencies = false,
         AutoLoadCatalogDependencies = false,
         ReportInputFailures = true,
-        LazyLoading = false
+        LazyLoading = false,
+        InstanceLogger = new DummyLogger()
     };
 
     private static void VerifyContainerStructureAndEntries(

@@ -940,7 +940,7 @@ public static class ModPatchConflictAnalyzer
         {
             try
             {
-                using var assetsManager = new AssetsManager();
+                using var assetsManager = new AssetsManager { InstanceLogger = new DummyLogger() };
                 assetsManager.LoadFiles(probeFile);
                 foreach (var sf in assetsManager.assetsFileList)
                 {

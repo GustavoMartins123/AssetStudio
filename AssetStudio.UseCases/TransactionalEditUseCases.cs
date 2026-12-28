@@ -1385,7 +1385,8 @@ public static class TransactionalEditUseCases
         AutoLoadExternalDependencies = false,
         AutoLoadCatalogDependencies = false,
         ReportInputFailures = reportInputFailures,
-        LazyLoading = lazyLoading
+        LazyLoading = lazyLoading,
+        InstanceLogger = new DummyLogger()
     };
 
     private static SerializedFile ResolveSerializedFile(

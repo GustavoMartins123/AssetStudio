@@ -54,7 +54,8 @@ public static class TypeTreeSchemaUseCases
             AutoLoadExternalDependencies = false,
             AutoLoadCatalogDependencies = false,
             ReportInputFailures = false,
-            LazyLoading = true
+            LazyLoading = true,
+            InstanceLogger = new DummyLogger()
         };
         probeManager.LoadExternalTypeTreeSchema(Path.GetFullPath(schemaPath));
         probeManager.LoadFiles(filePath);

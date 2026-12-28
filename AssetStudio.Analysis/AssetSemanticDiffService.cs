@@ -3832,8 +3832,8 @@ namespace AssetStudio.Analysis
                         continue;
                     }
 
-                    using var baseMgr = new AssetsManager { LazyLoading = true, AutoLoadCatalogDependencies = false, AutoLoadExternalDependencies = false };
-                    using var targetMgr = new AssetsManager { LazyLoading = true, AutoLoadCatalogDependencies = false, AutoLoadExternalDependencies = false };
+                    using var baseMgr = new AssetsManager { LazyLoading = true, AutoLoadCatalogDependencies = false, AutoLoadExternalDependencies = false, InstanceLogger = new DummyLogger() };
+                    using var targetMgr = new AssetsManager { LazyLoading = true, AutoLoadCatalogDependencies = false, AutoLoadExternalDependencies = false, InstanceLogger = new DummyLogger() };
                     baseMgr.LoadFiles(new[] { baseFull }, ct);
                     targetMgr.LoadFiles(new[] { targetFull }, ct);
 
@@ -4039,7 +4039,8 @@ namespace AssetStudio.Analysis
                         {
                             LazyLoading = false,
                             AutoLoadCatalogDependencies = false,
-                            AutoLoadExternalDependencies = false
+                            AutoLoadExternalDependencies = false,
+                            InstanceLogger = new DummyLogger()
                         };
                         fileMgr.LoadFiles(new[] { filePath }, ct);
                         if (fileMgr.assetsFileList.Count == 0)

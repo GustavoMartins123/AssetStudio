@@ -1446,7 +1446,8 @@ public static class ModPatchManager
                 AutoLoadExternalDependencies = false,
                 LazyLoading = false,
                 ReportInputFailures = false,
-                DecompressionCache = null
+                DecompressionCache = null,
+                InstanceLogger = new DummyLogger()
             };
             manager.LoadFiles(targetFilePath);
             if (manager.assetsFileList.Count == 0)

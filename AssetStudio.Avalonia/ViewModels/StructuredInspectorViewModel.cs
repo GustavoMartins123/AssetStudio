@@ -1724,6 +1724,7 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
             AutoLoadExternalDependencies = false,
             AutoLoadCatalogDependencies = false,
             ReportInputFailures = true,
+            InstanceLogger = new DummyLogger(),
             LazyLoading = false
         };
         isolated.LoadFiles(containerPath);

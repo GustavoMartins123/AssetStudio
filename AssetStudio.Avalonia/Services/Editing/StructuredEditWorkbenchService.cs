@@ -2000,6 +2000,7 @@ public sealed class StructuredEditWorkbenchService
         AutoLoadExternalDependencies = false,
         AutoLoadCatalogDependencies = false,
         ReportInputFailures = true,
+        InstanceLogger = new DummyLogger(),
         LazyLoading = false
     };
 

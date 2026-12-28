@@ -407,7 +407,8 @@ namespace AssetStudio.Analysis
             LazyLoading = lazyLoading,
             ReportInputFailures = true,
             AutoLoadCatalogDependencies = false,
-            AutoLoadExternalDependencies = false
+            AutoLoadExternalDependencies = false,
+            InstanceLogger = new DummyLogger()
         };
 
         private static void LoadSnapshotFile(AssetsManager manager, string filePath, CancellationToken cancellationToken)

@@ -746,6 +746,7 @@ public static class StructuredLiveVisualVerificationService
         AutoLoadExternalDependencies = false,
         AutoLoadCatalogDependencies = false,
         ReportInputFailures = true,
+        InstanceLogger = new DummyLogger(),
         LazyLoading = false
     };
 

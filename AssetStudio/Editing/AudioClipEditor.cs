@@ -2641,7 +2641,7 @@ public static class AudioClipEditor
         bool expectStreamed,
         LegacyAudioExpectedMetadata? legacyExpected)
     {
-        using var am = new AssetsManager();
+        using var am = new AssetsManager { InstanceLogger = new DummyLogger() };
         am.LoadFiles(path);
 
         SerializedFile? ownerFile = null;

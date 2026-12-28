@@ -2372,7 +2372,7 @@ public static class AnimationClipEditor
         AnimationClipReplacementSpec expected,
         ResolvedClipSettings settings)
     {
-        using var am = new AssetsManager();
+        using var am = new AssetsManager { InstanceLogger = new DummyLogger() };
         am.LoadFiles(path);
 
         SerializedFile? ownerFile = null;

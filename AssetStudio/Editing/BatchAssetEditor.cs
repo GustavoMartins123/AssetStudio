@@ -1319,7 +1319,7 @@ public static class BatchAssetEditor
         bool isBundle,
         IEnumerable<VerificationTarget> targets)
     {
-        using var am = new AssetsManager();
+        using var am = new AssetsManager { InstanceLogger = new DummyLogger() };
         am.LoadFiles(outputPath);
 
         if (am.assetsFileList.Count == 0)

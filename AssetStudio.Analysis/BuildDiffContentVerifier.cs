@@ -569,7 +569,8 @@ namespace AssetStudio.Analysis
                     {
                         LazyLoading = true,
                         AutoLoadCatalogDependencies = false,
-                        AutoLoadExternalDependencies = false
+                        AutoLoadExternalDependencies = false,
+                        InstanceLogger = new DummyLogger()
                     };
                     manager.LoadFiles(containerPath);
 
