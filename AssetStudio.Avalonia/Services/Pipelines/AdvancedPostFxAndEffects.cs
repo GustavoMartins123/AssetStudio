@@ -1808,9 +1808,9 @@ internal static class AdvancedPostFxEvaluator
             LggGamma = Scene3DUrpLiftGammaGainState.NeutralTrackball,
             LggGain = Scene3DUrpLiftGammaGainState.NeutralTrackball,
 
-            SmhShadows = Vec4.One,
-            SmhMidtones = Vec4.One,
-            SmhHighlights = Vec4.One,
+            SmhShadows = Scene3DUrpLiftGammaGainState.NeutralTrackball,
+            SmhMidtones = Scene3DUrpLiftGammaGainState.NeutralTrackball,
+            SmhHighlights = Scene3DUrpLiftGammaGainState.NeutralTrackball,
             SmhShadowsStart = 0f,
             SmhShadowsEnd = 0.3f,
             SmhHighlightsStart = 0.55f,

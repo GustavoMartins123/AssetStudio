@@ -984,7 +984,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
                     Gain: new Vec4(1.15f, 1.0f, 0.9f, 0f)),
                 ShadowsMidtonesHighlights = new Scene3DUrpShadowsMidtonesHighlightsState(
                     Shadows: new Vec4(0.9f, 0.95f, 1.15f, 0f),
-                    Midtones: Vec4.One,
+                    Midtones: new Vec4(1f, 1f, 1f, 0f),
                     Highlights: new Vec4(1.15f, 1.05f, 0.85f, 0f),
                     ShadowsStart: 0f, ShadowsEnd: 0.3f, HighlightsStart: 0.55f, HighlightsEnd: 1f)
             }),

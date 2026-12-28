@@ -186,9 +186,9 @@ internal readonly record struct EvaluatedSrpExtendedColorGrading(
 {
     internal bool IsActive =>
         SplitToning.IsActive
-        || (ShadowsMidtonesHighlights.Shadows - NumericsVector4.One).LengthSquared() > 1e-6f
-        || (ShadowsMidtonesHighlights.Midtones - NumericsVector4.One).LengthSquared() > 1e-6f
-        || (ShadowsMidtonesHighlights.Highlights - NumericsVector4.One).LengthSquared() > 1e-6f
+        || (ShadowsMidtonesHighlights.Shadows - Scene3DUrpLiftGammaGainState.NeutralTrackball).LengthSquared() > 1e-6f
+        || (ShadowsMidtonesHighlights.Midtones - Scene3DUrpLiftGammaGainState.NeutralTrackball).LengthSquared() > 1e-6f
+        || (ShadowsMidtonesHighlights.Highlights - Scene3DUrpLiftGammaGainState.NeutralTrackball).LengthSquared() > 1e-6f
         || (LiftGammaGain.Lift - Scene3DUrpLiftGammaGainState.NeutralTrackball).LengthSquared() > 1e-6f
         || (LiftGammaGain.Gamma - Scene3DUrpLiftGammaGainState.NeutralTrackball).LengthSquared() > 1e-6f
         || (LiftGammaGain.Gain - Scene3DUrpLiftGammaGainState.NeutralTrackball).LengthSquared() > 1e-6f;

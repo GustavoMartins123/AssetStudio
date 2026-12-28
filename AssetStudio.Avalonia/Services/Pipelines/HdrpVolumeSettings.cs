@@ -1896,9 +1896,9 @@ internal static class HdrpVolumeSettings
             LggGamma = Scene3DUrpLiftGammaGainState.NeutralTrackball,
             LggGain = Scene3DUrpLiftGammaGainState.NeutralTrackball,
 
-            SmhShadows = System.Numerics.Vector4.One,
-            SmhMidtones = System.Numerics.Vector4.One,
-            SmhHighlights = System.Numerics.Vector4.One,
+            SmhShadows = Scene3DUrpLiftGammaGainState.NeutralTrackball,
+            SmhMidtones = Scene3DUrpLiftGammaGainState.NeutralTrackball,
+            SmhHighlights = Scene3DUrpLiftGammaGainState.NeutralTrackball,
             SmhShadowsStart = 0f,
             SmhShadowsEnd = 0.3f,
             SmhHighlightsStart = 0.55f,

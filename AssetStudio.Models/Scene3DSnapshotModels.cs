@@ -1177,8 +1177,9 @@ public readonly record struct Scene3DUrpShadowsMidtonesHighlightsState(
     float HighlightsStart,
     float HighlightsEnd)
 {
+    public static readonly NumericsVector4 NeutralTrackball = new(1f, 1f, 1f, 0f);
     public static Scene3DUrpShadowsMidtonesHighlightsState Default =>
-        new(NumericsVector4.One, NumericsVector4.One, NumericsVector4.One, 0f, 0.3f, 0.55f, 1f);
+        new(NeutralTrackball, NeutralTrackball, NeutralTrackball, 0f, 0.3f, 0.55f, 1f);
 }
 
 public sealed record Scene3DUrpBloomOverride(

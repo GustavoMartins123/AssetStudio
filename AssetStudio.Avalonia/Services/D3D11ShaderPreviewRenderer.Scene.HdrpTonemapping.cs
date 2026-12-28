@@ -395,9 +395,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 CameraColor = camParams,
                 ColorFilterAndHue = new Vec4(
-                    float.IsFinite(filter.X) ? MathF.Max(0f, filter.X) : 1f,
-                    float.IsFinite(filter.Y) ? MathF.Max(0f, filter.Y) : 1f,
-                    float.IsFinite(filter.Z) ? MathF.Max(0f, filter.Z) : 1f,
+                    float.IsFinite(filter.X) ? SrgbToLinearChannel(filter.X) : 1f,
+                    float.IsFinite(filter.Y) ? SrgbToLinearChannel(filter.Y) : 1f,
+                    float.IsFinite(filter.Z) ? SrgbToLinearChannel(filter.Z) : 1f,
                     hue),
                 BloomTintAndIntensity = bloomTintInt,
                 BloomThreshold = bloomThreshold,
@@ -794,37 +794,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return new Vec3(0.949237f / L, 1.03542f / M, 1.08728f / S);
         }
 
-        private static void PrepareUrpLiftGammaGain(
+        internal static void PrepareUrpLiftGammaGain(
             Scene3DUrpLiftGammaGainState lgg,
             out Vec3 lift,
             out Vec3 invGamma,
             out Vec3 gain)
         {
             static float Luma(Vec3 c) => c.X * 0.2126729f + c.Y * 0.7151522f + c.Z * 0.0721750f;
-            static Vec3 SafeRgb(Vec4 v) => new(
-                float.IsFinite(v.X) ? MathF.Max(0f, v.X) : 1f,
-                float.IsFinite(v.Y) ? MathF.Max(0f, v.Y) : 1f,
-                float.IsFinite(v.Z) ? MathF.Max(0f, v.Z) : 1f);
+            static Vec3 SafeRgbLinear(Vec4 v) => new(
+                float.IsFinite(v.X) ? SrgbToLinearChannel(v.X) : 1f,
+                float.IsFinite(v.Y) ? SrgbToLinearChannel(v.Y) : 1f,
+                float.IsFinite(v.Z) ? SrgbToLinearChannel(v.Z) : 1f);
             static float SafeW(Vec4 v) => float.IsFinite(v.W) ? Math.Clamp(v.W, -1f, 1f) : 0f;
 
-            var liftRgb = SafeRgb(lgg.Lift);
+            var liftRgb = SafeRgbLinear(lgg.Lift) * 0.15f;
             float liftLum = Luma(liftRgb);
-            lift = ((liftRgb - new Vec3(liftLum)) + new Vec3(SafeW(lgg.Lift))) * 0.15f;
+            lift = (liftRgb - new Vec3(liftLum)) + new Vec3(SafeW(lgg.Lift));
 
-            var gammaRgb = SafeRgb(lgg.Gamma);
+            var gammaRgb = SafeRgbLinear(lgg.Gamma) * 0.8f;
             float gammaLum = Luma(gammaRgb);
             var gamma = (gammaRgb - new Vec3(gammaLum)) + new Vec3(SafeW(lgg.Gamma) + 1f);
             invGamma = new Vec3(
-                1f / MathF.Max(gamma.X, 0.01f),
-                1f / MathF.Max(gamma.Y, 0.01f),
-                1f / MathF.Max(gamma.Z, 0.01f));
+                1f / MathF.Max(gamma.X, 1e-3f),
+                1f / MathF.Max(gamma.Y, 1e-3f),
+                1f / MathF.Max(gamma.Z, 1e-3f));
 
-            var gainRgb = SafeRgb(lgg.Gain);
+            var gainRgb = SafeRgbLinear(lgg.Gain) * 0.8f;
             float gainLum = Luma(gainRgb);
             gain = Vec3.Max((gainRgb - new Vec3(gainLum)) + new Vec3(SafeW(lgg.Gain) + 1f), Vec3.Zero);
         }
 
-        private static void PrepareUrpShadowsMidtonesHighlights(
+        internal static void PrepareUrpShadowsMidtonesHighlights(
             Scene3DUrpShadowsMidtonesHighlightsState smh,
             out Vec3 shadows,
             out Vec3 midtones,
@@ -833,17 +833,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             static Vec3 PrepareChannel(Vec4 v)
             {
-                if (v == Vec4.One)
-                {
-                    return Vec3.One;
-                }
                 var rgb = new Vec3(
-                    float.IsFinite(v.X) ? MathF.Max(0f, v.X) : 1f,
-                    float.IsFinite(v.Y) ? MathF.Max(0f, v.Y) : 1f,
-                    float.IsFinite(v.Z) ? MathF.Max(0f, v.Z) : 1f);
+                    float.IsFinite(v.X) ? SrgbToLinearChannel(v.X) : 1f,
+                    float.IsFinite(v.Y) ? SrgbToLinearChannel(v.Y) : 1f,
+                    float.IsFinite(v.Z) ? SrgbToLinearChannel(v.Z) : 1f);
                 float w = float.IsFinite(v.W) ? Math.Clamp(v.W, -1f, 1f) : 0f;
-                float wScale = w < 0f ? w * 0.89f : w * 0.5f;
-                return Vec3.Max(rgb + new Vec3(wScale), Vec3.Zero);
+                float weight = w * (w < 0f ? 1f : 4f);
+                return Vec3.Max(rgb + new Vec3(weight), Vec3.Zero);
             }
 
             shadows = PrepareChannel(smh.Shadows);

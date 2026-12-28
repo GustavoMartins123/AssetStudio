@@ -77,31 +77,89 @@ float Luminance(float3 c)
 
 float3 LinearToLogC(float3 x)
 {
-    x = max(x, 0.0);
-    const float cut = 0.011361;
     const float a = 5.555556;
     const float b = 0.047996;
     const float c = 0.244161;
     const float d = 0.386036;
-    const float e = 5.301883;
-    const float f = 0.092819;
-    float3 lo = e * x + f;
-    float3 hi = c * log10(max(a * x + b, 1e-6)) + d;
-    return (x > cut) ? hi : lo;
+    return c * log10(max(a * x + b, 1e-6)) + d;
 }
 
 float3 LogCToLinear(float3 x)
 {
-    const float cut = 0.153054;
     const float a = 5.555556;
     const float b = 0.047996;
     const float c = 0.244161;
     const float d = 0.386036;
-    const float e = 5.301883;
-    const float f = 0.092819;
-    float3 lo = (x - f) / e;
-    float3 hi = (pow(10.0, (x - d) / c) - b) / a;
-    return max((x > cut) ? hi : lo, 0.0);
+    return (pow(10.0, (x - d) / c) - b) / a;
+}
+
+float3 Rec709ToAp0(float3 x)
+{
+    return float3(dot(x, float3(0.4397010, 0.3829780, 0.1773350)),
+                  dot(x, float3(0.0897923, 0.8134230, 0.0967616)),
+                  dot(x, float3(0.0175440, 0.1115440, 0.8707040)));
+}
+
+float3 Ap0ToAp1(float3 x)
+{
+    return float3(dot(x, float3(1.4514393161, -0.2365107469, -0.2149285693)),
+                  dot(x, float3(-0.0765537734, 1.1762296998, -0.0996759264)),
+                  dot(x, float3(0.0083161484, -0.0060324498, 0.9977163014)));
+}
+
+float3 Ap1ToAp0(float3 x)
+{
+    return float3(dot(x, float3(0.6954522414, 0.1406786965, 0.1638690622)),
+                  dot(x, float3(0.0447945634, 0.8596711185, 0.0955343182)),
+                  dot(x, float3(-0.0055258826, 0.0040252103, 1.0015006723)));
+}
+
+float3 Ap1ToRec709(float3 x)
+{
+    return float3(dot(x, float3(1.70505, -0.62179, -0.08326)),
+                  dot(x, float3(-0.13026, 1.14080, -0.01055)),
+                  dot(x, float3(-0.02400, -0.12897, 1.15297)));
+}
+
+float Ap1Luminance(float3 color)
+{
+    return dot(color, float3(0.272229, 0.674082, 0.0536895));
+}
+
+float GetGradingLuminance(float3 color, bool inAcesCg)
+{
+    return inAcesCg ? Ap1Luminance(color) : Luminance(color);
+}
+
+float3 AcesToAcesCc(float3 x)
+{
+    x = clamp(x, 0.0, 65504.0);
+    float3 lo = (log2(0.000015258789 + x * 0.5) + 9.72) / 17.52;
+    float3 hi = (log2(max(x, 0.000030517578)) + 9.72) / 17.52;
+    return (x < 0.000030517578) ? lo : hi;
+}
+
+float3 AcesCcToAces(float3 x)
+{
+    float3 clamped = min(x, 1.4679964);
+    float3 raw = exp2(clamped * 17.52 - 9.72);
+    float3 lo = (raw - 0.000015258789) * 2.0;
+    return (x < -0.3013698630) ? lo : raw;
+}
+
+float Max3Channel(float3 c)
+{
+    return max(c.r, max(c.g, c.b));
+}
+
+float3 FastTonemapColor(float3 c)
+{
+    return c * rcp(Max3Channel(c) + 1.0);
+}
+
+float3 FastTonemapColorInvert(float3 c)
+{
+    return c * rcp(max(1.0 - Max3Channel(c), 1e-5));
 }
 
 float3 RgbToHsv(float3 c)
@@ -135,32 +193,6 @@ float3 ApplyWhiteBalance(float3 c)
     return outRgb;
 }
 
-float3 ApplyColorAdjustments(float3 c, bool hdrMode)
-{
-    c *= ColorFilterAndHue.rgb;
-    if (hdrMode)
-    {
-        float3 logC = LinearToLogC(max(c, 0.0));
-        logC = (logC - 0.391007) * CameraColor.y + 0.391007;
-        c = LogCToLinear(logC);
-    }
-    else
-    {
-        c = (c - 0.5) * CameraColor.y + 0.5;
-    }
-
-    if (abs(ColorFilterAndHue.w) > 1e-5)
-    {
-        float3 hsv = RgbToHsv(max(c, 0.0));
-        hsv.x = frac(hsv.x + ColorFilterAndHue.w + 1.0);
-        c = HsvToRgb(hsv);
-    }
-
-    float luma = Luminance(c);
-    c = (c - luma) * CameraColor.z + luma;
-    return max(c, 0.0);
-}
-
 float3 ApplyChannelMixer(float3 c)
 {
     return max(float3(
@@ -177,29 +209,29 @@ float3 SoftLightChannel(float3 a, float3 b)
     return lerp(lo, hi, s);
 }
 
-float3 ApplySplitToning(float3 c)
+float3 ApplySplitToning(float3 c, bool inAcesCg)
 {
     float balance = SplitToningShadows.w;
-    float lum = saturate(Luminance(c) + balance);
-    float3 shadows = max(SplitToningShadows.rgb, 0.0);
-    float3 highlights = max(SplitToningHighlights.rgb, 0.0);
-    float3 t = lerp(shadows, highlights, lum);
-    float3 baseLdr = saturate(c);
-    float3 excessHdr = max(c - 1.0, 0.0);
-    float3 excessTint = max(t - 1.0, 0.0) * max(c, 0.0);
-    return max(SoftLightChannel(baseLdr, saturate(t)) + excessTint + excessHdr, 0.0);
+    float3 colorGamma = pow(max(c, 0.0), 1.0 / 2.2);
+    float stLuma = saturate(GetGradingLuminance(saturate(colorGamma), inAcesCg) + balance);
+    float3 splitShadows = lerp(0.5, saturate(SplitToningShadows.rgb), 1.0 - stLuma);
+    float3 splitHighlights = lerp(0.5, saturate(SplitToningHighlights.rgb), stLuma);
+    colorGamma = SoftLightChannel(colorGamma, splitShadows);
+    colorGamma = SoftLightChannel(colorGamma, splitHighlights);
+    return max(pow(max(colorGamma, 0.0), 2.2), 0.0);
 }
 
 float3 ApplyLiftGammaGain(float3 c)
 {
     c = c * LggGain.rgb + LggLift.rgb;
-    float3 sgn = sign(c);
-    return max(sgn * pow(max(abs(c), 1e-6), LggGamma.rgb), 0.0);
+    float3 ac = abs(c);
+    float3 powered = (ac > 0.0) ? (sign(c) * pow(max(ac, 1e-12), LggGamma.rgb)) : 0.0;
+    return max(powered, 0.0);
 }
 
-float3 ApplyShadowsMidtonesHighlights(float3 c)
+float3 ApplyShadowsMidtonesHighlights(float3 c, bool inAcesCg)
 {
-    float luma = Luminance(c);
+    float luma = GetGradingLuminance(c, inAcesCg);
     float shadowsWeight = 1.0 - smoothstep(SmhRanges.x, SmhRanges.y, luma);
     float highlightsWeight = smoothstep(SmhRanges.z, SmhRanges.w, luma);
     float midtonesWeight = max(1.0 - shadowsWeight - highlightsWeight, 0.0);
@@ -208,18 +240,9 @@ float3 ApplyShadowsMidtonesHighlights(float3 c)
         + c * SmhHighlights.rgb * highlightsWeight, 0.0);
 }
 
-float3 ApplyColorCurves(float3 c, bool hdrMode)
+float3 ApplyYrgbColorCurves(float3 c, bool hdrMode, float cScale, float cOffset)
 {
-    uint cw = 1u;
-    uint ch = 1u;
-    ColorCurvesTex.GetDimensions(cw, ch);
-    float wf = max((float)cw, 1.0);
-    float cScale = (wf - 1.0) / wf;
-    float cOffset = 0.5 / wf;
-
-    float3 workFull = hdrMode ? LinearToLogC(max(c, 0.0)) : max(c, 0.0);
-    float3 excess = max(workFull - 1.0, 0.0);
-    float3 work = saturate(workFull);
+    float3 work = hdrMode ? saturate(FastTonemapColor(max(c, 0.0))) : saturate(c);
 
     float3 masterOut;
     masterOut.r = ColorCurvesTex.SampleLevel(LinearClamp, float2(work.r * cScale + cOffset, 0.25), 0).a;
@@ -232,19 +255,7 @@ float3 ApplyColorCurves(float3 c, bool hdrMode)
     graded.g = ColorCurvesTex.SampleLevel(LinearClamp, float2(mSat.g * cScale + cOffset, 0.25), 0).g;
     graded.b = ColorCurvesTex.SampleLevel(LinearClamp, float2(mSat.b * cScale + cOffset, 0.25), 0).b;
 
-    float3 hsv = RgbToHsv(max(graded, 0.0));
-    float hueU = frac(hsv.x) * cScale + cOffset;
-    float satU = saturate(hsv.y) * cScale + cOffset;
-    float lumU = saturate(Luminance(graded)) * cScale + cOffset;
-
-    float2 hueSatSample = ColorCurvesTex.SampleLevel(LinearClamp, float2(hueU, 0.75), 0).rg;
-    float satSample = ColorCurvesTex.SampleLevel(LinearClamp, float2(satU, 0.75), 0).b;
-    float lumSample = ColorCurvesTex.SampleLevel(LinearClamp, float2(lumU, 0.75), 0).a;
-
-    hsv.x = frac(hsv.x + (hueSatSample.r - 0.5) + 1.0);
-    hsv.y = saturate(hsv.y * (hueSatSample.g * 2.0) * (satSample * 2.0) * (lumSample * 2.0));
-    float3 outWork = HsvToRgb(hsv) + excess;
-    return hdrMode ? LogCToLinear(outWork) : outWork;
+    return hdrMode ? max(FastTonemapColorInvert(graded), 0.0) : max(graded, 0.0);
 }
 
 float3 SampleColorLookupStrip2D(float3 uvw, float4 dims)
@@ -288,7 +299,8 @@ float3 ApplyColorLookupLut(float3 c, bool logHdr, float contribution)
     if (lutKind >= 0.5 && contribution > 0.0)
     {
         float size = max(LutDims.x, 2.0);
-        float3 uvw = logHdr ? saturate(LinearToLogC(max(c, 0.0))) : saturate(LinearToSrgb(max(c, 0.0)));
+        float3 srgbBase = LinearToSrgb(saturate(c));
+        float3 uvw = logHdr ? saturate(LinearToLogC(max(c, 0.0))) : saturate(srgbBase);
         float3 mapped;
         if (lutKind > 1.5)
         {
@@ -300,8 +312,10 @@ float3 ApplyColorLookupLut(float3 c, bool logHdr, float contribution)
         {
             mapped = SampleColorLookupStrip2D(uvw, LutDims);
         }
-        float3 outLinear = logHdr ? mapped : SrgbToLinear(mapped);
-        result = lerp(c, max(outLinear, 0.0), saturate(contribution));
+        if (logHdr)
+            result = lerp(c, max(mapped, 0.0), saturate(contribution));
+        else
+            result = max(SrgbToLinear(lerp(srgbBase, max(mapped, 0.0), saturate(contribution))), 0.0);
     }
     return result;
 }
@@ -350,29 +364,9 @@ float3 TonemapNeutral(float3 x)
     return saturate(x);
 }
 
-float3 Rec709ToAp0(float3 x)
+float3 TonemapAcesFromAp0(float3 ap0)
 {
-    return float3(dot(x, float3(0.439701, 0.382978, 0.177335)),
-                  dot(x, float3(0.0897923, 0.813423, 0.0967616)),
-                  dot(x, float3(0.017544, 0.111544, 0.870704)));
-}
-
-float3 Ap0ToAp1(float3 x)
-{
-    return float3(dot(x, float3(1.4514393, -0.2365107, -0.2149286)),
-                  dot(x, float3(-0.0765538, 1.1762297, -0.0996759)),
-                  dot(x, float3(0.0083161, -0.0060324, 0.9977163)));
-}
-
-float Ap1Luminance(float3 color)
-{
-    return dot(color, float3(0.272229, 0.674082, 0.0536895));
-}
-
-float3 TonemapAces(float3 color)
-{
-    color = max(color, 0.0);
-    float3 ap0 = Rec709ToAp0(color);
+    ap0 = max(ap0, 0.0);
     float low = min(ap0.r, min(ap0.g, ap0.b));
     float high = max(ap0.r, max(ap0.g, ap0.b));
     float sat = (max(high, 0.0001) - max(low, 0.0001)) / max(high, 0.01);
@@ -399,6 +393,11 @@ float3 TonemapAces(float3 color)
         dot(ap1, float3(-0.130257, 1.140803, -0.010548)),
         dot(ap1, float3(-0.024003, -0.128969, 1.152972)));
     return saturate(outRgb);
+}
+
+float3 TonemapAces(float3 color)
+{
+    return TonemapAcesFromAp0(Rec709ToAp0(max(color, 0.0)));
 }
 
 float3 TonemapCustom(float3 x)
@@ -444,7 +443,7 @@ float3 TonemapCustom(float3 x)
     return saturate(pow(max(curved, 0.0), rcp(gamma)));
 }
 
-float3 ApplyTonemap(float3 c, int baseMode)
+float3 ApplyTonemap(float3 c, int baseMode, bool inAcesCg)
 {
     float3 result = max(c, 0.0);
     if (IsolationFlags2.y > 0.5)
@@ -452,7 +451,7 @@ float3 ApplyTonemap(float3 c, int baseMode)
         if (baseMode == 1)
             result = TonemapNeutral(result);
         else if (baseMode == 2)
-            result = TonemapAces(result);
+            result = TonemapAcesFromAp0(inAcesCg ? Ap1ToAp0(c) : Rec709ToAp0(result));
         else if (baseMode == 3)
             result = TonemapCustom(result);
         else if (baseMode == 4)
@@ -541,49 +540,167 @@ float4 PostFxColorGradingTonemapPs(float4 position : SV_Position, float2 uv : TE
 
     if (captureHdr && !hdrGrading)
         return float4(c, outAlpha);
+    bool doneEarly = false;
+    [branch]
     if (modeInt != 0)
     {
         bool lutEnabled = IsolationFlags2.x > 0.5 && CurvesAndLutParams.z > 0.5;
         bool lutLogHdr = CurvesAndLutParams.w > 0.5;
-        if (!hdrGrading)
+        bool hasColorAdj = IsolationFlags0.z > 0.5;
+        bool hasChannelMixer = IsolationFlags0.w > 0.5 && ChannelMixerR.w > 0.5;
+        bool hasSplitToning = IsolationFlags1.x > 0.5 && SplitToningHighlights.w > 0.5;
+        bool hasLgg = IsolationFlags1.y > 0.5 && LggLift.w > 0.5;
+        bool hasSmh = IsolationFlags1.z > 0.5 && SmhShadows.w > 0.5;
+        bool hasCurves = IsolationFlags1.w > 0.5 && CurvesAndLutParams.x > 0.5;
+        bool useAcesSpace = hdrGrading && baseMode == 2 && IsolationFlags2.y > 0.5;
+        bool inAcesCg = false;
+
+        int gradeStage = hdrGrading ? 0 : 2;
+        int toneStage = !hdrGrading ? 0 : (lutLogHdr ? 2 : 1);
+        int lutStage = !hdrGrading ? (lutLogHdr ? -1 : 1) : (lutLogHdr ? 1 : 2);
+        int captureStage = hdrGrading ? (lutLogHdr ? 2 : 1) : -1;
+
+        [loop]
+        for (int stage = 0; stage < 3; stage++)
         {
-            c = saturate(ApplyTonemap(c, baseMode));
-        }
-        if (IsolationFlags0.y > 0.5 && WhiteBalanceCoeffs.w > 0.5)
-            c = ApplyWhiteBalance(c);
-        if (IsolationFlags0.z > 0.5)
-            c = ApplyColorAdjustments(c, hdrGrading);
-        if (IsolationFlags0.w > 0.5 && ChannelMixerR.w > 0.5)
-            c = ApplyChannelMixer(c);
-        if (IsolationFlags1.x > 0.5 && SplitToningHighlights.w > 0.5)
-            c = ApplySplitToning(c);
-        if (IsolationFlags1.y > 0.5 && LggLift.w > 0.5)
-            c = ApplyLiftGammaGain(c);
-        if (IsolationFlags1.z > 0.5 && SmhShadows.w > 0.5)
-            c = ApplyShadowsMidtonesHighlights(c);
-        if (IsolationFlags1.w > 0.5 && CurvesAndLutParams.x > 0.5)
-            c = ApplyColorCurves(c, hdrGrading);
-        if (hdrGrading && !lutLogHdr)
-        {
-            if (captureHdr)
-                return float4(c, outAlpha);
-            c = ApplyTonemap(c, baseMode);
-        }
-        if (lutEnabled)
-        {
-            c = ApplyColorLookupLut(c, lutLogHdr, CurvesAndLutParams.y);
-        }
-        if (hdrGrading && lutLogHdr)
-        {
-            if (captureHdr)
-                return float4(c, outAlpha);
-            c = ApplyTonemap(c, baseMode);
+            if (doneEarly)
+                break;
+
+            [branch]
+            if (stage == gradeStage)
+            {
+                [branch]
+                if (IsolationFlags0.y > 0.5 && WhiteBalanceCoeffs.w > 0.5)
+                    c = ApplyWhiteBalance(c);
+
+                [branch]
+                if (useAcesSpace)
+                {
+                    [branch]
+                    if (hasColorAdj)
+                    {
+                        float3 acesCc = AcesToAcesCc(Rec709ToAp0(c));
+                        acesCc = (acesCc - 0.4135884) * CameraColor.y + 0.4135884;
+                        c = Ap0ToAp1(AcesCcToAces(acesCc));
+                        inAcesCg = true;
+                    }
+                    else if (hasChannelMixer || hasSplitToning || hasLgg || hasSmh || hasCurves)
+                    {
+                        c = Ap0ToAp1(Rec709ToAp0(c));
+                        inAcesCg = true;
+                    }
+                }
+                else if (hasColorAdj)
+                {
+                    float3 colorLog = LinearToLogC(c);
+                    colorLog = (colorLog - 0.4135884) * CameraColor.y + 0.4135884;
+                    c = LogCToLinear(colorLog);
+                }
+
+                [branch]
+                if (hasColorAdj)
+                    c *= ColorFilterAndHue.rgb;
+
+                c = max(c, 0.0);
+
+                [branch]
+                if (hasSplitToning)
+                    c = ApplySplitToning(c, inAcesCg);
+
+                [branch]
+                if (hasChannelMixer)
+                    c = ApplyChannelMixer(c);
+
+                [branch]
+                if (hasSmh)
+                    c = ApplyShadowsMidtonesHighlights(c, inAcesCg);
+
+                [branch]
+                if (hasLgg)
+                    c = ApplyLiftGammaGain(c);
+
+                float curveScale = 0.0;
+                float curveOffset = 0.0;
+                [branch]
+                if (hasCurves)
+                {
+                    uint cw = 1u;
+                    uint ch = 1u;
+                    ColorCurvesTex.GetDimensions(cw, ch);
+                    float wf = max((float)cw, 1.0);
+                    curveScale = (wf - 1.0) / wf;
+                    curveOffset = 0.5 / wf;
+                }
+
+                float satMult = 1.0;
+                [branch]
+                if ((hasColorAdj && abs(ColorFilterAndHue.w) > 1e-5) || hasCurves)
+                {
+                    float3 hsv = RgbToHsv(c);
+                    float hue = hsv.x + (hasColorAdj ? ColorFilterAndHue.w : 0.0);
+                    [branch]
+                    if (hasCurves)
+                    {
+                        float hueSatU = frac(hsv.x) * curveScale + curveOffset;
+                        float satU = saturate(hsv.y) * curveScale + curveOffset;
+                        float lumU = saturate(GetGradingLuminance(c, inAcesCg)) * curveScale + curveOffset;
+                        float2 hueSatSample = ColorCurvesTex.SampleLevel(LinearClamp, float2(hueSatU, 0.75), 0).rg;
+                        float satSample = ColorCurvesTex.SampleLevel(LinearClamp, float2(satU, 0.75), 0).b;
+                        float lumSample = ColorCurvesTex.SampleLevel(LinearClamp, float2(lumU, 0.75), 0).a;
+                        satMult = (hueSatSample.g * 2.0) * (satSample * 2.0) * (lumSample * 2.0);
+                        float hueVsHueU = frac(hue + 2.0) * curveScale + curveOffset;
+                        hue += ColorCurvesTex.SampleLevel(LinearClamp, float2(hueVsHueU, 0.75), 0).r - 0.5;
+                    }
+                    hsv.x = frac(hue + 2.0);
+                    c = HsvToRgb(hsv);
+                }
+
+                [branch]
+                if (hasColorAdj || hasCurves)
+                {
+                    float satFactor = (hasColorAdj ? CameraColor.z : 1.0) * satMult;
+                    float luma = GetGradingLuminance(c, inAcesCg);
+                    c = max(luma + (c - luma) * satFactor, 0.0);
+                }
+
+                [branch]
+                if (hasCurves)
+                    c = ApplyYrgbColorCurves(c, hdrGrading, curveScale, curveOffset);
+
+                c = max(c, 0.0);
+            }
+
+            if (stage == captureStage && captureHdr)
+            {
+                c = inAcesCg ? Ap1ToRec709(c) : c;
+                doneEarly = true;
+            }
+            else if (stage == toneStage)
+            {
+                c = ApplyTonemap(c, baseMode, inAcesCg);
+                if (!hdrGrading)
+                    c = saturate(c);
+            }
+
+            [branch]
+            if (!doneEarly && lutEnabled && stage == lutStage)
+            {
+                if (hdrGrading && lutLogHdr && inAcesCg)
+                {
+                    c = Ap1ToRec709(c);
+                    inAcesCg = false;
+                }
+                c = ApplyColorLookupLut(c, hdrGrading && lutLogHdr, CurvesAndLutParams.y);
+            }
         }
     }
     else
     {
         c = IsolationFlags2.y > 0.5 ? TonemapAces(c) : max(c, 0.0);
     }
+
+    if (doneEarly)
+        return float4(c, outAlpha);
 
     if (IsolationFlags2.z > 0.5)
     {

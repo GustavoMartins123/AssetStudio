@@ -1371,4 +1371,289 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
             _output.WriteLine($"HdrpExposure + LGG/SMH CPU/GPU parity verified on {backend.Kind}");
         }
     }
+
+    [Fact]
+    public void UrpColorGrading_LogCContrastStageOrderSplitToningAndColorUtils_MatchUnity2022()
+    {
+        static float SrgbToLinear(float c) => c <= 0.04045f ? c / 12.92f : MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
+        static float Luma709(Vec3 c) => c.X * 0.2126729f + c.Y * 0.7151522f + c.Z * 0.0721750f;
+        static float LumaAp1(Vec3 c) => c.X * 0.272229f + c.Y * 0.674082f + c.Z * 0.0536895f;
+        static float LogC(float x) => 0.244161f * MathF.Log10(MathF.Max(5.555556f * x + 0.047996f, 1e-6f)) + 0.386036f;
+        static float InvLogC(float x) => (MathF.Pow(10f, (x - 0.386036f) / 0.244161f) - 0.047996f) / 5.555556f;
+        static float NeutralCurve(float x)
+        {
+            const float a = 0.2f, b = 0.29f, c = 0.24f, d = 0.272f, e = 0.02f, f = 0.3f;
+            return ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f;
+        }
+        static Vec3 TonemapNeutral(Vec3 x)
+        {
+            float ws = 1f / NeutralCurve(5.3f);
+            return new Vec3(
+                Math.Clamp(NeutralCurve(MathF.Max(x.X, 0f) * ws) * ws, 0f, 1f),
+                Math.Clamp(NeutralCurve(MathF.Max(x.Y, 0f) * ws) * ws, 0f, 1f),
+                Math.Clamp(NeutralCurve(MathF.Max(x.Z, 0f) * ws) * ws, 0f, 1f));
+        }
+        static float SoftLight(float a, float b) =>
+            b >= 0.5f
+                ? 2f * a * (1f - b) + MathF.Sqrt(MathF.Max(a, 0f)) * (2f * b - 1f)
+                : 2f * a * b + a * a * (1f - 2f * b);
+        static Vec3 ApplySplitToningExpected(Vec3 linear, Vec3 shadows, Vec3 highlights, float balance, bool inAcesCg)
+        {
+            var g = new Vec3(MathF.Pow(MathF.Max(linear.X, 0f), 1f / 2.2f), MathF.Pow(MathF.Max(linear.Y, 0f), 1f / 2.2f), MathF.Pow(MathF.Max(linear.Z, 0f), 1f / 2.2f));
+            var gSat = Vec3.Clamp(g, Vec3.Zero, Vec3.One);
+            float luma = Math.Clamp((inAcesCg ? LumaAp1(gSat) : Luma709(gSat)) + balance, 0f, 1f);
+            var sh = Vec3.Lerp(new Vec3(0.5f), shadows, 1f - luma);
+            var hi = Vec3.Lerp(new Vec3(0.5f), highlights, luma);
+            g = new Vec3(SoftLight(g.X, sh.X), SoftLight(g.Y, sh.Y), SoftLight(g.Z, sh.Z));
+            g = new Vec3(SoftLight(g.X, hi.X), SoftLight(g.Y, hi.Y), SoftLight(g.Z, hi.Z));
+            return new Vec3(MathF.Pow(MathF.Max(g.X, 0f), 2.2f), MathF.Pow(MathF.Max(g.Y, 0f), 2.2f), MathF.Pow(MathF.Max(g.Z, 0f), 2.2f));
+        }
+        static Vec3 Rec709ToAp0(Vec3 x) => new(
+            Vec3.Dot(x, new Vec3(0.4397010f, 0.3829780f, 0.1773350f)),
+            Vec3.Dot(x, new Vec3(0.0897923f, 0.8134230f, 0.0967616f)),
+            Vec3.Dot(x, new Vec3(0.0175440f, 0.1115440f, 0.8707040f)));
+        static Vec3 Ap0ToAp1(Vec3 x) => new(
+            Vec3.Dot(x, new Vec3(1.4514393161f, -0.2365107469f, -0.2149285693f)),
+            Vec3.Dot(x, new Vec3(-0.0765537734f, 1.1762296998f, -0.0996759264f)),
+            Vec3.Dot(x, new Vec3(0.0083161484f, -0.0060324498f, 0.9977163014f)));
+        static Vec3 Ap1ToRec709(Vec3 x) => new(
+            Vec3.Dot(x, new Vec3(1.70505f, -0.62179f, -0.08326f)),
+            Vec3.Dot(x, new Vec3(-0.13026f, 1.14080f, -0.01055f)),
+            Vec3.Dot(x, new Vec3(-0.02400f, -0.12897f, 1.15297f)));
+        static float AcesToCc(float x)
+        {
+            x = Math.Clamp(x, 0f, 65504f);
+            return x < 0.000030517578f
+                ? (MathF.Log2(0.000015258789f + x * 0.5f) + 9.72f) / 17.52f
+                : (MathF.Log2(x) + 9.72f) / 17.52f;
+        }
+        static float CcToAces(float x) =>
+            x < -0.3013698630f
+                ? (MathF.Pow(2f, x * 17.52f - 9.72f) - 0.000015258789f) * 2f
+                : MathF.Pow(2f, MathF.Min(x, 1.4679954f) * 17.52f - 9.72f);
+
+        const float acesMidGray = 0.4135884f;
+
+        var lggInput = new Scene3DUrpLiftGammaGainState(
+            Lift: new Vec4(1.0f, 0.5f, 0.5f, 0.2f),
+            Gamma: new Vec4(1.0f, 1.0f, 1.0f, 0.312f),
+            Gain: new Vec4(0.8f, 1.0f, 1.2f, -0.1f));
+        D3D11ShaderPreviewRenderer.SceneRenderer.PrepareUrpLiftGammaGain(lggInput, out var lift, out var invGamma, out var gain);
+        var expLiftRgb = new Vec3(SrgbToLinear(1f), SrgbToLinear(0.5f), SrgbToLinear(0.5f)) * 0.15f;
+        var expLift = expLiftRgb - new Vec3(Luma709(expLiftRgb)) + new Vec3(0.2f);
+        var expGammaRgb = new Vec3(1f, 1f, 1f) * 0.8f;
+        var expGammaRaw = expGammaRgb - new Vec3(Luma709(expGammaRgb)) + new Vec3(1.312f);
+        var expInvGamma = new Vec3(1f / expGammaRaw.X, 1f / expGammaRaw.Y, 1f / expGammaRaw.Z);
+        var expGainRgb = new Vec3(SrgbToLinear(0.8f), SrgbToLinear(1f), SrgbToLinear(1.2f)) * 0.8f;
+        var expGain = Vec3.Max(expGainRgb - new Vec3(Luma709(expGainRgb)) + new Vec3(0.9f), Vec3.Zero);
+        Assert.True(Vec3.Distance(lift, expLift) < 1e-5f, $"Lift mismatch: actual={lift}, expected={expLift}");
+        Assert.True(Vec3.Distance(invGamma, expInvGamma) < 1e-5f, $"InvGamma mismatch: actual={invGamma}, expected={expInvGamma}");
+        Assert.True(Vec3.Distance(gain, expGain) < 1e-5f, $"Gain mismatch: actual={gain}, expected={expGain}");
+
+        var smhInput = new Scene3DUrpShadowsMidtonesHighlightsState(
+            Shadows: new Vec4(0.5f, 1.0f, 1.0f, 0.25f),
+            Midtones: new Vec4(0.8f, 0.8f, 0.8f, -0.25f),
+            Highlights: new Vec4(1.0f, 1.0f, 1.0f, 0.0f),
+            ShadowsStart: 0f, ShadowsEnd: 0.3f, HighlightsStart: 0.55f, HighlightsEnd: 1f);
+        D3D11ShaderPreviewRenderer.SceneRenderer.PrepareUrpShadowsMidtonesHighlights(smhInput, out var shOut, out var midOut, out var hiOut, out _);
+        var expSh = Vec3.Max(new Vec3(SrgbToLinear(0.5f), 1f, 1f) + new Vec3(1.0f), Vec3.Zero);
+        var expMid = Vec3.Max(new Vec3(SrgbToLinear(0.8f)) + new Vec3(-0.25f), Vec3.Zero);
+        Assert.True(Vec3.Distance(shOut, expSh) < 1e-5f, $"SMH Shadows mismatch: actual={shOut}, expected={expSh}");
+        Assert.True(Vec3.Distance(midOut, expMid) < 1e-5f, $"SMH Midtones mismatch: actual={midOut}, expected={expMid}");
+        Assert.True(Vec3.Distance(hiOut, Vec3.One) < 1e-5f, $"SMH Highlights mismatch: actual={hiOut}, expected=1");
+
+        var smhMaxW = new Scene3DUrpShadowsMidtonesHighlightsState(
+            Shadows: Vec4.One,
+            Midtones: Scene3DUrpShadowsMidtonesHighlightsState.Default.Midtones,
+            Highlights: new Vec4(1f, 1f, 1f, 0f),
+            ShadowsStart: 0f, ShadowsEnd: 0.3f, HighlightsStart: 0.55f, HighlightsEnd: 1f);
+        D3D11ShaderPreviewRenderer.SceneRenderer.PrepareUrpShadowsMidtonesHighlights(smhMaxW, out var shMax, out var midDefault, out var hiZeroW, out _);
+        Assert.True(Vec3.Distance(shMax, new Vec3(5f)) < 1e-5f, $"SMH (1,1,1,1) must map to (5,5,5), got {shMax}.");
+        Assert.True(Vec3.Distance(midDefault, Vec3.One) < 1e-5f, $"SMH Default midtones must map to (1,1,1), got {midDefault}.");
+        Assert.True(Vec3.Distance(hiZeroW, Vec3.One) < 1e-5f, $"SMH (1,1,1,0) must map to (1,1,1), got {hiZeroW}.");
+
+        byte[] gradingDxbc = ReadEmbeddedDxbc("PostFxColorGradingTonemap.dxbc");
+        Vec4[] samples =
+        [
+            new(0.05f, 0.05f, 0.05f, 1f),
+            new(0.08f, 0.08f, 0.08f, 1f),
+            new(0.12f, 0.12f, 0.12f, 1f),
+            new(0.08f, 0.04f, 0.02f, 1f),
+            new(3.5f, 2.0f, 0.8f, 1f)
+        ];
+
+        foreach (var backend in GetRequiredBackends())
+        {
+            using var device = CreateDevice(backend);
+            using (device.EnterContextScope())
+            {
+                var linearSamp = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+                var gradePipe = CreateFullscreenPipeline(device, gradingDxbc);
+                var gradeCbBuf = device.CreateBuffer<GradingCb>([default], PreviewBufferKind.Constant, mutable: true);
+                var rt = device.CreateTexture(new PreviewTextureDesc(samples.Length, 1, PreviewTextureFormat.Rgba16Float,
+                    PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+                var srcTex = CreateImmutable2DHalf(device, samples.Length, 1, (x, _) => samples[x]);
+                var blackTex = CreateImmutable2DHalf(device, 4, 4, (_, _) => Vec4.Zero);
+                var neutral1 = CreateImmutable2DHalf(device, 1, 1, (_, _) => Vec4.One);
+                var lut3D = CreateLut3D(device, 4, (r, g, b) => new Vec3(r, g, b));
+
+                Vec4[] RunPixels(GradingCb cb)
+                {
+                    device.UpdateBuffer<GradingCb>(gradeCbBuf, [cb]);
+                    device.SetRenderPass(new PreviewRenderPassDesc(rt, default, gradePipe, 0, 0, samples.Length, 1));
+                    device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                    device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, gradeCbBuf);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, srcTex);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, blackTex);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, neutral1);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, blackTex);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, blackTex);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 5, blackTex);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 6, lut3D);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 7, blackTex);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 8, lut3D);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 9, blackTex);
+                    device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, linearSamp);
+                    device.DrawVertices(3);
+                    device.ClearBindings();
+                    byte[] px = device.ReadPixels(rt, samples.Length, 1, PreviewTextureFormat.Rgba16Float);
+                    AssertAllFinite(px, $"UnityParity/{backend.Kind}");
+                    var outArr = new Vec4[samples.Length];
+                    for (int i = 0; i < samples.Length; i++) outArr[i] = ReadHalfPixel(px, samples.Length, i, 0);
+                    return outArr;
+                }
+
+                // LDR Neutral + Contrast +30 + Saturation +10 + LGG Gamma.w +0.312 matches Unity LogC grading.
+                var ldrCb = NeutralGradingCb(mode: 2f) with
+                {
+                    CameraColor = new Vec4(1f, 1.30f, 1.10f, 2f),
+                    LggLift = new Vec4(0f, 0f, 0f, 1f),
+                    LggGamma = new Vec4(1f / 1.312f, 1f / 1.312f, 1f / 1.312f, 0f),
+                    LggGain = new Vec4(1f, 1f, 1f, 0f),
+                    IsolationFlags0 = new Vec4(0f, 0f, 1f, 0f),
+                    IsolationFlags1 = new Vec4(0f, 1f, 0f, 0f),
+                    IsolationFlags2 = new Vec4(0f, 1f, 1f, 0f)
+                };
+                var ldrOut = RunPixels(ldrCb);
+                for (int i = 0; i < 4; i++)
+                {
+                    var s = new Vec3(samples[i].X, samples[i].Y, samples[i].Z);
+                    var c = TonemapNeutral(s);
+                    c = new Vec3(
+                        MathF.Max(InvLogC((LogC(c.X) - acesMidGray) * 1.30f + acesMidGray), 0f),
+                        MathF.Max(InvLogC((LogC(c.Y) - acesMidGray) * 1.30f + acesMidGray), 0f),
+                        MathF.Max(InvLogC((LogC(c.Z) - acesMidGray) * 1.30f + acesMidGray), 0f));
+                    c = new Vec3(MathF.Pow(c.X, 1f / 1.312f), MathF.Pow(c.Y, 1f / 1.312f), MathF.Pow(c.Z, 1f / 1.312f));
+                    float lum = Luma709(c);
+                    var exp = Vec3.Max(new Vec3(lum) + (c - new Vec3(lum)) * 1.10f, Vec3.Zero);
+                    var act = new Vec3(ldrOut[i].X, ldrOut[i].Y, ldrOut[i].Z);
+                    Assert.True(act.X > 0.05f, $"{backend.Kind}: LDR dark pixel {i} ({s}) was crushed to {act}.");
+                    Assert.True(Vec3.Distance(act, exp) < 2e-3f, $"{backend.Kind}: LDR pixel {i} mismatch actual={act}, expected={exp}.");
+                }
+
+                // SplitToning neutral gray (0.5) is identity on dark and HDR values; colored matches gamma-2.2 double-SoftLight.
+                var splitNeutralOut = RunPixels(NeutralGradingCb(mode: 4f) with
+                {
+                    SplitToningShadows = new Vec4(0.5f, 0.5f, 0.5f, 0f),
+                    SplitToningHighlights = new Vec4(0.5f, 0.5f, 0.5f, 1f),
+                    IsolationFlags1 = new Vec4(1f, 0f, 0f, 0f)
+                });
+                for (int i = 0; i < samples.Length; i++)
+                {
+                    var act = new Vec3(splitNeutralOut[i].X, splitNeutralOut[i].Y, splitNeutralOut[i].Z);
+                    var exp = new Vec3(samples[i].X, samples[i].Y, samples[i].Z);
+                    Assert.True(Vec3.Distance(act, exp) < 1e-2f, $"{backend.Kind}: neutral SplitToning mismatch at {i}: actual={act}, expected={exp}.");
+                }
+
+                var stSh = new Vec3(0.25f, 0.45f, 0.85f);
+                var stHi = new Vec3(0.95f, 0.65f, 0.25f);
+                var splitColorOut = RunPixels(NeutralGradingCb(mode: 4f) with
+                {
+                    SplitToningShadows = new Vec4(stSh, -0.15f),
+                    SplitToningHighlights = new Vec4(stHi, 1f),
+                    IsolationFlags1 = new Vec4(1f, 0f, 0f, 0f)
+                });
+                for (int i = 0; i < samples.Length; i++)
+                {
+                    var act = new Vec3(splitColorOut[i].X, splitColorOut[i].Y, splitColorOut[i].Z);
+                    var exp = ApplySplitToningExpected(new Vec3(samples[i].X, samples[i].Y, samples[i].Z), stSh, stHi, -0.15f, inAcesCg: false);
+                    Assert.True(Vec3.Distance(act, exp) < 1e-2f, $"{backend.Kind}: SplitToning mismatch at {i}: actual={act}, expected={exp}.");
+                }
+
+                // HDR ACEScc contrast + pre-tonemap capture converts AP1 back to linear Rec709.
+                var acesCcOut = RunPixels(NeutralGradingCb(mode: 6f) with
+                {
+                    CameraColor = new Vec4(1f, 1.30f, 1f, 6f),
+                    IsolationFlags0 = new Vec4(0f, 0f, 1f, 0f),
+                    IsolationFlags2 = new Vec4(0f, 1f, 1f, 1f)
+                });
+                for (int i = 0; i < 4; i++)
+                {
+                    var ap0 = Rec709ToAp0(new Vec3(samples[i].X, samples[i].Y, samples[i].Z));
+                    var ap0Contrasted = new Vec3(
+                        CcToAces((AcesToCc(ap0.X) - acesMidGray) * 1.30f + acesMidGray),
+                        CcToAces((AcesToCc(ap0.Y) - acesMidGray) * 1.30f + acesMidGray),
+                        CcToAces((AcesToCc(ap0.Z) - acesMidGray) * 1.30f + acesMidGray));
+                    var ap1 = Vec3.Max(Ap0ToAp1(ap0Contrasted), Vec3.Zero);
+                    var exp = Ap1ToRec709(ap1);
+                    var act = new Vec3(acesCcOut[i].X, acesCcOut[i].Y, acesCcOut[i].Z);
+                    Assert.True(act.X > 0.02f, $"{backend.Kind}: HDR ACEScc dark pixel {i} crushed to {act}.");
+                    Assert.True(Vec3.Distance(act, exp) < 2e-3f, $"{backend.Kind}: HDR ACEScc pixel {i} mismatch actual={act}, expected={exp}.");
+                }
+
+                device.DestroyTexture(lut3D);
+                device.DestroyTexture(neutral1);
+                device.DestroyTexture(blackTex);
+                device.DestroyTexture(srcTex);
+                device.DestroyTexture(rt);
+                device.DestroyBuffer(gradeCbBuf);
+                device.DestroyGraphicsPipeline(gradePipe);
+                device.DestroySampler(linearSamp);
+            }
+
+            // Verify SceneRenderer converts ColorFilter from sRGB to linear before multiplying.
+            const int size = 32;
+            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+            using var ctx = device.EnterContextScope();
+            renderer.SetCapturePreTonemapHdr(true);
+            renderer.SetFallbackMaterial(-1, new FallbackPbrMaterialData(
+                new Vec4(0.8f, 0.8f, 0.8f, 1f), Vec4.Zero, new Vec4(1f, 1f, 0f, 0f),
+                IsDoubleSided: true, IsUnlit: true));
+            ShaderPreviewRenderer.Vertex[] verts =
+            [
+                new(new(-2f, -2f, 0f, 1f), Vec4.UnitZ, Vec4.UnitX, Vec4.One, Vec4.Zero),
+                new(new(2f, -2f, 0f, 1f), Vec4.UnitZ, Vec4.UnitX, Vec4.One, Vec4.UnitX),
+                new(new(0f, 2f, 0f, 1f), Vec4.UnitZ, Vec4.UnitX, Vec4.One, Vec4.UnitY)
+            ];
+            renderer.AddMesh(1, verts, [0, 1, 2]);
+            var cam = new FreeFlyCameraState { Position = new Vec3(0f, 0f, 3f), NearPlane = 0.1f, FarPlane = 20f };
+            var (view, proj, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+                Mat4.CreateLookAt(cam.Position, Vec3.Zero, Vec3.UnitY), cam.ComputeProjectionMatrix(1f), cam.Position);
+            Scene3DShaderDraw[] draws = [new(1, -1, 1, Mat4.Identity, 3f, IsFallbackPbr: true)];
+            var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableFog = false, EnableShadows = false, EnableSkybox = false };
+
+            Vec3 RenderFilterCenter(Vec3 colorFilterSrgb)
+            {
+                var env = new Scene3DEnvironmentInfo
+                {
+                    ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal,
+                    CameraVolumes = new Scene3DCameraVolumeStack(true, new Scene3DCameraGrading(uint.MaxValue, null),
+                        [new Scene3DColorVolume(1f, 0f, null, 0f, 0f, 0f, Scene3DTonemapping.None) { ColorFilter = colorFilterSrgb }])
+                };
+                var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, env, cam.Position);
+                renderer.Render(draws, view, proj, eye, size, size, 0f, System.Threading.CancellationToken.None, opts, lighting, cam.NearPlane, cam.FarPlane);
+                var pre = Assert.IsType<Half[]>(renderer.CapturePreTonemapHdrCopy(size, size));
+                int idx = (size / 2 * size + size / 2) * 4;
+                return new Vec3((float)pre[idx], (float)pre[idx + 1], (float)pre[idx + 2]);
+            }
+
+            var basePx = RenderFilterCenter(Vec3.One);
+            var filterSrgb = new Vec3(0.5f, 0.25f, 0.8f);
+            var filteredPx = RenderFilterCenter(filterSrgb);
+            var ratio = new Vec3(filteredPx.X / basePx.X, filteredPx.Y / basePx.Y, filteredPx.Z / basePx.Z);
+            var expRatio = new Vec3(SrgbToLinear(filterSrgb.X), SrgbToLinear(filterSrgb.Y), SrgbToLinear(filterSrgb.Z));
+            Assert.True(Vec3.Distance(ratio, expRatio) < 1e-2f,
+                $"{backend.Kind}: ColorFilter sRGB->Linear ratio mismatch actual={ratio}, expected={expRatio} (base={basePx}, filtered={filteredPx}).");
+        }
+    }
 }

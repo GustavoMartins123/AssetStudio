@@ -276,7 +276,10 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
                 new NumericsVector4(1f, 1f, 1f, 0f),
                 new NumericsVector4(1f, 1f, 1f, 0f)),
             ShadowsMidtonesHighlights = new Scene3DUrpShadowsMidtonesHighlightsOverride(
-                NumericsVector4.One, NumericsVector4.One, NumericsVector4.One, 0f, 0.3f, 0.55f, 1f)
+                Scene3DUrpLiftGammaGainState.NeutralTrackball,
+                Scene3DUrpLiftGammaGainState.NeutralTrackball,
+                Scene3DUrpLiftGammaGainState.NeutralTrackball,
+                0f, 0.3f, 0.55f, 1f)
         });
         Assert.Equal(0, CountDifferingPixels(baseExt.RgbaPixels, allIdentity.RgbaPixels));
 

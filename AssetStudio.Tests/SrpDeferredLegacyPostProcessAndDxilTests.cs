@@ -429,7 +429,7 @@ public sealed class SrpDeferredLegacyPostProcessAndDxilTests
             LensDistortion: new(Intensity: -0.25f, XMultiplier: 1f, YMultiplier: 0.9f, Center: new Vector2(0.5f, 0.5f), Scale: 1.05f),
             ColorGrading: new(
                 SplitToning: new(Shadows: new Vector3(0.3f, 0.4f, 0.7f), Highlights: new Vector3(0.8f, 0.6f, 0.4f), Balance: 20f),
-                ShadowsMidtonesHighlights: new(Shadows: new Vector4(0.9f, 0.95f, 1.05f, 0f), Midtones: Vector4.One, Highlights: new Vector4(1.1f, 1.0f, 0.9f, 0f)),
+                ShadowsMidtonesHighlights: new(Shadows: new Vector4(0.9f, 0.95f, 1.05f, 0f), Midtones: new Vector4(1f, 1f, 1f, 0f), Highlights: new Vector4(1.1f, 1.0f, 0.9f, 0f)),
                 LiftGammaGain: new(Lift: new Vector4(1.02f, 1.0f, 0.98f, 0f), Gamma: new Vector4(1.0f, 1.05f, 1.0f, 0f), Gain: new Vector4(1.1f, 1.1f, 1.1f, 0f))));
 
         var localVol = new SrpExtendedPostProcessVolume(
