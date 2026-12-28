@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using SkiaSharp;
 
@@ -83,6 +84,11 @@ public sealed class ParticleRenderOptions
     public bool ShowEmitterShapes { get; set; } = true;
     public ParticleBlendMode BlendOverride { get; set; } = ParticleBlendMode.Auto;
     public ParticleBackdropMode Backdrop { get; set; } = ParticleBackdropMode.Dark;
+    public bool EnableLighting { get; set; } = true;
+    public Vector3 LightDirectionToLight { get; set; } = Vector3.Normalize(new Vector3(0.35f, 0.78f, -0.52f));
+    public Vector3 LightColorLinear { get; set; } = new Vector3(1.1f, 1.05f, 0.96f);
+    public Vector3 AmbientSkyLinear { get; set; } = new Vector3(0.38f, 0.42f, 0.50f);
+    public Vector3 AmbientGroundLinear { get; set; } = new Vector3(0.16f, 0.16f, 0.18f);
 }
 
 public sealed class ParticleSystemPreviewRenderer : IDisposable
@@ -107,16 +113,28 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
     {
         public readonly int EmitterIndex;
         public readonly int ParticleIndex;
+        public readonly uint SortingLayerID;
         public readonly int SortingOrder;
+        public readonly float SortKey;
         public readonly float ViewZ;
         public readonly float ScreenX;
         public readonly float ScreenY;
 
-        public ProjectedParticle(int emitterIndex, int particleIndex, int sortingOrder, float viewZ, float screenX, float screenY)
+        public ProjectedParticle(
+            int emitterIndex,
+            int particleIndex,
+            uint sortingLayerId,
+            int sortingOrder,
+            float sortKey,
+            float viewZ,
+            float screenX,
+            float screenY)
         {
             EmitterIndex = emitterIndex;
             ParticleIndex = particleIndex;
+            SortingLayerID = sortingLayerId;
             SortingOrder = sortingOrder;
+            SortKey = sortKey;
             ViewZ = viewZ;
             ScreenX = screenX;
             ScreenY = screenY;
@@ -157,6 +175,11 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
     private readonly List<SKPoint> _batchTexCoords = new(1024);
     private readonly List<SKColor> _batchColors = new(1024);
     private readonly List<ushort> _batchIndices = new(1536);
+    private readonly List<SimulatedTrailVertex> _trailVertScratch = new(64);
+    private readonly List<Vector4> _trailColorScratch = new(64);
+    private readonly List<SKPoint> _trailScreenScratch = new(64);
+    private readonly List<float> _trailZScratch = new(64);
+    private readonly List<float> _trailArcScratch = new(64);
     private readonly SKPaint _sharedPaint = new() { IsAntialias = true };
     private readonly SKPaint _spritePaint = new() { IsAntialias = false };
     private readonly SKPaint _backdropPaint = new() { IsAntialias = false, Style = SKPaintStyle.Fill, BlendMode = SKBlendMode.Src };
@@ -184,8 +207,8 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         ArgumentNullException.ThrowIfNull(camera);
         ArgumentNullException.ThrowIfNull(options);
 
-        width = Math.Clamp(width, 64, 4096);
-        height = Math.Clamp(height, 64, 4096);
+        width = Math.Max(1, width);
+        height = Math.Max(1, height);
 
         var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
         var bitmap = new SKBitmap(info);
@@ -262,11 +285,21 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
                 var rel = part.Position - camPos;
                 float vz = Vector3.Dot(rel, camForward);
-                bool isMesh = spec.RenderMode == ParticleRenderMode.Mesh && spec.MeshPreview is { TriangleIndices.Length: >= 3 };
+                var meshCandidate = spec.RenderMode == ParticleRenderMode.Mesh
+                    ? ResolveParticleMesh(spec, part.MeshIndex)
+                    : null;
+                bool isMesh = meshCandidate is { TriangleIndices.Length: >= 3 };
+                float sortKey = spec.SortMode switch
+                {
+                    ParticleSortMode.Depth => vz + spec.SortingFudge,
+                    ParticleSortMode.OldestInFront => -part.Age,
+                    ParticleSortMode.YoungestInFront => part.Age,
+                    _ => rel.Length() + spec.SortingFudge
+                };
                 if (isMesh)
                 {
                     float maxDim = MathF.Max(MathF.Abs(part.Size.X), MathF.Max(MathF.Abs(part.Size.Y), MathF.Abs(part.Size.Z)));
-                    float meshBound = maxDim * spec.MeshPreview!.BoundsRadius;
+                    float meshBound = maxDim * meshCandidate!.BoundsRadius;
                     if (vz + meshBound <= NearClip)
                     {
                         continue;
@@ -274,7 +307,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                     float safeZ = MathF.Max(NearClip, vz);
                     float sx = halfW + (Vector3.Dot(rel, camRight) / safeZ) * focal;
                     float sy = halfH - (Vector3.Dot(rel, camUp) / safeZ) * focal;
-                    _drawList.Add(new ProjectedParticle(e, p, spec.SortingOrder, safeZ, sx, sy));
+                    _drawList.Add(new ProjectedParticle(e, p, spec.SortingLayerID, spec.SortingOrder, sortKey, safeZ, sx, sy));
                     continue;
                 }
 
@@ -295,16 +328,18 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                     continue;
                 }
 
-                _drawList.Add(new ProjectedParticle(e, p, spec.SortingOrder, vz, sx2, sy2));
+                _drawList.Add(new ProjectedParticle(e, p, spec.SortingLayerID, spec.SortingOrder, sortKey, vz, sx2, sy2));
             }
         }
 
-        // Depth-sort back-to-front (SortingOrder ascending, then ViewZ descending)
+        // Depth-sort back-to-front by SortingLayerID, SortingOrder, then emitter SortMode / SortingFudge key.
         _drawList.Sort(static (a, b) =>
         {
+            int layerCmp = a.SortingLayerID.CompareTo(b.SortingLayerID);
+            if (layerCmp != 0) return layerCmp;
             int sortCmp = a.SortingOrder.CompareTo(b.SortingOrder);
             if (sortCmp != 0) return sortCmp;
-            return b.ViewZ.CompareTo(a.ViewZ);
+            return b.SortKey.CompareTo(a.SortKey);
         });
 
         TextureCacheEntry? activeBatchTex = null;
@@ -386,78 +421,220 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                 }
             }
 
-            var texEntry = GetTextureEntry(spec.TextureKey);
-            bool isFallbackTexture = ReferenceEquals(texEntry, _fallbackGlowEntry);
-            var srcRect = ComputeSourceRect(spec, part.CurrentTileIndex, texEntry.Bitmap.Width, texEntry.Bitmap.Height, isFallbackTexture);
+            TextureCacheEntry texEntry;
+            SKRect srcRect;
+            SKRect nextSrcRect;
+            float frameBlend = part.FrameBlend;
+            bool hasFlipbookBlend;
+            bool isSpritesMode = spec.TextureSheetAnimation.Enabled
+                && spec.TextureSheetAnimation.Mode == ParticleUvMode.Sprites
+                && spec.TextureSheetAnimation.Sprites.Count > 0;
+            if (isSpritesMode)
+            {
+                var sprites = spec.TextureSheetAnimation.Sprites;
+                var s0 = sprites[Math.Abs(part.CurrentTileIndex) % sprites.Count];
+                var s1 = sprites[Math.Abs(part.NextTileIndex) % sprites.Count];
+                bool hasKey0 = !string.IsNullOrEmpty(s0.TextureKey);
+                bool hasKey1 = !string.IsNullOrEmpty(s1.TextureKey);
+                var tex0 = hasKey0 ? GetTextureEntry(s0.TextureKey) : _fallbackGlowEntry;
+                var tex1 = hasKey1 ? GetTextureEntry(s1.TextureKey) : _fallbackGlowEntry;
+                bool valid0 = hasKey0 && !ReferenceEquals(tex0, _fallbackGlowEntry);
+                bool valid1 = hasKey1 && !ReferenceEquals(tex1, _fallbackGlowEntry);
+                if (valid0 && valid1 && ReferenceEquals(tex0, tex1))
+                {
+                    texEntry = tex0;
+                    srcRect = ComputeSourceRect(spec, part.CurrentTileIndex, texEntry.Bitmap.Width, texEntry.Bitmap.Height, false);
+                    hasFlipbookBlend = frameBlend > 1e-3f && part.NextTileIndex != part.CurrentTileIndex;
+                    nextSrcRect = hasFlipbookBlend
+                        ? ComputeSourceRect(spec, part.NextTileIndex, texEntry.Bitmap.Width, texEntry.Bitmap.Height, false)
+                        : srcRect;
+                }
+                else if (valid0 && valid1)
+                {
+                    // Keep nearest sprite frame intact instead of blending incompatible texture atlases.
+                    int chosenTile = frameBlend >= 0.5f ? part.NextTileIndex : part.CurrentTileIndex;
+                    texEntry = frameBlend >= 0.5f ? tex1 : tex0;
+                    srcRect = ComputeSourceRect(spec, chosenTile, texEntry.Bitmap.Width, texEntry.Bitmap.Height, false);
+                    nextSrcRect = srcRect;
+                    hasFlipbookBlend = false;
+                    frameBlend = 0f;
+                }
+                else if (valid0 || valid1)
+                {
+                    // Preserve whichever sprite frame decoded cleanly rather than switching to fallback glow.
+                    int chosenTile = valid0 ? part.CurrentTileIndex : part.NextTileIndex;
+                    texEntry = valid0 ? tex0 : tex1;
+                    srcRect = ComputeSourceRect(spec, chosenTile, texEntry.Bitmap.Width, texEntry.Bitmap.Height, false);
+                    nextSrcRect = srcRect;
+                    hasFlipbookBlend = false;
+                    frameBlend = 0f;
+                }
+                else
+                {
+                    texEntry = GetTextureEntry(spec.TextureKey);
+                    srcRect = new SKRect(0f, 0f, texEntry.Bitmap.Width, texEntry.Bitmap.Height);
+                    nextSrcRect = srcRect;
+                    hasFlipbookBlend = false;
+                    frameBlend = 0f;
+                }
+            }
+            else
+            {
+                texEntry = GetTextureEntry(spec.TextureKey);
+                bool isFallbackTexture = ReferenceEquals(texEntry, _fallbackGlowEntry);
+                srcRect = ComputeSourceRect(spec, part.CurrentTileIndex, texEntry.Bitmap.Width, texEntry.Bitmap.Height, isFallbackTexture);
+                hasFlipbookBlend = !isFallbackTexture
+                    && spec.TextureSheetAnimation.Enabled
+                    && frameBlend > 1e-3f
+                    && part.NextTileIndex != part.CurrentTileIndex;
+                nextSrcRect = hasFlipbookBlend
+                    ? ComputeSourceRect(spec, part.NextTileIndex, texEntry.Bitmap.Width, texEntry.Bitmap.Height, isFallbackTexture)
+                    : srcRect;
+            }
+            if (spec.TextureSheetAnimation.Enabled && (spec.TextureSheetAnimation.FlipU > 0f || spec.TextureSheetAnimation.FlipV > 0f))
+            {
+                if (spec.TextureSheetAnimation.FlipU > 0f && part.UvRand < spec.TextureSheetAnimation.FlipU)
+                {
+                    srcRect = new SKRect(srcRect.Right, srcRect.Top, srcRect.Left, srcRect.Bottom);
+                    nextSrcRect = new SKRect(nextSrcRect.Right, nextSrcRect.Top, nextSrcRect.Left, nextSrcRect.Bottom);
+                }
+                if (spec.TextureSheetAnimation.FlipV > 0f && ((part.UvRand * 7.13f) % 1f) < spec.TextureSheetAnimation.FlipV)
+                {
+                    srcRect = new SKRect(srcRect.Left, srcRect.Bottom, srcRect.Right, srcRect.Top);
+                    nextSrcRect = new SKRect(nextSrcRect.Left, nextSrcRect.Bottom, nextSrcRect.Right, nextSrcRect.Top);
+                }
+            }
+
+            if (options.EnableLighting && spec.IsLitMaterial)
+            {
+                var toCam = camPos - part.Position;
+                var faceN = toCam.LengthSquared() > 1e-8f ? Vector3.Normalize(toCam) : -camForward;
+                var lightDir = options.LightDirectionToLight.LengthSquared() > 1e-8f
+                    ? Vector3.Normalize(options.LightDirectionToLight)
+                    : Vector3.UnitY;
+                float ndl = Math.Clamp(Vector3.Dot(faceN, lightDir) * 0.5f + 0.5f, 0f, 1f);
+                float hemi = Math.Clamp(faceN.Y * 0.5f + 0.5f, 0f, 1f);
+                var ambient = Vector3.Lerp(options.AmbientGroundLinear, options.AmbientSkyLinear, hemi);
+                var lit = ambient + options.LightColorLinear * ndl;
+                var litRgb = Vector3.Lerp(new Vector3(combinedColor.X, combinedColor.Y, combinedColor.Z), new Vector3(combinedColor.X, combinedColor.Y, combinedColor.Z) * lit, Math.Clamp(1f - spec.NormalDirection * 0.25f, 0.25f, 1f));
+                combinedColor = new Vector4(litRgb, combinedColor.W);
+            }
+
+            var meshToDraw = spec.RenderMode == ParticleRenderMode.Mesh
+                ? ResolveParticleMesh(spec, part.MeshIndex)
+                : null;
 
             if (isGpuCanvas)
             {
-                // Hardware GPU path: batch contiguous Billboard/Stretch/Oriented quads sharing
-                // (Texture, BlendMode) into single GPU DrawVertices calls (zero Save/Restore, zero ColorFilter alloc).
-                bool isMesh = spec.RenderMode == ParticleRenderMode.Mesh && spec.MeshPreview is { TriangleIndices.Length: >= 3 };
+                bool isMesh = meshToDraw is { TriangleIndices.Length: >= 3 };
                 if (isMesh)
                 {
                     FlushBatch();
-                    DrawMeshParticle(canvas, _sharedPaint, spec, spec.MeshPreview!, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
+                    DrawMeshParticle(canvas, _sharedPaint, spec, meshToDraw!, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
                     continue;
                 }
 
-                if (!ReferenceEquals(activeBatchTex, texEntry) || activeBatchBlend != skBlend || _batchPositions.Count >= 60000)
+                // Multi-chunk flush respects Skia SKVertices ushort index capacity with zero silent drops.
+                if (!ReferenceEquals(activeBatchTex, texEntry) || activeBatchBlend != skBlend || _batchPositions.Count + 16 > ushort.MaxValue)
                 {
                     FlushBatch();
                     activeBatchTex = texEntry;
                     activeBatchBlend = skBlend;
                 }
 
-                switch (spec.RenderMode)
+                void EmitQuadPass(in SimulatedParticle pSnap, SKRect rect, Vector4 col)
                 {
-                    case ParticleRenderMode.Stretch:
-                        AppendStretchedQuadToBatch(spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, camPos, camRight, camUp, camForward, focal, halfW, halfH, height, srcRect, combinedColor, effectiveBlend);
-                        break;
+                    switch (spec.RenderMode)
+                    {
+                        case ParticleRenderMode.Stretch:
+                            AppendStretchedQuadToBatch(spec, in pSnap, item.ScreenX, item.ScreenY, item.ViewZ, camPos, camRight, camUp, camForward, focal, halfW, halfH, height, rect, col, effectiveBlend);
+                            break;
 
-                    case ParticleRenderMode.HorizontalBillboard:
-                        AppendOrientedQuadToBatch(spec, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, srcRect, combinedColor, horizontal: true);
-                        break;
+                        case ParticleRenderMode.HorizontalBillboard:
+                            AppendOrientedQuadToBatch(spec, in pSnap, camPos, camRight, camUp, camForward, focal, halfW, halfH, rect, col, horizontal: true);
+                            break;
 
-                    case ParticleRenderMode.VerticalBillboard:
-                        AppendOrientedQuadToBatch(spec, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, srcRect, combinedColor, horizontal: false);
-                        break;
+                        case ParticleRenderMode.VerticalBillboard:
+                            AppendOrientedQuadToBatch(spec, in pSnap, camPos, camRight, camUp, camForward, focal, halfW, halfH, rect, col, horizontal: false);
+                            break;
 
-                    default:
-                        AppendBillboardQuadToBatch(spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, srcRect, combinedColor, effectiveBlend);
-                        break;
+                        default:
+                            if (spec.RenderAlignment is ParticleRenderAlignment.World or ParticleRenderAlignment.Local or ParticleRenderAlignment.Facing or ParticleRenderAlignment.Velocity)
+                            {
+                                AppendAlignedQuadToBatch(spec, in pSnap, camPos, camRight, camUp, camForward, focal, halfW, halfH, rect, col);
+                            }
+                            else
+                            {
+                                AppendBillboardQuadToBatch(spec, in pSnap, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, rect, col, effectiveBlend);
+                            }
+                            break;
+                    }
+                }
+
+                if (hasFlipbookBlend)
+                {
+                    float w1 = Math.Clamp(frameBlend, 0f, 1f);
+                    float w0 = 1f - w1;
+                    EmitQuadPass(in part, srcRect, new Vector4(combinedColor.X, combinedColor.Y, combinedColor.Z, combinedColor.W * w0));
+                    EmitQuadPass(in part, nextSrcRect, new Vector4(combinedColor.X, combinedColor.Y, combinedColor.Z, combinedColor.W * w1));
+                }
+                else
+                {
+                    EmitQuadPass(in part, srcRect, combinedColor);
                 }
                 continue;
             }
 
-            switch (spec.RenderMode)
+            void DrawCpuPass(in SimulatedParticle pSnap, SKRect rect, Vector4 col)
             {
-                case ParticleRenderMode.Billboard:
-                    DrawBillboardParticle(canvas, _spritePaint, spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
-                    break;
+                switch (spec.RenderMode)
+                {
+                    case ParticleRenderMode.Billboard:
+                        if (spec.RenderAlignment is ParticleRenderAlignment.World or ParticleRenderAlignment.Local or ParticleRenderAlignment.Facing or ParticleRenderAlignment.Velocity)
+                        {
+                            DrawAlignedQuadParticle(canvas, _spritePaint, spec, in pSnap, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, rect, col, skBlend);
+                        }
+                        else
+                        {
+                            DrawBillboardParticle(canvas, _spritePaint, spec, in pSnap, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, texEntry, rect, col, skBlend, effectiveBlend);
+                        }
+                        break;
 
-                case ParticleRenderMode.Stretch:
-                    DrawStretchedParticle(canvas, _spritePaint, spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, camPos, camRight, camUp, camForward, focal, halfW, halfH, height, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
-                    break;
+                    case ParticleRenderMode.Stretch:
+                        DrawStretchedParticle(canvas, _spritePaint, spec, in pSnap, item.ScreenX, item.ScreenY, item.ViewZ, camPos, camRight, camUp, camForward, focal, halfW, halfH, height, texEntry, rect, col, skBlend, effectiveBlend);
+                        break;
 
-                case ParticleRenderMode.HorizontalBillboard:
-                    DrawOrientedQuadParticle(canvas, _spritePaint, spec, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, horizontal: true);
-                    break;
+                    case ParticleRenderMode.HorizontalBillboard:
+                        DrawOrientedQuadParticle(canvas, _spritePaint, spec, in pSnap, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, rect, col, skBlend, horizontal: true);
+                        break;
 
-                case ParticleRenderMode.VerticalBillboard:
-                    DrawOrientedQuadParticle(canvas, _spritePaint, spec, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, horizontal: false);
-                    break;
+                    case ParticleRenderMode.VerticalBillboard:
+                        DrawOrientedQuadParticle(canvas, _spritePaint, spec, in pSnap, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, rect, col, skBlend, horizontal: false);
+                        break;
 
-                case ParticleRenderMode.Mesh:
-                    if (spec.MeshPreview is { TriangleIndices.Length: >= 3 })
-                    {
-                        DrawMeshParticle(canvas, _sharedPaint, spec, spec.MeshPreview, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
-                    }
-                    else
-                    {
-                        DrawBillboardParticle(canvas, _spritePaint, spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
-                    }
-                    break;
+                    case ParticleRenderMode.Mesh:
+                        if (meshToDraw is { TriangleIndices.Length: >= 3 })
+                        {
+                            DrawMeshParticle(canvas, _sharedPaint, spec, meshToDraw, in pSnap, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, rect, col, skBlend, effectiveBlend);
+                        }
+                        else
+                        {
+                            DrawBillboardParticle(canvas, _spritePaint, spec, in pSnap, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, texEntry, rect, col, skBlend, effectiveBlend);
+                        }
+                        break;
+                }
+            }
+
+            if (hasFlipbookBlend && spec.RenderMode != ParticleRenderMode.Mesh)
+            {
+                float w1 = Math.Clamp(frameBlend, 0f, 1f);
+                float w0 = 1f - w1;
+                DrawCpuPass(in part, srcRect, new Vector4(combinedColor.X, combinedColor.Y, combinedColor.Z, combinedColor.W * w0));
+                DrawCpuPass(in part, nextSrcRect, new Vector4(combinedColor.X, combinedColor.Y, combinedColor.Z, combinedColor.W * w1));
+            }
+            else
+            {
+                DrawCpuPass(in part, srcRect, combinedColor);
             }
         }
 
@@ -823,8 +1000,9 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
         float pivotX = -spec.Pivot.X * drawW;
         float pivotY = spec.Pivot.Y * drawH;
+        float rotRad = spec.AllowRoll ? -part.RotationZRad : 0f;
 
-        if (MathF.Abs(part.RotationZRad) <= 1e-4f)
+        if (MathF.Abs(rotRad) <= 1e-4f)
         {
             var dstRect = new SKRect(
                 sx - drawW * 0.5f + pivotX,
@@ -843,7 +1021,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
         canvas.Save();
         canvas.Translate(sx, sy);
-        canvas.RotateRadians(-part.RotationZRad);
+        canvas.RotateRadians(rotRad);
         DrawTintedSprite(canvas, paint, texEntry.Image, srcRect, localRect, combinedColor, skBlend, effectiveBlend);
         canvas.Restore();
     }
@@ -882,6 +1060,48 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         var stretchVel = part.EffectiveVelocity.LengthSquared() > 1e-10f
             ? part.EffectiveVelocity
             : part.Velocity;
+        if (spec.FreeformStretching && stretchVel.LengthSquared() > 1e-10f)
+        {
+            var dir3 = Vector3.Normalize(stretchVel);
+            var toCam = camPos - part.Position;
+            var right3 = Vector3.Cross(toCam.LengthSquared() > 1e-8f ? Vector3.Normalize(toCam) : -camForward, dir3);
+            right3 = right3.LengthSquared() > 1e-8f ? Vector3.Normalize(right3) : camRight;
+            float speed3 = stretchVel.Length();
+            float worldLen = MathF.Abs(part.Size.Y) * MathF.Abs(spec.LengthScale) + speed3 * MathF.Abs(spec.VelocityScale);
+            float worldW = MathF.Abs(part.Size.X);
+            if (spec.LengthScale < 0f) dir3 = -dir3;
+            var center3 = part.Position - right3 * (spec.Pivot.X * worldW) - dir3 * (spec.Pivot.Y * worldLen);
+            Span<Vector3> fc = stackalloc Vector3[4];
+            fc[0] = center3 - right3 * (worldW * 0.5f) + dir3 * (worldLen * 0.5f);
+            fc[1] = center3 + right3 * (worldW * 0.5f) + dir3 * (worldLen * 0.5f);
+            fc[2] = center3 + right3 * (worldW * 0.5f) - dir3 * (worldLen * 0.5f);
+            fc[3] = center3 - right3 * (worldW * 0.5f) - dir3 * (worldLen * 0.5f);
+            var fScreen = new SKPoint[4];
+            bool allVisible = true;
+            for (int k = 0; k < 4; k++)
+            {
+                var rel = fc[k] - camPos;
+                float vz = Vector3.Dot(rel, camForward);
+                if (vz <= NearClip) { allVisible = false; break; }
+                fScreen[k] = new SKPoint(halfW + (Vector3.Dot(rel, camRight) / vz) * focal, halfH - (Vector3.Dot(rel, camUp) / vz) * focal);
+            }
+            if (allVisible)
+            {
+                float fx = spec.Flip.X >= 0.5f ? -1f : 1f;
+                float fy = spec.Flip.Y >= 0.5f ? -1f : 1f;
+                var fRect = new SKRect(fx < 0f ? srcRect.Right : srcRect.Left, fy < 0f ? srcRect.Bottom : srcRect.Top, fx < 0f ? srcRect.Left : srcRect.Right, fy < 0f ? srcRect.Top : srcRect.Bottom);
+                var fTex = new[] { new SKPoint(fRect.Left, fRect.Top), new SKPoint(fRect.Right, fRect.Top), new SKPoint(fRect.Right, fRect.Bottom), new SKPoint(fRect.Left, fRect.Bottom) };
+                var fTint = ToSkColor(combinedColor);
+                using var fv = SKVertices.CreateCopy(SKVertexMode.Triangles, fScreen, fTex, new[] { fTint, fTint, fTint, fTint }, QuadIndices);
+                paint.ColorFilter = null;
+                paint.Shader = texEntry.Shader;
+                paint.BlendMode = skBlend;
+                paint.Color = SKColors.White;
+                canvas.DrawVertices(fv, SKBlendMode.Modulate, paint);
+                paint.Shader = null;
+                return;
+            }
+        }
 
         if (stretchVel.LengthSquared() > 1e-10f)
         {
@@ -911,6 +1131,20 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
         float stretchLen = baseH * MathF.Abs(spec.LengthScale) + screenSpeedPx * MathF.Abs(spec.VelocityScale) * 0.12f;
         stretchLen = Math.Clamp(stretchLen, baseH * 0.45f, viewportHeight * 0.90f);
+        if (!spec.RotateWithStretchDirection)
+        {
+            angleRad = 0f;
+        }
+        float flipX = spec.Flip.X >= 0.5f ? -1f : 1f;
+        float flipY = spec.Flip.Y >= 0.5f ? -1f : 1f;
+        if (flipX < 0f || flipY < 0f)
+        {
+            srcRect = new SKRect(
+                flipX < 0f ? srcRect.Right : srcRect.Left,
+                flipY < 0f ? srcRect.Bottom : srcRect.Top,
+                flipX < 0f ? srcRect.Left : srcRect.Right,
+                flipY < 0f ? srcRect.Top : srcRect.Bottom);
+        }
 
         float pivotX = -spec.Pivot.X * baseW;
         float pivotY = spec.Pivot.Y * stretchLen;
@@ -1052,7 +1286,12 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             rot = Quaternion.Normalize(Quaternion.Multiply(Quaternion.Normalize(worldRot), localRot));
         }
 
-        var model = Matrix4x4.CreateScale(part.Size)
+        var scale = part.Size;
+        if (spec.Flip.X >= 0.5f) scale.X = -scale.X;
+        if (spec.Flip.Y >= 0.5f) scale.Y = -scale.Y;
+        if (spec.Flip.Z >= 0.5f) scale.Z = -scale.Z;
+        var model = Matrix4x4.CreateTranslation(-spec.Pivot)
+            * Matrix4x4.CreateScale(scale)
             * Matrix4x4.CreateFromQuaternion(rot)
             * Matrix4x4.CreateTranslation(part.Position);
 
@@ -1270,6 +1509,197 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         paint.Shader = null;
     }
 
+    private static ParticleMeshWireframe? ResolveParticleMesh(ParticleEmitterSpec spec, int meshIndex)
+    {
+        if (spec.Meshes.Count > 0)
+        {
+            return spec.Meshes[Math.Clamp(meshIndex, 0, spec.Meshes.Count - 1)];
+        }
+        return spec.MeshPreview;
+    }
+
+    private static void DrawAlignedQuadParticle(
+        SKCanvas canvas,
+        SKPaint paint,
+        ParticleEmitterSpec spec,
+        in SimulatedParticle part,
+        Vector3 camPos,
+        Vector3 camRight,
+        Vector3 camUp,
+        Vector3 camForward,
+        float focal,
+        float halfW,
+        float halfH,
+        TextureCacheEntry texEntry,
+        SKRect srcRect,
+        Vector4 combinedColor,
+        SKBlendMode skBlend)
+    {
+        ComputeAlignedBasis(spec, in part, camPos, camRight, camUp, camForward, out var basisRight, out var basisUp, out _);
+        float hw = MathF.Abs(part.Size.X) * 0.5f;
+        float hh = MathF.Abs(part.Size.Y) * 0.5f;
+        var center = part.Position
+            - basisRight * (spec.Pivot.X * part.Size.X)
+            - basisUp * (spec.Pivot.Y * part.Size.Y);
+
+        Span<Vector3> corners = stackalloc Vector3[4];
+        corners[0] = center - basisRight * hw + basisUp * hh;
+        corners[1] = center + basisRight * hw + basisUp * hh;
+        corners[2] = center + basisRight * hw - basisUp * hh;
+        corners[3] = center - basisRight * hw - basisUp * hh;
+
+        var screenPts = new SKPoint[4];
+        for (int k = 0; k < 4; k++)
+        {
+            var rel = corners[k] - camPos;
+            float vz = Vector3.Dot(rel, camForward);
+            if (vz <= NearClip) return;
+            screenPts[k] = new SKPoint(
+                halfW + (Vector3.Dot(rel, camRight) / vz) * focal,
+                halfH - (Vector3.Dot(rel, camUp) / vz) * focal);
+        }
+
+        float fx = spec.Flip.X >= 0.5f ? -1f : 1f;
+        float fy = spec.Flip.Y >= 0.5f ? -1f : 1f;
+        var rect = new SKRect(
+            fx < 0f ? srcRect.Right : srcRect.Left,
+            fy < 0f ? srcRect.Bottom : srcRect.Top,
+            fx < 0f ? srcRect.Left : srcRect.Right,
+            fy < 0f ? srcRect.Top : srcRect.Bottom);
+        var texPts = new[]
+        {
+            new SKPoint(rect.Left, rect.Top),
+            new SKPoint(rect.Right, rect.Top),
+            new SKPoint(rect.Right, rect.Bottom),
+            new SKPoint(rect.Left, rect.Bottom)
+        };
+        var tint = ToSkColor(combinedColor);
+        using var verts = SKVertices.CreateCopy(SKVertexMode.Triangles, screenPts, texPts, new[] { tint, tint, tint, tint }, QuadIndices);
+        paint.ColorFilter = null;
+        paint.Shader = texEntry.Shader;
+        paint.BlendMode = skBlend;
+        paint.Color = SKColors.White;
+        canvas.DrawVertices(verts, SKBlendMode.Modulate, paint);
+        paint.Shader = null;
+    }
+
+    private static void ComputeAlignedBasis(
+        ParticleEmitterSpec spec,
+        in SimulatedParticle part,
+        Vector3 camPos,
+        Vector3 camRight,
+        Vector3 camUp,
+        Vector3 camForward,
+        out Vector3 basisRight,
+        out Vector3 basisUp,
+        out Vector3 normal)
+    {
+        switch (spec.RenderAlignment)
+        {
+            case ParticleRenderAlignment.Local:
+                Matrix4x4.Decompose(spec.WorldMatrix, out _, out var wRot, out _);
+                wRot = wRot.LengthSquared() > 1e-8f ? Quaternion.Normalize(wRot) : Quaternion.Identity;
+                basisRight = Vector3.Transform(Vector3.UnitX, wRot);
+                basisUp = Vector3.Transform(Vector3.UnitY, wRot);
+                normal = Vector3.Transform(Vector3.UnitZ, wRot);
+                break;
+            case ParticleRenderAlignment.Facing:
+                var toCam = camPos - part.Position;
+                normal = toCam.LengthSquared() > 1e-8f ? Vector3.Normalize(toCam) : -camForward;
+                var crF = Vector3.Cross(normal, Vector3.UnitY);
+                basisRight = crF.LengthSquared() > 1e-8f ? Vector3.Normalize(crF) : camRight;
+                basisUp = Vector3.Cross(basisRight, normal);
+                break;
+            case ParticleRenderAlignment.Velocity:
+                var vel = part.EffectiveVelocity.LengthSquared() > 1e-10f ? part.EffectiveVelocity : part.Velocity;
+                normal = vel.LengthSquared() > 1e-8f ? Vector3.Normalize(vel) : camForward;
+                var crV = Vector3.Cross(normal, Vector3.UnitY);
+                basisRight = crV.LengthSquared() > 1e-8f ? Vector3.Normalize(crV) : camRight;
+                basisUp = Vector3.Cross(basisRight, normal);
+                break;
+            default:
+                basisRight = Vector3.UnitX;
+                basisUp = Vector3.UnitY;
+                normal = Vector3.UnitZ;
+                break;
+        }
+
+        if (spec.AllowRoll && MathF.Abs(part.RotationZRad) > 1e-5f)
+        {
+            var roll = Quaternion.CreateFromAxisAngle(normal, -part.RotationZRad);
+            basisRight = Vector3.Transform(basisRight, roll);
+            basisUp = Vector3.Transform(basisUp, roll);
+        }
+    }
+
+    private void AppendAlignedQuadToBatch(
+        ParticleEmitterSpec spec,
+        in SimulatedParticle part,
+        Vector3 camPos,
+        Vector3 camRight,
+        Vector3 camUp,
+        Vector3 camForward,
+        float focal,
+        float halfW,
+        float halfH,
+        SKRect srcRect,
+        Vector4 combinedColor)
+    {
+        ComputeAlignedBasis(spec, in part, camPos, camRight, camUp, camForward, out var basisRight, out var basisUp, out _);
+
+        float hw = MathF.Abs(part.Size.X) * 0.5f;
+        float hh = MathF.Abs(part.Size.Y) * 0.5f;
+        var center = part.Position
+            - basisRight * (spec.Pivot.X * part.Size.X)
+            - basisUp * (spec.Pivot.Y * part.Size.Y);
+
+        Span<Vector3> corners = stackalloc Vector3[4];
+        corners[0] = center - basisRight * hw + basisUp * hh;
+        corners[1] = center + basisRight * hw + basisUp * hh;
+        corners[2] = center + basisRight * hw - basisUp * hh;
+        corners[3] = center - basisRight * hw - basisUp * hh;
+
+        Span<SKPoint> screenPts = stackalloc SKPoint[4];
+        for (int k = 0; k < 4; k++)
+        {
+            var rel = corners[k] - camPos;
+            float vz = Vector3.Dot(rel, camForward);
+            if (vz <= NearClip)
+            {
+                return;
+            }
+            screenPts[k] = new SKPoint(
+                halfW + (Vector3.Dot(rel, camRight) / vz) * focal,
+                halfH - (Vector3.Dot(rel, camUp) / vz) * focal);
+        }
+
+        float fx = spec.Flip.X >= 0.5f ? -1f : 1f;
+        float fy = spec.Flip.Y >= 0.5f ? -1f : 1f;
+        var rect = new SKRect(
+            fx < 0f ? srcRect.Right : srcRect.Left,
+            fy < 0f ? srcRect.Bottom : srcRect.Top,
+            fx < 0f ? srcRect.Left : srcRect.Right,
+            fy < 0f ? srcRect.Top : srcRect.Bottom);
+
+        int baseIdx = _batchPositions.Count;
+        var tint = ToSkColor(combinedColor);
+        for (int k = 0; k < 4; k++)
+        {
+            _batchPositions.Add(screenPts[k]);
+            _batchColors.Add(tint);
+        }
+        _batchTexCoords.Add(new SKPoint(rect.Left, rect.Top));
+        _batchTexCoords.Add(new SKPoint(rect.Right, rect.Top));
+        _batchTexCoords.Add(new SKPoint(rect.Right, rect.Bottom));
+        _batchTexCoords.Add(new SKPoint(rect.Left, rect.Bottom));
+        _batchIndices.Add((ushort)(baseIdx + 0));
+        _batchIndices.Add((ushort)(baseIdx + 1));
+        _batchIndices.Add((ushort)(baseIdx + 2));
+        _batchIndices.Add((ushort)(baseIdx + 0));
+        _batchIndices.Add((ushort)(baseIdx + 2));
+        _batchIndices.Add((ushort)(baseIdx + 3));
+    }
+
     private void AppendRotatedQuad(
         float cx,
         float cy,
@@ -1353,11 +1783,12 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             Math.Clamp(combinedColor.Y, 0f, 1f),
             Math.Clamp(combinedColor.Z, 0f, 1f),
             Math.Clamp(combinedColor.W, 0f, 1f)));
-        AppendRotatedQuad(sx, sy, left, top, right, bottom, -part.RotationZRad, srcRect, baseColor);
+        float rotRad = spec.AllowRoll ? -part.RotationZRad : 0f;
+        AppendRotatedQuad(sx, sy, left, top, right, bottom, rotRad, srcRect, baseColor);
 
         if (effectiveBlend == ParticleBlendMode.Additive && TryComputeHdrOverbrightColor(combinedColor, out var overColor))
         {
-            AppendRotatedQuad(sx, sy, left, top, right, bottom, -part.RotationZRad, srcRect, overColor);
+            AppendRotatedQuad(sx, sy, left, top, right, bottom, rotRad, srcRect, overColor);
         }
     }
 
@@ -1390,6 +1821,56 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         var stretchVel = part.EffectiveVelocity.LengthSquared() > 1e-10f
             ? part.EffectiveVelocity
             : part.Velocity;
+        if (spec.FreeformStretching && stretchVel.LengthSquared() > 1e-10f)
+        {
+            var dir3 = Vector3.Normalize(stretchVel);
+            var toCam = camPos - part.Position;
+            var right3 = Vector3.Cross(toCam.LengthSquared() > 1e-8f ? Vector3.Normalize(toCam) : -camForward, dir3);
+            right3 = right3.LengthSquared() > 1e-8f ? Vector3.Normalize(right3) : camRight;
+            float speed3 = stretchVel.Length();
+            float worldLen = MathF.Abs(part.Size.Y) * MathF.Abs(spec.LengthScale) + speed3 * MathF.Abs(spec.VelocityScale);
+            float worldW = MathF.Abs(part.Size.X);
+            if (spec.LengthScale < 0f) dir3 = -dir3;
+            var center3 = part.Position - right3 * (spec.Pivot.X * worldW) - dir3 * (spec.Pivot.Y * worldLen);
+            Span<Vector3> fc = stackalloc Vector3[4];
+            fc[0] = center3 - right3 * (worldW * 0.5f) + dir3 * (worldLen * 0.5f);
+            fc[1] = center3 + right3 * (worldW * 0.5f) + dir3 * (worldLen * 0.5f);
+            fc[2] = center3 + right3 * (worldW * 0.5f) - dir3 * (worldLen * 0.5f);
+            fc[3] = center3 - right3 * (worldW * 0.5f) - dir3 * (worldLen * 0.5f);
+            var fScreen = new SKPoint[4];
+            bool allVisible = true;
+            for (int k = 0; k < 4; k++)
+            {
+                var rel = fc[k] - camPos;
+                float vz = Vector3.Dot(rel, camForward);
+                if (vz <= NearClip) { allVisible = false; break; }
+                fScreen[k] = new SKPoint(halfW + (Vector3.Dot(rel, camRight) / vz) * focal, halfH - (Vector3.Dot(rel, camUp) / vz) * focal);
+            }
+            if (allVisible)
+            {
+                float fx = spec.Flip.X >= 0.5f ? -1f : 1f;
+                float fy = spec.Flip.Y >= 0.5f ? -1f : 1f;
+                var fRect = new SKRect(fx < 0f ? srcRect.Right : srcRect.Left, fy < 0f ? srcRect.Bottom : srcRect.Top, fx < 0f ? srcRect.Left : srcRect.Right, fy < 0f ? srcRect.Top : srcRect.Bottom);
+                int fBase = _batchPositions.Count;
+                var fTint = ToSkColor(combinedColor);
+                for (int k = 0; k < 4; k++)
+                {
+                    _batchPositions.Add(fScreen[k]);
+                    _batchColors.Add(fTint);
+                }
+                _batchTexCoords.Add(new SKPoint(fRect.Left, fRect.Top));
+                _batchTexCoords.Add(new SKPoint(fRect.Right, fRect.Top));
+                _batchTexCoords.Add(new SKPoint(fRect.Right, fRect.Bottom));
+                _batchTexCoords.Add(new SKPoint(fRect.Left, fRect.Bottom));
+                _batchIndices.Add((ushort)(fBase + 0));
+                _batchIndices.Add((ushort)(fBase + 1));
+                _batchIndices.Add((ushort)(fBase + 2));
+                _batchIndices.Add((ushort)(fBase + 0));
+                _batchIndices.Add((ushort)(fBase + 2));
+                _batchIndices.Add((ushort)(fBase + 3));
+                return;
+            }
+        }
 
         if (stretchVel.LengthSquared() > 1e-10f)
         {
@@ -1417,6 +1898,20 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
         float stretchLen = baseH * MathF.Abs(spec.LengthScale) + screenSpeedPx * MathF.Abs(spec.VelocityScale) * 0.12f;
         stretchLen = Math.Clamp(stretchLen, baseH * 0.45f, viewportHeight * 0.90f);
+        if (!spec.RotateWithStretchDirection)
+        {
+            angleRad = 0f;
+        }
+        float flipX = spec.Flip.X >= 0.5f ? -1f : 1f;
+        float flipY = spec.Flip.Y >= 0.5f ? -1f : 1f;
+        if (flipX < 0f || flipY < 0f)
+        {
+            srcRect = new SKRect(
+                flipX < 0f ? srcRect.Right : srcRect.Left,
+                flipY < 0f ? srcRect.Bottom : srcRect.Top,
+                flipX < 0f ? srcRect.Left : srcRect.Right,
+                flipY < 0f ? srcRect.Top : srcRect.Bottom);
+        }
 
         float pivotX = -spec.Pivot.X * baseW;
         float pivotY = spec.Pivot.Y * stretchLen;
@@ -1605,6 +2100,12 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         }
 
         var uv = spec.TextureSheetAnimation;
+        if (uv.Enabled && uv.Mode == ParticleUvMode.Sprites && uv.Sprites.Count > 0)
+        {
+            var spr = uv.Sprites[Math.Abs(tileIndex) % uv.Sprites.Count];
+            var r = spr.UvRect;
+            return new SKRect(r.X * texW, r.Y * texH, r.Z * texW, r.W * texH);
+        }
         if (uv.Enabled && (uv.TilesX > 1 || uv.TilesY > 1))
         {
             int tilesX = Math.Max(1, uv.TilesX);
@@ -1715,6 +2216,48 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         _cachedDocument = null;
     }
 
+    private static int CopyTrailDynamic(
+        ParticleSystemSimulator simulator,
+        int emitterIndex,
+        int trailIndex,
+        List<SimulatedTrailVertex> outVerts,
+        List<Vector4> outColors,
+        out SimulatedTrailMetadata meta)
+    {
+        outVerts.Clear();
+        outColors.Clear();
+        int cap = 64;
+        while (true)
+        {
+            var vBuf = ArrayPool<SimulatedTrailVertex>.Shared.Rent(cap);
+            var cBuf = ArrayPool<Vector4>.Shared.Rent(cap);
+            try
+            {
+                int count = simulator.CopyTrailVerticesWithColors(
+                    emitterIndex,
+                    trailIndex,
+                    vBuf.AsSpan(0, cap),
+                    cBuf.AsSpan(0, cap),
+                    out meta);
+                if (count < cap)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        outVerts.Add(vBuf[i]);
+                        outColors.Add(cBuf[i]);
+                    }
+                    return count;
+                }
+                cap *= 2;
+            }
+            finally
+            {
+                ArrayPool<SimulatedTrailVertex>.Shared.Return(vBuf);
+                ArrayPool<Vector4>.Shared.Return(cBuf);
+            }
+        }
+    }
+
     private void DrawParticleTrails(
         SKCanvas canvas,
         ParticleSystemSimulator simulator,
@@ -1778,13 +2321,6 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             _batchIndices.Clear();
         }
 
-        Span<SimulatedTrailVertex> trailVerts = stackalloc SimulatedTrailVertex[64];
-        Span<Vector4> ribbonVertexColors = stackalloc Vector4[64];
-        Span<int> ribbonIndices = stackalloc int[64];
-        Span<SKPoint> projectedScreen = stackalloc SKPoint[64];
-        Span<float> projectedZ = stackalloc float[64];
-        Span<float> arcLengths = stackalloc float[64];
-
         for (int e = 0; e < emitters.Count; e++)
         {
             if (!simulator.IsEmitterEnabled(e))
@@ -1836,7 +2372,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                 || MathF.Abs(trails.TextureScale.X - 1f) > 1e-3f
                 || (trails.HasTrailMaterial && MathF.Abs(trails.TrailTextureScale.X - 1f) > 1e-3f);
 
-            if (!isGpuCanvas || !ReferenceEquals(activeTex, texEntry) || activeBlend != skBlend || activeRepeat != useRepeat || _batchPositions.Count >= 56000)
+            if (!isGpuCanvas || !ReferenceEquals(activeTex, texEntry) || activeBlend != skBlend || activeRepeat != useRepeat || _batchPositions.Count + 16 > ushort.MaxValue)
             {
                 FlushTrailBatch();
                 activeTex = texEntry;
@@ -1854,115 +2390,104 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
             for (int t = 0; t < trailCap; t++)
             {
-                int count = simulator.CopyTrailVertices(e, t, trailVerts, out var meta);
+                int count = CopyTrailDynamic(simulator, e, t, _trailVertScratch, _trailColorScratch, out var meta);
                 if (count < 2)
                 {
                     continue;
                 }
 
-                // In Ribbon mode (Mode == 1), each ribbon vertex corresponds to a live particle sorted oldest->newest.
-                // Sample per-vertex particle colors directly so an age=0 head particle with ColorOverLifetime(0).A == 0
-                // never wipes out the entire ribbon.
-                bool hasPerVertexColors = false;
-                if (trails.Mode == 1 && trails.InheritParticleColor)
-                {
-                    int ribbonCount = Math.Clamp(trails.RibbonCount, 1, 64);
-                    var emitterParticles = simulator.GetEmitterParticles(e);
-                    int found = 0;
-                    for (int p = 0; p < emitterParticles.Length && found < count; p++)
-                    {
-                        if (emitterParticles[p].Alive && (p % ribbonCount) == t)
-                        {
-                            ribbonIndices[found++] = p;
-                        }
-                    }
-                    if (found == count)
-                    {
-                        for (int a = 1; a < found; a++)
-                        {
-                            int key = ribbonIndices[a];
-                            float keyAge = emitterParticles[key].Age;
-                            int b = a - 1;
-                            while (b >= 0 && emitterParticles[ribbonIndices[b]].Age < keyAge)
-                            {
-                                ribbonIndices[b + 1] = ribbonIndices[b];
-                                b--;
-                            }
-                            ribbonIndices[b + 1] = key;
-                        }
-                        for (int k = 0; k < found; k++)
-                        {
-                            ribbonVertexColors[k] = emitterParticles[ribbonIndices[k]].CurrentColor;
-                        }
-                        hasPerVertexColors = true;
-                    }
-                }
+                bool hasPerVertexColors = trails.Mode == 1 && trails.InheritParticleColor && _trailColorScratch.Count == count;
 
-                // Split into contiguous in-front-of-camera runs so points behind NearClip never create screen spikes
                 int runStart = 0;
                 while (runStart < count)
                 {
-                    int runLen = 0;
+                    _trailScreenScratch.Clear();
+                    _trailZScratch.Clear();
+                    _trailArcScratch.Clear();
                     int idx = runStart;
                     while (idx < count)
                     {
-                        var rel = trailVerts[idx].Position - camPos;
+                        var rel = _trailVertScratch[idx].Position - camPos;
                         float vz = Vector3.Dot(rel, camForward);
                         if (vz <= NearClip)
                         {
                             break;
                         }
-                        projectedZ[runLen] = vz;
-                        projectedScreen[runLen] = new SKPoint(
+                        _trailZScratch.Add(vz);
+                        _trailScreenScratch.Add(new SKPoint(
                             halfW + (Vector3.Dot(rel, camRight) / vz) * focal,
-                            halfH - (Vector3.Dot(rel, camUp) / vz) * focal);
-                        if (runLen == 0)
+                            halfH - (Vector3.Dot(rel, camUp) / vz) * focal));
+                        if (_trailArcScratch.Count == 0)
                         {
-                            arcLengths[0] = 0f;
+                            _trailArcScratch.Add(0f);
                         }
                         else
                         {
-                            arcLengths[runLen] = arcLengths[runLen - 1]
-                                + (trailVerts[idx].Position - trailVerts[idx - 1].Position).Length();
+                            _trailArcScratch.Add(_trailArcScratch[^1]
+                                + (_trailVertScratch[idx].Position - _trailVertScratch[idx - 1].Position).Length());
                         }
-                        runLen++;
                         idx++;
                     }
 
+                    int runLen = _trailScreenScratch.Count;
                     if (runLen >= 2)
                     {
-                        var perVertSpan = hasPerVertexColors ? ribbonVertexColors.Slice(runStart, runLen) : ReadOnlySpan<Vector4>.Empty;
+                        var vertSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_trailVertScratch).Slice(runStart, runLen);
+                        var perVertSpan = hasPerVertexColors
+                            ? System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_trailColorScratch).Slice(runStart, runLen)
+                            : ReadOnlySpan<Vector4>.Empty;
+                        var screenSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_trailScreenScratch);
+                        var zSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_trailZScratch);
+                        var arcSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_trailArcScratch);
+
                         bool isPremulAdditiveRun = effectiveBlend == ParticleBlendMode.PremultipliedAlpha
                             && IsPremulAdditiveTrailRun(trails, in meta, perVertSpan, trailTint);
                         var runBlend = isPremulAdditiveRun ? SKBlendMode.Plus : skBlend;
 
-                        if (!ReferenceEquals(activeTex, texEntry) || activeBlend != runBlend || activeRepeat != useRepeat || _batchPositions.Count + runLen * 2 > 62000)
+                        // Split long runs cleanly into Skia ushort-indexed chunks instead of dropping vertices.
+                        int chunkVertLimit = (ushort.MaxValue - 4) / 2;
+                        int offset = 0;
+                        while (offset < runLen - 1)
                         {
-                            FlushTrailBatch();
-                            activeTex = texEntry;
-                            activeBlend = runBlend;
-                            activeRepeat = useRepeat;
-                        }
+                            int availVerts = (ushort.MaxValue - _batchPositions.Count) / 2;
+                            if (availVerts < 2 || !ReferenceEquals(activeTex, texEntry) || activeBlend != runBlend || activeRepeat != useRepeat)
+                            {
+                                FlushTrailBatch();
+                                activeTex = texEntry;
+                                activeBlend = runBlend;
+                                activeRepeat = useRepeat;
+                                availVerts = chunkVertLimit;
+                            }
 
-                        AppendTrailRibbonRun(
-                            trails,
-                            in meta,
-                            trailVerts.Slice(runStart, runLen),
-                            perVertSpan,
-                            projectedScreen.Slice(0, runLen),
-                            projectedZ.Slice(0, runLen),
-                            arcLengths.Slice(0, runLen),
-                            focal,
-                            viewportHeight,
-                            texW,
-                            texH,
-                            uScale,
-                            trailTint,
-                            isPremulAdditiveRun);
+                            int take = Math.Min(runLen - offset, Math.Min(availVerts, chunkVertLimit));
+                            float globalTotalArc = arcSpan[^1];
+                            AppendTrailRibbonRun(
+                                trails,
+                                in meta,
+                                vertSpan.Slice(offset, take),
+                                perVertSpan.IsEmpty ? ReadOnlySpan<Vector4>.Empty : perVertSpan.Slice(offset, take),
+                                screenSpan.Slice(offset, take),
+                                zSpan.Slice(offset, take),
+                                arcSpan.Slice(offset, take),
+                                globalTotalArc,
+                                focal,
+                                viewportHeight,
+                                texW,
+                                texH,
+                                uScale,
+                                trailTint,
+                                isPremulAdditiveRun);
 
-                        if (!isGpuCanvas)
-                        {
-                            FlushTrailBatch();
+                            if (!isGpuCanvas)
+                            {
+                                FlushTrailBatch();
+                            }
+
+                            if (offset + take >= runLen)
+                            {
+                                break;
+                            }
+                            offset += take - 1;
                         }
                     }
 
@@ -2014,6 +2539,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         ReadOnlySpan<SKPoint> screenPts,
         ReadOnlySpan<float> viewZs,
         ReadOnlySpan<float> arcLengths,
+        float globalTotalArc,
         float focal,
         int viewportHeight,
         int texW,
@@ -2029,7 +2555,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             return;
         }
 
-        float totalArc = arcLengths[runLen - 1];
+        float totalArc = globalTotalArc;
         bool useArcFraction = totalArc > 1e-4f;
         bool usePerVertexColor = perVertexParticleColors.Length == runLen;
         Vector4 baseLifeColor = trails.ColorOverLifetime.Evaluate(meta.ParticleLifeT, meta.TrailRand) * trailTint;

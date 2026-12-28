@@ -64,6 +64,91 @@ public enum ParticleBackdropMode
     Checker = 3
 }
 
+public enum ParticleRenderAlignment
+{
+    View = 0,
+    World = 1,
+    Local = 2,
+    Facing = 3,
+    Velocity = 4
+}
+
+public enum ParticleSortMode
+{
+    None = 0,
+    Distance = 1,
+    OldestInFront = 2,
+    YoungestInFront = 3,
+    Depth = 4
+}
+
+public enum ParticleMeshDistribution
+{
+    UniformRandom = 0,
+    NonUniformRandom = 1
+}
+
+public enum ParticleMaskInteraction
+{
+    None = 0,
+    VisibleInsideMask = 1,
+    VisibleOutsideMask = 2
+}
+
+public enum ParticleUvMode
+{
+    Grid = 0,
+    Sprites = 1
+}
+
+public enum ParticleUvTimeMode
+{
+    Lifetime = 0,
+    Speed = 1,
+    FPS = 2
+}
+
+public enum ParticleUvRowMode
+{
+    Custom = 0,
+    Random = 1,
+    MeshIndex = 2
+}
+
+public enum ParticleTriggerAction
+{
+    Ignore = 0,
+    Kill = 1,
+    Callback = 2
+}
+
+public readonly record struct ParticleSpriteFrame(
+    int FileId,
+    long PathId,
+    Vector4 UvRect,
+    string? TextureKey = null);
+
+public readonly record struct ParticleCollisionPlane(
+    Vector3 Point,
+    Vector3 Normal,
+    int FileId = 0,
+    long PathId = 0);
+
+public readonly record struct ParticleTriggerVolume(
+    Vector3 Center,
+    Vector3 HalfExtentsOrRadius,
+    bool IsSphere,
+    int FileId = 0,
+    long PathId = 0,
+    Quaternion Rotation = default);
+
+public sealed class ParticleSpriteShapeGeometry
+{
+    public Vector3[] Vertices { get; init; } = Array.Empty<Vector3>();
+    public int[] TriangleIndices { get; init; } = Array.Empty<int>();
+    public Vector2[] UVs { get; init; } = Array.Empty<Vector2>();
+}
+
 public readonly record struct ParticleKeyframe(float Time, float Value, float InSlope, float OutSlope);
 
 public sealed class ParticleMinMaxCurve
@@ -477,21 +562,84 @@ public sealed class ParticleRotationModule
 public sealed class ParticleNoiseModule
 {
     public bool Enabled { get; init; }
+    public bool SeparateAxes { get; init; }
     public float Frequency { get; init; } = 0.5f;
     public ParticleMinMaxCurve Strength { get; init; } = ParticleMinMaxCurve.FromConstant(1f);
+    public ParticleMinMaxCurve StrengthY { get; init; } = ParticleMinMaxCurve.FromConstant(1f);
+    public ParticleMinMaxCurve StrengthZ { get; init; } = ParticleMinMaxCurve.FromConstant(1f);
+    public bool Damping { get; init; } = true;
+    public int Octaves { get; init; } = 1;
+    public float OctaveMultiplier { get; init; } = 0.5f;
+    public float OctaveScale { get; init; } = 2f;
     public float ScrollSpeed { get; init; }
+    public ParticleMinMaxCurve ScrollSpeedCurve { get; init; } = ParticleMinMaxCurve.FromConstant(0f);
+    public ParticleMinMaxCurve PositionAmount { get; init; } = ParticleMinMaxCurve.FromConstant(1f);
+    public ParticleMinMaxCurve RotationAmount { get; init; } = ParticleMinMaxCurve.FromConstant(0f);
+    public ParticleMinMaxCurve SizeAmount { get; init; } = ParticleMinMaxCurve.FromConstant(0f);
 }
 
 public sealed class ParticleUvModule
 {
     public bool Enabled { get; init; }
+    public ParticleUvMode Mode { get; init; } = ParticleUvMode.Grid;
+    public ParticleUvTimeMode TimeMode { get; init; } = ParticleUvTimeMode.Lifetime;
+    public float Fps { get; init; } = 30f;
+    public Vector2 SpeedRange { get; init; } = new Vector2(0f, 1f);
     public int TilesX { get; init; } = 1;
     public int TilesY { get; init; } = 1;
     public int AnimationType { get; init; }
+    public ParticleUvRowMode RowMode { get; init; } = ParticleUvRowMode.Custom;
     public int RowIndex { get; init; }
     public float Cycles { get; init; } = 1f;
+    public int UvChannelMask { get; init; } = -1;
+    public float FlipU { get; init; }
+    public float FlipV { get; init; }
     public ParticleMinMaxCurve FrameOverTime { get; init; } = ParticleMinMaxCurve.FromConstant(0f);
     public ParticleMinMaxCurve StartFrame { get; init; } = ParticleMinMaxCurve.FromConstant(0f);
+    public IReadOnlyList<ParticleSpriteFrame> Sprites { get; init; } = Array.Empty<ParticleSpriteFrame>();
+}
+
+public sealed class ParticleCollisionModule
+{
+    public bool Enabled { get; init; }
+    public int Type { get; init; } // 0 = Planes, 1 = World
+    public int Mode { get; init; } // 0 = 3D, 1 = 2D
+    public ParticleMinMaxCurve Dampen { get; init; } = ParticleMinMaxCurve.FromConstant(0f);
+    public ParticleMinMaxCurve Bounce { get; init; } = ParticleMinMaxCurve.FromConstant(1f);
+    public ParticleMinMaxCurve LifetimeLoss { get; init; } = ParticleMinMaxCurve.FromConstant(0f);
+    public float MinKillSpeed { get; init; }
+    public float MaxKillSpeed { get; init; } = float.PositiveInfinity;
+    public float RadiusScale { get; init; } = 1f;
+    public bool SendCollisionMessages { get; init; }
+    public bool CollidesWithDynamic { get; init; } = true;
+    public bool InteriorCollisions { get; init; }
+    public IReadOnlyList<ParticleCollisionPlane> Planes { get; init; } = Array.Empty<ParticleCollisionPlane>();
+}
+
+public sealed class ParticleTriggerModule
+{
+    public bool Enabled { get; init; }
+    public ParticleTriggerAction Inside { get; init; } = ParticleTriggerAction.Ignore;
+    public ParticleTriggerAction Outside { get; init; } = ParticleTriggerAction.Ignore;
+    public ParticleTriggerAction Enter { get; init; } = ParticleTriggerAction.Ignore;
+    public ParticleTriggerAction Exit { get; init; } = ParticleTriggerAction.Ignore;
+    public float RadiusScale { get; init; } = 1f;
+    public IReadOnlyList<ParticleTriggerVolume> Colliders { get; init; } = Array.Empty<ParticleTriggerVolume>();
+}
+
+public sealed class ParticleLightsModule
+{
+    public bool Enabled { get; init; }
+    public float Ratio { get; init; }
+    public int LightFileId { get; init; }
+    public long LightPathId { get; init; }
+    public bool RandomDistribution { get; init; } = true;
+    public bool UseParticleColor { get; init; } = true;
+    public bool SizeAffectsRange { get; init; } = true;
+    public bool AlphaAffectsIntensity { get; init; } = true;
+    public ParticleMinMaxCurve Range { get; init; } = ParticleMinMaxCurve.FromConstant(1f);
+    public ParticleMinMaxCurve Intensity { get; init; } = ParticleMinMaxCurve.FromConstant(1f);
+    public int MaxLights { get; init; } = 20;
 }
 
 public enum ParticleSubEmitterEventType
@@ -518,6 +666,9 @@ public sealed class ParticleTrailModule
     public bool SizeAffectsWidth { get; init; } = true;
     public bool SizeAffectsLifetime { get; init; }
     public bool InheritParticleColor { get; init; } = true;
+    public bool GenerateLightingData { get; init; }
+    public bool SplitSubEmitterRibbons { get; init; }
+    public bool AttachRibbonsToTransform { get; init; }
     public ParticleMinMaxGradient ColorOverLifetime { get; init; } = ParticleMinMaxGradient.FromColor(Vector4.One);
     public ParticleMinMaxCurve WidthOverTrail { get; init; } = ParticleMinMaxCurve.FromConstant(1f);
     public ParticleMinMaxGradient ColorOverTrail { get; init; } = ParticleMinMaxGradient.FromColor(Vector4.One);
@@ -555,6 +706,7 @@ public sealed class ParticleSubModule
 public sealed class ParticleMeshWireframe
 {
     public Vector3[] Vertices { get; init; } = Array.Empty<Vector3>();
+    public Vector3[] Normals { get; init; } = Array.Empty<Vector3>();
     public int[] TriangleIndices { get; init; } = Array.Empty<int>();
     public Vector2[] UVs { get; init; } = Array.Empty<Vector2>();
     public float BoundsRadius { get; init; } = 0.5f;
@@ -621,6 +773,18 @@ public sealed class ParticleEmitterSpec
     public float RandomDirectionAmount { get; init; }
     public float SphericalDirectionAmount { get; init; }
     public float RandomPositionAmount { get; init; }
+    public int ShapeMeshFileId { get; init; }
+    public long ShapeMeshPathId { get; init; }
+    public int ShapeMeshRendererFileId { get; init; }
+    public long ShapeMeshRendererPathId { get; init; }
+    public int ShapeSkinnedMeshRendererFileId { get; init; }
+    public long ShapeSkinnedMeshRendererPathId { get; init; }
+    public int ShapeSpriteFileId { get; init; }
+    public long ShapeSpritePathId { get; init; }
+    public int ShapeSpriteRendererFileId { get; init; }
+    public long ShapeSpriteRendererPathId { get; init; }
+    public ParticleMeshWireframe? ShapeMesh { get; init; }
+    public ParticleSpriteShapeGeometry? ShapeSprite { get; init; }
 
     // Lifetime & Dynamics modules
     public ParticleVelocityModule Velocity { get; init; } = new();
@@ -631,27 +795,54 @@ public sealed class ParticleEmitterSpec
     public ParticleRotationModule RotationOverLifetime { get; init; } = new();
     public ParticleNoiseModule Noise { get; init; } = new();
     public ParticleUvModule TextureSheetAnimation { get; init; } = new();
+    public ParticleCollisionModule Collision { get; init; } = new();
+    public ParticleTriggerModule Trigger { get; init; } = new();
+    public ParticleLightsModule Lights { get; init; } = new();
     public ParticleTrailModule Trails { get; init; } = new();
     public ParticleSubModule SubEmitters { get; init; } = new();
     public bool IsSubEmitterTarget { get; init; }
 
     // Renderer
     public ParticleRenderMode RenderMode { get; init; } = ParticleRenderMode.Billboard;
+    public ParticleRenderAlignment RenderAlignment { get; init; } = ParticleRenderAlignment.View;
+    public ParticleSortMode SortMode { get; init; } = ParticleSortMode.None;
+    public ParticleMeshDistribution MeshDistribution { get; init; } = ParticleMeshDistribution.UniformRandom;
+    public Vector4 MeshWeighting { get; init; } = Vector4.One;
+    public float CameraVelocityScale { get; init; }
     public float LengthScale { get; init; } = 2f;
     public float VelocityScale { get; init; }
     public float MinParticleSize { get; init; }
     public float MaxParticleSize { get; init; } = 0.5f;
+    public float SortingFudge { get; init; }
+    public uint SortingLayerID { get; init; }
+    public float NormalDirection { get; init; } = 1f;
+    public float ShadowBias { get; init; }
     public Vector3 Pivot { get; init; } = Vector3.Zero;
+    public Vector3 Flip { get; init; } = Vector3.Zero;
+    public bool AllowRoll { get; init; } = true;
+    public bool FreeformStretching { get; init; }
+    public bool RotateWithStretchDirection { get; init; } = true;
+    public ParticleMaskInteraction MaskInteraction { get; init; } = ParticleMaskInteraction.None;
     public int SortingOrder { get; init; }
+    public int RenderQueue { get; init; } = 3000;
     public string MaterialName { get; init; } = string.Empty;
     public string ShaderName { get; init; } = string.Empty;
     public ParticleBlendMode DetectedBlendMode { get; init; } = ParticleBlendMode.AlphaBlend;
     public Vector4 MaterialTint { get; init; } = Vector4.One;
     public string? TextureKey { get; init; }
+    public string? BumpTextureKey { get; init; }
     public Vector2 TextureScale { get; init; } = Vector2.One;
     public Vector2 TextureOffset { get; init; } = Vector2.Zero;
     public bool IsDistortionOnly { get; init; }
+    public bool SoftParticlesEnabled { get; init; }
+    public float SoftParticleInvFade { get; init; } = 1f;
+    public bool DistortionEnabled { get; init; }
+    public float DistortionStrength { get; init; }
+    public float DistortionBlend { get; init; } = 0.5f;
+    public float BumpScale { get; init; } = 1f;
+    public bool IsLitMaterial { get; init; }
     public ParticleMeshWireframe? MeshPreview { get; init; }
+    public IReadOnlyList<ParticleMeshWireframe> Meshes { get; init; } = Array.Empty<ParticleMeshWireframe>();
 
     public string ModuleSummary { get; init; } = string.Empty;
 

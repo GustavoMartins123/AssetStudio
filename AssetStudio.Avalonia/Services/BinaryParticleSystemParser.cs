@@ -19,13 +19,27 @@ public static class BinaryParticleSystemParser
     public sealed class ParsedBinaryRenderer
     {
         public bool Enabled { get; init; } = true;
+        public uint SortingLayerID { get; init; }
         public int SortingOrder { get; init; }
         public ParticleRenderMode RenderMode { get; init; } = ParticleRenderMode.Billboard;
+        public ParticleMeshDistribution MeshDistribution { get; init; } = ParticleMeshDistribution.UniformRandom;
+        public ParticleSortMode SortMode { get; init; } = ParticleSortMode.None;
+        public ParticleRenderAlignment RenderAlignment { get; init; } = ParticleRenderAlignment.View;
+        public ParticleMaskInteraction MaskInteraction { get; init; } = ParticleMaskInteraction.None;
         public float MinParticleSize { get; init; }
         public float MaxParticleSize { get; init; } = 0.5f;
+        public float CameraVelocityScale { get; init; }
         public float VelocityScale { get; init; }
         public float LengthScale { get; init; } = 2f;
+        public float SortingFudge { get; init; }
+        public float NormalDirection { get; init; } = 1f;
+        public float ShadowBias { get; init; }
         public NumVec3 Pivot { get; init; } = NumVec3.Zero;
+        public NumVec3 Flip { get; init; } = NumVec3.Zero;
+        public bool AllowRoll { get; init; } = true;
+        public bool FreeformStretching { get; init; }
+        public bool RotateWithStretchDirection { get; init; } = true;
+        public NumVec4 MeshWeightings { get; init; } = NumVec4.One;
         public PPtr<GameObject>? OwnerGameObject { get; init; }
         public PPtr<Material>[] Materials { get; init; } = Array.Empty<PPtr<Material>>();
         public PPtr<Mesh>[] Meshes { get; init; } = Array.Empty<PPtr<Mesh>>();
@@ -76,6 +90,11 @@ public static class BinaryParticleSystemParser
         public float RandomDirectionAmount { get; init; }
         public float SphericalDirectionAmount { get; init; }
         public float RandomPositionAmount { get; init; }
+        public PPtr<AsObject>? ShapeMeshPPtr { get; init; }
+        public PPtr<AsObject>? ShapeMeshRendererPPtr { get; init; }
+        public PPtr<AsObject>? ShapeSkinnedMeshRendererPPtr { get; init; }
+        public PPtr<AsObject>? ShapeSpritePPtr { get; init; }
+        public PPtr<AsObject>? ShapeSpriteRendererPPtr { get; init; }
 
         // EmissionModule
         public bool EmissionEnabled { get; init; } = true;
@@ -88,10 +107,16 @@ public static class BinaryParticleSystemParser
         public ParticleRotationModule RotationOverLifetime { get; init; } = new();
         public ParticleColorModule ColorOverLifetime { get; init; } = new();
         public ParticleUvModule TextureSheetAnimation { get; init; } = new();
+        public PPtr<AsObject>[] UvSpritePPtrs { get; init; } = Array.Empty<PPtr<AsObject>>();
         public ParticleVelocityModule Velocity { get; init; } = new();
         public ParticleForceModule Force { get; init; } = new();
         public ParticleClampVelocityModule ClampVelocity { get; init; } = new();
         public ParticleNoiseModule Noise { get; init; } = new();
+        public ParticleCollisionModule Collision { get; init; } = new();
+        public PPtr<AsObject>[] CollisionPlanePPtrs { get; init; } = Array.Empty<PPtr<AsObject>>();
+        public ParticleTriggerModule Trigger { get; init; } = new();
+        public PPtr<AsObject>[] TriggerColliderPPtrs { get; init; } = Array.Empty<PPtr<AsObject>>();
+        public ParticleLightsModule Lights { get; init; } = new();
         public ParticleTrailModule Trails { get; init; } = new();
         public ParticleSubModule SubEmitters { get; init; } = new();
     }
@@ -132,27 +157,54 @@ public static class BinaryParticleSystemParser
             long afterBasePos = reader.Position;
             var ver = reader.version;
 
-            // Attempt canonical version layout first; for Unity 2022.3+, if the 2022.3 layout
-            // does not match EOF cleanly, retry the 2022.2 pre-trail-streams layout.
-            if (TryReadRendererTail(reader, baseRenderer, ver, use2022_3TrailStreams: VersionAtLeast(ver, 2022, 3), out parsed))
+            uint sortingLayerId = 0u;
+            if (VersionAtLeast(ver, 4, 4))
             {
+                long sortingLayerOffset = afterBasePos - (VersionAtLeast(ver, 6000, 3) ? 12L : 8L);
+                if (sortingLayerOffset >= reader.byteStart && sortingLayerOffset + 4 <= afterBasePos)
+                {
+                    reader.Position = sortingLayerOffset;
+                    sortingLayerId = reader.ReadUInt32();
+                    reader.Position = afterBasePos;
+                }
+            }
+
+            // Attempt canonical version layout first; for Unity 2022.2+, compare against the alternate
+            // trail-streams layout when EOF is not reached cleanly.
+            bool canonicalTrailStreams = VersionAtLeast(ver, 2022, 3);
+            bool okCanonical = TryReadRendererTail(reader, baseRenderer, ver, sortingLayerId, canonicalTrailStreams, out var parsedCanonical, out long remCanonical);
+            if (okCanonical && remCanonical == 0)
+            {
+                parsed = parsedCanonical;
                 return true;
             }
 
             if (VersionAtLeast(ver, 2022, 2))
             {
                 reader.Position = afterBasePos;
-                if (TryReadRendererTail(reader, baseRenderer, ver, use2022_3TrailStreams: !VersionAtLeast(ver, 2022, 3), out parsed))
+                bool okAlt = TryReadRendererTail(reader, baseRenderer, ver, sortingLayerId, !canonicalTrailStreams, out var parsedAlt, out long remAlt);
+                if (okAlt && (!okCanonical || remAlt < remCanonical))
                 {
+                    parsed = parsedAlt;
                     return true;
                 }
+            }
+
+            if (okCanonical)
+            {
+                parsed = parsedCanonical;
+                return true;
             }
 
             // Partial fallback: preserve Renderer base materials & enabled state even if tail layout is unknown
             parsed = new ParsedBinaryRenderer
             {
                 Enabled = baseRenderer.m_Enabled,
+                SortingLayerID = sortingLayerId,
                 SortingOrder = baseRenderer.m_SortingOrder,
+                MaskInteraction = Enum.IsDefined(typeof(ParticleMaskInteraction), baseRenderer.m_MaskInteraction)
+                    ? (ParticleMaskInteraction)baseRenderer.m_MaskInteraction
+                    : ParticleMaskInteraction.None,
                 OwnerGameObject = baseRenderer.m_GameObject,
                 Materials = baseRenderer.m_Materials ?? Array.Empty<PPtr<Material>>()
             };
@@ -169,10 +221,13 @@ public static class BinaryParticleSystemParser
         ObjectReader reader,
         AsRenderer baseRenderer,
         int[] ver,
+        uint sortingLayerId,
         bool use2022_3TrailStreams,
-        out ParsedBinaryRenderer? parsed)
+        out ParsedBinaryRenderer? parsed,
+        out long remainingBytes)
     {
         parsed = null;
+        remainingBytes = long.MaxValue;
         try
         {
             if (reader.RemainingBytes < 4)
@@ -181,31 +236,35 @@ public static class BinaryParticleSystemParser
             }
 
             ushort renderModeRaw = reader.ReadUInt16();
+            byte meshDistRaw = 0;
+            ushort sortModeRaw;
             if (VersionAtLeast(ver, 2021, 2))
             {
-                _ = reader.ReadByte(); // m_MeshDistribution
-                _ = reader.ReadByte(); // m_SortMode
+                meshDistRaw = reader.ReadByte();
+                sortModeRaw = reader.ReadByte();
             }
             else
             {
-                _ = reader.ReadUInt16(); // m_SortMode
+                sortModeRaw = reader.ReadUInt16();
             }
 
             float minParticleSize = reader.ReadSingle();
             float maxParticleSize = reader.ReadSingle();
-            _ = reader.ReadSingle(); // m_CameraVelocityScale
+            float cameraVelocityScale = reader.ReadSingle();
             float velocityScale = reader.ReadSingle();
             float lengthScale = reader.ReadSingle();
-            _ = reader.ReadSingle(); // m_SortingFudge
-            _ = reader.ReadSingle(); // m_NormalDirection
+            float sortingFudge = reader.ReadSingle();
+            float normalDirection = reader.ReadSingle();
+            float shadowBias = 0f;
             if (VersionAtLeast(ver, 2018, 3))
             {
-                _ = reader.ReadSingle(); // m_ShadowBias
+                shadowBias = reader.ReadSingle();
             }
 
+            int renderAlignmentRaw = 0;
             if (VersionAtLeast(ver, 5, 3))
             {
-                _ = reader.ReadInt32(); // m_RenderAlignment
+                renderAlignmentRaw = reader.ReadInt32();
             }
 
             NumVec3 pivot = NumVec3.Zero;
@@ -213,18 +272,23 @@ public static class BinaryParticleSystemParser
             {
                 pivot = ReadVec3(reader);
             }
+            NumVec3 flip = NumVec3.Zero;
             if (VersionAtLeast(ver, 2018, 3))
             {
-                _ = ReadVec3(reader); // m_Flip
+                flip = ReadVec3(reader);
             }
+
+            bool allowRoll = true;
+            bool freeformStretching = false;
+            bool rotateWithStretchDirection = true;
 
             if (use2022_3TrailStreams)
             {
                 _ = reader.ReadBoolean(); // m_EnableGPUInstancing
                 _ = reader.ReadBoolean(); // m_ApplyActiveColorSpace
-                _ = reader.ReadBoolean(); // m_AllowRoll
-                _ = reader.ReadBoolean(); // m_FreeformStretching
-                _ = reader.ReadBoolean(); // m_RotateWithStretchDirection
+                allowRoll = reader.ReadBoolean();
+                freeformStretching = reader.ReadBoolean();
+                rotateWithStretchDirection = reader.ReadBoolean();
                 reader.AlignStream();
                 _ = reader.ReadBoolean(); // m_UseCustomVertexStreams
                 reader.AlignStream();
@@ -246,12 +310,12 @@ public static class BinaryParticleSystemParser
                 }
                 if (VersionAtLeast(ver, 2018, 3))
                 {
-                    _ = reader.ReadBoolean(); // m_AllowRoll
+                    allowRoll = reader.ReadBoolean();
                 }
                 if (VersionAtLeast(ver, 2020, 1))
                 {
-                    _ = reader.ReadBoolean(); // m_FreeformStretching
-                    _ = reader.ReadBoolean(); // m_RotateWithStretchDirection
+                    freeformStretching = reader.ReadBoolean();
+                    rotateWithStretchDirection = reader.ReadBoolean();
                 }
                 reader.AlignStream();
 
@@ -265,10 +329,11 @@ public static class BinaryParticleSystemParser
                 }
             }
 
+            int ptrBytes = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
             var meshes = new List<PPtr<Mesh>>(4);
             for (int i = 0; i < 4; i++)
             {
-                if (reader.RemainingBytes < 8)
+                if (reader.RemainingBytes < ptrBytes)
                 {
                     return false;
                 }
@@ -279,25 +344,23 @@ public static class BinaryParticleSystemParser
                 }
             }
 
+            NumVec4 meshWeightings = NumVec4.One;
             if (VersionAtLeast(ver, 2021, 2) && reader.RemainingBytes >= 16)
             {
-                _ = reader.ReadSingle(); // m_MeshWeighting
-                _ = reader.ReadSingle(); // m_MeshWeighting1
-                _ = reader.ReadSingle(); // m_MeshWeighting2
-                _ = reader.ReadSingle(); // m_MeshWeighting3
+                meshWeightings = new NumVec4(
+                    SanitizeFinite(reader.ReadSingle(), 1f),
+                    SanitizeFinite(reader.ReadSingle(), 1f),
+                    SanitizeFinite(reader.ReadSingle(), 1f),
+                    SanitizeFinite(reader.ReadSingle(), 1f));
             }
 
-            if (VersionAtLeast(ver, 2017, 1) && reader.RemainingBytes >= 4)
+            int maskInteractionRaw = baseRenderer.m_MaskInteraction;
+            if (VersionAtLeast(ver, 2017, 1) && !VersionAtLeast(ver, 6000, 3) && reader.RemainingBytes >= 4)
             {
-                _ = reader.ReadInt32(); // m_MaskInteraction
+                maskInteractionRaw = reader.ReadInt32();
             }
 
-            // Sanity checks: must not overshoot object size, and renderMode/scalars must be valid.
-            if (reader.RemainingBytes < 0 || reader.RemainingBytes > 32)
-            {
-                return false;
-            }
-            if (renderModeRaw > 6)
+            if (reader.RemainingBytes < 0 || renderModeRaw > 6)
             {
                 return false;
             }
@@ -305,17 +368,44 @@ public static class BinaryParticleSystemParser
             var renderMode = Enum.IsDefined(typeof(ParticleRenderMode), (int)renderModeRaw)
                 ? (ParticleRenderMode)renderModeRaw
                 : ParticleRenderMode.Billboard;
+            var meshDistribution = Enum.IsDefined(typeof(ParticleMeshDistribution), (int)meshDistRaw)
+                ? (ParticleMeshDistribution)meshDistRaw
+                : ParticleMeshDistribution.UniformRandom;
+            var sortMode = Enum.IsDefined(typeof(ParticleSortMode), (int)sortModeRaw)
+                ? (ParticleSortMode)sortModeRaw
+                : ParticleSortMode.None;
+            var renderAlignment = Enum.IsDefined(typeof(ParticleRenderAlignment), renderAlignmentRaw)
+                ? (ParticleRenderAlignment)renderAlignmentRaw
+                : ParticleRenderAlignment.View;
+            var maskInteraction = Enum.IsDefined(typeof(ParticleMaskInteraction), maskInteractionRaw)
+                ? (ParticleMaskInteraction)maskInteractionRaw
+                : ParticleMaskInteraction.None;
 
+            remainingBytes = reader.RemainingBytes;
             parsed = new ParsedBinaryRenderer
             {
                 Enabled = baseRenderer.m_Enabled,
+                SortingLayerID = sortingLayerId,
                 SortingOrder = baseRenderer.m_SortingOrder,
                 RenderMode = renderMode,
-                MinParticleSize = ClampFinite(minParticleSize, 0f, 10f, 0f),
-                MaxParticleSize = ClampFinite(maxParticleSize, 0.01f, 10f, 0.5f),
-                VelocityScale = ClampFinite(velocityScale, -50f, 50f, 0f),
-                LengthScale = ClampFinite(lengthScale, -50f, 50f, 2f),
+                MeshDistribution = meshDistribution,
+                SortMode = sortMode,
+                RenderAlignment = renderAlignment,
+                MaskInteraction = maskInteraction,
+                MinParticleSize = MathF.Max(0f, SanitizeFinite(minParticleSize, 0f)),
+                MaxParticleSize = MathF.Max(0f, SanitizeFinite(maxParticleSize, 0.5f)),
+                CameraVelocityScale = SanitizeFinite(cameraVelocityScale, 0f),
+                VelocityScale = SanitizeFinite(velocityScale, 0f),
+                LengthScale = SanitizeFinite(lengthScale, 2f),
+                SortingFudge = SanitizeFinite(sortingFudge, 0f),
+                NormalDirection = Math.Clamp(SanitizeFinite(normalDirection, 1f), 0f, 1f),
+                ShadowBias = SanitizeFinite(shadowBias, 0f),
                 Pivot = SanitizeVec3(pivot),
+                Flip = SanitizeVec3(flip),
+                AllowRoll = allowRoll,
+                FreeformStretching = freeformStretching,
+                RotateWithStretchDirection = rotateWithStretchDirection,
+                MeshWeightings = meshWeightings,
                 OwnerGameObject = baseRenderer.m_GameObject,
                 Materials = baseRenderer.m_Materials ?? Array.Empty<PPtr<Material>>(),
                 Meshes = meshes.ToArray()
@@ -365,7 +455,7 @@ public static class BinaryParticleSystemParser
             var ownerGo = new PPtr<GameObject>(reader);
 
             float lengthInSec = reader.ReadSingle();
-            if (!float.IsFinite(lengthInSec) || lengthInSec < 0.001f || lengthInSec > 100_000f)
+            if (!float.IsFinite(lengthInSec) || lengthInSec <= 0f)
             {
                 return false;
             }
@@ -479,7 +569,7 @@ public static class BinaryParticleSystemParser
             }
 
             int maxNumParticles = reader.ReadInt32();
-            if (maxNumParticles < 0 || maxNumParticles > 50_000_000)
+            if (maxNumParticles < 0)
             {
                 return false;
             }
@@ -523,6 +613,12 @@ public static class BinaryParticleSystemParser
             float randomDirectionAmount = 0f;
             float sphericalDirectionAmount = 0f;
             float randomPositionAmount = 0f;
+            PPtr<AsObject>? shapeMeshPtr = null;
+            PPtr<AsObject>? shapeMeshRendererPtr = null;
+            PPtr<AsObject>? shapeSkinnedMeshRendererPtr = null;
+            PPtr<AsObject>? shapeSpritePtr = null;
+            PPtr<AsObject>? shapeSpriteRendererPtr = null;
+            int ptrBytes = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
 
             if (!VersionAtLeast(ver, 5, 6))
             {
@@ -537,9 +633,9 @@ public static class BinaryParticleSystemParser
                 }
                 arc = reader.ReadSingle();
                 _ = reader.ReadInt32(); // placementMode
-                SkipPPtr(reader); // m_Mesh
-                SkipPPtr(reader); // m_MeshRenderer
-                SkipPPtr(reader); // m_SkinnedMeshRenderer
+                shapeMeshPtr = ReadObjectPPtr(reader);
+                shapeMeshRendererPtr = ReadObjectPPtr(reader);
+                shapeSkinnedMeshRendererPtr = ReadObjectPPtr(reader);
                 _ = reader.ReadInt32(); // m_MeshMaterialIndex
                 _ = reader.ReadSingle(); // m_MeshNormalOffset
                 if (VersionAtLeast(ver, 5, 5))
@@ -573,9 +669,9 @@ public static class BinaryParticleSystemParser
                 radius = ReadMultiModeParameter(reader, ver, hasValue: true);
                 arc = ReadMultiModeParameter(reader, ver, hasValue: true);
                 _ = reader.ReadInt32(); // placementMode
-                SkipPPtr(reader); // m_Mesh
-                SkipPPtr(reader); // m_MeshRenderer
-                SkipPPtr(reader); // m_SkinnedMeshRenderer
+                shapeMeshPtr = ReadObjectPPtr(reader);
+                shapeMeshRendererPtr = ReadObjectPPtr(reader);
+                shapeSkinnedMeshRendererPtr = ReadObjectPPtr(reader);
                 _ = reader.ReadInt32(); // m_MeshMaterialIndex
                 _ = reader.ReadSingle(); // m_MeshNormalOffset
                 _ = reader.ReadSingle(); // m_MeshScale
@@ -607,21 +703,21 @@ public static class BinaryParticleSystemParser
                     {
                         _ = ReadMultiModeParameter(reader, ver, hasValue: false); // m_MeshSpawn
                     }
-                    SkipPPtr(reader); // m_Mesh
-                    SkipPPtr(reader); // m_MeshRenderer
-                    SkipPPtr(reader); // m_SkinnedMeshRenderer
+                    shapeMeshPtr = ReadObjectPPtr(reader);
+                    shapeMeshRendererPtr = ReadObjectPPtr(reader);
+                    shapeSkinnedMeshRendererPtr = ReadObjectPPtr(reader);
                     if (VersionAtLeast(ver, 2018, 2))
                     {
-                        SkipPPtr(reader); // m_Sprite
-                        SkipPPtr(reader); // m_SpriteRenderer
+                        shapeSpritePtr = ReadObjectPPtr(reader);
+                        shapeSpriteRendererPtr = ReadObjectPPtr(reader);
                     }
                 }
                 else
                 {
                     // 2017.1 - 2017.2
-                    SkipPPtr(reader); // m_Mesh
-                    SkipPPtr(reader); // m_MeshRenderer
-                    SkipPPtr(reader); // m_SkinnedMeshRenderer
+                    shapeMeshPtr = ReadObjectPPtr(reader);
+                    shapeMeshRendererPtr = ReadObjectPPtr(reader);
+                    shapeSkinnedMeshRendererPtr = ReadObjectPPtr(reader);
                     _ = reader.ReadInt32(); // m_MeshMaterialIndex
                     _ = reader.ReadSingle(); // m_MeshNormalOffset
                 }
@@ -720,7 +816,7 @@ public static class BinaryParticleSystemParser
                 _ = reader.ReadInt32(); // m_BurstCount
                 reader.AlignStream();
                 int burstVecCount = reader.ReadInt32();
-                if (burstVecCount < 0 || burstVecCount > 4096)
+                if (burstVecCount < 0 || burstVecCount > reader.RemainingBytes / 4)
                 {
                     return false;
                 }
@@ -816,84 +912,114 @@ public static class BinaryParticleSystemParser
                 Gradient = colorGrad
             };
 
-            // 7. UVModule
+            // UVModule
             bool uvEnabled = reader.ReadBoolean();
             reader.AlignStream();
+            int uvModeRaw = 0;
             if (VersionAtLeast(ver, 2017, 1))
             {
-                _ = reader.ReadInt32(); // mode
+                uvModeRaw = reader.ReadInt32();
             }
+            int uvTimeModeRaw = 0;
+            float uvFps = 30f;
             if (VersionAtLeast(ver, 2018, 3))
             {
-                _ = reader.ReadInt32(); // timeMode
-                _ = reader.ReadSingle(); // fps
+                uvTimeModeRaw = reader.ReadInt32();
+                uvFps = reader.ReadSingle();
             }
             var uvFrameOverTime = ReadMinMaxCurve(reader, ver);
             var uvStartFrame = VersionAtLeast(ver, 5, 4)
                 ? ReadMinMaxCurve(reader, ver)
                 : ParticleMinMaxCurve.FromConstant(0f);
+            NumVec2 uvSpeedRange = new NumVec2(0f, 1f);
             if (VersionAtLeast(ver, 2018, 3))
             {
-                _ = reader.ReadSingle(); // speedRange.x
-                _ = reader.ReadSingle(); // speedRange.y
+                float sMin = reader.ReadSingle();
+                float sMax = reader.ReadSingle();
+                uvSpeedRange = new NumVec2(SanitizeFinite(sMin, 0f), SanitizeFinite(sMax, 1f));
             }
             int tilesX = reader.ReadInt32();
             int tilesY = reader.ReadInt32();
             int animationType = reader.ReadInt32();
             int rowIndex = reader.ReadInt32();
             float cycles = reader.ReadSingle();
+            int uvChannelMask = -1;
             if (VersionAtLeast(ver, 5, 4))
             {
-                _ = reader.ReadInt32(); // uvChannelMask
+                uvChannelMask = reader.ReadInt32();
             }
+            float flipU = 0f;
+            float flipV = 0f;
             if (VersionAtLeast(ver, 5, 5) && !VersionAtLeast(ver, 2018, 3))
             {
-                _ = reader.ReadSingle(); // flipU
-                _ = reader.ReadSingle(); // flipV
+                flipU = reader.ReadSingle();
+                flipV = reader.ReadSingle();
             }
+            int rowModeRaw = 0;
             if (VersionAtLeast(ver, 2019, 1))
             {
-                _ = reader.ReadInt32(); // rowMode
+                rowModeRaw = reader.ReadInt32();
             }
             else
             {
-                _ = reader.ReadBoolean(); // randomRow
+                bool randomRow = reader.ReadBoolean();
+                rowModeRaw = randomRow ? (int)ParticleUvRowMode.Random : (int)ParticleUvRowMode.Custom;
                 reader.AlignStream();
             }
+            var uvSprites = new List<PPtr<AsObject>>();
             if (VersionAtLeast(ver, 2017, 1))
             {
                 int spriteCount = reader.ReadInt32();
-                if (spriteCount < 0 || spriteCount > 4096)
+                if (spriteCount < 0 || spriteCount > reader.RemainingBytes / ptrBytes)
                 {
                     return false;
                 }
                 for (int i = 0; i < spriteCount; i++)
                 {
-                    SkipPPtr(reader); // SpriteData.sprite
+                    var sp = ReadObjectPPtr(reader);
+                    if (sp != null && !sp.IsNull)
+                    {
+                        uvSprites.Add(sp);
+                    }
                 }
                 reader.AlignStream();
             }
             if (VersionAtLeast(ver, 2018, 3))
             {
-                _ = reader.ReadSingle(); // flipU
-                _ = reader.ReadSingle(); // flipV
+                flipU = reader.ReadSingle();
+                flipV = reader.ReadSingle();
             }
 
-            if (tilesX < 0 || tilesX > 256 || tilesY < 0 || tilesY > 256)
+            if (tilesX < 0 || tilesY < 0)
             {
                 return false;
+            }
+
+            var uvSpriteFrames = new ParticleSpriteFrame[uvSprites.Count];
+            for (int i = 0; i < uvSprites.Count; i++)
+            {
+                uvSpriteFrames[i] = new ParticleSpriteFrame(uvSprites[i].m_FileID, uvSprites[i].m_PathID, new NumVec4(0f, 0f, 1f, 1f));
             }
 
             var uvModule = new ParticleUvModule
             {
                 Enabled = uvEnabled,
-                TilesX = Math.Clamp(tilesX, 1, 64),
-                TilesY = Math.Clamp(tilesY, 1, 64),
+                Mode = Enum.IsDefined(typeof(ParticleUvMode), uvModeRaw) ? (ParticleUvMode)uvModeRaw : ParticleUvMode.Grid,
+                TimeMode = Enum.IsDefined(typeof(ParticleUvTimeMode), uvTimeModeRaw) ? (ParticleUvTimeMode)uvTimeModeRaw : ParticleUvTimeMode.Lifetime,
+                Fps = MathF.Max(0f, SanitizeFinite(uvFps, 30f)),
+                SpeedRange = uvSpeedRange,
+                TilesX = Math.Max(1, tilesX),
+                TilesY = Math.Max(1, tilesY),
                 AnimationType = animationType,
+                RowMode = Enum.IsDefined(typeof(ParticleUvRowMode), rowModeRaw) ? (ParticleUvRowMode)rowModeRaw : ParticleUvRowMode.Custom,
                 RowIndex = Math.Max(0, rowIndex),
-                Cycles = ClampFinite(cycles, 0f, 100f, 1f),
+                Cycles = MathF.Max(0f, SanitizeFinite(cycles, 1f)),
+                UvChannelMask = uvChannelMask,
+                FlipU = Math.Clamp(SanitizeFinite(flipU, 0f), 0f, 1f),
+                FlipV = Math.Clamp(SanitizeFinite(flipV, 0f), 0f, 1f),
                 FrameOverTime = uvFrameOverTime,
-                StartFrame = uvStartFrame
+                StartFrame = uvStartFrame,
+                Sprites = uvSpriteFrames
             };
 
             // 8. VelocityModule
@@ -990,7 +1116,7 @@ public static class BinaryParticleSystemParser
                 _ = reader.ReadInt32(); // influenceFilter
                 _ = reader.ReadUInt32(); // influenceMask (BitField)
                 int infCount = reader.ReadInt32();
-                if (infCount < 0 || infCount > 4096) return false;
+                if (infCount < 0 || infCount > reader.RemainingBytes / ptrBytes) return false;
                 for (int i = 0; i < infCount; i++) SkipPPtr(reader);
                 reader.AlignStream();
             }
@@ -1023,36 +1149,30 @@ public static class BinaryParticleSystemParser
                 Drag = clampDrag
             };
 
-            // 14. NoiseModule (5.5+)
+            // NoiseModule (5.5+)
             var noiseModule = new ParticleNoiseModule();
             if (VersionAtLeast(ver, 5, 5) && reader.RemainingBytes >= 4)
             {
                 bool noiseEnabled = reader.ReadBoolean();
                 reader.AlignStream();
                 var noiseStrength = ReadMinMaxCurve(reader, ver);
-                _ = ReadMinMaxCurve(reader, ver); // strengthY
-                _ = ReadMinMaxCurve(reader, ver); // strengthZ
-                _ = reader.ReadBoolean(); // separateAxes
+                var noiseStrengthY = ReadMinMaxCurve(reader, ver);
+                var noiseStrengthZ = ReadMinMaxCurve(reader, ver);
+                bool noiseSeparateAxes = reader.ReadBoolean();
                 reader.AlignStream();
                 float noiseFreq = reader.ReadSingle();
-                _ = reader.ReadBoolean(); // damping
+                bool noiseDamping = reader.ReadBoolean();
                 reader.AlignStream();
-                _ = reader.ReadInt32(); // octaves
-                _ = reader.ReadSingle(); // octaveMultiplier
-                _ = reader.ReadSingle(); // octaveScale
+                int noiseOctaves = reader.ReadInt32();
+                float noiseOctaveMultiplier = reader.ReadSingle();
+                float noiseOctaveScale = reader.ReadSingle();
                 _ = reader.ReadInt32(); // quality
                 var noiseScroll = ReadMinMaxCurve(reader, ver);
 
-                noiseModule = new ParticleNoiseModule
-                {
-                    Enabled = noiseEnabled,
-                    Frequency = ClampFinite(noiseFreq, 0.01f, 50f, 0.5f),
-                    Strength = noiseStrength,
-                    ScrollSpeed = ClampFinite(noiseScroll.Evaluate(0f, 0.5f), -50f, 50f, 0f)
-                };
+                var noisePosAmount = ParticleMinMaxCurve.FromConstant(1f);
+                var noiseRotAmount = ParticleMinMaxCurve.FromConstant(0f);
+                var noiseSizeAmount = ParticleMinMaxCurve.FromConstant(0f);
 
-                // NoiseModule tail (remap, remapY, remapZ, remapEnabled, and 2017.1+ amount curves).
-                // Guard RemainingBytes so older minimal synthetic buffers truncated after scrollSpeed still parse.
                 if (reader.RemainingBytes >= 4)
                 {
                     _ = ReadMinMaxCurve(reader, ver); // remap
@@ -1062,23 +1182,44 @@ public static class BinaryParticleSystemParser
                     if (VersionAtLeast(ver, 2017, 1))
                     {
                         reader.AlignStream();
-                        _ = ReadMinMaxCurve(reader, ver); // positionAmount
-                        _ = ReadMinMaxCurve(reader, ver); // rotationAmount
-                        _ = ReadMinMaxCurve(reader, ver); // sizeAmount
+                        noisePosAmount = ReadMinMaxCurve(reader, ver);
+                        noiseRotAmount = ReadMinMaxCurve(reader, ver);
+                        noiseSizeAmount = ReadMinMaxCurve(reader, ver);
                     }
-                    // Note: in Unity 5.5 - 5.6 remapEnabled has MetaFlag=0 (no align before SizeBySpeedModule.enabled).
                 }
+
+                noiseModule = new ParticleNoiseModule
+                {
+                    Enabled = noiseEnabled,
+                    SeparateAxes = noiseSeparateAxes,
+                    Frequency = MathF.Max(1e-4f, SanitizeFinite(noiseFreq, 0.5f)),
+                    Strength = noiseStrength,
+                    StrengthY = noiseStrengthY,
+                    StrengthZ = noiseStrengthZ,
+                    Damping = noiseDamping,
+                    Octaves = Math.Max(1, noiseOctaves),
+                    OctaveMultiplier = SanitizeFinite(noiseOctaveMultiplier, 0.5f),
+                    OctaveScale = SanitizeFinite(noiseOctaveScale, 2f),
+                    ScrollSpeed = SanitizeFinite(noiseScroll.Evaluate(0f, 0.5f), 0f),
+                    ScrollSpeedCurve = noiseScroll,
+                    PositionAmount = noisePosAmount,
+                    RotationAmount = noiseRotAmount,
+                    SizeAmount = noiseSizeAmount
+                };
             }
 
-            // Modules 15 - 22: SizeBySpeed, RotationBySpeed, ColorBySpeed, Collision, Trigger (5.4+),
-            // SubModule (5.3+), LightsModule (5.5+), TrailModule (5.5+).
-            // Guard RemainingBytes so minimal buffers truncated at NoiseModule continue to succeed cleanly.
+            // Remaining lifetime, collision, trigger, sub-emitter, lights, and trail modules.
+            var collisionModule = new ParticleCollisionModule();
+            var collisionPlanePtrs = new List<PPtr<AsObject>>();
+            var triggerModule = new ParticleTriggerModule();
+            var triggerColliderPtrs = new List<PPtr<AsObject>>();
+            var lightsModule = new ParticleLightsModule();
             var subModule = new ParticleSubModule();
             var trailModule = new ParticleTrailModule();
 
             if (reader.RemainingBytes >= 4)
             {
-                // 15. SizeBySpeedModule
+                // SizeBySpeedModule
                 _ = reader.ReadBoolean(); // enabled
                 reader.AlignStream();
                 _ = ReadMinMaxCurve(reader, ver); // curve
@@ -1095,7 +1236,7 @@ public static class BinaryParticleSystemParser
                     reader.AlignStream();
                 }
 
-                // 16. RotationBySpeedModule
+                // RotationBySpeedModule
                 _ = reader.ReadBoolean(); // enabled
                 reader.AlignStream();
                 _ = ReadMinMaxCurve(reader, ver); // x
@@ -1106,18 +1247,18 @@ public static class BinaryParticleSystemParser
                 _ = reader.ReadSingle(); // range.x
                 _ = reader.ReadSingle(); // range.y
 
-                // 17. ColorBySpeedModule
+                // ColorBySpeedModule
                 _ = reader.ReadBoolean(); // enabled
                 reader.AlignStream();
                 _ = ReadMinMaxGradient(reader, ver); // gradient
                 _ = reader.ReadSingle(); // range.x
                 _ = reader.ReadSingle(); // range.y
 
-                // 18. CollisionModule
-                _ = reader.ReadBoolean(); // enabled
+                // CollisionModule
+                bool colEnabled = reader.ReadBoolean();
                 reader.AlignStream();
-                _ = reader.ReadInt32(); // type
-                _ = reader.ReadInt32(); // collisionMode
+                int colType = reader.ReadInt32();
+                int colMode = reader.ReadInt32();
                 if (VersionAtLeast(ver, 2017, 1))
                 {
                     _ = reader.ReadSingle(); // colliderForce
@@ -1129,62 +1270,118 @@ public static class BinaryParticleSystemParser
                 if (VersionAtLeast(ver, 2020, 2))
                 {
                     int planeCount = reader.ReadInt32();
-                    if (planeCount < 0 || planeCount > 4096) return false;
-                    for (int i = 0; i < planeCount; i++) SkipPPtr(reader);
+                    if (planeCount < 0 || planeCount > reader.RemainingBytes / ptrBytes) return false;
+                    for (int i = 0; i < planeCount; i++)
+                    {
+                        var planePtr = ReadObjectPPtr(reader);
+                        if (planePtr != null && !planePtr.IsNull)
+                        {
+                            collisionPlanePtrs.Add(planePtr);
+                        }
+                    }
                     reader.AlignStream();
                 }
                 else
                 {
-                    for (int i = 0; i < 6; i++) SkipPPtr(reader); // plane0..plane5
+                    for (int i = 0; i < 6; i++)
+                    {
+                        var planePtr = ReadObjectPPtr(reader);
+                        if (planePtr != null && !planePtr.IsNull)
+                        {
+                            collisionPlanePtrs.Add(planePtr);
+                        }
+                    }
                 }
-                _ = ReadMinMaxCurve(reader, ver); // m_Dampen
-                _ = ReadMinMaxCurve(reader, ver); // m_Bounce
-                _ = ReadMinMaxCurve(reader, ver); // m_EnergyLossOnCollision
-                _ = reader.ReadSingle(); // minKillSpeed
-                if (VersionAtLeast(ver, 5, 4))
-                {
-                    _ = reader.ReadSingle(); // maxKillSpeed
-                }
-                _ = reader.ReadSingle(); // radiusScale
+                var colDampen = ReadMinMaxCurve(reader, ver);
+                var colBounce = ReadMinMaxCurve(reader, ver);
+                var colEnergyLoss = ReadMinMaxCurve(reader, ver);
+                float colMinKill = reader.ReadSingle();
+                float colMaxKill = VersionAtLeast(ver, 5, 4) ? reader.ReadSingle() : float.PositiveInfinity;
+                float colRadiusScale = reader.ReadSingle();
                 _ = reader.ReadUInt32(); // collidesWith (BitField)
                 _ = reader.ReadInt32(); // maxCollisionShapes
                 _ = reader.ReadInt32(); // quality
                 _ = reader.ReadSingle(); // voxelSize
-                _ = reader.ReadBoolean(); // collisionMessages
-                _ = reader.ReadBoolean(); // collidesWithDynamic
-                _ = reader.ReadBoolean(); // interiorCollisions
+                bool colMessages = reader.ReadBoolean();
+                bool colDynamic = reader.ReadBoolean();
+                bool colInterior = reader.ReadBoolean();
                 reader.AlignStream();
 
-                // 19. TriggerModule (5.4+; absent in 5.3)
+                collisionModule = new ParticleCollisionModule
+                {
+                    Enabled = colEnabled,
+                    Type = colType,
+                    Mode = colMode,
+                    Dampen = colDampen,
+                    Bounce = colBounce,
+                    LifetimeLoss = colEnergyLoss,
+                    MinKillSpeed = MathF.Max(0f, SanitizeFinite(colMinKill, 0f)),
+                    MaxKillSpeed = float.IsFinite(colMaxKill) && colMaxKill > 0f ? colMaxKill : float.PositiveInfinity,
+                    RadiusScale = MathF.Max(0f, SanitizeFinite(colRadiusScale, 1f)),
+                    SendCollisionMessages = colMessages,
+                    CollidesWithDynamic = colDynamic,
+                    InteriorCollisions = colInterior
+                };
+
+                // TriggerModule (5.4+)
                 if (VersionAtLeast(ver, 5, 4))
                 {
-                    _ = reader.ReadBoolean(); // enabled
+                    bool trigEnabled = reader.ReadBoolean();
                     reader.AlignStream();
+                    int trigInside;
+                    int trigOutside;
+                    int trigEnter;
+                    int trigExit;
+                    float trigRadiusScale;
                     if (VersionAtLeast(ver, 2020, 2))
                     {
-                        _ = reader.ReadInt32(); // inside
-                        _ = reader.ReadInt32(); // outside
-                        _ = reader.ReadInt32(); // enter
-                        _ = reader.ReadInt32(); // exit
+                        trigInside = reader.ReadInt32();
+                        trigOutside = reader.ReadInt32();
+                        trigEnter = reader.ReadInt32();
+                        trigExit = reader.ReadInt32();
                         _ = reader.ReadInt32(); // colliderQueryMode
-                        _ = reader.ReadSingle(); // radiusScale
+                        trigRadiusScale = reader.ReadSingle();
                         int primCount = reader.ReadInt32();
-                        if (primCount < 0 || primCount > 4096) return false;
-                        for (int i = 0; i < primCount; i++) SkipPPtr(reader);
+                        if (primCount < 0 || primCount > reader.RemainingBytes / ptrBytes) return false;
+                        for (int i = 0; i < primCount; i++)
+                        {
+                            var primPtr = ReadObjectPPtr(reader);
+                            if (primPtr != null && !primPtr.IsNull)
+                            {
+                                triggerColliderPtrs.Add(primPtr);
+                            }
+                        }
                         reader.AlignStream();
                     }
                     else
                     {
-                        for (int i = 0; i < 6; i++) SkipPPtr(reader); // collisionShape0..5
-                        _ = reader.ReadInt32(); // inside
-                        _ = reader.ReadInt32(); // outside
-                        _ = reader.ReadInt32(); // enter
-                        _ = reader.ReadInt32(); // exit
-                        _ = reader.ReadSingle(); // radiusScale
+                        for (int i = 0; i < 6; i++)
+                        {
+                            var primPtr = ReadObjectPPtr(reader);
+                            if (primPtr != null && !primPtr.IsNull)
+                            {
+                                triggerColliderPtrs.Add(primPtr);
+                            }
+                        }
+                        trigInside = reader.ReadInt32();
+                        trigOutside = reader.ReadInt32();
+                        trigEnter = reader.ReadInt32();
+                        trigExit = reader.ReadInt32();
+                        trigRadiusScale = reader.ReadSingle();
                     }
+
+                    triggerModule = new ParticleTriggerModule
+                    {
+                        Enabled = trigEnabled,
+                        Inside = Enum.IsDefined(typeof(ParticleTriggerAction), trigInside) ? (ParticleTriggerAction)trigInside : ParticleTriggerAction.Ignore,
+                        Outside = Enum.IsDefined(typeof(ParticleTriggerAction), trigOutside) ? (ParticleTriggerAction)trigOutside : ParticleTriggerAction.Ignore,
+                        Enter = Enum.IsDefined(typeof(ParticleTriggerAction), trigEnter) ? (ParticleTriggerAction)trigEnter : ParticleTriggerAction.Ignore,
+                        Exit = Enum.IsDefined(typeof(ParticleTriggerAction), trigExit) ? (ParticleTriggerAction)trigExit : ParticleTriggerAction.Ignore,
+                        RadiusScale = MathF.Max(0f, SanitizeFinite(trigRadiusScale, 1f))
+                    };
                 }
 
-                // 20. SubModule (5.3+)
+                // SubModule (5.3+)
                 if (reader.RemainingBytes >= 4)
                 {
                     bool subEnabled = reader.ReadBoolean();
@@ -1193,7 +1390,6 @@ public static class BinaryParticleSystemParser
 
                     if (!VersionAtLeast(ver, 5, 5))
                     {
-                        // Unity 5.3 - 5.4: 6 fixed PPtr slots (Birth x2, Collision x2, Death x2)
                         var legacyTypes = new[]
                         {
                             ParticleSubEmitterEventType.Birth,
@@ -1221,9 +1417,9 @@ public static class BinaryParticleSystemParser
                     }
                     else
                     {
-                        // Unity 5.5+: vector<SubEmitterData>
                         int subCount = reader.ReadInt32();
-                        if (subCount < 0 || subCount > 256) return false;
+                        int entryMinBytes = ptrBytes + 8;
+                        if (subCount < 0 || subCount > reader.RemainingBytes / entryMinBytes) return false;
                         for (int i = 0; i < subCount; i++)
                         {
                             var subPtr = new PPtr<AssetStudio.Object>(reader);
@@ -1246,7 +1442,7 @@ public static class BinaryParticleSystemParser
                                     InheritSize = (subProps & 2) != 0,
                                     InheritRotation = (subProps & 4) != 0,
                                     InheritLifetime = (subProps & 8) != 0,
-                                    EmitProbability = Math.Clamp(float.IsFinite(emitProb) ? emitProb : 1f, 0f, 1f)
+                                    EmitProbability = Math.Clamp(SanitizeFinite(emitProb, 1f), 0f, 1f)
                                 });
                             }
                         }
@@ -1263,23 +1459,38 @@ public static class BinaryParticleSystemParser
                     };
                 }
 
-                // 21. LightsModule (5.5+)
+                // LightsModule (5.5+)
                 if (VersionAtLeast(ver, 5, 5) && reader.RemainingBytes >= 4)
                 {
-                    _ = reader.ReadBoolean(); // enabled
+                    bool lightsEnabled = reader.ReadBoolean();
                     reader.AlignStream();
-                    _ = reader.ReadSingle(); // ratio
-                    SkipPPtr(reader); // light
-                    _ = reader.ReadBoolean(); // randomDistribution
-                    _ = reader.ReadBoolean(); // color
-                    _ = reader.ReadBoolean(); // range
-                    _ = reader.ReadBoolean(); // intensity
-                    _ = ReadMinMaxCurve(reader, ver); // rangeCurve
-                    _ = ReadMinMaxCurve(reader, ver); // intensityCurve
-                    _ = reader.ReadInt32(); // maxLights
+                    float lightsRatio = reader.ReadSingle();
+                    var lightPtr = ReadObjectPPtr(reader);
+                    bool lightsRandomDist = reader.ReadBoolean();
+                    bool lightsColor = reader.ReadBoolean();
+                    bool lightsRangeFlag = reader.ReadBoolean();
+                    bool lightsIntensityFlag = reader.ReadBoolean();
+                    var lightsRangeCurve = ReadMinMaxCurve(reader, ver);
+                    var lightsIntensityCurve = ReadMinMaxCurve(reader, ver);
+                    int lightsMax = reader.ReadInt32();
+
+                    lightsModule = new ParticleLightsModule
+                    {
+                        Enabled = lightsEnabled,
+                        Ratio = Math.Clamp(SanitizeFinite(lightsRatio, 0f), 0f, 1f),
+                        LightFileId = lightPtr?.m_FileID ?? 0,
+                        LightPathId = lightPtr?.m_PathID ?? 0L,
+                        RandomDistribution = lightsRandomDist,
+                        UseParticleColor = lightsColor,
+                        SizeAffectsRange = lightsRangeFlag,
+                        AlphaAffectsIntensity = lightsIntensityFlag,
+                        Range = lightsRangeCurve,
+                        Intensity = lightsIntensityCurve,
+                        MaxLights = Math.Max(0, lightsMax)
+                    };
                 }
 
-                // 22. TrailModule (5.5+)
+                // TrailModule (5.5+)
                 if (VersionAtLeast(ver, 5, 5) && reader.RemainingBytes >= 4)
                 {
                     bool trailEnabled = reader.ReadBoolean();
@@ -1295,8 +1506,8 @@ public static class BinaryParticleSystemParser
                         float tsx = reader.ReadSingle();
                         float tsy = reader.ReadSingle();
                         trailTexScale = new NumVec2(
-                            float.IsFinite(tsx) && MathF.Abs(tsx) > 1e-4f ? tsx : 1f,
-                            float.IsFinite(tsy) && MathF.Abs(tsy) > 1e-4f ? tsy : 1f);
+                            float.IsFinite(tsx) && MathF.Abs(tsx) > 1e-6f ? tsx : 1f,
+                            float.IsFinite(tsy) && MathF.Abs(tsy) > 1e-6f ? tsy : 1f);
                     }
                     int ribbonCount = VersionAtLeast(ver, 2017, 3) ? reader.ReadInt32() : 1;
                     if (VersionAtLeast(ver, 2018, 3))
@@ -1308,18 +1519,9 @@ public static class BinaryParticleSystemParser
                     bool sizeAffectsWidth = reader.ReadBoolean();
                     bool sizeAffectsLifetime = reader.ReadBoolean();
                     bool inheritParticleColor = reader.ReadBoolean();
-                    if (VersionAtLeast(ver, 2017, 1))
-                    {
-                        _ = reader.ReadBoolean(); // generateLightingData
-                    }
-                    if (VersionAtLeast(ver, 2017, 3))
-                    {
-                        _ = reader.ReadBoolean(); // splitSubEmitterRibbons
-                    }
-                    if (VersionAtLeast(ver, 2018, 3))
-                    {
-                        _ = reader.ReadBoolean(); // attachRibbonsToTransform
-                    }
+                    bool generateLightingData = VersionAtLeast(ver, 2017, 1) && reader.ReadBoolean();
+                    bool splitSubEmitterRibbons = VersionAtLeast(ver, 2017, 3) && reader.ReadBoolean();
+                    bool attachRibbonsToTransform = VersionAtLeast(ver, 2018, 3) && reader.ReadBoolean();
                     reader.AlignStream();
 
                     var trailColorOverLife = ReadMinMaxGradient(reader, ver);
@@ -1330,17 +1532,20 @@ public static class BinaryParticleSystemParser
                     {
                         Enabled = trailEnabled,
                         Mode = Math.Clamp(trailMode, 0, 1),
-                        Ratio = Math.Clamp(float.IsFinite(trailRatio) ? trailRatio : 1f, 0f, 1f),
+                        Ratio = Math.Clamp(SanitizeFinite(trailRatio, 1f), 0f, 1f),
                         Lifetime = trailLifetime,
-                        MinVertexDistance = ClampFinite(minVertDist, 0.005f, 100f, 0.2f),
+                        MinVertexDistance = MathF.Max(1e-4f, SanitizeFinite(minVertDist, 0.2f)),
                         TextureMode = Math.Clamp(texMode, 0, 3),
                         TextureScale = trailTexScale,
-                        RibbonCount = Math.Clamp(ribbonCount, 1, 64),
+                        RibbonCount = Math.Max(1, ribbonCount),
                         WorldSpace = worldSpace,
                         DieWithParticles = dieWithParticles,
                         SizeAffectsWidth = sizeAffectsWidth,
                         SizeAffectsLifetime = sizeAffectsLifetime,
                         InheritParticleColor = inheritParticleColor,
+                        GenerateLightingData = generateLightingData,
+                        SplitSubEmitterRibbons = splitSubEmitterRibbons,
+                        AttachRibbonsToTransform = attachRibbonsToTransform,
                         ColorOverLifetime = trailColorOverLife,
                         WidthOverTrail = widthOverTrail,
                         ColorOverTrail = trailColorOverTrail
@@ -1356,8 +1561,8 @@ public static class BinaryParticleSystemParser
             parsed = new ParsedBinaryParticleSystem
             {
                 OwnerGameObject = ownerGo,
-                Duration = ClampFinite(lengthInSec, 0.05f, 600f, 5f),
-                SimulationSpeed = ClampFinite(simulationSpeed, 0.01f, 50f, 1f),
+                Duration = MathF.Max(1e-4f, SanitizeFinite(lengthInSec, 5f)),
+                SimulationSpeed = MathF.Max(0f, SanitizeFinite(simulationSpeed, 1f)),
                 Looping = looping,
                 Prewarm = prewarm,
                 PlayOnAwake = playOnAwake,
@@ -1378,22 +1583,27 @@ public static class BinaryParticleSystemParser
                 StartRotationY = startRotY,
                 StartRotationZ = startRotZ,
                 GravityModifier = gravityModifier,
-                MaxParticles = Math.Clamp(maxNumParticles, 1, 10000),
+                MaxParticles = Math.Max(0, maxNumParticles),
                 ShapeEnabled = shapeEnabled,
                 ShapeType = shapeType,
-                Radius = ClampFinite(radius, 0.0001f, 1000f, 1f),
-                RadiusThickness = Math.Clamp(float.IsFinite(radiusThickness) ? radiusThickness : 1f, 0f, 1f),
-                AngleDegrees = ClampFinite(angle, 0f, 90f, 25f),
-                Length = ClampFinite(length, 0f, 500f, 5f),
-                ArcDegrees = ClampFinite(arc, 0f, 360f, 360f),
-                DonutRadius = ClampFinite(donutRadius, 0f, 100f, 0.2f),
+                Radius = MathF.Max(0f, SanitizeFinite(radius, 1f)),
+                RadiusThickness = Math.Clamp(SanitizeFinite(radiusThickness, 1f), 0f, 1f),
+                AngleDegrees = Math.Clamp(SanitizeFinite(angle, 25f), 0f, 90f),
+                Length = MathF.Max(0f, SanitizeFinite(length, 5f)),
+                ArcDegrees = Math.Clamp(SanitizeFinite(arc, 360f), 0f, 360f),
+                DonutRadius = MathF.Max(0f, SanitizeFinite(donutRadius, 0.2f)),
                 ShapePosition = SanitizeVec3(shapePosition),
                 ShapeRotationDegrees = SanitizeVec3(shapeRotation),
                 ShapeScale = SanitizeScale(shapeScale),
                 BoxThickness = SanitizeVec3(boxThickness),
-                RandomDirectionAmount = Math.Clamp(float.IsFinite(randomDirectionAmount) ? randomDirectionAmount : 0f, 0f, 1f),
-                SphericalDirectionAmount = Math.Clamp(float.IsFinite(sphericalDirectionAmount) ? sphericalDirectionAmount : 0f, 0f, 1f),
-                RandomPositionAmount = Math.Max(0f, float.IsFinite(randomPositionAmount) ? randomPositionAmount : 0f),
+                RandomDirectionAmount = Math.Clamp(SanitizeFinite(randomDirectionAmount, 0f), 0f, 1f),
+                SphericalDirectionAmount = Math.Clamp(SanitizeFinite(sphericalDirectionAmount, 0f), 0f, 1f),
+                RandomPositionAmount = Math.Max(0f, SanitizeFinite(randomPositionAmount, 0f)),
+                ShapeMeshPPtr = shapeMeshPtr,
+                ShapeMeshRendererPPtr = shapeMeshRendererPtr,
+                ShapeSkinnedMeshRendererPPtr = shapeSkinnedMeshRendererPtr,
+                ShapeSpritePPtr = shapeSpritePtr,
+                ShapeSpriteRendererPPtr = shapeSpriteRendererPtr,
                 EmissionEnabled = emissionEnabled,
                 RateOverTime = rateOverTime,
                 RateOverDistance = rateOverDistance,
@@ -1402,10 +1612,16 @@ public static class BinaryParticleSystemParser
                 RotationOverLifetime = rotModule,
                 ColorOverLifetime = colorModule,
                 TextureSheetAnimation = uvModule,
+                UvSpritePPtrs = uvSprites.ToArray(),
                 Velocity = velocityModule,
                 Force = forceModule,
                 ClampVelocity = clampVelocityModule,
                 Noise = noiseModule,
+                Collision = collisionModule,
+                CollisionPlanePPtrs = collisionPlanePtrs.ToArray(),
+                Trigger = triggerModule,
+                TriggerColliderPPtrs = triggerColliderPtrs.ToArray(),
+                Lights = lightsModule,
                 Trails = trailModule,
                 SubEmitters = subModule
             };
@@ -1418,7 +1634,7 @@ public static class BinaryParticleSystemParser
         }
     }
 
-    // ---------- Binary Primitive & Unity Struct Readers ----------
+    // Binary primitive and Unity struct readers
 
     private static ParticleMinMaxCurve ReadMinMaxCurve(ObjectReader reader, int[] ver)
     {
@@ -1479,13 +1695,13 @@ public static class BinaryParticleSystemParser
 
     private static ParticleKeyframe[] ReadAnimationCurve(ObjectReader reader, int[] ver)
     {
+        bool hasWeights = VersionAtLeast(ver, 2018, 1);
+        int minEntryBytes = hasWeights ? 28 : 16;
         int count = reader.ReadInt32();
-        if (count < 0 || count > 8192)
+        if (count < 0 || count > reader.RemainingBytes / minEntryBytes)
         {
             throw new InvalidOperationException($"Invalid AnimationCurve keyframe count {count}");
         }
-
-        bool hasWeights = VersionAtLeast(ver, 2018, 1);
         var keys = count > 0 ? new ParticleKeyframe[count] : Array.Empty<ParticleKeyframe>();
         for (int i = 0; i < count; i++)
         {
@@ -1631,13 +1847,23 @@ public static class BinaryParticleSystemParser
     private static bool SkipByteVector(ObjectReader reader)
     {
         int count = reader.ReadInt32();
-        if (count < 0 || count > 1024 || count > reader.RemainingBytes)
+        if (count < 0 || count > reader.RemainingBytes)
         {
             return false;
         }
         reader.Position += count;
         reader.AlignStream();
         return true;
+    }
+
+    private static PPtr<AsObject>? ReadObjectPPtr(ObjectReader reader)
+    {
+        int ptrBytes = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
+        if (reader.RemainingBytes < ptrBytes)
+        {
+            return null;
+        }
+        return new PPtr<AsObject>(reader);
     }
 
     private static void SkipPPtr(ObjectReader reader)
@@ -1668,9 +1894,9 @@ public static class BinaryParticleSystemParser
         float b = reader.ReadSingle();
         float a = reader.ReadSingle();
         return new NumVec4(
-            float.IsFinite(r) ? Math.Clamp(r, 0f, 64f) : 1f,
-            float.IsFinite(g) ? Math.Clamp(g, 0f, 64f) : 1f,
-            float.IsFinite(b) ? Math.Clamp(b, 0f, 64f) : 1f,
+            float.IsFinite(r) ? MathF.Max(0f, r) : 1f,
+            float.IsFinite(g) ? MathF.Max(0f, g) : 1f,
+            float.IsFinite(b) ? MathF.Max(0f, b) : 1f,
             float.IsFinite(a) ? Math.Clamp(a, 0f, 1f) : 1f);
     }
 
@@ -1699,9 +1925,9 @@ public static class BinaryParticleSystemParser
         return v2 >= patch;
     }
 
-    private static float ClampFinite(float value, float min, float max, float fallback)
+    private static float SanitizeFinite(float value, float fallback)
     {
-        return float.IsFinite(value) ? Math.Clamp(value, min, max) : fallback;
+        return float.IsFinite(value) ? value : fallback;
     }
 
     private static NumVec3 SanitizeVec3(NumVec3 v)

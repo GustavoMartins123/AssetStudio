@@ -26,7 +26,6 @@ public sealed class ParticleAssetResolver
 
 public static class ParticleSystemPreviewBuilder
 {
-    private const int MaxMeshPreviewTriangles = 1500;
     private const string StrippedFallbackNotice =
         "TypeTree stripped for ParticleSystem \u2014 rendering material preview with default emitter. Load a .tpk TypeTree schema for full module curves.";
 
@@ -253,7 +252,7 @@ public static class ParticleSystemPreviewBuilder
             if (reader.RemainingBytes >= 4)
             {
                 float len = reader.ReadSingle();
-                if (float.IsFinite(len) && len >= 0.05f && len <= 600f)
+                if (float.IsFinite(len) && len > 0f)
                 {
                     LengthInSec = len;
                     HasLength = true;
@@ -269,31 +268,64 @@ public static class ParticleSystemPreviewBuilder
         public ParticleBlendMode DetectedBlendMode { get; set; } = ParticleBlendMode.AlphaBlend;
         public NumVec4 MaterialTint { get; set; } = NumVec4.One;
         public string? TextureKey { get; set; }
+        public string? BumpTextureKey { get; set; }
         public NumVec2 TextureScale { get; set; } = NumVec2.One;
         public NumVec2 TextureOffset { get; set; } = NumVec2.Zero;
         public bool IsDistortionOnly { get; set; }
+        public bool SoftParticlesEnabled { get; set; }
+        public float SoftParticleInvFade { get; set; } = 1f;
+        public bool DistortionEnabled { get; set; }
+        public float DistortionStrength { get; set; }
+        public float DistortionBlend { get; set; } = 0.5f;
+        public float BumpScale { get; set; } = 1f;
+        public bool IsLitMaterial { get; set; }
+        public int RenderQueue { get; set; } = 3000;
     }
 
     private sealed class RendererInfo
     {
         public bool Enabled { get; set; } = true;
         public ParticleRenderMode RenderMode { get; set; } = ParticleRenderMode.Billboard;
+        public ParticleRenderAlignment RenderAlignment { get; set; } = ParticleRenderAlignment.View;
+        public ParticleSortMode SortMode { get; set; } = ParticleSortMode.None;
+        public ParticleMeshDistribution MeshDistribution { get; set; } = ParticleMeshDistribution.UniformRandom;
+        public NumVec4 MeshWeighting { get; set; } = NumVec4.One;
+        public float CameraVelocityScale { get; set; }
         public float LengthScale { get; set; } = 2f;
         public float VelocityScale { get; set; }
         public float MinParticleSize { get; set; }
         public float MaxParticleSize { get; set; } = 0.5f;
+        public float SortingFudge { get; set; }
+        public uint SortingLayerID { get; set; }
+        public float NormalDirection { get; set; } = 1f;
+        public float ShadowBias { get; set; }
         public NumVec3 Pivot { get; set; } = NumVec3.Zero;
+        public NumVec3 Flip { get; set; } = NumVec3.Zero;
+        public bool AllowRoll { get; set; } = true;
+        public bool FreeformStretching { get; set; }
+        public bool RotateWithStretchDirection { get; set; } = true;
+        public ParticleMaskInteraction MaskInteraction { get; set; } = ParticleMaskInteraction.None;
         public int SortingOrder { get; set; }
+        public int RenderQueue { get; set; } = 3000;
         public string MaterialName { get; set; } = string.Empty;
         public string ShaderName { get; set; } = string.Empty;
         public ParticleBlendMode DetectedBlendMode { get; set; } = ParticleBlendMode.AlphaBlend;
         public NumVec4 MaterialTint { get; set; } = NumVec4.One;
         public string? TextureKey { get; set; }
+        public string? BumpTextureKey { get; set; }
         public NumVec2 TextureScale { get; set; } = NumVec2.One;
         public NumVec2 TextureOffset { get; set; } = NumVec2.Zero;
         public bool IsDistortionOnly { get; set; }
+        public bool SoftParticlesEnabled { get; set; }
+        public float SoftParticleInvFade { get; set; } = 1f;
+        public bool DistortionEnabled { get; set; }
+        public float DistortionStrength { get; set; }
+        public float DistortionBlend { get; set; } = 0.5f;
+        public float BumpScale { get; set; } = 1f;
+        public bool IsLitMaterial { get; set; }
         public MaterialExtractResult? TrailMaterial { get; set; }
         public ParticleMeshWireframe? MeshPreview { get; set; }
+        public List<ParticleMeshWireframe> Meshes { get; } = new(4);
     }
 
     public static bool CanPreviewObject(AsObject? obj, ParticleAssetResolver? resolver = null)
@@ -310,13 +342,13 @@ public static class ParticleSystemPreviewBuilder
 
         if (obj is GameObject go)
         {
-            return HasAnyParticleSystemInHierarchy(go, resolver, maxVisit: 128);
+            return HasAnyParticleSystemInHierarchy(go, resolver);
         }
 
         if (obj.type == ClassIDType.PrefabInstance)
         {
             var rootGo = TryResolvePrefabRootGameObject(obj, resolver);
-            return rootGo != null && HasAnyParticleSystemInHierarchy(rootGo, resolver, maxVisit: 128);
+            return rootGo != null && HasAnyParticleSystemInHierarchy(rootGo, resolver);
         }
 
         return false;
@@ -672,14 +704,17 @@ public static class ParticleSystemPreviewBuilder
                 return BuildEmitterSpecFromBinary(
                     name,
                     goPathId,
-                    psObj.m_PathID,
+                    psObj,
                     isActiveInHierarchy,
                     localPos,
                     localRot,
                     localScale,
                     worldMatrix,
                     binPs,
-                    rendererInfo);
+                    rendererInfo,
+                    textures,
+                    meshCache,
+                    resolver);
             }
 
             float fallbackDuration = 5f;
@@ -710,7 +745,11 @@ public static class ParticleSystemPreviewBuilder
             localScale,
             worldMatrix,
             psFields,
-            rendererInfo);
+            rendererInfo,
+            psObj.assetsFile,
+            textures,
+            meshCache,
+            resolver);
     }
 
     /// <summary>
@@ -744,7 +783,11 @@ public static class ParticleSystemPreviewBuilder
             NumVec3.One,
             worldMatrix ?? NumMat4.Identity,
             particleSystemFields,
-            rInfo);
+            rInfo,
+            ownerFile: null,
+            textures: null,
+            meshCache: null,
+            resolver: null);
     }
 
     private static ParticleEmitterSpec ParseEmitterFromDictionaries(
@@ -757,13 +800,17 @@ public static class ParticleSystemPreviewBuilder
         NumVec3 localScale,
         NumMat4 worldMatrix,
         OrderedDictionary psFields,
-        RendererInfo rInfo)
+        RendererInfo rInfo,
+        SerializedFile? ownerFile,
+        Dictionary<string, SKBitmap>? textures,
+        Dictionary<string, ParticleMeshWireframe?>? meshCache,
+        ParticleAssetResolver? resolver)
     {
         // Main top-level fields
-        float duration = ClampFinite(ReadFloat(psFields, "lengthInSec", 5f), 0.05f, 600f, 5f);
+        float duration = MathF.Max(1e-4f, SanitizeFinite(ReadFloat(psFields, "lengthInSec", 5f), 5f));
         float simSpeed = HasKey(psFields, "simulationSpeed")
-            ? ClampFinite(ReadFloat(psFields, "simulationSpeed", 1f), 0.01f, 50f, 1f)
-            : ClampFinite(ReadFloat(psFields, "speed", 1f), 0.01f, 50f, 1f);
+            ? MathF.Max(0f, SanitizeFinite(ReadFloat(psFields, "simulationSpeed", 1f), 1f))
+            : MathF.Max(0f, SanitizeFinite(ReadFloat(psFields, "speed", 1f), 1f));
         bool looping = ReadBool(psFields, "looping", true);
         bool prewarm = ReadBool(psFields, "prewarm", false);
         bool playOnAwake = ReadBool(psFields, "playOnAwake", true);
@@ -807,7 +854,7 @@ public static class ParticleSystemPreviewBuilder
         var gravityModifier = initial != null && TryGetValue(initial, "gravityModifier", out var gravObj) && gravObj != null
             ? ParseMinMaxCurveOrFloat(gravObj, 0f)
             : ParticleMinMaxCurve.FromConstant(0f);
-        int maxParticles = Math.Clamp(ReadInt(initial, "maxNumParticles", 1000), 1, 10000);
+        int maxParticles = Math.Max(0, ReadInt(initial, "maxNumParticles", 1000));
 
         // EmissionModule
         var emission = GetDict(psFields, "EmissionModule");
@@ -829,10 +876,10 @@ public static class ParticleSystemPreviewBuilder
             : ParticleShapeType.Cone;
         float radius = ReadMultiModeFloat(shape, "radius", 1f);
         float radiusThickness = Math.Clamp(ReadFloat(shape, "radiusThickness", 1f), 0f, 1f);
-        float angleDegrees = ClampFinite(ReadFloat(shape, "angle", 25f), 0f, 90f, 25f);
-        float length = ClampFinite(ReadFloat(shape, "length", 5f), 0f, 500f, 5f);
-        float arcDegrees = ClampFinite(ReadMultiModeFloat(shape, "arc", 360f), 0f, 360f, 360f);
-        float donutRadius = ClampFinite(ReadFloat(shape, "donutRadius", 0.2f), 0f, 100f, 0.2f);
+        float angleDegrees = Math.Clamp(SanitizeFinite(ReadFloat(shape, "angle", 25f), 25f), 0f, 90f);
+        float length = MathF.Max(0f, SanitizeFinite(ReadFloat(shape, "length", 5f), 5f));
+        float arcDegrees = Math.Clamp(SanitizeFinite(ReadMultiModeFloat(shape, "arc", 360f), 360f), 0f, 360f);
+        float donutRadius = MathF.Max(0f, SanitizeFinite(ReadFloat(shape, "donutRadius", 0.2f), 0.2f));
         var shapePosition = ReadVector3(shape, "m_Position", NumVec3.Zero);
         var shapeRotation = ReadVector3(shape, "m_Rotation", NumVec3.Zero);
         NumVec3 shapeScale;
@@ -856,6 +903,31 @@ public static class ParticleSystemPreviewBuilder
         float randomDirectionAmount = Math.Clamp(ReadFloat(shape, "randomDirectionAmount", 0f), 0f, 1f);
         float sphericalDirectionAmount = Math.Clamp(ReadFloat(shape, "sphericalDirectionAmount", 0f), 0f, 1f);
         float randomPositionAmount = Math.Max(0f, ReadFloat(shape, "randomPositionAmount", 0f));
+
+        int shapeMeshFid = 0; long shapeMeshPid = 0;
+        int shapeMrFid = 0; long shapeMrPid = 0;
+        int shapeSmrFid = 0; long shapeSmrPid = 0;
+        int shapeSprFid = 0; long shapeSprPid = 0;
+        int shapeSrFid = 0; long shapeSrPid = 0;
+        if (shape != null)
+        {
+            TryReadPPtr(GetRaw(shape, "m_Mesh"), out shapeMeshFid, out shapeMeshPid);
+            TryReadPPtr(GetRaw(shape, "m_MeshRenderer"), out shapeMrFid, out shapeMrPid);
+            TryReadPPtr(GetRaw(shape, "m_SkinnedMeshRenderer"), out shapeSmrFid, out shapeSmrPid);
+            TryReadPPtr(GetRaw(shape, "m_Sprite"), out shapeSprFid, out shapeSprPid);
+            TryReadPPtr(GetRaw(shape, "m_SpriteRenderer"), out shapeSrFid, out shapeSrPid);
+        }
+        ResolveShapeAssets(
+            ownerFile,
+            shapeMeshFid, shapeMeshPid,
+            shapeMrFid, shapeMrPid,
+            shapeSmrFid, shapeSmrPid,
+            shapeSprFid, shapeSprPid,
+            shapeSrFid, shapeSrPid,
+            meshCache,
+            resolver,
+            out var shapeMeshGeom,
+            out var shapeSpriteGeom);
 
         // VelocityModule
         var velDict = GetDict(psFields, "VelocityModule");
@@ -929,32 +1001,65 @@ public static class ParticleSystemPreviewBuilder
 
         // NoiseModule
         var noiseDict = GetDict(psFields, "NoiseModule");
+        ParticleMinMaxCurve scrollSpeedCurve = ParticleMinMaxCurve.FromConstant(0f);
         float scrollSpeed = 0f;
         if (noiseDict != null && TryGetValue(noiseDict, "scrollSpeed", out var scrollObj) && scrollObj != null)
         {
-            scrollSpeed = ParseMinMaxCurveOrFloat(scrollObj, 0f).Evaluate(0f, 0.5f);
+            scrollSpeedCurve = ParseMinMaxCurveOrFloat(scrollObj, 0f);
+            scrollSpeed = scrollSpeedCurve.Evaluate(0f, 0.5f);
         }
         var noiseModule = new ParticleNoiseModule
         {
             Enabled = ReadBool(noiseDict, "enabled", false),
-            Frequency = ClampFinite(ReadFloat(noiseDict, "frequency", 0.5f), 0.01f, 50f, 0.5f),
+            SeparateAxes = ReadBool(noiseDict, "separateAxes", false),
+            Frequency = MathF.Max(1e-4f, SanitizeFinite(ReadFloat(noiseDict, "frequency", 0.5f), 0.5f)),
             Strength = ParseMinMaxCurveField(noiseDict, "strength", 1f),
-            ScrollSpeed = ClampFinite(scrollSpeed, -50f, 50f, 0f)
+            StrengthY = HasKey(noiseDict, "strengthY") ? ParseMinMaxCurveField(noiseDict, "strengthY", 1f) : ParticleMinMaxCurve.FromConstant(1f),
+            StrengthZ = HasKey(noiseDict, "strengthZ") ? ParseMinMaxCurveField(noiseDict, "strengthZ", 1f) : ParticleMinMaxCurve.FromConstant(1f),
+            Damping = ReadBool(noiseDict, "damping", true),
+            Octaves = Math.Max(1, ReadInt(noiseDict, "octaves", 1)),
+            OctaveMultiplier = SanitizeFinite(ReadFloat(noiseDict, "octaveMultiplier", 0.5f), 0.5f),
+            OctaveScale = SanitizeFinite(ReadFloat(noiseDict, "octaveScale", 2f), 2f),
+            ScrollSpeed = SanitizeFinite(scrollSpeed, 0f),
+            ScrollSpeedCurve = scrollSpeedCurve,
+            PositionAmount = HasKey(noiseDict, "positionAmount") ? ParseMinMaxCurveField(noiseDict, "positionAmount", 1f) : ParticleMinMaxCurve.FromConstant(1f),
+            RotationAmount = HasKey(noiseDict, "rotationAmount") ? ParseMinMaxCurveField(noiseDict, "rotationAmount", 0f) : ParticleMinMaxCurve.FromConstant(0f),
+            SizeAmount = HasKey(noiseDict, "sizeAmount") ? ParseMinMaxCurveField(noiseDict, "sizeAmount", 0f) : ParticleMinMaxCurve.FromConstant(0f)
         };
 
         // UVModule
         var uvDict = GetDict(psFields, "UVModule");
+        int uvModeRaw = ReadInt(uvDict, "mode", 0);
+        int uvTimeModeRaw = ReadInt(uvDict, "timeMode", 0);
+        int uvRowModeRaw = HasKey(uvDict, "rowMode")
+            ? ReadInt(uvDict, "rowMode", 0)
+            : (ReadBool(uvDict, "randomRow", false) ? (int)ParticleUvRowMode.Random : (int)ParticleUvRowMode.Custom);
+        var uvSprites = ParseUvSprites(uvDict, ownerFile, textures, resolver);
         var uvModule = new ParticleUvModule
         {
             Enabled = ReadBool(uvDict, "enabled", false),
-            TilesX = Math.Clamp(ReadInt(uvDict, "tilesX", 1), 1, 64),
-            TilesY = Math.Clamp(ReadInt(uvDict, "tilesY", 1), 1, 64),
+            Mode = Enum.IsDefined(typeof(ParticleUvMode), uvModeRaw) ? (ParticleUvMode)uvModeRaw : ParticleUvMode.Grid,
+            TimeMode = Enum.IsDefined(typeof(ParticleUvTimeMode), uvTimeModeRaw) ? (ParticleUvTimeMode)uvTimeModeRaw : ParticleUvTimeMode.Lifetime,
+            Fps = MathF.Max(0f, SanitizeFinite(ReadFloat(uvDict, "fps", 30f), 30f)),
+            SpeedRange = ReadVector2OrDefault(uvDict, "speedRange", new NumVec2(0f, 1f)),
+            TilesX = Math.Max(1, ReadInt(uvDict, "tilesX", 1)),
+            TilesY = Math.Max(1, ReadInt(uvDict, "tilesY", 1)),
             AnimationType = ReadInt(uvDict, "animationType", 0),
+            RowMode = Enum.IsDefined(typeof(ParticleUvRowMode), uvRowModeRaw) ? (ParticleUvRowMode)uvRowModeRaw : ParticleUvRowMode.Custom,
             RowIndex = Math.Max(0, ReadInt(uvDict, "rowIndex", 0)),
-            Cycles = ClampFinite(ReadFloat(uvDict, "cycles", 1f), 0f, 100f, 1f),
+            Cycles = MathF.Max(0f, SanitizeFinite(ReadFloat(uvDict, "cycles", 1f), 1f)),
+            UvChannelMask = ReadInt(uvDict, "uvChannelMask", -1),
+            FlipU = Math.Clamp(SanitizeFinite(ReadFloat(uvDict, "flipU", 0f), 0f), 0f, 1f),
+            FlipV = Math.Clamp(SanitizeFinite(ReadFloat(uvDict, "flipV", 0f), 0f), 0f, 1f),
             FrameOverTime = ParseMinMaxCurveField(uvDict, "frameOverTime", 0f),
-            StartFrame = ParseMinMaxCurveField(uvDict, "startFrame", 0f)
+            StartFrame = ParseMinMaxCurveField(uvDict, "startFrame", 0f),
+            Sprites = uvSprites
         };
+
+        // CollisionModule, TriggerModule, LightsModule
+        var collisionModule = ParseCollisionModule(GetDict(psFields, "CollisionModule"), ownerFile, resolver);
+        var triggerModule = ParseTriggerModule(GetDict(psFields, "TriggerModule"), ownerFile, resolver);
+        var lightsModule = ParseLightsModule(GetDict(psFields, "LightsModule"));
 
         // TrailModule
         var trailModule = AttachTrailMaterial(ParseTrailModule(GetDict(psFields, "TrailModule")), rInfo.TrailMaterial);
@@ -1038,6 +1143,18 @@ public static class ParticleSystemPreviewBuilder
             RandomDirectionAmount = randomDirectionAmount,
             SphericalDirectionAmount = sphericalDirectionAmount,
             RandomPositionAmount = randomPositionAmount,
+            ShapeMeshFileId = shapeMeshFid,
+            ShapeMeshPathId = shapeMeshPid,
+            ShapeMeshRendererFileId = shapeMrFid,
+            ShapeMeshRendererPathId = shapeMrPid,
+            ShapeSkinnedMeshRendererFileId = shapeSmrFid,
+            ShapeSkinnedMeshRendererPathId = shapeSmrPid,
+            ShapeSpriteFileId = shapeSprFid,
+            ShapeSpritePathId = shapeSprPid,
+            ShapeSpriteRendererFileId = shapeSrFid,
+            ShapeSpriteRendererPathId = shapeSrPid,
+            ShapeMesh = shapeMeshGeom,
+            ShapeSprite = shapeSpriteGeom,
 
             Velocity = velocityModule,
             ClampVelocity = clampVelocityModule,
@@ -1047,25 +1164,52 @@ public static class ParticleSystemPreviewBuilder
             RotationOverLifetime = rotModule,
             Noise = noiseModule,
             TextureSheetAnimation = uvModule,
+            Collision = collisionModule,
+            Trigger = triggerModule,
+            Lights = lightsModule,
             Trails = trailModule,
             SubEmitters = subModule,
 
             RenderMode = rInfo.RenderMode,
+            RenderAlignment = rInfo.RenderAlignment,
+            SortMode = rInfo.SortMode,
+            MeshDistribution = rInfo.MeshDistribution,
+            MeshWeighting = rInfo.MeshWeighting,
+            CameraVelocityScale = rInfo.CameraVelocityScale,
             LengthScale = rInfo.LengthScale,
             VelocityScale = rInfo.VelocityScale,
             MinParticleSize = rInfo.MinParticleSize,
             MaxParticleSize = rInfo.MaxParticleSize,
+            SortingFudge = rInfo.SortingFudge,
+            SortingLayerID = rInfo.SortingLayerID,
+            NormalDirection = rInfo.NormalDirection,
+            ShadowBias = rInfo.ShadowBias,
             Pivot = rInfo.Pivot,
+            Flip = rInfo.Flip,
+            AllowRoll = rInfo.AllowRoll,
+            FreeformStretching = rInfo.FreeformStretching,
+            RotateWithStretchDirection = rInfo.RotateWithStretchDirection,
+            MaskInteraction = rInfo.MaskInteraction,
             SortingOrder = rInfo.SortingOrder,
+            RenderQueue = rInfo.RenderQueue,
             MaterialName = rInfo.MaterialName,
             ShaderName = rInfo.ShaderName,
             DetectedBlendMode = rInfo.DetectedBlendMode,
             MaterialTint = rInfo.MaterialTint,
             TextureKey = rInfo.TextureKey,
+            BumpTextureKey = rInfo.BumpTextureKey,
             TextureScale = rInfo.TextureScale,
             TextureOffset = rInfo.TextureOffset,
             IsDistortionOnly = rInfo.IsDistortionOnly,
+            SoftParticlesEnabled = rInfo.SoftParticlesEnabled,
+            SoftParticleInvFade = rInfo.SoftParticleInvFade,
+            DistortionEnabled = rInfo.DistortionEnabled,
+            DistortionStrength = rInfo.DistortionStrength,
+            DistortionBlend = rInfo.DistortionBlend,
+            BumpScale = rInfo.BumpScale,
+            IsLitMaterial = rInfo.IsLitMaterial,
             MeshPreview = rInfo.MeshPreview,
+            Meshes = rInfo.Meshes.ToArray(),
 
             ModuleSummary = summary
         };
@@ -1154,7 +1298,7 @@ public static class ParticleSystemPreviewBuilder
             LocalScale = localScale,
             WorldMatrix = worldMatrix,
 
-            Duration = ClampFinite(duration, 1f, 30f, 5f),
+            Duration = MathF.Max(1e-4f, SanitizeFinite(duration, 5f)),
             SimulationSpeed = 1f,
             Looping = true,
             Prewarm = true,
@@ -1166,7 +1310,7 @@ public static class ParticleSystemPreviewBuilder
             StartSizeZ = ParticleMinMaxCurve.FromTwoConstants(0.35f, 0.65f),
             StartRotationZ = ParticleMinMaxCurve.FromTwoConstants(-MathF.PI, MathF.PI),
             StartColor = ParticleMinMaxGradient.FromColor(NumVec4.One),
-            MaxParticles = 256,
+            MaxParticles = Math.Max(1, (int)MathF.Ceiling(rate.EstimateMaxValue() * 2.4f)),
 
             EmissionEnabled = true,
             RateOverTime = rate,
@@ -1181,21 +1325,45 @@ public static class ParticleSystemPreviewBuilder
             SizeOverLifetime = sizeMod,
 
             RenderMode = rendererInfo.RenderMode,
+            RenderAlignment = rendererInfo.RenderAlignment,
+            SortMode = rendererInfo.SortMode,
+            MeshDistribution = rendererInfo.MeshDistribution,
+            MeshWeighting = rendererInfo.MeshWeighting,
+            CameraVelocityScale = rendererInfo.CameraVelocityScale,
             LengthScale = rendererInfo.LengthScale,
             VelocityScale = rendererInfo.VelocityScale,
             MinParticleSize = rendererInfo.MinParticleSize,
             MaxParticleSize = rendererInfo.MaxParticleSize,
+            SortingFudge = rendererInfo.SortingFudge,
+            SortingLayerID = rendererInfo.SortingLayerID,
+            NormalDirection = rendererInfo.NormalDirection,
+            ShadowBias = rendererInfo.ShadowBias,
             Pivot = rendererInfo.Pivot,
+            Flip = rendererInfo.Flip,
+            AllowRoll = rendererInfo.AllowRoll,
+            FreeformStretching = rendererInfo.FreeformStretching,
+            RotateWithStretchDirection = rendererInfo.RotateWithStretchDirection,
+            MaskInteraction = rendererInfo.MaskInteraction,
             SortingOrder = rendererInfo.SortingOrder,
+            RenderQueue = rendererInfo.RenderQueue,
             MaterialName = rendererInfo.MaterialName,
             ShaderName = rendererInfo.ShaderName,
             DetectedBlendMode = rendererInfo.DetectedBlendMode,
             MaterialTint = rendererInfo.MaterialTint,
             TextureKey = rendererInfo.TextureKey,
+            BumpTextureKey = rendererInfo.BumpTextureKey,
             TextureScale = rendererInfo.TextureScale,
             TextureOffset = rendererInfo.TextureOffset,
             IsDistortionOnly = rendererInfo.IsDistortionOnly,
+            SoftParticlesEnabled = rendererInfo.SoftParticlesEnabled,
+            SoftParticleInvFade = rendererInfo.SoftParticleInvFade,
+            DistortionEnabled = rendererInfo.DistortionEnabled,
+            DistortionStrength = rendererInfo.DistortionStrength,
+            DistortionBlend = rendererInfo.DistortionBlend,
+            BumpScale = rendererInfo.BumpScale,
+            IsLitMaterial = rendererInfo.IsLitMaterial,
             MeshPreview = rendererInfo.MeshPreview,
+            Meshes = rendererInfo.Meshes.ToArray(),
             ModuleSummary = summary
         };
     }
@@ -1203,16 +1371,97 @@ public static class ParticleSystemPreviewBuilder
     private static ParticleEmitterSpec BuildEmitterSpecFromBinary(
         string name,
         long goPathId,
-        long psPathId,
+        AsObject psObj,
         bool isActiveInHierarchy,
         NumVec3 localPos,
         NumQuat localRot,
         NumVec3 localScale,
         NumMat4 worldMatrix,
         BinaryParticleSystemParser.ParsedBinaryParticleSystem binPs,
-        RendererInfo rInfo)
+        RendererInfo rInfo,
+        Dictionary<string, SKBitmap> textures,
+        Dictionary<string, ParticleMeshWireframe?> meshCache,
+        ParticleAssetResolver? resolver)
     {
+        var ownerFile = psObj.assetsFile;
         var trails = AttachTrailMaterial(binPs.Trails, rInfo.TrailMaterial);
+
+        ResolveShapeAssets(
+            ownerFile,
+            binPs.ShapeMeshPPtr?.m_FileID ?? 0, binPs.ShapeMeshPPtr?.m_PathID ?? 0L,
+            binPs.ShapeMeshRendererPPtr?.m_FileID ?? 0, binPs.ShapeMeshRendererPPtr?.m_PathID ?? 0L,
+            binPs.ShapeSkinnedMeshRendererPPtr?.m_FileID ?? 0, binPs.ShapeSkinnedMeshRendererPPtr?.m_PathID ?? 0L,
+            binPs.ShapeSpritePPtr?.m_FileID ?? 0, binPs.ShapeSpritePPtr?.m_PathID ?? 0L,
+            binPs.ShapeSpriteRendererPPtr?.m_FileID ?? 0, binPs.ShapeSpriteRendererPPtr?.m_PathID ?? 0L,
+            meshCache,
+            resolver,
+            out var shapeMeshGeom,
+            out var shapeSpriteGeom);
+
+        var uvModule = binPs.TextureSheetAnimation;
+        if (binPs.UvSpritePPtrs.Length > 0 && ownerFile != null)
+        {
+            var resolvedSprites = ResolveUvSpritePPtrs(binPs.UvSpritePPtrs, ownerFile, textures, resolver);
+            uvModule = new ParticleUvModule
+            {
+                Enabled = uvModule.Enabled,
+                Mode = uvModule.Mode,
+                TimeMode = uvModule.TimeMode,
+                Fps = uvModule.Fps,
+                SpeedRange = uvModule.SpeedRange,
+                TilesX = uvModule.TilesX,
+                TilesY = uvModule.TilesY,
+                AnimationType = uvModule.AnimationType,
+                RowMode = uvModule.RowMode,
+                RowIndex = uvModule.RowIndex,
+                Cycles = uvModule.Cycles,
+                UvChannelMask = uvModule.UvChannelMask,
+                FlipU = uvModule.FlipU,
+                FlipV = uvModule.FlipV,
+                FrameOverTime = uvModule.FrameOverTime,
+                StartFrame = uvModule.StartFrame,
+                Sprites = resolvedSprites
+            };
+        }
+
+        var collisionModule = binPs.Collision;
+        if (binPs.CollisionPlanePPtrs.Length > 0 && ownerFile != null)
+        {
+            var planes = ResolveCollisionPlanes(binPs.CollisionPlanePPtrs, ownerFile, resolver);
+            collisionModule = new ParticleCollisionModule
+            {
+                Enabled = collisionModule.Enabled,
+                Type = collisionModule.Type,
+                Mode = collisionModule.Mode,
+                Dampen = collisionModule.Dampen,
+                Bounce = collisionModule.Bounce,
+                LifetimeLoss = collisionModule.LifetimeLoss,
+                MinKillSpeed = collisionModule.MinKillSpeed,
+                MaxKillSpeed = collisionModule.MaxKillSpeed,
+                RadiusScale = collisionModule.RadiusScale,
+                SendCollisionMessages = collisionModule.SendCollisionMessages,
+                CollidesWithDynamic = collisionModule.CollidesWithDynamic,
+                InteriorCollisions = collisionModule.InteriorCollisions,
+                Planes = planes
+            };
+        }
+
+        var triggerModule = binPs.Trigger;
+        if (binPs.TriggerColliderPPtrs.Length > 0 && ownerFile != null)
+        {
+            var volumes = ResolveTriggerVolumes(binPs.TriggerColliderPPtrs, ownerFile, resolver);
+            triggerModule = new ParticleTriggerModule
+            {
+                Enabled = triggerModule.Enabled,
+                Inside = triggerModule.Inside,
+                Outside = triggerModule.Outside,
+                Enter = triggerModule.Enter,
+                Exit = triggerModule.Exit,
+                RadiusScale = triggerModule.RadiusScale,
+                Colliders = volumes
+            };
+        }
+
         string summary = ParticleEmitterSpec.BuildModuleSummary(
             binPs.ShapeEnabled,
             binPs.ShapeType,
@@ -1225,7 +1474,7 @@ public static class ParticleSystemPreviewBuilder
             binPs.Velocity,
             binPs.Force,
             binPs.Noise,
-            binPs.TextureSheetAnimation,
+            uvModule,
             rInfo.RenderMode,
             rInfo.DetectedBlendMode,
             usedStrippedFallback: false,
@@ -1236,7 +1485,7 @@ public static class ParticleSystemPreviewBuilder
         {
             Name = name,
             GameObjectPathId = goPathId,
-            ParticleSystemPathId = psPathId,
+            ParticleSystemPathId = psObj.m_PathID,
             IsActiveInHierarchy = isActiveInHierarchy,
             IsRendererEnabled = rInfo.Enabled,
             UsedStrippedFallback = false,
@@ -1289,6 +1538,18 @@ public static class ParticleSystemPreviewBuilder
             RandomDirectionAmount = binPs.RandomDirectionAmount,
             SphericalDirectionAmount = binPs.SphericalDirectionAmount,
             RandomPositionAmount = binPs.RandomPositionAmount,
+            ShapeMeshFileId = binPs.ShapeMeshPPtr?.m_FileID ?? 0,
+            ShapeMeshPathId = binPs.ShapeMeshPPtr?.m_PathID ?? 0L,
+            ShapeMeshRendererFileId = binPs.ShapeMeshRendererPPtr?.m_FileID ?? 0,
+            ShapeMeshRendererPathId = binPs.ShapeMeshRendererPPtr?.m_PathID ?? 0L,
+            ShapeSkinnedMeshRendererFileId = binPs.ShapeSkinnedMeshRendererPPtr?.m_FileID ?? 0,
+            ShapeSkinnedMeshRendererPathId = binPs.ShapeSkinnedMeshRendererPPtr?.m_PathID ?? 0L,
+            ShapeSpriteFileId = binPs.ShapeSpritePPtr?.m_FileID ?? 0,
+            ShapeSpritePathId = binPs.ShapeSpritePPtr?.m_PathID ?? 0L,
+            ShapeSpriteRendererFileId = binPs.ShapeSpriteRendererPPtr?.m_FileID ?? 0,
+            ShapeSpriteRendererPathId = binPs.ShapeSpriteRendererPPtr?.m_PathID ?? 0L,
+            ShapeMesh = shapeMeshGeom,
+            ShapeSprite = shapeSpriteGeom,
 
             Velocity = binPs.Velocity,
             ClampVelocity = binPs.ClampVelocity,
@@ -1297,26 +1558,53 @@ public static class ParticleSystemPreviewBuilder
             SizeOverLifetime = binPs.SizeOverLifetime,
             RotationOverLifetime = binPs.RotationOverLifetime,
             Noise = binPs.Noise,
-            TextureSheetAnimation = binPs.TextureSheetAnimation,
+            TextureSheetAnimation = uvModule,
+            Collision = collisionModule,
+            Trigger = triggerModule,
+            Lights = binPs.Lights,
             Trails = trails,
             SubEmitters = binPs.SubEmitters,
 
             RenderMode = rInfo.RenderMode,
+            RenderAlignment = rInfo.RenderAlignment,
+            SortMode = rInfo.SortMode,
+            MeshDistribution = rInfo.MeshDistribution,
+            MeshWeighting = rInfo.MeshWeighting,
+            CameraVelocityScale = rInfo.CameraVelocityScale,
             LengthScale = rInfo.LengthScale,
             VelocityScale = rInfo.VelocityScale,
             MinParticleSize = rInfo.MinParticleSize,
             MaxParticleSize = rInfo.MaxParticleSize,
+            SortingFudge = rInfo.SortingFudge,
+            SortingLayerID = rInfo.SortingLayerID,
+            NormalDirection = rInfo.NormalDirection,
+            ShadowBias = rInfo.ShadowBias,
             Pivot = rInfo.Pivot,
+            Flip = rInfo.Flip,
+            AllowRoll = rInfo.AllowRoll,
+            FreeformStretching = rInfo.FreeformStretching,
+            RotateWithStretchDirection = rInfo.RotateWithStretchDirection,
+            MaskInteraction = rInfo.MaskInteraction,
             SortingOrder = rInfo.SortingOrder,
+            RenderQueue = rInfo.RenderQueue,
             MaterialName = rInfo.MaterialName,
             ShaderName = rInfo.ShaderName,
             DetectedBlendMode = rInfo.DetectedBlendMode,
             MaterialTint = rInfo.MaterialTint,
             TextureKey = rInfo.TextureKey,
+            BumpTextureKey = rInfo.BumpTextureKey,
             TextureScale = rInfo.TextureScale,
             TextureOffset = rInfo.TextureOffset,
             IsDistortionOnly = rInfo.IsDistortionOnly,
+            SoftParticlesEnabled = rInfo.SoftParticlesEnabled,
+            SoftParticleInvFade = rInfo.SoftParticleInvFade,
+            DistortionEnabled = rInfo.DistortionEnabled,
+            DistortionStrength = rInfo.DistortionStrength,
+            DistortionBlend = rInfo.DistortionBlend,
+            BumpScale = rInfo.BumpScale,
+            IsLitMaterial = rInfo.IsLitMaterial,
             MeshPreview = rInfo.MeshPreview,
+            Meshes = rInfo.Meshes.ToArray(),
 
             ModuleSummary = summary
         };
@@ -1335,6 +1623,7 @@ public static class ParticleSystemPreviewBuilder
         Material? material = null;
         Material? trailMaterial = null;
         Mesh? mesh = null;
+        var resolvedMeshes = new List<Mesh>(4);
 
         if (fields != null)
         {
@@ -1371,18 +1660,16 @@ public static class ParticleSystemPreviewBuilder
                 }
             }
 
-            // Resolve Mesh when Mesh render mode is active (or available)
             if (info.RenderMode == ParticleRenderMode.Mesh)
             {
                 foreach (var meshKey in new[] { "m_Mesh", "m_Mesh1", "m_Mesh2", "m_Mesh3" })
                 {
                     if (TryGetValue(fields, meshKey, out var meshPtrObj) && TryReadPPtr(meshPtrObj, out int fid, out long pid))
                     {
-                        var resolved = ResolvePPtr(rendererObj.assetsFile, fid, pid, resolver);
-                        if (resolved is Mesh m)
+                        if (ResolvePPtr(rendererObj.assetsFile, fid, pid, resolver) is Mesh m)
                         {
-                            mesh = m;
-                            break;
+                            mesh ??= m;
+                            resolvedMeshes.Add(m);
                         }
                     }
                 }
@@ -1391,13 +1678,27 @@ public static class ParticleSystemPreviewBuilder
         else if (BinaryParticleSystemParser.TryParseParticleSystemRenderer(rendererObj, out var parsedRenderer) && parsedRenderer != null)
         {
             info.Enabled = parsedRenderer.Enabled;
+            info.SortingLayerID = parsedRenderer.SortingLayerID;
             info.SortingOrder = parsedRenderer.SortingOrder;
             info.RenderMode = parsedRenderer.RenderMode;
+            info.RenderAlignment = parsedRenderer.RenderAlignment;
+            info.SortMode = parsedRenderer.SortMode;
+            info.MeshDistribution = parsedRenderer.MeshDistribution;
+            info.MeshWeighting = parsedRenderer.MeshWeightings;
+            info.CameraVelocityScale = parsedRenderer.CameraVelocityScale;
             info.LengthScale = parsedRenderer.LengthScale;
             info.VelocityScale = parsedRenderer.VelocityScale;
             info.MinParticleSize = parsedRenderer.MinParticleSize;
             info.MaxParticleSize = parsedRenderer.MaxParticleSize;
+            info.SortingFudge = parsedRenderer.SortingFudge;
+            info.NormalDirection = parsedRenderer.NormalDirection;
+            info.ShadowBias = parsedRenderer.ShadowBias;
             info.Pivot = parsedRenderer.Pivot;
+            info.Flip = parsedRenderer.Flip;
+            info.AllowRoll = parsedRenderer.AllowRoll;
+            info.FreeformStretching = parsedRenderer.FreeformStretching;
+            info.RotateWithStretchDirection = parsedRenderer.RotateWithStretchDirection;
+            info.MaskInteraction = parsedRenderer.MaskInteraction;
 
             if (parsedRenderer.Materials.Length > 0 && parsedRenderer.Materials[0] is { IsNull: false } mp0)
             {
@@ -1432,14 +1733,11 @@ public static class ParticleSystemPreviewBuilder
                 for (int i = 0; i < parsedRenderer.Meshes.Length; i++)
                 {
                     var meshPtr = parsedRenderer.Meshes[i];
-                    if (meshPtr != null && !meshPtr.IsNull)
+                    if (meshPtr != null && !meshPtr.IsNull
+                        && ResolvePPtr(rendererObj.assetsFile, meshPtr.m_FileID, meshPtr.m_PathID, resolver) is Mesh m)
                     {
-                        var resolved = ResolvePPtr(rendererObj.assetsFile, meshPtr.m_FileID, meshPtr.m_PathID, resolver);
-                        if (resolved is Mesh m)
-                        {
-                            mesh = m;
-                            break;
-                        }
+                        mesh ??= m;
+                        resolvedMeshes.Add(m);
                     }
                 }
             }
@@ -1488,9 +1786,18 @@ public static class ParticleSystemPreviewBuilder
             info.DetectedBlendMode = extracted.DetectedBlendMode;
             info.MaterialTint = extracted.MaterialTint;
             info.TextureKey = extracted.TextureKey;
+            info.BumpTextureKey = extracted.BumpTextureKey;
             info.TextureScale = extracted.TextureScale;
             info.TextureOffset = extracted.TextureOffset;
             info.IsDistortionOnly = extracted.IsDistortionOnly;
+            info.SoftParticlesEnabled = extracted.SoftParticlesEnabled;
+            info.SoftParticleInvFade = extracted.SoftParticleInvFade;
+            info.DistortionEnabled = extracted.DistortionEnabled;
+            info.DistortionStrength = extracted.DistortionStrength;
+            info.DistortionBlend = extracted.DistortionBlend;
+            info.BumpScale = extracted.BumpScale;
+            info.IsLitMaterial = extracted.IsLitMaterial;
+            info.RenderQueue = extracted.RenderQueue;
         }
 
         if (trailMaterial != null)
@@ -1501,22 +1808,33 @@ public static class ParticleSystemPreviewBuilder
         if (mesh == null && info.RenderMode == ParticleRenderMode.Mesh && ownerGo != null)
         {
             mesh = TryResolveMeshFromOwnerGameObject(ownerGo, resolver);
+            if (mesh != null)
+            {
+                resolvedMeshes.Add(mesh);
+            }
         }
 
-        if (mesh != null)
+        for (int i = 0; i < resolvedMeshes.Count; i++)
         {
-            string meshCacheKey = $"{mesh.assetsFile?.fileName ?? string.Empty}:{mesh.m_PathID}";
+            var m = resolvedMeshes[i];
+            string meshCacheKey = $"{m.assetsFile?.fileName ?? string.Empty}:{m.m_PathID}";
             if (!meshCache.TryGetValue(meshCacheKey, out var wireframe))
             {
-                wireframe = ExtractMeshWireframe(mesh);
+                wireframe = ExtractMeshWireframe(m);
                 meshCache[meshCacheKey] = wireframe;
             }
-            info.MeshPreview = wireframe;
+            if (wireframe != null)
+            {
+                info.Meshes.Add(wireframe);
+                info.MeshPreview ??= wireframe;
+            }
         }
 
         if (info.RenderMode == ParticleRenderMode.Mesh && (info.MeshPreview == null || info.MeshPreview.TriangleIndices.Length < 3))
         {
-            info.MeshPreview = CreateFallbackMeshParticleGeometry();
+            var fallbackMesh = CreateFallbackMeshParticleGeometry();
+            info.MeshPreview = fallbackMesh;
+            info.Meshes.Add(fallbackMesh);
         }
 
         return info;
@@ -1525,6 +1843,7 @@ public static class ParticleSystemPreviewBuilder
     private static void PopulateRendererInfoFromDict(OrderedDictionary fields, RendererInfo info)
     {
         info.Enabled = ReadBool(fields, "m_Enabled", true);
+        info.SortingLayerID = ReadUInt(fields, "m_SortingLayerID", 0u);
         info.SortingOrder = ReadInt(fields, "m_SortingOrder", 0);
 
         int renderModeRaw = ReadInt(fields, "m_RenderMode", (int)ParticleRenderMode.Billboard);
@@ -1532,11 +1851,45 @@ public static class ParticleSystemPreviewBuilder
             ? (ParticleRenderMode)renderModeRaw
             : ParticleRenderMode.Billboard;
 
-        info.LengthScale = ClampFinite(ReadFloat(fields, "m_LengthScale", 2f), -50f, 50f, 2f);
-        info.VelocityScale = ClampFinite(ReadFloat(fields, "m_VelocityScale", 0f), -50f, 50f, 0f);
-        info.MinParticleSize = ClampFinite(ReadFloat(fields, "m_MinParticleSize", 0f), 0f, 10f, 0f);
-        info.MaxParticleSize = ClampFinite(ReadFloat(fields, "m_MaxParticleSize", 0.5f), 0.01f, 10f, 0.5f);
+        int alignmentRaw = ReadInt(fields, "m_RenderAlignment", (int)ParticleRenderAlignment.View);
+        info.RenderAlignment = Enum.IsDefined(typeof(ParticleRenderAlignment), alignmentRaw)
+            ? (ParticleRenderAlignment)alignmentRaw
+            : ParticleRenderAlignment.View;
+
+        int sortModeRaw = ReadInt(fields, "m_SortMode", (int)ParticleSortMode.None);
+        info.SortMode = Enum.IsDefined(typeof(ParticleSortMode), sortModeRaw)
+            ? (ParticleSortMode)sortModeRaw
+            : ParticleSortMode.None;
+
+        int meshDistRaw = ReadInt(fields, "m_MeshDistribution", (int)ParticleMeshDistribution.UniformRandom);
+        info.MeshDistribution = Enum.IsDefined(typeof(ParticleMeshDistribution), meshDistRaw)
+            ? (ParticleMeshDistribution)meshDistRaw
+            : ParticleMeshDistribution.UniformRandom;
+
+        info.MeshWeighting = new NumVec4(
+            MathF.Max(0f, SanitizeFinite(ReadFloat(fields, "m_MeshWeighting", 1f), 1f)),
+            MathF.Max(0f, SanitizeFinite(ReadFloat(fields, "m_MeshWeighting1", 1f), 1f)),
+            MathF.Max(0f, SanitizeFinite(ReadFloat(fields, "m_MeshWeighting2", 1f), 1f)),
+            MathF.Max(0f, SanitizeFinite(ReadFloat(fields, "m_MeshWeighting3", 1f), 1f)));
+
+        int maskRaw = ReadInt(fields, "m_MaskInteraction", (int)ParticleMaskInteraction.None);
+        info.MaskInteraction = Enum.IsDefined(typeof(ParticleMaskInteraction), maskRaw)
+            ? (ParticleMaskInteraction)maskRaw
+            : ParticleMaskInteraction.None;
+
+        info.CameraVelocityScale = SanitizeFinite(ReadFloat(fields, "m_CameraVelocityScale", 0f), 0f);
+        info.LengthScale = SanitizeFinite(ReadFloat(fields, "m_LengthScale", 2f), 2f);
+        info.VelocityScale = SanitizeFinite(ReadFloat(fields, "m_VelocityScale", 0f), 0f);
+        info.MinParticleSize = MathF.Max(0f, SanitizeFinite(ReadFloat(fields, "m_MinParticleSize", 0f), 0f));
+        info.MaxParticleSize = MathF.Max(0f, SanitizeFinite(ReadFloat(fields, "m_MaxParticleSize", 0.5f), 0.5f));
+        info.SortingFudge = SanitizeFinite(ReadFloat(fields, "m_SortingFudge", 0f), 0f);
+        info.NormalDirection = Math.Clamp(SanitizeFinite(ReadFloat(fields, "m_NormalDirection", 1f), 1f), 0f, 1f);
+        info.ShadowBias = SanitizeFinite(ReadFloat(fields, "m_ShadowBias", 0f), 0f);
         info.Pivot = ReadVector3(fields, "m_Pivot", NumVec3.Zero);
+        info.Flip = ReadVector3(fields, "m_Flip", NumVec3.Zero);
+        info.AllowRoll = ReadBool(fields, "m_AllowRoll", true);
+        info.FreeformStretching = ReadBool(fields, "m_FreeformStretching", false);
+        info.RotateWithStretchDirection = ReadBool(fields, "m_RotateWithStretchDirection", true);
     }
 
     private static MaterialExtractResult ExtractMaterialResult(
@@ -1562,6 +1915,8 @@ public static class ParticleSystemPreviewBuilder
         }
 
         info.DetectedBlendMode = DetectBlendMode(material, info.ShaderName, shader);
+        info.RenderQueue = material.m_CustomRenderQueue >= 0 ? material.m_CustomRenderQueue : 3000;
+        PopulateMaterialShaderEffects(material, info.ShaderName, shader, info, textures, resolver);
 
         var props = material.m_SavedProperties;
         if (props == null)
@@ -1767,6 +2122,7 @@ public static class ParticleSystemPreviewBuilder
 
         if (isDistortionOnly)
         {
+            info.DistortionEnabled = true;
             // Render distortion-only particles as subtle translucent refraction wisps instead of invisible black or solid boxes
             info.DetectedBlendMode = ParticleBlendMode.AlphaBlend;
             float maxRgb = MathF.Max(info.MaterialTint.X, MathF.Max(info.MaterialTint.Y, info.MaterialTint.Z));
@@ -2053,10 +2409,10 @@ public static class ParticleSystemPreviewBuilder
 
                 // Unity legacy particle shaders multiply _TintColor by 2.0
                 float boost = string.Equals(key, "_TintColor", StringComparison.OrdinalIgnoreCase) ? 2f : 1f;
-                float r = ClampFinite(c.R * boost, 0f, 4096f, 1f);
-                float g = ClampFinite(c.G * boost, 0f, 4096f, 1f);
-                float b = ClampFinite(c.B * boost, 0f, 4096f, 1f);
-                float a = ClampFinite(c.A * boost, 0f, 1f, 1f);
+                float r = MathF.Max(0f, SanitizeFinite(c.R * boost, 1f));
+                float g = MathF.Max(0f, SanitizeFinite(c.G * boost, 1f));
+                float b = MathF.Max(0f, SanitizeFinite(c.B * boost, 1f));
+                float a = Math.Clamp(SanitizeFinite(c.A * boost, 1f), 0f, 1f);
 
                 if (string.Equals(key, "_EmissiveColor", StringComparison.OrdinalIgnoreCase))
                 {
@@ -2139,10 +2495,10 @@ public static class ParticleSystemPreviewBuilder
                     {
                         continue;
                     }
-                    float r = ClampFinite(c.R, 0f, 4096f, 1f);
-                    float g = ClampFinite(c.G, 0f, 4096f, 1f);
-                    float b = ClampFinite(c.B, 0f, 4096f, 1f);
-                    float a = ClampFinite(c.A, 0f, 1f, 1f);
+                    float r = MathF.Max(0f, SanitizeFinite(c.R, 1f));
+                    float g = MathF.Max(0f, SanitizeFinite(c.G, 1f));
+                    float b = MathF.Max(0f, SanitizeFinite(c.B, 1f));
+                    float a = Math.Clamp(SanitizeFinite(c.A, 1f), 0f, 1f);
                     if (a <= 0.01f && (r > 0.01f || g > 0.01f || b > 0.01f))
                     {
                         a = 1f;
@@ -2173,10 +2529,10 @@ public static class ParticleSystemPreviewBuilder
                 {
                     continue;
                 }
-                float r = ClampFinite(c.R, 0f, 4096f, 1f);
-                float g = ClampFinite(c.G, 0f, 4096f, 1f);
-                float b = ClampFinite(c.B, 0f, 4096f, 1f);
-                float a = ClampFinite(c.A, 0f, 1f, 1f);
+                float r = MathF.Max(0f, SanitizeFinite(c.R, 1f));
+                float g = MathF.Max(0f, SanitizeFinite(c.G, 1f));
+                float b = MathF.Max(0f, SanitizeFinite(c.B, 1f));
+                float a = Math.Clamp(SanitizeFinite(c.A, 1f), 0f, 1f);
                 if (a <= 0.01f && (r > 0.01f || g > 0.01f || b > 0.01f))
                 {
                     a = 1f;
@@ -2759,8 +3115,10 @@ public static class ParticleSystemPreviewBuilder
         int mRowBytes = mainUnpremul.RowBytes;
         int dRowBytes = result.RowBytes;
 
-        float relScaleX = Math.Clamp(MathF.Abs(mainTiling.X) / MathF.Max(0.25f, MathF.Abs(alphaTiling.X)), 0.25f, 4f);
-        float relScaleY = Math.Clamp(MathF.Abs(mainTiling.Y) / MathF.Max(0.25f, MathF.Abs(alphaTiling.Y)), 0.25f, 4f);
+        float alphaScaleX = MathF.Abs(alphaTiling.X);
+        float alphaScaleY = MathF.Abs(alphaTiling.Y);
+        float relScaleX = alphaScaleX > 1e-6f ? MathF.Max(1e-4f, MathF.Abs(mainTiling.X) / alphaScaleX) : MathF.Max(1e-4f, MathF.Abs(mainTiling.X));
+        float relScaleY = alphaScaleY > 1e-6f ? MathF.Max(1e-4f, MathF.Abs(mainTiling.Y) / alphaScaleY) : MathF.Max(1e-4f, MathF.Abs(mainTiling.Y));
 
         for (int y = 0; y < h; y++)
         {
@@ -2877,9 +3235,18 @@ public static class ParticleSystemPreviewBuilder
         string matName = material?.m_Name ?? string.Empty;
         bool isDarkSmokeMat = IsDarkSmokeMaterialName(matName);
 
+        if (material != null && TryResolveShaderLabBlendState(shader, material, out var shaderLabBlend))
+        {
+            return shaderLabBlend;
+        }
+        if (material == null && TryResolveShaderLabBlendState(shader, null, out var fixedShaderBlend))
+        {
+            return fixedShaderBlend;
+        }
+
         if (material != null)
         {
-            // 1. Check explicit GPU blend factor floats / ints (_DstBlend, _SrcBlend, _BUILTIN_*, _Blend, _Mode, _BlendMode)
+            // Explicit GPU blend factor floats / ints (_DstBlend, _SrcBlend, _BUILTIN_*, _Blend, _Mode, _BlendMode)
             bool hasSrc = TryGetMaterialScalar(material, "_SrcBlend", out float srcBlend)
                 || TryGetMaterialScalar(material, "_SrcBlendFactor", out srcBlend)
                 || TryGetMaterialScalar(material, "_BUILTIN_SrcBlend", out srcBlend);
@@ -2903,8 +3270,6 @@ public static class ParticleSystemPreviewBuilder
                 {
                     if (src == 1)
                     {
-                        // HDRP transparent VFX use Src=One, Dst=OneMinusSrcAlpha for BOTH dark smoke
-                        // and HDR emissive glowing fire/sparks (where huge HDR luminance adds light over dst).
                         if (isDarkSmokeMat)
                         {
                             return ParticleBlendMode.AlphaBlend;
@@ -2938,7 +3303,6 @@ public static class ParticleSystemPreviewBuilder
                     case 2: return ParticleBlendMode.Additive;
                     case 3: return ParticleBlendMode.Multiply;
                     case 0:
-                        // Do not let a stale default _Blend=0 float override a custom Shader Graph explicitly named Additive/Multiply
                         if (!shaderDeclaresExplicitBlend)
                         {
                             return ParticleBlendMode.AlphaBlend;
@@ -2950,12 +3314,11 @@ public static class ParticleSystemPreviewBuilder
             if (TryGetMaterialScalar(material, "_BlendMode", out float blendModeVal))
             {
                 int bm = (int)MathF.Round(blendModeVal);
-                // HDRP / custom shader conventions: 0=Alpha, 1=Additive, 2=Additive/Multiply, 4=Premul
                 if (bm == 1) return ParticleBlendMode.Additive;
                 if (bm == 4) return ParticleBlendMode.PremultipliedAlpha;
             }
 
-            // 2. Check shader keywords
+            // Shader keywords
             if (material.m_ValidKeywords is { Length: > 0 } keywords)
             {
                 for (int i = 0; i < keywords.Length; i++)
@@ -2979,21 +3342,6 @@ public static class ParticleSystemPreviewBuilder
                         return ParticleBlendMode.PremultipliedAlpha;
                     }
                 }
-            }
-        }
-
-        // 3. Check parsed shader subshader pass blend state if fixed (not property-driven)
-        if (shader?.m_ParsedForm?.m_SubShaders is { Length: > 0 } subShaders)
-        {
-            var firstPass = subShaders[0]?.m_Passes?.FirstOrDefault();
-            var rt0 = firstPass?.m_State?.rtBlend is { Length: > 0 } rts ? rts[0] : null;
-            if (rt0 != null && string.IsNullOrEmpty(rt0.destBlend?.name))
-            {
-                int dst = (int)MathF.Round(rt0.destBlend?.val ?? 0f);
-                int src = (int)MathF.Round(rt0.srcBlend?.val ?? 1f);
-                if (dst == 1) return ParticleBlendMode.Additive;
-                if (dst == 2 || src == 2) return ParticleBlendMode.Multiply;
-                if (dst == 10) return src == 1 ? ParticleBlendMode.PremultipliedAlpha : ParticleBlendMode.AlphaBlend;
             }
         }
 
@@ -3168,10 +3516,8 @@ public static class ParticleSystemPreviewBuilder
             }
 
             int totalTris = rawIndices.Count / 3;
-            int stride = Math.Max(1, (totalTris + MaxMeshPreviewTriangles - 1) / MaxMeshPreviewTriangles);
-            int outTriCount = (totalTris + stride - 1) / stride;
-            var tris = new List<int>(outTriCount * 3);
-            for (int t = 0; t < totalTris; t += stride)
+            var tris = new List<int>(totalTris * 3);
+            for (int t = 0; t < totalTris; t++)
             {
                 int i0 = (int)rawIndices[t * 3];
                 int i1 = (int)rawIndices[t * 3 + 1];
@@ -3189,9 +3535,39 @@ public static class ParticleSystemPreviewBuilder
                 return null;
             }
 
+            var normals = new NumVec3[vertCount];
+            if (mesh.m_Normals is { Length: >= 3 } rawNormals && rawNormals.Length >= vertCount * 3)
+            {
+                for (int i = 0; i < vertCount; i++)
+                {
+                    var n = new NumVec3(rawNormals[i * 3], rawNormals[i * 3 + 1], rawNormals[i * 3 + 2]);
+                    float lenSq = n.LengthSquared();
+                    normals[i] = float.IsFinite(lenSq) && lenSq > 1e-8f ? n / MathF.Sqrt(lenSq) : NumVec3.UnitY;
+                }
+            }
+            else
+            {
+                for (int t = 0; t + 2 < tris.Count; t += 3)
+                {
+                    int i0 = tris[t];
+                    int i1 = tris[t + 1];
+                    int i2 = tris[t + 2];
+                    var face = NumVec3.Cross(vertices[i1] - vertices[i0], vertices[i2] - vertices[i0]);
+                    normals[i0] += face;
+                    normals[i1] += face;
+                    normals[i2] += face;
+                }
+                for (int i = 0; i < vertCount; i++)
+                {
+                    float lenSq = normals[i].LengthSquared();
+                    normals[i] = float.IsFinite(lenSq) && lenSq > 1e-8f ? normals[i] / MathF.Sqrt(lenSq) : NumVec3.UnitY;
+                }
+            }
+
             return new ParticleMeshWireframe
             {
                 Vertices = vertices,
+                Normals = normals,
                 TriangleIndices = tris.ToArray(),
                 UVs = uvs,
                 BoundsRadius = MathF.Max(0.1f, MathF.Sqrt(maxRadiusSq))
@@ -3265,6 +3641,11 @@ public static class ParticleSystemPreviewBuilder
                 new NumVec2(1f, 0f),
                 new NumVec2(1f, 1f),
                 new NumVec2(0f, 1f)
+            },
+            Normals = new[]
+            {
+                NumVec3.UnitZ, NumVec3.UnitZ, NumVec3.UnitZ, NumVec3.UnitZ,
+                NumVec3.UnitX, NumVec3.UnitX, NumVec3.UnitX, NumVec3.UnitX
             },
             BoundsRadius = 0.7071f
         };
@@ -3638,6 +4019,18 @@ public static class ParticleSystemPreviewBuilder
                 RandomDirectionAmount = e.RandomDirectionAmount,
                 SphericalDirectionAmount = e.SphericalDirectionAmount,
                 RandomPositionAmount = e.RandomPositionAmount,
+                ShapeMeshFileId = e.ShapeMeshFileId,
+                ShapeMeshPathId = e.ShapeMeshPathId,
+                ShapeMeshRendererFileId = e.ShapeMeshRendererFileId,
+                ShapeMeshRendererPathId = e.ShapeMeshRendererPathId,
+                ShapeSkinnedMeshRendererFileId = e.ShapeSkinnedMeshRendererFileId,
+                ShapeSkinnedMeshRendererPathId = e.ShapeSkinnedMeshRendererPathId,
+                ShapeSpriteFileId = e.ShapeSpriteFileId,
+                ShapeSpritePathId = e.ShapeSpritePathId,
+                ShapeSpriteRendererFileId = e.ShapeSpriteRendererFileId,
+                ShapeSpriteRendererPathId = e.ShapeSpriteRendererPathId,
+                ShapeMesh = e.ShapeMesh,
+                ShapeSprite = e.ShapeSprite,
                 Velocity = e.Velocity,
                 ClampVelocity = e.ClampVelocity,
                 Force = e.Force,
@@ -3646,25 +4039,52 @@ public static class ParticleSystemPreviewBuilder
                 RotationOverLifetime = e.RotationOverLifetime,
                 Noise = e.Noise,
                 TextureSheetAnimation = e.TextureSheetAnimation,
+                Collision = e.Collision,
+                Trigger = e.Trigger,
+                Lights = e.Lights,
                 Trails = e.Trails,
                 SubEmitters = updatedSubModules[i] ?? e.SubEmitters,
                 IsSubEmitterTarget = isSubTarget[i] || e.IsSubEmitterTarget,
                 RenderMode = e.RenderMode,
+                RenderAlignment = e.RenderAlignment,
+                SortMode = e.SortMode,
+                MeshDistribution = e.MeshDistribution,
+                MeshWeighting = e.MeshWeighting,
+                CameraVelocityScale = e.CameraVelocityScale,
                 LengthScale = e.LengthScale,
                 VelocityScale = e.VelocityScale,
                 MinParticleSize = e.MinParticleSize,
                 MaxParticleSize = e.MaxParticleSize,
+                SortingFudge = e.SortingFudge,
+                SortingLayerID = e.SortingLayerID,
+                NormalDirection = e.NormalDirection,
+                ShadowBias = e.ShadowBias,
                 Pivot = e.Pivot,
+                Flip = e.Flip,
+                AllowRoll = e.AllowRoll,
+                FreeformStretching = e.FreeformStretching,
+                RotateWithStretchDirection = e.RotateWithStretchDirection,
+                MaskInteraction = e.MaskInteraction,
                 SortingOrder = e.SortingOrder,
+                RenderQueue = e.RenderQueue,
                 MaterialName = e.MaterialName,
                 ShaderName = e.ShaderName,
                 DetectedBlendMode = e.DetectedBlendMode,
                 MaterialTint = e.MaterialTint,
                 TextureKey = e.TextureKey,
+                BumpTextureKey = e.BumpTextureKey,
                 TextureScale = e.TextureScale,
                 TextureOffset = e.TextureOffset,
                 IsDistortionOnly = e.IsDistortionOnly,
+                SoftParticlesEnabled = e.SoftParticlesEnabled,
+                SoftParticleInvFade = e.SoftParticleInvFade,
+                DistortionEnabled = e.DistortionEnabled,
+                DistortionStrength = e.DistortionStrength,
+                DistortionBlend = e.DistortionBlend,
+                BumpScale = e.BumpScale,
+                IsLitMaterial = e.IsLitMaterial,
                 MeshPreview = e.MeshPreview,
+                Meshes = e.Meshes,
                 ModuleSummary = e.ModuleSummary
             };
         }
@@ -3723,11 +4143,11 @@ public static class ParticleSystemPreviewBuilder
         if (emitters.Count > 0 && float.IsFinite(minB.X) && float.IsFinite(maxB.X))
         {
             boundsCenter = (minB + maxB) * 0.5f;
-            boundsRadius = Math.Clamp((maxB - minB).Length() * 0.5f, 0.25f, 5000f);
+            boundsRadius = MathF.Max(0.25f, (maxB - minB).Length() * 0.5f);
         }
 
-        float suggestedDuration = maxDuration > 0.05f
-            ? Math.Clamp(maxDuration, 1f, 30f)
+        float suggestedDuration = maxDuration > 1e-4f
+            ? maxDuration
             : 5f;
 
         // Refine camera framing bounds using a fast deterministic simulation probe so VFX of any
@@ -3968,23 +4388,21 @@ public static class ParticleSystemPreviewBuilder
         return Math.Clamp(shapeSize * 0.5f + travel + size * 1.15f, 1.0f, 4000f);
     }
 
-    // ---------- Hierarchy & PPtr Helpers ----------
+    // Hierarchy and PPtr helpers
 
-    private static bool HasAnyParticleSystemInHierarchy(GameObject rootGo, ParticleAssetResolver? resolver, int maxVisit)
+    private static bool HasAnyParticleSystemInHierarchy(GameObject rootGo, ParticleAssetResolver? resolver)
     {
         var visited = new HashSet<(SerializedFile?, long)>();
         var queue = new Queue<GameObject>();
         queue.Enqueue(rootGo);
-        int visits = 0;
 
-        while (queue.Count > 0 && visits < maxVisit)
+        while (queue.Count > 0)
         {
             var go = queue.Dequeue();
             if (!visited.Add((go.assetsFile, go.m_PathID)))
             {
                 continue;
             }
-            visits++;
 
             FindGameObjectParticleComponents(go, resolver, out var psObj, out var psrObj, out var transform);
             if (psObj != null || psrObj != null)
@@ -4169,7 +4587,7 @@ public static class ParticleSystemPreviewBuilder
         return pptr.TryGet(out var obj) ? obj : null;
     }
 
-    // ---------- TypeTree Resolution & Binary Fallback Readers ----------
+    // TypeTree resolution and binary fallback readers
 
     private static OrderedDictionary? ReadFieldsWithFallback(AsObject obj, ParticleAssetResolver? resolver)
     {
@@ -4414,7 +4832,7 @@ public static class ParticleSystemPreviewBuilder
         return new ObjectReader(clonedFileReader, sf, info);
     }
 
-    // ---------- TypeTree Dictionary Parsing Helpers ----------
+    // TypeTree dictionary parsing helpers
 
     private static ParticleTrailModule ParseTrailModule(OrderedDictionary? trailDict)
     {
@@ -4427,15 +4845,18 @@ public static class ParticleSystemPreviewBuilder
         int mode = Math.Clamp(ReadInt(trailDict, "mode", 0), 0, 1);
         float ratio = Math.Clamp(ReadFloat(trailDict, "ratio", 1f), 0f, 1f);
         var lifetime = ParseMinMaxCurveField(trailDict, "lifetime", 1f);
-        float minVertDist = ClampFinite(ReadFloat(trailDict, "minVertexDistance", 0.2f), 0.005f, 100f, 0.2f);
+        float minVertDist = MathF.Max(1e-4f, SanitizeFinite(ReadFloat(trailDict, "minVertexDistance", 0.2f), 0.2f));
         int textureMode = Math.Clamp(ReadInt(trailDict, "textureMode", 0), 0, 3);
         var textureScale = ReadVector2(trailDict, "textureScale", NumVec2.One);
-        int ribbonCount = Math.Clamp(ReadInt(trailDict, "ribbonCount", 1), 1, 64);
+        int ribbonCount = Math.Max(1, ReadInt(trailDict, "ribbonCount", 1));
         bool worldSpace = ReadBool(trailDict, "worldSpace", true);
         bool dieWithParticles = ReadBool(trailDict, "dieWithParticles", true);
         bool sizeAffectsWidth = ReadBool(trailDict, "sizeAffectsWidth", true);
         bool sizeAffectsLifetime = ReadBool(trailDict, "sizeAffectsLifetime", false);
         bool inheritParticleColor = ReadBool(trailDict, "inheritParticleColor", true);
+        bool generateLightingData = ReadBool(trailDict, "generateLightingData", false);
+        bool splitSubEmitterRibbons = ReadBool(trailDict, "splitSubEmitterRibbons", false);
+        bool attachRibbonsToTransform = ReadBool(trailDict, "attachRibbonsToTransform", false);
         var colorOverLifetime = ParseMinMaxGradientField(trailDict, "colorOverLifetime", NumVec4.One);
         var widthOverTrail = ParseMinMaxCurveField(trailDict, "widthOverTrail", 1f);
         var colorOverTrail = ParseMinMaxGradientField(trailDict, "colorOverTrail", NumVec4.One);
@@ -4455,6 +4876,9 @@ public static class ParticleSystemPreviewBuilder
             SizeAffectsWidth = sizeAffectsWidth,
             SizeAffectsLifetime = sizeAffectsLifetime,
             InheritParticleColor = inheritParticleColor,
+            GenerateLightingData = generateLightingData,
+            SplitSubEmitterRibbons = splitSubEmitterRibbons,
+            AttachRibbonsToTransform = attachRibbonsToTransform,
             ColorOverLifetime = colorOverLifetime,
             WidthOverTrail = widthOverTrail,
             ColorOverTrail = colorOverTrail
@@ -4483,6 +4907,9 @@ public static class ParticleSystemPreviewBuilder
             SizeAffectsWidth = baseTrails.SizeAffectsWidth,
             SizeAffectsLifetime = baseTrails.SizeAffectsLifetime,
             InheritParticleColor = baseTrails.InheritParticleColor,
+            GenerateLightingData = baseTrails.GenerateLightingData,
+            SplitSubEmitterRibbons = baseTrails.SplitSubEmitterRibbons,
+            AttachRibbonsToTransform = baseTrails.AttachRibbonsToTransform,
             ColorOverLifetime = baseTrails.ColorOverLifetime,
             WidthOverTrail = baseTrails.WidthOverTrail,
             ColorOverTrail = baseTrails.ColorOverTrail,
@@ -4580,9 +5007,9 @@ public static class ParticleSystemPreviewBuilder
         {
             return fallback;
         }
-        float x = ClampFinite(ReadFloat(dict, "x", fallback.X), -1000f, 1000f, fallback.X);
-        float y = ClampFinite(ReadFloat(dict, "y", fallback.Y), -1000f, 1000f, fallback.Y);
-        return new NumVec2(MathF.Abs(x) > 1e-4f ? x : fallback.X, MathF.Abs(y) > 1e-4f ? y : fallback.Y);
+        float x = SanitizeFinite(ReadFloat(dict, "x", fallback.X), fallback.X);
+        float y = SanitizeFinite(ReadFloat(dict, "y", fallback.Y), fallback.Y);
+        return new NumVec2(MathF.Abs(x) > 1e-6f ? x : fallback.X, MathF.Abs(y) > 1e-6f ? y : fallback.Y);
     }
 
     private static IReadOnlyList<ParticleBurst> ParseBursts(OrderedDictionary? emission)
@@ -4619,7 +5046,7 @@ public static class ParticleSystemPreviewBuilder
                 }
 
                 int cycleCount = ReadInt(bDict, "cycleCount", 1);
-                float repeatInterval = ClampFinite(ReadFloat(bDict, "repeatInterval", 0.01f), 0.01f, 600f, 0.01f);
+                float repeatInterval = MathF.Max(0.001f, SanitizeFinite(ReadFloat(bDict, "repeatInterval", 0.01f), 0.01f));
                 float probability = Math.Clamp(ReadFloat(bDict, "probability", 1f), 0f, 1f);
                 result.Add(new ParticleBurst(time, countCurve, cycleCount, repeatInterval, probability));
             }
@@ -4655,9 +5082,9 @@ public static class ParticleSystemPreviewBuilder
         if (obj is IDictionary dict)
         {
             int mode = ReadInt(dict, "minMaxState", ParticleMinMaxCurve.ModeConstant);
-            float scalar = ClampFinite(ReadFloat(dict, "scalar", defaultValue), -100000f, 100000f, defaultValue);
+            float scalar = SanitizeFinite(ReadFloat(dict, "scalar", defaultValue), defaultValue);
             float minScalar = HasKey(dict, "minScalar")
-                ? ClampFinite(ReadFloat(dict, "minScalar", scalar), -100000f, 100000f, scalar)
+                ? SanitizeFinite(ReadFloat(dict, "minScalar", scalar), scalar)
                 : scalar;
             var maxCurve = ParseAnimationCurve(GetDict(dict, "maxCurve"));
             var minCurve = ParseAnimationCurve(GetDict(dict, "minCurve"));
@@ -4673,7 +5100,7 @@ public static class ParticleSystemPreviewBuilder
         }
 
         float val = ConvertToFloat(obj, defaultValue);
-        return ParticleMinMaxCurve.FromConstant(ClampFinite(val, -100000f, 100000f, defaultValue));
+        return ParticleMinMaxCurve.FromConstant(SanitizeFinite(val, defaultValue));
     }
 
     private static ParticleKeyframe[]? ParseAnimationCurve(IDictionary? curveDict)
@@ -4789,10 +5216,10 @@ public static class ParticleSystemPreviewBuilder
                 uint packed = ReadUInt(dict, "rgba", 0xFFFFFFFFu);
                 return UnpackRgba32(packed);
             }
-            float r = ClampFinite(ReadFloat(dict, "r", fallback.X), 0f, 8f, fallback.X);
-            float g = ClampFinite(ReadFloat(dict, "g", fallback.Y), 0f, 8f, fallback.Y);
-            float b = ClampFinite(ReadFloat(dict, "b", fallback.Z), 0f, 8f, fallback.Z);
-            float a = ClampFinite(ReadFloat(dict, "a", fallback.W), 0f, 1f, fallback.W);
+            float r = MathF.Max(0f, SanitizeFinite(ReadFloat(dict, "r", fallback.X), fallback.X));
+            float g = MathF.Max(0f, SanitizeFinite(ReadFloat(dict, "g", fallback.Y), fallback.Y));
+            float b = MathF.Max(0f, SanitizeFinite(ReadFloat(dict, "b", fallback.Z), fallback.Z));
+            float a = Math.Clamp(SanitizeFinite(ReadFloat(dict, "a", fallback.W), fallback.W), 0f, 1f);
             return new NumVec4(r, g, b, a);
         }
 
@@ -4825,9 +5252,9 @@ public static class ParticleSystemPreviewBuilder
         }
         if (obj is IDictionary sub)
         {
-            return ClampFinite(ReadFloat(sub, "value", defaultValue), -10000f, 10000f, defaultValue);
+            return SanitizeFinite(ReadFloat(sub, "value", defaultValue), defaultValue);
         }
-        return ClampFinite(ConvertToFloat(obj, defaultValue), -10000f, 10000f, defaultValue);
+        return SanitizeFinite(ConvertToFloat(obj, defaultValue), defaultValue);
     }
 
     private static NumVec3 ReadVector3(IDictionary? parent, string key, NumVec3 fallback)
@@ -4837,9 +5264,9 @@ public static class ParticleSystemPreviewBuilder
             return fallback;
         }
         return new NumVec3(
-            ClampFinite(ReadFloat(dict, "x", fallback.X), -10000f, 10000f, fallback.X),
-            ClampFinite(ReadFloat(dict, "y", fallback.Y), -10000f, 10000f, fallback.Y),
-            ClampFinite(ReadFloat(dict, "z", fallback.Z), -10000f, 10000f, fallback.Z));
+            SanitizeFinite(ReadFloat(dict, "x", fallback.X), fallback.X),
+            SanitizeFinite(ReadFloat(dict, "y", fallback.Y), fallback.Y),
+            SanitizeFinite(ReadFloat(dict, "z", fallback.Z), fallback.Z));
     }
 
     private static bool TryReadPPtr(object? obj, out int fileId, out long pathId)
@@ -5014,6 +5441,692 @@ public static class ParticleSystemPreviewBuilder
         {
             return fallback;
         }
+    }
+
+    private static float SanitizeFinite(float value, float fallback)
+    {
+        return float.IsFinite(value) ? value : fallback;
+    }
+
+    private static NumVec2 ReadVector2OrDefault(IDictionary? parent, string key, NumVec2 fallback)
+    {
+        if (parent == null || !TryGetValue(parent, key, out var obj) || obj is not IDictionary dict)
+        {
+            return fallback;
+        }
+        return new NumVec2(
+            SanitizeFinite(ReadFloat(dict, "x", fallback.X), fallback.X),
+            SanitizeFinite(ReadFloat(dict, "y", fallback.Y), fallback.Y));
+    }
+
+    private static bool TryResolveShaderLabBlendState(
+        Shader? shader,
+        Material? material,
+        out ParticleBlendMode blendMode)
+    {
+        blendMode = ParticleBlendMode.AlphaBlend;
+        var subShaders = shader?.m_ParsedForm?.m_SubShaders;
+        if (subShaders == null || subShaders.Length == 0)
+        {
+            return false;
+        }
+
+        for (int s = 0; s < subShaders.Length; s++)
+        {
+            var passes = subShaders[s]?.m_Passes;
+            if (passes == null || passes.Length == 0)
+            {
+                continue;
+            }
+            for (int p = 0; p < passes.Length; p++)
+            {
+                var pass = passes[p];
+                var rt0 = pass?.m_State?.rtBlend is { Length: > 0 } rts ? rts[0] : null;
+                if (rt0 == null)
+                {
+                    continue;
+                }
+
+                float srcVal = rt0.srcBlend?.val ?? 1f;
+                float dstVal = rt0.destBlend?.val ?? 0f;
+                string? srcName = rt0.srcBlend?.name;
+                string? dstName = rt0.destBlend?.name;
+                bool hasResolvedSrc = string.IsNullOrEmpty(srcName);
+                bool hasResolvedDst = string.IsNullOrEmpty(dstName);
+
+                if (!hasResolvedSrc && material != null && srcName != null)
+                {
+                    hasResolvedSrc = TryGetMaterialScalar(material, srcName, out srcVal);
+                }
+                if (!hasResolvedDst && material != null && dstName != null)
+                {
+                    hasResolvedDst = TryGetMaterialScalar(material, dstName, out dstVal);
+                }
+
+                if (!hasResolvedDst)
+                {
+                    continue;
+                }
+
+                int src = (int)MathF.Round(hasResolvedSrc ? srcVal : 5f);
+                int dst = (int)MathF.Round(dstVal);
+                if (dst == 1)
+                {
+                    blendMode = ParticleBlendMode.Additive;
+                    return true;
+                }
+                if (dst == 2 || src == 2)
+                {
+                    blendMode = ParticleBlendMode.Multiply;
+                    return true;
+                }
+                if (dst == 10)
+                {
+                    blendMode = src == 1 ? ParticleBlendMode.PremultipliedAlpha : ParticleBlendMode.AlphaBlend;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static void PopulateMaterialShaderEffects(
+        Material material,
+        string shaderName,
+        Shader? shader,
+        MaterialExtractResult info,
+        Dictionary<string, SKBitmap> textures,
+        ParticleAssetResolver? resolver)
+    {
+        bool softEnabled = false;
+        float invFade = 1f;
+        if (TryGetMaterialScalar(material, "_SoftParticlesEnabled", out float softFlag) && softFlag > 0.5f)
+        {
+            softEnabled = true;
+        }
+        if (TryGetMaterialScalar(material, "_InvFade", out float rawInvFade) && float.IsFinite(rawInvFade) && rawInvFade > 0f)
+        {
+            softEnabled = true;
+            invFade = rawInvFade;
+        }
+        if (TryGetMaterialScalar(material, "_SoftParticlesNearFadeDistance", out float nearFade)
+            && TryGetMaterialScalar(material, "_SoftParticlesFarFadeDistance", out float farFade))
+        {
+            float span = farFade - nearFade;
+            if (float.IsFinite(span) && span > 1e-4f)
+            {
+                softEnabled = true;
+                invFade = 1f / span;
+            }
+        }
+        if (material.m_ValidKeywords != null)
+        {
+            for (int i = 0; i < material.m_ValidKeywords.Length; i++)
+            {
+                string kw = material.m_ValidKeywords[i];
+                if (string.IsNullOrEmpty(kw)) continue;
+                if (kw.Contains("SOFTPARTICLES_ON", StringComparison.OrdinalIgnoreCase))
+                {
+                    softEnabled = true;
+                }
+                else if (kw.Contains("DISTORTION_ON", StringComparison.OrdinalIgnoreCase))
+                {
+                    info.DistortionEnabled = true;
+                }
+            }
+        }
+        info.SoftParticlesEnabled = softEnabled;
+        info.SoftParticleInvFade = MathF.Max(0f, invFade);
+
+        if (TryGetMaterialScalar(material, "_DistortionEnabled", out float distFlag) && distFlag > 0.5f)
+        {
+            info.DistortionEnabled = true;
+        }
+        if (TryGetMaterialScalar(material, "_DistortionStrength", out float distStr) && float.IsFinite(distStr))
+        {
+            info.DistortionStrength = MathF.Max(0f, distStr);
+            if (distStr > 1e-4f)
+            {
+                info.DistortionEnabled = true;
+            }
+        }
+        else if (TryGetMaterialScalar(material, "_DistortionStrengthScaled", out float distScaled) && float.IsFinite(distScaled))
+        {
+            info.DistortionStrength = MathF.Max(0f, distScaled);
+        }
+        if (TryGetMaterialScalar(material, "_DistortionBlend", out float distBlend) && float.IsFinite(distBlend))
+        {
+            info.DistortionBlend = Math.Clamp(distBlend, 0f, 1f);
+        }
+        if (TryGetMaterialScalar(material, "_BumpScale", out float bumpScale) && float.IsFinite(bumpScale))
+        {
+            info.BumpScale = bumpScale;
+        }
+
+        var texEnvs = material.m_SavedProperties?.m_TexEnvs;
+        if (texEnvs is { Length: > 0 })
+        {
+            string[] bumpNames = { "_BumpMap", "_NormalMap", "_DistortTexture", "_DistortionTex" };
+            for (int b = 0; b < bumpNames.Length && info.BumpTextureKey == null; b++)
+            {
+                for (int i = 0; i < texEnvs.Length; i++)
+                {
+                    if (!string.Equals(texEnvs[i].Key, bumpNames[b], StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    var ptr = texEnvs[i].Value?.m_Texture;
+                    if (ptr is { IsNull: false }
+                        && ResolvePPtr(material.assetsFile, ptr.m_FileID, ptr.m_PathID, resolver) is Texture2D bumpTex)
+                    {
+                        string key = $"{bumpTex.assetsFile?.fileName ?? string.Empty}:{bumpTex.m_PathID}:bump";
+                        if (!textures.ContainsKey(key))
+                        {
+                            try
+                            {
+                                using var raw = bumpTex.ConvertToImage(flip: true);
+                                if (raw != null)
+                                {
+                                    var bumpCopy = new SKBitmap(new SKImageInfo(raw.Width, raw.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+                                    if (!raw.CopyTo(bumpCopy, SKColorType.Bgra8888))
+                                    {
+                                        using var canvas = new SKCanvas(bumpCopy);
+                                        canvas.Clear(new SKColor(128, 128, 255, 255));
+                                        canvas.DrawBitmap(raw, 0, 0);
+                                    }
+                                    textures[key] = bumpCopy;
+                                }
+                            }
+                            catch
+                            {
+                                // Ignore unreadable normal map
+                            }
+                        }
+                        if (textures.ContainsKey(key))
+                        {
+                            info.BumpTextureKey = key;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        bool isLit = false;
+        if (!string.IsNullOrWhiteSpace(shaderName))
+        {
+            if (ContainsAnyToken(shaderName, "Unlit"))
+            {
+                isLit = false;
+            }
+            else if (ContainsAnyToken(shaderName, "Standard Surface", "Particles/Lit", "Particles/Simple Lit", "ParticleLit", "Surface", "Lit"))
+            {
+                isLit = true;
+            }
+        }
+        if (!isLit && shader?.m_ParsedForm?.m_SubShaders is { Length: > 0 } subShaders)
+        {
+            for (int s = 0; s < subShaders.Length && !isLit; s++)
+            {
+                var passes = subShaders[s]?.m_Passes;
+                if (passes == null) continue;
+                for (int p = 0; p < passes.Length; p++)
+                {
+                    var tags = passes[p]?.m_State?.m_Tags?.tags;
+                    if (tags == null) continue;
+                    for (int t = 0; t < tags.Length; t++)
+                    {
+                        if (string.Equals(tags[t].Key, "LightMode", StringComparison.OrdinalIgnoreCase)
+                            && ContainsAnyToken(tags[t].Value, "ForwardBase", "ForwardLit", "UniversalForward", "GBuffer", "ForwardOnly"))
+                        {
+                            isLit = true;
+                            break;
+                        }
+                    }
+                    if (isLit) break;
+                }
+            }
+        }
+        info.IsLitMaterial = isLit;
+    }
+
+    private static void ResolveShapeAssets(
+        SerializedFile? ownerFile,
+        int meshFid, long meshPid,
+        int mrFid, long mrPid,
+        int smrFid, long smrPid,
+        int sprFid, long sprPid,
+        int srFid, long srPid,
+        Dictionary<string, ParticleMeshWireframe?>? meshCache,
+        ParticleAssetResolver? resolver,
+        out ParticleMeshWireframe? shapeMesh,
+        out ParticleSpriteShapeGeometry? shapeSprite)
+    {
+        shapeMesh = null;
+        shapeSprite = null;
+        if (ownerFile == null)
+        {
+            return;
+        }
+
+        Mesh? resolvedMesh = null;
+        if (meshPid != 0 && ResolvePPtr(ownerFile, meshFid, meshPid, resolver) is Mesh directMesh)
+        {
+            resolvedMesh = directMesh;
+        }
+        else if (mrPid != 0 && ResolvePPtr(ownerFile, mrFid, mrPid, resolver) is MeshRenderer mr)
+        {
+            if (mr.m_GameObject is { IsNull: false } goPtr
+                && ResolvePPtr(mr.assetsFile ?? ownerFile, goPtr.m_FileID, goPtr.m_PathID, resolver) is GameObject mrGo)
+            {
+                resolvedMesh = TryResolveMeshFromOwnerGameObject(mrGo, resolver);
+            }
+        }
+        else if (smrPid != 0 && ResolvePPtr(ownerFile, smrFid, smrPid, resolver) is SkinnedMeshRenderer smr
+            && smr.m_Mesh is { IsNull: false } smrMeshPtr)
+        {
+            resolvedMesh = ResolvePPtr(smr.assetsFile ?? ownerFile, smrMeshPtr.m_FileID, smrMeshPtr.m_PathID, resolver) as Mesh;
+        }
+
+        if (resolvedMesh != null)
+        {
+            string key = $"{resolvedMesh.assetsFile?.fileName ?? string.Empty}:{resolvedMesh.m_PathID}";
+            if (meshCache != null && meshCache.TryGetValue(key, out var cached))
+            {
+                shapeMesh = cached;
+            }
+            else
+            {
+                shapeMesh = ExtractMeshWireframe(resolvedMesh);
+                if (meshCache != null)
+                {
+                    meshCache[key] = shapeMesh;
+                }
+            }
+        }
+
+        Sprite? resolvedSprite = null;
+        if (sprPid != 0 && ResolvePPtr(ownerFile, sprFid, sprPid, resolver) is Sprite directSprite)
+        {
+            resolvedSprite = directSprite;
+        }
+        else if (srPid != 0 && ResolvePPtr(ownerFile, srFid, srPid, resolver) is SpriteRenderer sr
+            && sr.m_Sprite is { IsNull: false } srPtr)
+        {
+            resolvedSprite = ResolvePPtr(sr.assetsFile ?? ownerFile, srPtr.m_FileID, srPtr.m_PathID, resolver) as Sprite;
+        }
+
+        if (resolvedSprite != null)
+        {
+            shapeSprite = ExtractSpriteShapeGeometry(resolvedSprite);
+        }
+    }
+
+    private static ParticleSpriteShapeGeometry? ExtractSpriteShapeGeometry(Sprite sprite)
+    {
+        try
+        {
+            var rd = sprite.m_RD;
+            if (rd == null)
+            {
+                return null;
+            }
+            if (rd.vertices is { Length: >= 3 } legacyVerts && rd.indices is { Length: >= 3 } legacyIndices)
+            {
+                var verts = new NumVec3[legacyVerts.Length];
+                var uvs = new NumVec2[legacyVerts.Length];
+                for (int i = 0; i < legacyVerts.Length; i++)
+                {
+                    verts[i] = new NumVec3(legacyVerts[i].pos.X, legacyVerts[i].pos.Y, legacyVerts[i].pos.Z);
+                    uvs[i] = new NumVec2(legacyVerts[i].uv.X, legacyVerts[i].uv.Y);
+                }
+                var tris = new int[legacyIndices.Length];
+                for (int i = 0; i < legacyIndices.Length; i++)
+                {
+                    tris[i] = legacyIndices[i];
+                }
+                return new ParticleSpriteShapeGeometry { Vertices = verts, TriangleIndices = tris, UVs = uvs };
+            }
+
+            float ppu = sprite.m_PixelsToUnits > 1e-4f ? sprite.m_PixelsToUnits : 100f;
+            float hw = MathF.Max(0.05f, (sprite.m_Rect.width / ppu) * 0.5f);
+            float hh = MathF.Max(0.05f, (sprite.m_Rect.height / ppu) * 0.5f);
+            return new ParticleSpriteShapeGeometry
+            {
+                Vertices = new[]
+                {
+                    new NumVec3(-hw, -hh, 0f),
+                    new NumVec3(hw, -hh, 0f),
+                    new NumVec3(hw, hh, 0f),
+                    new NumVec3(-hw, hh, 0f)
+                },
+                TriangleIndices = new[] { 0, 1, 2, 0, 2, 3 },
+                UVs = new[] { new NumVec2(0f, 0f), new NumVec2(1f, 0f), new NumVec2(1f, 1f), new NumVec2(0f, 1f) }
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<ParticleSpriteFrame> ParseUvSprites(
+        OrderedDictionary? uvDict,
+        SerializedFile? ownerFile,
+        Dictionary<string, SKBitmap>? textures,
+        ParticleAssetResolver? resolver)
+    {
+        if (uvDict == null || !TryGetValue(uvDict, "sprites", out var listObj) || listObj is not IList list || list.Count == 0)
+        {
+            return Array.Empty<ParticleSpriteFrame>();
+        }
+
+        var refs = new List<(int FileId, long PathId)>(list.Count);
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (list[i] is not IDictionary entryDict)
+            {
+                continue;
+            }
+            if (TryGetValue(entryDict, "sprite", out var ptrObj) && TryReadPPtr(ptrObj, out int fid, out long pid))
+            {
+                refs.Add((fid, pid));
+            }
+        }
+        if (refs.Count == 0)
+        {
+            return Array.Empty<ParticleSpriteFrame>();
+        }
+        if (ownerFile == null)
+        {
+            var raw = new ParticleSpriteFrame[refs.Count];
+            for (int i = 0; i < refs.Count; i++)
+            {
+                raw[i] = new ParticleSpriteFrame(refs[i].FileId, refs[i].PathId, new NumVec4(0f, 0f, 1f, 1f));
+            }
+            return raw;
+        }
+        var ptrs = new PPtr<AsObject>[refs.Count];
+        for (int i = 0; i < refs.Count; i++)
+        {
+            ptrs[i] = new PPtr<AsObject>(refs[i].FileId, refs[i].PathId, ownerFile);
+        }
+        return ResolveUvSpritePPtrs(ptrs, ownerFile, textures, resolver);
+    }
+
+    private static IReadOnlyList<ParticleSpriteFrame> ResolveUvSpritePPtrs(
+        PPtr<AsObject>[] spritePtrs,
+        SerializedFile ownerFile,
+        Dictionary<string, SKBitmap>? textures,
+        ParticleAssetResolver? resolver)
+    {
+        var result = new List<ParticleSpriteFrame>(spritePtrs.Length);
+        for (int i = 0; i < spritePtrs.Length; i++)
+        {
+            var ptr = spritePtrs[i];
+            if (ptr == null || ptr.IsNull)
+            {
+                continue;
+            }
+
+            var uvRect = new NumVec4(0f, 0f, 1f, 1f);
+            string? texKey = null;
+            if (ResolvePPtr(ownerFile, ptr.m_FileID, ptr.m_PathID, resolver) is Sprite sprite && sprite.m_RD?.texture is { IsNull: false } texPtr)
+            {
+                if (ResolvePPtr(sprite.assetsFile ?? ownerFile, texPtr.m_FileID, texPtr.m_PathID, resolver) is Texture2D tex2d
+                    && tex2d.m_Width > 0 && tex2d.m_Height > 0)
+                {
+                    var tr = sprite.m_RD.textureRect;
+                    float w = tr.width > 0f ? tr.width : sprite.m_Rect.width;
+                    float h = tr.height > 0f ? tr.height : sprite.m_Rect.height;
+                    if (w > 0f && h > 0f)
+                    {
+                        float u0 = Math.Clamp(tr.x / tex2d.m_Width, 0f, 1f);
+                        float vBottom = Math.Clamp(tr.y / tex2d.m_Height, 0f, 1f);
+                        float u1 = Math.Clamp((tr.x + w) / tex2d.m_Width, 0f, 1f);
+                        float vTop = Math.Clamp((tr.y + h) / tex2d.m_Height, 0f, 1f);
+                        // Convert bottom-up Unity textureRect V to top-down decoded bitmap V.
+                        uvRect = new NumVec4(u0, 1f - vTop, u1, 1f - vBottom);
+                    }
+                    if (textures != null)
+                    {
+                        texKey = $"{tex2d.assetsFile?.fileName ?? string.Empty}:{tex2d.m_PathID}:spr";
+                        if (!textures.ContainsKey(texKey))
+                        {
+                            try
+                            {
+                                using var raw = tex2d.ConvertToImage(flip: true);
+                                if (raw != null)
+                                {
+                                    textures[texKey] = NormalizeParticleTexture(raw, false, false);
+                                }
+                            }
+                            catch
+                            {
+                                texKey = null;
+                            }
+                        }
+                    }
+                }
+            }
+            result.Add(new ParticleSpriteFrame(ptr.m_FileID, ptr.m_PathID, uvRect, texKey));
+        }
+        return result;
+    }
+
+    private static ParticleCollisionModule ParseCollisionModule(
+        OrderedDictionary? colDict,
+        SerializedFile? ownerFile,
+        ParticleAssetResolver? resolver)
+    {
+        if (colDict == null)
+        {
+            return new ParticleCollisionModule();
+        }
+
+        bool enabled = ReadBool(colDict, "enabled", false);
+        int type = ReadInt(colDict, "type", 0);
+        int mode = ReadInt(colDict, "collisionMode", 0);
+        var planePtrs = new List<PPtr<AsObject>>();
+        if (ownerFile != null)
+        {
+            if (TryGetValue(colDict, "m_Planes", out var planesObj) && planesObj is IList planesList)
+            {
+                for (int i = 0; i < planesList.Count; i++)
+                {
+                    if (TryReadPPtr(planesList[i], out int fid, out long pid))
+                    {
+                        planePtrs.Add(new PPtr<AsObject>(fid, pid, ownerFile));
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < 6; i++)
+                {
+                    if (TryGetValue(colDict, $"plane{i}", out var pObj) && TryReadPPtr(pObj, out int fid, out long pid))
+                    {
+                        planePtrs.Add(new PPtr<AsObject>(fid, pid, ownerFile));
+                    }
+                }
+            }
+        }
+
+        var planes = ownerFile != null && planePtrs.Count > 0
+            ? ResolveCollisionPlanes(planePtrs.ToArray(), ownerFile, resolver)
+            : Array.Empty<ParticleCollisionPlane>();
+
+        float maxKill = ReadFloat(colDict, "maxKillSpeed", float.PositiveInfinity);
+        return new ParticleCollisionModule
+        {
+            Enabled = enabled,
+            Type = type,
+            Mode = mode,
+            Dampen = ParseMinMaxCurveField(colDict, "m_Dampen", 0f),
+            Bounce = ParseMinMaxCurveField(colDict, "m_Bounce", 1f),
+            LifetimeLoss = ParseMinMaxCurveField(colDict, "m_EnergyLossOnCollision", 0f),
+            MinKillSpeed = MathF.Max(0f, SanitizeFinite(ReadFloat(colDict, "minKillSpeed", 0f), 0f)),
+            MaxKillSpeed = float.IsFinite(maxKill) && maxKill > 0f ? maxKill : float.PositiveInfinity,
+            RadiusScale = MathF.Max(0f, SanitizeFinite(ReadFloat(colDict, "radiusScale", 1f), 1f)),
+            SendCollisionMessages = ReadBool(colDict, "collisionMessages", false),
+            CollidesWithDynamic = ReadBool(colDict, "collidesWithDynamic", true),
+            InteriorCollisions = ReadBool(colDict, "interiorCollisions", false),
+            Planes = planes
+        };
+    }
+
+    private static IReadOnlyList<ParticleCollisionPlane> ResolveCollisionPlanes(
+        PPtr<AsObject>[] planePtrs,
+        SerializedFile ownerFile,
+        ParticleAssetResolver? resolver)
+    {
+        var result = new List<ParticleCollisionPlane>(planePtrs.Length);
+        for (int i = 0; i < planePtrs.Length; i++)
+        {
+            var ptr = planePtrs[i];
+            if (ptr == null || ptr.IsNull) continue;
+            if (ResolvePPtr(ownerFile, ptr.m_FileID, ptr.m_PathID, resolver) is Transform tr)
+            {
+                ExtractTransform(tr, out var pos, out var rot, out _);
+                var normal = NumVec3.Transform(NumVec3.UnitY, rot);
+                normal = normal.LengthSquared() > 1e-8f ? NumVec3.Normalize(normal) : NumVec3.UnitY;
+                result.Add(new ParticleCollisionPlane(pos, normal, ptr.m_FileID, ptr.m_PathID));
+            }
+        }
+        return result;
+    }
+
+    private static ParticleTriggerModule ParseTriggerModule(
+        OrderedDictionary? trigDict,
+        SerializedFile? ownerFile,
+        ParticleAssetResolver? resolver)
+    {
+        if (trigDict == null)
+        {
+            return new ParticleTriggerModule();
+        }
+
+        bool enabled = ReadBool(trigDict, "enabled", false);
+        int inside = ReadInt(trigDict, "inside", 0);
+        int outside = ReadInt(trigDict, "outside", 0);
+        int enter = ReadInt(trigDict, "enter", 0);
+        int exit = ReadInt(trigDict, "exit", 0);
+        float radiusScale = MathF.Max(0f, SanitizeFinite(ReadFloat(trigDict, "radiusScale", 1f), 1f));
+
+        var colPtrs = new List<PPtr<AsObject>>();
+        if (ownerFile != null)
+        {
+            if (TryGetValue(trigDict, "primitives", out var primObj) && primObj is IList primList)
+            {
+                for (int i = 0; i < primList.Count; i++)
+                {
+                    if (TryReadPPtr(primList[i], out int fid, out long pid))
+                    {
+                        colPtrs.Add(new PPtr<AsObject>(fid, pid, ownerFile));
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < 6; i++)
+                {
+                    if (TryGetValue(trigDict, $"collisionShape{i}", out var cObj) && TryReadPPtr(cObj, out int fid, out long pid))
+                    {
+                        colPtrs.Add(new PPtr<AsObject>(fid, pid, ownerFile));
+                    }
+                }
+            }
+        }
+
+        var volumes = ownerFile != null && colPtrs.Count > 0
+            ? ResolveTriggerVolumes(colPtrs.ToArray(), ownerFile, resolver)
+            : Array.Empty<ParticleTriggerVolume>();
+
+        return new ParticleTriggerModule
+        {
+            Enabled = enabled,
+            Inside = Enum.IsDefined(typeof(ParticleTriggerAction), inside) ? (ParticleTriggerAction)inside : ParticleTriggerAction.Ignore,
+            Outside = Enum.IsDefined(typeof(ParticleTriggerAction), outside) ? (ParticleTriggerAction)outside : ParticleTriggerAction.Ignore,
+            Enter = Enum.IsDefined(typeof(ParticleTriggerAction), enter) ? (ParticleTriggerAction)enter : ParticleTriggerAction.Ignore,
+            Exit = Enum.IsDefined(typeof(ParticleTriggerAction), exit) ? (ParticleTriggerAction)exit : ParticleTriggerAction.Ignore,
+            RadiusScale = radiusScale,
+            Colliders = volumes
+        };
+    }
+
+    private static IReadOnlyList<ParticleTriggerVolume> ResolveTriggerVolumes(
+        PPtr<AsObject>[] colPtrs,
+        SerializedFile ownerFile,
+        ParticleAssetResolver? resolver)
+    {
+        var result = new List<ParticleTriggerVolume>(colPtrs.Length);
+        for (int i = 0; i < colPtrs.Length; i++)
+        {
+            var ptr = colPtrs[i];
+            if (ptr == null || ptr.IsNull) continue;
+            var obj = ResolvePPtr(ownerFile, ptr.m_FileID, ptr.m_PathID, resolver);
+            if (obj == null) continue;
+
+            var center = NumVec3.Zero;
+            var worldRot = NumQuat.Identity;
+            var worldScale = NumVec3.One;
+            var extents = new NumVec3(0.5f);
+            bool isSphere = obj.type == ClassIDType.SphereCollider || obj.type == ClassIDType.CapsuleCollider;
+            var ownerGo = TryResolveOwnerGameObject(obj, resolver);
+            if (ownerGo != null && TryFindTransform(ownerGo, resolver, out var tr) && tr != null)
+            {
+                ExtractTransform(tr, out center, out worldRot, out worldScale);
+                extents = new NumVec3(
+                    MathF.Max(0.05f, MathF.Abs(worldScale.X) * 0.5f),
+                    MathF.Max(0.05f, MathF.Abs(worldScale.Y) * 0.5f),
+                    MathF.Max(0.05f, MathF.Abs(worldScale.Z) * 0.5f));
+            }
+            var fields = ReadFieldsWithFallback(obj, resolver);
+            if (fields != null)
+            {
+                var localCenter = ReadVector3(fields, "m_Center", NumVec3.Zero);
+                var scaledLocalCenter = localCenter * worldScale;
+                center += NumVec3.Transform(scaledLocalCenter, worldRot);
+                if (isSphere && HasKey(fields, "m_Radius"))
+                {
+                    float maxScale = MathF.Max(MathF.Abs(worldScale.X), MathF.Max(MathF.Abs(worldScale.Y), MathF.Abs(worldScale.Z)));
+                    float r = MathF.Max(0.01f, SanitizeFinite(ReadFloat(fields, "m_Radius", 0.5f), 0.5f) * maxScale);
+                    extents = new NumVec3(r, r, r);
+                }
+                else if (HasKey(fields, "m_Size"))
+                {
+                    var localHalf = ReadVector3(fields, "m_Size", NumVec3.One) * 0.5f * new NumVec3(MathF.Abs(worldScale.X), MathF.Abs(worldScale.Y), MathF.Abs(worldScale.Z));
+                    extents = localHalf;
+                }
+            }
+            result.Add(new ParticleTriggerVolume(center, extents, isSphere, ptr.m_FileID, ptr.m_PathID, worldRot));
+        }
+        return result;
+    }
+
+    private static ParticleLightsModule ParseLightsModule(OrderedDictionary? lightsDict)
+    {
+        if (lightsDict == null)
+        {
+            return new ParticleLightsModule();
+        }
+        int lightFid = 0; long lightPid = 0;
+        TryReadPPtr(GetRaw(lightsDict, "light"), out lightFid, out lightPid);
+        return new ParticleLightsModule
+        {
+            Enabled = ReadBool(lightsDict, "enabled", false),
+            Ratio = Math.Clamp(SanitizeFinite(ReadFloat(lightsDict, "ratio", 0f), 0f), 0f, 1f),
+            LightFileId = lightFid,
+            LightPathId = lightPid,
+            RandomDistribution = ReadBool(lightsDict, "randomDistribution", true),
+            UseParticleColor = ReadBool(lightsDict, "color", true),
+            SizeAffectsRange = ReadBool(lightsDict, "range", true),
+            AlphaAffectsIntensity = ReadBool(lightsDict, "intensity", true),
+            Range = ParseMinMaxCurveField(lightsDict, "rangeCurve", 1f),
+            Intensity = ParseMinMaxCurveField(lightsDict, "intensityCurve", 1f),
+            MaxLights = Math.Max(0, ReadInt(lightsDict, "maxLights", 20))
+        };
     }
 
     private static float ClampFinite(float value, float min, float max, float fallback)
