@@ -71,15 +71,15 @@ namespace AssetStudio.Modding
         {
             if (!string.IsNullOrEmpty(rawSfName))
             {
-                coveredFileNames.Add(rawSfName);
+                coveredFileNames.Add(BuildSceneFileStatsKey(rawSfName, origPath));
             }
             if (!string.IsNullOrEmpty(resolvedSfName))
             {
-                coveredFileNames.Add(resolvedSfName);
+                coveredFileNames.Add(BuildSceneFileStatsKey(resolvedSfName, origPath));
             }
             if (!string.IsNullOrEmpty(scenePath))
             {
-                coveredScenePaths.Add(scenePath);
+                coveredScenePaths.Add(PlayerSceneKey(scenePath, origPath));
             }
             if (!string.IsNullOrWhiteSpace(origPath))
             {
@@ -131,10 +131,16 @@ namespace AssetStudio.Modding
                 }
 
                 if (string.IsNullOrEmpty(entryOrigPath)
-                    && sources.SourceByFileName.TryGetValue(mapping.LevelFileName, out var matchedSource))
+                    && sources.TryGetBuildSource(mapping.LevelFileName, mapping.SourceOriginalPath, out var matchedSource))
                 {
                     entrySfName = matchedSource.SerializedFileName;
                     entryOrigPath = matchedSource.OriginalPath;
+                }
+
+                if (string.IsNullOrEmpty(entryOrigPath) && UnityPlayerScope.GetDataDirectory(mapping.SourceOriginalPath) != null)
+                {
+                    Logger.Warning($"Scene '{normalizedPath}' has no unambiguous source '{mapping.LevelFileName}' in '{siblingDir}'.");
+                    continue;
                 }
 
                 mergedScenes.Add(new IndexedSceneRecord
@@ -163,7 +169,7 @@ namespace AssetStudio.Modding
                 }
 
                 var normalizedPath = NormalizeScenePath(scene.ScenePath);
-                if (!string.IsNullOrEmpty(normalizedPath) && coveredScenePaths.Contains(normalizedPath))
+                if (!string.IsNullOrEmpty(normalizedPath) && coveredScenePaths.Contains(PlayerSceneKey(normalizedPath, scene.EntryOriginalPath)))
                 {
                     continue;
                 }
@@ -206,12 +212,16 @@ namespace AssetStudio.Modding
 
                     var rawScenePath = !string.IsNullOrWhiteSpace(entry.InternalId) ? entry.InternalId : entry.PrimaryKey;
                     var normalizedPath = NormalizeScenePath(rawScenePath);
-                    if (!string.IsNullOrEmpty(normalizedPath) && coveredScenePaths.Contains(normalizedPath))
-                    {
+                    var catalogSource = string.IsNullOrEmpty(catalog.CatalogPath) ? catalog.CatalogDirectory : catalog.CatalogPath;
+                    if (!string.IsNullOrEmpty(normalizedPath) && coveredScenePaths.Contains(PlayerSceneKey(normalizedPath, catalogSource)))
                         continue;
-                    }
 
                     var resolvedBundlePath = SceneDiscovery.ResolveCatalogBundle(catalog, entry, folderPath);
+                    if (string.IsNullOrEmpty(resolvedBundlePath) && UnityPlayerScope.GetDataDirectory(catalogSource) != null)
+                    {
+                        Logger.Warning($"Scene '{normalizedPath}' has no local bundle in catalog '{catalogSource}'.");
+                        continue;
+                    }
 
                     var entrySfName = string.Empty;
                     if (!string.IsNullOrEmpty(resolvedBundlePath))
@@ -281,7 +291,7 @@ namespace AssetStudio.Modding
                     && renderSettingsCountByOrigPath.TryGetValue(normOrig, out var rsCount)
                     && rsCount > 1;
 
-                if (coveredFileNames.Contains(sfName)
+                if (coveredFileNames.Contains(kvp.Key)
                     || (!hasMultipleScenesInSameBundle && normOrig.Length > 0 && coveredOrigPaths.Contains(normOrig)))
                 {
                     continue;
@@ -324,7 +334,7 @@ namespace AssetStudio.Modding
                     continue;
                 }
 
-                if (!string.IsNullOrEmpty(sfName) && coveredFileNames.Contains(sfName))
+                if (!string.IsNullOrEmpty(sfName) && coveredFileNames.Contains(BuildSceneFileStatsKey(sfName, heuristic.EntryOriginalPath)))
                 {
                     continue;
                 }
@@ -336,7 +346,7 @@ namespace AssetStudio.Modding
                 }
 
                 var normalizedPath = NormalizeScenePath(heuristic.ScenePath);
-                if (!string.IsNullOrEmpty(normalizedPath) && coveredScenePaths.Contains(normalizedPath))
+                if (!string.IsNullOrEmpty(normalizedPath) && coveredScenePaths.Contains(PlayerSceneKey(normalizedPath, heuristic.EntryOriginalPath)))
                 {
                     continue;
                 }
@@ -375,7 +385,7 @@ namespace AssetStudio.Modding
                     continue;
                 }
 
-                if (!string.IsNullOrEmpty(sfName) && coveredFileNames.Contains(sfName))
+                if (!string.IsNullOrEmpty(sfName) && coveredFileNames.Contains(kvp.Key))
                 {
                     continue;
                 }

@@ -847,7 +847,16 @@ internal sealed partial class SceneCameraReader
     internal static Scene3DHdrpDiffusionProfile ReadMaterialDiffusionProfile(
         SerializedFile materialFile, uint hash, System.Threading.CancellationToken cancellation)
     {
-        var files = materialFile.assetsManager.assetsFileList.Prepend(materialFile).Distinct().ToArray();
+        SerializedFile[] loadedSnapshot;
+        lock (materialFile.assetsManager.loadLock)
+        {
+            loadedSnapshot = materialFile.assetsManager.assetsFileList.ToArray();
+        }
+        var files = loadedSnapshot
+            .Where(file => file != null && UnityPlayerScope.IsSamePlayer(materialFile.originalPath, file.originalPath))
+            .Prepend(materialFile)
+            .Distinct()
+            .ToArray();
         using var reader = new SceneCameraReader(null, materialFile.assetsManager.TypeTreeStore, cancellation, alreadyOpenFiles: files);
         foreach (var file in files)
         {
@@ -1100,14 +1109,29 @@ internal sealed partial class SceneCameraReader
         }
 
         // Prioritize pipeline owner (typically globalgamemanagers.assets), player settings file, and manager-loaded global/resource files.
+        string? scopePath = !string.IsNullOrEmpty(player.originalPath) ? player.originalPath : pipeline.assetsFile?.originalPath;
         AddIfNew(pipeline.assetsFile);
         AddIfNew(player);
-        var loadedLists = new[] { player.assetsManager?.assetsFileList, pipeline.assetsFile?.assetsManager?.assetsFileList };
+        var loadedLists = new List<SerializedFile[]>(2);
+        if (player.assetsManager != null)
+        {
+            lock (player.assetsManager.loadLock)
+            {
+                loadedLists.Add(player.assetsManager.assetsFileList.ToArray());
+            }
+        }
+        if (pipeline.assetsFile?.assetsManager != null && !ReferenceEquals(pipeline.assetsFile.assetsManager, player.assetsManager))
+        {
+            lock (pipeline.assetsFile.assetsManager.loadLock)
+            {
+                loadedLists.Add(pipeline.assetsFile.assetsManager.assetsFileList.ToArray());
+            }
+        }
         foreach (var list in loadedLists)
         {
-            if (list == null) continue;
             foreach (var file in list)
             {
+                if (file == null || !UnityPlayerScope.IsSamePlayer(scopePath, file.originalPath)) continue;
                 string name = file.fileName ?? string.Empty;
                 if (name.StartsWith("globalgamemanagers", StringComparison.OrdinalIgnoreCase)
                     || name.Equals("resources.assets", StringComparison.OrdinalIgnoreCase))
@@ -1118,14 +1142,19 @@ internal sealed partial class SceneCameraReader
         }
         foreach (var file in files)
         {
-            AddIfNew(file);
+            if (file != null && UnityPlayerScope.IsSamePlayer(scopePath, file.originalPath))
+            {
+                AddIfNew(file);
+            }
         }
         foreach (var list in loadedLists)
         {
-            if (list == null) continue;
             foreach (var file in list)
             {
-                AddIfNew(file);
+                if (file != null && UnityPlayerScope.IsSamePlayer(scopePath, file.originalPath))
+                {
+                    AddIfNew(file);
+                }
             }
         }
 
@@ -5838,7 +5867,7 @@ internal sealed partial class SceneCameraReader
 
         if (ownerFile.assetsManager != null
             && !string.IsNullOrWhiteSpace(sourceFile)
-            && ownerFile.assetsManager.TryFindIndexedAssetByFileNameAndPathId(sourceFile, pathId, out int arenaIndex, out _, out _, out var origin))
+            && ownerFile.assetsManager.TryFindIndexedAssetForReference(ownerFile.originalPath, originalPath, sourceFile, pathId, out int arenaIndex, out _, out _, out var origin))
         {
             if (!string.IsNullOrWhiteSpace(origin.SerializedFileName))
                 sourceFile = origin.SerializedFileName;

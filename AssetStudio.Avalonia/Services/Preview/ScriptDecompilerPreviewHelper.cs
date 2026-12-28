@@ -266,13 +266,20 @@ public static class ScriptDecompilerPreviewHelper
             return null;
         }
 
+        string? extPath = pptr.m_FileID > 0
+            && sourceFile.m_Externals != null
+            && pptr.m_FileID - 1 < sourceFile.m_Externals.Count
+            ? sourceFile.m_Externals[pptr.m_FileID - 1]?.pathName
+            : null;
         return TryLoadLazyMonoScript(
             assetsManager,
             targetUniqueId,
             targetFileName,
             pptr.m_PathID,
             ensureLazyAssetReady,
-            token);
+            token,
+            sourceFile.originalPath,
+            extPath);
     }
 
     private static MonoScript? TryFindInMemoryMonoScript(
@@ -317,7 +324,9 @@ public static class ScriptDecompilerPreviewHelper
         string targetFileName,
         long pathId,
         Action<AssetItem> ensureLazyAssetReady,
-        CancellationToken token)
+        CancellationToken token,
+        string? ownerOriginalPath = null,
+        string? externalPath = null)
     {
         token.ThrowIfCancellationRequested();
         AssetHandle? handle = !string.IsNullOrWhiteSpace(targetUniqueId)
@@ -326,7 +335,8 @@ public static class ScriptDecompilerPreviewHelper
         if (handle == null && !string.IsNullOrWhiteSpace(targetFileName))
         {
             handle = assetsManager.ProjectIndex.GetHandlesForFile(targetFileName)
-                .FirstOrDefault(h => h.PathID == pathId);
+                .FirstOrDefault(h => h.PathID == pathId
+                    && (ownerOriginalPath == null || UnityPlayerScope.MatchesReference(ownerOriginalPath, externalPath, h.OriginalPath)));
         }
 
         if (handle == null)

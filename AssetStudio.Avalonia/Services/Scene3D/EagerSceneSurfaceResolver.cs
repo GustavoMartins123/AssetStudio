@@ -42,7 +42,7 @@ internal sealed class EagerSceneSurfaceResolver
         var matPtr = SelectMaterialPPtr(renderer, slotIndex);
         if (matPtr != null && !matPtr.IsNull)
         {
-            var ptrKey = $"{renderer.assetsFile?.fileName ?? string.Empty}|{matPtr.m_FileID}|{matPtr.m_PathID}";
+            var ptrKey = $"{renderer.assetsFile?.originalPath ?? string.Empty}|{renderer.assetsFile?.fileName ?? string.Empty}|{matPtr.m_FileID}|{matPtr.m_PathID}";
             if (!_surfaceByMatPtrKey.TryGetValue(ptrKey, out var resolved))
             {
                 resolved = ResolveFromMaterialPPtr(renderer, matPtr);
@@ -253,7 +253,7 @@ internal sealed class EagerSceneSurfaceResolver
         if (!_host.AssetsManager.LazyLoading || mesh.assetsFile == null) return null;
 
         var rendererId = _host.GetPreviewObjectKey(renderer);
-        var meshKey = $"{mesh.assetsFile.fileName}|{mesh.m_PathID}|{rendererId}";
+        var meshKey = $"{mesh.assetsFile.originalPath ?? string.Empty}|{mesh.assetsFile.fileName}|{mesh.m_PathID}|{rendererId}";
         if (!_resolvedSlotsByMeshRendererKey.TryGetValue(meshKey, out var resolvedSlots))
         {
             resolvedSlots = _host.TryLoadResolvedMeshMaterialsForPreview(mesh, rendererId);

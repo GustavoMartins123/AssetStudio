@@ -7,8 +7,14 @@ using AssetStudio.Avalonia.Services;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
+    internal sealed class SceneProjectGroup(string directory) : GameObjectNode
+    {
+        public string Directory { get; } = directory;
+    }
+
     public sealed class SceneHierarchyViewModel : ViewModelBase, IDisposable
     {
+        private IReadOnlyList<GameObjectNode>? _projectGroups;
         private readonly Action<Action> _dispatchToUi;
         private readonly SceneTreeSearchSession _searchSession;
         private readonly bool _ownsSearchSession;
@@ -461,6 +467,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 CancelAndDisposeCts(canceledExpand);
                 CancelCtsOnly(canceledHydration);
                 IsLazyMode = isLazyMode;
+                bool prevSuppress = _suppressVisibleRebuild;
+                _suppressVisibleRebuild = true;
+                try
+                {
+                    _projectGroups = GroupSceneRoots(effectiveRoots, _projectGroups);
+                }
+                finally
+                {
+                    _suppressVisibleRebuild = prevSuppress;
+                }
                 if (effectiveRoots.Count == 0)
                 {
                     if (Nodes.Count > 0)
@@ -481,6 +497,70 @@ namespace AssetStudio.Avalonia.ViewModels
                     UpdateModeSummaryText();
                 }
             });
+        }
+
+        private static IReadOnlyList<GameObjectNode>? GroupSceneRoots(
+            IReadOnlyList<GameObjectNode> roots, IReadOnlyList<GameObjectNode>? previous)
+        {
+            var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var previousState = new Dictionary<string, bool>(comparer);
+            if (previous != null)
+            {
+                for (int i = 0; i < previous.Count; i++)
+                {
+                    if (previous[i] is SceneProjectGroup header)
+                    {
+                        previousState[header.Directory] = header.IsExpanded;
+                        header.ReplaceChildren(Array.Empty<GameObjectNode>());
+                    }
+                }
+            }
+
+            for (int i = 0; i < roots.Count; i++)
+            {
+                if (roots[i].Parent is SceneProjectGroup foreignGroup)
+                {
+                    foreignGroup.ReplaceChildren(Array.Empty<GameObjectNode>());
+                }
+            }
+
+            if (roots.Count < 2) return null;
+            var groups = new Dictionary<string, List<GameObjectNode>>(comparer);
+            foreach (var root in roots)
+            {
+                string? source = root.LazyScene?.OriginalPath ?? root.GameObject?.assetsFile?.originalPath
+                    ?? (root.ChildCount > 0 ? root.Children[0].GameObject?.assetsFile?.originalPath : null);
+                string key = UnityPlayerScope.GetDataDirectory(source) ?? string.Empty;
+                if (!groups.TryGetValue(key, out var list))
+                    groups.Add(key, list = new());
+                list.Add(root);
+            }
+
+            if (groups.Count < 2) return null;
+            var result = new List<GameObjectNode>(groups.Count);
+            var keys = new List<string>(groups.Keys);
+            var names = new HashSet<string>(comparer);
+            var duplicates = new HashSet<string>(comparer);
+            foreach (var key in keys)
+            {
+                string name = System.IO.Path.GetFileName(key);
+                if (!names.Add(name)) duplicates.Add(name);
+            }
+            keys.Sort(comparer);
+            foreach (var key in keys)
+            {
+                var scenes = groups[key];
+                var group = new SceneProjectGroup(key)
+                {
+                    IsExpanded = !previousState.TryGetValue(key, out bool expanded) || expanded,
+                    IsPlaceholder = true,
+                    Name = key.Length == 0 ? "Other files" : (duplicates.Contains(System.IO.Path.GetFileName(key)) ? key : System.IO.Path.GetFileName(key)),
+                    Subtitle = scenes.Count == 1 ? "(1 scene)" : $"({scenes.Count} scenes)"
+                };
+                foreach (var scene in scenes) group.AddChild(scene);
+                result.Add(group);
+            }
+            return result;
         }
 
         public void RebuildVisibleNodes()
@@ -534,9 +614,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     flat.Capacity = Nodes.Count;
                 }
 
-                for (var i = Nodes.Count - 1; i >= 0; i--)
+                IReadOnlyList<GameObjectNode> displayedRoots = _projectGroups ?? Nodes;
+                for (var i = displayedRoots.Count - 1; i >= 0; i--)
                 {
-                    stack.Push(Nodes[i]);
+                    stack.Push(displayedRoots[i]);
                 }
 
                 while (stack.Count > 0)
@@ -2800,7 +2881,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 var node = nodeToReveal!;
-                if (nonResidentMatchInfo != null && node.Parent == null)
+                if (nonResidentMatchInfo != null && node.Parent is null or SceneProjectGroup)
                 {
                     IsSearching = false;
                     _suppressVisibleRebuild = true;
@@ -2844,7 +2925,7 @@ namespace AssetStudio.Avalonia.ViewModels
             if (selectedMatch != null
                 && _searchSession.TryGetNonResidentMatchInfo(selectedMatch, out var pendingNonResident)
                 && pendingNonResident != null
-                && selectedMatch.Parent == null)
+                && selectedMatch.Parent is null or SceneProjectGroup)
             {
                 if (pendingNonResident.FromSqliteCache && ResolveNonResidentMatchForSelectionAsync != null)
                 {
@@ -3421,6 +3502,17 @@ namespace AssetStudio.Avalonia.ViewModels
                     OnPropertyChanged(nameof(HasMoreContainerSearchMatches));
                 }
 
+                if (_projectGroups != null)
+                {
+                    for (var i = 0; i < _projectGroups.Count; i++)
+                    {
+                        if (_projectGroups[i] is SceneProjectGroup header)
+                        {
+                            header.ReplaceChildren(Array.Empty<GameObjectNode>());
+                        }
+                    }
+                    _projectGroups = null;
+                }
                 if (Nodes.Count > 0)
                 {
                     Nodes.Clear();

@@ -57,7 +57,7 @@ public partial class MainWindow
     private void OpenPreparedMaterialShaderPreviewOnUi(AssetItem assetItem, Material m_Material, MaterialPreparationResult prepared)
     {
         if (IsWindowClosingOrClosed) return;
-        var projectPipelineHint = GetDetectedProjectRenderPipelineHint();
+        var projectPipelineHint = ProjectSession.GetAssetPipelineHint(m_Material.assetsFile?.originalPath, () => GetDetectedProjectRenderPipelineHint(m_Material.assetsFile?.originalPath));
         var capturedContext = CaptureCurrentExecutionToken();
         var fallback = _materialShaderPreviewCoordinator.CreateD3D11MaterialFallbackHandler(
             m_Material, prepared, CreateMaterialPreviewHostCallbacks,

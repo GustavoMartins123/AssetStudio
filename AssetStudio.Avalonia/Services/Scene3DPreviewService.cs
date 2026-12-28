@@ -2904,7 +2904,8 @@ public static class Scene3DSceneBuilder
         {
             lock (manager.loadLock)
             {
-                loadedFiles = manager.assetsFileList?.ToArray() ?? Array.Empty<SerializedFile>();
+                string? source = sceneFiles.Count > 0 ? sceneFiles[0].originalPath : null;
+                loadedFiles = manager.assetsFileList.Where(file => UnityPlayerScope.IsSamePlayer(source, file.originalPath)).ToArray();
             }
         }
 
@@ -3476,7 +3477,7 @@ public static class Scene3DSceneBuilder
             var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(ext.fileName);
             if (assetsManager != null
                 && !string.IsNullOrWhiteSpace(normalizedFileName)
-                && assetsManager.TryFindIndexedAssetByFileNameAndPathId(normalizedFileName, pathId, out _, out _, out var uid1, out var origin1))
+                && assetsManager.TryFindIndexedAssetForReference(ownerSf.originalPath, ext.pathName, normalizedFileName, pathId, out _, out _, out var uid1, out var origin1))
             {
                 string sf1 = !string.IsNullOrWhiteSpace(origin1.SerializedFileName) ? origin1.SerializedFileName : normalizedFileName;
                 return new Scene3DAssetRef(sf1, pathId, !string.IsNullOrWhiteSpace(uid1) ? uid1 : $"{sf1}#{pathId}");
@@ -3486,7 +3487,7 @@ public static class Scene3DSceneBuilder
             if (assetsManager != null
                 && !string.IsNullOrWhiteSpace(normalizedPathFileName)
                 && !string.Equals(normalizedPathFileName, normalizedFileName, StringComparison.OrdinalIgnoreCase)
-                && assetsManager.TryFindIndexedAssetByFileNameAndPathId(normalizedPathFileName, pathId, out _, out _, out var uid2, out var origin2))
+                && assetsManager.TryFindIndexedAssetForReference(ownerSf.originalPath, ext.pathName, normalizedPathFileName, pathId, out _, out _, out var uid2, out var origin2))
             {
                 string sf2 = !string.IsNullOrWhiteSpace(origin2.SerializedFileName) ? origin2.SerializedFileName : normalizedPathFileName;
                 return new Scene3DAssetRef(sf2, pathId, !string.IsNullOrWhiteSpace(uid2) ? uid2 : $"{sf2}#{pathId}");
@@ -3501,6 +3502,7 @@ public static class Scene3DSceneBuilder
                 return new Scene3DAssetRef(resolvedName, pathId, uid);
             }
 
+            if (UnityPlayerScope.HasPlayer(ownerSf.originalPath)) return Scene3DAssetRef.Empty;
             string fallbackName = !string.IsNullOrWhiteSpace(normalizedFileName)
                 ? normalizedFileName
                 : normalizedPathFileName;

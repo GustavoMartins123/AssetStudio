@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using AssetStudio;
 using Microsoft.Data.Sqlite;
 
@@ -232,11 +233,102 @@ namespace AssetStudio.Indexing
             return result;
         }
 
+        public ISceneDependencyIndex ForSource(string sourcePath)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+            return new ScopedSceneIndex(this, sourcePath);
+        }
+
+        private sealed class OwnerLeafComparer(StringComparer comparer) : IEqualityComparer<(string OwnerKey, string Leaf)>
+        {
+            public bool Equals((string OwnerKey, string Leaf) x, (string OwnerKey, string Leaf) y) =>
+                comparer.Equals(x.OwnerKey, y.OwnerKey) && comparer.Equals(x.Leaf, y.Leaf);
+
+            public int GetHashCode((string OwnerKey, string Leaf) obj) =>
+                HashCode.Combine(
+                    comparer.GetHashCode(obj.OwnerKey ?? string.Empty),
+                    comparer.GetHashCode(obj.Leaf ?? string.Empty));
+        }
+
+        private readonly record struct FrontierNode(string OwnerKey, string Leaf, string OriginPath, string ExternalPath);
+
+        private sealed class ReferenceSnapshot(StringComparer comparer)
+        {
+            private readonly Dictionary<string, List<(string Owner, string External)>> _referencesByLeaf = new(comparer);
+
+            public void Remember(string leaf, string owner, string external)
+            {
+                if (string.IsNullOrEmpty(leaf))
+                    return;
+                if (!_referencesByLeaf.TryGetValue(leaf, out var list))
+                {
+                    list = new List<(string Owner, string External)>(1);
+                    _referencesByLeaf[leaf] = list;
+                }
+                for (var i = 0; i < list.Count; i++)
+                {
+                    if (comparer.Equals(list[i].Owner, owner) && comparer.Equals(list[i].External, external))
+                        return;
+                }
+                list.Add((owner, external));
+            }
+
+            public bool Matches(string leaf, string candidate, string? defaultSourcePath)
+            {
+                if (_referencesByLeaf.TryGetValue(leaf, out var list) && list.Count > 0)
+                {
+                    for (var i = 0; i < list.Count; i++)
+                    {
+                        if (UnityPlayerScope.MatchesReference(list[i].Owner, list[i].External, candidate))
+                            return true;
+                    }
+                    return false;
+                }
+
+                return defaultSourcePath == null || UnityPlayerScope.IsSamePlayer(defaultSourcePath, candidate);
+            }
+        }
+
+        private sealed class ReferenceSnapshotSlot
+        {
+            public ReferenceSnapshot? Value;
+        }
+
+        private readonly struct ScopedSceneIndex(SQLiteProjectIndexCache cache, string? sourcePath) : ISceneDependencyIndex
+        {
+            private readonly ReferenceSnapshotSlot _lastSnapshot = new();
+
+            internal string? SourcePath => sourcePath;
+
+            internal void PublishSnapshot(ReferenceSnapshot snapshot) =>
+                Volatile.Write(ref _lastSnapshot.Value, snapshot);
+
+            internal bool Matches(string leaf, string candidate)
+            {
+                var snapshot = Volatile.Read(ref _lastSnapshot.Value);
+                return snapshot != null
+                    ? snapshot.Matches(leaf, candidate, sourcePath)
+                    : sourcePath == null || UnityPlayerScope.IsSamePlayer(sourcePath, candidate);
+            }
+
+            public List<string> GetTransitiveExternalFileNames(
+                string folderPath, string signature, IEnumerable<string> seedSourceFiles, int maxDepth) =>
+                cache.GetTransitiveExternalFileNames(folderPath, signature, seedSourceFiles, maxDepth, this);
+
+            public Dictionary<string, string> GetSourceFilePathsByNames(
+                string folderPath, string signature, IEnumerable<string> serializedFileNames) =>
+                cache.GetSourceFilePathsByNames(folderPath, signature, serializedFileNames, this);
+        }
+
         public List<string> GetTransitiveExternalFileNames(
             string folderPath,
             string signature,
             IEnumerable<string> seedSourceFiles,
-            int maxDepth = 4)
+            int maxDepth = 4) =>
+            GetTransitiveExternalFileNames(folderPath, signature, seedSourceFiles, maxDepth, null);
+
+        private List<string> GetTransitiveExternalFileNames(
+            string folderPath, string signature, IEnumerable<string> seedSourceFiles, int maxDepth, ScopedSceneIndex? scope)
         {
             var result = new List<string>();
             if (string.IsNullOrWhiteSpace(folderPath) || string.IsNullOrWhiteSpace(signature) || seedSourceFiles == null || maxDepth <= 0)
@@ -246,7 +338,7 @@ namespace AssetStudio.Indexing
 
             ExecuteProjectReadQuery(folderPath, signature, "transitive SourceFileExternals", (conn, tx, projectId) =>
             {
-                result.AddRange(ComputeTransitiveExternalFileNamesCore(conn, tx, projectId, seedSourceFiles, maxDepth));
+                result.AddRange(ComputeTransitiveExternalFileNamesCore(conn, tx, projectId, seedSourceFiles, maxDepth, scope));
             });
             return result;
         }
@@ -496,20 +588,66 @@ namespace AssetStudio.Indexing
         public Dictionary<string, string> GetSourceFilePathsByNames(
             string folderPath,
             string signature,
-            IEnumerable<string> serializedFileNames)
+            IEnumerable<string> serializedFileNames) =>
+            GetSourceFilePathsByNames(folderPath, signature, serializedFileNames, null);
+
+        private Dictionary<string, string> GetSourceFilePathsByNames(
+            string folderPath, string signature, IEnumerable<string> serializedFileNames, ScopedSceneIndex? scope)
         {
             var result = new Dictionary<string, string>(_pathComparer);
+            var ambiguous = new HashSet<string>(_pathComparer);
+
+            void RecordPath(string name, string matchLeaf, string path)
+            {
+                if (ambiguous.Contains(name) || (scope is { } view && !view.Matches(matchLeaf, path)))
+                    return;
+                if (!result.TryGetValue(name, out var previous))
+                    result.Add(name, path);
+                else if (!_pathComparer.Equals(previous, path))
+                {
+                    result.Remove(name);
+                    ambiguous.Add(name);
+                    Logger.Warning($"Scene dependency '{name}' has multiple matching origins. No file was selected.");
+                }
+            }
             if (string.IsNullOrWhiteSpace(folderPath) || string.IsNullOrWhiteSpace(signature) || serializedFileNames == null)
             {
                 return result;
             }
 
             var requested = new HashSet<string>(_pathComparer);
+            var requestedBareLeaves = new HashSet<string>(_pathComparer);
             var requestedList = new List<string>();
+            var requestedFullPathsByLeaf = new Dictionary<string, List<string>>(_pathComparer);
+            var totalRequestedKeys = 0;
             foreach (var raw in serializedFileNames)
             {
                 var leaf = NormalizeExternalLeafName(raw);
-                if (!string.IsNullOrEmpty(leaf) && requested.Add(leaf))
+                if (string.IsNullOrEmpty(leaf))
+                {
+                    continue;
+                }
+
+                bool isPath = raw.AsSpan().IndexOfAny('/', '\\') >= 0;
+                if (isPath)
+                {
+                    if (!requestedFullPathsByLeaf.TryGetValue(leaf, out var pathList))
+                    {
+                        pathList = new List<string>(1);
+                        requestedFullPathsByLeaf[leaf] = pathList;
+                    }
+                    if (!pathList.Contains(raw, _pathComparer))
+                    {
+                        pathList.Add(raw);
+                        totalRequestedKeys++;
+                    }
+                }
+                else if (requestedBareLeaves.Add(leaf))
+                {
+                    totalRequestedKeys++;
+                }
+
+                if (requested.Add(leaf))
                 {
                     requestedList.Add(leaf);
                 }
@@ -525,6 +663,27 @@ namespace AssetStudio.Indexing
                 const int chunkSize = 400;
                 var collation = _caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
 
+                void RecordLeafOrFullPath(string leafName, string origPath)
+                {
+                    if (requestedFullPathsByLeaf.TryGetValue(leafName, out var fullPaths))
+                    {
+                        var normalizedOrig = NormalizeFolderPathKey(origPath, _caseSensitivePaths);
+                        for (var i = 0; i < fullPaths.Count; i++)
+                        {
+                            var rawKey = fullPaths[i];
+                            if (string.Equals(NormalizeFolderPathKey(rawKey, _caseSensitivePaths), normalizedOrig, _pathComparison))
+                            {
+                                RecordPath(rawKey, leafName, origPath);
+                            }
+                        }
+                    }
+
+                    if (requestedBareLeaves.Contains(leafName))
+                    {
+                        RecordPath(leafName, leafName, origPath);
+                    }
+                }
+
                 void ConsumeRow(SqliteDataReader reader)
                 {
                     var sfName = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
@@ -537,13 +696,13 @@ namespace AssetStudio.Indexing
                     var normalizedSf = NormalizeExternalLeafName(sfName);
                     if (!string.IsNullOrEmpty(normalizedSf) && requested.Contains(normalizedSf))
                     {
-                        result.TryAdd(normalizedSf, origPath);
+                        RecordLeafOrFullPath(normalizedSf, origPath);
                     }
 
                     var origLeaf = NormalizeExternalLeafName(origPath);
                     if (!string.IsNullOrEmpty(origLeaf) && requested.Contains(origLeaf))
                     {
-                        result.TryAdd(origLeaf, origPath);
+                        RecordLeafOrFullPath(origLeaf, origPath);
                     }
                 }
 
@@ -594,14 +753,31 @@ namespace AssetStudio.Indexing
                     fullChunkCmd?.Dispose();
                 }
 
-                if (result.Count < requested.Count)
+                if (result.Count + ambiguous.Count < totalRequestedKeys)
                 {
-                    var missing = new List<string>(requested.Count - result.Count);
+                    var missing = new List<string>();
                     for (var i = 0; i < requestedList.Count; i++)
                     {
-                        if (!result.ContainsKey(requestedList[i]))
+                        var leaf = requestedList[i];
+                        bool hasMissing = requestedBareLeaves.Contains(leaf)
+                            && !result.ContainsKey(leaf)
+                            && !ambiguous.Contains(leaf);
+                        if (!hasMissing && requestedFullPathsByLeaf.TryGetValue(leaf, out var fullPaths))
                         {
-                            missing.Add(requestedList[i]);
+                            for (var j = 0; j < fullPaths.Count; j++)
+                            {
+                                var rawKey = fullPaths[j];
+                                if (!result.ContainsKey(rawKey) && !ambiguous.Contains(rawKey))
+                                {
+                                    hasMissing = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (hasMissing)
+                        {
+                            missing.Add(leaf);
                         }
                     }
 
@@ -666,7 +842,7 @@ namespace AssetStudio.Indexing
 
         private static SqliteCommand CreateSourceFilePathsByNamesCommand(
             SqliteConnection conn,
-            SqliteTransaction tx,
+            SqliteTransaction? tx,
             long projectId,
             int paramCount,
             string collation,
@@ -1008,28 +1184,88 @@ namespace AssetStudio.Indexing
             }
         }
 
+        private string ResolveSceneOwnerKey(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return string.Empty;
+            var dataDir = UnityPlayerScope.GetDataDirectory(path);
+            if (dataDir != null)
+                return dataDir;
+            var normalized = NormalizeFolderPathKey(path, _caseSensitivePaths);
+            int lastSlash = normalized.LastIndexOfAny(['/', '\\']);
+            return lastSlash > 0 ? normalized[..lastSlash] : (lastSlash == 0 ? normalized[..1] : normalized);
+        }
+
+        private string ResolveTargetOwnerKey(string? ownerPath, string? externalPath)
+        {
+            if (string.IsNullOrEmpty(externalPath)
+                || externalPath.AsSpan().IndexOfAny('/', '\\') < 0
+                || externalPath.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
+                || externalPath.StartsWith("Library/", StringComparison.OrdinalIgnoreCase)
+                || externalPath.StartsWith("Library\\", StringComparison.OrdinalIgnoreCase)
+                || externalPath.StartsWith("Resources/", StringComparison.OrdinalIgnoreCase)
+                || externalPath.StartsWith("Resources\\", StringComparison.OrdinalIgnoreCase))
+            {
+                return ResolveSceneOwnerKey(ownerPath);
+            }
+
+            if (string.IsNullOrWhiteSpace(ownerPath))
+                return ResolveSceneOwnerKey(externalPath);
+
+            try
+            {
+                string extNormalized = externalPath.Replace('\\', Path.DirectorySeparatorChar);
+                string? dir = Path.GetDirectoryName(ownerPath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    string target = Path.GetFullPath(extNormalized, Path.GetFullPath(dir));
+                    return ResolveSceneOwnerKey(target);
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+            {
+            }
+
+            return ResolveSceneOwnerKey(externalPath);
+        }
+
         private List<string> ComputeTransitiveExternalFileNamesCore(
             SqliteConnection conn,
             SqliteTransaction? transaction,
             long projectId,
             IEnumerable<string> seedSourceFiles,
-            int maxDepth)
+            int maxDepth,
+            ScopedSceneIndex? scope = null)
         {
-            var visited = new HashSet<string>(_pathComparer);
-            var currentFrontier = new List<string>();
+            var ownerLeafComparer = new OwnerLeafComparer(_pathComparer);
+            var visited = new HashSet<(string OwnerKey, string Leaf)>(ownerLeafComparer);
+            var currentFrontier = new List<FrontierNode>();
+            var snapshot = new ReferenceSnapshot(_pathComparer);
             foreach (var rawSeed in seedSourceFiles)
             {
                 var seedLeaf = NormalizeExternalLeafName(rawSeed);
-                if (!string.IsNullOrEmpty(seedLeaf) && visited.Add(seedLeaf))
+                if (string.IsNullOrEmpty(seedLeaf))
+                    continue;
+
+                bool seedHasPath = !string.IsNullOrWhiteSpace(rawSeed) && rawSeed.AsSpan().IndexOfAny('/', '\\') >= 0;
+                string seedOrigin = seedHasPath ? rawSeed : (scope?.SourcePath ?? string.Empty);
+                string seedOwnerKey = seedHasPath
+                    ? ResolveSceneOwnerKey(rawSeed)
+                    : (scope is { SourcePath: { } scopeSource } ? ResolveSceneOwnerKey(scopeSource) : string.Empty);
+                var key = (seedOwnerKey, seedLeaf);
+                if (visited.Add(key))
                 {
-                    currentFrontier.Add(seedLeaf);
+                    if (seedHasPath)
+                        snapshot.Remember(seedLeaf, seedOrigin, string.Empty);
+                    currentFrontier.Add(new FrontierNode(seedOwnerKey, seedLeaf, seedOrigin, string.Empty));
                 }
             }
 
-            var discovered = new List<string>();
+            var discoveredNodes = new List<FrontierNode>();
             if (currentFrontier.Count == 0 || maxDepth <= 0)
             {
-                return discovered;
+                scope?.PublishSnapshot(snapshot);
+                return new List<string>();
             }
 
             const int chunkSize = 400;
@@ -1042,65 +1278,119 @@ namespace AssetStudio.Indexing
             {
                 for (var depth = 0; depth < maxDepth && currentFrontier.Count > 0; depth++)
                 {
-                    var isMultiChunk = currentFrontier.Count > chunkSize;
-                    var extraSourceIds = CollectMatchingNonNormalizedSourceIds(currentFrontier, nonNormalizedSourceIdsByLeaf);
+                    var frontierByLeaf = new Dictionary<string, List<FrontierNode>>(_pathComparer);
+                    var uniqueFrontierLeaves = new List<string>(currentFrontier.Count);
+                    for (var i = 0; i < currentFrontier.Count; i++)
+                    {
+                        var node = currentFrontier[i];
+                        if (!frontierByLeaf.TryGetValue(node.Leaf, out var bucket))
+                        {
+                            bucket = new List<FrontierNode>(1);
+                            frontierByLeaf[node.Leaf] = bucket;
+                            uniqueFrontierLeaves.Add(node.Leaf);
+                        }
+                        bucket.Add(node);
+                    }
+
+                    var isMultiChunk = uniqueFrontierLeaves.Count > chunkSize;
+                    var extraSourceIds = CollectMatchingNonNormalizedSourceIds(uniqueFrontierLeaves, nonNormalizedSourceIdsByLeaf);
                     var hasExtraSourceIds = extraSourceIds != null && extraSourceIds.Count > 0;
-                    var frontierEdges = new Dictionary<string, (List<string> Targets, HashSet<string> Seen)>(_pathComparer);
-                    Dictionary<string, List<(long SourceFileId, int ExternalIndex, string Target)>>? orderedEdges =
-                        (isMultiChunk || hasExtraSourceIds) ? new Dictionary<string, List<(long, int, string)>>(_pathComparer) : null;
-                    HashSet<(long SourceFileId, int ExternalIndex)>? seenEdgeRows =
-                        hasExtraSourceIds ? new HashSet<(long, int)>() : null;
+                    var origins = new Dictionary<(string OwnerKey, string Leaf), long>(ownerLeafComparer);
+                    Dictionary<(string OwnerKey, string Leaf), string>? resolvedSeedOwners = null;
+                    var frontierEdges = new Dictionary<(string OwnerKey, string Leaf), (List<FrontierNode> Targets, HashSet<(string OwnerKey, string Leaf)> Seen)>(ownerLeafComparer);
+                    Dictionary<(string OwnerKey, string Leaf), List<(long SourceFileId, int ExternalIndex, FrontierNode Target)>>? orderedEdges =
+                        (isMultiChunk || hasExtraSourceIds)
+                            ? new Dictionary<(string OwnerKey, string Leaf), List<(long, int, FrontierNode)>>(ownerLeafComparer)
+                            : null;
+                    HashSet<((string OwnerKey, string Leaf) NodeKey, long SourceFileId, int ExternalIndex)>? seenEdgeRows =
+                        hasExtraSourceIds ? new HashSet<((string, string), long, int)>() : null;
 
                     void ConsumeFrontierRow(SqliteDataReader reader)
                     {
                         var srcLeaf = NormalizeExternalLeafName(reader.IsDBNull(0) ? string.Empty : reader.GetString(0));
-                        if (string.IsNullOrEmpty(srcLeaf))
+                        if (string.IsNullOrEmpty(srcLeaf) || !frontierByLeaf.TryGetValue(srcLeaf, out var matchingNodes))
                         {
                             return;
                         }
 
+                        var origin = reader.IsDBNull(5) ? string.Empty : reader.GetString(5);
+                        var originId = reader.GetInt64(3);
                         var rawExtFile = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
                         var rawExtPath = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
                         var extLeaf = NormalizeExternalLeafName(!string.IsNullOrWhiteSpace(rawExtFile) ? rawExtFile : rawExtPath);
-                        if (string.IsNullOrEmpty(extLeaf) || IsStreamingSidecarName(extLeaf))
-                        {
-                            return;
-                        }
+                        var hasValidExt = !string.IsNullOrEmpty(extLeaf) && !IsStreamingSidecarName(extLeaf);
+                        var externalIndex = hasValidExt && !reader.IsDBNull(4) ? reader.GetInt32(4) : 0;
 
-                        if (orderedEdges != null)
+                        for (var n = 0; n < matchingNodes.Count; n++)
                         {
-                            var sourceFileId = reader.GetInt64(3);
-                            var externalIndex = reader.GetInt32(4);
-                            if (seenEdgeRows != null && !seenEdgeRows.Add((sourceFileId, externalIndex)))
+                            var node = matchingNodes[n];
+                            if (!string.IsNullOrEmpty(node.OriginPath)
+                                && !UnityPlayerScope.MatchesReference(node.OriginPath, node.ExternalPath, origin))
                             {
-                                return;
+                                continue;
                             }
 
-                            if (!orderedEdges.TryGetValue(srcLeaf, out var list))
+                            var nodeKey = (node.OwnerKey, node.Leaf);
+                            if (origins.TryGetValue(nodeKey, out var firstId) && firstId != originId)
                             {
-                                list = new List<(long, int, string)>();
-                                orderedEdges[srcLeaf] = list;
+                                if (firstId != 0)
+                                    Logger.Warning($"External references for '{srcLeaf}' are ambiguous across source files.");
+                                origins[nodeKey] = 0;
+                                resolvedSeedOwners?.Remove(nodeKey);
+                                continue;
+                            }
+                            origins[nodeKey] = originId;
+                            if (node.OwnerKey.Length == 0 && node.OriginPath.Length == 0 && !string.IsNullOrEmpty(origin))
+                            {
+                                resolvedSeedOwners ??= new Dictionary<(string OwnerKey, string Leaf), string>(ownerLeafComparer);
+                                resolvedSeedOwners[nodeKey] = ResolveSceneOwnerKey(origin);
                             }
 
-                            list.Add((sourceFileId, externalIndex, extLeaf));
-                            return;
-                        }
+                            if (!hasValidExt)
+                            {
+                                continue;
+                            }
 
-                        if (!frontierEdges.TryGetValue(srcLeaf, out var bucket))
-                        {
-                            bucket = (new List<string>(), new HashSet<string>(_pathComparer));
-                            frontierEdges[srcLeaf] = bucket;
-                        }
+                            var effectiveExtPath = (!string.IsNullOrEmpty(rawExtPath) && rawExtPath.AsSpan().IndexOfAny('/', '\\') >= 0)
+                                ? rawExtPath
+                                : (rawExtFile.AsSpan().IndexOfAny('/', '\\') >= 0 ? rawExtFile : rawExtPath);
+                            var targetOwnerKey = ResolveTargetOwnerKey(origin, effectiveExtPath);
+                            snapshot.Remember(extLeaf, origin, effectiveExtPath);
+                            var targetNode = new FrontierNode(targetOwnerKey, extLeaf, origin, effectiveExtPath);
 
-                        if (bucket.Seen.Add(extLeaf))
-                        {
-                            bucket.Targets.Add(extLeaf);
+                            if (orderedEdges != null)
+                            {
+                                if (seenEdgeRows != null && !seenEdgeRows.Add((nodeKey, originId, externalIndex)))
+                                {
+                                    continue;
+                                }
+
+                                if (!orderedEdges.TryGetValue(nodeKey, out var list))
+                                {
+                                    list = new List<(long, int, FrontierNode)>();
+                                    orderedEdges[nodeKey] = list;
+                                }
+
+                                list.Add((originId, externalIndex, targetNode));
+                                continue;
+                            }
+
+                            if (!frontierEdges.TryGetValue(nodeKey, out var bucket))
+                            {
+                                bucket = (new List<FrontierNode>(), new HashSet<(string OwnerKey, string Leaf)>(ownerLeafComparer));
+                                frontierEdges[nodeKey] = bucket;
+                            }
+
+                            if (bucket.Seen.Add((targetOwnerKey, extLeaf)))
+                            {
+                                bucket.Targets.Add(targetNode);
+                            }
                         }
                     }
 
-                    for (var offset = 0; offset < currentFrontier.Count; offset += chunkSize)
+                    for (var offset = 0; offset < uniqueFrontierLeaves.Count; offset += chunkSize)
                     {
-                        var chunkCount = Math.Min(chunkSize, currentFrontier.Count - offset);
+                        var chunkCount = Math.Min(chunkSize, uniqueFrontierLeaves.Count - offset);
                         if (chunkCount == chunkSize)
                         {
                             if (fullChunkCmd == null)
@@ -1111,7 +1401,7 @@ namespace AssetStudio.Indexing
 
                             for (var i = 0; i < chunkSize; i++)
                             {
-                                fullChunkParams![i].Value = currentFrontier[offset + i];
+                                fullChunkParams![i].Value = uniqueFrontierLeaves[offset + i];
                             }
 
                             using var reader = fullChunkCmd.ExecuteReader();
@@ -1125,7 +1415,7 @@ namespace AssetStudio.Indexing
                             using var tailCmd = CreateFrontierExternalsCommand(conn, transaction, projectId, chunkCount, collation, out var tailParams);
                             for (var i = 0; i < chunkCount; i++)
                             {
-                                tailParams[i].Value = currentFrontier[offset + i];
+                                tailParams[i].Value = uniqueFrontierLeaves[offset + i];
                             }
 
                             using var reader = tailCmd.ExecuteReader();
@@ -1155,13 +1445,18 @@ namespace AssetStudio.Indexing
                         }
                     }
 
-                    var nextFrontier = new List<string>();
+                    var nextFrontier = new List<FrontierNode>();
                     for (var i = 0; i < currentFrontier.Count; i++)
                     {
                         var current = currentFrontier[i];
+                        var currentKey = (current.OwnerKey, current.Leaf);
+                        if (origins.GetValueOrDefault(currentKey) == 0)
+                            continue;
+                        if (resolvedSeedOwners != null && resolvedSeedOwners.TryGetValue(currentKey, out var seedOwner))
+                            visited.Add((seedOwner, current.Leaf));
                         if (orderedEdges != null)
                         {
-                            if (!orderedEdges.TryGetValue(current, out var weightedTargets))
+                            if (!orderedEdges.TryGetValue(currentKey, out var weightedTargets))
                             {
                                 continue;
                             }
@@ -1175,21 +1470,21 @@ namespace AssetStudio.Indexing
                             for (var j = 0; j < weightedTargets.Count; j++)
                             {
                                 var next = weightedTargets[j].Target;
-                                if (visited.Add(next))
+                                if (visited.Add((next.OwnerKey, next.Leaf)))
                                 {
-                                    discovered.Add(next);
+                                    discoveredNodes.Add(next);
                                     nextFrontier.Add(next);
                                 }
                             }
                         }
-                        else if (frontierEdges.TryGetValue(current, out var bucket))
+                        else if (frontierEdges.TryGetValue(currentKey, out var bucket))
                         {
                             for (var j = 0; j < bucket.Targets.Count; j++)
                             {
                                 var next = bucket.Targets[j];
-                                if (visited.Add(next))
+                                if (visited.Add((next.OwnerKey, next.Leaf)))
                                 {
-                                    discovered.Add(next);
+                                    discoveredNodes.Add(next);
                                     nextFrontier.Add(next);
                                 }
                             }
@@ -1202,6 +1497,101 @@ namespace AssetStudio.Indexing
             finally
             {
                 fullChunkCmd?.Dispose();
+            }
+
+            scope?.PublishSnapshot(snapshot);
+
+            var leafCounts = new Dictionary<string, int>(discoveredNodes.Count, _pathComparer);
+            List<string>? collidingLeaves = null;
+            for (var i = 0; i < discoveredNodes.Count; i++)
+            {
+                var leaf = discoveredNodes[i].Leaf;
+                if (!leafCounts.TryGetValue(leaf, out var count))
+                {
+                    leafCounts[leaf] = 1;
+                }
+                else
+                {
+                    leafCounts[leaf] = count + 1;
+                    if (count == 1)
+                    {
+                        collidingLeaves ??= new List<string>();
+                        collidingLeaves.Add(leaf);
+                    }
+                }
+            }
+
+            if (collidingLeaves == null)
+            {
+                var leaves = new List<string>(discoveredNodes.Count);
+                for (var i = 0; i < discoveredNodes.Count; i++)
+                    leaves.Add(discoveredNodes[i].Leaf);
+                return leaves;
+            }
+
+            var collidingPathsByLeaf = new Dictionary<string, List<string>>(collidingLeaves.Count, _pathComparer);
+            for (var offset = 0; offset < collidingLeaves.Count; offset += chunkSize)
+            {
+                var chunkCount = Math.Min(chunkSize, collidingLeaves.Count - offset);
+                using var pathCmd = CreateSourceFilePathsByNamesCommand(conn, transaction, projectId, chunkCount, collation, out var pathParams);
+                for (var i = 0; i < chunkCount; i++)
+                    pathParams[i].Value = collidingLeaves[offset + i];
+                using var reader = pathCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var sfName = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+                    var origPath = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                    if (string.IsNullOrWhiteSpace(origPath))
+                        continue;
+
+                    var leafKey = NormalizeExternalLeafName(sfName);
+                    if (string.IsNullOrEmpty(leafKey))
+                        leafKey = NormalizeExternalLeafName(origPath);
+                    if (string.IsNullOrEmpty(leafKey))
+                        continue;
+
+                    if (!collidingPathsByLeaf.TryGetValue(leafKey, out var paths))
+                    {
+                        paths = new List<string>(2);
+                        collidingPathsByLeaf[leafKey] = paths;
+                    }
+                    paths.Add(origPath);
+                }
+            }
+
+            var discovered = new List<string>(discoveredNodes.Count);
+            var emitted = new HashSet<string>(_pathComparer);
+            for (var i = 0; i < discoveredNodes.Count; i++)
+            {
+                var node = discoveredNodes[i];
+                if (leafCounts[node.Leaf] == 1)
+                {
+                    if (emitted.Add(node.Leaf))
+                        discovered.Add(node.Leaf);
+                    continue;
+                }
+
+                string? matchedPath = null;
+                if (collidingPathsByLeaf.TryGetValue(node.Leaf, out var candidates))
+                {
+                    for (var c = 0; c < candidates.Count; c++)
+                    {
+                        var candidate = candidates[c];
+                        if (UnityPlayerScope.MatchesReference(node.OriginPath, node.ExternalPath, candidate))
+                        {
+                            if (matchedPath != null && !string.Equals(matchedPath, candidate, _pathComparison))
+                            {
+                                matchedPath = null;
+                                break;
+                            }
+                            matchedPath = candidate;
+                        }
+                    }
+                }
+
+                var entry = matchedPath ?? node.Leaf;
+                if (emitted.Add(entry))
+                    discovered.Add(entry);
             }
 
             return discovered;
@@ -1343,9 +1733,9 @@ namespace AssetStudio.Indexing
 
             cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
             cmd.CommandText = $@"
-                SELECT COALESCE(sf.SerializedFileName, ''), ext.ExternalFileName, ext.ExternalPathName, ext.SourceFileId, ext.ExternalIndex
+                SELECT COALESCE(sf.SerializedFileName, ''), ext.ExternalFileName, ext.ExternalPathName, sf.Id, ext.ExternalIndex, sf.OriginalPath
                 FROM SourceFiles sf
-                INNER JOIN SourceFileExternals ext
+                LEFT JOIN SourceFileExternals ext
                   ON ext.ProjectId = sf.ProjectId
                  AND ext.SourceFileId = sf.Id
                 WHERE sf.ProjectId = @projectId
@@ -1375,9 +1765,9 @@ namespace AssetStudio.Indexing
 
             cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
             cmd.CommandText = $@"
-                SELECT COALESCE(sf.SerializedFileName, ''), ext.ExternalFileName, ext.ExternalPathName, ext.SourceFileId, ext.ExternalIndex
+                SELECT COALESCE(sf.SerializedFileName, ''), ext.ExternalFileName, ext.ExternalPathName, sf.Id, ext.ExternalIndex, sf.OriginalPath
                 FROM SourceFiles sf
-                INNER JOIN SourceFileExternals ext
+                LEFT JOIN SourceFileExternals ext
                   ON ext.ProjectId = sf.ProjectId
                  AND ext.SourceFileId = sf.Id
                 WHERE sf.ProjectId = @projectId
@@ -1659,12 +2049,14 @@ namespace AssetStudio.Indexing
 
             if (!string.IsNullOrEmpty(normalizedOrig))
             {
-                lookup.ByOriginalPathKey.TryAdd(normalizedOrig, id);
+                if (!lookup.ByOriginalPathKey.TryAdd(normalizedOrig, id) && lookup.ByOriginalPathKey[normalizedOrig] != id)
+                    lookup.ByOriginalPathKey[normalizedOrig] = 0;
             }
 
             if (!string.IsNullOrEmpty(normalizedSf))
             {
-                lookup.BySerializedFileName.TryAdd(normalizedSf, id);
+                if (!lookup.BySerializedFileName.TryAdd(normalizedSf, id) && lookup.BySerializedFileName[normalizedSf] != id)
+                    lookup.BySerializedFileName[normalizedSf] = 0;
             }
         }
 
@@ -1675,26 +2067,14 @@ namespace AssetStudio.Indexing
                 ? string.Empty
                 : NormalizeFolderPathKey(originalPath, _caseSensitivePaths);
 
-            if (!string.IsNullOrEmpty(normalizedSf)
-                && !string.IsNullOrEmpty(normalizedOrig)
-                && lookup.ByCompositeKey.TryGetValue(GetSourceFileKey(normalizedSf, normalizedOrig), out var exactId))
+            if (!string.IsNullOrEmpty(normalizedOrig))
             {
-                return exactId;
+                return string.IsNullOrEmpty(normalizedSf)
+                    ? lookup.ByOriginalPathKey.GetValueOrDefault(normalizedOrig)
+                    : lookup.ByCompositeKey.GetValueOrDefault(GetSourceFileKey(normalizedSf, normalizedOrig));
             }
 
-            if (!string.IsNullOrEmpty(normalizedSf)
-                && lookup.BySerializedFileName.TryGetValue(normalizedSf, out var byNameId))
-            {
-                return byNameId;
-            }
-
-            if (!string.IsNullOrEmpty(normalizedOrig)
-                && lookup.ByOriginalPathKey.TryGetValue(normalizedOrig, out var byOrigId))
-            {
-                return byOrigId;
-            }
-
-            return 0;
+            return lookup.BySerializedFileName.GetValueOrDefault(normalizedSf);
         }
 
         private long ResolveOrInsertSourceFileId(
@@ -1713,6 +2093,11 @@ namespace AssetStudio.Indexing
 
             var sfName = NormalizeExternalLeafName(serializedFileName);
             var origPath = originalPath ?? string.Empty;
+            if (string.IsNullOrEmpty(origPath) && lookup.BySerializedFileName.ContainsKey(sfName))
+            {
+                Logger.Warning($"Source file '{sfName}' needs a physical origin to identify its player.");
+                return 0;
+            }
             if (string.IsNullOrEmpty(sfName))
             {
                 sfName = NormalizeExternalLeafName(origPath);

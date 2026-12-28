@@ -1818,6 +1818,37 @@ namespace AssetStudio.Modding
             out Dictionary<Mesh, Avatar?> meshAvatarCacheOut,
             out Dictionary<AnimationClip, HashSet<uint>> animationClipTransformBindingsCacheOut)
         {
+            animationClipAvatarCacheOut = new();
+            avatarMeshCacheOut = new();
+            meshAvatarCacheOut = new();
+            animationClipTransformBindingsCacheOut = new();
+
+            // Bone names and hashes are hints within a player, never proof of a dependency between players.
+            var players = new Dictionary<string, List<SerializedFile>>(
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            for (var i = 0; i < assetsFileList.Count; i++)
+            {
+                var file = assetsFileList[i];
+                if (file?.Objects is not { Count: > 0 })
+                    continue;
+                var player = UnityPlayerScope.GetDataDirectory(SourcePath(file)) ?? string.Empty;
+                if (!players.TryGetValue(player, out var files))
+                    players.Add(player, files = new List<SerializedFile>());
+                files.Add(file);
+            }
+
+            foreach (var files in players.Values)
+                BuildPlayerAnimationPreviewIndexes(files, animationClipAvatarCacheOut, avatarMeshCacheOut,
+                    meshAvatarCacheOut, animationClipTransformBindingsCacheOut);
+        }
+
+        private static void BuildPlayerAnimationPreviewIndexes(
+            IReadOnlyList<SerializedFile> assetsFileList,
+            Dictionary<AnimationClip, Avatar?> animationClipAvatarCache,
+            Dictionary<Avatar, Mesh?> avatarMeshCache,
+            Dictionary<Mesh, Avatar?> meshAvatarCache,
+            Dictionary<AnimationClip, HashSet<uint>> animationClipTransformBindingsCache)
+        {
             var clipList = new List<AnimationClip>();
             var avatarList = new List<Avatar>();
             var meshList = new List<Mesh>();
@@ -1905,13 +1936,13 @@ namespace AssetStudio.Modding
                 }
             }
 
-            var animationClipTransformBindingsCache = new Dictionary<AnimationClip, HashSet<uint>>(clips.Length);
+            animationClipTransformBindingsCache.EnsureCapacity(animationClipTransformBindingsCache.Count + clips.Length);
             foreach (var clip in clips)
             {
                 animationClipTransformBindingsCache[clip] = GetTransformBindingPathsBackground(clip);
             }
 
-            var avatarMeshCache = new Dictionary<Avatar, Mesh?>(avatars.Length);
+            avatarMeshCache.EnsureCapacity(avatarMeshCache.Count + avatars.Length);
             var meshToSkeletonHashes = new HashSet<uint>[meshes.Length];
             for (var m = 0; m < meshes.Length; m++)
             {
@@ -1985,7 +2016,7 @@ namespace AssetStudio.Modding
                 avatarMeshCache[avatar] = bestMesh;
             }
 
-            var meshAvatarCache = new Dictionary<Mesh, Avatar?>(meshes.Length);
+            meshAvatarCache.EnsureCapacity(meshAvatarCache.Count + meshes.Length);
             for (var m = 0; m < meshes.Length; m++)
             {
                 var mesh = meshes[m];
@@ -2032,7 +2063,7 @@ namespace AssetStudio.Modding
                 meshAvatarCache[mesh] = bestAvatar;
             }
 
-            var animationClipAvatarCache = new Dictionary<AnimationClip, Avatar?>(clips.Length);
+            animationClipAvatarCache.EnsureCapacity(animationClipAvatarCache.Count + clips.Length);
             foreach (var clip in clips)
             {
                 animationClipTransformBindingsCache.TryGetValue(clip, out var bindingPaths);
@@ -2086,11 +2117,6 @@ namespace AssetStudio.Modding
 
                 animationClipAvatarCache[clip] = bestAvatar;
             }
-
-            animationClipAvatarCacheOut = animationClipAvatarCache;
-            avatarMeshCacheOut = avatarMeshCache;
-            meshAvatarCacheOut = meshAvatarCache;
-            animationClipTransformBindingsCacheOut = animationClipTransformBindingsCache;
         }
 
         public static HashSet<uint> GetTransformBindingPathsBackground(AnimationClip clip)

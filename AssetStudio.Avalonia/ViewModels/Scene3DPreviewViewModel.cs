@@ -917,6 +917,8 @@ public sealed partial class Scene3DPreviewViewModel : ViewModelBase
     public RelayCommand ClearSelectionCommand { get; }
 
     public Scene3DPreviewSnapshot? CurrentSnapshot => _currentSnapshot;
+    internal string? ActiveSourcePath { get; private set; }
+    internal event Action<string?>? ActiveSourceChanged;
 
     public bool IsSceneModeActive
     {
@@ -924,7 +926,10 @@ public sealed partial class Scene3DPreviewViewModel : ViewModelBase
         set
         {
             if (SetProperty(ref _isSceneModeActive, value))
+            {
                 OnPropertyChanged(nameof(CameraRendererOverrideText));
+                ActiveSourceChanged?.Invoke(value ? ActiveSourcePath : null);
+            }
         }
     }
 
@@ -2264,14 +2269,82 @@ public sealed partial class Scene3DPreviewViewModel : ViewModelBase
 
     private static string BuildShadingSummaryText(Scene3DPreviewSnapshot snapshot)
     {
-        if (snapshot.Environment?.UsesUniversalPipeline == true)
-            return "Pipeline: Universal Render Pipeline";
+        if (snapshot.Environment is { } env)
+        {
+            string? pipelineText = FormatEnvironmentPipelineBadge(env);
+            if (!string.IsNullOrEmpty(pipelineText))
+            {
+                return pipelineText;
+            }
+        }
         var parts = new List<string>(4);
         if (snapshot.PbrItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.PbrItemCount:N0} PBR"));
         if (snapshot.ToonItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.ToonItemCount:N0} Toon"));
         if (snapshot.UnlitItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.UnlitItemCount:N0} Unlit"));
         if (snapshot.FallbackItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.FallbackItemCount:N0} Fallback"));
         return parts.Count > 0 ? $"Shading: {string.Join(" · ", parts)}" : string.Empty;
+    }
+
+    private static string? FormatEnvironmentPipelineBadge(Scene3DEnvironmentInfo env)
+    {
+        switch (env.PipelineDescriptor?.Family)
+        {
+            case RenderPipelineFamily.Hdrp:
+                return "Pipeline: High Definition Render Pipeline";
+            case RenderPipelineFamily.Lwrp:
+                return "Pipeline: Lightweight Render Pipeline";
+            case RenderPipelineFamily.Urp:
+                return "Pipeline: Universal Render Pipeline";
+            case RenderPipelineFamily.BuiltIn:
+                return "Pipeline: Built-in";
+            case RenderPipelineFamily.CustomSrp:
+                return "Pipeline: Custom SRP";
+        }
+
+        string? activePipeline = env.ActiveRenderPipeline;
+        string? volumeFamily = env.CameraVolumes?.PipelineFamilyName;
+        string? label = !string.IsNullOrWhiteSpace(activePipeline)
+            ? activePipeline.Trim()
+            : (!string.IsNullOrWhiteSpace(volumeFamily)
+                ? volumeFamily.Trim()
+                : null);
+        if (label != null)
+        {
+            if (label.Contains("High Definition", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(label, "HDRP", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Pipeline: High Definition Render Pipeline";
+            }
+            if (label.Contains("Lightweight", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(label, "LWRP", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Pipeline: Lightweight Render Pipeline";
+            }
+            if (label.Contains("Universal", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(label, "URP", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Pipeline: Universal Render Pipeline";
+            }
+            if (string.Equals(label, "Built-in", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(label, "BuiltIn", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Pipeline: Built-in";
+            }
+            if (label.Contains("Custom", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Pipeline: Custom SRP";
+            }
+        }
+
+        if (env.HdrpSettings.HasValue || env.HdrpVolumes != null)
+        {
+            return "Pipeline: High Definition Render Pipeline";
+        }
+        if (env.UsesUniversalPipeline)
+        {
+            return "Pipeline: Universal Render Pipeline";
+        }
+        return null;
     }
 
     private void ClearSelectionCore(bool raiseClearedEvent)
@@ -2289,9 +2362,15 @@ public sealed partial class Scene3DPreviewViewModel : ViewModelBase
         }
     }
 
-    public void LoadSnapshot(Scene3DPreviewSnapshot snapshot, string? projectRoot = null, bool raiseFiltersChanged = true)
+    public void LoadSnapshot(Scene3DPreviewSnapshot snapshot, string? projectRoot = null, bool raiseFiltersChanged = true) =>
+        LoadSceneSnapshot(snapshot, projectRoot, null, raiseFiltersChanged);
+
+    internal void LoadSceneSnapshot(Scene3DPreviewSnapshot snapshot, string? projectRoot, string? sourcePath, bool raiseFiltersChanged)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        ActiveSourcePath = sourcePath;
+        if (IsSceneModeActive) ActiveSourceChanged?.Invoke(sourcePath);
+        projectRoot = UnityPlayerScope.GetDataDirectory(sourcePath) ?? projectRoot;
         ResetEffects();
         ClearSelectionCore(raiseClearedEvent: false);
         _currentSnapshot = snapshot;
@@ -2384,6 +2463,9 @@ public sealed partial class Scene3DPreviewViewModel : ViewModelBase
         IsLayersExpanded = true;
         ClearSelectionCore(raiseClearedEvent: false);
         _currentSnapshot = null;
+        bool hadActiveSource = ActiveSourcePath != null;
+        ActiveSourcePath = null;
+        if (hadActiveSource) ActiveSourceChanged?.Invoke(null);
         if (clearProjectCameras) _projectCameras.Clear();
         CameraChoices.Clear();
         if (!ReferenceEquals(_selectedCamera, Scene3DCameraChoice.Studio))

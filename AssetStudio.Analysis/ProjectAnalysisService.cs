@@ -434,6 +434,17 @@ public sealed class ProjectAnalysisService
             finalReport.ExternalIl2CppDumperExecuted = externalDumperExecuted;
             finalReport.Il2CppScriptCount = scriptIndex.ComputeTotalScriptCount();
             finalReport.AddressablesBundleCount = addressablesIndex.TotalBundleCount;
+            foreach (var catalog in addressablesIndex.Catalogs)
+            {
+                var player = finalReport.FindPlayerPipeline(catalog.CatalogPath);
+                if (player == null) continue;
+                int index = finalReport.PlayerPipelines.IndexOf(player);
+                finalReport.PlayerPipelines[index] = player with
+                {
+                    HasAddressables = true,
+                    AddressablesBundleCount = player.AddressablesBundleCount + catalog.BundleCount
+                };
+            }
             finalReport.DecryptionHintCount = decryptionHints.Hints.Count;
             finalReport.Warnings = warnings;
 
@@ -521,6 +532,7 @@ public sealed class ProjectAnalysisService
             Status = status,
             UnityVersion = detection.UnityVersion,
             RenderPipeline = detection.RenderPipeline,
+            PlayerPipelines = new List<PlayerPipelineInfo>(detection.PlayerPipelines),
             ScriptingBackend = detection.ScriptingBackend,
             HasGameAssembly = detection.HasGameAssembly,
             GameAssemblyPath = detection.GameAssemblyPath,

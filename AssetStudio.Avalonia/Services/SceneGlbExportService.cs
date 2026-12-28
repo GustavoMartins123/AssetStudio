@@ -39,7 +39,7 @@ public sealed class SceneGlbExportService : SceneGlbExporter
     {
         ArgumentNullException.ThrowIfNull(node);
         var current = node;
-        while (current.Parent != null)
+        while (current.Parent != null && current.Parent is not AssetStudio.Avalonia.ViewModels.SceneProjectGroup)
         {
             current = current.Parent;
         }

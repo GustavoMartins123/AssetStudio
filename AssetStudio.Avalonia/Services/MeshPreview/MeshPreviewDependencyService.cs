@@ -174,12 +174,12 @@ internal sealed partial class MeshPreviewDependencyService
         }
 
         var sibling = ownerFile.GetStandaloneExternalPath(external);
-        if (TryGetLoadedExternalFile(external, sibling, out var loadedExternalFile))
+        if (TryGetLoadedExternalFile(ownerFile.originalPath, external, sibling, out var loadedExternalFile))
         {
             return loadedExternalFile;
         }
 
-        var sourcePath = sibling ?? ResolveIndexedExternalSourcePath(external);
+        var sourcePath = sibling ?? ResolveIndexedExternalSourcePath(ownerFile.originalPath, external);
         if (string.IsNullOrWhiteSpace(sourcePath))
         {
             return null;
@@ -190,7 +190,7 @@ internal sealed partial class MeshPreviewDependencyService
             Host.RemovePendingFileFromProgressiveQueue(sourcePath);
             Host.AssetsManager.LoadFilesForPreview(sourcePath);
             Host.AssetsManager.WaitForAssetsFileLoaded(sibling ?? external.fileName, 5000);
-            if (TryGetLoadedExternalFile(external, sibling, out loadedExternalFile))
+            if (TryGetLoadedExternalFile(ownerFile.originalPath, external, sibling, out loadedExternalFile))
             {
                 return loadedExternalFile;
             }
@@ -1141,13 +1141,13 @@ internal sealed partial class MeshPreviewDependencyService
                     continue;
                 }
 
-                if (TryGetLoadedExternalFile(external, sibling, out var loadedExternalFile))
+                if (TryGetLoadedExternalFile(currentFile.originalPath, external, sibling, out var loadedExternalFile))
                 {
                     pending.Enqueue(loadedExternalFile);
                     continue;
                 }
 
-                var sourcePath = sibling ?? ResolveIndexedExternalSourcePath(external);
+                var sourcePath = sibling ?? ResolveIndexedExternalSourcePath(currentFile.originalPath, external);
                 if (string.IsNullOrWhiteSpace(sourcePath))
                 {
                     continue;
@@ -1158,7 +1158,7 @@ internal sealed partial class MeshPreviewDependencyService
                     Host.RemovePendingFileFromProgressiveQueue(sourcePath);
                     Host.AssetsManager.LoadFilesForPreview(sourcePath);
                     Host.AssetsManager.WaitForAssetsFileLoaded(sibling ?? external.fileName, 5000);
-                    if (TryGetLoadedExternalFile(external, sibling, out loadedExternalFile))
+                    if (TryGetLoadedExternalFile(currentFile.originalPath, external, sibling, out loadedExternalFile))
                     {
                         pending.Enqueue(loadedExternalFile);
                     }
@@ -1179,7 +1179,7 @@ internal sealed partial class MeshPreviewDependencyService
         }
     }
 
-    private bool TryGetLoadedExternalFile(FileIdentifier external, string? sibling, out SerializedFile sourceFile)
+    private bool TryGetLoadedExternalFile(string? ownerOriginalPath, FileIdentifier external, string? sibling, out SerializedFile sourceFile)
     {
         sourceFile = null!;
         if (external == null)
@@ -1190,6 +1190,45 @@ internal sealed partial class MeshPreviewDependencyService
         if (sibling != null)
         {
             return Host.AssetsManager.TryFindSerializedFile(external.fileName, sibling, out sourceFile);
+        }
+
+        if (!string.IsNullOrWhiteSpace(ownerOriginalPath))
+        {
+            string? fileLeaf = !string.IsNullOrWhiteSpace(external.fileName) ? Path.GetFileName(external.fileName.Replace('\\', '/')) : null;
+            string? pathLeaf = !string.IsNullOrWhiteSpace(external.pathName) ? Path.GetFileName(external.pathName.Replace('\\', '/')) : null;
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            SerializedFile? match = null;
+            lock (Host.AssetsManager.loadLock)
+            {
+                var files = Host.AssetsManager.assetsFileList;
+                for (int i = 0; i < files.Count; i++)
+                {
+                    var file = files[i];
+                    if (file == null) continue;
+                    bool nameMatches = (!string.IsNullOrWhiteSpace(fileLeaf)
+                            && string.Equals(file.fileName, fileLeaf, StringComparison.OrdinalIgnoreCase))
+                        || (!string.IsNullOrWhiteSpace(pathLeaf)
+                            && string.Equals(file.fileName, pathLeaf, StringComparison.OrdinalIgnoreCase));
+                    if (!nameMatches || !UnityPlayerScope.MatchesReference(ownerOriginalPath, external.pathName, file.originalPath))
+                    {
+                        continue;
+                    }
+
+                    if (match != null && !string.Equals(match.originalPath, file.originalPath, pathComparison))
+                    {
+                        sourceFile = null!;
+                        return false;
+                    }
+                    match = file;
+                }
+            }
+
+            if (match != null)
+            {
+                sourceFile = match;
+                return true;
+            }
+            return false;
         }
 
         if (!string.IsNullOrWhiteSpace(external.fileName)
@@ -1209,7 +1248,7 @@ internal sealed partial class MeshPreviewDependencyService
         return false;
     }
 
-    private string? ResolveIndexedExternalSourcePath(FileIdentifier external)
+    private string? ResolveIndexedExternalSourcePath(string? ownerOriginalPath, FileIdentifier external)
     {
         if (external == null)
         {
@@ -1223,7 +1262,8 @@ internal sealed partial class MeshPreviewDependencyService
         foreach (var candidate in candidates)
         {
             var direct = LazyAssetResolutionService.TryResolveExistingPath(candidate);
-            if (!string.IsNullOrEmpty(direct))
+            if (!string.IsNullOrEmpty(direct)
+                && (ownerOriginalPath == null || UnityPlayerScope.MatchesReference(ownerOriginalPath, external.pathName, direct)))
             {
                 return direct;
             }
@@ -1231,6 +1271,16 @@ internal sealed partial class MeshPreviewDependencyService
             if (!string.IsNullOrEmpty(Host.AssetsManager.ProjectRoot))
             {
                 direct = LazyAssetResolutionService.TryResolveExistingPath(Path.Combine(Host.AssetsManager.ProjectRoot, candidate));
+                if (!string.IsNullOrEmpty(direct)
+                    && (ownerOriginalPath == null || UnityPlayerScope.MatchesReference(ownerOriginalPath, external.pathName, direct)))
+                {
+                    return direct;
+                }
+            }
+
+            if (Host.AssetsManager.ProjectIndex.Arena.TryGetSourcePath(candidate, ownerOriginalPath, external.pathName, out var scopedPath))
+            {
+                direct = LazyAssetResolutionService.TryResolveExistingPath(scopedPath);
                 if (!string.IsNullOrEmpty(direct))
                 {
                     return direct;
@@ -1240,7 +1290,8 @@ internal sealed partial class MeshPreviewDependencyService
             if (Host.LazySourcePathBySerializedFile.TryGetValue(candidate, out var mappedSourcePath))
             {
                 direct = LazyAssetResolutionService.TryResolveExistingPath(mappedSourcePath);
-                if (!string.IsNullOrEmpty(direct))
+                if (!string.IsNullOrEmpty(direct)
+                    && (ownerOriginalPath == null || UnityPlayerScope.MatchesReference(ownerOriginalPath, external.pathName, direct)))
                 {
                     return direct;
                 }
@@ -1249,19 +1300,24 @@ internal sealed partial class MeshPreviewDependencyService
             var indexedPath = Host.AssetsManager.ProjectIndex
                 .GetHandlesForFile(candidate)
                 .Select(Host.ResolveLazyHandleSourcePath)
-                .FirstOrDefault(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path));
+                .FirstOrDefault(path => !string.IsNullOrWhiteSpace(path)
+                    && File.Exists(path)
+                    && (ownerOriginalPath == null || UnityPlayerScope.MatchesReference(ownerOriginalPath, external.pathName, path)));
             if (!string.IsNullOrEmpty(indexedPath))
             {
                 return indexedPath;
             }
         }
 
-        foreach (var candidate in candidates)
+        if (!UnityPlayerScope.HasPlayer(ownerOriginalPath))
         {
-            var found = Host.FindSourceFileByNameInProjectRoot(candidate);
-            if (!string.IsNullOrEmpty(found))
+            foreach (var candidate in candidates)
             {
-                return found;
+                var found = Host.FindSourceFileByNameInProjectRoot(candidate);
+                if (!string.IsNullOrEmpty(found))
+                {
+                    return found;
+                }
             }
         }
 

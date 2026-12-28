@@ -3461,45 +3461,179 @@ namespace AssetStudio
             }
         }
 
-        internal bool TryGetIndexByFileNameAndPathId(string? fileName, long pathId, out int index)
+        public bool TryGetSourcePath(string fileName, string? sourcePath, string? externalPath, out string? path)
         {
-            index = -1;
-            if (string.IsNullOrWhiteSpace(fileName))
-            {
-                return false;
-            }
+            path = null;
+            string? singleCandidate = null;
+            string[]? pooledCandidates = null;
+            int candidateCount = 0;
 
             lock (_syncRoot)
             {
-                if (_originIdsByFileName.TryGetValue(fileName, out List<int>? originIds) && originIds.Count > 0)
+                if (!TryGetOriginIdsForFileNameUnlocked(fileName, out var ids) || ids == null) return false;
+                if (string.IsNullOrWhiteSpace(sourcePath))
                 {
-                    for (int i = 0; i < originIds.Count; i++)
+                    foreach (var id in ids)
                     {
-                        SourceOriginRecord origin = _origins[originIds[i]];
-                        if (_indexByKey.TryGetValue(new AssetHandleKey(origin.KeyOriginId, pathId), out index))
+                        var candidate = _origins[id].OriginalPath;
+                        if (string.IsNullOrEmpty(candidate))
+                            continue;
+                        if (path != null && !string.Equals(path, candidate, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                         {
-                            return true;
+                            path = null;
+                            return false;
                         }
+                        path = candidate;
                     }
+                    return path != null;
                 }
 
-                string normalized = NormalizeSerializedFileName(fileName);
-                if (!string.IsNullOrEmpty(normalized)
-                    && !string.Equals(normalized, fileName, StringComparison.OrdinalIgnoreCase)
-                    && _originIdsByFileName.TryGetValue(normalized, out List<int>? normalizedOriginIds)
-                    && normalizedOriginIds.Count > 0)
+                foreach (var id in ids)
                 {
-                    for (int i = 0; i < normalizedOriginIds.Count; i++)
+                    var candidate = _origins[id].OriginalPath;
+                    if (string.IsNullOrEmpty(candidate))
+                        continue;
+                    if (candidateCount == 0)
                     {
-                        SourceOriginRecord origin = _origins[normalizedOriginIds[i]];
-                        if (_indexByKey.TryGetValue(new AssetHandleKey(origin.KeyOriginId, pathId), out index))
-                        {
-                            return true;
-                        }
+                        singleCandidate = candidate;
                     }
+                    else
+                    {
+                        if (pooledCandidates == null)
+                        {
+                            pooledCandidates = ArrayPool<string>.Shared.Rent(ids.Count);
+                            pooledCandidates[0] = singleCandidate!;
+                        }
+                        pooledCandidates[candidateCount] = candidate;
+                    }
+                    candidateCount++;
                 }
+            }
 
+            if (candidateCount == 0)
                 return false;
+
+            if (candidateCount == 1)
+            {
+                if (UnityPlayerScope.MatchesReference(sourcePath, externalPath, singleCandidate))
+                {
+                    path = singleCandidate;
+                    return true;
+                }
+                return false;
+            }
+
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            try
+            {
+                for (int i = 0; i < candidateCount; i++)
+                {
+                    var candidate = pooledCandidates![i];
+                    if (!UnityPlayerScope.MatchesReference(sourcePath, externalPath, candidate))
+                        continue;
+                    if (path != null && !string.Equals(path, candidate, pathComparison))
+                    {
+                        path = null;
+                        return false;
+                    }
+                    path = candidate;
+                }
+                return path != null;
+            }
+            finally
+            {
+                ArrayPool<string>.Shared.Return(pooledCandidates!, clearArray: true);
+            }
+        }
+
+        internal bool TryGetIndexByFileNameAndPathId(string? fileName, long pathId, out int index) =>
+            TryGetIndexForReference(null, null, fileName, pathId, out index);
+
+        internal bool TryGetIndexForReference(string? sourcePath, string? externalPath, string? fileName, long pathId, out int index)
+        {
+            index = -1;
+            string? singleOriginPath = null;
+            int singleCandidate = -1;
+            (string OriginalPath, int Candidate)[]? pooledCandidates = null;
+            int candidateCount = 0;
+
+            lock (_syncRoot)
+            {
+                if (!TryGetOriginIdsForFileNameUnlocked(fileName, out var originIds) || originIds == null)
+                    return false;
+
+                if (string.IsNullOrWhiteSpace(sourcePath))
+                {
+                    foreach (int id in originIds)
+                    {
+                        SourceOriginRecord origin = _origins[id];
+                        if (!_indexByKey.TryGetValue(new AssetHandleKey(origin.KeyOriginId, pathId), out int candidate))
+                            continue;
+                        if (index >= 0 && index != candidate)
+                        {
+                            index = -1;
+                            return false;
+                        }
+                        index = candidate;
+                    }
+                    return index >= 0;
+                }
+
+                foreach (int id in originIds)
+                {
+                    SourceOriginRecord origin = _origins[id];
+                    if (!_indexByKey.TryGetValue(new AssetHandleKey(origin.KeyOriginId, pathId), out int candidate))
+                        continue;
+                    if (candidateCount == 0)
+                    {
+                        singleOriginPath = origin.OriginalPath;
+                        singleCandidate = candidate;
+                    }
+                    else
+                    {
+                        if (pooledCandidates == null)
+                        {
+                            pooledCandidates = ArrayPool<(string OriginalPath, int Candidate)>.Shared.Rent(originIds.Count);
+                            pooledCandidates[0] = (singleOriginPath!, singleCandidate);
+                        }
+                        pooledCandidates[candidateCount] = (origin.OriginalPath, candidate);
+                    }
+                    candidateCount++;
+                }
+            }
+
+            if (candidateCount == 0)
+                return false;
+
+            if (candidateCount == 1)
+            {
+                if (UnityPlayerScope.MatchesReference(sourcePath, externalPath, singleOriginPath))
+                {
+                    index = singleCandidate;
+                    return true;
+                }
+                return false;
+            }
+
+            try
+            {
+                for (int i = 0; i < candidateCount; i++)
+                {
+                    var item = pooledCandidates![i];
+                    if (!UnityPlayerScope.MatchesReference(sourcePath, externalPath, item.OriginalPath))
+                        continue;
+                    if (index >= 0 && index != item.Candidate)
+                    {
+                        index = -1;
+                        return false;
+                    }
+                    index = item.Candidate;
+                }
+                return index >= 0;
+            }
+            finally
+            {
+                ArrayPool<(string OriginalPath, int Candidate)>.Shared.Return(pooledCandidates!, clearArray: true);
             }
         }
 
@@ -3826,10 +3960,18 @@ namespace AssetStudio
         public List<ArenaOriginSceneStats> CollectOriginSceneStats(
             Func<string, int>? scoreGameObjectName = null,
             Action<string, string>? onCandidateMonoBehaviour = null,
-            Action<string, string, string>? onUnityContainer = null)
+            Action<string, string, string>? onUnityContainer = null) =>
+            CollectOriginSceneStatsWithPaths(scoreGameObjectName,
+                onCandidateMonoBehaviour == null ? null : (file, _, name) => onCandidateMonoBehaviour(file, name),
+                onUnityContainer);
+
+        internal List<ArenaOriginSceneStats> CollectOriginSceneStatsWithPaths(
+            Func<string, int>? scoreGameObjectName,
+            Action<string, string, string>? onCandidateMonoBehaviour,
+            Action<string, string, string>? onUnityContainer)
         {
             List<ArenaOriginSceneStats> stats;
-            List<(string SerializedFileName, string Name)>? candidateMonoBehaviours = null;
+            List<(string SerializedFileName, string OriginalPath, string Name)>? candidateMonoBehaviours = null;
             List<(string Container, string SerializedFileName, string OriginalPath)>? unityContainers = null;
 
             lock (_syncRoot)
@@ -3837,10 +3979,6 @@ namespace AssetStudio
                 int originTotal = _origins.Count;
                 stats = new List<ArenaOriginSceneStats>(Math.Max(0, originTotal - 1));
                 Dictionary<int, int>? goScoreByNameId = scoreGameObjectName != null ? new Dictionary<int, int>() : null;
-                Dictionary<string, HashSet<int>>? seenMbNameIdsBySfName = onCandidateMonoBehaviour != null
-                    ? new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase)
-                    : null;
-
                 for (int originId = 1; originId < originTotal; originId++)
                 {
                     List<int> indices = _indicesByOriginId[originId];
@@ -3863,14 +4001,7 @@ namespace AssetStudio
                     ulong bestGoPathRank = ulong.MaxValue;
 
                     HashSet<int>? seenMbNameIds = null;
-                    if (seenMbNameIdsBySfName != null && !string.IsNullOrWhiteSpace(sfName))
-                    {
-                        if (!seenMbNameIdsBySfName.TryGetValue(sfName, out seenMbNameIds))
-                        {
-                            seenMbNameIds = new HashSet<int>();
-                            seenMbNameIdsBySfName[sfName] = seenMbNameIds;
-                        }
-                    }
+                    bool collectPresets = onCandidateMonoBehaviour != null && !string.IsNullOrWhiteSpace(sfName);
 
                     for (int i = 0; i < indices.Count; i++)
                     {
@@ -3917,15 +4048,15 @@ namespace AssetStudio
                                 hasBuildSettings = true;
                                 break;
                             case ClassIDType.MonoBehaviour:
-                                if (seenMbNameIds != null)
+                                if (collectPresets)
                                 {
                                     int nameId = _nameIds[idx];
                                     if (nameId > 0
                                         && _stringPool.IsCandidatePresetName(nameId)
-                                        && seenMbNameIds.Add(nameId))
+                                        && (seenMbNameIds ??= new HashSet<int>()).Add(nameId))
                                     {
-                                        (candidateMonoBehaviours ??= new List<(string, string)>())
-                                            .Add((sfName, _stringPool.GetString(nameId)));
+                                        (candidateMonoBehaviours ??= new List<(string, string, string)>())
+                                            .Add((sfName, origPath, _stringPool.GetString(nameId)));
                                     }
                                 }
                                 break;
@@ -3971,7 +4102,7 @@ namespace AssetStudio
                 for (int i = 0; i < candidateMonoBehaviours.Count; i++)
                 {
                     var item = candidateMonoBehaviours[i];
-                    onCandidateMonoBehaviour(item.SerializedFileName, item.Name);
+                    onCandidateMonoBehaviour(item.SerializedFileName, item.OriginalPath, item.Name);
                 }
             }
 

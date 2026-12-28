@@ -1935,6 +1935,7 @@ internal sealed partial class MeshPreviewMaterialResolver
             var pathIdSpan = materialAssetId.AsSpan(lastHash + 1);
             if (long.TryParse(pathIdSpan, out var pathId))
             {
+                AssetHandle? uniqueLoaded = null;
                 foreach (var loadedFile in _services.Dependencies.GetLoadedFilesSnapshot())
                 {
                     if (loadedFile != null
@@ -1943,14 +1944,36 @@ internal sealed partial class MeshPreviewMaterialResolver
                         var originHandle = projectIndex.GetHandle(loadedFile, pathId);
                         if (IsMaterialHandleForPath(originHandle, pathId))
                         {
-                            return originHandle;
+                            if (uniqueLoaded != null && !string.Equals(uniqueLoaded.UniqueID, originHandle!.UniqueID, StringComparison.Ordinal))
+                            {
+                                return null;
+                            }
+                            uniqueLoaded = originHandle;
                         }
                     }
                 }
 
-                return projectIndex
-                    .GetHandlesForFile(fileName, MaterialOnlyReferenceType)
-                    .FirstOrDefault(candidate => IsMaterialHandleForPath(candidate, pathId));
+                if (uniqueLoaded != null)
+                {
+                    return uniqueLoaded;
+                }
+
+                AssetHandle? uniqueIndexed = null;
+                foreach (var candidate in projectIndex.GetHandlesForFile(fileName, MaterialOnlyReferenceType))
+                {
+                    if (!IsMaterialHandleForPath(candidate, pathId))
+                    {
+                        continue;
+                    }
+
+                    if (uniqueIndexed != null && !string.Equals(uniqueIndexed.UniqueID, candidate!.UniqueID, StringComparison.Ordinal))
+                    {
+                        return null;
+                    }
+                    uniqueIndexed = candidate;
+                }
+
+                return uniqueIndexed;
             }
         }
 

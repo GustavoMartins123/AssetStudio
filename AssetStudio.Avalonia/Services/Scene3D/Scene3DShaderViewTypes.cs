@@ -1104,6 +1104,7 @@ internal sealed class Scene3DScopedLazyResolveSession : IDisposable
     private readonly Func<Scene3DUniqueMesh, Mesh?> _resolveMeshInMemory;
     private readonly Func<string, long, TerrainData?> _resolveTerrainInMemory;
     private readonly CancellationToken _cancellationToken;
+    private readonly string? _referrerOriginalPath;
     private readonly object _sessionLock = new();
     private Scene3DShaderAssetSession? _ephemeralSession;
     private IDisposable? _terrainCacheScope;
@@ -1115,7 +1116,8 @@ internal sealed class Scene3DScopedLazyResolveSession : IDisposable
         Func<Scene3DShaderAssetSession?> getActiveAssetSession,
         Func<Scene3DUniqueMesh, Mesh?> resolveMeshInMemory,
         Func<string, long, TerrainData?> resolveTerrainInMemory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? referrerOriginalPath = null)
     {
         _assetsManager = assetsManager;
         _resolveDiskPath = resolveDiskPath;
@@ -1123,6 +1125,7 @@ internal sealed class Scene3DScopedLazyResolveSession : IDisposable
         _resolveMeshInMemory = resolveMeshInMemory;
         _resolveTerrainInMemory = resolveTerrainInMemory;
         _cancellationToken = cancellationToken;
+        _referrerOriginalPath = referrerOriginalPath;
     }
 
     public Mesh? ResolveMesh(Scene3DUniqueMesh unique)
@@ -1234,7 +1237,10 @@ internal sealed class Scene3DScopedLazyResolveSession : IDisposable
                 _assetsManager,
                 _resolveDiskPath,
                 maxOpenBundles: 4,
-                maxOpenBundleBytes: 64L * 1024 * 1024);
+                maxOpenBundleBytes: 64L * 1024 * 1024)
+            {
+                ReferrerOriginalPath = _referrerOriginalPath
+            };
 
             if (withTerrainCache && _terrainCacheScope == null)
             {
@@ -1303,6 +1309,7 @@ internal interface ISceneRenderingHost
     bool ShouldRetainCpuOccluderMeshes();
     bool IsRequestedVulkanSize(VulkanZeroCopyFramePacket packet);
     bool IsProjectScanComplete();
+    string? ActiveSceneSourcePath => null;
     string? ResolveDiskPath(string serializedFileName);
 
     void PostToUi(Action action, Scene3DUiDispatchPriority priority = Scene3DUiDispatchPriority.Normal);

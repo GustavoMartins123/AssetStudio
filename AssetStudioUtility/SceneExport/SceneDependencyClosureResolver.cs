@@ -49,7 +49,9 @@ public sealed class SceneDependencyClosureResolver
             return result;
         }
 
-        var session = new ClosureSession(request, result);
+        var source = SceneDependencyScope.Origin(validSeeds[0]);
+        SceneDependencyScope.ValidateSeeds(validSeeds, source);
+        var session = new ClosureSession(request, result, source);
         session.Initialize(validSeeds);
 
         var labelText = string.IsNullOrWhiteSpace(request.DisplayLabel) ? "scene" : $"'{request.DisplayLabel}'";
@@ -103,44 +105,131 @@ public sealed class SceneDependencyClosureResolver
 
     private sealed class ClosureSession
     {
+        private const char KeySeparator = '\u001f';
+
+        private sealed class OwnerLeafComparer(StringComparer ownerComparer) : IEqualityComparer<(string OwnerKey, string Leaf)>
+        {
+            public bool Equals((string OwnerKey, string Leaf) x, (string OwnerKey, string Leaf) y) =>
+                ownerComparer.Equals(x.OwnerKey, y.OwnerKey)
+                && StringComparer.OrdinalIgnoreCase.Equals(x.Leaf, y.Leaf);
+
+            public int GetHashCode((string OwnerKey, string Leaf) obj) =>
+                HashCode.Combine(
+                    ownerComparer.GetHashCode(obj.OwnerKey ?? string.Empty),
+                    StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Leaf ?? string.Empty));
+        }
+
         private readonly SceneDependencyClosureRequest _request;
         private readonly AssetsManager _assetsManager;
+        private readonly string _source;
+        private readonly string _sourceOwnerKey;
+        private readonly string? _playerRoot;
+        private readonly ISceneDependencyIndex? _index;
+        private readonly Dictionary<(string OwnerKey, string Leaf), (string OwnerPath, string? ExternalPath)> _owners;
         private readonly SceneDependencyClosureResult _result;
         private readonly Func<string?, string?> _tryResolveExistingPath;
         private readonly StringComparer _pathComparer;
         private readonly int _effectiveBudget;
         private readonly HashSet<string> _seedFileNames = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _loadedFileNames = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _loadedFileKeys;
         private readonly HashSet<string> _loadedDiskPaths;
         private readonly List<string> _initialDiskPaths = new();
         private readonly HashSet<string> _searchDirectories;
         private readonly HashSet<SerializedFile> _trackedFilesSet = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<string> _resolvedDepsSet = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _missingDepsSet = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string?> _externalPathHints = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _missingDepsByKey;
+        private readonly Dictionary<(string OwnerKey, string Leaf), string?> _externalPathHints;
         private int _newlyLoadedDiskFiles;
 
-        public Dictionary<string, SerializedFile> LoadedFilesByName { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, SerializedFile> LoadedFilesByName { get; }
 
-        public ClosureSession(SceneDependencyClosureRequest request, SceneDependencyClosureResult result)
+        public ClosureSession(SceneDependencyClosureRequest request, SceneDependencyClosureResult result, string source)
         {
             _request = request;
+            _source = source;
+            _playerRoot = UnityPlayerScope.GetDataDirectory(source) ?? request.ProjectRoot;
+            _index = request.DependencyIndex is IScopedSceneDependencyIndex scoped && !string.IsNullOrWhiteSpace(source)
+                ? scoped.ForSource(source) : request.DependencyIndex;
             _assetsManager = request.AssetsManager;
             _result = result;
             _tryResolveExistingPath = request.TryResolveExistingPath ?? SceneDependencyDiskPathCache.DefaultTryResolveExistingPath;
             _pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            var ownerLeafComparer = new OwnerLeafComparer(_pathComparer);
+            _owners = new Dictionary<(string OwnerKey, string Leaf), (string OwnerPath, string? ExternalPath)>(ownerLeafComparer);
+            _externalPathHints = new Dictionary<(string OwnerKey, string Leaf), string?>(ownerLeafComparer);
+            _loadedFileKeys = new HashSet<string>(_pathComparer);
+            _missingDepsByKey = new Dictionary<string, string>(_pathComparer);
+            LoadedFilesByName = new Dictionary<string, SerializedFile>(_pathComparer);
+            _sourceOwnerKey = ResolveOwnerKey(source);
             _effectiveBudget = Math.Max(0, request.MaxAdditionalFiles);
             _loadedDiskPaths = new HashSet<string>(_pathComparer);
             _searchDirectories = new HashSet<string>(_pathComparer);
+        }
+
+        private static string ResolveOwnerKey(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return string.Empty;
+            var dataDir = UnityPlayerScope.GetDataDirectory(path);
+            return dataDir ?? SafeFullPath(path).Replace('\\', '/').TrimEnd('/');
+        }
+
+        private static string ResolveTargetOwnerKey(string? ownerPath, string? externalPath)
+        {
+            if (string.IsNullOrEmpty(externalPath)
+                || externalPath.AsSpan().IndexOfAny('/', '\\') < 0
+                || externalPath.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
+                || externalPath.StartsWith("Library/", StringComparison.OrdinalIgnoreCase)
+                || externalPath.StartsWith("Library\\", StringComparison.OrdinalIgnoreCase)
+                || externalPath.StartsWith("Resources/", StringComparison.OrdinalIgnoreCase)
+                || externalPath.StartsWith("Resources\\", StringComparison.OrdinalIgnoreCase))
+            {
+                return ResolveOwnerKey(ownerPath);
+            }
+
+            if (string.IsNullOrWhiteSpace(ownerPath))
+                return ResolveOwnerKey(externalPath);
+
+            try
+            {
+                string extNormalized = externalPath.Replace('\\', Path.DirectorySeparatorChar);
+                string? dir = Path.GetDirectoryName(ownerPath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    string target = Path.GetFullPath(extNormalized, Path.GetFullPath(dir));
+                    return ResolveOwnerKey(target);
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+            {
+            }
+
+            return ResolveOwnerKey(externalPath);
+        }
+
+        private string BuildFileKey(string ownerKey, string leaf)
+        {
+            if (string.IsNullOrEmpty(ownerKey) || _pathComparer.Equals(ownerKey, _sourceOwnerKey))
+                return leaf;
+            return string.Concat(ownerKey, KeySeparator.ToString(), leaf);
+        }
+
+        private (string OwnerKey, string Leaf) ParseFileKey(string fileKey)
+        {
+            int sep = fileKey.IndexOf(KeySeparator);
+            if (sep >= 0)
+                return (fileKey[..sep], fileKey[(sep + 1)..]);
+            return (_sourceOwnerKey, fileKey);
         }
 
         public void Initialize(IReadOnlyList<SerializedFile> validSeeds)
         {
             RefreshLoadedFilesIndex();
 
-            if (!string.IsNullOrWhiteSpace(_request.ProjectRoot) && Directory.Exists(_request.ProjectRoot))
+            if (!string.IsNullOrWhiteSpace(_playerRoot) && Directory.Exists(_playerRoot))
             {
-                _searchDirectories.Add(SafeFullPath(_request.ProjectRoot));
+                _searchDirectories.Add(SafeFullPath(_playerRoot));
             }
 
             for (var i = 0; i < validSeeds.Count; i++)
@@ -149,7 +238,8 @@ public sealed class SceneDependencyClosureResolver
                 TrackLoadedFile(seed, isSeed: true);
                 if (!string.IsNullOrWhiteSpace(seed.fileName))
                 {
-                    LoadedFilesByName[seed.fileName] = seed;
+                    var key = BuildFileKey(ResolveOwnerKey(SceneDependencyScope.Origin(seed)), seed.fileName);
+                    LoadedFilesByName[key] = seed;
                 }
 
                 var seedDisk = _tryResolveExistingPath(seed.originalPath) ?? _tryResolveExistingPath(seed.fullName);
@@ -231,7 +321,8 @@ public sealed class SceneDependencyClosureResolver
             {
                 if (!string.IsNullOrWhiteSpace(ownerFile.fileName))
                 {
-                    target.Add((ownerFile.fileName, pathId));
+                    var ownerKey = ResolveOwnerKey(SceneDependencyScope.Origin(ownerFile));
+                    target.Add((BuildFileKey(ownerKey, ownerFile.fileName), pathId));
                 }
                 return;
             }
@@ -255,31 +346,29 @@ public sealed class SceneDependencyClosureResolver
                 return;
             }
 
-            target.Add((leaf, pathId));
-            if (!string.IsNullOrWhiteSpace(ext.pathName))
-            {
-                _externalPathHints.TryAdd(leaf, ext.pathName);
-            }
+            var fileKey = RecordOwner(leaf, ownerFile, ext.pathName);
+            target.Add((fileKey, pathId));
         }
 
         public void FinalizeResult()
         {
-            if (_initialDiskPaths.Count > 0 || !string.IsNullOrWhiteSpace(_request.ProjectRoot))
+            if (_initialDiskPaths.Count > 0 || !string.IsNullOrWhiteSpace(_playerRoot))
             {
-                var catalogs = AddressablesCatalogDependencyResolver.LoadCatalogsForFiles(_initialDiskPaths, _request.ProjectRoot);
+                var catalogs = AddressablesCatalogDependencyResolver.LoadCatalogsForFiles(_initialDiskPaths, _playerRoot);
                 if (catalogs.Count > 0)
                 {
                     _result.AddressablesCatalogs.AddRange(catalogs);
                 }
             }
 
-            foreach (var loadedName in _loadedFileNames)
+            foreach (var loadedKey in _loadedFileKeys)
             {
-                _missingDepsSet.Remove(loadedName);
+                _missingDepsByKey.Remove(loadedKey);
             }
 
             _result.ResolvedDependencies.AddRange(_resolvedDepsSet.OrderBy(static s => s, StringComparer.Ordinal));
-            _result.MissingDependencies.AddRange(_missingDepsSet.OrderBy(static s => s, StringComparer.Ordinal));
+            _result.MissingDependencies.AddRange(
+                _missingDepsByKey.Values.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(static s => s, StringComparer.Ordinal));
         }
 
         private HashSet<ClassIDType> BuildSceneGraphTypes()
@@ -354,11 +443,8 @@ public sealed class SceneDependencyClosureResolver
                         !string.IsNullOrWhiteSpace(ext.fileName) ? ext.fileName : ext.pathName);
                     if (!string.IsNullOrWhiteSpace(leaf) && !IsStreamingSidecar(leaf))
                     {
-                        companionDirectExternals.Add(leaf);
-                        if (!string.IsNullOrWhiteSpace(ext.pathName))
-                        {
-                            _externalPathHints.TryAdd(leaf, ext.pathName);
-                        }
+                        var fileKey = RecordOwner(leaf, compSf, ext.pathName);
+                        companionDirectExternals.Add(fileKey);
                     }
                 }
             }
@@ -379,25 +465,61 @@ public sealed class SceneDependencyClosureResolver
             }
         }
 
+        private string RecordOwner(string leaf, SerializedFile file, string? externalPath)
+        {
+            string owner = SceneDependencyScope.Origin(file);
+            string targetOwnerKey = ResolveTargetOwnerKey(owner, externalPath);
+            var ownerLeaf = (targetOwnerKey, leaf);
+            _owners.TryAdd(ownerLeaf, (owner, externalPath));
+            if (!string.IsNullOrWhiteSpace(externalPath))
+            {
+                _externalPathHints.TryAdd(ownerLeaf, externalPath);
+            }
+
+            string fileKey = BuildFileKey(targetOwnerKey, leaf);
+            if (LoadedFilesByName.TryGetValue(fileKey, out var cached)
+                && !UnityPlayerScope.MatchesReference(owner, externalPath, SceneDependencyScope.Origin(cached)))
+            {
+                LoadedFilesByName.Remove(fileKey);
+            }
+            return fileKey;
+        }
+
+        private bool MatchesOwner(string ownerKey, string leaf, string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+                return false;
+            var ownerLeaf = (ownerKey, leaf);
+            if (_owners.TryGetValue(ownerLeaf, out var info))
+                return UnityPlayerScope.MatchesReference(info.OwnerPath, info.ExternalPath, candidate);
+            return UnityPlayerScope.MatchesReference(_source, _externalPathHints.GetValueOrDefault(ownerLeaf), candidate);
+        }
+
         private List<string> CollectUnloadedWaveNames(IEnumerable<string> requestedFileNames)
         {
             var toResolve = new List<string>();
-            var seenRequested = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenRequested = new HashSet<string>(_pathComparer);
 
-            foreach (var rawName in requestedFileNames)
+            foreach (var rawKey in requestedFileNames)
             {
-                if (string.IsNullOrWhiteSpace(rawName) || IsStreamingSidecar(rawName) || !seenRequested.Add(rawName))
+                if (string.IsNullOrWhiteSpace(rawKey) || !seenRequested.Add(rawKey))
                 {
                     continue;
                 }
 
-                if (LoadedFilesByName.TryGetValue(rawName, out var alreadyInRam))
+                var (_, leaf) = ParseFileKey(rawKey);
+                if (string.IsNullOrWhiteSpace(leaf) || IsStreamingSidecar(leaf))
+                {
+                    continue;
+                }
+
+                if (LoadedFilesByName.TryGetValue(rawKey, out var alreadyInRam))
                 {
                     TrackLoadedFile(alreadyInRam, isSeed: false);
                     continue;
                 }
 
-                toResolve.Add(rawName);
+                toResolve.Add(rawKey);
             }
 
             return toResolve;
@@ -405,25 +527,29 @@ public sealed class SceneDependencyClosureResolver
 
         private Dictionary<string, string>? QueryBatchIndexPaths(List<string> toResolve)
         {
-            if (_request.DependencyIndex == null
+            if (_index == null
                 || string.IsNullOrWhiteSpace(_request.CacheFolder)
                 || string.IsNullOrWhiteSpace(_request.CacheSignature))
             {
                 return null;
             }
 
+            var seen = new HashSet<string>(_pathComparer);
             var queryCandidates = new List<string>(toResolve.Count * 2);
             for (var i = 0; i < toResolve.Count; i++)
             {
-                var name = toResolve[i];
-                queryCandidates.Add(name);
+                var (_, name) = ParseFileKey(toResolve[i]);
+                if (seen.Add(name))
+                    queryCandidates.Add(name);
                 if (name.StartsWith("cab-", StringComparison.OrdinalIgnoreCase) && !name.StartsWith("CAB-", StringComparison.Ordinal))
                 {
-                    queryCandidates.Add("CAB-" + name[4..]);
+                    var upper = "CAB-" + name[4..];
+                    if (seen.Add(upper))
+                        queryCandidates.Add(upper);
                 }
             }
 
-            return _request.DependencyIndex.GetSourceFilePathsByNames(_request.CacheFolder, _request.CacheSignature, queryCandidates);
+            return _index.GetSourceFilePathsByNames(_request.CacheFolder, _request.CacheSignature, queryCandidates);
         }
 
         private Dictionary<string, List<string>> MapWaveNamesToDiskPaths(
@@ -436,16 +562,17 @@ public sealed class SceneDependencyClosureResolver
             for (var i = 0; i < toResolve.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var extName = toResolve[i];
-                var isBuiltIn = SceneDependencyDiskPathCache.IsBuiltInUnityVirtualResourceName(extName);
-                _externalPathHints.TryGetValue(extName, out var extPathHint);
+                var extKey = toResolve[i];
+                var (ownerKey, extLeaf) = ParseFileKey(extKey);
+                var isBuiltIn = SceneDependencyDiskPathCache.IsBuiltInUnityVirtualResourceName(extLeaf);
+                _externalPathHints.TryGetValue((ownerKey, extLeaf), out var extPathHint);
 
-                var diskPath = ResolveDiskPathForWaveName(extName, extPathHint, sqliteBatchPaths);
+                var diskPath = ResolveDiskPathForWaveName(ownerKey, extLeaf, extPathHint, sqliteBatchPaths);
                 if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath))
                 {
                     if (!isBuiltIn)
                     {
-                        _missingDepsSet.Add(extName);
+                        _missingDepsByKey[extKey] = extLeaf;
                     }
                     continue;
                 }
@@ -454,7 +581,7 @@ public sealed class SceneDependencyClosureResolver
                 if (_loadedDiskPaths.Contains(fullDiskPath))
                 {
                     RefreshLoadedFilesIndex();
-                    if (LoadedFilesByName.TryGetValue(extName, out var loadedAlready))
+                    if (LoadedFilesByName.TryGetValue(extKey, out var loadedAlready))
                     {
                         TrackLoadedFile(loadedAlready, isSeed: false);
                     }
@@ -466,27 +593,29 @@ public sealed class SceneDependencyClosureResolver
                     names = new List<string>(2);
                     diskPathToNames[fullDiskPath] = names;
                 }
-                names.Add(extName);
+                names.Add(extKey);
             }
 
             return diskPathToNames;
         }
 
         private string? ResolveDiskPathForWaveName(
+            string ownerKey,
             string extName,
             string? extPathHint,
             Dictionary<string, string>? sqliteBatchPaths)
         {
             if (sqliteBatchPaths != null)
             {
-                if (sqliteBatchPaths.TryGetValue(extName, out var fromSqlite) && File.Exists(fromSqlite))
+                if (sqliteBatchPaths.TryGetValue(extName, out var fromSqlite)
+                    && MatchesOwner(ownerKey, extName, fromSqlite) && File.Exists(fromSqlite))
                 {
                     return fromSqlite;
                 }
 
                 if (extName.StartsWith("cab-", StringComparison.OrdinalIgnoreCase)
                     && sqliteBatchPaths.TryGetValue("CAB-" + extName[4..], out var fromSqliteUpper)
-                    && File.Exists(fromSqliteUpper))
+                    && MatchesOwner(ownerKey, extName, fromSqliteUpper) && File.Exists(fromSqliteUpper))
                 {
                     return fromSqliteUpper;
                 }
@@ -502,19 +631,17 @@ public sealed class SceneDependencyClosureResolver
                 }
             }
 
-            if (string.IsNullOrWhiteSpace(diskPath) && _request.ResolveSourcePathByFileName == null)
-            {
-                diskPath = TryResolveFromProjectIndexDirect(extName);
-            }
+            if (MatchesOwner(ownerKey, extName, diskPath))
+                return diskPath;
 
-            return diskPath ?? SceneDependencyDiskPathCache.TryFindBuiltInOrSiblingPath(
-                _searchDirectories,
-                extName,
-                extPathHint,
-                _tryResolveExistingPath);
+            var indexed = TryResolveFromProjectIndexDirect(ownerKey, extName);
+            if (indexed != null) return indexed;
+            var sibling = SceneDependencyDiskPathCache.TryFindBuiltInOrSiblingPath(
+                _searchDirectories, extName, extPathHint, _tryResolveExistingPath);
+            return MatchesOwner(ownerKey, extName, sibling) ? sibling : null;
         }
 
-        private string? TryResolveFromProjectIndexDirect(string extName)
+        private string? TryResolveFromProjectIndexDirect(string ownerKey, string extName)
         {
             var candidates = SceneDependencyDiskPathCache.BuildLookupCandidates(extName, out _);
             for (var i = 0; i < candidates.Count; i++)
@@ -522,7 +649,7 @@ public sealed class SceneDependencyClosureResolver
                 foreach (var handle in _assetsManager.ProjectIndex.GetHandlesForFile(candidates[i]))
                 {
                     var path = handle?.OriginalPath;
-                    if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                    if (!string.IsNullOrWhiteSpace(path) && MatchesOwner(ownerKey, extName, path) && File.Exists(path))
                     {
                         return path;
                     }
@@ -540,7 +667,7 @@ public sealed class SceneDependencyClosureResolver
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var fullDiskPath = kvp.Key;
-                var expectedNames = kvp.Value;
+                var expectedKeys = kvp.Value;
 
                 if (_loadedDiskPaths.Contains(fullDiskPath))
                 {
@@ -549,7 +676,7 @@ public sealed class SceneDependencyClosureResolver
 
                 if (_newlyLoadedDiskFiles >= _effectiveBudget)
                 {
-                    MarkNonBuiltInMissing(expectedNames);
+                    MarkNonBuiltInMissing(expectedKeys);
                     continue;
                 }
 
@@ -559,7 +686,7 @@ public sealed class SceneDependencyClosureResolver
                 }
                 catch (MemoryPressureException)
                 {
-                    MarkNonBuiltInMissing(expectedNames);
+                    MarkNonBuiltInMissing(expectedKeys);
                     break;
                 }
 
@@ -575,9 +702,11 @@ public sealed class SceneDependencyClosureResolver
                         _assetsManager.LoadFiles(fullDiskPath);
                     }
 
-                    if (expectedNames.Count > 0 && !string.IsNullOrWhiteSpace(expectedNames[0]))
+                    if (expectedKeys.Count > 0)
                     {
-                        _assetsManager.WaitForAssetsFileLoaded(expectedNames[0], 3000);
+                        var (_, expectedLeaf) = ParseFileKey(expectedKeys[0]);
+                        if (!string.IsNullOrWhiteSpace(expectedLeaf))
+                            _assetsManager.WaitForAssetsFileLoaded(expectedLeaf, 3000);
                     }
 
                     _newlyLoadedDiskFiles++;
@@ -592,7 +721,7 @@ public sealed class SceneDependencyClosureResolver
                 catch (Exception ex)
                 {
                     Logger.Warning($"Scene export could not load dependency '{Path.GetFileName(fullDiskPath)}': {ex.Message}");
-                    MarkNonBuiltInMissing(expectedNames);
+                    MarkNonBuiltInMissing(expectedKeys);
                 }
             }
 
@@ -601,24 +730,25 @@ public sealed class SceneDependencyClosureResolver
             {
                 for (var i = 0; i < kvp.Value.Count; i++)
                 {
-                    var extName = kvp.Value[i];
-                    if (LoadedFilesByName.TryGetValue(extName, out var loadedSf))
+                    var extKey = kvp.Value[i];
+                    if (LoadedFilesByName.TryGetValue(extKey, out var loadedSf))
                     {
                         TrackLoadedFile(loadedSf, isSeed: false);
-                        _missingDepsSet.Remove(extName);
+                        _missingDepsByKey.Remove(extKey);
                     }
                 }
             }
         }
 
-        private void MarkNonBuiltInMissing(List<string> expectedNames)
+        private void MarkNonBuiltInMissing(List<string> expectedKeys)
         {
-            for (var i = 0; i < expectedNames.Count; i++)
+            for (var i = 0; i < expectedKeys.Count; i++)
             {
-                var missed = expectedNames[i];
-                if (!SceneDependencyDiskPathCache.IsBuiltInUnityVirtualResourceName(missed))
+                var missedKey = expectedKeys[i];
+                var (_, missedLeaf) = ParseFileKey(missedKey);
+                if (!SceneDependencyDiskPathCache.IsBuiltInUnityVirtualResourceName(missedLeaf))
                 {
-                    _missingDepsSet.Add(missed);
+                    _missingDepsByKey[missedKey] = missedLeaf;
                 }
             }
         }
@@ -641,12 +771,14 @@ public sealed class SceneDependencyClosureResolver
 
             if (!string.IsNullOrWhiteSpace(sf.fileName))
             {
+                var fileKey = BuildFileKey(ResolveOwnerKey(SceneDependencyScope.Origin(sf)), sf.fileName);
+                _loadedFileKeys.Add(fileKey);
                 _loadedFileNames.Add(sf.fileName);
                 if (isSeed)
                 {
                     _seedFileNames.Add(sf.fileName);
                 }
-                else if (!_seedFileNames.Contains(sf.fileName))
+                else if (!_seedFileNames.Contains(sf.fileName) || !_pathComparer.Equals(ResolveOwnerKey(SceneDependencyScope.Origin(sf)), _sourceOwnerKey))
                 {
                     _resolvedDepsSet.Add(sf.fileName);
                 }
@@ -671,9 +803,13 @@ public sealed class SceneDependencyClosureResolver
             for (var i = 0; i < snapshot.Length; i++)
             {
                 var sf = snapshot[i];
-                if (sf?.reader != null && !string.IsNullOrWhiteSpace(sf.fileName))
+                if (sf?.reader == null || string.IsNullOrWhiteSpace(sf.fileName))
+                    continue;
+                var origin = SceneDependencyScope.Origin(sf);
+                var sfOwnerKey = ResolveOwnerKey(origin);
+                if (MatchesOwner(sfOwnerKey, sf.fileName, origin))
                 {
-                    LoadedFilesByName[sf.fileName] = sf;
+                    LoadedFilesByName[BuildFileKey(sfOwnerKey, sf.fileName)] = sf;
                 }
             }
         }

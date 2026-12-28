@@ -1039,16 +1039,21 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
 
             if (string.IsNullOrWhiteSpace(resolvedName) || string.IsNullOrWhiteSpace(resolvedDiskPath))
             {
+                var ext = sourceFile?.m_Externals != null && fId > 0 && fId - 1 < sourceFile.m_Externals.Count
+                    ? sourceFile.m_Externals[fId - 1]
+                    : null;
                 IEnumerable<string> lookupNames = fId == 0
                     ? localCandidates
-                    : (sourceFile?.m_Externals != null && fId > 0 && fId - 1 < sourceFile.m_Externals.Count
-                        ? ModdingCoordinator.EnumerateExternalCandidateFileNames(sourceFile.m_Externals[fId - 1])
+                    : (ext != null
+                        ? ModdingCoordinator.EnumerateExternalCandidateFileNames(ext)
                         : Array.Empty<string>());
 
                 foreach (var cand in lookupNames)
                 {
                     resolvedSfName ??= cand;
-                    if (context.AssetsManager.TryFindIndexedAssetByFileNameAndPathId(
+                    if (context.AssetsManager.TryFindIndexedAssetForReference(
+                        sourceFile?.originalPath,
+                        ext?.pathName,
                         cand,
                         pId,
                         out _,
@@ -1170,7 +1175,7 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                 DimensionsText: dimensionsText));
         }
 
-        void CollectFromFileAndCandidates(SerializedFile? file, IEnumerable<string> candidateNames, int fileId)
+        void CollectFromFileAndCandidates(SerializedFile? file, IEnumerable<string> candidateNames, int fileId, string? externalPath = null)
         {
             string? resolvedDiskPath = context.TryResolveExistingPath(file?.originalPath);
             string? primarySfName = file?.fileName;
@@ -1237,6 +1242,7 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                     return;
                 }
                 string indexName = distinctNames[i];
+                string? ownerSourcePath = sourceFile?.originalPath ?? file?.originalPath;
                 foreach (var handle in context.AssetsManager.ProjectIndex.GetHandlesForFile(indexName))
                 {
                     if (cancellationToken.IsCancellationRequested || choices.Count >= maxChoices)
@@ -1249,6 +1255,10 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                     }
 
                     string? handleDiskPath = context.ResolveLazyHandleSourcePath(handle) ?? resolvedDiskPath;
+                    if (ownerSourcePath != null && !UnityPlayerScope.MatchesReference(ownerSourcePath, externalPath, handle.OriginalPath))
+                    {
+                        continue;
+                    }
                     string? handleSfName = !string.IsNullOrWhiteSpace(handle.SerializedFileName)
                         ? handle.SerializedFileName
                         : primarySfName ?? indexName;
@@ -1291,7 +1301,7 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                 }
 
                 context.AssetsManager.TryFindSerializedFile(ext.fileName, ext.pathName, out var extFile);
-                CollectFromFileAndCandidates(extFile, ModdingCoordinator.EnumerateExternalCandidateFileNames(ext), fileId: i + 1);
+                CollectFromFileAndCandidates(extFile, ModdingCoordinator.EnumerateExternalCandidateFileNames(ext), fileId: i + 1, externalPath: ext.pathName);
             }
         }
 
@@ -1340,16 +1350,21 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
 
                 if (string.IsNullOrWhiteSpace(resolvedName) || string.IsNullOrWhiteSpace(resolvedDiskPath))
                 {
+                    var ext = sourceFile?.m_Externals != null && fId > 0 && fId - 1 < sourceFile.m_Externals.Count
+                        ? sourceFile.m_Externals[fId - 1]
+                        : null;
                     IEnumerable<string> lookupNames = fId == 0
                         ? localCandidates
-                        : (sourceFile?.m_Externals != null && fId > 0 && fId - 1 < sourceFile.m_Externals.Count
-                            ? ModdingCoordinator.EnumerateExternalCandidateFileNames(sourceFile.m_Externals[fId - 1])
+                        : (ext != null
+                            ? ModdingCoordinator.EnumerateExternalCandidateFileNames(ext)
                             : Array.Empty<string>());
 
                     foreach (var cand in lookupNames)
                     {
                         resolvedSfName ??= cand;
-                        if (context.AssetsManager.TryFindIndexedAssetByFileNameAndPathId(
+                        if (context.AssetsManager.TryFindIndexedAssetForReference(
+                            sourceFile?.originalPath,
+                            ext?.pathName,
                             cand,
                             pId,
                             out _,
@@ -1598,8 +1613,11 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                 string? diskPath = t.DiskPath;
                 string? uniqueId = null;
 
+                string? extPath = t.FileId > 0 && sourceFile?.m_Externals != null && t.FileId - 1 < sourceFile.m_Externals.Count
+                    ? sourceFile.m_Externals[t.FileId - 1]?.pathName
+                    : null;
                 if (!string.IsNullOrWhiteSpace(sfName)
-                    && context.AssetsManager.TryFindIndexedAssetByFileNameAndPathId(sfName, t.PathId, out _, out _, out var foundUid, out var origin))
+                    && context.AssetsManager.TryFindIndexedAssetForReference(sourceFile?.originalPath, extPath, sfName, t.PathId, out _, out _, out var foundUid, out var origin))
                 {
                     uniqueId = foundUid;
                     if (!string.IsNullOrWhiteSpace(origin.SerializedFileName))
@@ -1639,9 +1657,24 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                 }
 
                 Texture2D? loadedTex = null;
-                if (!string.IsNullOrWhiteSpace(sfName)
-                    && context.AssetsManager.TryFindSerializedFile(sfName, null, out var loadedSf)
-                    && loadedSf != null
+                SerializedFile? loadedSf = null;
+                if (!string.IsNullOrWhiteSpace(sfName))
+                {
+                    if (!string.IsNullOrWhiteSpace(diskPath))
+                    {
+                        context.AssetsManager.TryFindSerializedFile(sfName, diskPath, out loadedSf);
+                    }
+                    else if (sourceFile?.originalPath != null)
+                    {
+                        loadedSf = FindScopedLoadedSerializedFile(context.AssetsManager, sfName, sourceFile.originalPath, extPath);
+                    }
+                    else
+                    {
+                        context.AssetsManager.TryFindSerializedFile(sfName, null, out loadedSf);
+                    }
+                }
+
+                if (loadedSf != null
                     && loadedSf.TryGetObject(t.PathId, out var obj)
                     && obj is Texture2D foundTex)
                 {
@@ -2340,6 +2373,39 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         AsyncTaskObserver.Observe(decodeTask, "live-local-texture-decode");
     }
 
+    private static SerializedFile? FindScopedLoadedSerializedFile(
+        AssetsManager assetsManager,
+        string serializedFileName,
+        string ownerOriginalPath,
+        string? externalPath)
+    {
+        string leaf = Path.GetFileName(serializedFileName.Replace('\\', '/'));
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        SerializedFile? match = null;
+        lock (assetsManager.loadLock)
+        {
+            var files = assetsManager.assetsFileList;
+            for (int i = 0; i < files.Count; i++)
+            {
+                var file = files[i];
+                if (file == null
+                    || (!string.Equals(file.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(file.fileName, leaf, StringComparison.OrdinalIgnoreCase))
+                    || !UnityPlayerScope.MatchesReference(ownerOriginalPath, externalPath, file.originalPath))
+                {
+                    continue;
+                }
+
+                if (match != null && !string.Equals(match.originalPath, file.originalPath, pathComparison))
+                {
+                    return null;
+                }
+                match = file;
+            }
+        }
+        return match;
+    }
+
     private void StartAsyncLiveProjectTextureDecode(
         MaterialEditorViewModel vm,
         string cacheKey,
@@ -2403,9 +2469,27 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                     }
 
                     Texture2D? loadedTex = null;
-                    if (!string.IsNullOrWhiteSpace(resolvedSfName)
-                        && context.AssetsManager.TryFindSerializedFile(resolvedSfName, null, out var loadedSf)
-                        && loadedSf != null
+                    SerializedFile? loadedSf = null;
+                    if (!string.IsNullOrWhiteSpace(resolvedSfName))
+                    {
+                        if (!string.IsNullOrWhiteSpace(resolvedDiskPath))
+                        {
+                            context.AssetsManager.TryFindSerializedFile(resolvedSfName, resolvedDiskPath, out loadedSf);
+                        }
+                        else if (sourceFile?.originalPath != null)
+                        {
+                            string? extPath = fileId > 0 && sourceFile.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count
+                                ? sourceFile.m_Externals[fileId - 1]?.pathName
+                                : null;
+                            loadedSf = FindScopedLoadedSerializedFile(context.AssetsManager, resolvedSfName, sourceFile.originalPath, extPath);
+                        }
+                        else
+                        {
+                            context.AssetsManager.TryFindSerializedFile(resolvedSfName, null, out loadedSf);
+                        }
+                    }
+
+                    if (loadedSf != null
                         && loadedSf.TryGetObject(pathId, out var loadedObj)
                         && loadedObj is Texture2D foundTex)
                     {

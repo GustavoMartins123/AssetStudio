@@ -805,8 +805,13 @@ namespace AssetStudio.Avalonia.Services
                     : null;
                 if (handle == null && !string.IsNullOrWhiteSpace(serializedFileName))
                 {
+                    string? extPath = fileId > 0 && sourceFile?.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count
+                        ? sourceFile.m_Externals[fileId - 1]?.pathName
+                        : null;
+                    string? ownerPath = sourceFile?.originalPath;
                     handle = projectIndex.GetHandlesForFile(serializedFileName)
-                        .FirstOrDefault(h => h.PathID == pathId);
+                        .FirstOrDefault(h => h.PathID == pathId
+                            && (ownerPath == null || UnityPlayerScope.MatchesReference(ownerPath, extPath, h.OriginalPath)));
                 }
 
                 if (handle != null)

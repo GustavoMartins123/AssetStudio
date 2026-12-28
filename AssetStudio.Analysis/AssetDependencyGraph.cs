@@ -2873,6 +2873,8 @@ public sealed class AssetDependencyGraph
 
                 case EdgeReasonCode.AddressablesMissing:
                     return $"Addressables catalog dependency bundle '{externalFileName}' is not loaded.";
+                case EdgeReasonCode.AddressablesAmbiguousSource:
+                    return $"The source bundle '{externalFileName}' belongs to multiple Unity projects. Its catalog path is required.";
 
                 case EdgeReasonCode.AddressablesResolved:
                 {
@@ -3127,6 +3129,7 @@ public sealed class AssetDependencyGraph
             FileName = fileName,
             RelativeFilePath = relativeFilePath,
             OriginalPath = originalPath,
+            SourcePath = sourcePath,
             FullName = file.fullName ?? string.Empty,
             CanonicalOriginalPath = !string.IsNullOrWhiteSpace(originalPath) ? NormalizePathForComparison(originalPath) : string.Empty
         };
@@ -4893,15 +4896,28 @@ public sealed class AssetDependencyGraph
         List<int> results)
     {
         results.Clear();
+        string sourcePath = _fileRecordsByScopeId[sourceScopeId].SourcePath;
+
+        void AddScopedMatches(List<int> candidates)
+        {
+            foreach (int id in candidates)
+            {
+                if (UnityPlayerScope.MatchesReference(sourcePath, extPathName, _fileRecordsByScopeId[id].SourcePath)
+                    && !results.Contains(id))
+                    results.Add(id);
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(extStandalonePath))
         {
             string normalizedSibling = NormalizePathForComparison(extStandalonePath);
             if (_fileIdsByCanonicalOriginalPath.TryGetValue(normalizedSibling, out var siblingMatches) && siblingMatches.Count > 0)
             {
-                results.AddRange(siblingMatches);
+                AddScopedMatches(siblingMatches);
                 return;
             }
+            if (UnityPlayerScope.HasPlayer(sourcePath))
+                return;
         }
 
         string normalizedExtPath = (extPathName ?? string.Empty).Replace('\\', '/').Trim();
@@ -4912,7 +4928,7 @@ public sealed class AssetDependencyGraph
             string trimmedExtPath = normalizedExtPath.TrimStart('/');
             if (_fileIdsByPathSuffix.TryGetValue(trimmedExtPath, out var suffixMatches) && suffixMatches.Count > 0)
             {
-                results.AddRange(suffixMatches);
+                AddScopedMatches(suffixMatches);
                 return;
             }
         }
@@ -4920,13 +4936,7 @@ public sealed class AssetDependencyGraph
         string extName = ExtractFileName(extFileName);
         if (!string.IsNullOrEmpty(extName) && _fileIdsByBasename.TryGetValue(extName, out var nameMatches))
         {
-            for (int i = 0; i < nameMatches.Count; i++)
-            {
-                if (!results.Contains(nameMatches[i]))
-                {
-                    results.Add(nameMatches[i]);
-                }
-            }
+            AddScopedMatches(nameMatches);
         }
 
         string extPathFile = ExtractFileName(extPathName);
@@ -4934,13 +4944,7 @@ public sealed class AssetDependencyGraph
             && !string.Equals(extPathFile, extName, StringComparison.OrdinalIgnoreCase)
             && _fileIdsByBasename.TryGetValue(extPathFile, out var pathNameMatches))
         {
-            for (int i = 0; i < pathNameMatches.Count; i++)
-            {
-                if (!results.Contains(pathNameMatches[i]))
-                {
-                    results.Add(pathNameMatches[i]);
-                }
-            }
+            AddScopedMatches(pathNameMatches);
         }
 
         if (results.Count > 1)
@@ -5098,6 +5102,7 @@ public sealed class AssetDependencyGraph
             }
         }
 
+        var candidateList = new List<int>();
         for (int i = 0; i < links.Count; i++)
         {
             var link = links[i];
@@ -5116,30 +5121,58 @@ public sealed class AssetDependencyGraph
             int labelId = _labelTable.GetOrAdd(string.IsNullOrWhiteSpace(link.RelationLabel) ? "AddressablesDependency" : link.RelationLabel);
             int dstNameId = _externalTable.GetOrAdd(dstName);
             filesByBundleName.TryGetValue(dstName, out var targetRecords);
+            bool qualified = Path.IsPathFullyQualified(link.SourceBundleFileName);
+            string sourceName = qualified
+                ? NormalizePathForComparison(link.SourceBundleFileName)
+                : link.SourceBundleFileName.Replace('\\', '/');
+            bool relative = !qualified && sourceName.Contains('/');
+            bool ambiguousSource = !qualified && !relative && sourceRecords.Count > 1
+                && sourceRecords.Exists(r => !UnityPlayerScope.IsSamePlayer(sourceRecords[0].SourcePath, r.SourcePath));
 
             for (int s = 0; s < sourceRecords.Count; s++)
             {
-                int srcAnchor = GetRepresentativeBundleNodeId(sourceRecords[s]);
+                var source = sourceRecords[s];
+                if (qualified && !string.Equals(sourceName, source.CanonicalOriginalPath, ScopedAssetKey.ScopeComparison))
+                    continue;
+                if (relative && !string.Equals(sourceName, source.RelativeFilePath, ScopedAssetKey.ScopeComparison))
+                    continue;
+
+                int srcAnchor = GetRepresentativeBundleNodeId(source);
                 if (srcAnchor < 0)
                 {
                     continue;
                 }
+                if (ambiguousSource)
+                {
+                    stage.AddWithAux(
+                        new CompactEdgeRecord(srcAnchor, -1, labelId, CompactEvidenceKind.AddressablesCatalog, CompactResolutionStatus.Ambiguous, -1, -1, CompactEdgeFlags.HasAuxData),
+                        new EdgeAuxRecord(0, _externalTable.GetOrAdd(srcName), -1, 0, EdgeReasonCode.AddressablesAmbiguousSource, 0),
+                        PartitionAddressables);
+                    continue;
+                }
 
-                if (targetRecords == null || targetRecords.Count == 0)
+                candidateList.Clear();
+                if (targetRecords != null)
+                {
+                    foreach (var target in targetRecords)
+                    {
+                        if (!UnityPlayerScope.MatchesReference(source.SourcePath, link.TargetBundleFileName, target.SourcePath))
+                            continue;
+                        int anchor = GetRepresentativeBundleNodeId(target);
+                        if (anchor >= 0) candidateList.Add(anchor);
+                    }
+                }
+
+                if (candidateList.Count == 0)
                 {
                     stage.AddWithAux(
                         new CompactEdgeRecord(srcAnchor, -1, labelId, CompactEvidenceKind.AddressablesCatalog, CompactResolutionStatus.Missing, -1, -1, CompactEdgeFlags.HasAuxData),
                         new EdgeAuxRecord(0, dstNameId, -1, 0, EdgeReasonCode.AddressablesMissing, 0),
                         PartitionAddressables);
                 }
-                else if (targetRecords.Count == 1)
+                else if (candidateList.Count == 1)
                 {
-                    int dstAnchor = GetRepresentativeBundleNodeId(targetRecords[0]);
-                    if (dstAnchor < 0)
-                    {
-                        continue;
-                    }
-
+                    int dstAnchor = candidateList[0];
                     bool selfLoop = dstAnchor == srcAnchor;
                     stage.AddWithAux(
                         new CompactEdgeRecord(
@@ -5156,16 +5189,6 @@ public sealed class AssetDependencyGraph
                 }
                 else
                 {
-                    var candidateList = new List<int>(targetRecords.Count);
-                    for (int t = 0; t < targetRecords.Count; t++)
-                    {
-                        int cand = GetRepresentativeBundleNodeId(targetRecords[t]);
-                        if (cand >= 0)
-                        {
-                            candidateList.Add(cand);
-                        }
-                    }
-
                     stage.AddAmbiguous(
                         new CompactEdgeRecord(srcAnchor, -1, labelId, CompactEvidenceKind.AddressablesCatalog, CompactResolutionStatus.Ambiguous, -1, -1, CompactEdgeFlags.HasAmbiguousCandidates),
                         candidateList.ToArray(),
@@ -5521,6 +5544,14 @@ public sealed class AssetDependencyGraph
         }
     }
 
+    private bool NodesSharePlayer(int source, int target)
+    {
+        int sourceScope = _nodeTable.GetScopeId(source);
+        int targetScope = _nodeTable.GetScopeId(target);
+        return sourceScope == targetScope
+            || UnityPlayerScope.IsSamePlayer(_fileRecordsByScopeId[sourceScope].SourcePath, _fileRecordsByScopeId[targetScope].SourcePath);
+    }
+
     private void BuildHeuristicEdgesInto(EdgeStagingBuffer stage)
     {
         int nodeCount = _nodeTable.Count;
@@ -5641,7 +5672,8 @@ public sealed class AssetDependencyGraph
                         continue;
                     }
 
-                    if (!IsCompatibleTargetType(expectedKind, exactExpected, (ClassIDType)_nodeTypes[candidateNode]))
+                    if (!IsCompatibleTargetType(expectedKind, exactExpected, (ClassIDType)_nodeTypes[candidateNode])
+                        || !NodesSharePlayer(edge.SourceNode, candidateNode))
                     {
                         continue;
                     }
@@ -5679,7 +5711,8 @@ public sealed class AssetDependencyGraph
                     for (int m = 0; m < matchedShaders.Count; m++)
                     {
                         int targetShader = matchedShaders[m];
-                        if (targetShader == shaderNodeId || existingPairs.Contains((shaderNodeId, targetShader)))
+                        if (targetShader == shaderNodeId || existingPairs.Contains((shaderNodeId, targetShader))
+                            || !NodesSharePlayer(shaderNodeId, targetShader))
                         {
                             continue;
                         }
@@ -5714,7 +5747,7 @@ public sealed class AssetDependencyGraph
                 for (int t = 0; t < matchingTexNodes.Count; t++)
                 {
                     int texNode = matchingTexNodes[t];
-                    if (existingPairs.Contains((matNode, texNode)))
+                    if (existingPairs.Contains((matNode, texNode)) || !NodesSharePlayer(matNode, texNode))
                     {
                         continue;
                     }
@@ -6595,7 +6628,8 @@ public sealed class AssetDependencyGraph
         AddressablesSelfCircular = 15,
         HeuristicMissingExternalPathId = 16,
         HeuristicShaderFallback = 17,
-        HeuristicMaterialTextureName = 18
+        HeuristicMaterialTextureName = 18,
+        AddressablesAmbiguousSource = 19
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -7066,6 +7100,7 @@ public sealed class AssetDependencyGraph
         public string FileName { get; init; } = string.Empty;
         public string RelativeFilePath { get; init; } = string.Empty;
         public string OriginalPath { get; init; } = string.Empty;
+        public string SourcePath { get; init; } = string.Empty;
         public string FullName { get; init; } = string.Empty;
         public string CanonicalOriginalPath { get; init; } = string.Empty;
         public bool IsSceneFile { get; set; }

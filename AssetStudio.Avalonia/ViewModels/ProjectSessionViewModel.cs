@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using AssetStudio;
 using AssetStudio.Analysis;
+using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Preview;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -18,6 +20,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _isLazyMode;
         private string _unityVersion = string.Empty;
         private UnityScriptingBackend _scriptingBackend = UnityScriptingBackend.Unknown;
+        private string? _activeSceneSource;
         private string _runtimeBannerText = string.Empty;
         private bool _hasRuntimeBanner;
         private string _cacheStatusSummary = string.Empty;
@@ -277,7 +280,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 ReadableAssetFileCount = safeReadable;
                 EncryptedFileCount = safeEncrypted;
                 CoveragePercent = ProjectScanResult.ComputeCoveragePercent(safeReadable, safeEncrypted);
-                RuntimeBannerText = FormatEffectiveRuntimeBannerText(_currentAnalysisReport, safeReadable, safeEncrypted);
+                RuntimeBannerText = FormatEffectiveRuntimeBannerText(_currentAnalysisReport, safeReadable, safeEncrypted, _activeSceneSource);
             });
         }
 
@@ -445,7 +448,7 @@ namespace AssetStudio.Avalonia.ViewModels
             Il2CppScriptCount = snapshot.Il2CppScriptCount;
             AddressablesBundleCount = snapshot.AddressablesBundleCount;
             DecryptionHintCount = snapshot.DecryptionHintCount;
-            RuntimeBannerText = FormatEffectiveRuntimeBannerText(snapshot, _readableAssetFileCount, _encryptedFileCount);
+            RuntimeBannerText = FormatEffectiveRuntimeBannerText(snapshot, _readableAssetFileCount, _encryptedFileCount, _activeSceneSource);
 
             if (_selectedProjectRecord != null && IsSameProjectRoot(_selectedProjectRecord.ProjectRoot, snapshot.ProjectRoot))
             {
@@ -455,6 +458,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ClearAnalysisCore()
         {
+            _activeSceneSource = null;
             CurrentAnalysisReport = null;
             AnalysisStatus = ProjectAnalysisStatus.Pending;
             Il2CppMetadataVersion = null;
@@ -657,7 +661,24 @@ namespace AssetStudio.Avalonia.ViewModels
             return FormatLoadedWindowTitle(productName, firstFile.unityVersion, firstFile.m_TargetPlatform.ToString());
         }
 
-        public static string FormatRuntimeBannerText(ProjectAnalysisReport? report)
+        internal RenderPipelineKind? GetAssetPipelineHint(string? source, Func<RenderPipelineKind?> projectHint)
+        {
+            if (_currentAnalysisReport is not { PlayerPipelines.Count: > 1 } report) return projectHint();
+            return report.FindPlayerPipeline(source) is { } player
+                ? MaterialShaderPreviewCoordinator.MapPipelineFamily(player.Descriptor.Family) : null;
+        }
+
+        internal void SetActiveSceneSource(string? path)
+        {
+            if (_activeSceneSource == path) return;
+            _activeSceneSource = path;
+            if (_currentAnalysisReport is { PlayerPipelines.Count: > 1 })
+                RuntimeBannerText = FormatEffectiveRuntimeBannerText(_currentAnalysisReport, _readableAssetFileCount, _encryptedFileCount, path);
+        }
+
+        public static string FormatRuntimeBannerText(ProjectAnalysisReport? report) => FormatRuntimeBannerText(report, null);
+
+        private static string FormatRuntimeBannerText(ProjectAnalysisReport? report, string? sourcePath)
         {
             if (report == null)
             {
@@ -679,18 +700,20 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 case ProjectAnalysisStatus.Ready:
                 {
-                    var parts = new List<string> { "Analysis: Ready", report.BuildRuntimeBadge() };
-                    if (report.Il2CppScriptCount > 0)
+                    var parts = new List<string> { "Analysis: Ready", report.BuildRuntimeBadge(sourcePath) };
+                    var player = report.PlayerPipelines.Count > 1 ? report.FindPlayerPipeline(sourcePath) : null;
+                    if (player == null && report.Il2CppScriptCount > 0)
                     {
                         parts.Add(string.Create(CultureInfo.InvariantCulture, $"{report.Il2CppScriptCount:N0} scripts"));
                     }
 
-                    if (report.AddressablesBundleCount > 0)
+                    int bundles = player?.AddressablesBundleCount ?? report.AddressablesBundleCount;
+                    if (bundles > 0)
                     {
-                        parts.Add(string.Create(CultureInfo.InvariantCulture, $"{report.AddressablesBundleCount:N0} bundles"));
+                        parts.Add(string.Create(CultureInfo.InvariantCulture, $"{bundles:N0} bundles"));
                     }
 
-                    if (report.DecryptionHintCount > 0)
+                    if (player == null && report.DecryptionHintCount > 0)
                     {
                         parts.Add(string.Create(CultureInfo.InvariantCulture, $"{report.DecryptionHintCount:N0} decryption hint{(report.DecryptionHintCount == 1 ? string.Empty : "s")}"));
                     }
@@ -706,9 +729,12 @@ namespace AssetStudio.Avalonia.ViewModels
         public static string FormatEffectiveRuntimeBannerText(
             ProjectAnalysisReport? report,
             int readableAssetFiles,
-            int encryptedFiles)
+            int encryptedFiles) => FormatEffectiveRuntimeBannerText(report, readableAssetFiles, encryptedFiles, null);
+
+        private static string FormatEffectiveRuntimeBannerText(
+            ProjectAnalysisReport? report, int readableAssetFiles, int encryptedFiles, string? sourcePath)
         {
-            var baseText = FormatRuntimeBannerText(report);
+            var baseText = FormatRuntimeBannerText(report, sourcePath);
             if (encryptedFiles <= 0)
             {
                 return baseText;

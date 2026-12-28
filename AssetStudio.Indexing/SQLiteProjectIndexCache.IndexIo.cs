@@ -1277,6 +1277,9 @@ namespace AssetStudio.Indexing
                         prevSig = sigCmd.ExecuteScalar()?.ToString() ?? string.Empty;
                     }
 
+                    if (prevSig.Contains(PlayerScopedSignature, StringComparison.Ordinal) != ContainsMultiplePlayers(newScanResult, _caseSensitivePaths))
+                        return new IncrementalProjectDeltaPlan { CanApplyIncremental = false };
+
                     var storedSources = LoadStoredSourceFiles(conn, null, projectId.Value);
                     if (storedSources.Count == 0 || !HasV16SourceFileMetadata(storedSources))
                     {
@@ -2267,6 +2270,20 @@ namespace AssetStudio.Indexing
             if (previousProjectId != null)
             {
                 signatureChanged = true;
+
+                using (var previous = conn.CreateCommand())
+                {
+                    previous.Transaction = transaction;
+                    previous.CommandText = "SELECT SignatureHash FROM Projects WHERE Id = @id";
+                    previous.Parameters.AddWithValue("@id", previousProjectId.Value);
+                    var oldSignature = previous.ExecuteScalar()?.ToString() ?? string.Empty;
+                    if (oldSignature.Contains(PlayerScopedSignature, StringComparison.Ordinal)
+                        != signature.Contains(PlayerScopedSignature, StringComparison.Ordinal))
+                    {
+                        ClearIndexTablesForProject(conn, transaction, previousProjectId.Value, preserveSemanticRelations: false);
+                        ClearIndexingCheckpointRows(conn, transaction, previousProjectId.Value);
+                    }
+                }
 
                 // Clean up any duplicate legacy rows for the same FolderPathKey while preserving previousProjectId.
                 using (var dedupCmd = conn.CreateCommand())

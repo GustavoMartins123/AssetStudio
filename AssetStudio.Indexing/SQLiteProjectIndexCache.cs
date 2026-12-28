@@ -16,7 +16,7 @@ using Microsoft.Data.Sqlite;
 
 namespace AssetStudio.Indexing
 {
-    public partial class SQLiteProjectIndexCache : IDisposable, ISceneDependencyIndex
+    public partial class SQLiteProjectIndexCache : IDisposable, IScopedSceneDependencyIndex
     {
         internal static string GetDecompressedBundleScopeKey(string folderPath, bool caseSensitive)
         {
@@ -230,6 +230,48 @@ namespace AssetStudio.Indexing
             new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
         private static readonly object s_dbLifecycleLock = new();
         private readonly string _cacheDir;
+        private const string PlayerScopedSignature = "_players1";
+
+        private static bool ContainsMultiplePlayers(ProjectScanResult scan, bool caseSensitive)
+        {
+            var comparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            string? firstPlayer = null;
+            foreach (var entry in scan.Files)
+            {
+                var path = entry.Path;
+                if (string.IsNullOrEmpty(path))
+                    continue;
+
+                var owner = UnityPlayerScope.GetDataDirectory(path);
+                if (owner == null)
+                {
+                    var leaf = Path.GetFileName(path.AsSpan());
+                    if (!leaf.Equals("globalgamemanagers", StringComparison.OrdinalIgnoreCase)
+                        && !leaf.Equals("data.unity3d", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var dir = Path.GetDirectoryName(path.AsSpan());
+                    if (dir.IsEmpty)
+                        continue;
+                    var dirStr = dir.ToString();
+                    if (dirStr.Contains("..", StringComparison.Ordinal) || dirStr.Contains("/./", StringComparison.Ordinal) || dirStr.Contains("\\.\\", StringComparison.Ordinal))
+                    {
+                        try { dirStr = Path.GetFullPath(dirStr); }
+                        catch { }
+                    }
+                    owner = dirStr.Replace('\\', '/').TrimEnd('/');
+                    if (owner.Length == 0)
+                        continue;
+                }
+
+                if (firstPlayer == null)
+                    firstPlayer = owner;
+                else if (!string.Equals(firstPlayer, owner, comparison))
+                    return true;
+            }
+            return false;
+        }
+
         private readonly bool _caseSensitivePaths;
         private readonly StringComparer _pathComparer;
         private readonly StringComparison _pathComparison;
@@ -1259,6 +1301,8 @@ namespace AssetStudio.Indexing
 
                 FlushUtf8();
                 var hex = Convert.ToHexStringLower(hasher.GetHashAndReset());
+                if (ContainsMultiplePlayers(scanResult, caseSensitive))
+                    hex += PlayerScopedSignature;
                 if (scanResult.EncryptedFileCount > 0)
                 {
                     return $"v2:{hex}_e{scanResult.EncryptedFileCount}";

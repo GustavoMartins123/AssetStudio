@@ -146,7 +146,10 @@ internal sealed class Scene3DInteractionCoordinator
         if ((session == null || session.IsDisposed) && _host.AssetsManager.LazyLoading)
         {
             using var ephemeralSession = new Scene3DShaderAssetSession(
-                _host.AssetsManager, _host.ResolveDiskPath, maxOpenBundles: 4, maxOpenBundleBytes: 64L * 1024 * 1024);
+                _host.AssetsManager, _host.ResolveDiskPath, maxOpenBundles: 4, maxOpenBundleBytes: 64L * 1024 * 1024)
+            {
+                ReferrerOriginalPath = _host.Scene3DPreview.ActiveSourcePath
+            };
             return ephemeralSession.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, CancellationToken.None);
         }
 
@@ -172,7 +175,10 @@ internal sealed class Scene3DInteractionCoordinator
         if ((session == null || session.IsDisposed) && _host.AssetsManager.LazyLoading)
         {
             using var ephemeralSession = new Scene3DShaderAssetSession(
-                _host.AssetsManager, _host.ResolveDiskPath, maxOpenBundles: 4, maxOpenBundleBytes: 64L * 1024 * 1024);
+                _host.AssetsManager, _host.ResolveDiskPath, maxOpenBundles: 4, maxOpenBundleBytes: 64L * 1024 * 1024)
+            {
+                ReferrerOriginalPath = _host.Scene3DPreview.ActiveSourcePath
+            };
             return ephemeralSession.TryReadMeshEphemeral(unique, CancellationToken.None);
         }
 
@@ -735,9 +741,44 @@ internal sealed class Scene3DInteractionCoordinator
         ClassIDType expectedType,
         string fallbackName)
     {
-        if (string.IsNullOrWhiteSpace(sfName) || pathId == 0
-            || !_host.AssetsManager.TryFindSerializedFile(sfName, null, out var loadedSf)
-            || loadedSf == null)
+        if (string.IsNullOrWhiteSpace(sfName) || pathId == 0)
+        {
+            return null;
+        }
+
+        SerializedFile? loadedSf = null;
+        string? activePath = _host.Scene3DPreview.ActiveSourcePath;
+        if (!string.IsNullOrEmpty(activePath))
+        {
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            lock (_host.AssetsManager.loadLock)
+            {
+                var files = _host.AssetsManager.assetsFileList;
+                for (int i = 0; i < files.Count; i++)
+                {
+                    var file = files[i];
+                    if (file == null
+                        || !string.Equals(file.fileName, sfName, StringComparison.OrdinalIgnoreCase)
+                        || !UnityPlayerScope.IsSamePlayer(activePath, file.originalPath))
+                    {
+                        continue;
+                    }
+
+                    if (loadedSf != null && !string.Equals(loadedSf.originalPath, file.originalPath, pathComparison))
+                    {
+                        loadedSf = null;
+                        break;
+                    }
+                    loadedSf = file;
+                }
+            }
+        }
+        else if (!_host.AssetsManager.TryFindSerializedFile(sfName, null, out loadedSf))
+        {
+            return null;
+        }
+
+        if (loadedSf == null)
         {
             return null;
         }
@@ -787,6 +828,8 @@ internal sealed class Scene3DInteractionCoordinator
         {
             var candidate = eager[i];
             if (candidate.PathID != pathId) continue;
+            if (_host.Scene3DPreview.ActiveSourcePath is { } source
+                && !UnityPlayerScope.IsSamePlayer(source, candidate.SourceFile?.originalPath ?? candidate.Handle?.OriginalPath)) continue;
             if (expectedType != ClassIDType.UnknownType && candidate.Type != expectedType) continue;
 
             string candidateSf = candidate.SourceFile?.fileName ?? candidate.Handle?.SerializedFileName ?? string.Empty;
@@ -841,7 +884,7 @@ internal sealed class Scene3DInteractionCoordinator
     {
         if (string.IsNullOrWhiteSpace(serializedFileName) || pathId == 0) return null;
 
-        if (_host.AssetsManager.TryFindIndexedAssetByFileNameAndPathId(
+        if (_host.AssetsManager.TryFindIndexedAssetForReference(_host.Scene3DPreview.ActiveSourcePath, null,
             serializedFileName, pathId, out _, out _, out var indexedUniqueId, out _)
             && !string.IsNullOrWhiteSpace(indexedUniqueId))
         {
@@ -907,11 +950,15 @@ internal sealed class Scene3DInteractionCoordinator
         string? primaryFileName,
         string? secondaryFileName)
     {
+        string? activeSourcePath = _host.Scene3DPreview.ActiveSourcePath;
         var eager = _host.EagerExportableAssets;
         for (int i = 0; i < eager.Count; i++)
         {
             var candidate = eager[i];
-            if (candidate.Type == expectedType && string.Equals(candidate.Name, assetName, StringComparison.OrdinalIgnoreCase))
+            if (candidate.Type == expectedType
+                && string.Equals(candidate.Name, assetName, StringComparison.OrdinalIgnoreCase)
+                && (activeSourcePath == null
+                    || UnityPlayerScope.IsSamePlayer(activeSourcePath, candidate.SourceFile?.originalPath ?? candidate.Handle?.OriginalPath)))
             {
                 return candidate;
             }
@@ -921,7 +968,11 @@ internal sealed class Scene3DInteractionCoordinator
         for (int i = 0; i < loadedFiles.Count; i++)
         {
             var sf = loadedFiles[i];
-            var sfObjects = sf != null ? _host.GetSerializedFileObjectsSnapshot(sf) : null;
+            if (sf == null || (activeSourcePath != null && !UnityPlayerScope.IsSamePlayer(activeSourcePath, sf.originalPath)))
+            {
+                continue;
+            }
+            var sfObjects = _host.GetSerializedFileObjectsSnapshot(sf);
             if (sfObjects == null || sfObjects.Length == 0) continue;
 
             for (int j = 0; j < sfObjects.Length; j++)
@@ -946,7 +997,9 @@ internal sealed class Scene3DInteractionCoordinator
             if (string.IsNullOrWhiteSpace(fileCandidate)) continue;
             foreach (var handle in _host.AssetsManager.ProjectIndex.GetHandlesForFile(fileCandidate))
             {
-                if (handle.Type == expectedType && string.Equals(handle.Name, assetName, StringComparison.OrdinalIgnoreCase))
+                if (handle.Type == expectedType
+                    && string.Equals(handle.Name, assetName, StringComparison.OrdinalIgnoreCase)
+                    && (activeSourcePath == null || UnityPlayerScope.IsSamePlayer(activeSourcePath, handle.OriginalPath)))
                 {
                     return WrapHandleAsAssetItem(handle, assetName);
                 }
@@ -1012,7 +1065,7 @@ internal sealed class Scene3DInteractionCoordinator
 
         if (!string.IsNullOrWhiteSpace(resolvedSfName) && resolvedPathId != 0)
         {
-            if (_host.AssetsManager.TryFindIndexedAssetByFileNameAndPathId(
+            if (_host.AssetsManager.TryFindIndexedAssetForReference(_host.Scene3DPreview.ActiveSourcePath, null,
                 resolvedSfName, resolvedPathId, out _, out _, out var indexedUniqueId, out var origin)
                 && !string.IsNullOrWhiteSpace(indexedUniqueId))
             {

@@ -830,7 +830,8 @@ public partial class MainWindow : ISceneRenderingHost
     bool ISceneRenderingHost.ShouldRetainCpuOccluderMeshes() => GLPreviewControl?.ShouldRetainCpuOccluderMeshes() ?? false;
     bool ISceneRenderingHost.IsRequestedVulkanSize(VulkanZeroCopyFramePacket packet) => GLPreviewControl?.IsRequestedVulkanSize(packet) == true;
     bool ISceneRenderingHost.IsProjectScanComplete() => currentScanResult != null && !isBuildingAssetStructures && !isBuildingLazyConnections;
-    string? ISceneRenderingHost.ResolveDiskPath(string serializedFileName) => ResolveSceneDependencyDiskPath(serializedFileName);
+    string? ISceneRenderingHost.ActiveSceneSourcePath => ViewModel.Scene3DPreview.ActiveSourcePath;
+    string? ISceneRenderingHost.ResolveDiskPath(string serializedFileName) => SceneRenderingCoordinator.ResolveDiskPathForActiveScene(assetsManager, serializedFileName, ViewModel.Scene3DPreview.ActiveSourcePath, ResolveSceneDependencyDiskPath);
     void ISceneRenderingHost.PostToUi(Action action, Scene3DUiDispatchPriority priority) => Dispatcher.UIThread.Post(action, MapDispatchPriority(priority));
     void ISceneRenderingHost.StartFrameLoop() => StartScene3DShaderFrameLoop();
     void ISceneRenderingHost.EnsureFrameLoopRunning() => EnsureScene3DShaderFrameLoopRunning();

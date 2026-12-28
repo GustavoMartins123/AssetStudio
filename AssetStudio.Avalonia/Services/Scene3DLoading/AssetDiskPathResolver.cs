@@ -17,8 +17,10 @@ internal sealed class AssetDiskPathResolver
     private readonly AssetsManager _mainAssetsManager;
     private readonly Func<string, string?> _resolveDiskPathByFileName;
     private readonly Func<bool>? _isProjectScanComplete;
-    private readonly ConcurrentDictionary<string, DiskPathCacheEntry> _diskPathCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, string> _fullPathCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private readonly ConcurrentDictionary<string, DiskPathCacheEntry> _diskPathCache = new(PathComparer);
+    private readonly ConcurrentDictionary<string, string> _fullPathCache = new(PathComparer);
 
     public AssetDiskPathResolver(
         AssetsManager mainAssetsManager,
@@ -29,6 +31,8 @@ internal sealed class AssetDiskPathResolver
         _resolveDiskPathByFileName = resolveDiskPathByFileName;
         _isProjectScanComplete = isProjectScanComplete;
     }
+
+    public string? ReferrerOriginalPath { get; set; }
 
     public string GetFullPathCached(string diskPath) =>
         _fullPathCache.GetOrAdd(diskPath, static p => Path.GetFullPath(p));
@@ -113,7 +117,10 @@ internal sealed class AssetDiskPathResolver
         }
     }
 
-    public string? ResolveDiskPathForSerializedFileName(string? serializedFileName)
+    public string? ResolveDiskPathForSerializedFileName(string? serializedFileName) =>
+        ResolveDiskPathForSerializedFileName(serializedFileName, ReferrerOriginalPath);
+
+    public string? ResolveDiskPathForSerializedFileName(string? serializedFileName, string? referrerOriginalPath)
     {
         if (string.IsNullOrWhiteSpace(serializedFileName))
         {
@@ -121,9 +128,15 @@ internal sealed class AssetDiskPathResolver
         }
 
         string trimmed = serializedFileName.Trim();
+        string? playerDir = UnityPlayerScope.GetDataDirectory(referrerOriginalPath);
+        string? scopeKey = playerDir
+            ?? (!string.IsNullOrWhiteSpace(referrerOriginalPath)
+                ? string.Concat("loose:", referrerOriginalPath.Trim())
+                : null);
+        string cacheKey = scopeKey != null ? string.Concat(scopeKey, "\0", trimmed) : trimmed;
 
         // Lock-free fast path for positive cache hits: skips _mainAssetsManager.loadLock entirely.
-        if (_diskPathCache.TryGetValue(trimmed, out var fastEntry) && !string.IsNullOrEmpty(fastEntry.DiskPath))
+        if (_diskPathCache.TryGetValue(cacheKey, out var fastEntry) && !string.IsNullOrEmpty(fastEntry.DiskPath))
         {
             return fastEntry.DiskPath;
         }
@@ -131,25 +144,27 @@ internal sealed class AssetDiskPathResolver
         int currentIndexCount = _mainAssetsManager.ProjectIndex.Count;
         int currentLoadedFileCount = GetMainLoadedFileCount();
 
-        if (TryGetCachedDiskPath(trimmed, currentIndexCount, currentLoadedFileCount, out string? cached))
+        if (TryGetCachedDiskPath(cacheKey, currentIndexCount, currentLoadedFileCount, out string? cached))
         {
             return cached;
         }
 
         var candidates = BuildCandidateNames(trimmed, out string leaf);
-        if (!string.IsNullOrEmpty(leaf)
-            && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase)
-            && TryGetCachedDiskPath(leaf, currentIndexCount, currentLoadedFileCount, out cached))
+        string? leafCacheKey = !string.IsNullOrEmpty(leaf) && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase)
+            ? (scopeKey != null ? string.Concat(scopeKey, "\0", leaf) : leaf)
+            : null;
+        if (leafCacheKey != null
+            && TryGetCachedDiskPath(leafCacheKey, currentIndexCount, currentLoadedFileCount, out cached))
         {
-            StoreDiskPathCacheEntry(trimmed, cached, currentIndexCount, currentLoadedFileCount);
+            StoreDiskPathCacheEntry(cacheKey, cached, currentIndexCount, currentLoadedFileCount);
             return cached;
         }
 
-        string? resolved = ResolveDiskPathUncached(candidates, leaf);
-        StoreDiskPathCacheEntry(trimmed, resolved, currentIndexCount, currentLoadedFileCount);
-        if (!string.IsNullOrEmpty(leaf) && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase))
+        string? resolved = ResolveDiskPathUncached(candidates, leaf, referrerOriginalPath);
+        StoreDiskPathCacheEntry(cacheKey, resolved, currentIndexCount, currentLoadedFileCount);
+        if (leafCacheKey != null)
         {
-            StoreDiskPathCacheEntry(leaf, resolved, currentIndexCount, currentLoadedFileCount);
+            StoreDiskPathCacheEntry(leafCacheKey, resolved, currentIndexCount, currentLoadedFileCount);
         }
 
         return resolved;
@@ -165,6 +180,55 @@ internal sealed class AssetDiskPathResolver
         var seen = new HashSet<string>(StringComparer.Ordinal);
         AddCandidateNamesOrdered(candidates, seen, external.fileName);
         AddCandidateNamesOrdered(candidates, seen, external.pathName);
+
+        if (UnityPlayerScope.GetDataDirectory(referrerOriginalPath) is { } player)
+        {
+            string name = ExtractLeafFileName(external.fileName);
+            if (string.IsNullOrEmpty(name))
+            {
+                name = ExtractLeafFileName(external.pathName);
+            }
+
+            if (IsBuiltInUnityVirtualResourceName(name))
+            {
+                var resource = Path.Join(player.Replace('/', Path.DirectorySeparatorChar), "Resources", name);
+                return File.Exists(resource) ? resource : null;
+            }
+
+            if (!string.IsNullOrEmpty(name)
+                && _mainAssetsManager.ProjectIndex.Arena.TryGetSourcePath(name, referrerOriginalPath, external.pathName, out var scoped))
+            {
+                return File.Exists(scoped) ? scoped : null;
+            }
+
+            if (string.IsNullOrEmpty(referrerDir))
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrEmpty(external.pathName)
+                && external.pathName.AsSpan().IndexOfAny('/', '\\') >= 0
+                && !external.pathName.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
+                && !external.pathName.StartsWith("Library/", StringComparison.OrdinalIgnoreCase)
+                && !external.pathName.StartsWith("Library\\", StringComparison.OrdinalIgnoreCase)
+                && !external.pathName.StartsWith("Resources/", StringComparison.OrdinalIgnoreCase)
+                && !external.pathName.StartsWith("Resources\\", StringComparison.OrdinalIgnoreCase))
+            {
+                string normalizedExternalPath = external.pathName.Replace('\\', Path.DirectorySeparatorChar);
+                string explicitTarget = Path.IsPathRooted(normalizedExternalPath)
+                    ? normalizedExternalPath
+                    : Path.GetFullPath(normalizedExternalPath, referrerDir);
+                if (UnityPlayerScope.MatchesReference(referrerOriginalPath, external.pathName, explicitTarget)
+                    && File.Exists(explicitTarget))
+                {
+                    return explicitTarget;
+                }
+            }
+
+            if (string.IsNullOrEmpty(name) || name is "." or "..") return null;
+            var local = Path.Join(referrerDir, name);
+            return UnityPlayerScope.MatchesReference(referrerOriginalPath, external.pathName, local) && File.Exists(local) ? local : null;
+        }
 
         if (!string.IsNullOrWhiteSpace(referrerDir))
         {
@@ -186,7 +250,7 @@ internal sealed class AssetDiskPathResolver
 
         for (int i = 0; i < candidates.Count; i++)
         {
-            string? resolved = ResolveDiskPathForSerializedFileName(candidates[i]);
+            string? resolved = ResolveDiskPathForSerializedFileName(candidates[i], referrerOriginalPath);
             if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
             {
                 return resolved;
@@ -199,7 +263,7 @@ internal sealed class AssetDiskPathResolver
     public bool TryGetAssetSource(Scene3DAssetRef asset, ClassIDType expectedType, out string fileName, out string? originalPath)
     {
         bool found = TryResolveIndexedOriginForAsset(asset.SourceFileName, asset.PathId, expectedType,
-            out var indexedName, out originalPath, asset.AssetUniqueId);
+            out var indexedName, out originalPath, asset.AssetUniqueId, ReferrerOriginalPath);
         fileName = indexedName ?? asset.SourceFileName;
         return found || !AssetHandleKey.TryParseUniqueId(asset.AssetUniqueId, out _, out _, out _);
     }
@@ -210,7 +274,24 @@ internal sealed class AssetDiskPathResolver
         ClassIDType expectedType,
         out string? originSerializedFileName,
         out string? originDiskPath,
-        string? assetId = null)
+        string? assetId = null) =>
+        TryResolveIndexedOriginForAsset(
+            serializedFileName,
+            pathId,
+            expectedType,
+            out originSerializedFileName,
+            out originDiskPath,
+            assetId,
+            referrerOriginalPath: null);
+
+    public bool TryResolveIndexedOriginForAsset(
+        string serializedFileName,
+        long pathId,
+        ClassIDType expectedType,
+        out string? originSerializedFileName,
+        out string? originDiskPath,
+        string? assetId,
+        string? referrerOriginalPath)
     {
         originSerializedFileName = null;
         originDiskPath = null;
@@ -266,7 +347,7 @@ internal sealed class AssetDiskPathResolver
                 }
             }
 
-            var diskPath = ResolveDiskPathForSerializedFileName(serializedFileName);
+            var diskPath = ResolveDiskPathForSerializedFileName(serializedFileName, referrerOriginalPath);
             if (diskPath == null || AssetHandle.BuildUniqueID(serializedFileName, diskPath, pathId) != assetId)
             {
                 return false;
@@ -280,7 +361,20 @@ internal sealed class AssetDiskPathResolver
         var candidates = BuildCandidateNames(serializedFileName.Trim(), out _);
         for (int i = 0; i < candidates.Count; i++)
         {
-            if (_mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(
+            string? effectiveSource = referrerOriginalPath;
+            string? externalPath = null;
+            if (candidates[i].AsSpan().IndexOfAny('/', '\\') >= 0)
+            {
+                externalPath = candidates[i];
+                if (effectiveSource == null && Path.IsPathFullyQualified(candidates[i]))
+                {
+                    effectiveSource = candidates[i];
+                }
+            }
+
+            if (_mainAssetsManager.TryFindIndexedAssetForReference(
+                effectiveSource,
+                externalPath,
                 candidates[i],
                 pathId,
                 out _,
@@ -362,14 +456,26 @@ internal sealed class AssetDiskPathResolver
         _diskPathCache[key] = new DiskPathCacheEntry(null, currentIndexCount, currentLoadedFileCount);
     }
 
-    private string? ResolveDiskPathUncached(List<string> candidates, string leaf)
+    private string? ResolveDiskPathUncached(List<string> candidates, string leaf, string? referrerOriginalPath)
     {
         for (int i = 0; i < candidates.Count; i++)
         {
             string candidate = candidates[i];
-            if (TryFindMainLoadedFileDiskPath(candidate, out string? mainDiskPath))
+            if (TryFindMainLoadedFileDiskPath(candidate, referrerOriginalPath, out string? mainDiskPath))
             {
                 return mainDiskPath;
+            }
+        }
+
+        if (referrerOriginalPath != null)
+        {
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                string candidate = candidates[i];
+                if (TryFindProjectIndexDiskPath(candidate, referrerOriginalPath, out string? scopedIndexPath))
+                {
+                    return scopedIndexPath;
+                }
             }
         }
 
@@ -377,24 +483,29 @@ internal sealed class AssetDiskPathResolver
         {
             string candidate = candidates[i];
             string? resolved = _resolveDiskPathByFileName(candidate);
-            if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+            if (!string.IsNullOrWhiteSpace(resolved)
+                && File.Exists(resolved)
+                && (referrerOriginalPath == null || UnityPlayerScope.IsSamePlayer(referrerOriginalPath, resolved)))
             {
                 return resolved;
             }
         }
 
-        for (int i = 0; i < candidates.Count; i++)
+        if (referrerOriginalPath == null)
         {
-            string candidate = candidates[i];
-            if (TryFindProjectIndexDiskPath(candidate, out string? indexDiskPath))
+            for (int i = 0; i < candidates.Count; i++)
             {
-                return indexDiskPath;
+                string candidate = candidates[i];
+                if (TryFindProjectIndexDiskPath(candidate, referrerOriginalPath: null, out string? indexDiskPath))
+                {
+                    return indexDiskPath;
+                }
             }
         }
 
         if (IsBuiltInUnityVirtualResourceName(leaf))
         {
-            string? builtInPath = TryResolveBuiltInVirtualResourceDiskPath(leaf);
+            string? builtInPath = TryResolveBuiltInVirtualResourceDiskPath(leaf, referrerOriginalPath);
             if (!string.IsNullOrWhiteSpace(builtInPath))
             {
                 return builtInPath;
@@ -404,8 +515,14 @@ internal sealed class AssetDiskPathResolver
         return null;
     }
 
-    private string? TryResolveBuiltInVirtualResourceDiskPath(string leaf)
+    private string? TryResolveBuiltInVirtualResourceDiskPath(string leaf, string? referrerOriginalPath)
     {
+        if (UnityPlayerScope.GetDataDirectory(referrerOriginalPath) is { } playerDir)
+        {
+            string playerCandidate = Path.Combine(playerDir.Replace('/', Path.DirectorySeparatorChar), "Resources", leaf);
+            return File.Exists(playerCandidate) ? playerCandidate : null;
+        }
+
         string? root = _mainAssetsManager.ProjectRoot;
         if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
         {
@@ -436,11 +553,46 @@ internal sealed class AssetDiskPathResolver
         return null;
     }
 
-    private bool TryFindMainLoadedFileDiskPath(string serializedFileName, out string? diskPath)
+    private bool TryFindMainLoadedFileDiskPath(string serializedFileName, string? referrerOriginalPath, out string? diskPath)
     {
         diskPath = null;
         if (string.IsNullOrWhiteSpace(serializedFileName))
         {
+            return false;
+        }
+
+        if (referrerOriginalPath != null)
+        {
+            string leaf = ExtractLeafFileName(serializedFileName);
+            string? match = null;
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            lock (_mainAssetsManager.loadLock)
+            {
+                var files = _mainAssetsManager.assetsFileList;
+                for (int i = 0; i < files.Count; i++)
+                {
+                    var file = files[i];
+                    if (file == null
+                        || !string.Equals(file.fileName, leaf, StringComparison.OrdinalIgnoreCase)
+                        || string.IsNullOrWhiteSpace(file.originalPath)
+                        || !UnityPlayerScope.IsSamePlayer(referrerOriginalPath, file.originalPath))
+                    {
+                        continue;
+                    }
+
+                    if (match != null && !string.Equals(match, file.originalPath, pathComparison))
+                    {
+                        return false;
+                    }
+                    match = file.originalPath;
+                }
+            }
+
+            if (match != null && File.Exists(match))
+            {
+                diskPath = match;
+                return true;
+            }
             return false;
         }
 
@@ -456,7 +608,7 @@ internal sealed class AssetDiskPathResolver
         return false;
     }
 
-    private bool TryFindProjectIndexDiskPath(string serializedFileName, out string? diskPath)
+    private bool TryFindProjectIndexDiskPath(string serializedFileName, string? referrerOriginalPath, out string? diskPath)
     {
         diskPath = null;
         if (string.IsNullOrWhiteSpace(serializedFileName))
@@ -465,38 +617,77 @@ internal sealed class AssetDiskPathResolver
         }
 
         string? projectRoot = _mainAssetsManager.ProjectRoot;
+        string? effectiveSource = referrerOriginalPath;
+        string? externalPath = null;
+        if (serializedFileName.AsSpan().IndexOfAny('/', '\\') >= 0)
+        {
+            externalPath = serializedFileName;
+            if (effectiveSource == null && Path.IsPathFullyQualified(serializedFileName))
+            {
+                effectiveSource = serializedFileName;
+            }
+        }
+
+        if (_mainAssetsManager.ProjectIndex.Arena.TryGetSourcePath(serializedFileName, effectiveSource, externalPath, out var scopedPath)
+            && ResolveExistingOriginPath(scopedPath, projectRoot) is { } existingScoped)
+        {
+            diskPath = existingScoped;
+            return true;
+        }
+
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        string? uniqueMatch = null;
         foreach (var handle in _mainAssetsManager.ProjectIndex.GetHandlesForFile(serializedFileName))
         {
-            string? candidatePath = handle.SourceFile?.originalPath;
-            if (!string.IsNullOrWhiteSpace(candidatePath) && File.Exists(candidatePath))
-            {
-                diskPath = candidatePath;
-                return true;
-            }
-
-            string? origPath = handle.OriginalPath;
-            if (string.IsNullOrWhiteSpace(origPath))
+            string? resolved = ResolveExistingOriginPath(handle.SourceFile?.originalPath, projectRoot)
+                ?? ResolveExistingOriginPath(handle.OriginalPath, projectRoot);
+            if (resolved == null)
             {
                 continue;
             }
 
-            if (File.Exists(origPath))
+            if (effectiveSource != null && !UnityPlayerScope.MatchesReference(effectiveSource, externalPath, resolved))
             {
-                diskPath = origPath;
-                return true;
+                continue;
             }
 
-            if (!Path.IsPathRooted(origPath) && !string.IsNullOrWhiteSpace(projectRoot))
+            if (uniqueMatch != null && !string.Equals(uniqueMatch, resolved, pathComparison))
             {
-                string combined = Path.Combine(projectRoot, origPath);
-                if (File.Exists(combined))
-                {
-                    diskPath = combined;
-                    return true;
-                }
+                return false;
             }
+            uniqueMatch = resolved;
+        }
+
+        if (uniqueMatch != null)
+        {
+            diskPath = uniqueMatch;
+            return true;
         }
 
         return false;
+    }
+
+    private static string? ResolveExistingOriginPath(string? candidatePath, string? projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return null;
+        }
+
+        if (File.Exists(candidatePath))
+        {
+            return candidatePath;
+        }
+
+        if (!Path.IsPathRooted(candidatePath) && !string.IsNullOrWhiteSpace(projectRoot))
+        {
+            string combined = Path.Combine(projectRoot, candidatePath);
+            if (File.Exists(combined))
+            {
+                return combined;
+            }
+        }
+
+        return null;
     }
 }

@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text.Json.Serialization;
 
 namespace AssetStudio.Analysis;
 
@@ -29,6 +31,21 @@ public sealed class ProjectAnalysisOptions
     public TimeSpan ExternalToolTimeout { get; set; } = TimeSpan.FromMinutes(3);
 }
 
+public sealed record PlayerPipelineInfo
+{
+    public required string DataDirectory { get; init; }
+    public required RenderPipelineDescriptor Descriptor { get; init; }
+    public string RenderPipeline => PlayerRenderPipelineProbe.FormatLegacyLabel(Descriptor);
+    public string UnityVersion { get; init; } = string.Empty;
+    public UnityScriptingBackend ScriptingBackend { get; init; }
+    public int ManagedAssemblyCount { get; init; }
+    public bool HasBackupManagedAssemblies { get; init; }
+    public int? Il2CppMetadataVersion { get; init; }
+    public bool Il2CppMetadataObfuscated { get; init; }
+    public bool HasAddressables { get; init; }
+    public int AddressablesBundleCount { get; init; }
+}
+
 public sealed class ProjectAnalysisReport
 {
     public string ProjectRoot { get; set; } = string.Empty;
@@ -38,6 +55,8 @@ public sealed class ProjectAnalysisReport
     public DateTime? AnalyzedAtUtc { get; set; }
     public string UnityVersion { get; set; } = string.Empty;
     public string RenderPipeline { get; set; } = string.Empty;
+    [JsonRequired]
+    public List<PlayerPipelineInfo> PlayerPipelines { get; set; } = new();
     public UnityScriptingBackend ScriptingBackend { get; set; } = UnityScriptingBackend.Unknown;
     public bool HasGameAssembly { get; set; }
     public string GameAssemblyPath { get; set; } = string.Empty;
@@ -60,39 +79,90 @@ public sealed class ProjectAnalysisReport
     public string? ErrorMessage { get; set; }
     public List<string> Warnings { get; set; } = new();
 
-    public string BuildRuntimeBadge()
+    public PlayerPipelineInfo? FindPlayerPipeline(string? sourcePath)
+    {
+        if (PlayerPipelines.Count == 0 || string.IsNullOrWhiteSpace(sourcePath))
+            return null;
+
+        string path;
+        try
+        {
+            path = Path.IsPathFullyQualified(sourcePath)
+                ? Path.GetFullPath(sourcePath)
+                : Path.GetFullPath(sourcePath, ProjectRoot);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+
+        var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        PlayerPipelineInfo? match = null;
+        foreach (var player in PlayerPipelines)
+        {
+            string dir = player.DataDirectory;
+            if (dir.Length == 0 || dir.Length <= (match?.DataDirectory.Length ?? 0)
+                || !path.StartsWith(dir, comparison))
+                continue;
+            if (path.Length == dir.Length || Path.EndsInDirectorySeparator(dir)
+                || path[dir.Length] == Path.DirectorySeparatorChar || path[dir.Length] == Path.AltDirectorySeparatorChar)
+                match = player;
+        }
+
+        return match;
+    }
+
+    public string BuildRuntimeBadge() => BuildRuntimeBadge(null);
+
+    public string BuildRuntimeBadge(string? sourcePath)
     {
         var parts = new List<string>();
-        switch (ScriptingBackend)
+        var player = PlayerPipelines.Count > 1 ? FindPlayerPipeline(sourcePath) : null;
+        if (PlayerPipelines.Count > 1 && player == null)
+        {
+            parts.Add($"{PlayerPipelines.Count} projects");
+            var labels = PlayerPipelines.Select(static p => p.RenderPipeline).Distinct(StringComparer.Ordinal);
+            parts.Add($"Renderers: {string.Join(", ", labels)}");
+            if (HasAddressables) parts.Add("Addressables");
+            return string.Join(" \u2022 ", parts);
+        }
+
+        if (player != null)
+            parts.Add(Path.GetRelativePath(ProjectRoot, player.DataDirectory));
+        var unityVersion = player?.UnityVersion ?? UnityVersion;
+        var pipeline = player?.RenderPipeline ?? RenderPipeline;
+        int assemblyCount = player?.ManagedAssemblyCount ?? ManagedAssemblyCount;
+        int? metadataVersion = player == null ? Il2CppMetadataVersion : player.Il2CppMetadataVersion;
+        switch (player?.ScriptingBackend ?? ScriptingBackend)
         {
             case UnityScriptingBackend.Il2Cpp:
-                var il2CppLabel = Il2CppMetadataVersion.HasValue
-                    ? $"IL2CPP v{Il2CppMetadataVersion.Value}"
-                    : (Il2CppMetadataObfuscated ? "IL2CPP (obfuscated metadata)" : "IL2CPP");
-                if (HasBackupManagedAssemblies)
+                var il2CppLabel = metadataVersion.HasValue
+                    ? $"IL2CPP v{metadataVersion.Value}"
+                    : ((player?.Il2CppMetadataObfuscated ?? Il2CppMetadataObfuscated) ? "IL2CPP (obfuscated metadata)" : "IL2CPP");
+                if (player?.HasBackupManagedAssemblies ?? HasBackupManagedAssemblies)
                 {
-                    il2CppLabel = ManagedAssemblyCount > 0
-                        ? $"{il2CppLabel} + Backup Managed DLLs ({ManagedAssemblyCount})"
+                    il2CppLabel = assemblyCount > 0
+                        ? $"{il2CppLabel} + Backup Managed DLLs ({assemblyCount})"
                         : $"{il2CppLabel} + Backup Managed DLLs";
                 }
                 parts.Add(il2CppLabel);
                 break;
             case UnityScriptingBackend.Mono:
-                parts.Add(ManagedAssemblyCount > 0
-                    ? $"Mono ({ManagedAssemblyCount} DLLs)"
+                parts.Add(assemblyCount > 0
+                    ? $"Mono ({assemblyCount} DLLs)"
                     : "Mono");
                 break;
         }
 
-        if (!string.IsNullOrWhiteSpace(UnityVersion))
+        if (!string.IsNullOrWhiteSpace(unityVersion))
         {
-            parts.Add($"Unity {UnityVersion}");
+            parts.Add($"Unity {unityVersion}");
         }
 
-        if (!string.IsNullOrWhiteSpace(RenderPipeline))
-            parts.Add($"Renderer: {RenderPipeline}");
+        if (!string.IsNullOrWhiteSpace(pipeline))
+            parts.Add($"Renderer: {pipeline}");
 
-        if (HasAddressables)
+        if (player?.HasAddressables ?? HasAddressables)
         {
             parts.Add("Addressables");
         }
@@ -149,6 +219,7 @@ public sealed class ProjectAnalysisReport
             AnalyzedAtUtc = AnalyzedAtUtc,
             UnityVersion = UnityVersion,
             RenderPipeline = RenderPipeline,
+            PlayerPipelines = new List<PlayerPipelineInfo>(PlayerPipelines),
             ScriptingBackend = ScriptingBackend,
             HasGameAssembly = HasGameAssembly,
             GameAssemblyPath = GameAssemblyPath,
@@ -360,6 +431,7 @@ public sealed class ProjectRuntimeDetectionResult
     public string UnityVersion { get; set; } = string.Empty;
     public string RenderPipeline { get; set; } = string.Empty;
     public RenderPipelineDescriptor? RenderPipelineDescriptor { get; set; }
+    public List<PlayerPipelineInfo> PlayerPipelines { get; set; } = new();
     public UnityScriptingBackend ScriptingBackend { get; set; } = UnityScriptingBackend.Unknown;
     public bool HasGameAssembly { get; set; }
     public string GameAssemblyPath { get; set; } = string.Empty;

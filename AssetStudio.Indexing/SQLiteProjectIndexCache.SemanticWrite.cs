@@ -1328,16 +1328,14 @@ namespace AssetStudio.Indexing
                 pSlotName.Value = edge.SlotName;
                 pSlotIndex.Value = BoxSmallInt(edge.SlotIndex);
                 pTargetAssetId.Value = edge.TargetAssetId;
-                pSourceFileId.Value = assetSourceFileIds.TryGetValue(edge.SourceAssetId, out var sourceFileId)
-                    ? sourceFileId
-                    : edge.SourceFileId;
+                // Unity's m_FileID is an offset in the owner's externals, never a SourceFiles primary key.
+                assetSourceFileIds.TryGetValue(edge.SourceAssetId, out var sourceFileId);
+                assetSourceFileIds.TryGetValue(edge.TargetAssetId, out var targetFileId);
+                pSourceFileId.Value = sourceFileId;
                 pSourcePathId.Value = edge.SourcePathId;
-                pTargetFileId.Value = !string.IsNullOrEmpty(edge.TargetAssetId)
-                    && assetSourceFileIds.TryGetValue(edge.TargetAssetId, out var targetFileId)
-                        ? targetFileId
-                        : edge.TargetFileId;
+                pTargetFileId.Value = targetFileId;
                 pTargetPathId.Value = edge.TargetPathId;
-                pIsResolved.Value = BoxBoolInt(edge.IsResolved);
+                pIsResolved.Value = BoxBoolInt(edge.IsResolved && targetFileId > 0);
                 cmd.ExecuteNonQuery();
                 advanceProgress?.Invoke($"Saving asset edges: {i + 1:N0}/{edges.Count:N0}");
             }
@@ -2500,11 +2498,11 @@ namespace AssetStudio.Indexing
                         s.SlotName,
                         s.SlotIndex,
                         s.TargetAssetUniqueID,
-                        COALESCE(srcAsset.SourceFileId, s.SourceFileId),
+                        COALESCE(srcAsset.SourceFileId, 0),
                         s.SourcePathID,
-                        COALESCE(tgtAsset.SourceFileId, s.TargetFileId),
+                        COALESCE(tgtAsset.SourceFileId, 0),
                         s.TargetPathID,
-                        s.IsResolved
+                        CASE WHEN tgtAsset.SourceFileId IS NULL THEN 0 ELSE s.IsResolved END
                     FROM Stage_AssetEdges s
                     LEFT JOIN Assets srcAsset
                       ON srcAsset.ProjectId = @projectId
@@ -2931,13 +2929,123 @@ namespace AssetStudio.Indexing
             }
         }
 
+        private static (Dictionary<long, string> PlayerByFileId, bool HasMultiplePlayers) LoadSourceFilePlayerKeys(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId)
+        {
+            var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            var rows = new List<(long Id, string FileName, string OriginalPath)>();
+            var rootPlayerDirs = new List<string>();
+            var seenRoots = new HashSet<string>(comparison == StringComparison.Ordinal ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = transaction;
+                cmd.CommandText = @"
+                    SELECT Id, COALESCE(SerializedFileName, ''), COALESCE(OriginalPath, '')
+                    FROM SourceFiles
+                    WHERE ProjectId = @projectId;";
+                cmd.Parameters.AddWithValue("@projectId", projectId);
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var id = reader.GetInt64(0);
+                    var fileName = reader.GetString(1);
+                    var origPath = reader.GetString(2);
+                    rows.Add((id, fileName, origPath));
+
+                    var leaf = Path.GetFileName(fileName.Length > 0 ? fileName : origPath);
+                    if ((string.Equals(leaf, "globalgamemanagers", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(leaf, "data.unity3d", StringComparison.OrdinalIgnoreCase))
+                        && UnityPlayerScope.GetDataDirectory(origPath) == null)
+                    {
+                        var dir = Path.GetDirectoryName(origPath)?.Replace('\\', '/').TrimEnd('/');
+                        if (!string.IsNullOrEmpty(dir) && seenRoots.Add(dir))
+                            rootPlayerDirs.Add(dir);
+                    }
+                }
+            }
+
+            var playerByFileId = new Dictionary<long, string>(rows.Count);
+            string? firstPlayer = null;
+            bool hasMultiplePlayers = false;
+            bool normalizeLower = comparison == StringComparison.OrdinalIgnoreCase;
+
+            for (var i = 0; i < rows.Count; i++)
+            {
+                var row = rows[i];
+                var player = UnityPlayerScope.GetDataDirectory(row.OriginalPath);
+                if (player == null && rootPlayerDirs.Count > 0 && !string.IsNullOrEmpty(row.OriginalPath))
+                {
+                    var normOrig = row.OriginalPath.Replace('\\', '/');
+                    string? best = null;
+                    for (var r = 0; r < rootPlayerDirs.Count; r++)
+                    {
+                        var rootDir = rootPlayerDirs[r];
+                        if (best != null && rootDir.Length <= best.Length)
+                            continue;
+                        if (normOrig.StartsWith(rootDir, comparison)
+                            && (normOrig.Length == rootDir.Length || normOrig[rootDir.Length] == '/'))
+                        {
+                            best = rootDir;
+                        }
+                    }
+                    player = best;
+                }
+
+                var key = player ?? string.Empty;
+                if (normalizeLower && key.Length > 0)
+                    key = key.ToLowerInvariant();
+                playerByFileId[row.Id] = key;
+
+                if (firstPlayer == null)
+                    firstPlayer = key;
+                else if (!string.Equals(firstPlayer, key, StringComparison.Ordinal))
+                    hasMultiplePlayers = true;
+            }
+
+            return (playerByFileId, hasMultiplePlayers);
+        }
+
+        private static void PopulateTempFilePlayerTable(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            Dictionary<long, string> playerByFileId)
+        {
+            using var createCmd = conn.CreateCommand();
+            createCmd.Transaction = transaction;
+            createCmd.CommandText = @"
+                DROP TABLE IF EXISTS temp.tmp_sem_file_player;
+                CREATE TEMP TABLE tmp_sem_file_player (
+                    SourceFileId INTEGER PRIMARY KEY,
+                    PlayerKey TEXT NOT NULL
+                ) WITHOUT ROWID;";
+            createCmd.ExecuteNonQuery();
+
+            using var insertCmd = conn.CreateCommand();
+            insertCmd.Transaction = transaction;
+            insertCmd.CommandText = "INSERT INTO temp.tmp_sem_file_player (SourceFileId, PlayerKey) VALUES (@id, @player);";
+            var idParam = insertCmd.Parameters.Add("@id", SqliteType.Integer);
+            var playerParam = insertCmd.Parameters.Add("@player", SqliteType.Text);
+            insertCmd.Prepare();
+            foreach (var kv in playerByFileId)
+            {
+                idParam.Value = kv.Key;
+                playerParam.Value = kv.Value;
+                insertCmd.ExecuteNonQuery();
+            }
+        }
+
         private static void PromoteStagedAnimationRelationsToLive(
             SqliteConnection conn,
             SqliteTransaction transaction,
             long projectId,
             Action<string>? advanceProgress = null)
         {
-            // 1. Direct staged AnimationClipTargets
+            var (playerByFileId, hasMultiplePlayers) = LoadSourceFilePlayerKeys(conn, transaction, projectId);
+
+            // Direct staged AnimationClipTargets
             using (var directCmd = conn.CreateCommand())
             {
                 directCmd.Transaction = transaction;
@@ -2970,13 +3078,164 @@ namespace AssetStudio.Indexing
             }
             advanceProgress?.Invoke("Promoted direct animation clip targets");
 
-            // 2. Cross-bundle direct relations synthesized from AssetEdges + ModelGroups + ModelGroupMeshes.
+            // Cross-bundle direct relations synthesized from AssetEdges + ModelGroups + ModelGroupMeshes.
             // Pre-materialize small WITHOUT ROWID PRIMARY KEY temp lookups so SQLite never re-evaluates
             // correlated scalar subqueries twice per row across large shared-controller fan-outs (zero data loss).
+            if (hasMultiplePlayers)
+            {
+                PopulateTempFilePlayerTable(conn, transaction, playerByFileId);
+            }
+
             using (var tempPrepCmd = conn.CreateCommand())
             {
                 tempPrepCmd.Transaction = transaction;
-                tempPrepCmd.CommandText = @"
+                tempPrepCmd.CommandText = hasMultiplePlayers
+                    ? @"
+                    DROP TABLE IF EXISTS temp.tmp_sem_group_first_mesh;
+                    DROP TABLE IF EXISTS temp.tmp_sem_source_first_avatar;
+                    DROP TABLE IF EXISTS temp.tmp_sem_source_first_mesh;
+                    DROP TABLE IF EXISTS temp.tmp_sem_animator_first_group;
+
+                    CREATE TEMP TABLE tmp_sem_group_first_mesh (
+                        GroupId TEXT PRIMARY KEY,
+                        MeshId TEXT NOT NULL
+                    ) WITHOUT ROWID;
+
+                    INSERT INTO tmp_sem_group_first_mesh (GroupId, MeshId)
+                    SELECT GroupAssetUniqueID, MeshAssetUniqueID
+                    FROM (
+                        SELECT
+                            mgm.GroupAssetUniqueID,
+                            mgm.MeshAssetUniqueID,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY mgm.GroupAssetUniqueID
+                                ORDER BY mgm.SlotIndex ASC, mgm.MeshAssetUniqueID ASC
+                            ) AS rn
+                        FROM ModelGroupMeshes mgm
+                        JOIN ModelGroups mg
+                          ON mg.ProjectId = mgm.ProjectId
+                         AND mg.GroupAssetUniqueID = mgm.GroupAssetUniqueID
+                        LEFT JOIN Assets ownerAsset
+                          ON ownerAsset.ProjectId = mg.ProjectId
+                         AND ownerAsset.UniqueID = COALESCE(NULLIF(mg.AnimatorAssetUniqueID, ''), NULLIF(mg.AvatarAssetUniqueID, ''))
+                        LEFT JOIN temp.tmp_sem_file_player pOwner
+                          ON pOwner.SourceFileId = ownerAsset.SourceFileId
+                        LEFT JOIN Assets meshAsset
+                          ON meshAsset.ProjectId = mgm.ProjectId
+                         AND meshAsset.UniqueID = mgm.MeshAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pMesh
+                          ON pMesh.SourceFileId = meshAsset.SourceFileId
+                        WHERE mgm.ProjectId = @projectId
+                          AND mgm.GroupAssetUniqueID <> ''
+                          AND mgm.MeshAssetUniqueID <> ''
+                          AND (ownerAsset.SourceFileId IS NULL
+                               OR COALESCE(pOwner.PlayerKey, '') = COALESCE(pMesh.PlayerKey, ''))
+                    )
+                    WHERE rn = 1;
+
+                    CREATE TEMP TABLE tmp_sem_source_first_avatar (
+                        SourceId TEXT PRIMARY KEY,
+                        AvatarId TEXT NOT NULL
+                    ) WITHOUT ROWID;
+
+                    INSERT INTO tmp_sem_source_first_avatar (SourceId, AvatarId)
+                    SELECT SourceAssetUniqueID, TargetAssetUniqueID
+                    FROM (
+                        SELECT
+                            ae.SourceAssetUniqueID,
+                            ae.TargetAssetUniqueID,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY ae.SourceAssetUniqueID
+                                ORDER BY ae.SlotName ASC, ae.SlotIndex ASC
+                            ) AS rn
+                        FROM AssetEdges ae
+                        LEFT JOIN Assets srcAsset
+                          ON srcAsset.ProjectId = ae.ProjectId
+                         AND srcAsset.UniqueID = ae.SourceAssetUniqueID
+                        LEFT JOIN Assets tgtAsset
+                          ON tgtAsset.ProjectId = ae.ProjectId
+                         AND tgtAsset.UniqueID = ae.TargetAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pSrc
+                          ON pSrc.SourceFileId = COALESCE(NULLIF(ae.SourceFileId, 0), srcAsset.SourceFileId)
+                        LEFT JOIN temp.tmp_sem_file_player pTgt
+                          ON pTgt.SourceFileId = COALESCE(NULLIF(ae.TargetFileId, 0), tgtAsset.SourceFileId)
+                        WHERE ae.ProjectId = @projectId
+                          AND ae.EdgeKind = 'Avatar'
+                          AND ae.SourceAssetUniqueID <> ''
+                          AND ae.TargetAssetUniqueID <> ''
+                          AND COALESCE(pSrc.PlayerKey, '') = COALESCE(pTgt.PlayerKey, '')
+                    )
+                    WHERE rn = 1;
+
+                    CREATE TEMP TABLE tmp_sem_source_first_mesh (
+                        SourceId TEXT PRIMARY KEY,
+                        MeshId TEXT NOT NULL
+                    ) WITHOUT ROWID;
+
+                    INSERT INTO tmp_sem_source_first_mesh (SourceId, MeshId)
+                    SELECT SourceAssetUniqueID, TargetAssetUniqueID
+                    FROM (
+                        SELECT
+                            me.SourceAssetUniqueID,
+                            me.TargetAssetUniqueID,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY me.SourceAssetUniqueID
+                                ORDER BY me.SlotName ASC, me.SlotIndex ASC
+                            ) AS rn
+                        FROM AssetEdges me
+                        LEFT JOIN Assets srcAsset
+                          ON srcAsset.ProjectId = me.ProjectId
+                         AND srcAsset.UniqueID = me.SourceAssetUniqueID
+                        LEFT JOIN Assets tgtAsset
+                          ON tgtAsset.ProjectId = me.ProjectId
+                         AND tgtAsset.UniqueID = me.TargetAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pSrc
+                          ON pSrc.SourceFileId = COALESCE(NULLIF(me.SourceFileId, 0), srcAsset.SourceFileId)
+                        LEFT JOIN temp.tmp_sem_file_player pTgt
+                          ON pTgt.SourceFileId = COALESCE(NULLIF(me.TargetFileId, 0), tgtAsset.SourceFileId)
+                        WHERE me.ProjectId = @projectId
+                          AND me.EdgeKind = 'Mesh'
+                          AND me.SourceAssetUniqueID <> ''
+                          AND me.TargetAssetUniqueID <> ''
+                          AND COALESCE(pSrc.PlayerKey, '') = COALESCE(pTgt.PlayerKey, '')
+                    )
+                    WHERE rn = 1;
+
+                    CREATE TEMP TABLE tmp_sem_animator_first_group (
+                        AnimatorId TEXT PRIMARY KEY,
+                        GroupId TEXT NOT NULL,
+                        AvatarId TEXT NOT NULL
+                    ) WITHOUT ROWID;
+
+                    INSERT INTO tmp_sem_animator_first_group (AnimatorId, GroupId, AvatarId)
+                    SELECT AnimatorAssetUniqueID, GroupAssetUniqueID, AvatarAssetUniqueID
+                    FROM (
+                        SELECT
+                            mg.AnimatorAssetUniqueID,
+                            mg.GroupAssetUniqueID,
+                            mg.AvatarAssetUniqueID,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY mg.AnimatorAssetUniqueID
+                                ORDER BY mg.Confidence DESC, mg.GroupAssetUniqueID ASC
+                            ) AS rn
+                        FROM ModelGroups mg
+                        LEFT JOIN Assets animAsset
+                          ON animAsset.ProjectId = mg.ProjectId
+                         AND animAsset.UniqueID = mg.AnimatorAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pAnim
+                          ON pAnim.SourceFileId = animAsset.SourceFileId
+                        LEFT JOIN Assets avatarAsset
+                          ON avatarAsset.ProjectId = mg.ProjectId
+                         AND avatarAsset.UniqueID = mg.AvatarAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pAvatar
+                          ON pAvatar.SourceFileId = avatarAsset.SourceFileId
+                        WHERE mg.ProjectId = @projectId
+                          AND mg.AnimatorAssetUniqueID <> ''
+                          AND (mg.AvatarAssetUniqueID = ''
+                               OR COALESCE(pAnim.PlayerKey, '') = COALESCE(pAvatar.PlayerKey, ''))
+                    )
+                    WHERE rn = 1;"
+                    : @"
                     DROP TABLE IF EXISTS temp.tmp_sem_group_first_mesh;
                     DROP TABLE IF EXISTS temp.tmp_sem_source_first_avatar;
                     DROP TABLE IF EXISTS temp.tmp_sem_source_first_mesh;
@@ -3080,9 +3339,233 @@ namespace AssetStudio.Indexing
             {
                 using var edgeSynthCmd = conn.CreateCommand();
                 edgeSynthCmd.Transaction = transaction;
-                edgeSynthCmd.CommandText = @"
+                edgeSynthCmd.CommandText = hasMultiplePlayers
+                    ? @"
                     WITH DirectEdges AS (
-                        -- (a) Clip -> Avatar edge (AnimatorAvatar / CompatibleAvatar) joined with ModelGroups or Avatar->Mesh edges
+                        SELECT
+                            ca.SourceAssetUniqueID AS ClipId,
+                            COALESCE(mg.AnimatorAssetUniqueID, '') AS AnimatorId,
+                            ca.TargetAssetUniqueID AS AvatarId,
+                            COALESCE(gfm.MeshId, sfm.MeshId, '') AS MeshId,
+                            COALESCE(mg.GroupAssetUniqueID, '') AS GroupId,
+                            CASE WHEN ca.SlotName = 'CompatibleAvatar' THEN 'CompatibleAvatar' ELSE 'AnimatorAvatar' END AS RelationKind,
+                            (CASE WHEN ca.SlotName = 'CompatibleAvatar' THEN 8500 ELSE 9500 END)
+                                + COALESCE(mg.Confidence, 0)
+                                + (CASE WHEN COALESCE(mg.GroupAssetUniqueID, '') <> '' THEN 100 ELSE 0 END)
+                                - MIN(MAX(ca.SlotIndex, 0), 100) AS Score
+                        FROM AssetEdges ca
+                        LEFT JOIN Assets clipAsset
+                          ON clipAsset.ProjectId = ca.ProjectId
+                         AND clipAsset.UniqueID = ca.SourceAssetUniqueID
+                        LEFT JOIN Assets avatarAsset
+                          ON avatarAsset.ProjectId = ca.ProjectId
+                         AND avatarAsset.UniqueID = ca.TargetAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pClip
+                          ON pClip.SourceFileId = COALESCE(NULLIF(ca.SourceFileId, 0), clipAsset.SourceFileId)
+                        LEFT JOIN temp.tmp_sem_file_player pAvatar
+                          ON pAvatar.SourceFileId = COALESCE(NULLIF(ca.TargetFileId, 0), avatarAsset.SourceFileId)
+                        LEFT JOIN ModelGroups mg
+                          ON mg.ProjectId = ca.ProjectId
+                         AND mg.AvatarAssetUniqueID = ca.TargetAssetUniqueID
+                         AND (mg.AnimatorAssetUniqueID = ''
+                              OR COALESCE((SELECT fp.PlayerKey FROM Assets a JOIN temp.tmp_sem_file_player fp ON fp.SourceFileId = a.SourceFileId WHERE a.ProjectId = mg.ProjectId AND a.UniqueID = mg.AnimatorAssetUniqueID), '') = COALESCE(pAvatar.PlayerKey, ''))
+                        LEFT JOIN temp.tmp_sem_group_first_mesh gfm
+                          ON gfm.GroupId = mg.GroupAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_source_first_mesh sfm
+                          ON sfm.SourceId = ca.TargetAssetUniqueID
+                        WHERE ca.ProjectId = @projectId
+                          AND ca.EdgeKind = 'Avatar'
+                          AND ca.SlotName IN ('AnimatorAvatar', 'CompatibleAvatar')
+                          AND ca.SourceAssetUniqueID <> ''
+                          AND ca.TargetAssetUniqueID <> ''
+                          AND COALESCE(pClip.PlayerKey, '') = COALESCE(pAvatar.PlayerKey, '')
+
+                        UNION ALL
+
+                        SELECT
+                            clipEdge.TargetAssetUniqueID AS ClipId,
+                            mg.AnimatorAssetUniqueID AS AnimatorId,
+                            mg.AvatarAssetUniqueID AS AvatarId,
+                            COALESCE(gfm.MeshId, '') AS MeshId,
+                            mg.GroupAssetUniqueID AS GroupId,
+                            'AnimatorController' AS RelationKind,
+                            10000 + COALESCE(mg.Confidence, 0) + 150 - MIN(MAX(clipEdge.SlotIndex, 0), 100) AS Score
+                        FROM ModelGroups mg
+                        LEFT JOIN Assets ownerAsset
+                          ON ownerAsset.ProjectId = mg.ProjectId
+                         AND ownerAsset.UniqueID = COALESCE(NULLIF(mg.AnimatorAssetUniqueID, ''), NULLIF(mg.AvatarAssetUniqueID, ''))
+                        LEFT JOIN temp.tmp_sem_file_player pOwner
+                          ON pOwner.SourceFileId = ownerAsset.SourceFileId
+                        CROSS JOIN AssetEdges clipEdge
+                          ON clipEdge.ProjectId = @projectId
+                         AND clipEdge.EdgeKind = 'AnimationClip'
+                         AND clipEdge.SourceAssetUniqueID = mg.ControllerAssetUniqueID
+                         AND clipEdge.TargetAssetUniqueID <> ''
+                        LEFT JOIN Assets clipAsset
+                          ON clipAsset.ProjectId = clipEdge.ProjectId
+                         AND clipAsset.UniqueID = clipEdge.TargetAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pClip
+                          ON pClip.SourceFileId = COALESCE(NULLIF(clipEdge.TargetFileId, 0), clipAsset.SourceFileId)
+                        LEFT JOIN temp.tmp_sem_group_first_mesh gfm
+                          ON gfm.GroupId = mg.GroupAssetUniqueID
+                        WHERE mg.ProjectId = @projectId
+                          AND mg.ControllerAssetUniqueID <> ''
+                          AND (ownerAsset.SourceFileId IS NULL
+                               OR COALESCE(pOwner.PlayerKey, '') = COALESCE(pClip.PlayerKey, ''))
+
+                        UNION ALL
+
+                        SELECT
+                            clipEdge.TargetAssetUniqueID AS ClipId,
+                            mg.AnimatorAssetUniqueID AS AnimatorId,
+                            mg.AvatarAssetUniqueID AS AvatarId,
+                            COALESCE(gfm.MeshId, '') AS MeshId,
+                            mg.GroupAssetUniqueID AS GroupId,
+                            'AnimatorOverrideController' AS RelationKind,
+                            9800 + COALESCE(mg.Confidence, 0) + 150 - MIN(MAX(clipEdge.SlotIndex, 0), 100) AS Score
+                        FROM ModelGroups mg
+                        LEFT JOIN Assets ownerAsset
+                          ON ownerAsset.ProjectId = mg.ProjectId
+                         AND ownerAsset.UniqueID = COALESCE(NULLIF(mg.AnimatorAssetUniqueID, ''), NULLIF(mg.AvatarAssetUniqueID, ''))
+                        LEFT JOIN temp.tmp_sem_file_player pOwner
+                          ON pOwner.SourceFileId = ownerAsset.SourceFileId
+                        CROSS JOIN AssetEdges ctrlEdge
+                          ON ctrlEdge.ProjectId = @projectId
+                         AND ctrlEdge.EdgeKind = 'AnimatorController'
+                         AND ctrlEdge.SourceAssetUniqueID = mg.ControllerAssetUniqueID
+                         AND ctrlEdge.SlotName = 'm_Controller'
+                         AND ctrlEdge.TargetAssetUniqueID <> ''
+                        LEFT JOIN Assets ctrlTgtAsset
+                          ON ctrlTgtAsset.ProjectId = ctrlEdge.ProjectId
+                         AND ctrlTgtAsset.UniqueID = ctrlEdge.TargetAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pCtrlTgt
+                          ON pCtrlTgt.SourceFileId = COALESCE(NULLIF(ctrlEdge.TargetFileId, 0), ctrlTgtAsset.SourceFileId)
+                        CROSS JOIN AssetEdges clipEdge
+                          ON clipEdge.ProjectId = @projectId
+                         AND clipEdge.EdgeKind = 'AnimationClip'
+                         AND clipEdge.SourceAssetUniqueID = ctrlEdge.TargetAssetUniqueID
+                         AND clipEdge.TargetAssetUniqueID <> ''
+                        LEFT JOIN Assets clipAsset
+                          ON clipAsset.ProjectId = clipEdge.ProjectId
+                         AND clipAsset.UniqueID = clipEdge.TargetAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pClip
+                          ON pClip.SourceFileId = COALESCE(NULLIF(clipEdge.TargetFileId, 0), clipAsset.SourceFileId)
+                        LEFT JOIN temp.tmp_sem_group_first_mesh gfm
+                          ON gfm.GroupId = mg.GroupAssetUniqueID
+                        WHERE mg.ProjectId = @projectId
+                          AND mg.ControllerAssetUniqueID <> ''
+                          AND (ownerAsset.SourceFileId IS NULL
+                               OR (COALESCE(pOwner.PlayerKey, '') = COALESCE(pCtrlTgt.PlayerKey, '')
+                                   AND COALESCE(pOwner.PlayerKey, '') = COALESCE(pClip.PlayerKey, '')))
+
+                        UNION ALL
+
+                        SELECT
+                            clipEdge.TargetAssetUniqueID AS ClipId,
+                            CASE WHEN srcAsset.Type IN (@animatorType, @animationType) THEN clipEdge.SourceAssetUniqueID ELSE '' END AS AnimatorId,
+                            COALESCE(
+                                sfa.AvatarId,
+                                CASE WHEN srcAsset.Type = @avatarType THEN clipEdge.SourceAssetUniqueID ELSE '' END,
+                                ''
+                            ) AS AvatarId,
+                            COALESCE(sfm.MeshId, '') AS MeshId,
+                            COALESCE(afg.GroupId, '') AS GroupId,
+                            CASE
+                                WHEN clipEdge.SlotName = 'LegacyAnimationClip' THEN 'LegacyAnimation'
+                                ELSE 'AnimatorController'
+                            END AS RelationKind,
+                            9600 - MIN(MAX(clipEdge.SlotIndex, 0), 100) AS Score
+                        FROM AssetEdges clipEdge
+                        LEFT JOIN Assets srcAsset
+                          ON srcAsset.ProjectId = clipEdge.ProjectId
+                         AND srcAsset.UniqueID = clipEdge.SourceAssetUniqueID
+                        LEFT JOIN Assets clipAsset
+                          ON clipAsset.ProjectId = clipEdge.ProjectId
+                         AND clipAsset.UniqueID = clipEdge.TargetAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pSrc
+                          ON pSrc.SourceFileId = COALESCE(NULLIF(clipEdge.SourceFileId, 0), srcAsset.SourceFileId)
+                        LEFT JOIN temp.tmp_sem_file_player pClip
+                          ON pClip.SourceFileId = COALESCE(NULLIF(clipEdge.TargetFileId, 0), clipAsset.SourceFileId)
+                        LEFT JOIN temp.tmp_sem_source_first_avatar sfa
+                          ON sfa.SourceId = clipEdge.SourceAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_source_first_mesh sfm
+                          ON sfm.SourceId = clipEdge.SourceAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_animator_first_group afg
+                          ON afg.AnimatorId = clipEdge.SourceAssetUniqueID
+                        WHERE clipEdge.ProjectId = @projectId
+                          AND clipEdge.EdgeKind = 'AnimationClip'
+                          AND clipEdge.TargetAssetUniqueID <> ''
+                          AND srcAsset.Type IN (@animatorType, @avatarType, @animationType)
+                          AND COALESCE(pSrc.PlayerKey, '') = COALESCE(pClip.PlayerKey, '')
+
+                        UNION ALL
+
+                        SELECT
+                            clipEdge.TargetAssetUniqueID AS ClipId,
+                            ctrlEdge.SourceAssetUniqueID AS AnimatorId,
+                            COALESCE(NULLIF(sfa.AvatarId, ''), afg.AvatarId, '') AS AvatarId,
+                            COALESCE(sfm.MeshId, '') AS MeshId,
+                            COALESCE(afg.GroupId, '') AS GroupId,
+                            'AnimatorController' AS RelationKind,
+                            10000 - MIN(MAX(clipEdge.SlotIndex, 0), 100) AS Score
+                        FROM AssetEdges ctrlEdge
+                        LEFT JOIN Assets srcAsset
+                          ON srcAsset.ProjectId = ctrlEdge.ProjectId
+                         AND srcAsset.UniqueID = ctrlEdge.SourceAssetUniqueID
+                        LEFT JOIN Assets ctrlTgtAsset
+                          ON ctrlTgtAsset.ProjectId = ctrlEdge.ProjectId
+                         AND ctrlTgtAsset.UniqueID = ctrlEdge.TargetAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pSrc
+                          ON pSrc.SourceFileId = COALESCE(NULLIF(ctrlEdge.SourceFileId, 0), srcAsset.SourceFileId)
+                        LEFT JOIN temp.tmp_sem_file_player pCtrlTgt
+                          ON pCtrlTgt.SourceFileId = COALESCE(NULLIF(ctrlEdge.TargetFileId, 0), ctrlTgtAsset.SourceFileId)
+                        CROSS JOIN AssetEdges clipEdge
+                          ON clipEdge.ProjectId = @projectId
+                         AND clipEdge.EdgeKind = 'AnimationClip'
+                         AND clipEdge.SourceAssetUniqueID = ctrlEdge.TargetAssetUniqueID
+                         AND clipEdge.TargetAssetUniqueID <> ''
+                        LEFT JOIN Assets clipAsset
+                          ON clipAsset.ProjectId = clipEdge.ProjectId
+                         AND clipAsset.UniqueID = clipEdge.TargetAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_file_player pClip
+                          ON pClip.SourceFileId = COALESCE(NULLIF(clipEdge.TargetFileId, 0), clipAsset.SourceFileId)
+                        LEFT JOIN temp.tmp_sem_source_first_avatar sfa
+                          ON sfa.SourceId = ctrlEdge.SourceAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_source_first_mesh sfm
+                          ON sfm.SourceId = ctrlEdge.SourceAssetUniqueID
+                        LEFT JOIN temp.tmp_sem_animator_first_group afg
+                          ON afg.AnimatorId = ctrlEdge.SourceAssetUniqueID
+                        WHERE ctrlEdge.ProjectId = @projectId
+                          AND ctrlEdge.EdgeKind = 'AnimatorController'
+                          AND ctrlEdge.SlotName = 'm_Controller'
+                          AND ctrlEdge.SourceAssetUniqueID <> ''
+                          AND ctrlEdge.TargetAssetUniqueID <> ''
+                          AND COALESCE(pSrc.PlayerKey, '') = COALESCE(pCtrlTgt.PlayerKey, '')
+                          AND COALESCE(pSrc.PlayerKey, '') = COALESCE(pClip.PlayerKey, '')
+                    )
+                    INSERT INTO AnimationClipTargets (
+                        ProjectId, ClipAssetUniqueID, AnimatorAssetUniqueID, AvatarAssetUniqueID,
+                        MeshAssetUniqueID, ModelGroupId, RelationKind, MatchScore, MatchedBoneCount, TotalClipBoneCount)
+                    SELECT
+                        @projectId,
+                        d.ClipId,
+                        d.AnimatorId,
+                        d.AvatarId,
+                        d.MeshId,
+                        d.GroupId,
+                        d.RelationKind,
+                        MAX(d.Score),
+                        0,
+                        0
+                    FROM DirectEdges d
+                    WHERE d.ClipId <> ''
+                      AND (d.AvatarId <> '' OR d.MeshId <> '' OR d.GroupId <> '')
+                    GROUP BY d.ClipId, d.AvatarId, d.MeshId, d.GroupId, d.AnimatorId, d.RelationKind
+                    ON CONFLICT(ProjectId, ClipAssetUniqueID, AvatarAssetUniqueID, MeshAssetUniqueID, ModelGroupId, AnimatorAssetUniqueID, RelationKind)
+                    DO UPDATE SET
+                        MatchScore = MAX(AnimationClipTargets.MatchScore, excluded.MatchScore);"
+                    : @"
+                    WITH DirectEdges AS (
                         SELECT
                             ca.SourceAssetUniqueID AS ClipId,
                             COALESCE(mg.AnimatorAssetUniqueID, '') AS AnimatorId,
@@ -3110,7 +3593,6 @@ namespace AssetStudio.Indexing
 
                         UNION ALL
 
-                        -- (b1) ModelGroups linked directly via ControllerAssetUniqueID -> AnimationClip edges
                         -- CROSS JOIN locks SQLite join order (mg -> clipEdge) even before sqlite_stat1 exists on recreated indexes.
                         SELECT
                             clipEdge.TargetAssetUniqueID AS ClipId,
@@ -3133,7 +3615,6 @@ namespace AssetStudio.Indexing
 
                         UNION ALL
 
-                        -- (b2) ModelGroups linked via AnimatorOverrideController -> base AnimatorController -> AnimationClip edges
                         -- CROSS JOIN prevents SQLite from reordering (mg x clipEdge) into a billion-row Cartesian product without sqlite_stat1.
                         SELECT
                             clipEdge.TargetAssetUniqueID AS ClipId,
@@ -3162,7 +3643,6 @@ namespace AssetStudio.Indexing
 
                         UNION ALL
 
-                        -- (c1) Animator / Avatar / Animation source directly holding AnimationClip edge + Avatar/Mesh edges
                         SELECT
                             clipEdge.TargetAssetUniqueID AS ClipId,
                             CASE WHEN srcAsset.Type IN (@animatorType, @animationType) THEN clipEdge.SourceAssetUniqueID ELSE '' END AS AnimatorId,
@@ -3195,7 +3675,6 @@ namespace AssetStudio.Indexing
 
                         UNION ALL
 
-                        -- (c2) Animator -> AnimatorController edge -> AnimationClip edge
                         -- CROSS JOIN guarantees ctrlEdge -> clipEdge indexed lookup via idx_asset_edges_kind_source.
                         SELECT
                             clipEdge.TargetAssetUniqueID AS ClipId,
@@ -3258,15 +3737,14 @@ namespace AssetStudio.Indexing
                     DROP TABLE IF EXISTS temp.tmp_sem_group_first_mesh;
                     DROP TABLE IF EXISTS temp.tmp_sem_source_first_avatar;
                     DROP TABLE IF EXISTS temp.tmp_sem_source_first_mesh;
-                    DROP TABLE IF EXISTS temp.tmp_sem_animator_first_group;";
+                    DROP TABLE IF EXISTS temp.tmp_sem_animator_first_group;
+                    DROP TABLE IF EXISTS temp.tmp_sem_file_player;";
                 cleanupCmd.ExecuteNonQuery();
             }
             advanceProgress?.Invoke("Synthesized cross-bundle animation targets");
 
-            // 3. Cross-bundle structural bone-hash matching in memory (C# inverted index + Parallel.For).
-            // Produces mathematically identical top-16 BoneHashMatch rows as the former SQL CTE without
-            // unindexed window-CTE nested loops or multi-GB temp B-trees.
-            var promotedAnyAvatarBoneMatch = PromoteStagedBoneHashMatchesInMemory(conn, transaction, projectId, out var hadStagedHashes);
+            // Cross-bundle structural bone-hash matching in memory (C# inverted index + Parallel.For).
+            var promotedAnyAvatarBoneMatch = PromoteStagedBoneHashMatchesInMemory(conn, transaction, projectId, playerByFileId, out var hadStagedHashes);
             if (hadStagedHashes)
             {
                 if (promotedAnyAvatarBoneMatch)
@@ -3313,7 +3791,7 @@ namespace AssetStudio.Indexing
                         LEFT JOIN Assets tgtAsset
                           ON tgtAsset.ProjectId = @projectId
                          AND tgtAsset.UniqueID = rat.AvatarId
-                        WHERE rat.SlotIdx < 8
+                        WHERE srcAsset.SourceFileId IS NOT NULL AND tgtAsset.SourceFileId IS NOT NULL
                         ON CONFLICT(ProjectId, SourceAssetUniqueID, EdgeKind, SlotName, SlotIndex, TargetFileId, TargetPathID)
                         DO UPDATE SET
                             TargetAssetUniqueID = excluded.TargetAssetUniqueID,
@@ -3368,6 +3846,7 @@ namespace AssetStudio.Indexing
             public required string AvatarId { get; init; }
             public required string MeshId { get; init; }
             public required string GroupId { get; init; }
+            public required string? PlayerDirectory { get; init; }
             public required long AvatarSourceFileId { get; init; }
             public required long MeshSourceFileId { get; init; }
             public required int StaticBonus { get; init; }
@@ -3424,6 +3903,7 @@ namespace AssetStudio.Indexing
             SqliteConnection conn,
             SqliteTransaction transaction,
             long projectId,
+            Dictionary<long, string> playerByFileId,
             out bool hadStagedHashes,
             CancellationToken cancellationToken = default)
         {
@@ -3460,6 +3940,8 @@ namespace AssetStudio.Indexing
                         rigIdx = rawRigs.Count;
                         rigKeyToIndex[key] = rigIdx;
                         rawRigs.Add(key);
+                        if (!string.IsNullOrEmpty(animatorId))
+                            neededAssetIdsForSourceFile.Add(animatorId);
                         if (!string.IsNullOrEmpty(avatarId))
                         {
                             neededAvatarIds.Add(avatarId);
@@ -3537,6 +4019,7 @@ namespace AssetStudio.Indexing
             var groupRepMesh = new Dictionary<string, string>(StringComparer.Ordinal);
             var avatarFirstMesh = new Dictionary<string, string>(StringComparer.Ordinal);
             var sourceFileByAssetId = new Dictionary<string, long>(neededAssetIdsForSourceFile.Count, StringComparer.Ordinal);
+            var playersByFile = playerByFileId;
 
             try
             {
@@ -3678,17 +4161,27 @@ namespace AssetStudio.Indexing
                     using var sfCmd = conn.CreateCommand();
                     sfCmd.Transaction = transaction;
                     sfCmd.CommandText = @"
-                        SELECT a.UniqueID, a.SourceFileId
+                        SELECT a.UniqueID, a.SourceFileId, sf.OriginalPath
                         FROM temp._bone_needed_assets t
                         JOIN Assets a
                           ON a.ProjectId = @projectId
                          AND a.UniqueID = t.Id
-                        WHERE a.SourceFileId IS NOT NULL;";
+                        JOIN SourceFiles sf
+                          ON sf.ProjectId = a.ProjectId
+                         AND sf.Id = a.SourceFileId;";
                     sfCmd.Parameters.AddWithValue("@projectId", projectId);
                     using var reader = sfCmd.ExecuteReader();
                     while (reader.Read())
                     {
-                        sourceFileByAssetId[reader.GetString(0)] = reader.GetInt64(1);
+                        var sourceId = reader.GetInt64(1);
+                        sourceFileByAssetId[reader.GetString(0)] = sourceId;
+                        if (!playersByFile.ContainsKey(sourceId))
+                        {
+                            var fallbackPlayer = reader.IsDBNull(2) ? string.Empty : (UnityPlayerScope.GetDataDirectory(reader.GetString(2)) ?? string.Empty);
+                            if (!OperatingSystem.IsLinux() && fallbackPlayer.Length > 0)
+                                fallbackPlayer = fallbackPlayer.ToLowerInvariant();
+                            playersByFile.Add(sourceId, fallbackPlayer);
+                        }
                     }
                 }
             }
@@ -3735,8 +4228,13 @@ namespace AssetStudio.Indexing
                 var meshSf = !string.IsNullOrEmpty(meshId) && sourceFileByAssetId.TryGetValue(meshId, out var msf) ? msf : -1L;
                 var staticBonus = (!string.IsNullOrEmpty(groupId) ? 60 : 0) + (!string.IsNullOrEmpty(meshId) ? 40 : 0);
 
+                var animatorSf = sourceFileByAssetId.TryGetValue(animatorId, out var animatorSource) ? animatorSource : -1L;
+                var rigPlayer = playersByFile.GetValueOrDefault(avatarSf >= 0 ? avatarSf : meshSf >= 0 ? meshSf : animatorSf) ?? string.Empty;
+                bool InRigPlayer(long sourceId) => sourceId < 0 || string.Equals(
+                    playersByFile.GetValueOrDefault(sourceId) ?? string.Empty, rigPlayer, StringComparison.Ordinal);
                 resolvedRigs[i] = new ResolvedRigDescriptor
                 {
+                    PlayerDirectory = rigPlayer,
                     AnimatorId = animatorId,
                     AvatarId = raw.AvatarId,
                     MeshId = meshId,
@@ -3744,7 +4242,8 @@ namespace AssetStudio.Indexing
                     AvatarSourceFileId = avatarSf,
                     MeshSourceFileId = meshSf,
                     StaticBonus = staticBonus,
-                    IsValidTarget = !string.IsNullOrEmpty(raw.AvatarId) || !string.IsNullOrEmpty(meshId) || !string.IsNullOrEmpty(groupId)
+                    IsValidTarget = InRigPlayer(meshSf) && InRigPlayer(animatorSf)
+                        && (!string.IsNullOrEmpty(raw.AvatarId) || !string.IsNullOrEmpty(meshId) || !string.IsNullOrEmpty(groupId))
                 };
             }
 
@@ -3787,6 +4286,7 @@ namespace AssetStudio.Indexing
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var clip = clips[ci];
+                var clipPlayer = playersByFile.GetValueOrDefault(clip.SourceFileId) ?? string.Empty;
                 var probes = clip.Probes;
                 int probeCount = probes.Length;
                 if (probeCount == 0)
@@ -3840,7 +4340,7 @@ namespace AssetStudio.Indexing
                     }
 
                     var rig = resolvedRigs[rigId];
-                    if (!rig.IsValidTarget)
+                    if (!rig.IsValidTarget || !string.Equals(clipPlayer, rig.PlayerDirectory ?? string.Empty, StringComparison.Ordinal))
                     {
                         continue;
                     }
@@ -3897,11 +4397,6 @@ namespace AssetStudio.Indexing
                     if (cmp != 0) return cmp;
                     return string.Compare(a.GroupId, b.GroupId, StringComparison.Ordinal);
                 });
-
-                if (rows.Count > 16)
-                {
-                    rows.RemoveRange(16, rows.Count - 16);
-                }
 
                 perClipWinners[ci] = rows;
                 return scratch;

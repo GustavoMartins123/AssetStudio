@@ -101,12 +101,12 @@ public static class MainWindowPresentationFormatters
         ArgumentNullException.ThrowIfNull(selectedNode);
 
         var sceneRoot = selectedNode;
-        while (sceneRoot.Parent != null)
+        while (sceneRoot.Parent != null && sceneRoot.Parent is not SceneProjectGroup)
         {
             sceneRoot = sceneRoot.Parent;
         }
 
-        if (selectedNode.IsLazySceneRoot || (selectedNode.Parent == null && selectedNode.GameObject == null))
+        if (selectedNode.IsLazySceneRoot || (selectedNode.Parent is null or SceneProjectGroup && selectedNode.GameObject == null))
         {
             var sceneTitle = !string.IsNullOrWhiteSpace(selectedNode.LazyScene?.Name)
                 ? selectedNode.LazyScene!.Name

@@ -925,25 +925,38 @@ namespace AssetStudio.CLI
             }
         }
 
-        private static string? ResolveSourcePathFromProjectIndex(AssetsManager manager, string serializedFileName)
+        private static string? ResolveSourcePathFromProjectIndex(AssetsManager manager, string serializedFileName) =>
+            ResolveSourcePathFromProjectIndex(manager, serializedFileName, sourcePath: null, externalPath: null);
+
+        private static string? ResolveSourcePathFromProjectIndex(
+            AssetsManager manager,
+            string serializedFileName,
+            string? sourcePath,
+            string? externalPath)
         {
             if (string.IsNullOrWhiteSpace(serializedFileName))
             {
                 return null;
             }
 
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            string? match = null;
             foreach (var candidate in BuildExternalLookupCandidates(serializedFileName))
             {
                 foreach (var handle in manager.ProjectIndex.GetHandlesForFile(candidate))
                 {
-                    if (!string.IsNullOrWhiteSpace(handle?.OriginalPath) && File.Exists(handle.OriginalPath))
-                    {
-                        return handle.OriginalPath;
-                    }
+                    var path = handle?.OriginalPath;
+                    if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                        continue;
+                    if (sourcePath != null && !UnityPlayerScope.MatchesReference(sourcePath, externalPath, path))
+                        continue;
+                    if (match != null && !string.Equals(match, path, pathComparison))
+                        return null;
+                    match = path;
                 }
             }
 
-            return null;
+            return match;
         }
 
         private static List<string> BuildExternalLookupCandidates(string rawName)
@@ -1106,7 +1119,7 @@ namespace AssetStudio.CLI
                             {
                                 skipBuiltIn = true;
                             }
-                            else if (_manager.TryFindSerializedFile(ext.fileName, ext.pathName, out var foundSf) && foundSf != null)
+                            else if (TryFindScopedSerializedFile(sourceFile, ext, out var foundSf) && foundSf != null)
                             {
                                 resolved = MaterializeFromFile(foundSf, pathId);
                             }
@@ -1413,6 +1426,62 @@ namespace AssetStudio.CLI
                 return null;
             }
 
+            private bool TryFindScopedSerializedFile(SerializedFile ownerFile, FileIdentifier ext, out SerializedFile? result)
+            {
+                result = null;
+                var standalone = ownerFile.GetStandaloneExternalPath(ext);
+                if (standalone != null)
+                {
+                    return _manager.TryFindSerializedFile(ext.fileName, standalone, out result) && result != null;
+                }
+
+                if (!string.IsNullOrWhiteSpace(ext.pathName)
+                    && Path.IsPathFullyQualified(ext.pathName)
+                    && _manager.TryFindSerializedFile(ext.fileName, ext.pathName, out result)
+                    && result != null)
+                {
+                    return true;
+                }
+
+                var extLeaf = SceneGlbExporter.NormalizeExternalLeafName(
+                    !string.IsNullOrWhiteSpace(ext.fileName) ? ext.fileName : ext.pathName);
+                var altLeaf = SceneGlbExporter.NormalizeExternalLeafName(ext.pathName);
+                return TryFindUniqueLoadedFileForReference(ownerFile.originalPath, ext.pathName, extLeaf, altLeaf, out result);
+            }
+
+            private bool TryFindUniqueLoadedFileForReference(
+                string? sourcePath,
+                string? externalPath,
+                string leaf,
+                string? altLeaf,
+                out SerializedFile? result)
+            {
+                result = null;
+                var snapshot = _manager.SnapshotAssetsFiles();
+                for (int i = 0; i < snapshot.Length; i++)
+                {
+                    var candidate = snapshot[i];
+                    if (candidate == null)
+                        continue;
+
+                    bool nameMatch = (!string.IsNullOrEmpty(leaf)
+                            && string.Equals(SceneGlbExporter.NormalizeExternalLeafName(candidate.fileName), leaf, StringComparison.OrdinalIgnoreCase))
+                        || (!string.IsNullOrEmpty(altLeaf)
+                            && string.Equals(SceneGlbExporter.NormalizeExternalLeafName(candidate.fileName), altLeaf, StringComparison.OrdinalIgnoreCase));
+                    if (!nameMatch || !UnityPlayerScope.MatchesReference(sourcePath, externalPath, candidate.originalPath))
+                        continue;
+
+                    if (result != null && !ReferenceEquals(result, candidate))
+                    {
+                        result = null;
+                        return false;
+                    }
+                    result = candidate;
+                }
+
+                return result != null;
+            }
+
             private T? TryResolveExternalObject<T>(
                 SerializedFile? ownerFile,
                 int fileId,
@@ -1437,6 +1506,7 @@ namespace AssetStudio.CLI
 
                 var candidateNames = new List<string>();
                 var seenNames = new HashSet<string>(StringComparer.Ordinal);
+                string? extPathName = null;
                 void AddCandidates(string? raw)
                 {
                     if (string.IsNullOrWhiteSpace(raw) || IsUnityBuiltInVirtualResource(raw))
@@ -1455,19 +1525,20 @@ namespace AssetStudio.CLI
 
                 if (fileId == 0)
                 {
-                    AddCandidates(ownerFile.fileName);
+                    return MaterializeFromFile(ownerFile, pathId) as T;
                 }
                 else if (fileId > 0 && ownerFile.m_Externals != null && fileId - 1 < ownerFile.m_Externals.Count)
                 {
                     var ext = ownerFile.m_Externals[fileId - 1];
                     if (ext != null)
                     {
+                        extPathName = ext.pathName;
                         if (IsUnityBuiltInVirtualResource(ext.fileName) || IsUnityBuiltInVirtualResource(ext.pathName))
                         {
                             return null;
                         }
 
-                        if (_manager.TryFindSerializedFile(ext.fileName, ext.pathName, out var foundSf) && foundSf != null)
+                        if (TryFindScopedSerializedFile(ownerFile, ext, out var foundSf) && foundSf != null)
                         {
                             if (MaterializeFromFile(foundSf, pathId) is T fromFound)
                             {
@@ -1485,7 +1556,7 @@ namespace AssetStudio.CLI
                 for (int i = 0; i < candidateNames.Count; i++)
                 {
                     var candidate = candidateNames[i];
-                    if (_manager.TryFindSerializedFile(candidate, null, out var loadedSf) && loadedSf != null)
+                    if (TryFindUniqueLoadedFileForReference(ownerFile.originalPath, extPathName, candidate, null, out var loadedSf) && loadedSf != null)
                     {
                         if (MaterializeFromFile(loadedSf, pathId) is T fromLoaded)
                         {
@@ -1500,6 +1571,10 @@ namespace AssetStudio.CLI
                         {
                             continue;
                         }
+                        if (!UnityPlayerScope.MatchesReference(ownerFile.originalPath, extPathName, handle.OriginalPath))
+                        {
+                            continue;
+                        }
                         if (expectedType.HasValue && handle.Type != expectedType.Value)
                         {
                             continue;
@@ -1510,7 +1585,9 @@ namespace AssetStudio.CLI
                             return existing;
                         }
 
-                        if (handle.SourceFile != null && MaterializeFromFile(handle.SourceFile, handle.PathID) is T resolved)
+                        if (handle.SourceFile != null
+                            && UnityPlayerScope.MatchesReference(ownerFile.originalPath, extPathName, handle.SourceFile.originalPath)
+                            && MaterializeFromFile(handle.SourceFile, handle.PathID) is T resolved)
                         {
                             return resolved;
                         }

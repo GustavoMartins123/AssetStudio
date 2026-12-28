@@ -5352,10 +5352,37 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
     private SerializedFile? FindPlayerSettings(SerializedFile scene)
     {
         const string managers = "globalgamemanagers";
-        string? path = PlayerBehaviourFields.FindDataDirectory(scene) is { } dir
-            ? Path.Combine(dir, File.Exists(Path.Combine(dir, managers)) ? managers : "data.unity3d")
-            : resolveDiskPath?.Invoke(managers);
-        if (scene.assetsManager.TryFindSerializedFile(managers, path, out var loaded)) return loaded;
+        string? dataDir = PlayerBehaviourFields.FindDataDirectory(scene);
+        string? path = dataDir != null
+            ? Path.Combine(dataDir, File.Exists(Path.Combine(dataDir, managers)) ? managers : "data.unity3d")
+            : (resolveDiskPath?.Invoke(managers) is { } resolved
+                && (string.IsNullOrWhiteSpace(scene.originalPath) || UnityPlayerScope.IsSamePlayer(scene.originalPath, resolved))
+                ? resolved
+                : null);
+        if (path != null && scene.assetsManager.TryFindSerializedFile(managers, path, out var loaded)) return loaded;
+        if (dataDir != null && scene.assetsManager.TryFindSerializedFile(managers, Path.Combine(dataDir, managers), out var loadedInDir)) return loadedInDir;
+        SerializedFile? scopedMatch = null;
+        lock (scene.assetsManager.loadLock)
+        {
+            var files = scene.assetsManager.assetsFileList;
+            for (int i = 0; i < files.Count; i++)
+            {
+                var file = files[i];
+                if (file == null || !string.Equals(file.fileName, managers, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.IsNullOrWhiteSpace(scene.originalPath) && !string.IsNullOrWhiteSpace(file.originalPath)
+                    && !UnityPlayerScope.IsSamePlayer(scene.originalPath, file.originalPath))
+                {
+                    continue;
+                }
+                if (scopedMatch != null)
+                {
+                    scopedMatch = null;
+                    break;
+                }
+                scopedMatch = file;
+            }
+        }
+        if (scopedMatch != null) return scopedMatch;
         return path == null ? null : Open(scene, managers, path);
     }
 

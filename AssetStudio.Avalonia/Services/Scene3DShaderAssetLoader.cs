@@ -164,6 +164,12 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             _terrainLoader);
     }
 
+    internal string? ReferrerOriginalPath
+    {
+        get => _diskPathResolver.ReferrerOriginalPath;
+        set => _diskPathResolver.ReferrerOriginalPath = value;
+    }
+
     internal bool IsDisposed => _bundleStore.IsDisposed;
     internal int OpenBundleCount => _bundleStore.OpenBundleCount;
     internal long OpenBundleEstimatedBytes => _bundleStore.OpenBundleEstimatedBytes;

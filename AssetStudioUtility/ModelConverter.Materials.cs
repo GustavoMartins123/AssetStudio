@@ -246,7 +246,9 @@ namespace AssetStudio
                 for (int i = 0; i < files.Length; i++)
                 {
                     var sf = files[i];
-                    if (sf == null || !IsMatchingExternalFile(sf, external))
+                    if (sf == null
+                        || !IsMatchingExternalFile(sf, external)
+                        || !UnityPlayerScope.MatchesReference(ownerFile.originalPath, external.pathName, sf.originalPath))
                     {
                         continue;
                     }
@@ -270,7 +272,11 @@ namespace AssetStudio
                 {
                     foreach (var h in ownerFile.assetsManager.ProjectIndex.GetHandlesForFile(extLeaf))
                     {
-                        if (h != null && h.PathID == shaderRef.m_PathID && h.Type == ClassIDType.Shader && !string.IsNullOrWhiteSpace(h.Name))
+                        if (h != null
+                            && h.PathID == shaderRef.m_PathID
+                            && h.Type == ClassIDType.Shader
+                            && !string.IsNullOrWhiteSpace(h.Name)
+                            && UnityPlayerScope.MatchesReference(ownerFile.originalPath, external.pathName, h.OriginalPath))
                         {
                             indexedShaderName = h.Name;
                             return true;
@@ -1807,7 +1813,9 @@ namespace AssetStudio
                     for (int i = 0; i < files.Count; i++)
                     {
                         var sf = files[i];
-                        if (sf == null || !IsMatchingExternalFile(sf, external))
+                        if (sf == null
+                            || !IsMatchingExternalFile(sf, external)
+                            || !UnityPlayerScope.MatchesReference(ownerFile.originalPath, external.pathName, sf.originalPath))
                         {
                             continue;
                         }

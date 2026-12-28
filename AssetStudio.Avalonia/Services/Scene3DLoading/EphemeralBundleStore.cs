@@ -671,7 +671,7 @@ internal sealed class EphemeralBundleStore : IDisposable
             return null;
         }
 
-        var existingEntry = TryFindExternalEntry(external);
+        var existingEntry = TryFindExternalEntry(external, referrerOriginalPath);
         if (existingEntry != null)
         {
             return existingEntry;
@@ -686,7 +686,7 @@ internal sealed class EphemeralBundleStore : IDisposable
         return null;
     }
 
-    public CachedBundleEntry? TryFindExternalEntry(FileIdentifier external)
+    public CachedBundleEntry? TryFindExternalEntry(FileIdentifier external, string? referrerOriginalPath = null)
     {
         if (_disposed)
         {
@@ -709,7 +709,38 @@ internal sealed class EphemeralBundleStore : IDisposable
 
             if (_bundlesByFileNameFast.TryGetValue(leaf, out var entries) && entries.Length > 0)
             {
-                var match = entries[0];
+                CachedBundleEntry? match = null;
+                bool hasExplicitRelativePath = referrerOriginalPath == null
+                    && !string.IsNullOrEmpty(external.pathName)
+                    && external.pathName.AsSpan().IndexOfAny('/', '\\') >= 0
+                    && !external.pathName.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
+                    && !external.pathName.StartsWith("Library/", StringComparison.OrdinalIgnoreCase)
+                    && !external.pathName.StartsWith("Library\\", StringComparison.OrdinalIgnoreCase)
+                    && !external.pathName.StartsWith("Resources/", StringComparison.OrdinalIgnoreCase)
+                    && !external.pathName.StartsWith("Resources\\", StringComparison.OrdinalIgnoreCase);
+                bool hasRootedExternalPath = hasExplicitRelativePath && Path.IsPathFullyQualified(external.pathName);
+                string? normalizedRootedExternal = hasRootedExternalPath
+                    ? Path.GetFullPath(external.pathName.Replace('\\', Path.DirectorySeparatorChar))
+                    : null;
+                var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                foreach (var entry in entries)
+                {
+                    if (referrerOriginalPath != null)
+                    {
+                        if (!UnityPlayerScope.MatchesReference(referrerOriginalPath, external.pathName, entry.FullDiskPath)) continue;
+                    }
+                    else if (hasRootedExternalPath)
+                    {
+                        if (!string.Equals(Path.GetFullPath(entry.FullDiskPath), normalizedRootedExternal, pathComparison)) continue;
+                    }
+                    else if (hasExplicitRelativePath)
+                    {
+                        continue;
+                    }
+                    if (match != null) return null;
+                    match = entry;
+                }
+                if (match == null) continue;
                 TouchLruLockFree(match);
                 return match;
             }

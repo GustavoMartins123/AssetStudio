@@ -491,7 +491,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         BeginScene3DShaderViewSceneTransition();
         try
         {
-            ViewModel.Scene3DPreview.LoadSnapshot(snapshot, req.ProjectRoot, raiseFiltersChanged: false);
+            ViewModel.Scene3DPreview.LoadSceneSnapshot(snapshot, req.ProjectRoot, activeSceneState.SceneSourcePath, raiseFiltersChanged: false);
             if (restoreSceneState != null)
             {
                 if (ViewModel.Scene3DPreview.IsWalkModeEnabled && !restoreSceneState.IsWalkModeEnabled)

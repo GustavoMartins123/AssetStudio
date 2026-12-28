@@ -11,13 +11,29 @@ namespace AssetStudio.Modding
         private static readonly StringComparer PathComparer =
             OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
-        internal readonly Dictionary<string, HashSet<string>> PresetNamesByFile = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly StringComparer OsPathComparer =
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-        internal readonly Dictionary<string, (string SerializedFileName, string OriginalPath)> SourceByFileName = new(StringComparer.OrdinalIgnoreCase);
+        private sealed class FileOriginTupleComparer(StringComparer comparer)
+            : IEqualityComparer<(string SerializedFileName, string OriginalPath)>
+        {
+            public bool Equals((string SerializedFileName, string OriginalPath) x, (string SerializedFileName, string OriginalPath) y) =>
+                comparer.Equals(x.SerializedFileName, y.SerializedFileName)
+                && comparer.Equals(x.OriginalPath, y.OriginalPath);
+
+            public int GetHashCode((string SerializedFileName, string OriginalPath) obj) =>
+                HashCode.Combine(
+                    comparer.GetHashCode(obj.SerializedFileName ?? string.Empty),
+                    comparer.GetHashCode(obj.OriginalPath ?? string.Empty));
+        }
+
+        internal readonly Dictionary<(string SerializedFileName, string OriginalPath), HashSet<string>> PresetNamesByFile = new(new FileOriginTupleComparer(OsPathComparer));
+
+        private readonly Dictionary<string, (string SerializedFileName, string OriginalPath)?> sourceByFileName = new(OsPathComparer);
         internal readonly Dictionary<string, (string SerializedFileName, string OriginalPath)> SourceFilesWithGameObjects = new(StringComparer.OrdinalIgnoreCase);
         internal readonly Dictionary<string, (string SerializedFileName, string OriginalPath)> SourceFilesWithRenderSettings = new(StringComparer.OrdinalIgnoreCase);
         internal readonly HashSet<string> BuildSettingsFilesToProbe = new(PathComparer);
-        internal readonly Dictionary<string, (string SerializedFileName, string OriginalPath)> BundleContainerFilesByPath = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly Dictionary<string, (string ScenePath, string SerializedFileName, string OriginalPath)> BundleContainerFilesByPath = new(OsPathComparer);
         internal readonly Dictionary<string, (string SerializedFileName, string OriginalPath)> SourceByOriginalPath = new(PathComparer);
         internal readonly Dictionary<string, (string SerializedFileName, int Priority)> PrimaryFileByOriginalPath = new(PathComparer);
 
@@ -82,7 +98,7 @@ namespace AssetStudio.Modding
                         {
                             if (objs[o] is MonoBehaviour mb && (mb.m_GameObject == null || mb.m_GameObject.IsNull))
                             {
-                                RecordCandidatePresetMonoBehaviourName(PresetNamesByFile, sf.fileName, mb.m_Name);
+                                RecordCandidatePresetMonoBehaviourName(sf.fileName, orig, mb.m_Name);
                             }
                         }
                     }
@@ -108,7 +124,7 @@ namespace AssetStudio.Modding
             }
         }
 
-        private static void RecordCandidatePresetMonoBehaviourName(Dictionary<string, HashSet<string>> targetMap, string? sfName, string? mbName)
+        private void RecordCandidatePresetMonoBehaviourName(string? sfName, string originalPath, string? mbName)
         {
             if (string.IsNullOrWhiteSpace(sfName)
                 || string.IsNullOrWhiteSpace(mbName)
@@ -119,10 +135,10 @@ namespace AssetStudio.Modding
                 return;
             }
 
-            if (!targetMap.TryGetValue(sfName, out var set))
+            if (!PresetNamesByFile.TryGetValue((sfName, originalPath), out var set))
             {
                 set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                targetMap[sfName] = set;
+                PresetNamesByFile[(sfName, originalPath)] = set;
             }
 
             set.Add(mbName);
@@ -144,9 +160,9 @@ namespace AssetStudio.Modding
             {
                 var compositeKey = BuildSceneFileStatsKey(trimmedSf, origPath);
                 if (fileStatsByKey.TryGetValue(compositeKey, out stats))
-                {
                     return true;
-                }
+                if (UnityPlayerScope.GetDataDirectory(origPath) != null)
+                    return false;
             }
 
             if (fileStatsByKey.TryGetValue(trimmedSf, out stats))
@@ -183,21 +199,29 @@ namespace AssetStudio.Modding
             }
         }
 
+        internal bool TryGetBuildSource(string name, string source, out (string SerializedFileName, string OriginalPath) target)
+        {
+            if (sourceByFileName.TryGetValue(PlayerSceneKey(name, source), out var match) && match.HasValue)
+            {
+                target = match.Value;
+                return true;
+            }
+            target = default;
+            return false;
+        }
+
         private void RecordSourceOrigin(string sfName, string origPath)
         {
-            if (sfName.Length > 0 && SourceByFileName.TryAdd(sfName, (sfName, origPath)) && origPath.Length > 0)
-            {
-                var origLeaf = Path.GetFileName(origPath);
-                if (!string.IsNullOrEmpty(origLeaf))
-                {
-                    SourceByFileName.TryAdd(origLeaf, (sfName, origPath));
-                }
-            }
+            if (sfName.Length == 0)
+                return;
 
-            if (sfName.Length > 0 && origPath.Length > 0 && seenRawOrigPaths.Add(origPath))
-            {
+            var key = PlayerSceneKey(sfName, origPath);
+            if (!sourceByFileName.TryAdd(key, (sfName, origPath))
+                && sourceByFileName[key] is { } existing && !PathComparer.Equals(existing.OriginalPath, origPath))
+                sourceByFileName[key] = null;
+
+            if (origPath.Length > 0 && seenRawOrigPaths.Add(origPath))
                 SourceByOriginalPath.TryAdd(SafeNormalizePath(origPath), (sfName, origPath));
-            }
         }
 
         private void AccumulateIndexStats(
@@ -293,7 +317,6 @@ namespace AssetStudio.Modding
 
                     lastSfName = sfName;
                     lastOrigPath = origPath;
-                    RecordSourceOrigin(sfName, origPath);
                 }
 
                 var handleType = h.Type;
@@ -320,7 +343,7 @@ namespace AssetStudio.Modding
                 }
                 else if (handleType == ClassIDType.MonoBehaviour)
                 {
-                    RecordCandidatePresetMonoBehaviourName(PresetNamesByFile, sfName, h.Name);
+                    RecordCandidatePresetMonoBehaviourName(sfName, origPath, h.Name);
                 }
                 else if (handleType == ClassIDType.BuildSettings && origPath.Length > 0 && !BuildSettingsFilesToProbe.Contains(origPath) && File.Exists(origPath))
                 {
@@ -334,7 +357,7 @@ namespace AssetStudio.Modding
                     && container.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
                 {
                     var normalizedContainer = NormalizeScenePath(container);
-                    BundleContainerFilesByPath.TryAdd(normalizedContainer, (sfName, origPath));
+                    BundleContainerFilesByPath.TryAdd(PlayerSceneKey(normalizedContainer, origPath), (normalizedContainer, sfName, origPath));
                 }
             }
 
@@ -343,13 +366,13 @@ namespace AssetStudio.Modding
 
         private void CollectArena(AssetIndexArena arena)
         {
-            var originStats = arena.CollectOriginSceneStats(
+            var originStats = arena.CollectOriginSceneStatsWithPaths(
                 scoreGameObjectName: ScoreSceneGameObjectName,
-                onCandidateMonoBehaviour: (sfName, mbName) => RecordCandidatePresetMonoBehaviourName(PresetNamesByFile, sfName, mbName),
+                onCandidateMonoBehaviour: RecordCandidatePresetMonoBehaviourName,
                 onUnityContainer: (container, sfName, origPath) =>
                 {
                     var normalizedContainer = NormalizeScenePath(container);
-                    BundleContainerFilesByPath.TryAdd(normalizedContainer, (sfName, origPath));
+                    BundleContainerFilesByPath.TryAdd(PlayerSceneKey(normalizedContainer, origPath), (normalizedContainer, sfName, origPath));
                 });
 
             for (var i = 0; i < originStats.Count; i++)
@@ -357,7 +380,6 @@ namespace AssetStudio.Modding
                 var s = originStats[i];
                 var sfName = s.SerializedFileName ?? string.Empty;
                 var origPath = s.OriginalPath ?? string.Empty;
-                RecordSourceOrigin(sfName, origPath);
 
                 if (s.HasBuildSettings && origPath.Length > 0 && !BuildSettingsFilesToProbe.Contains(origPath) && File.Exists(origPath))
                 {
@@ -383,6 +405,7 @@ namespace AssetStudio.Modding
             {
                 var statsKey = kvp.Key;
                 var idx = kvp.Value;
+                RecordSourceOrigin(idx.SerializedFileName, idx.OriginalPath);
                 if (fileStatsByKey.TryGetValue(statsKey, out var prev))
                 {
                     // File was already counted from loadedFileStats; avoid double-counting by taking the max

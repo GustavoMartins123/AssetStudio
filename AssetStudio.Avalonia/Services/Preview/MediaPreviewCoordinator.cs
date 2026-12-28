@@ -1362,11 +1362,18 @@ public sealed class MediaPreviewCoordinator : IDisposable
             }
         }
 
+        string? extPath = textureRef.m_FileID > 0
+            && owner.assetsFile.m_Externals != null
+            && textureRef.m_FileID - 1 < owner.assetsFile.m_Externals.Count
+            ? owner.assetsFile.m_Externals[textureRef.m_FileID - 1]?.pathName
+            : null;
         foreach (var fileName in candidateFileNames)
         {
             var handle = assetsManager.ProjectIndex
                 .GetHandlesForFile(fileName)
-                .FirstOrDefault(candidate => candidate.PathID == textureRef.m_PathID && candidate.Type == ClassIDType.Texture2D);
+                .FirstOrDefault(candidate => candidate.PathID == textureRef.m_PathID
+                    && candidate.Type == ClassIDType.Texture2D
+                    && UnityPlayerScope.MatchesReference(owner.assetsFile.originalPath, extPath, candidate.OriginalPath));
             if (handle != null)
             {
                 return resolveSemanticHandle(handle) as Texture2D;

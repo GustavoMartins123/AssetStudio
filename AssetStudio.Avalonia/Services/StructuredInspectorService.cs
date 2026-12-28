@@ -2594,8 +2594,13 @@ public static class StructuredInspectorService
                 : null;
             if (handle == null && !string.IsNullOrWhiteSpace(resolvedFileName))
             {
+                string? extPath = fileId > 0 && sourceFile?.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count
+                    ? sourceFile.m_Externals[fileId - 1]?.pathName
+                    : null;
+                string? ownerPath = sourceFile?.originalPath;
                 handle = state.ProjectIndex.GetHandlesForFile(resolvedFileName)
-                    .FirstOrDefault(h => h.PathID == pathId);
+                    .FirstOrDefault(h => h.PathID == pathId
+                        && (ownerPath == null || UnityPlayerScope.MatchesReference(ownerPath, extPath, h.OriginalPath)));
             }
 
             if (handle != null)

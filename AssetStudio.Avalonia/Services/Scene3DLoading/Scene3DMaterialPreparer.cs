@@ -459,12 +459,16 @@ internal sealed class Scene3DMaterialPreparer
                 }
             }
 
+            string? effectiveDiskPath = indexedOriginalPath
+                ?? (_diskPathResolver.ReferrerOriginalPath != null
+                    ? _diskPathResolver.ResolveDiskPathForSerializedFileName(effectiveFileName)
+                    : null);
             var mainMaterial = EphemeralObjectMaterializer.TryGetObjectReadOnly<Material>(
                 _mainAssetsManager,
                 effectiveFileName,
                 materialRef.PathId,
                 ClassIDType.Material,
-                indexedOriginalPath);
+                effectiveDiskPath);
             if (mainMaterial != null
                 && (mainMaterial.m_Parent == null || mainMaterial.m_Parent.IsNull)
                 && mainMaterial.m_Shader != null
@@ -779,13 +783,18 @@ internal sealed class Scene3DMaterialPreparer
             return null;
         }
 
+        string? effectiveDiskPath = indexedOriginalPath
+            ?? (_diskPathResolver.ReferrerOriginalPath != null
+                ? _diskPathResolver.ResolveDiskPathForSerializedFileName(effectiveFileName)
+                : null);
+
         // Fast path: check read-only if material and all referenced shaders/textures are already resolvable in main.
         var mainMaterial = EphemeralObjectMaterializer.TryGetObjectReadOnly<Material>(
             _mainAssetsManager,
             effectiveFileName,
             materialPathId,
             ClassIDType.Material,
-            indexedOriginalPath);
+            effectiveDiskPath);
         if (mainMaterial != null)
         {
             if (TryResolveMaterialInMainManagerReadOnly(mainMaterial, cache, cancellationToken, options, preparedMaterialCache, out var preparedFromMain))
@@ -801,7 +810,7 @@ internal sealed class Scene3DMaterialPreparer
             materialPathId,
             ClassIDType.Material,
             cancellationToken,
-            preferredDiskPath: indexedOriginalPath);
+            preferredDiskPath: effectiveDiskPath);
         if (ephemeralMaterial != null)
         {
             materialLocated = true;
@@ -836,12 +845,17 @@ internal sealed class Scene3DMaterialPreparer
             return null;
         }
 
+        string? scopedGoPath = _diskPathResolver.ReferrerOriginalPath != null
+            ? _diskPathResolver.ResolveDiskPathForSerializedFileName(sourceFileName)
+            : null;
+
         // Try read-only from main AssetsManager first (materializing only the single GameObject and its Renderer).
         var mainGo = EphemeralObjectMaterializer.TryGetObjectReadOnly<GameObject>(
             _mainAssetsManager,
             sourceFileName,
             gameObjectPathId,
-            ClassIDType.GameObject);
+            ClassIDType.GameObject,
+            scopedGoPath);
         if (mainGo != null
             && _materializer.TryExtractRendererMaterialRefReadOnly(mainGo, materialSlot, out var mainRendererFile, out var mainMatRef))
         {
@@ -863,7 +877,8 @@ internal sealed class Scene3DMaterialPreparer
             sourceFileName,
             gameObjectPathId,
             ClassIDType.GameObject,
-            cancellationToken);
+            cancellationToken,
+            preferredDiskPath: scopedGoPath);
         if (ephemeralGo == null
             || !_materializer.TryExtractRendererMaterialRefEphemeral(ephemeralGo, materialSlot, cancellationToken, out var ephemeralRendererFile, out var ephemeralMatRef))
         {

@@ -258,7 +258,7 @@ namespace AssetStudio.Avalonia.Services
 
             SerializedFile? targetSf = null;
             if (!string.IsNullOrWhiteSpace(sfName)
-                && assetsManager.TryFindSerializedFile(sfName, null, out var alreadyLoaded)
+                && assetsManager.TryFindSerializedFile(sfName, sceneRoot.LazyScene?.OriginalPath, out var alreadyLoaded)
                 && alreadyLoaded != null)
             {
                 targetSf = alreadyLoaded;
@@ -415,11 +415,11 @@ namespace AssetStudio.Avalonia.Services
                     Array.Empty<(string SerializedFileName, string OriginalPath)>();
                 if (!string.IsNullOrWhiteSpace(sfName)
                     && companionStageFilesBySceneSf != null
-                    && companionStageFilesBySceneSf.TryGetValue(sfName, out var foundCompanions)
+                    && companionStageFilesBySceneSf.TryGetValue(SceneDiscoveryRules.PlayerSceneKey(sfName, origPath), out var foundCompanions)
                     && foundCompanions != null
                     && foundCompanions.Count > 0)
                 {
-                    companionFiles = foundCompanions.ToArray();
+                    companionFiles = foundCompanions;
                 }
 
                 var displayName = !string.IsNullOrWhiteSpace(rec.Name)
@@ -1026,10 +1026,12 @@ namespace AssetStudio.Avalonia.Services
             }
 
             var diskPath = ResolveExistingFilePath(descriptor.OriginalPath)
-                ?? (resolveSourcePathByFileName != null && !string.IsNullOrWhiteSpace(descriptor.SerializedFileName)
-                    ? ResolveExistingFilePath(resolveSourcePathByFileName(descriptor.SerializedFileName))
-                    : null)
-                ?? ResolvePathFromProjectIndex(assetsManager, descriptor.SerializedFileName);
+                ?? (HasExplicitPlayerOrRootedPath(descriptor.OriginalPath)
+                    ? null
+                    : (resolveSourcePathByFileName != null && !string.IsNullOrWhiteSpace(descriptor.SerializedFileName)
+                        ? ResolveExistingFilePath(resolveSourcePathByFileName(descriptor.SerializedFileName))
+                        : null)
+                    ?? ResolvePathFromProjectIndex(assetsManager, descriptor.SerializedFileName, descriptor.OriginalPath));
 
             if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
             {
@@ -1068,14 +1070,16 @@ namespace AssetStudio.Avalonia.Services
                 cancellationToken.ThrowIfCancellationRequested();
                 var (compSfName, compOrigPath) = companionSpecs[i];
                 var compDiskPath = ResolveExistingFilePath(compOrigPath)
-                    ?? (resolveSourcePathByFileName != null && !string.IsNullOrWhiteSpace(compSfName)
-                        ? ResolveExistingFilePath(resolveSourcePathByFileName(compSfName))
-                        : null)
-                    ?? ResolvePathFromProjectIndex(assetsManager, compSfName);
+                    ?? (HasExplicitPlayerOrRootedPath(compOrigPath)
+                        ? null
+                        : (resolveSourcePathByFileName != null && !string.IsNullOrWhiteSpace(compSfName)
+                            ? ResolveExistingFilePath(resolveSourcePathByFileName(compSfName))
+                            : null)
+                        ?? ResolvePathFromProjectIndex(assetsManager, compSfName, compOrigPath));
 
                 if (!string.IsNullOrWhiteSpace(compDiskPath) && File.Exists(compDiskPath))
                 {
-                    if (!assetsManager.TryFindSerializedFile(compSfName, null, out var existingComp) || existingComp?.reader == null)
+                    if (!assetsManager.TryFindSerializedFile(compSfName, compDiskPath, out var existingComp) || existingComp?.reader == null)
                     {
                         beforeLoadFile?.Invoke(compDiskPath);
                         if (assetsManager.LazyLoading)
@@ -1094,7 +1098,7 @@ namespace AssetStudio.Avalonia.Services
                     }
                 }
 
-                if (assetsManager.TryFindSerializedFile(compSfName, null, out var loadedComp)
+                if (assetsManager.TryFindSerializedFile(compSfName, compDiskPath, out var loadedComp)
                     && loadedComp?.reader != null
                     && !loadedCompanions.Contains(loadedComp))
                 {
@@ -1238,13 +1242,6 @@ namespace AssetStudio.Avalonia.Services
                     return PreferSceneFilesInSameBundle(exactMatch);
                 }
 
-                var nameMatch = snapshot.FirstOrDefault(sf =>
-                    sf?.reader != null
-                    && string.Equals(sf.fileName, sfName, StringComparison.OrdinalIgnoreCase));
-                if (nameMatch != null)
-                {
-                    return PreferSceneFilesInSameBundle(nameMatch);
-                }
             }
 
             if (!string.IsNullOrWhiteSpace(sourcePath))
@@ -1379,23 +1376,51 @@ namespace AssetStudio.Avalonia.Services
             }
         }
 
-        private static string? ResolvePathFromProjectIndex(AssetsManager assetsManager, string? serializedFileName)
+        private static bool HasExplicitPlayerOrRootedPath(string? path) =>
+            !string.IsNullOrWhiteSpace(path)
+            && (UnityPlayerScope.HasPlayer(path) || Path.IsPathFullyQualified(path));
+
+        private static string? ResolvePathFromProjectIndex(
+            AssetsManager assetsManager,
+            string? serializedFileName,
+            string? referrerOriginalPath = null)
         {
             if (string.IsNullOrWhiteSpace(serializedFileName))
             {
                 return null;
             }
 
-            foreach (var handle in assetsManager.ProjectIndex.GetHandlesForFile(serializedFileName))
+            if (assetsManager.ProjectIndex.Arena.TryGetSourcePath(serializedFileName, referrerOriginalPath, null, out var scopedPath))
             {
-                var existing = ResolveExistingFilePath(handle?.OriginalPath);
-                if (!string.IsNullOrEmpty(existing))
+                var existingScoped = ResolveExistingFilePath(scopedPath);
+                if (!string.IsNullOrEmpty(existingScoped))
                 {
-                    return existing;
+                    return existingScoped;
                 }
             }
 
-            return null;
+            string? uniqueMatch = null;
+            foreach (var handle in assetsManager.ProjectIndex.GetHandlesForFile(serializedFileName))
+            {
+                var existing = ResolveExistingFilePath(handle?.OriginalPath);
+                if (string.IsNullOrEmpty(existing))
+                {
+                    continue;
+                }
+
+                if (referrerOriginalPath != null && !UnityPlayerScope.IsSamePlayer(referrerOriginalPath, existing))
+                {
+                    continue;
+                }
+
+                if (uniqueMatch != null && !IsSamePath(uniqueMatch, existing))
+                {
+                    return null;
+                }
+                uniqueMatch = existing;
+            }
+
+            return uniqueMatch;
         }
 
         private static bool IsSamePath(string? a, string? b)

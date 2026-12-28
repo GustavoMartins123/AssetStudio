@@ -771,10 +771,13 @@ public sealed class ModdingCoordinator
             && texEdit.TargetFileId - 1 < materialSourceFile.m_Externals.Count)
         {
             var ext = materialSourceFile.m_Externals[texEdit.TargetFileId - 1];
+            string? ownerSourcePath = materialSourceFile.originalPath ?? materialSourcePath;
             foreach (var candidateName in EnumerateExternalCandidateFileNames(ext))
             {
                 serializedEntryName ??= candidateName;
-                if (assetsManager.TryFindIndexedAssetByFileNameAndPathId(
+                if (assetsManager.TryFindIndexedAssetForReference(
+                    ownerSourcePath,
+                    ext?.pathName,
                     candidateName,
                     texEdit.TargetPathId,
                     out _,

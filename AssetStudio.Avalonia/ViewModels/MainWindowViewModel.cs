@@ -436,6 +436,7 @@ namespace AssetStudio.Avalonia.ViewModels
             Export = export ?? new ExportViewModel(effectiveDispatch);
             SceneHierarchy = sceneHierarchy ?? new SceneHierarchyViewModel(effectiveDispatch);
             ProjectSession = projectSession ?? new ProjectSessionViewModel(effectiveDispatch);
+            Scene3DPreview.ActiveSourceChanged += ProjectSession.SetActiveSceneSource;
             MediaPlayback = mediaPlayback ?? new MediaPlaybackViewModel(effectiveDispatch);
             Options = options ?? new WindowOptionsViewModel();
             UpdateState = updateState ?? new AppUpdateViewModel();
@@ -3314,6 +3315,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SessionRecovery.Dispose();
             WorkspaceTabs.Dispose();
             WorkspaceLayout.Dispose();
+            Scene3DPreview.ActiveSourceChanged -= ProjectSession.SetActiveSceneSource;
             Scene3DPreview.DetachEffectsLocalization();
             Localization.Dispose();
             if (_ownsTaskCenterService)

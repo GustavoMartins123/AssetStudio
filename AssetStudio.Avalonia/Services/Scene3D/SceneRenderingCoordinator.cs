@@ -1159,6 +1159,48 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }, Scene3DUiDispatchPriority.Render);
     }
 
+    internal static string? ResolveDiskPathForActiveScene(
+        AssetsManager assetsManager,
+        string serializedFileName,
+        string? activeSceneSourcePath,
+        Func<string, string?> fallbackResolver)
+    {
+        if (string.IsNullOrWhiteSpace(serializedFileName))
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(activeSceneSourcePath)
+            && UnityPlayerScope.GetDataDirectory(activeSceneSourcePath) != null)
+        {
+            if (assetsManager.ProjectIndex.Arena.TryGetSourcePath(serializedFileName, activeSceneSourcePath, null, out var scoped)
+                && System.IO.File.Exists(scoped))
+            {
+                return scoped;
+            }
+
+            string? fallback = fallbackResolver(serializedFileName);
+            return !string.IsNullOrWhiteSpace(fallback) && UnityPlayerScope.IsSamePlayer(activeSceneSourcePath, fallback)
+                ? fallback
+                : null;
+        }
+
+        return fallbackResolver(serializedFileName);
+    }
+
+    private static bool MatchesPlayerScope(SerializedFile sf, string? preferredOriginalPath, string? activeSourcePath)
+    {
+        string? scope = !string.IsNullOrWhiteSpace(preferredOriginalPath)
+            ? preferredOriginalPath
+            : activeSourcePath;
+        if (string.IsNullOrWhiteSpace(scope) || UnityPlayerScope.GetDataDirectory(scope) == null)
+        {
+            return true;
+        }
+
+        return UnityPlayerScope.IsSamePlayer(scope, sf.originalPath);
+    }
+
     public TerrainData? ResolveTerrainDataEphemeral(string sourceFileName, long pathId)
     {
         if (string.IsNullOrEmpty(sourceFileName) || pathId == 0)
@@ -1166,11 +1208,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return null;
         }
 
+        string? activeSourcePath = _host.ActiveSceneSourcePath;
         var files = _host.AssetsManager.assetsFileList;
         for (int i = 0; i < files.Count; i++)
         {
             var sf = files[i];
-            if (!string.Equals(sf.fileName, sourceFileName, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(sf.fileName, sourceFileName, StringComparison.OrdinalIgnoreCase)
+                || !MatchesPlayerScope(sf, preferredOriginalPath: null, activeSourcePath))
             {
                 continue;
             }
@@ -1189,20 +1233,30 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return null;
         }
 
+        string? preferredPath = unique.MeshOriginalPath;
+        string? activeSourcePath = _host.ActiveSceneSourcePath;
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        Mesh? playerScopedMatch = null;
         var files = _host.AssetsManager.assetsFileList;
         for (int i = 0; i < files.Count; i++)
         {
             var sf = files[i];
-            if (!string.Equals(sf.fileName, unique.MeshSourceFileName, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(sf.fileName, unique.MeshSourceFileName, StringComparison.OrdinalIgnoreCase)
+                || !MatchesPlayerScope(sf, preferredPath, activeSourcePath))
             {
                 continue;
             }
             if (sf.ObjectsDic != null && sf.ObjectsDic.TryGetValue(unique.MeshPathId, out var obj) && obj is Mesh m)
             {
-                return m;
+                if (!string.IsNullOrWhiteSpace(preferredPath)
+                    && string.Equals(sf.originalPath, preferredPath, pathComparison))
+                {
+                    return m;
+                }
+                playerScopedMatch ??= m;
             }
         }
-        return null;
+        return playerScopedMatch;
     }
 
     public async Task<global::AssetStudio.Avalonia.MeshPreviewControl.Scene3DGpuPickOutcome?> PickItemOnGpuAsync(
@@ -2380,7 +2434,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             _host.AssetsManager,
             _host.ResolveDiskPath,
             Scene3DShaderAssetSession.DefaultMaxOpenBundles,
-            isProjectScanComplete: _host.IsProjectScanComplete);
+            isProjectScanComplete: _host.IsProjectScanComplete)
+        {
+            ReferrerOriginalPath = _host.ActiveSceneSourcePath
+        };
         _state.Snapshot = snapshot;
         _state.PreparationOrder = new(() => Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot));
         _state.HasMoreToPrepare = snapshot.Items.Count > 0;

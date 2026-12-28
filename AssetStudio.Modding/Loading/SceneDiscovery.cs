@@ -48,9 +48,12 @@ namespace AssetStudio.Modding
             var sources = new SceneSourceIndex();
             sources.Collect(assetsManager, handles, metadata, result);
 
-            if (metadata.BuildSettingsMappings.Count == 0 && sources.BuildSettingsFilesToProbe.Count > 0)
+            if (sources.BuildSettingsFilesToProbe.Count > 0)
             {
-                ProbeHeaders(assetsManager, sources.BuildSettingsFilesToProbe, metadata);
+                foreach (var mapping in metadata.BuildSettingsMappings)
+                    sources.BuildSettingsFilesToProbe.Remove(mapping.SourceOriginalPath);
+                if (sources.BuildSettingsFilesToProbe.Count > 0)
+                    ProbeHeaders(assetsManager, sources.BuildSettingsFilesToProbe, metadata);
             }
 
             var catalogs = catalogsOverride
@@ -83,14 +86,13 @@ namespace AssetStudio.Modding
         internal static string? ResolveCatalogBundle(
             ParsedAddressablesCatalog catalog, CatalogAssetEntry entry, string? folderPath)
         {
-            var path = !string.IsNullOrWhiteSpace(entry.PrimaryBundleInternalId)
-                ? AddressablesCatalogDependencyResolver.TryResolveLocalBundlePath(catalog, entry.PrimaryBundleInternalId, folderPath)
-                : null;
-            if (string.IsNullOrEmpty(path) && !string.IsNullOrWhiteSpace(entry.PrimaryBundleFileName))
-            {
-                path = AddressablesCatalogDependencyResolver.TryResolveLocalBundlePath(catalog, entry.PrimaryBundleFileName, folderPath);
-            }
-            return path;
+            var catalogSource = string.IsNullOrEmpty(catalog.CatalogPath) ? catalog.CatalogDirectory : catalog.CatalogPath;
+            var bundleId = string.IsNullOrWhiteSpace(entry.PrimaryBundleInternalId)
+                ? entry.PrimaryBundleFileName
+                : entry.PrimaryBundleInternalId;
+            var path = AddressablesCatalogDependencyResolver.TryResolveLocalBundlePath(catalog, bundleId, folderPath);
+            return path != null && (UnityPlayerScope.IsSamePlayer(catalogSource, path)
+                || UnityPlayerScope.MatchesReference(catalogSource, bundleId, path)) ? path : null;
         }
 
         private static void ProbeMultiSceneBundles(
@@ -101,7 +103,7 @@ namespace AssetStudio.Modding
         {
             var addressablesScenesPerBundle = new Dictionary<string, int>(PathComparer);
             var existingBundleScenePaths = new HashSet<string>(
-                metadata.BundleScenes.Select(static s => NormalizeScenePath(s.ScenePath)).Where(static p => p.Length > 0),
+                metadata.BundleScenes.Select(static s => PlayerSceneKey(NormalizeScenePath(s.ScenePath), s.EntryOriginalPath)),
                 StringComparer.OrdinalIgnoreCase);
             var multiSceneBundlesToProbe = new HashSet<string>(PathComparer);
 
@@ -121,7 +123,7 @@ namespace AssetStudio.Modding
                         addressablesScenesPerBundle.TryGetValue(resolvedBundle, out var prevCount);
                         var nextCount = prevCount + 1;
                         addressablesScenesPerBundle[resolvedBundle] = nextCount;
-                        if (nextCount > 1 && !existingBundleScenePaths.Contains(normScene))
+                        if (nextCount > 1 && !existingBundleScenePaths.Contains(PlayerSceneKey(normScene, resolvedBundle)))
                         {
                             multiSceneBundlesToProbe.Add(resolvedBundle);
                         }
@@ -139,7 +141,7 @@ namespace AssetStudio.Modding
         {
             foreach (var kvp in sources.BundleContainerFilesByPath)
             {
-                var scenePath = kvp.Key;
+                var scenePath = kvp.Value.ScenePath;
                 var displayName = BuildSettings.ExtractSceneDisplayName(scenePath);
                 metadata.BundleScenes.Add(new IndexedSceneRecord
                 {
@@ -214,7 +216,7 @@ namespace AssetStudio.Modding
                 return true;
             }
 
-            var hasReindexedBuildSettings = false;
+            var reindexedBuilds = new HashSet<string>(PathComparer);
             if (incrementalReindexedPaths != null && collector != null)
             {
                 var bsMappings = new List<(string LevelFileName, int BuildIndex, string ScenePath, string SourceOriginalPath)>();
@@ -227,8 +229,7 @@ namespace AssetStudio.Modding
                 {
                     if (IsPathInSet(bsMappings[i].SourceOriginalPath, incrementalReindexedPaths))
                     {
-                        hasReindexedBuildSettings = true;
-                        break;
+                        reindexedBuilds.Add(BuildDirectory(bsMappings[i].SourceOriginalPath));
                     }
                 }
             }
@@ -275,7 +276,8 @@ namespace AssetStudio.Modding
                     }
 
                     if (IsPathInSet(scene.EntryOriginalPath, incrementalReindexedPaths)
-                        || (hasReindexedBuildSettings && string.Equals(scene.SourceKind, "BuildSettings", StringComparison.OrdinalIgnoreCase)))
+                        || (string.Equals(scene.SourceKind, "BuildSettings", StringComparison.OrdinalIgnoreCase)
+                            && reindexedBuilds.Contains(BuildDirectory(scene.EntryOriginalPath))))
                     {
                         reindexedScenes.Add(new IndexedSceneRecord
                         {
@@ -301,7 +303,7 @@ namespace AssetStudio.Modding
                         existingScenes,
                         reindexedScenes,
                         incrementalReindexedPaths,
-                        hasReindexedBuildSettings);
+                        reindexedBuilds);
                     succeeded &= sqliteCache.SaveScenes(folderPath, signature, mergedScenes, replaceExisting: true);
                 }
             }
@@ -314,15 +316,17 @@ namespace AssetStudio.Modding
             return succeeded;
         }
 
+        private static string BuildDirectory(string? path) =>
+            UnityPlayerScope.GetDataDirectory(path) ?? NormalizeSceneStatsPath(Path.GetDirectoryName(path));
+
         private static List<IndexedSceneRecord> MergeIncrementalScenes(
             IReadOnlyList<IndexedSceneRecord> existingScenes,
             IReadOnlyList<IndexedSceneRecord> reindexedScenes,
             IReadOnlySet<string> reindexedPaths,
-            bool hasReindexedBuildSettings)
+            IReadOnlySet<string> reindexedBuilds)
         {
             var supersededPathAndOrig = new HashSet<string>(PathComparer);
             var supersededPathContainerKind = new HashSet<string>(PathComparer);
-            var supersededBuildIndices = new HashSet<int>();
 
             for (var i = 0; i < reindexedScenes.Count; i++)
             {
@@ -334,13 +338,7 @@ namespace AssetStudio.Modding
                 }
                 if (normScene.Length > 0 && !string.IsNullOrWhiteSpace(s.ContainerKey))
                 {
-                    supersededPathContainerKind.Add($"{normScene}\u001f{s.ContainerKey}\u001f{s.SourceKind}");
-                }
-                if (hasReindexedBuildSettings
-                    && string.Equals(s.SourceKind, "BuildSettings", StringComparison.OrdinalIgnoreCase)
-                    && s.BuildIndex >= 0)
-                {
-                    supersededBuildIndices.Add(s.BuildIndex);
+                    supersededPathContainerKind.Add(PlayerSceneKey($"{normScene}\u001f{s.ContainerKey}\u001f{s.SourceKind}", s.EntryOriginalPath));
                 }
             }
 
@@ -368,15 +366,13 @@ namespace AssetStudio.Modding
 
                 if (normScene.Length > 0
                     && !string.IsNullOrWhiteSpace(existing.ContainerKey)
-                    && supersededPathContainerKind.Contains($"{normScene}\u001f{existing.ContainerKey}\u001f{existing.SourceKind}"))
+                    && supersededPathContainerKind.Contains(PlayerSceneKey($"{normScene}\u001f{existing.ContainerKey}\u001f{existing.SourceKind}", existing.EntryOriginalPath)))
                 {
                     continue;
                 }
 
-                if (hasReindexedBuildSettings
-                    && string.Equals(existing.SourceKind, "BuildSettings", StringComparison.OrdinalIgnoreCase)
-                    && existing.BuildIndex >= 0
-                    && supersededBuildIndices.Contains(existing.BuildIndex))
+                if (string.Equals(existing.SourceKind, "BuildSettings", StringComparison.OrdinalIgnoreCase)
+                    && reindexedBuilds.Contains(BuildDirectory(existing.EntryOriginalPath)))
                 {
                     continue;
                 }

@@ -174,7 +174,7 @@ namespace AssetStudio.Modding
                 var localMaterialTextureSlotsCache = new Dictionary<Material, Dictionary<string, Texture2D?>>();
                 var localSemanticRelations = new SemanticAssetRelations();
 
-                var sharedExternalLookup = BuildSharedExternalFileLookup(assetsFileList);
+                var sharedExternalLookup = LoadedExternalIndex.Create(assetsFileList);
                 var fileResults = new AssetReferenceIndexBuildResult?[assetsFileList.Count];
                 Parallel.For(0, assetsFileList.Count, CreateSemanticGraphParallelOptions(0, cancellationToken), index =>
                 {
@@ -280,7 +280,7 @@ namespace AssetStudio.Modding
             long linkStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
             try
             {
-                var sharedExternalLookup = BuildSharedExternalFileLookup(assetsFileList);
+                var sharedExternalLookup = LoadedExternalIndex.Create(assetsFileList);
                 if (assetsFileList.Count == 1 || maxDegreeOfParallelism == 1)
                 {
                     for (int i = 0; i < assetsFileList.Count; i++)
@@ -327,18 +327,12 @@ namespace AssetStudio.Modding
             }
         }
 
-        private static Dictionary<string, SerializedFile>? BuildSharedExternalFileLookup(IReadOnlyList<SerializedFile> assetsFileList)
-            => FileSemanticLookupContext.BuildSharedLookup(assetsFileList);
-
-        private static Dictionary<string, SerializedFile>? BuildSharedExternalFileLookup(AssetsManager? assetsManager)
-            => FileSemanticLookupContext.BuildSharedLookup(assetsManager);
-
         internal static AssetReferenceIndexBuildResult BuildAssetReferenceIndexForFile(SerializedFile file)
             => BuildAssetReferenceIndexForFile(file, sharedExternalFileLookup: null, CancellationToken.None);
 
-        internal static AssetReferenceIndexBuildResult BuildAssetReferenceIndexForFile(
+        private static AssetReferenceIndexBuildResult BuildAssetReferenceIndexForFile(
             SerializedFile file,
-            Dictionary<string, SerializedFile>? sharedExternalFileLookup,
+            LoadedExternalIndex? sharedExternalFileLookup,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1004,73 +998,60 @@ namespace AssetStudio.Modding
 
         // --- Semantic Resolution ---
 
-        private static SerializedFile? TryGetLoadedTargetFileForPPtr(SerializedFile? sourceFile, int fileId)
+        private static string SourcePath(SerializedFile file) =>
+            string.IsNullOrEmpty(file.originalPath) ? file.fullName ?? string.Empty : file.originalPath;
+
+        private static string ReferencePath(FileIdentifier external) =>
+            string.IsNullOrEmpty(external.pathName) ? external.fileName : external.pathName;
+
+        private static string ReferenceName(FileIdentifier external) =>
+            AssetIndexArena.NormalizeSerializedFileName(string.IsNullOrEmpty(external.fileName) ? external.pathName : external.fileName);
+
+        private readonly record struct LoadedTarget(SerializedFile? File, bool Ambiguous = false);
+
+        private static LoadedTarget ResolveLoadedTarget(SerializedFile? sourceFile, int fileId)
         {
-            if (sourceFile == null)
-            {
-                return null;
-            }
-
+            if (sourceFile == null || fileId < 0)
+                return default;
             if (fileId == 0)
-            {
-                return sourceFile;
-            }
-
-            if (fileId < 0 || sourceFile.m_Externals == null || fileId - 1 >= sourceFile.m_Externals.Count)
-            {
-                return null;
-            }
+                return new LoadedTarget(sourceFile);
+            if (sourceFile.m_Externals == null || fileId > sourceFile.m_Externals.Count
+                || sourceFile.m_Externals[fileId - 1] is not { } external)
+                return default;
 
             var activeContext = t_activeFileLookupContext;
             if (activeContext != null && ReferenceEquals(activeContext.SourceFile, sourceFile))
-            {
                 return activeContext.GetLoadedExternalFile(fileId);
-            }
 
             var assetsManager = sourceFile.assetsManager;
             if (assetsManager == null)
-            {
-                return null;
-            }
-
-            var external = sourceFile.m_Externals[fileId - 1];
-            if (external == null)
-            {
-                return null;
-            }
+                return default;
 
             lock (assetsManager.loadLock)
             {
-                var assetsFileList = assetsManager.assetsFileList;
-                for (var i = 0; i < assetsFileList.Count; i++)
-                {
-                    var candidate = assetsFileList[i];
-                    if (candidate != null && IsExternalSerializedFileMatch(candidate, external))
-                    {
-                        return candidate;
-                    }
-                }
+                return SelectLoadedTarget(sourceFile, external, assetsManager.assetsFileList, ReferenceName(external));
             }
-
-            return null;
         }
 
-        private static bool IsExternalSerializedFileMatch(SerializedFile candidate, FileIdentifier external)
+        private static LoadedTarget SelectLoadedTarget(
+            SerializedFile sourceFile, FileIdentifier external, IReadOnlyList<SerializedFile> candidates, string? requiredName = null)
         {
-            var extFile = GetSemanticFileName(external.fileName);
-            if (!string.IsNullOrEmpty(extFile)
-                && (string.Equals(GetSemanticFileName(candidate.fileName), extFile, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(GetSemanticFileName(candidate.originalPath), extFile, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(GetSemanticFileName(candidate.fullName), extFile, StringComparison.OrdinalIgnoreCase)))
+            SerializedFile? target = null;
+            var source = SourcePath(sourceFile);
+            var reference = ReferencePath(external);
+            for (var i = 0; i < candidates.Count; i++)
             {
-                return true;
+                var candidate = candidates[i];
+                if (candidate == null || (requiredName != null
+                    && !string.Equals(AssetIndexArena.NormalizeSerializedFileName(candidate.fileName), requiredName, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                if (!UnityPlayerScope.MatchesReference(source, reference, SourcePath(candidate)))
+                    continue;
+                if (target != null && !ReferenceEquals(target, candidate))
+                    return new LoadedTarget(null, Ambiguous: true);
+                target = candidate;
             }
-
-            var extPathFile = GetSemanticFileName(external.pathName);
-            return !string.IsNullOrEmpty(extPathFile)
-                && (string.Equals(GetSemanticFileName(candidate.fileName), extPathFile, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(GetSemanticFileName(candidate.originalPath), extPathFile, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(GetSemanticFileName(candidate.fullName), extPathFile, StringComparison.OrdinalIgnoreCase));
+            return new LoadedTarget(target);
         }
 
         private static T? TryGetLoadedObjectNoDeserialize<T>(SerializedFile? sourceFile, PPtr<T>? pptr)
@@ -1088,20 +1069,7 @@ namespace AssetStudio.Modding
                 return null;
             }
 
-            SerializedFile? targetFile;
-            if (pptr.m_FileID == 0)
-            {
-                targetFile = sourceFile;
-            }
-            else if (sourceFile != null)
-            {
-                targetFile = TryGetLoadedTargetFileForPPtr(sourceFile, pptr.m_FileID);
-            }
-            else
-            {
-                pptr.TryGetAssetsFile(out targetFile);
-            }
-
+            var targetFile = ResolveLoadedTarget(pptr.OwnerFile ?? sourceFile, pptr.m_FileID).File;
             if (targetFile == null)
             {
                 return null;
@@ -1145,9 +1113,9 @@ namespace AssetStudio.Modding
 
             if (fileId == 0)
             {
-                if (sourceFile.ObjectInfoDic != null && sourceFile.ObjectInfoDic.TryGetValue(pathId, out var objInfo))
+                if (sourceFile.TryGetObjectClassId(pathId, out var classId))
                 {
-                    var actualType = ClassIDTypeHelper.FromClassId(objInfo.classID);
+                    var actualType = ClassIDTypeHelper.FromClassId(classId);
                     if (expectedType != null && !IsCompatibleSemanticClassId(actualType, expectedType.Value))
                     {
                         return false;
@@ -1180,15 +1148,6 @@ namespace AssetStudio.Modding
                     }
                 }
 
-                if (expectedType != null)
-                {
-                    var fallbackUniqueId = hasActiveContext
-                        ? activeContext!.BuildLocalUniqueId(pathId)
-                        : AssetHandle.BuildUniqueID(sourceFile, pathId);
-                    resolved = new ResolvedSemanticPPtr(expectedType.Value, fallbackUniqueId);
-                    return true;
-                }
-
                 return false;
             }
 
@@ -1202,18 +1161,17 @@ namespace AssetStudio.Modding
                     return true;
                 }
 
-                if (!cachedEntry.Resolved.IsValid)
-                {
-                    return false;
-                }
+                return false;
             }
 
-            var loadedTarget = TryGetLoadedTargetFileForPPtr(sourceFile, fileId);
-            if (loadedTarget != null)
+            var loaded = ResolveLoadedTarget(sourceFile, fileId);
+            if (loaded.Ambiguous)
+                return false;
+            if (loaded.File is { } loadedTarget)
             {
-                if (loadedTarget.ObjectInfoDic != null && loadedTarget.ObjectInfoDic.TryGetValue(pathId, out var targetInfo))
+                if (loadedTarget.TryGetObjectClassId(pathId, out var targetClassId))
                 {
-                    var actualType = ClassIDTypeHelper.FromClassId(targetInfo.classID);
+                    var actualType = ClassIDTypeHelper.FromClassId(targetClassId);
                     var uid = AssetHandle.BuildUniqueID(loadedTarget, pathId);
                     var candidateResolved = new ResolvedSemanticPPtr(actualType, uid);
                     if (hasActiveContext)
@@ -1254,17 +1212,13 @@ namespace AssetStudio.Modding
                     }
                 }
 
-                if (expectedType != null)
-                {
-                    resolved = new ResolvedSemanticPPtr(expectedType.Value, AssetHandle.BuildUniqueID(loadedTarget, pathId));
-                    return true;
-                }
+                return false;
             }
 
             if (TryFindSemanticArenaMatchForPPtr(sourceFile, fileId, pathId, expectedType, out var matchedIndex, out var matchedType, out var matchedUniqueId))
             {
                 var matchedResolved = new ResolvedSemanticPPtr(matchedType, matchedUniqueId);
-                if (hasActiveContext && expectedType == null)
+                if (hasActiveContext)
                 {
                     activeContext!.CacheExternalPPtr(fileId, pathId, matchedResolved, matchedIndex);
                 }
@@ -1313,168 +1267,18 @@ namespace AssetStudio.Modding
             }
 
             var activeContext = t_activeFileLookupContext;
-            string? cand1;
-            string? cand2;
-            string? cand3;
-            if (activeContext != null && ReferenceEquals(activeContext.SourceFile, sourceFile))
-            {
-                (cand1, cand2, cand3) = activeContext.GetExternalNameCandidates(fileId);
-            }
-            else
-            {
-                GetExternalFileNameCandidates(external, out cand1, out cand2, out cand3);
-            }
-
-            // Fast O(1) path via AssetIndexArena._originIdsByFileName + _indexByKey (zero handle allocations).
-            var typeMismatchCandidate = false;
-            if (TryProbeExternalCandidate(assetsManager, cand1, pathId, expectedType, out arenaIndex, out actualType, out uniqueId, ref typeMismatchCandidate)
-                || TryProbeExternalCandidate(assetsManager, cand2, pathId, expectedType, out arenaIndex, out actualType, out uniqueId, ref typeMismatchCandidate)
-                || TryProbeExternalCandidate(assetsManager, cand3, pathId, expectedType, out arenaIndex, out actualType, out uniqueId, ref typeMismatchCandidate))
-            {
-                return true;
-            }
-
-            if (!typeMismatchCandidate)
-            {
+            var name = activeContext != null && ReferenceEquals(activeContext.SourceFile, sourceFile)
+                ? activeContext.GetExternalName(fileId)
+                : ReferenceName(external);
+            if (!assetsManager.TryFindIndexedAssetForReference(SourcePath(sourceFile), ReferencePath(external), name, pathId,
+                    out var index, out var type, out var id, out _)
+                || (expectedType.HasValue && !IsCompatibleSemanticClassId(type, expectedType.Value)))
                 return false;
-            }
 
-            // Rare fallback: multiple origins share the same fileName and PathID with different ClassIDTypes.
-            var arena = projectIndex.Arena;
-            var bestIndex = -1;
-            var bestScore = int.MinValue;
-            var bestType = ClassIDType.UnknownType;
-            var bestUniqueId = string.Empty;
-            ProbeFallbackIndicesForCandidate(arena, cand1, pathId, expectedType, external, sourceFile, ref bestIndex, ref bestScore, ref bestType, ref bestUniqueId);
-            ProbeFallbackIndicesForCandidate(arena, cand2, pathId, expectedType, external, sourceFile, ref bestIndex, ref bestScore, ref bestType, ref bestUniqueId);
-            ProbeFallbackIndicesForCandidate(arena, cand3, pathId, expectedType, external, sourceFile, ref bestIndex, ref bestScore, ref bestType, ref bestUniqueId);
-
-            if (bestIndex >= 0)
-            {
-                arenaIndex = bestIndex;
-                actualType = bestType;
-                uniqueId = bestUniqueId;
-                return true;
-            }
-
-            return false;
-        }
-
-        private static bool TryProbeExternalCandidate(
-            AssetsManager assetsManager,
-            string? candidateFileName,
-            long pathId,
-            ClassIDType? expectedType,
-            out int arenaIndex,
-            out ClassIDType actualType,
-            out string uniqueId,
-            ref bool typeMismatchCandidate)
-        {
-            arenaIndex = -1;
-            actualType = ClassIDType.UnknownType;
-            uniqueId = string.Empty;
-            if (string.IsNullOrEmpty(candidateFileName))
-            {
-                return false;
-            }
-
-            if (!assetsManager.TryFindIndexedAssetByFileNameAndPathId(candidateFileName, pathId, out var idx, out var foundType, out var foundUniqueId, out _))
-            {
-                return false;
-            }
-
-            if (expectedType == null || IsCompatibleSemanticClassId(foundType, expectedType.Value))
-            {
-                arenaIndex = idx;
-                actualType = foundType;
-                uniqueId = foundUniqueId;
-                return true;
-            }
-
-            typeMismatchCandidate = true;
-            return false;
-        }
-
-        private static void ProbeFallbackIndicesForCandidate(
-            AssetIndexArena arena,
-            string? candidateFileName,
-            long pathId,
-            ClassIDType? expectedType,
-            FileIdentifier external,
-            SerializedFile sourceFile,
-            ref int bestIndex,
-            ref int bestScore,
-            ref ClassIDType bestType,
-            ref string bestUniqueId)
-        {
-            if (string.IsNullOrEmpty(candidateFileName))
-            {
-                return;
-            }
-
-            var indices = arena.GetIndicesForFile(candidateFileName);
-            for (var i = 0; i < indices.Length; i++)
-            {
-                var idx = indices[i];
-                if (arena.GetPathId(idx) != pathId)
-                {
-                    continue;
-                }
-
-                var foundType = arena.GetType(idx);
-                if (expectedType != null && !IsCompatibleSemanticClassId(foundType, expectedType.Value))
-                {
-                    continue;
-                }
-
-                var origin = arena.GetOrigin(idx);
-                var score = ScoreSemanticOriginMatch(origin, arena.GetSourceFile(idx), external, sourceFile);
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    bestIndex = idx;
-                    bestType = foundType;
-                    bestUniqueId = arena.GetUniqueId(idx);
-                }
-            }
-        }
-
-        private static void GetExternalFileNameCandidates(FileIdentifier external, out string? cand1, out string? cand2, out string? cand3)
-        {
-            cand1 = !string.IsNullOrWhiteSpace(external.fileName) ? external.fileName : null;
-            cand2 = null;
-            cand3 = null;
-
-            if (!string.IsNullOrWhiteSpace(external.fileName))
-            {
-                var fileLeaf = GetSemanticFileName(external.fileName);
-                if (!string.IsNullOrEmpty(fileLeaf) && !string.Equals(fileLeaf, cand1, StringComparison.OrdinalIgnoreCase))
-                {
-                    cand2 = fileLeaf;
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(external.pathName))
-            {
-                var pathLeaf = GetSemanticFileName(external.pathName);
-                if (!string.IsNullOrEmpty(pathLeaf)
-                    && !string.Equals(pathLeaf, cand1, StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(pathLeaf, cand2, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (cand1 == null) cand1 = pathLeaf;
-                    else if (cand2 == null) cand2 = pathLeaf;
-                    else cand3 = pathLeaf;
-                }
-
-                if (!string.Equals(external.pathName, cand1, StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(external.pathName, cand2, StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(external.pathName, cand3, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (cand1 == null) cand1 = external.pathName;
-                    else if (cand2 == null) cand2 = external.pathName;
-                    else if (cand3 == null) cand3 = external.pathName;
-                }
-            }
+            arenaIndex = index;
+            actualType = type;
+            uniqueId = id;
+            return true;
         }
 
         public static AssetHandle? GetSemanticHandleFromPPtr(SerializedFile sourceFile, PPtr<AssetStudio.Object> pptr)
@@ -1484,20 +1288,17 @@ namespace AssetStudio.Modding
                 return null;
             }
 
+            sourceFile = pptr.OwnerFile ?? sourceFile;
             if (pptr.m_FileID == 0)
             {
                 return sourceFile.assetsManager.ProjectIndex.GetHandle(sourceFile, pptr.m_PathID);
             }
 
-            var targetFile = TryGetLoadedTargetFileForPPtr(sourceFile, pptr.m_FileID);
-            if (targetFile != null)
-            {
-                var handle = sourceFile.assetsManager.ProjectIndex.GetHandle(targetFile, pptr.m_PathID);
-                if (handle != null)
-                {
-                    return handle;
-                }
-            }
+            var target = ResolveLoadedTarget(sourceFile, pptr.m_FileID);
+            if (target.Ambiguous)
+                return null;
+            if (target.File != null)
+                return sourceFile.assetsManager.ProjectIndex.GetHandle(target.File, pptr.m_PathID);
 
             return FindSemanticHandleForPPtr(sourceFile, pptr.m_FileID, pptr.m_PathID, expectedType: null);
         }
@@ -1613,9 +1414,7 @@ namespace AssetStudio.Modding
                 return loaded;
             }
 
-            var targetFile = pptr.m_FileID == 0
-                ? sourceFile
-                : TryGetLoadedTargetFileForPPtr(sourceFile, pptr.m_FileID);
+            var targetFile = ResolveLoadedTarget(pptr.OwnerFile ?? sourceFile, pptr.m_FileID).File;
             if (targetFile == null)
             {
                 return null;
@@ -1682,7 +1481,7 @@ namespace AssetStudio.Modding
                 return string.Empty;
             }
 
-            return TryResolveSemanticPPtrInfo(sourceFile, pptr.m_FileID, pptr.m_PathID, expectedType, out var resolved)
+            return TryResolveSemanticPPtrInfo(pptr.OwnerFile ?? sourceFile, pptr.m_FileID, pptr.m_PathID, expectedType, out var resolved)
                 ? resolved.UniqueId
                 : string.Empty;
         }
@@ -1732,54 +1531,6 @@ namespace AssetStudio.Modding
             }
 
             return null;
-        }
-
-        private static int ScoreSemanticOriginMatch(SourceOriginRecord origin, SerializedFile? originSourceFile, FileIdentifier external, SerializedFile sourceFile)
-        {
-            var score = 0;
-            if (IsSameSemanticSource(origin.OriginalPath, external.pathName)
-                || IsSameSemanticSource(originSourceFile?.originalPath, external.pathName)
-                || IsSameSemanticSource(originSourceFile?.fullName, external.pathName))
-            {
-                score += 100;
-            }
-
-            if (IsSameSemanticSource(origin.SerializedFileName, external.fileName)
-                || IsSameSemanticSource(originSourceFile?.fileName, external.fileName))
-            {
-                score += 50;
-            }
-
-            var externalPathFileName = GetSemanticFileName(external.pathName);
-            if (!string.IsNullOrEmpty(externalPathFileName)
-                && (IsSameSemanticSource(GetSemanticFileName(origin.OriginalPath), externalPathFileName)
-                    || IsSameSemanticSource(origin.SerializedFileName, externalPathFileName)
-                    || IsSameSemanticSource(originSourceFile?.fileName, externalPathFileName)))
-            {
-                score += 25;
-            }
-
-            var sourceDirectory = Path.GetDirectoryName(sourceFile.originalPath ?? sourceFile.fullName ?? string.Empty);
-            var handleDirectory = Path.GetDirectoryName(origin.OriginalPath ?? originSourceFile?.originalPath ?? string.Empty);
-            if (!string.IsNullOrEmpty(sourceDirectory)
-                && !string.IsNullOrEmpty(handleDirectory)
-                && string.Equals(sourceDirectory, handleDirectory, StringComparison.OrdinalIgnoreCase))
-            {
-                score += 10;
-            }
-
-            return score;
-        }
-
-        private static string GetSemanticFileName(string? path)
-        {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                return string.Empty;
-            }
-
-            var normalized = path.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
-            return Path.GetFileName(normalized);
         }
 
         public static bool IsSameSemanticSource(string? left, string? right)
@@ -2567,7 +2318,7 @@ namespace AssetStudio.Modding
                         }
                     }
 
-                    var sharedBatchExternalLookup = BuildSharedExternalFileLookup(assetsManager);
+                    var sharedBatchExternalLookup = LoadedExternalIndex.Create(assetsManager);
                     var perFileRelations = new SemanticAssetRelations?[flattenedFiles.Count];
                     Parallel.For(0, flattenedFiles.Count, parallelOptions, flatIndex =>
                     {
@@ -3252,10 +3003,69 @@ namespace AssetStudio.Modding
             public bool IsValid => !string.IsNullOrEmpty(UniqueId);
         }
 
+        private sealed class LoadedExternalIndex
+        {
+            private readonly Dictionary<string, SerializedFile> _files;
+            private Dictionary<string, List<SerializedFile>>? _collisions;
+
+            private LoadedExternalIndex(IReadOnlyList<SerializedFile> files)
+            {
+                _files = new Dictionary<string, SerializedFile>(files.Count, StringComparer.OrdinalIgnoreCase);
+                for (var i = 0; i < files.Count; i++)
+                {
+                    var file = files[i];
+                    if (file == null)
+                        continue;
+                    var name = AssetIndexArena.NormalizeSerializedFileName(file.fileName);
+                    if (name.Length == 0 || _files.TryAdd(name, file))
+                        continue;
+                    _collisions ??= new(StringComparer.OrdinalIgnoreCase);
+                    if (!_collisions.TryGetValue(name, out var matches))
+                        _collisions.Add(name, matches = new List<SerializedFile> { _files[name] });
+                    matches.Add(file);
+                }
+            }
+
+            public static LoadedExternalIndex? Create(AssetsManager? manager)
+            {
+                if (manager == null)
+                    return null;
+
+                SerializedFile[] files;
+                lock (manager.loadLock)
+                {
+                    if (manager.assetsFileList.Count == 0)
+                        return null;
+                    files = manager.assetsFileList.ToArray();
+                }
+                return new LoadedExternalIndex(files);
+            }
+
+            public static LoadedExternalIndex? Create(IReadOnlyList<SerializedFile> files)
+            {
+                for (var i = 0; i < files.Count; i++)
+                {
+                    if (files[i]?.assetsManager is { } manager)
+                        return Create(manager) ?? new LoadedExternalIndex(files);
+                }
+                return files.Count == 0 ? null : new LoadedExternalIndex(files);
+            }
+
+            public LoadedTarget Resolve(SerializedFile source, FileIdentifier external, string name)
+            {
+                if (_collisions != null && _collisions.TryGetValue(name, out var matches))
+                    return SelectLoadedTarget(source, external, matches);
+                if (_files.TryGetValue(name, out var target)
+                    && UnityPlayerScope.MatchesReference(SourcePath(source), ReferencePath(external), SourcePath(target)))
+                    return new LoadedTarget(target);
+                return default;
+            }
+        }
+
         private sealed class FileSemanticLookupContext
         {
-            private readonly SerializedFile?[]? _loadedExternals;
-            private readonly (string? Cand1, string? Cand2, string? Cand3)[]? _externalNameCandidates;
+            private readonly LoadedTarget[]? _loadedExternals;
+            private readonly string?[]? _externalNames;
             private Dictionary<(int FileId, long PathId), (ResolvedSemanticPPtr Resolved, int ArenaIndex)>? _externalPPtrCache;
             private AssetHandleOrigin? _localOrigin;
             private string? _localUniqueIdPrefix;
@@ -3279,135 +3089,24 @@ namespace AssetStudio.Modding
                 return value;
             }
 
-            private static Dictionary<string, SerializedFile>? BuildFileLookupFromSnapshot(SerializedFile[] snapshot)
-            {
-                if (snapshot.Length == 0)
-                {
-                    return null;
-                }
-
-                var byFileName = new Dictionary<string, SerializedFile>(snapshot.Length * 2, StringComparer.OrdinalIgnoreCase);
-                for (var f = 0; f < snapshot.Length; f++)
-                {
-                    var candidate = snapshot[f];
-                    if (candidate == null)
-                    {
-                        continue;
-                    }
-
-                    var fn = GetSemanticFileName(candidate.fileName);
-                    if (!string.IsNullOrEmpty(fn))
-                    {
-                        byFileName.TryAdd(fn, candidate);
-                    }
-
-                    var origFn = GetSemanticFileName(candidate.originalPath);
-                    if (!string.IsNullOrEmpty(origFn))
-                    {
-                        byFileName.TryAdd(origFn, candidate);
-                    }
-
-                    var fullFn = GetSemanticFileName(candidate.fullName);
-                    if (!string.IsNullOrEmpty(fullFn))
-                    {
-                        byFileName.TryAdd(fullFn, candidate);
-                    }
-                }
-
-                return byFileName;
-            }
-
-            public static Dictionary<string, SerializedFile>? BuildSharedLookup(AssetsManager? assetsManager)
-            {
-                if (assetsManager == null)
-                {
-                    return null;
-                }
-
-                SerializedFile[] snapshot;
-                lock (assetsManager.loadLock)
-                {
-                    var list = assetsManager.assetsFileList;
-                    if (list.Count == 0)
-                    {
-                        return null;
-                    }
-
-                    snapshot = list.ToArray();
-                }
-
-                return BuildFileLookupFromSnapshot(snapshot);
-            }
-
-            public static Dictionary<string, SerializedFile>? BuildSharedLookup(IReadOnlyList<SerializedFile> assetsFileList)
-            {
-                if (assetsFileList.Count == 0)
-                {
-                    return null;
-                }
-
-                for (var i = 0; i < assetsFileList.Count; i++)
-                {
-                    var manager = assetsFileList[i]?.assetsManager;
-                    if (manager != null)
-                    {
-                        return BuildSharedLookup(manager);
-                    }
-                }
-
-                var snapshot = new SerializedFile[assetsFileList.Count];
-                for (var i = 0; i < assetsFileList.Count; i++)
-                {
-                    snapshot[i] = assetsFileList[i];
-                }
-
-                return BuildFileLookupFromSnapshot(snapshot);
-            }
-
-            public FileSemanticLookupContext(SerializedFile sourceFile, Dictionary<string, SerializedFile>? sharedByFileName = null)
+            public FileSemanticLookupContext(SerializedFile sourceFile, LoadedExternalIndex? sharedLookup)
             {
                 SourceFile = sourceFile;
+                if (sourceFile.m_Externals is not { Count: > 0 } externals)
+                    return;
 
-                var externals = sourceFile.m_Externals;
-                if (externals != null && externals.Count > 0)
+                var lookup = sharedLookup ?? LoadedExternalIndex.Create(sourceFile.assetsManager);
+                _externalNames = new string?[externals.Count];
+                if (lookup != null)
+                    _loadedExternals = new LoadedTarget[externals.Count];
+                for (var i = 0; i < externals.Count; i++)
                 {
-                    _externalNameCandidates = new (string?, string?, string?)[externals.Count];
-                    for (var i = 0; i < externals.Count; i++)
-                    {
-                        var ext = externals[i];
-                        if (ext != null)
-                        {
-                            GetExternalFileNameCandidates(ext, out var c1, out var c2, out var c3);
-                            _externalNameCandidates[i] = (c1, c2, c3);
-                        }
-                    }
-
-                    var byFileName = sharedByFileName ?? BuildSharedLookup(sourceFile.assetsManager);
-                    if (byFileName != null && byFileName.Count > 0)
-                    {
-                        _loadedExternals = new SerializedFile?[externals.Count];
-                        for (var i = 0; i < externals.Count; i++)
-                        {
-                            var ext = externals[i];
-                            if (ext == null)
-                            {
-                                continue;
-                            }
-
-                            var extFile = GetSemanticFileName(ext.fileName);
-                            if (!string.IsNullOrEmpty(extFile) && byFileName.TryGetValue(extFile, out var matched))
-                            {
-                                _loadedExternals[i] = matched;
-                                continue;
-                            }
-
-                            var extPathFile = GetSemanticFileName(ext.pathName);
-                            if (!string.IsNullOrEmpty(extPathFile) && byFileName.TryGetValue(extPathFile, out matched))
-                            {
-                                _loadedExternals[i] = matched;
-                            }
-                        }
-                    }
+                    if (externals[i] is not { } external)
+                        continue;
+                    var name = ReferenceName(external);
+                    _externalNames[i] = name;
+                    if (lookup != null)
+                        _loadedExternals![i] = lookup.Resolve(sourceFile, external, name);
                 }
             }
 
@@ -3427,20 +3126,20 @@ namespace AssetStudio.Modding
                 return id;
             }
 
-            public SerializedFile? GetLoadedExternalFile(int fileId)
+            public LoadedTarget GetLoadedExternalFile(int fileId)
             {
                 var idx = fileId - 1;
                 return _loadedExternals != null && (uint)idx < (uint)_loadedExternals.Length
                     ? _loadedExternals[idx]
-                    : null;
+                    : default;
             }
 
-            public (string? Cand1, string? Cand2, string? Cand3) GetExternalNameCandidates(int fileId)
+            public string? GetExternalName(int fileId)
             {
                 var idx = fileId - 1;
-                return _externalNameCandidates != null && (uint)idx < (uint)_externalNameCandidates.Length
-                    ? _externalNameCandidates[idx]
-                    : default;
+                return _externalNames != null && (uint)idx < (uint)_externalNames.Length
+                    ? _externalNames[idx]
+                    : null;
             }
 
             public bool TryGetCachedExternalPPtr(int fileId, long pathId, out (ResolvedSemanticPPtr Resolved, int ArenaIndex) entry)

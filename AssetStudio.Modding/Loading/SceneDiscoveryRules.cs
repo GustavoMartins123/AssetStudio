@@ -7,6 +7,9 @@ namespace AssetStudio.Modding
 {
     internal static class SceneDiscoveryRules
     {
+        internal static string PlayerSceneKey(string name, string? originalPath) =>
+            UnityPlayerScope.GetDataDirectory(originalPath) is { } player ? $"{player}\u001f{name}" : name;
+
         internal static string BuildSceneFileStatsKey(string? serializedFileName, string? originalPath)
         {
             var sf = serializedFileName?.Trim() ?? string.Empty;
@@ -41,9 +44,9 @@ namespace AssetStudio.Modding
             {
                 var compositeKey = BuildSceneFileStatsKey(sf, originalPath);
                 if (sceneFileStats.TryGetValue(compositeKey, out stats))
-                {
                     return true;
-                }
+                if (UnityPlayerScope.GetDataDirectory(originalPath) != null)
+                    return false;
             }
 
             return sceneFileStats.TryGetValue(sf, out stats);

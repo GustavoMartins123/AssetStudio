@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -10,8 +11,268 @@ namespace AssetStudio;
 
 internal sealed class AssetFileRegistry(AssetsManager manager)
 {
+    private const int AmbiguousFileIndex = -2;
+    private static readonly StringComparer OsPathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private sealed class PlayerLeafComparer : IEqualityComparer<(string PlayerDir, string Leaf)>
+    {
+        public bool Equals((string PlayerDir, string Leaf) x, (string PlayerDir, string Leaf) y) =>
+            OsPathComparer.Equals(x.PlayerDir, y.PlayerDir)
+            && StringComparer.OrdinalIgnoreCase.Equals(x.Leaf, y.Leaf);
+
+        public int GetHashCode((string PlayerDir, string Leaf) obj) =>
+            HashCode.Combine(
+                OsPathComparer.GetHashCode(obj.PlayerDir),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Leaf));
+    }
+
     private readonly ConcurrentDictionary<string, byte> assetsFileListHash = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, System.Threading.ManualResetEventSlim> assetsFileLoadEvents = new ConcurrentDictionary<string, System.Threading.ManualResetEventSlim>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _indexByOriginalPath = new(OsPathComparer);
+    private readonly Dictionary<string, List<int>> _indicesByLeaf = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<(string PlayerDir, string Leaf), int> _indexByPlayerAndLeaf = new(new PlayerLeafComparer());
+    private int _indexedRevision = -1;
+    private int _indexedFileCount;
+
+    internal void InvalidateIndices()
+    {
+        _indexByOriginalPath.Clear();
+        _indicesByLeaf.Clear();
+        _indexByPlayerAndLeaf.Clear();
+        _indexedFileCount = 0;
+        _indexedRevision = -1;
+    }
+
+    private static string NormalizeLeafName(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return string.Empty;
+
+        int end = path.Length;
+        while (end > 0 && path[end - 1] is '/' or '\\')
+            end--;
+        if (end == 0)
+            return string.Empty;
+
+        int start = path.AsSpan(0, end).LastIndexOfAny('/', '\\') + 1;
+        return start == 0 && end == path.Length ? path : path.Substring(start, end - start);
+    }
+
+    private void EnsureFileLookupIndicesUnlocked()
+    {
+        var list = manager.assetsFileList;
+        int currentRevision = manager.FileListRevision;
+        if (_indexedRevision != currentRevision || _indexedFileCount > list.Count)
+        {
+            _indexByOriginalPath.Clear();
+            _indicesByLeaf.Clear();
+            _indexByPlayerAndLeaf.Clear();
+            _indexedFileCount = 0;
+            _indexedRevision = currentRevision;
+        }
+
+        for (int i = _indexedFileCount; i < list.Count; i++)
+        {
+            IndexFileAtUnlocked(list[i], i);
+        }
+
+        _indexedFileCount = list.Count;
+    }
+
+    private void IndexFileAtUnlocked(SerializedFile? file, int fileIndex)
+    {
+        if (file == null)
+            return;
+
+        if (!string.IsNullOrEmpty(file.originalPath))
+        {
+            if (!_indexByOriginalPath.TryAdd(file.originalPath, fileIndex)
+                && _indexByOriginalPath[file.originalPath] != fileIndex)
+            {
+                _indexByOriginalPath[file.originalPath] = AmbiguousFileIndex;
+            }
+        }
+
+        var playerDir = UnityPlayerScope.GetDataDirectory(file.originalPath) ?? string.Empty;
+        var leaf1 = NormalizeLeafName(file.fileName);
+        var leaf2 = NormalizeLeafName(file.originalPath);
+        var leaf3 = NormalizeLeafName(file.fullName);
+
+        if (leaf1.Length > 0)
+            RegisterLeafIndexUnlocked(playerDir, leaf1, fileIndex);
+        if (leaf2.Length > 0 && !StringComparer.OrdinalIgnoreCase.Equals(leaf2, leaf1))
+            RegisterLeafIndexUnlocked(playerDir, leaf2, fileIndex);
+        if (leaf3.Length > 0
+            && !StringComparer.OrdinalIgnoreCase.Equals(leaf3, leaf1)
+            && !StringComparer.OrdinalIgnoreCase.Equals(leaf3, leaf2))
+            RegisterLeafIndexUnlocked(playerDir, leaf3, fileIndex);
+    }
+
+    private void RegisterLeafIndexUnlocked(string playerDir, string leaf, int fileIndex)
+    {
+        if (!_indicesByLeaf.TryGetValue(leaf, out var list))
+        {
+            list = new List<int>(1);
+            _indicesByLeaf[leaf] = list;
+        }
+        list.Add(fileIndex);
+
+        var key = (playerDir, leaf);
+        if (!_indexByPlayerAndLeaf.TryAdd(key, fileIndex) && _indexByPlayerAndLeaf[key] != fileIndex)
+        {
+            _indexByPlayerAndLeaf[key] = AmbiguousFileIndex;
+        }
+    }
+
+    internal int ResolveStandaloneFileIndexUnlocked(string sibling)
+    {
+        EnsureFileLookupIndicesUnlocked();
+        if (_indexByOriginalPath.TryGetValue(sibling, out int idx))
+        {
+            if (idx >= 0)
+                return idx;
+
+            var leaf = NormalizeLeafName(sibling);
+            if (leaf.Length > 0 && _indicesByLeaf.TryGetValue(leaf, out var bucket))
+            {
+                var list = manager.assetsFileList;
+                for (int i = 0; i < bucket.Count; i++)
+                {
+                    int candidateIdx = bucket[i];
+                    if (candidateIdx < list.Count && OsPathComparer.Equals(list[candidateIdx].originalPath, sibling))
+                        return candidateIdx;
+                }
+            }
+        }
+
+        return -1;
+    }
+
+    internal bool TryResolveExternalFileIndexUnlocked(
+        SerializedFile ownerFile,
+        FileIdentifier external,
+        out int resolvedIndex,
+        out string[]? candidatePaths,
+        out int[]? candidateIndices,
+        out int candidateCount)
+    {
+        EnsureFileLookupIndicesUnlocked();
+        resolvedIndex = -1;
+        candidatePaths = null;
+        candidateIndices = null;
+        candidateCount = 0;
+
+        var extFileLeaf = NormalizeLeafName(external.fileName);
+        var extPathLeaf = NormalizeLeafName(external.pathName);
+        if (extFileLeaf.Length == 0 && extPathLeaf.Length == 0)
+            return true;
+
+        bool hasDistinctSecondLeaf = extFileLeaf.Length > 0
+            && extPathLeaf.Length > 0
+            && !StringComparer.OrdinalIgnoreCase.Equals(extFileLeaf, extPathLeaf);
+        string? extPath = external.pathName;
+        bool samePlayerOnly = string.IsNullOrEmpty(extPath)
+            || extPath.AsSpan().IndexOfAny('/', '\\') < 0
+            || extPath.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
+            || extPath.StartsWith("Library/", StringComparison.OrdinalIgnoreCase)
+            || extPath.StartsWith("Library\\", StringComparison.OrdinalIgnoreCase)
+            || extPath.StartsWith("Resources/", StringComparison.OrdinalIgnoreCase)
+            || extPath.StartsWith("Resources\\", StringComparison.OrdinalIgnoreCase);
+
+        if (samePlayerOnly)
+        {
+            var playerDir = UnityPlayerScope.GetDataDirectory(ownerFile.originalPath) ?? string.Empty;
+            if (!hasDistinctSecondLeaf)
+            {
+                var leaf = extFileLeaf.Length > 0 ? extFileLeaf : extPathLeaf;
+                if (_indexByPlayerAndLeaf.TryGetValue((playerDir, leaf), out int idx) && idx >= 0)
+                    resolvedIndex = idx;
+                return true;
+            }
+
+            int match = -1;
+            if (_indexByPlayerAndLeaf.TryGetValue((playerDir, extFileLeaf), out int firstIdx))
+            {
+                if (firstIdx == AmbiguousFileIndex)
+                    return true;
+                match = firstIdx;
+            }
+            if (_indexByPlayerAndLeaf.TryGetValue((playerDir, extPathLeaf), out int secondIdx))
+            {
+                if (secondIdx == AmbiguousFileIndex || (match >= 0 && match != secondIdx))
+                    return true;
+                match = secondIdx;
+            }
+            resolvedIndex = match;
+            return true;
+        }
+
+        List<int>? firstBucket = extFileLeaf.Length > 0 && _indicesByLeaf.TryGetValue(extFileLeaf, out var b1) ? b1 : null;
+        List<int>? secondBucket = hasDistinctSecondLeaf && _indicesByLeaf.TryGetValue(extPathLeaf, out var b2) ? b2 : null;
+        int totalCapacity = (firstBucket?.Count ?? 0) + (secondBucket?.Count ?? 0);
+        if (totalCapacity == 0)
+            return true;
+
+        var list = manager.assetsFileList;
+        var paths = ArrayPool<string>.Shared.Rent(totalCapacity);
+        var indices = ArrayPool<int>.Shared.Rent(totalCapacity);
+        int written = 0;
+
+        if (firstBucket != null)
+        {
+            for (int i = 0; i < firstBucket.Count; i++)
+            {
+                int idx = firstBucket[i];
+                if (idx < list.Count)
+                {
+                    paths[written] = list[idx].originalPath ?? string.Empty;
+                    indices[written] = idx;
+                    written++;
+                }
+            }
+        }
+
+        if (secondBucket != null)
+        {
+            for (int i = 0; i < secondBucket.Count; i++)
+            {
+                int idx = secondBucket[i];
+                if (idx >= list.Count)
+                    continue;
+                bool duplicate = false;
+                if (firstBucket != null)
+                {
+                    for (int j = 0; j < firstBucket.Count; j++)
+                    {
+                        if (firstBucket[j] == idx)
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                }
+                if (!duplicate)
+                {
+                    paths[written] = list[idx].originalPath ?? string.Empty;
+                    indices[written] = idx;
+                    written++;
+                }
+            }
+        }
+
+        if (written == 0)
+        {
+            ArrayPool<string>.Shared.Return(paths, clearArray: true);
+            ArrayPool<int>.Shared.Return(indices);
+            return true;
+        }
+
+        candidatePaths = paths;
+        candidateIndices = indices;
+        candidateCount = written;
+        return false;
+    }
     private System.Threading.ManualResetEventSlim GetAssetsFileLoadEvent(string? fileName)
     {
         return assetsFileLoadEvents.GetOrAdd(fileName ?? string.Empty, _ => new System.Threading.ManualResetEventSlim(false));
@@ -71,8 +332,16 @@ internal sealed class AssetFileRegistry(AssetsManager manager)
 
             if (string.IsNullOrEmpty(originalPath) && !string.IsNullOrEmpty(serializedFileName))
             {
-                result = manager.assetsFileList.FirstOrDefault(file =>
-                    string.Equals(file.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase))!;
+                foreach (var file in manager.assetsFileList)
+                {
+                    if (!string.Equals(file.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (result != null)
+                    {
+                        result = null!;
+                        return false;
+                    }
+                    result = file;
+                }
             }
         }
 
@@ -99,6 +368,11 @@ internal sealed class AssetFileRegistry(AssetsManager manager)
             manager.ThrowIfCanceledOrSuperseded(context);
             manager.assetsFileList.Add(file);
             context.LoadedAssetsFiles.Add(file);
+            if (_indexedRevision == manager.FileListRevision && _indexedFileCount == manager.assetsFileList.Count - 1)
+            {
+                IndexFileAtUnlocked(file, _indexedFileCount);
+                _indexedFileCount = manager.assetsFileList.Count;
+            }
             GetAssetsFileLoadEvent(file.fileName).Set();
         }
     }

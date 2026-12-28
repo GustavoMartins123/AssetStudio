@@ -1159,7 +1159,10 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
             return CreateReferenceItemFromLoadedObject(loadedObj, serializedFileName, uniqueId, relation);
         }
 
-        var indexedRef = TryCreateReferenceFromProjectIndex(uniqueId, serializedFileName, pathId, relation);
+        string? extPath = fileId > 0 && sourceFile?.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count
+            ? sourceFile.m_Externals[fileId - 1]?.pathName
+            : null;
+        var indexedRef = TryCreateReferenceFromProjectIndex(uniqueId, serializedFileName, pathId, relation, sourceFile?.originalPath, extPath);
         if (indexedRef != null)
         {
             return indexedRef;
@@ -1278,7 +1281,9 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
         string uniqueId,
         string serializedFileName,
         long pathId,
-        string relation)
+        string relation,
+        string? ownerOriginalPath = null,
+        string? externalPath = null)
     {
         var projectIndex = _host.GetAssetsManager().ProjectIndex;
         AssetHandle? handle = !string.IsNullOrWhiteSpace(uniqueId)
@@ -1287,7 +1292,8 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
         if (handle == null && !string.IsNullOrWhiteSpace(serializedFileName))
         {
             handle = projectIndex.GetHandlesForFile(serializedFileName)
-                .FirstOrDefault(h => h.PathID == pathId);
+                .FirstOrDefault(h => h.PathID == pathId
+                    && (ownerOriginalPath == null || UnityPlayerScope.MatchesReference(ownerOriginalPath, externalPath, h.OriginalPath)));
         }
 
         if (handle == null)
@@ -1530,7 +1536,8 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
                 {
                     name = assetsManager.ProjectIndex
                         .GetHandlesForFile(leaf)
-                        .FirstOrDefault(h => h.PathID == fbRef.PathId)?.Name;
+                        .FirstOrDefault(h => h.PathID == fbRef.PathId
+                            && UnityPlayerScope.MatchesReference(sourceFile.originalPath, ext?.pathName, h.OriginalPath))?.Name;
                 }
             }
         }

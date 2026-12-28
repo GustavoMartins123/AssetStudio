@@ -55,11 +55,11 @@ namespace AssetStudio.Modding
             }
 
             var matchedCountPerStemInComp = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (compSfName, mbNames) in sources.PresetNamesByFile)
+            foreach (var ((compSfName, compPath), mbNames) in sources.PresetNamesByFile)
             {
                 if (IsSharedAssetsCompanionName(compSfName)
-                    || coveredFileNames.Contains(compSfName)
-                    || !sources.TryGetFileStats(compSfName, null, out var compStats)
+                    || coveredFileNames.Contains(BuildSceneFileStatsKey(compSfName, compPath))
+                    || !sources.TryGetFileStats(compSfName, compPath, out var compStats)
                     || compStats.HasRenderSettings
                     || compStats.RendererCount <= 0)
                 {
@@ -92,18 +92,21 @@ namespace AssetStudio.Modding
 
                     foreach (var (sceneSfName, sceneOrigPath) in scenesByStageStem[matchedStem])
                     {
-                        if (string.Equals(sceneSfName, compSfName, StringComparison.OrdinalIgnoreCase))
+                        if (!UnityPlayerScope.IsSamePlayer(sceneOrigPath, compPath)
+                            || string.Equals(sceneSfName, compSfName, StringComparison.OrdinalIgnoreCase))
                         {
                             continue;
                         }
 
-                        if (!result.CompanionStageFilesBySceneSf.TryGetValue(sceneSfName, out var compList))
+                        var key = PlayerSceneKey(sceneSfName, sceneOrigPath);
+                        if (!result.CompanionStageFilesBySceneSf.TryGetValue(key, out var compList))
                         {
                             compList = new List<(string, string)>();
-                            result.CompanionStageFilesBySceneSf[sceneSfName] = compList;
+                            result.CompanionStageFilesBySceneSf[key] = compList;
                         }
 
-                        if (!compList.Any(x => string.Equals(x.SerializedFileName, compSfName, StringComparison.OrdinalIgnoreCase)))
+                        if (!compList.Any(x => string.Equals(x.SerializedFileName, compSfName, StringComparison.OrdinalIgnoreCase)
+                            && PathComparer.Equals(x.OriginalPath, compPath)))
                         {
                             compList.Add((compSfName, compStats.OriginalPath));
                             AddCounts(result, sceneSfName, sceneOrigPath, estGo, estRend);
@@ -133,11 +136,6 @@ namespace AssetStudio.Modding
                         Math.Max(0, curSceneStats.GameObjectCount) + estGo,
                         Math.Max(0, curSceneStats.RendererCount) + estRend);
                 }
-            }
-            else if (string.IsNullOrEmpty(compositeSceneKey)
-                || !result.SceneFileStats.ContainsKey(compositeSceneKey))
-            {
-                result.SceneFileStats[sceneSfName] = (estGo, estRend);
             }
         }
     }

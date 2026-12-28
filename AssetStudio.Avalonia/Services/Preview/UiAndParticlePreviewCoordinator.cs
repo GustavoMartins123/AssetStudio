@@ -1862,7 +1862,15 @@ public sealed class UiAndParticlePreviewCoordinator : IDisposable
         if (files.Count == 0 && !string.IsNullOrWhiteSpace(node.CachedSerializedFileName))
         {
             var resolvedDiskPath = host.ResolveSceneDependencyDiskPath(node.CachedSerializedFileName);
-            EnsureExactSerializedFileLoaded(assetsManager, resolvedDiskPath, node.CachedSerializedFileName, host.RemovePendingFileFromProgressiveQueue, seen, files, token);
+            EnsureExactSerializedFileLoaded(
+                assetsManager,
+                resolvedDiskPath,
+                node.CachedSerializedFileName,
+                host.RemovePendingFileFromProgressiveQueue,
+                seen,
+                files,
+                token,
+                node.LazyScene?.OriginalPath ?? node.GameObject?.assetsFile?.originalPath);
         }
 
         return files;
@@ -1875,7 +1883,8 @@ public sealed class UiAndParticlePreviewCoordinator : IDisposable
         Action<string> removePendingFile,
         HashSet<SerializedFile> seen,
         List<SerializedFile> files,
-        CancellationToken token)
+        CancellationToken token,
+        string? referrerOriginalPath = null)
     {
         token.ThrowIfCancellationRequested();
 
@@ -1921,13 +1930,41 @@ public sealed class UiAndParticlePreviewCoordinator : IDisposable
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(serializedFileName)
-            && string.IsNullOrWhiteSpace(originalPath)
-            && assetsManager.TryFindSerializedFile(serializedFileName, null, out var byName)
-            && byName != null
-            && seen.Add(byName))
+        if (!string.IsNullOrWhiteSpace(serializedFileName) && string.IsNullOrWhiteSpace(originalPath))
         {
-            files.Add(byName);
+            SerializedFile? byName = null;
+            if (!string.IsNullOrEmpty(referrerOriginalPath))
+            {
+                var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                lock (assetsManager.loadLock)
+                {
+                    foreach (var candidate in assetsManager.assetsFileList)
+                    {
+                        if (candidate == null
+                            || !string.Equals(candidate.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase)
+                            || !UnityPlayerScope.IsSamePlayer(referrerOriginalPath, candidate.originalPath))
+                        {
+                            continue;
+                        }
+
+                        if (byName != null && !string.Equals(byName.originalPath, candidate.originalPath, pathComparison))
+                        {
+                            byName = null;
+                            break;
+                        }
+                        byName = candidate;
+                    }
+                }
+            }
+            else
+            {
+                assetsManager.TryFindSerializedFile(serializedFileName, null, out byName);
+            }
+
+            if (byName != null && seen.Add(byName))
+            {
+                files.Add(byName);
+            }
         }
     }
 

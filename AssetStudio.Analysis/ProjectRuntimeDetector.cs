@@ -20,7 +20,7 @@ public sealed class ProjectRuntimeDetector
     public const uint Il2CppMetadataSanity = 0xFAB11BAF;
     public const int MinExpectedMetadataVersion = 16;
     public const int MaxExpectedMetadataVersion = 100;
-    private const string SignatureSchemaVersion = "project-analysis-sig-v2";
+    private const string SignatureSchemaVersion = "project-analysis-sig-v3";
     private const int MaxVfsBarrierExamples = 4;
 
     private static readonly string[] GameAssemblyNames =
@@ -131,120 +131,31 @@ public sealed class ProjectRuntimeDetector
         };
 
         var signatureFiles = new HashSet<string>(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
-        var dataDirectories = DiscoverDataDirectories(fullRoot, result.Warnings);
-
-        // 1. Detect GameAssembly / libil2cpp
-        var gameAssembly = DetectGameAssembly(fullRoot, dataDirectories);
-        if (!string.IsNullOrEmpty(gameAssembly))
+        var (dataDirectories, catalogs) = DiscoverProjectFiles(fullRoot, cancellationToken);
+        var playerDirectories = dataDirectories.Where(static dir =>
+            File.Exists(Path.Combine(dir, "globalgamemanagers")) || File.Exists(Path.Combine(dir, "data.unity3d"))).ToList();
+        if (playerDirectories.Count > 1)
         {
-            result.HasGameAssembly = true;
-            result.GameAssemblyPath = gameAssembly;
-            signatureFiles.Add(gameAssembly);
+            DetectPlayers(result, playerDirectories, signatureFiles, cancellationToken);
         }
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        // 2. Detect global-metadata.dat and parse IL2CPP magic + metadata version
-        var metadataPath = DetectGlobalMetadata(fullRoot, dataDirectories);
-        if (!string.IsNullOrEmpty(metadataPath))
+        else
         {
-            result.HasGlobalMetadata = true;
-            result.GlobalMetadataPath = metadataPath;
-            signatureFiles.Add(metadataPath);
-
-            if (TryReadIl2CppMetadataVersion(metadataPath, out var metadataVersion, out var metadataWarning))
+            DetectRuntime(fullRoot, playerDirectories.Count == 1 ? playerDirectories : dataDirectories,
+                signatureFiles, result, cancellationToken);
+            if (playerDirectories.Count == 1)
             {
-                result.Il2CppMetadataVersion = metadataVersion;
+                var player = ReadPlayerPipeline(playerDirectories[0], signatureFiles, result);
+                result.PlayerPipelines.Add(player);
+                result.RenderPipelineDescriptor = player.Descriptor;
+                result.RenderPipeline = player.RenderPipeline;
             }
             else
             {
-                result.Il2CppMetadataObfuscated = true;
-                result.Il2CppMetadataAnomalyReason = metadataWarning;
-            }
-
-            if (!string.IsNullOrWhiteSpace(metadataWarning))
-            {
-                result.Warnings.Add(metadataWarning);
+                result.RenderPipeline = "Unknown";
             }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-
-        // 3. Detect Managed assemblies (*_Data/Managed/*.dll or Unity *_BackUpThisFolder_ButDontShipItWithYourGame/Managed/*.dll)
-        var managedDlls = DetectManagedAssemblies(fullRoot, dataDirectories, out var backupManagedDir, result.Warnings);
-        result.ManagedAssemblyCount = managedDlls.Count;
-        result.HasManagedAssemblies = managedDlls.Count > 0;
-        result.HasBackupManagedAssemblies = !string.IsNullOrEmpty(backupManagedDir) && managedDlls.Count > 0;
-        result.BackupManagedDirectory = backupManagedDir ?? string.Empty;
-        foreach (var dll in managedDlls)
-        {
-            signatureFiles.Add(dll);
-        }
-
-        // 4. Determine Unity scripting backend
-        if (result.HasGameAssembly || result.HasGlobalMetadata)
-        {
-            result.ScriptingBackend = UnityScriptingBackend.Il2Cpp;
-        }
-        else if (result.HasManagedAssemblies)
-        {
-            result.ScriptingBackend = UnityScriptingBackend.Mono;
-        }
-        else
-        {
-            result.ScriptingBackend = UnityScriptingBackend.Unknown;
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        // 5. Detect Unity version (header-only fast reads)
-        var (unityVersion, versionSourceFile) = DetectUnityVersion(fullRoot, dataDirectories);
-        result.UnityVersion = unityVersion;
-        if (!string.IsNullOrEmpty(versionSourceFile))
-        {
-            signatureFiles.Add(versionSourceFile);
-        }
-
-        var playerDirectories = dataDirectories.Where(dir => File.Exists(Path.Combine(dir, "globalgamemanagers"))
-            || File.Exists(Path.Combine(dir, "data.unity3d"))).ToArray();
-        if (playerDirectories.Length == 1)
-        {
-            var descriptor = PlayerRenderPipelineProbe.ReadDescriptor(playerDirectories[0], signatureFiles, result.Warnings);
-            result.RenderPipelineDescriptor = descriptor;
-            result.RenderPipeline = PlayerRenderPipelineProbe.FormatLegacyLabel(descriptor);
-        }
-        else if (playerDirectories.Length > 1)
-        {
-            var (chosenDescriptor, chosenDir, ignoredDirs) = ProbeMultipleDataDirectories(playerDirectories, signatureFiles, result.Warnings);
-            var conflict = new ResolvedPipelineConflict(
-                Category: "MultipleDataDirectories",
-                Message: $"Multiple Unity data directories were found under '{fullRoot}'; selected '{Path.GetFileName(chosenDir)}' and ignored {ignoredDirs.Count} other candidate(s).",
-                ChosenSource: chosenDir,
-                IgnoredSource: string.Join(", ", ignoredDirs));
-            var conflicts = new List<ResolvedPipelineConflict>(chosenDescriptor.Conflicts.Count + 1);
-            conflicts.AddRange(chosenDescriptor.Conflicts);
-            conflicts.Add(conflict);
-            var diagnostics = new List<string>(chosenDescriptor.Diagnostics.Count + 1);
-            diagnostics.AddRange(chosenDescriptor.Diagnostics);
-            diagnostics.Add(conflict.Message);
-            chosenDescriptor = chosenDescriptor with
-            {
-                Conflicts = conflicts,
-                Diagnostics = diagnostics
-            };
-            result.Warnings.Add($"Render pipeline detection: {conflict.Message}");
-            result.RenderPipelineDescriptor = chosenDescriptor;
-            result.RenderPipeline = PlayerRenderPipelineProbe.FormatLegacyLabel(chosenDescriptor);
-        }
-        else
-        {
-            result.RenderPipeline = "Unknown";
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        // 6. Detect Addressables catalogs throughout the selected project.
-        var catalogs = DetectAddressablesCatalogs(fullRoot, cancellationToken);
         result.AddressablesCatalogPaths.AddRange(catalogs);
         result.HasAddressables = catalogs.Count > 0;
         foreach (var catalog in catalogs)
@@ -254,7 +165,6 @@ public sealed class ProjectRuntimeDetector
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        // 7. Detect existing Il2CppDumper artifacts (script.json, dump.cs, il2cpp.h)
         var dumperArtifacts = DetectIl2CppDumperArtifacts(fullRoot, dataDirectories, additionalArtifactDirectories, cancellationToken);
         result.Il2CppDumperArtifactPaths.AddRange(dumperArtifacts);
         foreach (var artifact in dumperArtifacts)
@@ -262,7 +172,6 @@ public sealed class ProjectRuntimeDetector
             signatureFiles.Add(artifact);
         }
 
-        // 8. Probe core data files and VFS containers for stream encryption barriers
         result.EncryptionBarriers.AddRange(DetectStreamEncryptionBarriers(fullRoot, dataDirectories, cancellationToken));
 
         // Compute deterministic SHA-256 signature over detected artifacts and resolved pipeline descriptor
@@ -270,7 +179,8 @@ public sealed class ProjectRuntimeDetector
             fullRoot,
             signatureFiles,
             caseSensitive: OperatingSystem.IsLinux(),
-            pipelineResolutionSignature: result.RenderPipelineDescriptor?.ComputeResolutionSignature());
+            pipelineResolutionSignature: string.Join("\n", result.PlayerPipelines.Select(static player =>
+                player.Descriptor.ComputeResolutionSignature())));
         return result;
     }
 
@@ -351,98 +261,157 @@ public sealed class ProjectRuntimeDetector
         return Convert.ToHexStringLower(hasher.GetHashAndReset());
     }
 
-    private static (RenderPipelineDescriptor Descriptor, string ChosenDirectory, List<string> IgnoredDirectories) ProbeMultipleDataDirectories(
-        IReadOnlyList<string> playerDirectories,
+    private static void DetectRuntime(
+        string fullRoot,
+        IReadOnlyList<string> dataDirectories,
         HashSet<string> signatureFiles,
-        List<string> warnings)
+        ProjectRuntimeDetectionResult result,
+        CancellationToken cancellationToken,
+        bool sharedParent = false)
     {
-        var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
-        var ranked = playerDirectories
-            .Select(dir => (
-                Directory: dir,
-                MatchesSiblingExecutable: HasMatchingSiblingExecutable(dir),
-                HasGlobalGameManagers: File.Exists(Path.Combine(dir, "globalgamemanagers"))))
-            .OrderByDescending(static c => c.MatchesSiblingExecutable)
-            .ThenByDescending(static c => c.HasGlobalGameManagers)
-            .ThenBy(static c => c.Directory, pathComparer)
-            .Select(static c => c.Directory)
-            .ToList();
-
-        foreach (var dir in ranked)
+        var metadataPath = DetectGlobalMetadata(fullRoot, dataDirectories);
+        var gameAssembly = DetectGameAssembly(fullRoot, dataDirectories, includeParent: !sharedParent || metadataPath != null);
+        if (!string.IsNullOrEmpty(gameAssembly))
         {
-            string ggm = Path.Combine(dir, "globalgamemanagers");
-            if (File.Exists(ggm))
+            result.HasGameAssembly = true;
+            result.GameAssemblyPath = gameAssembly;
+            signatureFiles.Add(gameAssembly);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!string.IsNullOrEmpty(metadataPath))
+        {
+            result.HasGlobalMetadata = true;
+            result.GlobalMetadataPath = metadataPath;
+            signatureFiles.Add(metadataPath);
+
+            if (TryReadIl2CppMetadataVersion(metadataPath, out var metadataVersion, out var metadataWarning))
             {
-                signatureFiles.Add(ggm);
+                result.Il2CppMetadataVersion = metadataVersion;
             }
-            string packed = Path.Combine(dir, "data.unity3d");
-            if (File.Exists(packed))
+            else
             {
-                signatureFiles.Add(packed);
+                result.Il2CppMetadataObfuscated = true;
+                result.Il2CppMetadataAnomalyReason = metadataWarning;
+            }
+
+            if (!string.IsNullOrWhiteSpace(metadataWarning))
+            {
+                result.Warnings.Add(metadataWarning);
             }
         }
 
-        RenderPipelineDescriptor? fallbackDescriptor = null;
-        string fallbackDir = ranked[0];
-        List<string> fallbackWarnings = new();
-        HashSet<string> fallbackSignatures = new(pathComparer);
+        cancellationToken.ThrowIfCancellationRequested();
 
-        for (int i = 0; i < ranked.Count; i++)
+        var managedDlls = DetectManagedAssemblies(fullRoot, dataDirectories, out var backupManagedDir, result.Warnings);
+        result.ManagedAssemblyCount = managedDlls.Count;
+        result.HasManagedAssemblies = managedDlls.Count > 0;
+        result.HasBackupManagedAssemblies = !string.IsNullOrEmpty(backupManagedDir) && managedDlls.Count > 0;
+        result.BackupManagedDirectory = backupManagedDir ?? string.Empty;
+        foreach (var dll in managedDlls)
         {
-            var candidateDir = ranked[i];
-            var candidateSignatures = new HashSet<string>(pathComparer);
-            var candidateWarnings = new List<string>();
-            var candidateDescriptor = PlayerRenderPipelineProbe.ReadDescriptor(candidateDir, candidateSignatures, candidateWarnings);
-
-            if (fallbackDescriptor == null)
-            {
-                fallbackDescriptor = candidateDescriptor;
-                fallbackDir = candidateDir;
-                fallbackWarnings = candidateWarnings;
-                fallbackSignatures = candidateSignatures;
-            }
-
-            if (candidateDescriptor.Family != RenderPipelineFamily.Unknown)
-            {
-                foreach (var sig in candidateSignatures)
-                {
-                    signatureFiles.Add(sig);
-                }
-                warnings.AddRange(candidateWarnings);
-                var ignored = ranked.Where(d => !pathComparer.Equals(d, candidateDir)).ToList();
-                return (candidateDescriptor, candidateDir, ignored);
-            }
+            signatureFiles.Add(dll);
         }
 
-        foreach (var sig in fallbackSignatures)
+        if (result.HasGameAssembly || result.HasGlobalMetadata)
         {
-            signatureFiles.Add(sig);
+            result.ScriptingBackend = UnityScriptingBackend.Il2Cpp;
         }
-        warnings.AddRange(fallbackWarnings);
-        var fallbackIgnored = ranked.Where(d => !pathComparer.Equals(d, fallbackDir)).ToList();
-        return (fallbackDescriptor!, fallbackDir, fallbackIgnored);
+        else if (result.HasManagedAssemblies)
+        {
+            result.ScriptingBackend = UnityScriptingBackend.Mono;
+        }
+        else
+        {
+            result.ScriptingBackend = UnityScriptingBackend.Unknown;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var (unityVersion, versionSourceFile) = DetectUnityVersion(fullRoot, dataDirectories);
+        result.UnityVersion = unityVersion;
+        if (!string.IsNullOrEmpty(versionSourceFile))
+        {
+            signatureFiles.Add(versionSourceFile);
+        }
     }
 
-    private static bool HasMatchingSiblingExecutable(string dataDirectory)
+    private static PlayerPipelineInfo ReadPlayerPipeline(
+        string directory, HashSet<string> signatureFiles, ProjectRuntimeDetectionResult runtime)
     {
-        var trimmed = Path.TrimEndingDirectorySeparator(dataDirectory);
-        var leafName = Path.GetFileName(trimmed);
-        if (!leafName.EndsWith("_Data", StringComparison.OrdinalIgnoreCase) || leafName.Length <= 5)
+        var descriptor = PlayerRenderPipelineProbe.ReadDescriptor(directory, signatureFiles, runtime.Warnings);
+        return new PlayerPipelineInfo
         {
-            return false;
+            DataDirectory = directory,
+            Descriptor = descriptor,
+            UnityVersion = runtime.UnityVersion,
+            ScriptingBackend = runtime.ScriptingBackend,
+            ManagedAssemblyCount = runtime.ManagedAssemblyCount,
+            HasBackupManagedAssemblies = runtime.HasBackupManagedAssemblies,
+            Il2CppMetadataVersion = runtime.Il2CppMetadataVersion,
+            Il2CppMetadataObfuscated = runtime.Il2CppMetadataObfuscated
+        };
+    }
+
+    private static void DetectPlayers(
+        ProjectRuntimeDetectionResult result,
+        IReadOnlyList<string> directories,
+        HashSet<string> signatureFiles,
+        CancellationToken cancellationToken)
+    {
+        var probes = new (PlayerPipelineInfo Player, ProjectRuntimeDetectionResult Runtime, HashSet<string> Files)[directories.Count];
+        var volume = StorageVolumeProfiler.GetProfileForPath(result.ProjectRoot);
+        var sharedParents = directories.GroupBy(static dir => Path.GetDirectoryName(dir) ?? string.Empty, signatureFiles.Comparer)
+            .Where(static group => group.Count() > 1).Select(static group => group.Key).ToHashSet(signatureFiles.Comparer);
+        GlobalWorkloadCoordinator.Default.RunParallelFor(
+            0, directories.Count,
+            new WorkloadDescriptor(WorkloadKind.IoBound, WorkloadPriority.Background,
+                VolumeKey: Path.GetPathRoot(result.ProjectRoot), Source: "ProjectRuntimeDetector.Players"),
+            index =>
+            {
+                var dir = directories[index];
+                var files = new HashSet<string>(signatureFiles.Comparer);
+                var runtime = new ProjectRuntimeDetectionResult { ProjectRoot = dir };
+                try
+                {
+                    DetectRuntime(dir, [dir], files, runtime, cancellationToken, sharedParents.Contains(Path.GetDirectoryName(dir) ?? string.Empty));
+                    var player = ReadPlayerPipeline(dir, files, runtime);
+                    probes[index] = (player, runtime, files);
+                }
+                catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+                {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: dir);
+                    string message = $"[{classified.Code}] Could not inspect this Unity project. {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                    runtime.Warnings.Add(message);
+                    probes[index] = (new PlayerPipelineInfo
+                    {
+                        DataDirectory = dir,
+                        Descriptor = new RenderPipelineDescriptor { Diagnostics = [message] }
+                    }, runtime, files);
+                }
+            },
+            maxDegreeOfParallelism: volume.MaxConcurrentReads,
+            cancellationToken: cancellationToken);
+
+        foreach (var (player, runtime, files) in probes)
+        {
+            result.PlayerPipelines.Add(player);
+            result.ManagedAssemblyCount += player.ManagedAssemblyCount;
+            result.HasManagedAssemblies |= runtime.HasManagedAssemblies;
+            result.HasBackupManagedAssemblies |= runtime.HasBackupManagedAssemblies;
+            signatureFiles.UnionWith(files);
+            foreach (string warning in runtime.Warnings)
+                result.Warnings.Add($"{Path.GetRelativePath(result.ProjectRoot, player.DataDirectory)}: {warning}");
         }
 
-        var parentDir = Path.GetDirectoryName(trimmed);
-        if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir))
-        {
-            return false;
-        }
-
-        var stem = leafName[..^5];
-        return File.Exists(Path.Combine(parentDir, stem + ".exe"))
-            || File.Exists(Path.Combine(parentDir, stem))
-            || File.Exists(Path.Combine(parentDir, stem + ".x86_64"))
-            || Directory.Exists(Path.Combine(parentDir, stem + ".app"));
+        // Only expose metadata that is common to the whole folder. Individual graphics,
+        // assemblies and metadata must never be selected from different players.
+        var first = probes[0].Player;
+        if (probes.All(p => p.Player.UnityVersion == first.UnityVersion))
+            result.UnityVersion = first.UnityVersion;
+        if (probes.All(p => p.Player.ScriptingBackend == first.ScriptingBackend))
+            result.ScriptingBackend = first.ScriptingBackend;
     }
 
     private static void AppendUtf8(IncrementalHash hasher, string text)
@@ -451,87 +420,7 @@ public sealed class ProjectRuntimeDetector
         hasher.AppendData(bytes);
     }
 
-    private static List<string> DiscoverDataDirectories(string fullRoot, List<string>? warnings = null)
-    {
-        var directories = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        void TryAdd(string path)
-        {
-            if (Directory.Exists(path) && seen.Add(path))
-            {
-                directories.Add(path);
-            }
-        }
-
-        var rootDirName = Path.GetFileName(fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        if (rootDirName.EndsWith("_Data", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(rootDirName, "Data", StringComparison.OrdinalIgnoreCase)
-            || File.Exists(Path.Combine(fullRoot, "globalgamemanagers"))
-            || File.Exists(Path.Combine(fullRoot, "data.unity3d")))
-        {
-            TryAdd(fullRoot);
-        }
-
-        try
-        {
-            foreach (var dir in Directory.EnumerateDirectories(fullRoot, "*_Data", SearchOption.TopDirectoryOnly)
-                .OrderBy(static d => d, StringComparer.OrdinalIgnoreCase))
-            {
-                TryAdd(dir);
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullRoot);
-            var msg = $"[{classified.Code}] Failed to enumerate *_Data directories under '{fullRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
-            warnings?.Add(msg);
-            Logger.Warning(msg);
-        }
-
-        TryAdd(Path.Combine(fullRoot, "Data"));
-        TryAdd(Path.Combine(fullRoot, "assets", "bin", "Data"));
-        TryAdd(Path.Combine(fullRoot, "Contents", "Resources", "Data"));
-
-        // Bounded depth-2 fallback when a Unity build is packaged under a nested subfolder (<Root>/<Sub>/<Game>_Data)
-        if (directories.Count == 0)
-        {
-            try
-            {
-                foreach (var childDir in Directory.EnumerateDirectories(fullRoot, "*", SearchOption.TopDirectoryOnly)
-                    .OrderBy(static d => d, StringComparer.OrdinalIgnoreCase)
-                    .Take(64))
-                {
-                    foreach (var nestedData in Directory.EnumerateDirectories(childDir, "*_Data", SearchOption.TopDirectoryOnly)
-                        .OrderBy(static d => d, StringComparer.OrdinalIgnoreCase))
-                    {
-                        TryAdd(nestedData);
-                    }
-
-                    var nestedPlainData = Path.Combine(childDir, "Data");
-                    if (Directory.Exists(nestedPlainData)
-                        && (File.Exists(Path.Combine(nestedPlainData, "globalgamemanagers"))
-                            || File.Exists(Path.Combine(nestedPlainData, "data.unity3d"))
-                            || Directory.Exists(Path.Combine(nestedPlainData, "Managed"))
-                            || Directory.Exists(Path.Combine(nestedPlainData, "il2cpp_data"))))
-                    {
-                        TryAdd(nestedPlainData);
-                    }
-                }
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullRoot);
-                var msg = $"[{classified.Code}] Failed to enumerate nested data directories under '{fullRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
-                warnings?.Add(msg);
-                Logger.Warning(msg);
-            }
-        }
-
-        return directories;
-    }
-
-    private static string? DetectGameAssembly(string fullRoot, IReadOnlyList<string> dataDirectories)
+    private static string? DetectGameAssembly(string fullRoot, IReadOnlyList<string> dataDirectories, bool includeParent)
     {
         var probeDirectories = new List<string>
         {
@@ -548,7 +437,7 @@ public sealed class ProjectRuntimeDetector
             probeDirectories.Add(dataDir);
             probeDirectories.Add(Path.Combine(dataDir, "Native"));
             var parentDir = Path.GetDirectoryName(dataDir);
-            if (!string.IsNullOrEmpty(parentDir))
+            if (includeParent && !string.IsNullOrEmpty(parentDir))
             {
                 probeDirectories.Add(parentDir);
             }
@@ -658,10 +547,19 @@ public sealed class ProjectRuntimeDetector
 
         ProbeContainerRoot(fullRoot);
 
-        // If projectRoot points directly to <Game>_Data, also check its parent folder for sibling *_BackUpThisFolder_ButDontShipItWithYourGame/Managed.
         var leafName = Path.GetFileName(fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        if (leafName.EndsWith("_Data", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(leafName, "Data", StringComparison.OrdinalIgnoreCase))
+        if (leafName.EndsWith("_Data", StringComparison.OrdinalIgnoreCase))
+        {
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(fullRoot));
+            if (parent != null)
+            {
+                var managed = Path.Combine(parent, leafName[..^"_Data".Length] + UnityBackupFolderSuffix, "Managed");
+                if (Directory.Exists(managed) && seen.Add(managed))
+                    results.Add(managed);
+            }
+            return results;
+        }
+        if (string.Equals(leafName, "Data", StringComparison.OrdinalIgnoreCase))
         {
             var parent = Path.GetDirectoryName(fullRoot);
             if (!string.IsNullOrEmpty(parent))
@@ -670,14 +568,12 @@ public sealed class ProjectRuntimeDetector
             }
         }
 
-        // Bounded depth-2 fallback for nested build folders
         if (results.Count == 0)
         {
             try
             {
                 foreach (var childDir in Directory.EnumerateDirectories(fullRoot, "*", SearchOption.TopDirectoryOnly)
-                    .OrderBy(static d => d, StringComparer.OrdinalIgnoreCase)
-                    .Take(32))
+                    .OrderBy(static d => d, StringComparer.OrdinalIgnoreCase))
                 {
                     ProbeContainerRoot(childDir);
                 }
@@ -919,12 +815,14 @@ public sealed class ProjectRuntimeDetector
         return null;
     }
 
-    private static List<string> DetectAddressablesCatalogs(
+    private static (List<string> DataDirectories, List<string> Catalogs) DiscoverProjectFiles(
         string fullRoot,
         CancellationToken cancellationToken)
     {
         var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
         var catalogs = new ConcurrentDictionary<string, byte>(pathComparer);
+        var dataDirectories = new ConcurrentBag<string>();
+        string root = Path.TrimEndingDirectorySeparator(fullRoot);
         var visitedDirectories = new ConcurrentDictionary<string, byte>(pathComparer);
         var profile = StorageVolumeProfiler.GetProfileForPath(fullRoot);
         var volumeKey = Path.GetPathRoot(fullRoot);
@@ -957,6 +855,15 @@ public sealed class ProjectRuntimeDetector
                         {
                             return;
                         }
+
+                        string dir = Path.TrimEndingDirectorySeparator(directory.Path);
+                        var name = Path.GetFileName(dir.AsSpan());
+                        if (name.EndsWith("_Data", StringComparison.OrdinalIgnoreCase)
+                            || name.Equals("Data", StringComparison.OrdinalIgnoreCase)
+                            || (pathComparer.Equals(root, dir)
+                                && (File.Exists(Path.Combine(dir, "globalgamemanagers"))
+                                    || File.Exists(Path.Combine(dir, "data.unity3d")))))
+                            dataDirectories.Add(dir);
 
                         try
                         {
@@ -1016,9 +923,11 @@ public sealed class ProjectRuntimeDetector
             pending = links.ToList();
         }
 
+        var players = dataDirectories.ToList();
+        players.Sort(pathComparer);
         var result = catalogs.Keys.ToList();
-        result.Sort(StringComparer.OrdinalIgnoreCase);
-        return result;
+        result.Sort(pathComparer);
+        return (players, result);
     }
 
     private static string ResolveRealDirectoryPath(string path)

@@ -756,8 +756,21 @@ internal sealed class MaterialShaderPreviewCoordinator
         string? currentAnalysisReportPipeline,
         string? currentAnalysisResultPipeline,
         RenderPipelineDescriptor? sceneDescriptor = null,
-        RenderPipelineDescriptor? projectDescriptor = null)
+        RenderPipelineDescriptor? projectDescriptor = null,
+        string? activeSceneSourcePath = null,
+        string? assetSourcePath = null)
     {
+        bool sceneMatchesAssetPlayer = string.IsNullOrWhiteSpace(activeSceneSourcePath)
+            || string.IsNullOrWhiteSpace(assetSourcePath)
+            || UnityPlayerScope.IsSamePlayer(activeSceneSourcePath, assetSourcePath);
+        if (!sceneMatchesAssetPlayer)
+        {
+            hasSceneEnvironment = false;
+            sceneUsesUniversalPipeline = false;
+            sceneActiveRenderPipeline = null;
+            sceneDescriptor = null;
+        }
+
         if (projectDescriptor is { QualityOverrideActive: true, Family: not RenderPipelineFamily.Unknown }
             && sceneDescriptor is not { QualityOverrideActive: true, Family: not RenderPipelineFamily.Unknown })
         {

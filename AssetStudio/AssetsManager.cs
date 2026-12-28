@@ -980,6 +980,7 @@ namespace AssetStudio
         internal void InvalidateFileIndices()
         {
             assetsFileIndexCache.Clear();
+            Files.InvalidateIndices();
             FileListRevision = System.Threading.Interlocked.Increment(ref nextFileListRevision);
         }
 
@@ -1087,8 +1088,21 @@ namespace AssetStudio
             out string uniqueId,
             out SourceOriginRecord origin)
         {
+            return TryFindIndexedAssetForReference(null, null, fileName, pathId, out arenaIndex, out type, out uniqueId, out origin);
+        }
+
+        public bool TryFindIndexedAssetForReference(
+            string? sourcePath,
+            string? externalPath,
+            string? fileName,
+            long pathId,
+            out int arenaIndex,
+            out ClassIDType type,
+            out string uniqueId,
+            out SourceOriginRecord origin)
+        {
             var arena = ProjectIndex?.Arena;
-            if (arena != null && arena.TryGetIndexByFileNameAndPathId(fileName, pathId, out arenaIndex))
+            if (arena != null && arena.TryGetIndexForReference(sourcePath, externalPath, fileName, pathId, out arenaIndex))
             {
                 type = arena.GetType(arenaIndex);
                 uniqueId = arena.GetUniqueId(arenaIndex);

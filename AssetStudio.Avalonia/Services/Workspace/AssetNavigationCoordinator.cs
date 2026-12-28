@@ -354,9 +354,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
                             var existing = _host.SceneHierarchy.Nodes[i];
                             if (existing.IsLazySceneRoot && existing.IsSceneLoaded && existing.LazyScene != null)
                             {
-                                var key = !string.IsNullOrWhiteSpace(existing.LazyScene.ScenePath)
-                                    ? existing.LazyScene.ScenePath
-                                    : existing.LazyScene.SerializedFileName;
+                                var key = SQLiteProjectIndexCache.BuildSceneCacheKey(existing.LazyScene);
                                 if (!string.IsNullOrWhiteSpace(key))
                                 {
                                     existingLoadedById.TryAdd(key, existing);
@@ -370,7 +368,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
                             {
                                 var desc = lazyRoots[i].LazyScene;
                                 if (desc == null) continue;
-                                var key = !string.IsNullOrWhiteSpace(desc.ScenePath) ? desc.ScenePath : desc.SerializedFileName;
+                                var key = SQLiteProjectIndexCache.BuildSceneCacheKey(desc);
                                 if (!string.IsNullOrWhiteSpace(key) && existingLoadedById.TryGetValue(key, out var loadedNode))
                                 {
                                     lazyRoots[i] = loadedNode;

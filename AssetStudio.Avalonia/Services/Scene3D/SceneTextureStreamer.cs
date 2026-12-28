@@ -253,7 +253,10 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
             {
                 try
                 {
-                    using var terrainAssets = new Scene3DShaderAssetSession(_host.AssetsManager, _host.ResolveDiskPath);
+                    using var terrainAssets = new Scene3DShaderAssetSession(_host.AssetsManager, _host.ResolveDiskPath)
+                    {
+                        ReferrerOriginalPath = _host.Scene3DPreview.ActiveSourcePath
+                    };
                     var paint = terrainAssets.ReadTerrainAlbedo(
                         snapshot.UniqueMeshes[texRef.TerrainMeshIndex],
                         TerrainMeshConverter.DefaultMaxBakedTextureSize,
@@ -417,19 +420,20 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         long pathId = 0;
         string? diskPath = null;
 
+        string? activeSourcePath = _host.Scene3DPreview.ActiveSourcePath;
         var handle = _host.AssetsManager.ProjectIndex.GetHandle(texRef.AssetUniqueId);
         if (handle != null)
         {
             sfName = handle.SerializedFileName;
             pathId = handle.PathID;
             diskPath = _host.ResolveLazyHandleSourcePath(handle)
-                ?? (!string.IsNullOrWhiteSpace(sfName) ? _host.ResolveDiskPath(sfName) : null);
+                ?? (!string.IsNullOrWhiteSpace(sfName) ? ResolveScopedDiskPath(sfName, activeSourcePath) : null);
         }
         else if (SceneSnapshotBuilder.TryParseSceneAssetUniqueId(texRef.AssetUniqueId, out var parsedSf, out var parsedPid))
         {
             sfName = parsedSf;
             pathId = parsedPid;
-            diskPath = _host.ResolveDiskPath(parsedSf);
+            diskPath = ResolveScopedDiskPath(parsedSf, activeSourcePath);
         }
 
         if (string.IsNullOrWhiteSpace(sfName) || pathId == 0)
@@ -461,6 +465,26 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         {
             coldMissesNoDisk.Add(request);
         }
+    }
+
+    private string? ResolveScopedDiskPath(string serializedFileName, string? activeSourcePath)
+    {
+        if (!string.IsNullOrWhiteSpace(activeSourcePath)
+            && UnityPlayerScope.GetDataDirectory(activeSourcePath) != null)
+        {
+            if (_host.AssetsManager.ProjectIndex.Arena.TryGetSourcePath(serializedFileName, activeSourcePath, null, out var scoped)
+                && File.Exists(scoped))
+            {
+                return scoped;
+            }
+
+            string? fallback = _host.ResolveDiskPath(serializedFileName);
+            return !string.IsNullOrWhiteSpace(fallback) && UnityPlayerScope.IsSamePlayer(activeSourcePath, fallback)
+                ? fallback
+                : null;
+        }
+
+        return _host.ResolveDiskPath(serializedFileName);
     }
 
     private void StreamColdBundleTexturesPass(

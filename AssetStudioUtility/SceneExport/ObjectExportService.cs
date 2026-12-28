@@ -587,7 +587,7 @@ public static class ObjectExportService
             manager,
             files,
             projectRoot: manager.ProjectRoot,
-            resolveSourcePathByFileName: fileName => ResolveSourcePathFromProjectIndex(manager, fileName),
+            resolveSourcePathByFileName: fileName => ResolveSourcePathFromProjectIndex(manager, fileName, primary.assetsFile?.originalPath),
             cancellationToken: token);
         var dependencies = closure.ResolvedDependencies.Concat(options.Dependencies.Select(f => f.fileName))
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -1425,21 +1425,53 @@ public static class ObjectExportService
         };
     }
 
-    private static string? ResolveSourcePathFromProjectIndex(AssetsManager manager, string serializedFileName)
+    private static string? ResolveSourcePathFromProjectIndex(
+        AssetsManager manager,
+        string serializedFileName,
+        string? referrerOriginalPath = null)
     {
         if (string.IsNullOrWhiteSpace(serializedFileName))
         {
             return null;
         }
 
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         foreach (var candidate in BuildExternalLookupCandidates(serializedFileName))
         {
+            string? extPath = candidate.AsSpan().IndexOfAny('/', '\\') >= 0 ? candidate : null;
+            if (manager.ProjectIndex.Arena.TryGetSourcePath(candidate, referrerOriginalPath, extPath, out var scopedPath)
+                && !string.IsNullOrWhiteSpace(scopedPath)
+                && File.Exists(scopedPath))
+            {
+                return scopedPath;
+            }
+
+            string? uniqueMatch = null;
+            bool collided = false;
             foreach (var handle in manager.ProjectIndex.GetHandlesForFile(candidate))
             {
-                if (!string.IsNullOrWhiteSpace(handle?.OriginalPath) && File.Exists(handle.OriginalPath))
+                var origPath = handle?.OriginalPath;
+                if (string.IsNullOrWhiteSpace(origPath) || !File.Exists(origPath))
                 {
-                    return handle.OriginalPath;
+                    continue;
                 }
+
+                if (referrerOriginalPath != null && !UnityPlayerScope.MatchesReference(referrerOriginalPath, extPath, origPath))
+                {
+                    continue;
+                }
+
+                if (uniqueMatch != null && !string.Equals(uniqueMatch, origPath, pathComparison))
+                {
+                    collided = true;
+                    break;
+                }
+                uniqueMatch = origPath;
+            }
+
+            if (!collided && uniqueMatch != null)
+            {
+                return uniqueMatch;
             }
         }
 
@@ -1668,6 +1700,8 @@ public static class ObjectExportService
                 }
             }
 
+            string? ownerPath = ownerFile.originalPath;
+            string? extPath = null;
             if (fileId == 0)
             {
                 AddCandidates(ownerFile.fileName);
@@ -1677,6 +1711,7 @@ public static class ObjectExportService
                 var ext = ownerFile.m_Externals[fileId - 1];
                 if (ext != null)
                 {
+                    extPath = ext.pathName;
                     AddCandidates(ext.fileName);
                     AddCandidates(ext.pathName);
                     if (_manager.TryFindSerializedFile(ext.fileName, ext.pathName, out var foundSf) && foundSf != null)
@@ -1694,7 +1729,38 @@ public static class ObjectExportService
             for (var i = 0; i < candidateNames.Count; i++)
             {
                 var candidate = candidateNames[i];
-                if (_manager.TryFindSerializedFile(candidate, null, out var loadedSf) && loadedSf != null)
+                SerializedFile? loadedSf = null;
+                if (!string.IsNullOrEmpty(ownerPath))
+                {
+                    var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                    var leaf = SceneGlbExporter.NormalizeExternalLeafName(candidate);
+                    lock (_manager.loadLock)
+                    {
+                        foreach (var file in _manager.assetsFileList)
+                        {
+                            if (file == null
+                                || (!string.Equals(file.fileName, candidate, StringComparison.OrdinalIgnoreCase)
+                                    && !string.Equals(file.fileName, leaf, StringComparison.OrdinalIgnoreCase))
+                                || !UnityPlayerScope.MatchesReference(ownerPath, extPath, file.originalPath))
+                            {
+                                continue;
+                            }
+
+                            if (loadedSf != null && !string.Equals(loadedSf.originalPath, file.originalPath, pathComparison))
+                            {
+                                loadedSf = null;
+                                break;
+                            }
+                            loadedSf = file;
+                        }
+                    }
+                }
+                else
+                {
+                    _manager.TryFindSerializedFile(candidate, null, out loadedSf);
+                }
+
+                if (loadedSf != null)
                 {
                     var fromLoaded = TryMaterializeFromFile<T>(loadedSf, pathId);
                     if (fromLoaded != null)
@@ -1706,6 +1772,11 @@ public static class ObjectExportService
                 foreach (var handle in _manager.ProjectIndex.GetHandlesForFile(candidate))
                 {
                     if (handle == null || handle.PathID != pathId || handle.Type != expectedType)
+                    {
+                        continue;
+                    }
+
+                    if (!string.IsNullOrEmpty(ownerPath) && !UnityPlayerScope.MatchesReference(ownerPath, extPath, handle.OriginalPath))
                     {
                         continue;
                     }

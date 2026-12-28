@@ -235,8 +235,9 @@ internal sealed class SceneExportCandidateService
             return loaded;
         }
 
-        var srcPath = _host.TryResolveExistingPath(binding.Candidate.OriginalPath)
-            ?? _resolveDependencyDiskPath(binding.Candidate.SerializedFileName);
+        var srcPath = string.IsNullOrWhiteSpace(binding.Candidate.OriginalPath)
+            ? _resolveDependencyDiskPath(binding.Candidate.SerializedFileName)
+            : _host.TryResolveExistingPath(binding.Candidate.OriginalPath);
 
         if (!string.IsNullOrWhiteSpace(srcPath) && File.Exists(srcPath))
         {
@@ -277,24 +278,24 @@ internal sealed class SceneExportCandidateService
 
         if (!string.IsNullOrWhiteSpace(sfName))
         {
-            var exactMatch = snapshot.FirstOrDefault(sf =>
-                sf?.reader != null
-                && string.Equals(sf.fileName, sfName, StringComparison.OrdinalIgnoreCase)
-                && (string.IsNullOrWhiteSpace(sourcePath)
-                    || _host.IsSameLazySource(sf.originalPath, sourcePath)
-                    || _host.IsSameLazySource(sf.fullName, sourcePath)));
-            if (exactMatch != null)
+            SerializedFile? matched = null;
+            foreach (var sf in snapshot)
             {
-                return PreferSceneFilesInSameBundle(assetsManager, binding, snapshot, sourcePath, exactMatch);
+                if (sf?.reader == null || !string.Equals(sf.fileName, sfName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!string.IsNullOrWhiteSpace(sourcePath)
+                    && !_host.IsSameLazySource(sf.originalPath, sourcePath)
+                    && !_host.IsSameLazySource(sf.fullName, sourcePath))
+                    continue;
+                if (matched != null && !ReferenceEquals(matched, sf))
+                {
+                    Logger.Warning($"More than one source matches scene file '{sfName}'.");
+                    return new List<SerializedFile>();
+                }
+                matched = sf;
             }
-
-            var nameMatch = snapshot.FirstOrDefault(sf =>
-                sf?.reader != null
-                && string.Equals(sf.fileName, sfName, StringComparison.OrdinalIgnoreCase));
-            if (nameMatch != null)
-            {
-                return PreferSceneFilesInSameBundle(assetsManager, binding, snapshot, sourcePath, nameMatch);
-            }
+            if (matched != null)
+                return PreferSceneFilesInSameBundle(assetsManager, binding, snapshot, sourcePath, matched);
         }
 
         if (!string.IsNullOrWhiteSpace(sourcePath))
@@ -344,6 +345,7 @@ internal sealed class SceneExportCandidateService
             {
                 if (handle == null
                     || handle.Type != ClassIDType.MonoBehaviour
+                    || !UnityPlayerScope.IsSamePlayer(companionFiles[i].OriginalPath, handle.OriginalPath)
                     || string.IsNullOrWhiteSpace(handle.Name)
                     || !handle.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
@@ -461,12 +463,66 @@ internal sealed class SceneExportCandidateService
         types.Add(ClassIDType.LODGroup);
         types.Add(ClassIDType.Light);
 
+        string? scopePath = root.LazyScene?.OriginalPath
+            ?? root.GameObject?.assetsFile?.originalPath
+            ?? node.GameObject?.assetsFile?.originalPath
+            ?? (node.ChildCount > 0 ? node.Children[0].GameObject?.assetsFile?.originalPath : null);
+        bool TryFindScopedLoadedFile(string fileName, out SerializedFile? found)
+        {
+            found = null;
+            if (string.IsNullOrEmpty(scopePath))
+            {
+                return assetsManager.TryFindSerializedFile(fileName, null, out found);
+            }
+
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            lock (assetsManager.loadLock)
+            {
+                var files = assetsManager.assetsFileList;
+                for (var i = 0; i < files.Count; i++)
+                {
+                    var file = files[i];
+                    if (file == null
+                        || !string.Equals(file.fileName, fileName, StringComparison.OrdinalIgnoreCase)
+                        || !UnityPlayerScope.IsSamePlayer(scopePath, file.originalPath))
+                    {
+                        continue;
+                    }
+
+                    if (found != null && !string.Equals(found.originalPath, file.originalPath, pathComparison))
+                    {
+                        found = null;
+                        return false;
+                    }
+                    found = file;
+                }
+            }
+            return found != null;
+        }
+
         foreach (var sfName in cachedFileNames)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!assetsManager.TryFindSerializedFile(sfName, null, out var sf) || sf?.reader == null)
+            if (!TryFindScopedLoadedFile(sfName, out var sf) || sf?.reader == null)
             {
-                var diskPath = _resolveDependencyDiskPath(sfName);
+                string? diskPath = null;
+                if (scopePath != null
+                    && assetsManager.ProjectIndex.Arena.TryGetSourcePath(sfName, scopePath, null, out var scopedPath)
+                    && !string.IsNullOrWhiteSpace(scopedPath)
+                    && File.Exists(scopedPath))
+                {
+                    diskPath = scopedPath;
+                }
+                else
+                {
+                    var candidatePath = _resolveDependencyDiskPath(sfName);
+                    if (!string.IsNullOrWhiteSpace(candidatePath)
+                        && (scopePath == null || UnityPlayerScope.IsSamePlayer(scopePath, candidatePath)))
+                    {
+                        diskPath = candidatePath;
+                    }
+                }
+
                 if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
                 {
                     _host.RemovePendingFileFromProgressiveQueue(diskPath);
@@ -480,7 +536,7 @@ internal sealed class SceneExportCandidateService
                     }
 
                     assetsManager.WaitForAssetsFileLoaded(sfName, 5000);
-                    assetsManager.TryFindSerializedFile(sfName, null, out sf);
+                    TryFindScopedLoadedFile(sfName, out sf);
                 }
             }
 
@@ -644,7 +700,7 @@ internal sealed class SceneExportCandidateService
             var rec = records[i];
             if (rec != null && !string.IsNullOrWhiteSpace(rec.EntrySerializedFileName))
             {
-                map.TryAdd(rec.EntrySerializedFileName, rec);
+                map.TryAdd(ProjectLoadingService.BuildSceneFileStatsKey(rec.EntrySerializedFileName, rec.EntryOriginalPath), rec);
             }
         }
 
@@ -684,7 +740,7 @@ internal sealed class SceneExportCandidateService
             var firstGo = hydratedRoots[0];
             var sf = firstGo?.assetsFile;
             var sfName = sf?.fileName ?? rootNode.LazyScene?.SerializedFileName ?? rawName;
-            richByFileName.TryGetValue(sfName, out var rich);
+            richByFileName.TryGetValue(ProjectLoadingService.BuildSceneFileStatsKey(sfName, sf?.originalPath ?? rootNode.LazyScene?.OriginalPath), out var rich);
 
             var displayName = rich != null && !string.IsNullOrWhiteSpace(rich.Name)
                 ? rich.Name
@@ -723,7 +779,7 @@ internal sealed class SceneExportCandidateService
         IndexedSceneRecord? lazyRich = null;
         if (!string.IsNullOrWhiteSpace(lazySfName))
         {
-            richByFileName.TryGetValue(lazySfName, out lazyRich);
+            richByFileName.TryGetValue(ProjectLoadingService.BuildSceneFileStatsKey(lazySfName, lazyDesc.OriginalPath), out lazyRich);
         }
 
         var resolvedSfName = !string.IsNullOrWhiteSpace(lazySfName)
@@ -838,13 +894,13 @@ internal sealed class SceneExportCandidateService
             var name = !string.IsNullOrWhiteSpace(sf.fileName) ? sf.fileName : Path.GetFileNameWithoutExtension(existingPath ?? "Scene");
             accumulator.AddCandidate(new SceneExportCandidate
             {
-                Id = $"loadedFile:{sf.fileName}",
+                Id = $"loadedFile:{ProjectLoadingService.BuildSceneFileStatsKey(sf.fileName, sf.originalPath)}",
                 Name = name,
                 ScenePath = sf.fileName ?? string.Empty,
                 BuildIndex = -1,
                 SourceKind = "Loaded",
                 SerializedFileName = sf.fileName ?? string.Empty,
-                OriginalPath = existingPath ?? string.Empty,
+                OriginalPath = existingPath ?? sf.originalPath ?? string.Empty,
                 IsPreselected = false,
                 GameObjectCount = goCount,
                 RendererCount = rendererCount
@@ -895,6 +951,8 @@ internal sealed class SceneExportCandidateService
 
         if (activeRoot.LazyScene is { } lazy)
         {
+            if (!UnityPlayerScope.IsSamePlayer(lazy.OriginalPath, rec.EntryOriginalPath))
+                return false;
             if (!string.IsNullOrWhiteSpace(lazy.ScenePath)
                 && !string.IsNullOrWhiteSpace(rec.ScenePath)
                 && string.Equals(lazy.ScenePath, rec.ScenePath, StringComparison.OrdinalIgnoreCase))
@@ -939,6 +997,8 @@ internal sealed class SceneExportCandidateService
 
         if (candidateRoot.LazyScene is { } leftLazy && activeRoot.LazyScene is { } rightLazy)
         {
+            if (!UnityPlayerScope.IsSamePlayer(leftLazy.OriginalPath, rightLazy.OriginalPath))
+                return false;
             if (!string.IsNullOrWhiteSpace(leftLazy.ScenePath)
                 && !string.IsNullOrWhiteSpace(rightLazy.ScenePath)
                 && string.Equals(leftLazy.ScenePath, rightLazy.ScenePath, StringComparison.OrdinalIgnoreCase))
@@ -1135,25 +1195,26 @@ internal sealed class SceneExportCandidateService
                 : (!string.IsNullOrWhiteSpace(candidate.SerializedFileName)
                     ? $"file:{candidate.SerializedFileName}"
                     : $"id:{candidate.Id}");
-            if (!_seenKeys.Add(dedupKey))
+            if (!_seenKeys.Add(SceneDiscoveryRules.PlayerSceneKey(dedupKey, candidate.OriginalPath)))
             {
                 return;
             }
 
             if (!string.IsNullOrWhiteSpace(candidate.SerializedFileName))
             {
-                _seenKeys.Add($"file:{candidate.SerializedFileName}");
+                _seenKeys.Add(SceneDiscoveryRules.PlayerSceneKey($"file:{candidate.SerializedFileName}", candidate.OriginalPath));
             }
 
             IReadOnlyList<(string SerializedFileName, string OriginalPath)>? companionFiles = null;
             if (!string.IsNullOrWhiteSpace(candidate.SerializedFileName)
-                && _discovered.CompanionStageFilesBySceneSf.TryGetValue(candidate.SerializedFileName, out var foundCompanions))
+                && _discovered.CompanionStageFilesBySceneSf.TryGetValue(
+                    SceneDiscoveryRules.PlayerSceneKey(candidate.SerializedFileName, candidate.OriginalPath), out var foundCompanions))
             {
                 companionFiles = foundCompanions;
             }
             else if (fallbackCompanionFiles is { Count: > 0 })
             {
-                companionFiles = fallbackCompanionFiles;
+                companionFiles = fallbackCompanionFiles.Where(file => UnityPlayerScope.IsSamePlayer(candidate.OriginalPath, file.OriginalPath)).ToList();
             }
 
             if (companionFiles != null && companionFiles.Count > 0)

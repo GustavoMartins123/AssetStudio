@@ -578,7 +578,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
             if (viewModel.SceneHierarchy.IsScenesMode
                 && _host.GetSelectedSceneTreeNode() is { IsPlaceholder: false } selectedNode)
             {
-                var openIn3D = selectedNode.IsLazySceneRoot || (selectedNode.Parent == null && selectedNode.GameObject == null);
+                var openIn3D = selectedNode.IsLazySceneRoot || (selectedNode.Parent is null or SceneProjectGroup && selectedNode.GameObject == null);
                 OpenSelectedSceneInNewTab(selectedNode, openIn3D);
                 return;
             }
@@ -636,7 +636,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         WorkspaceTabContext context;
         if (openIn3D)
         {
-            var entireScene = targetNode.IsLazySceneRoot || targetNode.Parent == null;
+            var entireScene = targetNode.IsLazySceneRoot || targetNode.Parent is null or SceneProjectGroup;
             context = BuildLightweightScene3DTabContext(targetNode, entireScene);
         }
         else
@@ -712,7 +712,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
             ? descriptor!.OriginalPath
             : (!string.IsNullOrWhiteSpace(descriptor?.ScenePath)
                 ? descriptor!.ScenePath
-                : (loadedFilesSnapshot.Count == 1 ? loadedFilesSnapshot[0].originalPath : null));
+                : (previewTargetNode?.GameObject?.assetsFile?.originalPath ?? (previewTargetNode is { ChildCount: > 0 } ? previewTargetNode.Children[0].GameObject?.assetsFile?.originalPath : null) ?? (loadedFilesSnapshot.Count == 1 ? loadedFilesSnapshot[0].originalPath : null)));
         if (!string.IsNullOrWhiteSpace(sourcePath))
         {
             state.SceneSourcePath = sourcePath;
@@ -1986,6 +1986,14 @@ public sealed class WorkspaceTabCoordinator : IDisposable
             }
         }
 
+        if (UnityPlayerScope.HasPlayer(sourcePath))
+        {
+            return roots.FirstOrDefault(node => string.Equals(node.LazyScene?.OriginalPath ?? node.GameObject?.assetsFile?.originalPath,
+                sourcePath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+                && (string.IsNullOrEmpty(serializedFileName)
+                    || string.Equals(node.LazyScene?.SerializedFileName ?? node.GameObject?.assetsFile?.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase)));
+        }
+
         if (!string.IsNullOrWhiteSpace(serializedFileName))
         {
             for (var i = 0; i < roots.Count; i++)
@@ -2050,6 +2058,14 @@ public sealed class WorkspaceTabCoordinator : IDisposable
                     return descriptors[i];
                 }
             }
+        }
+
+        if (UnityPlayerScope.HasPlayer(state.SceneSourcePath))
+        {
+            return descriptors.FirstOrDefault(scene => string.Equals(scene.OriginalPath, state.SceneSourcePath,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+                && (string.IsNullOrEmpty(state.SceneSerializedFileName)
+                    || string.Equals(scene.SerializedFileName, state.SceneSerializedFileName, StringComparison.OrdinalIgnoreCase)));
         }
 
         if (!string.IsNullOrWhiteSpace(state.SceneSerializedFileName))

@@ -24,7 +24,7 @@ public partial class MainWindow
         PreviewSession.ActivateSurface(PreviewSurfaceKind.Shader, item, isLoading: true, loadingStatusText: "Loading shader preview...");
         if (!MaterialShaderPreviewCoordinator.UsesShaderPreview(shader.version)) { ShowShaderLabTextFallback(item, shader, shaderName, null); return; }
 
-        var projectPipelineHint = GetDetectedProjectRenderPipelineHint();
+        var projectPipelineHint = ProjectSession.GetAssetPipelineHint(shader.assetsFile?.originalPath, () => GetDetectedProjectRenderPipelineHint(shader.assetsFile?.originalPath));
         OpenMaterialShaderPreview(
             $"Shader: {shaderName}",
             token => MaterialShaderPreviewCoordinator.PrepareShaderScene(assetsManager, shader, null, EnsureIndexedExternalSourcesLoaded, ResolveSemanticRelationHandleForPreview, token, projectPipelineHint),
@@ -101,12 +101,17 @@ public partial class MainWindow
             applyErrorTextUi: (text, status) => { if (IsWindowClosingOrClosed) return; TextPreviewBox.Text = text; TextPreviewBox.IsVisible = true; StatusStripUpdate(status); });
     }
 
-    private RenderPipelineKind? GetDetectedProjectRenderPipelineHint()
+    private RenderPipelineKind? GetDetectedProjectRenderPipelineHint() => GetDetectedProjectRenderPipelineHint(null);
+    private RenderPipelineKind? GetDetectedProjectRenderPipelineHint(string? assetSourcePath)
     {
         var env = ViewModel.Scene3DPreview.CurrentSnapshot?.Environment;
+        var report = ProjectSession.CurrentAnalysisReport ?? CurrentProjectAnalysisReport ?? CurrentProjectAnalysisResult?.Report;
+        var projectDescriptor = report?.FindPlayerPipeline(assetSourcePath)?.Descriptor ?? (report is { PlayerPipelines.Count: 1 } ? report.PlayerPipelines[0].Descriptor : null);
         return MaterialShaderPreviewCoordinator.DetectProjectRenderPipelineHint(
             hasSceneEnvironment: env != null, sceneUsesUniversalPipeline: env?.UsesUniversalPipeline == true,
             sceneActiveRenderPipeline: env?.ActiveRenderPipeline, projectSessionPipeline: ProjectSession.CurrentAnalysisReport?.RenderPipeline,
-            currentAnalysisReportPipeline: CurrentProjectAnalysisReport?.RenderPipeline, currentAnalysisResultPipeline: CurrentProjectAnalysisResult?.Report.RenderPipeline);
+            currentAnalysisReportPipeline: CurrentProjectAnalysisReport?.RenderPipeline, currentAnalysisResultPipeline: CurrentProjectAnalysisResult?.Report.RenderPipeline,
+            sceneDescriptor: env?.PipelineDescriptor, projectDescriptor: projectDescriptor,
+            activeSceneSourcePath: ViewModel.Scene3DPreview.ActiveSourcePath, assetSourcePath: assetSourcePath);
     }
 }

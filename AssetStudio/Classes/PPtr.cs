@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 
 namespace AssetStudio
 {
@@ -45,37 +46,117 @@ namespace AssetStudio
             var assetsManager = assetsFile.assetsManager;
             if (m_FileID > 0 && externals != null && m_FileID - 1 < externals.Count && assetsManager != null)
             {
-                lock (assetsManager.loadLock)
+                while (true)
                 {
-                    var assetsFileList = assetsManager.assetsFileList;
-                    var assetsFileIndexCache = assetsManager.assetsFileIndexCache;
+                    string[]? candidatePaths = null;
+                    int[]? candidateIndices = null;
+                    int candidateCount = 0;
+                    string? sourceOriginalPath = null;
+                    string? externalPathName = null;
+                    int observedRevision = 0;
+                    int observedCount = 0;
 
-                    if (index == -2 || cachedFileListRevision != assetsManager.FileListRevision
-                        || (index == -1 && cachedAssetsFileCount != assetsFileList.Count))
+                    lock (assetsManager.loadLock)
                     {
-                        var m_External = externals[m_FileID - 1];
-                        var name = m_External.fileName;
-                        var sibling = assetsFile.GetStandaloneExternalPath(m_External);
-                        var cacheKey = sibling ?? (name + "|" + m_External.pathName);
-                        if (!assetsFileIndexCache.TryGetValue(cacheKey, out index) || index < 0)
+                        var assetsFileList = assetsManager.assetsFileList;
+                        var assetsFileIndexCache = assetsManager.assetsFileIndexCache;
+
+                        if (index != -2 && cachedFileListRevision == assetsManager.FileListRevision
+                            && cachedAssetsFileCount == assetsFileList.Count)
                         {
-                            index = sibling == null
-                                ? assetsFileList.FindIndex(x => IsExternalFileMatch(x, m_External))
-                                : assetsFileList.FindIndex(x => string.Equals(x.originalPath, sibling,
-                                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
-                            if (index >= 0)
+                            if ((uint)index < (uint)assetsFileList.Count)
                             {
-                                assetsFileIndexCache[cacheKey] = index;
+                                result = assetsFileList[index];
+                                return true;
                             }
+                            return false;
                         }
-                        cachedAssetsFileCount = assetsFileList.Count;
-                        cachedFileListRevision = assetsManager.FileListRevision;
+
+                        observedRevision = assetsManager.FileListRevision;
+                        observedCount = assetsFileList.Count;
+                        var m_External = externals[m_FileID - 1];
+                        var sibling = assetsFile.GetStandaloneExternalPath(m_External);
+                        if (sibling != null)
+                        {
+                            if (!assetsFileIndexCache.TryGetValue(sibling, out index) || index < 0)
+                            {
+                                index = assetsManager.Files.ResolveStandaloneFileIndexUnlocked(sibling);
+                                if (index >= 0)
+                                    assetsFileIndexCache[sibling] = index;
+                            }
+                            cachedAssetsFileCount = observedCount;
+                            cachedFileListRevision = observedRevision;
+                            if ((uint)index < (uint)assetsFileList.Count)
+                            {
+                                result = assetsFileList[index];
+                                return true;
+                            }
+                            return false;
+                        }
+
+                        if (assetsManager.Files.TryResolveExternalFileIndexUnlocked(
+                            assetsFile,
+                            m_External,
+                            out int fastIndex,
+                            out candidatePaths,
+                            out candidateIndices,
+                            out candidateCount))
+                        {
+                            index = fastIndex;
+                            cachedAssetsFileCount = observedCount;
+                            cachedFileListRevision = observedRevision;
+                            if ((uint)index < (uint)assetsFileList.Count)
+                            {
+                                result = assetsFileList[index];
+                                return true;
+                            }
+                            return false;
+                        }
+
+                        sourceOriginalPath = assetsFile.originalPath;
+                        externalPathName = m_External.pathName;
                     }
 
-                    if (index >= 0 && index < assetsFileList.Count)
+                    int matchedIndex = -1;
+                    try
                     {
-                        result = assetsFileList[index];
-                        return true;
+                        for (int i = 0; i < candidateCount; i++)
+                        {
+                            if (!UnityPlayerScope.MatchesReference(sourceOriginalPath, externalPathName, candidatePaths![i]))
+                                continue;
+                            if (matchedIndex >= 0)
+                            {
+                                matchedIndex = -1;
+                                break;
+                            }
+                            matchedIndex = candidateIndices![i];
+                        }
+                    }
+                    finally
+                    {
+                        if (candidatePaths != null)
+                            ArrayPool<string>.Shared.Return(candidatePaths, clearArray: true);
+                        if (candidateIndices != null)
+                            ArrayPool<int>.Shared.Return(candidateIndices);
+                    }
+
+                    lock (assetsManager.loadLock)
+                    {
+                        var assetsFileList = assetsManager.assetsFileList;
+                        if (assetsManager.FileListRevision != observedRevision || assetsFileList.Count != observedCount)
+                        {
+                            continue;
+                        }
+
+                        index = matchedIndex;
+                        cachedAssetsFileCount = observedCount;
+                        cachedFileListRevision = observedRevision;
+                        if ((uint)matchedIndex < (uint)assetsFileList.Count)
+                        {
+                            result = assetsFileList[matchedIndex];
+                            return true;
+                        }
+                        return false;
                     }
                 }
             }
@@ -122,12 +203,14 @@ namespace AssetStudio
                 {
                     index = -2;
                     cachedAssetsFileCount = -1;
+                    cachedFileListRevision = 0;
                 }
             }
             else
             {
                 index = -2;
                 cachedAssetsFileCount = -1;
+                cachedFileListRevision = 0;
             }
         }
 
@@ -218,7 +301,7 @@ namespace AssetStudio
         {
             result = null!;
             var manager = assetsFile?.assetsManager;
-            if (m_FileID <= 0 || assetsFile == null || manager == null)
+            if (m_FileID <= 0 || assetsFile == null || manager == null || UnityPlayerScope.HasPlayer(assetsFile.originalPath))
             {
                 return false;
             }
@@ -243,7 +326,7 @@ namespace AssetStudio
             for (int snapshotIndex = 0; snapshotIndex < filesSnapshot.Count; snapshotIndex++)
             {
                 var sourceFile = filesSnapshot[snapshotIndex];
-                if (sourceFile == assetsFile)
+                if (sourceFile == assetsFile || UnityPlayerScope.HasPlayer(sourceFile.originalPath))
                 {
                     continue;
                 }
@@ -365,41 +448,6 @@ namespace AssetStudio
             }
 
             return score;
-        }
-
-        private static bool IsExternalFileMatch(SerializedFile candidate, FileIdentifier external)
-        {
-            var externalFileName = NormalizeFileName(external.fileName);
-            if (!string.IsNullOrEmpty(externalFileName)
-                && (EqualsIgnoreCase(NormalizeFileName(candidate.fileName), externalFileName)
-                    || EqualsIgnoreCase(NormalizeFileName(candidate.originalPath), externalFileName)
-                    || EqualsIgnoreCase(NormalizeFileName(candidate.fullName), externalFileName)))
-            {
-                return true;
-            }
-
-            var externalPathFileName = NormalizeFileName(external.pathName);
-            return !string.IsNullOrEmpty(externalPathFileName)
-                && (EqualsIgnoreCase(NormalizeFileName(candidate.fileName), externalPathFileName)
-                    || EqualsIgnoreCase(NormalizeFileName(candidate.originalPath), externalPathFileName)
-                    || EqualsIgnoreCase(NormalizeFileName(candidate.fullName), externalPathFileName));
-        }
-
-        private static string NormalizeFileName(string path)
-        {
-            if (string.IsNullOrEmpty(path))
-            {
-                return path;
-            }
-
-            var normalized = path.Replace('\\', '/').TrimEnd('/');
-            var slash = normalized.LastIndexOf('/');
-            return slash >= 0 ? normalized.Substring(slash + 1) : normalized;
-        }
-
-        private static bool EqualsIgnoreCase(string left, string right)
-        {
-            return string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
         }
 
         public void Set(T m_Object)

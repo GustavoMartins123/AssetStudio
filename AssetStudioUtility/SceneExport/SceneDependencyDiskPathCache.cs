@@ -64,7 +64,12 @@ public sealed class SceneDependencyDiskPathCache
         _resetLock = options.ResetLock ?? new object();
     }
 
-    public string? Resolve(string serializedFileName)
+    public string? Resolve(string serializedFileName) => ResolveInternal(serializedFileName, null, null);
+
+    public string? Resolve(string serializedFileName, string? sourcePath, string? externalPath = null) =>
+        ResolveInternal(serializedFileName, sourcePath, externalPath);
+
+    private string? ResolveInternal(string serializedFileName, string? sourcePath, string? externalPath)
     {
         if (string.IsNullOrWhiteSpace(serializedFileName))
         {
@@ -85,32 +90,46 @@ public sealed class SceneDependencyDiskPathCache
         }
 
         var currentScanFileCount = _options.GetScanFileCount?.Invoke() ?? -1;
+        var scopePrefix = BuildScopeKeyPrefix(sourcePath, externalPath);
+        var trimmedKey = scopePrefix.Length > 0 ? string.Concat(scopePrefix, trimmed) : trimmed;
 
-        if (TryGetCachedPath(trimmed, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount, out var cachedPath))
+        if (TryGetCachedPath(trimmedKey, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount, out var cachedPath))
         {
             AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Reference);
             return cachedPath;
         }
 
         var candidates = BuildLookupCandidates(trimmed, out var leaf);
+        var leafKey = scopePrefix.Length > 0 && !string.IsNullOrEmpty(leaf) ? string.Concat(scopePrefix, leaf) : leaf;
         if (!string.IsNullOrEmpty(leaf)
             && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase)
-            && TryGetCachedPath(leaf, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount, out cachedPath))
+            && TryGetCachedPath(leafKey, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount, out cachedPath))
         {
-            StoreCachedPath(trimmed, cachedPath, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
+            StoreCachedPath(trimmedKey, cachedPath, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
             AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Reference);
             return cachedPath;
         }
 
         AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Reference);
-        var resolved = ResolveUncached(assetsManager, trimmed, leaf, candidates, currentRoot, currentScanFileCount);
-        StoreCachedPath(trimmed, resolved, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
+        var resolved = ResolveUncached(assetsManager, trimmed, leaf, candidates, currentRoot, currentScanFileCount, sourcePath, externalPath);
+        StoreCachedPath(trimmedKey, resolved, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
         if (!string.IsNullOrEmpty(leaf) && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase))
         {
-            StoreCachedPath(leaf, resolved, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
+            StoreCachedPath(leafKey, resolved, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
         }
 
         return resolved;
+    }
+
+    private static string BuildScopeKeyPrefix(string? sourcePath, string? externalPath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            return string.Empty;
+
+        var owner = UnityPlayerScope.GetDataDirectory(sourcePath) ?? sourcePath.Trim().Replace('\\', '/');
+        if (!string.IsNullOrWhiteSpace(externalPath) && externalPath.AsSpan().IndexOfAny('/', '\\') >= 0)
+            return string.Concat(owner, "\u001f", externalPath.Trim().Replace('\\', '/'), "\u001f");
+        return string.Concat(owner, "\u001f");
     }
 
     public int InvalidatePath(string path)
@@ -374,12 +393,17 @@ public sealed class SceneDependencyDiskPathCache
         string leaf,
         List<string> candidates,
         string projectRoot,
-        int currentScanFileCount)
+        int currentScanFileCount,
+        string? sourcePath,
+        string? externalPath)
     {
         var resolveExisting = _options.TryResolveExistingPath ?? DefaultTryResolveExistingPath;
+        bool MatchesScope(string? path) =>
+            !string.IsNullOrEmpty(path)
+            && (sourcePath == null || UnityPlayerScope.MatchesReference(sourcePath, externalPath, path));
 
         var direct = resolveExisting(trimmed);
-        if (!string.IsNullOrEmpty(direct))
+        if (MatchesScope(direct))
         {
             return direct;
         }
@@ -390,7 +414,7 @@ public sealed class SceneDependencyDiskPathCache
             {
                 var mapped = _options.TryGetLazySourcePath(candidates[i]);
                 direct = resolveExisting(mapped);
-                if (!string.IsNullOrEmpty(direct))
+                if (MatchesScope(direct))
                 {
                     return direct;
                 }
@@ -408,21 +432,22 @@ public sealed class SceneDependencyDiskPathCache
                 }
 
                 direct = resolveExisting(Path.Combine(projectRoot, candidate));
-                if (!string.IsNullOrEmpty(direct))
+                if (MatchesScope(direct))
                 {
-                    _options.RememberLazySourcePath?.Invoke(leaf, direct);
+                    if (sourcePath == null)
+                        _options.RememberLazySourcePath?.Invoke(leaf, direct!);
                     return direct;
                 }
             }
         }
 
-        var indexedMatch = TryResolveFromProjectIndex(assetsManager, leaf, candidates);
+        var indexedMatch = TryResolveFromProjectIndex(assetsManager, leaf, candidates, sourcePath, externalPath);
         if (!string.IsNullOrEmpty(indexedMatch))
         {
             return indexedMatch;
         }
 
-        var sqliteMatch = TryResolveFromDependencyIndex(leaf, candidates, resolveExisting);
+        var sqliteMatch = TryResolveFromDependencyIndex(leaf, candidates, resolveExisting, sourcePath, externalPath);
         if (!string.IsNullOrEmpty(sqliteMatch))
         {
             return sqliteMatch;
@@ -431,9 +456,10 @@ public sealed class SceneDependencyDiskPathCache
         if (IsBuiltInUnityVirtualResourceName(leaf) && !string.IsNullOrEmpty(projectRoot) && Directory.Exists(projectRoot))
         {
             var builtInPath = TryFindBuiltInResourceInDirectoryTree(projectRoot, leaf, resolveExisting, checkAncestors: false);
-            if (!string.IsNullOrEmpty(builtInPath))
+            if (MatchesScope(builtInPath))
             {
-                _options.RememberLazySourcePath?.Invoke(leaf, builtInPath);
+                if (sourcePath == null)
+                    _options.RememberLazySourcePath?.Invoke(leaf, builtInPath!);
                 return builtInPath;
             }
         }
@@ -443,9 +469,10 @@ public sealed class SceneDependencyDiskPathCache
         if (!skipRecursiveScan && !string.IsNullOrEmpty(leaf) && _options.FindSourceFileByNameInProjectRoot != null)
         {
             var found = _options.FindSourceFileByNameInProjectRoot(leaf);
-            if (!string.IsNullOrEmpty(found))
+            if (MatchesScope(found))
             {
-                _options.RememberLazySourcePath?.Invoke(leaf, found);
+                if (sourcePath == null)
+                    _options.RememberLazySourcePath?.Invoke(leaf, found!);
                 return found;
             }
         }
@@ -453,8 +480,15 @@ public sealed class SceneDependencyDiskPathCache
         return null;
     }
 
-    private string? TryResolveFromProjectIndex(AssetsManager assetsManager, string leaf, List<string> candidates)
+    private string? TryResolveFromProjectIndex(
+        AssetsManager assetsManager,
+        string leaf,
+        List<string> candidates,
+        string? sourcePath,
+        string? externalPath)
     {
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        string? match = null;
         for (var i = 0; i < candidates.Count; i++)
         {
             foreach (var handle in assetsManager.ProjectIndex.GetHandlesForFile(candidates[i]))
@@ -462,21 +496,28 @@ public sealed class SceneDependencyDiskPathCache
                 var indexedPath = _options.ResolveLazyHandleSourcePath != null
                     ? _options.ResolveLazyHandleSourcePath(handle)
                     : handle?.OriginalPath;
-                if (!string.IsNullOrWhiteSpace(indexedPath) && File.Exists(indexedPath))
-                {
-                    _options.RememberLazySourcePath?.Invoke(leaf, indexedPath);
-                    return indexedPath;
-                }
+                if (string.IsNullOrWhiteSpace(indexedPath) || !File.Exists(indexedPath))
+                    continue;
+                if (sourcePath != null && !UnityPlayerScope.MatchesReference(sourcePath, externalPath, indexedPath))
+                    continue;
+                if (match != null && !string.Equals(match, indexedPath, pathComparison))
+                    return null;
+                match = indexedPath;
             }
         }
 
-        return null;
+        if (match != null && sourcePath == null)
+            _options.RememberLazySourcePath?.Invoke(leaf, match);
+
+        return match;
     }
 
     private string? TryResolveFromDependencyIndex(
         string leaf,
         List<string> candidates,
-        Func<string?, string?> resolveExisting)
+        Func<string?, string?> resolveExisting,
+        string? sourcePath,
+        string? externalPath)
     {
         var dependencyIndex = _options.GetDependencyIndex?.Invoke();
         if (dependencyIndex == null)
@@ -496,13 +537,20 @@ public sealed class SceneDependencyDiskPathCache
             return null;
         }
 
+        if (!string.IsNullOrWhiteSpace(sourcePath) && dependencyIndex is IScopedSceneDependencyIndex scoped)
+        {
+            dependencyIndex = scoped.ForSource(sourcePath);
+        }
+
         var sqlitePaths = dependencyIndex.GetSourceFilePathsByNames(cacheFolder, signature, candidates);
         foreach (var kvp in sqlitePaths)
         {
             var resolved = resolveExisting(kvp.Value);
-            if (!string.IsNullOrEmpty(resolved))
+            if (!string.IsNullOrEmpty(resolved)
+                && (sourcePath == null || UnityPlayerScope.MatchesReference(sourcePath, externalPath, resolved)))
             {
-                _options.RememberLazySourcePath?.Invoke(leaf, resolved);
+                if (sourcePath == null)
+                    _options.RememberLazySourcePath?.Invoke(leaf, resolved);
                 return resolved;
             }
         }

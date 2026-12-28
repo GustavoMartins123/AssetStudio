@@ -12,6 +12,100 @@ namespace AssetStudio.Tests;
 
 public sealed class DependencyGraphAndImpactAnalysisTests
 {
+    [Fact]
+    public void PlayerDependencies_IsolateNamesAndPathIdsAndHonorExplicitExternalPaths()
+    {
+        using var temp = new TempDir();
+        string main = Directory.CreateDirectory(Path.Combine(temp.Root, "Primary_Data")).FullName;
+        string sibling = Directory.CreateDirectory(Path.Combine(temp.Root, "Other_Data")).FullName;
+        string scene = Path.Combine(main, "level0");
+        string local = Path.Combine(main, "shared.assets");
+        string other = Path.Combine(sibling, "shared.assets");
+        string extra = Path.Combine(sibling, "extra.assets");
+        File.WriteAllBytes(local, BuildSyntheticSerializedFile(
+            [new SyntheticObj(10, (int)ClassIDType.Texture2D, EncodeMinimalTexture2D("local"))]));
+        File.WriteAllBytes(other, BuildSyntheticSerializedFile(
+            [new SyntheticObj(10, (int)ClassIDType.Texture2D, EncodeMinimalTexture2D("other"))]));
+        File.WriteAllBytes(extra, BuildSyntheticSerializedFile(
+            [new SyntheticObj(20, (int)ClassIDType.Texture2D, EncodeMinimalTexture2D("wall_roughness"))]));
+        File.WriteAllBytes(scene, BuildSyntheticSerializedFile(
+            [new SyntheticObj(1, (int)ClassIDType.Material, EncodeMinimalMaterial(
+                "wall", 0, 0, [("_MainTex", 1, 10L), ("_Missing", 2, 20L), ("_Explicit", 3, 10L)]))],
+            ["shared.assets", "extra.assets", "../Other_Data/shared.assets"]));
+
+        using var manager = new AssetsManager { AutoLoadExternalDependencies = false };
+        manager.LoadFiles(other, extra, local, scene);
+        Assert.Equal(4, manager.assetsFileList.Count);
+        var options = new DependencyGraphBuildOptions
+        {
+            BaseDirectory = temp.Root,
+            IncludeHeuristicMatches = true,
+            AddressablesLinks =
+            [
+                new AddressablesCatalogDependencyLink { SourceBundleFileName = "level0", TargetBundleFileName = "shared.assets" },
+                new AddressablesCatalogDependencyLink { SourceBundleFileName = "level0", TargetBundleFileName = "extra.assets" },
+                new AddressablesCatalogDependencyLink { SourceBundleFileName = scene, TargetBundleFileName = other },
+                new AddressablesCatalogDependencyLink { SourceBundleFileName = "shared.assets", TargetBundleFileName = "extra.assets" }
+            ]
+        };
+
+        var graph = AssetDependencyGraph.Build(manager.assetsFileList, options);
+        var mat = Assert.Single(graph.FindNodesByName("wall", ClassIDType.Material));
+        var localTexture = Assert.Single(graph.FindNodesByName("local", ClassIDType.Texture2D));
+        var otherTexture = Assert.Single(graph.FindNodesByName("other", ClassIDType.Texture2D));
+        var edges = graph.GetDirectDependencies(mat.Key, includeHeuristic: true);
+        Assert.Equal(localTexture.Key, Assert.Single(edges, e => e.RelationLabel == "_MainTex").Target);
+        Assert.Equal(otherTexture.Key, Assert.Single(edges, e => e.RelationLabel == "_Explicit").Target);
+        Assert.Equal(DependencyResolutionStatus.Missing, Assert.Single(edges, e => e.RelationLabel == "_Missing").ResolutionStatus);
+        Assert.DoesNotContain(edges, e => e.EvidenceKind == DependencyEvidenceKind.HeuristicMatch);
+        var catalog = edges.Where(e => e.EvidenceKind == DependencyEvidenceKind.AddressablesCatalog).ToList();
+        Assert.Single(catalog, e => e.IsProven && e.Target == localTexture.Key);
+        Assert.Single(catalog, e => e.IsProven && e.Target == otherTexture.Key);
+        Assert.Single(catalog, e => e.ResolutionStatus == DependencyResolutionStatus.Missing);
+        foreach (var texture in new[] { localTexture, otherTexture })
+        {
+            var ambiguous = Assert.Single(graph.GetDirectDependencies(texture.Key));
+            Assert.Equal(DependencyResolutionStatus.Ambiguous, ambiguous.ResolutionStatus);
+            Assert.Contains("multiple Unity projects", ambiguous.Reason, StringComparison.Ordinal);
+            Assert.False(ambiguous.IsProven);
+        }
+
+        graph.ApplyDelta(addedOrUpdatedFiles: null, removedFileScopeKeys: [localTexture.Key.FileScopeKey]);
+        var remaining = graph.GetDirectDependencies(mat.Key, includeHeuristic: true);
+        Assert.Equal(DependencyResolutionStatus.Missing, Assert.Single(remaining, e => e.RelationLabel == "_MainTex").ResolutionStatus);
+        Assert.Equal(otherTexture.Key, Assert.Single(remaining, e => e.RelationLabel == "_Explicit").Target);
+        Assert.DoesNotContain(remaining, e => e.EvidenceKind == DependencyEvidenceKind.HeuristicMatch);
+    }
+
+    [Fact]
+    public void PlainDataPlayers_IsolateNamesAndPathIdsAndHonorExplicitExternalPaths()
+    {
+        using var temp = new TempDir();
+        string main = Directory.CreateDirectory(Path.Combine(temp.Root, "Primary", "Data")).FullName;
+        string sibling = Directory.CreateDirectory(Path.Combine(temp.Root, "Other", "Data")).FullName;
+        string scene = Path.Combine(main, "level0");
+        string local = Path.Combine(main, "shared.assets");
+        string other = Path.Combine(sibling, "shared.assets");
+        File.WriteAllBytes(local, BuildSyntheticSerializedFile(
+            [new SyntheticObj(10, (int)ClassIDType.Texture2D, EncodeMinimalTexture2D("local"))]));
+        File.WriteAllBytes(other, BuildSyntheticSerializedFile(
+            [new SyntheticObj(10, (int)ClassIDType.Texture2D, EncodeMinimalTexture2D("other"))]));
+        File.WriteAllBytes(scene, BuildSyntheticSerializedFile(
+            [new SyntheticObj(1, (int)ClassIDType.Material, EncodeMinimalMaterial(
+                "wall", 0, 0, [("_MainTex", 1, 10L), ("_Explicit", 2, 10L)]))],
+            ["shared.assets", "../../Other/Data/shared.assets"]));
+
+        using var manager = new AssetsManager { AutoLoadExternalDependencies = false };
+        manager.LoadFiles(other, local, scene);
+        var graph = AssetDependencyGraph.Build(manager.assetsFileList, new DependencyGraphBuildOptions { BaseDirectory = temp.Root });
+        var mat = Assert.Single(graph.FindNodesByName("wall", ClassIDType.Material));
+        var localTexture = Assert.Single(graph.FindNodesByName("local", ClassIDType.Texture2D));
+        var otherTexture = Assert.Single(graph.FindNodesByName("other", ClassIDType.Texture2D));
+        var edges = graph.GetDirectDependencies(mat.Key, includeHeuristic: false);
+        Assert.Equal(localTexture.Key, Assert.Single(edges, e => e.RelationLabel == "_MainTex").Target);
+        Assert.Equal(otherTexture.Key, Assert.Single(edges, e => e.RelationLabel == "_Explicit").Target);
+    }
+
     // =========================================================================
     // 1. Scoped Identity & Cross-File PathID Collision Isolation
     // =========================================================================

@@ -88,7 +88,13 @@ namespace AssetStudio
         public string? GetStandaloneExternalPath(FileIdentifier external)
         {
             var name = string.IsNullOrEmpty(external.pathName) ? external.fileName : external.pathName;
-            return name?.EndsWith(".assets", StringComparison.OrdinalIgnoreCase) == true ? GetStandaloneSiblingPath(name) : null;
+            if (name?.EndsWith(".assets", StringComparison.OrdinalIgnoreCase) == true)
+                return GetStandaloneSiblingPath(name);
+            if (name != null && (name.Equals("Library/unity default resources", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("Resources/unity_builtin_extra", StringComparison.OrdinalIgnoreCase))
+                && UnityPlayerScope.GetDataDirectory(originalPath) is { } directory && Path.IsPathFullyQualified(directory))
+                return Path.Join(directory.Replace('/', Path.DirectorySeparatorChar), "Resources", Path.GetFileName(name));
+            return null;
         }
 
         public const uint MaxPlausibleFormatVersion = 99;

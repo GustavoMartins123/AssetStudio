@@ -694,7 +694,7 @@ internal sealed class SceneExportCoordinator
             return null;
         }
 
-        var cacheKey = $"{meshOwner.assetsFile?.fileName ?? string.Empty}|{meshPtr.m_FileID}|{meshPtr.m_PathID}";
+        var cacheKey = $"{meshOwner.assetsFile?.originalPath ?? meshOwner.assetsFile?.fileName ?? string.Empty}|{meshPtr.m_FileID}|{meshPtr.m_PathID}";
         if (context.MeshCache.TryGetValue(cacheKey, out var cachedMesh))
         {
             return cachedMesh;
@@ -911,7 +911,8 @@ internal sealed class SceneExportCoordinator
                 prepared.DependencyClosure?.AddressablesCatalogs,
                 projectRoot,
                 requiredObjectTypes,
-                ctsToken);
+                ctsToken,
+                !string.IsNullOrWhiteSpace(primaryCandidate.OriginalPath) ? primaryCandidate.OriginalPath : prepared.RootGameObjects[0].assetsFile?.originalPath);
         }
 
         var plan = new SceneExportPlan(outputSceneName, primaryCandidate.ScenePath, sceneExportOptions,
@@ -1019,7 +1020,8 @@ internal sealed class SceneExportCoordinator
                 prepared.DependencyClosure?.AddressablesCatalogs,
                 projectRoot,
                 requiredObjectTypes,
-                ctsToken);
+                ctsToken,
+                !string.IsNullOrWhiteSpace(primaryCandidate.OriginalPath) ? primaryCandidate.OriginalPath : prepared.RootGameObjects[0].assetsFile?.originalPath);
             var spawnAnalysis = new SceneScriptSpawnAnalyzer().AnalyzeScene(prepared.RootGameObjects, scriptSpawnOptions, ctsToken);
             var analyzedAttachments = spawnAnalysis.ToModelConverterAttachments();
             if (analyzedAttachments.Count > 0)
@@ -1327,10 +1329,14 @@ internal sealed class SceneExportCoordinator
             var groupFiles = new List<SerializedFile>();
             foreach (var (compSfName, compOrigPath) in binding.CompanionStageFiles)
             {
-                var compDiskPath = _host.TryResolveExistingPath(compOrigPath) ?? ResolveSceneDependencyDiskPath(compSfName);
+                if (!UnityPlayerScope.IsSamePlayer(binding.Candidate.OriginalPath, compOrigPath))
+                    continue;
+                var compDiskPath = string.IsNullOrWhiteSpace(compOrigPath)
+                    ? ResolveSceneDependencyDiskPath(compSfName)
+                    : _host.TryResolveExistingPath(compOrigPath);
                 if (!string.IsNullOrWhiteSpace(compDiskPath) && File.Exists(compDiskPath))
                 {
-                    if (!assetsManager.TryFindSerializedFile(compSfName, null, out var existingComp) || existingComp?.reader == null)
+                    if (!assetsManager.TryFindSerializedFile(compSfName, compDiskPath, out var existingComp) || existingComp?.reader == null)
                     {
                         _host.RemovePendingFileFromProgressiveQueue(compDiskPath);
                         if (assetsManager.LazyLoading)
@@ -1349,7 +1355,7 @@ internal sealed class SceneExportCoordinator
                     }
                 }
 
-                if (assetsManager.TryFindSerializedFile(compSfName, null, out var loadedComp) && loadedComp?.reader != null)
+                if (assetsManager.TryFindSerializedFile(compSfName, compDiskPath ?? compOrigPath, out var loadedComp) && loadedComp?.reader != null)
                 {
                     if (!groupFiles.Contains(loadedComp))
                     {
@@ -1440,7 +1446,8 @@ internal sealed class SceneExportCoordinator
         IReadOnlyList<ParsedAddressablesCatalog>? catalogs,
         string? projectRoot,
         HashSet<ClassIDType> requiredObjectTypes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? sceneSourcePath = null)
     {
         var managedDirs = DiscoverManagedDirectories(projectRoot);
         var resolver = new ScriptSpawnPrefabResolver(
@@ -1449,7 +1456,8 @@ internal sealed class SceneExportCoordinator
             catalogs,
             projectRoot,
             requiredObjectTypes,
-            cancellationToken);
+            cancellationToken,
+            sceneSourcePath);
 
         return new SceneScriptSpawnAnalysisOptions
         {
@@ -1725,13 +1733,19 @@ internal sealed class SceneExportCoordinator
             }
         }
 
+        string? extPath = meshRef.m_FileID > 0
+            && owner.assetsFile.m_Externals != null
+            && meshRef.m_FileID - 1 < owner.assetsFile.m_Externals.Count
+            ? owner.assetsFile.m_Externals[meshRef.m_FileID - 1]?.pathName
+            : null;
         foreach (var fileName in candidateFileNames)
         {
             var handle = assetsManager.ProjectIndex
                 .GetHandlesForFile(fileName)
                 .FirstOrDefault(candidate => candidate != null
                     && candidate.PathID == meshRef.m_PathID
-                    && candidate.Type == ClassIDType.Mesh);
+                    && candidate.Type == ClassIDType.Mesh
+                    && UnityPlayerScope.MatchesReference(owner.assetsFile.originalPath, extPath, candidate.OriginalPath));
             if (handle != null)
             {
                 return handle;
@@ -2169,6 +2183,7 @@ internal sealed class SceneExportCoordinator
         private readonly string? _projectRoot;
         private readonly HashSet<ClassIDType> _requiredObjectTypes;
         private readonly CancellationToken _cancellationToken;
+        private readonly string? _sceneSourcePath;
         private readonly HashSet<string> _materializedFiles = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<SerializedFile> _materializedSerializedFiles = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<string> _loadedPrefabDiskPaths;
@@ -2183,7 +2198,8 @@ internal sealed class SceneExportCoordinator
             IReadOnlyList<ParsedAddressablesCatalog>? catalogs,
             string? projectRoot,
             HashSet<ClassIDType> requiredObjectTypes,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string? sceneSourcePath = null)
         {
             _host = host;
             _assetsManager = host.GetAssetsManager();
@@ -2192,6 +2208,7 @@ internal sealed class SceneExportCoordinator
             _projectRoot = projectRoot;
             _requiredObjectTypes = requiredObjectTypes;
             _cancellationToken = cancellationToken;
+            _sceneSourcePath = sceneSourcePath;
             var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
             _loadedPrefabDiskPaths = new HashSet<string>(pathComparer);
         }
@@ -2321,14 +2338,15 @@ internal sealed class SceneExportCoordinator
                 return cachedSf;
             }
 
-            if (_assetsManager.TryFindSerializedFile(targetFileName, null, out var existing) && existing?.reader != null)
+            if (TryFindLoadedPrefabFile(targetFileName, out var existing) && existing?.reader != null)
             {
                 _resolvedFileCache[targetFileName] = existing;
                 return existing;
             }
 
+            string? extPath = targetFileName.AsSpan().IndexOfAny('/', '\\') >= 0 ? targetFileName : null;
             if (targetPathId != 0
-                && _assetsManager.TryFindIndexedAssetByFileNameAndPathId(targetFileName, targetPathId, out _, out var indexedType, out _, out _)
+                && _assetsManager.TryFindIndexedAssetForReference(_sceneSourcePath, extPath, targetFileName, targetPathId, out _, out var indexedType, out _, out _)
                 && indexedType != ClassIDType.UnknownType
                 && indexedType != ClassIDType.GameObject
                 && indexedType != ClassIDType.Transform
@@ -2342,7 +2360,24 @@ internal sealed class SceneExportCoordinator
                 return null;
             }
 
-            var diskPath = _resolveDependencyDiskPath(targetFileName);
+            string? diskPath = null;
+            if (_sceneSourcePath != null
+                && _assetsManager.ProjectIndex.Arena.TryGetSourcePath(targetFileName, _sceneSourcePath, extPath, out var scopedPath)
+                && !string.IsNullOrWhiteSpace(scopedPath)
+                && File.Exists(scopedPath))
+            {
+                diskPath = scopedPath;
+            }
+            else
+            {
+                var candidatePath = _resolveDependencyDiskPath(targetFileName);
+                if (!string.IsNullOrWhiteSpace(candidatePath)
+                    && (_sceneSourcePath == null || UnityPlayerScope.MatchesReference(_sceneSourcePath, extPath, candidatePath)))
+                {
+                    diskPath = candidatePath;
+                }
+            }
+
             if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath))
             {
                 _resolvedFileCache[targetFileName] = null;
@@ -2360,7 +2395,7 @@ internal sealed class SceneExportCoordinator
                     _loadedExtraPrefabBundles++;
                 }
 
-                if (_assetsManager.TryFindSerializedFile(targetFileName, null, out var loaded) && loaded?.reader != null)
+                if (TryFindLoadedPrefabFile(targetFileName, out var loaded) && loaded?.reader != null)
                 {
                     _resolvedFileCache[targetFileName] = loaded;
                     return loaded;
@@ -2373,6 +2408,40 @@ internal sealed class SceneExportCoordinator
 
             _resolvedFileCache[targetFileName] = null;
             return null;
+        }
+
+        private bool TryFindLoadedPrefabFile(string targetFileName, out SerializedFile? found)
+        {
+            found = null;
+            if (string.IsNullOrEmpty(_sceneSourcePath))
+            {
+                return _assetsManager.TryFindSerializedFile(targetFileName, null, out found);
+            }
+
+            string leaf = Path.GetFileName(targetFileName.Replace('\\', '/'));
+            string? extPath = targetFileName.AsSpan().IndexOfAny('/', '\\') >= 0 ? targetFileName : null;
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            lock (_assetsManager.loadLock)
+            {
+                foreach (var file in _assetsManager.assetsFileList)
+                {
+                    if (file == null
+                        || (!string.Equals(file.fileName, targetFileName, StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(file.fileName, leaf, StringComparison.OrdinalIgnoreCase))
+                        || !UnityPlayerScope.MatchesReference(_sceneSourcePath, extPath, file.originalPath))
+                    {
+                        continue;
+                    }
+
+                    if (found != null && !string.Equals(found.originalPath, file.originalPath, pathComparison))
+                    {
+                        found = null;
+                        return false;
+                    }
+                    found = file;
+                }
+            }
+            return found != null;
         }
 
         private bool LoadAddressablesPrefabBundles(string primaryBundlePath, List<string> dependencyBundlePaths)

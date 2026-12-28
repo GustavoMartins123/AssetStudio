@@ -160,13 +160,15 @@ internal sealed class Scene3DEnvironmentAssetLoader
         }
 
         string leaf = AssetDiskPathResolver.ExtractLeafFileName(fileName);
+        string? referrer = _diskPathResolver.ReferrerOriginalPath;
         if (_mainAssetsManager.TryFindSerializedFile(leaf, originalPath, out var loaded)
-            && (loaded.reader != null || loaded.TryGetObject(asset.PathId, out _)))
+            && (loaded.reader != null || loaded.TryGetObject(asset.PathId, out _))
+            && (originalPath != null || referrer == null || UnityPlayerScope.IsSamePlayer(referrer, loaded.originalPath)))
         {
             return EphemeralBundleStore.MatchesObjectInfo(loaded, asset.PathId, type) ? loaded : null;
         }
 
-        string? diskPath = originalPath ?? _diskPathResolver.ResolveDiskPathForSerializedFileName(fileName);
+        string? diskPath = originalPath ?? _diskPathResolver.ResolveDiskPathForSerializedFileName(fileName, referrer);
         if (string.IsNullOrWhiteSpace(diskPath))
         {
             return null;
