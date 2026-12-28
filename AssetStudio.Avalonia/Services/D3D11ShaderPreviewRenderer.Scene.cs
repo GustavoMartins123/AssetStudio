@@ -101,6 +101,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private const int DirectTableLimit = 4096;
 
         internal readonly record struct DrawSortEntry(ulong Key, int Index);
+        internal readonly record struct OpaqueDrawSortEntry(ulong High, ulong Low, int Index);
 
         private readonly IShaderPreviewDevice _device;
         private readonly bool _sharedPresentRequested;
@@ -132,8 +133,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private readonly BitsetReadOnlySet[] _renderedSetRing = [new(), new(), new(), new()];
         private int _renderedSetRingCursor;
-        private DrawSortEntry[] _sortEntriesA = Array.Empty<DrawSortEntry>();
-        private DrawSortEntry[] _sortEntriesB = Array.Empty<DrawSortEntry>();
+        private OpaqueDrawSortEntry[] _opaqueSortEntriesA = Array.Empty<OpaqueDrawSortEntry>();
+        private OpaqueDrawSortEntry[] _opaqueSortEntriesB = Array.Empty<OpaqueDrawSortEntry>();
 
         // D3D11.1 / GL / Vulkan dynamic 4 MB per-draw CB ring buffer + reusable chunk scratch arrays.
         private const int CbRingCapacityBytes = 4 * 1024 * 1024;

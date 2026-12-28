@@ -955,8 +955,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 _readback.Clear();
                 _instancedFallbackPackScratch = null;
-                _sortEntriesA = Array.Empty<DrawSortEntry>();
-                _sortEntriesB = Array.Empty<DrawSortEntry>();
+                _opaqueSortEntriesA = Array.Empty<OpaqueDrawSortEntry>();
+                _opaqueSortEntriesB = Array.Empty<OpaqueDrawSortEntry>();
                 _passes.Clear();
                 _depthPassMeta.Clear();
                 _expandedInstancedStages.Clear();

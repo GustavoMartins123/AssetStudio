@@ -109,6 +109,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             _cullVisibleIndicesBuffer,
                             _cullIndirectArgsBuffer,
                             argByteOffset,
+                            rec.BatchCount,
                             ref fallbackIndirectSrvsBound);
                     }
                     else
@@ -177,7 +178,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 ref unitySliceCursor,
                                 unityCbByteBase,
                                 _cullIndirectArgsBuffer,
-                                argByteOffset);
+                                argByteOffset,
+                                rec.BatchCount);
                             LastIndirectDrawCount++;
                             drawn = true;
                         }
@@ -439,7 +441,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ref int unitySliceCursor,
             int unityCbByteBase,
             GpuIndirectBufferHandle indirectArgs,
-            int argByteOffset)
+            int argByteOffset,
+            int instanceCount)
         {
             var pass = instPass.Operation.Pass;
             bool frontCounterClockwise = !isMirrored;
@@ -546,6 +549,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.DrawIndexedInstancedIndirect(indirectArgs, argByteOffset);
             LastFrameDrawCallCount++;
             LastFrameInstancedDrawCallCount++;
+            LastFrameInstancedInstanceCount += instanceCount;
         }
 
         private void BindInstancedIndirectStageBuffers(
