@@ -318,23 +318,90 @@ internal sealed class AssetFileRegistry(AssetsManager manager)
         lock (manager.loadLock)
         {
             result = null!;
+            var list = manager.assetsFileList;
+            if (list.Count == 0)
+            {
+                return false;
+            }
+
+            EnsureFileLookupIndicesUnlocked();
+
             if (!string.IsNullOrEmpty(originalPath))
             {
                 var leaf = Path.GetFileName(serializedFileName);
-                result = manager.assetsFileList.FirstOrDefault(file =>
-                    (string.IsNullOrEmpty(leaf) || string.Equals(file.fileName, leaf, StringComparison.OrdinalIgnoreCase))
-                    && (IsSameAssetSource(file.originalPath, originalPath) || IsSameAssetSource(file.fullName, originalPath)))!;
-                if (result != null)
+                if (_indexByOriginalPath.TryGetValue(originalPath, out int exactIdx)
+                    && exactIdx >= 0
+                    && exactIdx < list.Count)
                 {
-                    return true;
+                    var exactFile = list[exactIdx];
+                    if (exactFile != null
+                        && (string.IsNullOrEmpty(leaf) || string.Equals(exactFile.fileName, leaf, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        result = exactFile;
+                        return true;
+                    }
                 }
+
+                if (!string.IsNullOrEmpty(leaf))
+                {
+                    if (_indicesByLeaf.TryGetValue(leaf, out var leafIndices))
+                    {
+                        for (int i = 0; i < leafIndices.Count; i++)
+                        {
+                            int idx = leafIndices[i];
+                            if (idx < 0 || idx >= list.Count)
+                                continue;
+                            var file = list[idx];
+                            if (file != null
+                                && string.Equals(file.fileName, leaf, StringComparison.OrdinalIgnoreCase)
+                                && (IsSameAssetSource(file.originalPath, originalPath) || IsSameAssetSource(file.fullName, originalPath)))
+                            {
+                                result = file;
+                                return true;
+                            }
+                        }
+                    }
+
+                    return false;
+                }
+
+                result = list.FirstOrDefault(file =>
+                    file != null
+                    && (IsSameAssetSource(file.originalPath, originalPath) || IsSameAssetSource(file.fullName, originalPath)))!;
+                return result != null;
             }
 
-            if (string.IsNullOrEmpty(originalPath) && !string.IsNullOrEmpty(serializedFileName))
+            if (!string.IsNullOrEmpty(serializedFileName))
             {
-                foreach (var file in manager.assetsFileList)
+                var leafKey = NormalizeLeafName(serializedFileName);
+                if (!string.IsNullOrEmpty(leafKey))
                 {
-                    if (!string.Equals(file.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (_indicesByLeaf.TryGetValue(leafKey, out var leafIndices))
+                    {
+                        for (int i = 0; i < leafIndices.Count; i++)
+                        {
+                            int idx = leafIndices[i];
+                            if (idx < 0 || idx >= list.Count)
+                                continue;
+                            var file = list[idx];
+                            if (file == null || !string.Equals(file.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            if (result != null)
+                            {
+                                result = null!;
+                                return false;
+                            }
+                            result = file;
+                        }
+                    }
+
+                    return result != null;
+                }
+
+                foreach (var file in list)
+                {
+                    if (file == null || !string.Equals(file.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase))
+                        continue;
                     if (result != null)
                     {
                         result = null!;

@@ -4,6 +4,7 @@ using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -590,8 +591,35 @@ public sealed class PreviewMemoryLessTests
     public void SharedLz4CacheCaps_LinearTextureCacheKeyAndDemandDrivenActiveLightmaps()
     {
         Assert.Equal(64L * 1024 * 1024, ShaderPreviewSceneCache.SharedMaxTextureBytes);
-        Assert.Equal(32L * 1024 * 1024, ShaderPreviewSceneCache.SharedMaxReaderBytes);
-        Assert.Equal(32L * 1024 * 1024, ShaderPreviewSceneCache.Shared.MaxReaderBytes);
+        Assert.Equal(long.MaxValue, ShaderPreviewSceneCache.Shared.MaxReaderBytes);
+
+        var sessionCache = ShaderPreviewSceneCache.CreateSessionCache();
+        Assert.Equal(long.MaxValue, sessionCache.MaxReaderBytes);
+        Assert.Equal(ShaderPreviewSceneCache.SharedMaxTextureBytes, sessionCache.MaxTextureBytes);
+
+        var rk1 = new ShaderPreviewSceneCache.ReaderCacheKey("bundle.assets", 10);
+        var rk2 = new ShaderPreviewSceneCache.ReaderCacheKey("bundle.assets", 11);
+        var r1 = (ShaderPreviewReader)RuntimeHelpers.GetUninitializedObject(typeof(LegacyShaderPreview));
+        var r2 = (ShaderPreviewReader)RuntimeHelpers.GetUninitializedObject(typeof(LegacyShaderPreview));
+        sessionCache.GetOrAddReader(rk1, () => r1);
+        sessionCache.GetOrAddReader(rk2, () => r2);
+        Assert.Equal(2, sessionCache.ReaderCount);
+        Assert.True(sessionCache.TrimToFraction(0.5) > 0);
+        Assert.Equal(1, sessionCache.ReaderCount);
+        Assert.True(sessionCache.ClearReaders() > 0);
+        Assert.Equal(0, sessionCache.ReaderCount);
+        Assert.Equal(0L, sessionCache.ReaderBytes);
+
+        var stubScoped = sessionCache.CreateScopedView(static (_, _, _) => null);
+        var texKey = new ShaderPreviewSceneCache.TextureCacheKey("bundle.assets", 42L, LinearColorSpace: false);
+        var decoded = new ShaderPreviewTexture(
+            16, 16, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[16 * 16 * 4],
+            Filter: 1, Wrap: 0, Anisotropy: 1, MipBias: 0f);
+        Assert.Same(decoded, stubScoped.GetOrAddTexture(texKey, () => decoded));
+        Assert.Equal(0, sessionCache.TextureCount);
+        Assert.Equal(0L, sessionCache.TextureBytes);
+        Assert.True(stubScoped.TryGetTexture(texKey, out var liveHit));
+        Assert.Same(decoded, liveHit);
 
         // BuildTextureAssetCacheKey omits LinearColorSpace so linear textures (e.g. normal/mask maps)
         // share a single GPU texture upload across gamma and linear shaders (Srgb is tracked separately).

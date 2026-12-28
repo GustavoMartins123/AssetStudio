@@ -62,10 +62,12 @@ internal sealed class SceneShaderWaveExecution(
             plannedConcurrency);
         var cache = (shaderSceneCacheProvider?.Invoke() ?? ShaderPreviewSceneCache.Shared).CreateScopedView(worker.TryGetUploadedTextureStub);
 
+        var (matConcurrency, meshConcurrency) = ResolveStageConcurrencies(
+            prepConcurrency,
+            orderedMaterials.Length,
+            meshBatchRequests.Count);
         bool hasMaterials = orderedMaterials.Length > 0;
         bool hasMeshes = meshBatchRequests.Count > 0;
-        int matConcurrency = hasMaterials ? (hasMeshes ? Math.Max(1, prepConcurrency / 2) : prepConcurrency) : 0;
-        int meshConcurrency = hasMeshes ? (hasMaterials ? Math.Max(1, prepConcurrency - matConcurrency) : prepConcurrency) : 0;
 
         await using var uploadHub = new SceneShaderUploadQueue(_state, logWarning, input.Generation, worker, input.Snapshot, input.RetainCpuOccluders, acc, prepToken);
         var stageTasks = new List<Task>(2);
@@ -92,6 +94,31 @@ internal sealed class SceneShaderWaveExecution(
         await uploadHub.FlushAndAwaitAllAsync().ConfigureAwait(false);
         session.TrimToCapacity();
         SceneRenderingCoordinator.TryReclaimStreamingWaveLohGarbage(ref _state.LastWaveLohTrimAllocatedBytes);
+    }
+
+    internal static (int MaterialConcurrency, int MeshConcurrency) ResolveStageConcurrencies(
+        int prepConcurrency,
+        int materialCount,
+        int meshCount)
+    {
+        int total = Math.Max(1, prepConcurrency);
+        bool hasMaterials = materialCount > 0;
+        bool hasMeshes = meshCount > 0;
+        if (!hasMaterials)
+        {
+            return (0, hasMeshes ? total : 0);
+        }
+
+        if (!hasMeshes)
+        {
+            return (total, 0);
+        }
+
+        int matConcurrency = Math.Min(
+            materialCount,
+            Math.Max(Math.Min(2, total), (total * 2 + 1) / 3));
+        int meshConcurrency = Math.Max(1, total - matConcurrency);
+        return (matConcurrency, meshConcurrency);
     }
 
     private Scene3DShaderWaveSelectionResult SelectWaveForExecution(

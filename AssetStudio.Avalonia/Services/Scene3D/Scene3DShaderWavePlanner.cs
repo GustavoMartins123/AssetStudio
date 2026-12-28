@@ -279,6 +279,88 @@ internal static class Scene3DShaderWavePlanner
         return result;
     }
 
+    public static IReadOnlyList<Scene3DRenderItem> BuildShaderCoherentPreparationOrder(
+        Scene3DPreviewSnapshot snapshot,
+        bool includeInactive = true)
+    {
+        var items = snapshot.Items;
+        if (items.Count == 0)
+        {
+            return Array.Empty<Scene3DRenderItem>();
+        }
+
+        var activeGroups = new List<List<Scene3DRenderItem>>();
+        var activeByShader = new Dictionary<string, List<Scene3DRenderItem>>(StringComparer.OrdinalIgnoreCase);
+        List<List<Scene3DRenderItem>>? inactiveGroups = null;
+        Dictionary<string, List<Scene3DRenderItem>>? inactiveByShader = null;
+        int total = 0;
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i] is not { IsCollider: false } item)
+            {
+                continue;
+            }
+
+            if (item.IsActive)
+            {
+                AddToShaderGroup(activeGroups, activeByShader, item);
+                total++;
+            }
+            else if (includeInactive)
+            {
+                inactiveGroups ??= new List<List<Scene3DRenderItem>>();
+                inactiveByShader ??= new Dictionary<string, List<Scene3DRenderItem>>(StringComparer.OrdinalIgnoreCase);
+                AddToShaderGroup(inactiveGroups, inactiveByShader, item);
+                total++;
+            }
+        }
+
+        if (total == 0)
+        {
+            return Array.Empty<Scene3DRenderItem>();
+        }
+
+        var result = new Scene3DRenderItem[total];
+        int offset = 0;
+        for (int g = 0; g < activeGroups.Count; g++)
+        {
+            var group = activeGroups[g];
+            group.CopyTo(result, offset);
+            offset += group.Count;
+        }
+
+        if (inactiveGroups != null)
+        {
+            for (int g = 0; g < inactiveGroups.Count; g++)
+            {
+                var group = inactiveGroups[g];
+                group.CopyTo(result, offset);
+                offset += group.Count;
+            }
+        }
+
+        return result;
+    }
+
+    private static void AddToShaderGroup(
+        List<List<Scene3DRenderItem>> groups,
+        Dictionary<string, List<Scene3DRenderItem>> byShader,
+        Scene3DRenderItem item)
+    {
+        string key = !string.IsNullOrWhiteSpace(item.ShaderName)
+            ? item.ShaderName
+            : (item.MaterialSourceFileName ?? string.Empty);
+        if (!byShader.TryGetValue(key, out var group))
+        {
+            group = new List<Scene3DRenderItem>(4);
+            byShader[key] = group;
+            groups.Add(group);
+        }
+
+        group.Add(item);
+    }
+
     public static Scene3DSourceMeshGroupKey CreateSourceMeshGroupKey(Scene3DUniqueMesh uniqueMesh)
     {
         string raw = uniqueMesh.MeshSourceFileName ?? string.Empty;

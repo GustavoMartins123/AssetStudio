@@ -30,9 +30,26 @@ internal sealed class Scene3DMaterialBatchExecutor
         public List<int> RequestIndices { get; } = new(1);
     }
 
-    private sealed class MaterialFileGroup
+    private readonly record struct MaterialGroupKey(string GroupKey, string ShaderKey);
+
+    private sealed class MaterialGroupKeyComparer : IEqualityComparer<MaterialGroupKey>
+    {
+        public static readonly MaterialGroupKeyComparer Instance = new();
+
+        public bool Equals(MaterialGroupKey x, MaterialGroupKey y) =>
+            StringComparer.OrdinalIgnoreCase.Equals(x.GroupKey, y.GroupKey)
+            && StringComparer.OrdinalIgnoreCase.Equals(x.ShaderKey, y.ShaderKey);
+
+        public int GetHashCode(MaterialGroupKey obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.GroupKey),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.ShaderKey));
+    }
+
+    private sealed class MaterialShaderGroup
     {
         public required string GroupKey { get; init; }
+        public required string ShaderKey { get; init; }
         public List<MaterialBatchWorkItem> Items { get; } = new(4);
     }
 
@@ -51,10 +68,10 @@ internal sealed class Scene3DMaterialBatchExecutor
     }
 
     /// <summary>
-    /// Prepares a batch of scene materials with minimal lock contention and full multi-core scaling:
+    /// Prepares a batch of scene materials with minimal lock contention and high shader-cache locality:
     /// deduplicates identical material+option requests, precomputes scene-level HDRP lightmap options
-    /// once per batch, groups by physical source file, and interleaves round-robin across groups so
-    /// distinct files and shaders decode in parallel across all workers.
+    /// once per batch, groups by physical source file and shader name, and processes the largest
+    /// shader groups sequentially so concurrent workers share active shader readers.
     /// </summary>
     public void Execute(
         Scene3DPreviewSnapshot snapshot,
@@ -83,8 +100,8 @@ internal sealed class Scene3DMaterialBatchExecutor
         // Deduplicate identical material+options requests (preserving reference sharing on Scene3DShaderPrepareOptions)
         // and group by physical source bundle/file.
         var dedupMap = new Dictionary<MaterialDedupKey, MaterialBatchWorkItem>(requests.Count);
-        var groupMap = new Dictionary<string, MaterialFileGroup>(StringComparer.OrdinalIgnoreCase);
-        var groups = new List<MaterialFileGroup>(Math.Min(requests.Count, 32));
+        var groupMap = new Dictionary<MaterialGroupKey, MaterialShaderGroup>(MaterialGroupKeyComparer.Instance);
+        var groups = new List<MaterialShaderGroup>(Math.Min(requests.Count, 32));
         int totalUniqueItems = 0;
 
         for (int i = 0; i < requests.Count; i++)
@@ -143,14 +160,17 @@ internal sealed class Scene3DMaterialBatchExecutor
             string groupKey = !string.IsNullOrWhiteSpace(diskPath)
                 ? _diskPathResolver.GetFullPathCached(diskPath!)
                 : (sourceFile ?? string.Empty);
+            string shaderKey = item.ShaderName ?? string.Empty;
+            var groupLookupKey = new MaterialGroupKey(groupKey, shaderKey);
 
-            if (!groupMap.TryGetValue(groupKey, out var group))
+            if (!groupMap.TryGetValue(groupLookupKey, out var group))
             {
-                group = new MaterialFileGroup
+                group = new MaterialShaderGroup
                 {
-                    GroupKey = groupKey
+                    GroupKey = groupKey,
+                    ShaderKey = shaderKey
                 };
-                groupMap[groupKey] = group;
+                groupMap[groupLookupKey] = group;
                 groups.Add(group);
             }
 
@@ -162,10 +182,23 @@ internal sealed class Scene3DMaterialBatchExecutor
             return;
         }
 
-        // Order largest groups first to prevent long-tail stragglers.
+        // Process largest shader groups first (keeping equal-sized groups with the same shader adjacent)
+        // so concurrent workers share active shader readers and release them once the batch finishes.
         if (groups.Count > 1)
         {
-            groups.Sort(static (a, b) => b.Items.Count.CompareTo(a.Items.Count));
+            groups.Sort(static (a, b) =>
+            {
+                int countCmp = b.Items.Count.CompareTo(a.Items.Count);
+                if (countCmp != 0)
+                {
+                    return countCmp;
+                }
+
+                int shaderCmp = StringComparer.OrdinalIgnoreCase.Compare(a.ShaderKey, b.ShaderKey);
+                return shaderCmp != 0
+                    ? shaderCmp
+                    : StringComparer.OrdinalIgnoreCase.Compare(a.GroupKey, b.GroupKey);
+            });
         }
 
         int requestedParallelism = maxDegreeOfParallelism > 0
@@ -179,28 +212,15 @@ internal sealed class Scene3DMaterialBatchExecutor
 
         var parentMaterialCache = new ConcurrentDictionary<(string FileKey, long PathId), Material>();
         var preparedMaterialCache = new SingleFlightCache<ShaderContentDigest, PreparedScene3DShaderMaterial?>();
+        var batchReaderCache = new ConcurrentDictionary<ShaderPreviewSceneCache.ReaderCacheKey, Lazy<ShaderPreviewReader>>();
 
-        // Interleave work items across file groups (round-robin) so distinct files open in parallel
-        // via single-flight open gates and distinct shaders decode concurrently without tail stragglers.
-        var interleavedItems = new List<MaterialBatchWorkItem>(totalUniqueItems);
-        int maxGroupLen = 0;
+        var orderedItems = new List<MaterialBatchWorkItem>(totalUniqueItems);
         for (int g = 0; g < groups.Count; g++)
         {
-            if (groups[g].Items.Count > maxGroupLen) maxGroupLen = groups[g].Items.Count;
-        }
-        for (int pos = 0; pos < maxGroupLen; pos++)
-        {
-            for (int g = 0; g < groups.Count; g++)
-            {
-                var grp = groups[g];
-                if (pos < grp.Items.Count)
-                {
-                    interleavedItems.Add(grp.Items[pos]);
-                }
-            }
+            orderedItems.AddRange(groups[g].Items);
         }
 
-        int itemCount = interleavedItems.Count;
+        int itemCount = orderedItems.Count;
         effectiveParallelism = Math.Min(effectiveParallelism, Math.Max(1, itemCount));
 
         void ExecuteWorkItem(int itemIdx)
@@ -211,7 +231,7 @@ internal sealed class Scene3DMaterialBatchExecutor
             }
             cancellationToken.ThrowIfCancellationRequested();
 
-            var workItem = interleavedItems[itemIdx];
+            var workItem = orderedItems[itemIdx];
             PreparedScene3DShaderMaterial? prepared = null;
             Exception? error = null;
             bool executed = false;
@@ -228,7 +248,8 @@ internal sealed class Scene3DMaterialBatchExecutor
                         cancellationToken,
                         workItem.EffectiveOptions,
                         parentMaterialCache,
-                        preparedMaterialCache);
+                        preparedMaterialCache,
+                        batchReaderCache);
                 }
                 catch (OperationCanceledException)
                 {

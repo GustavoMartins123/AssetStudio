@@ -14,12 +14,32 @@ internal sealed class AssetDiskPathResolver
         int IndexCountAtNegative,
         int LoadedFileCountAtNegative);
 
+    private sealed class ExternalDiskPathKeyComparer : IEqualityComparer<(string ScopeKey, string FileName, string PathName)>
+    {
+        public static readonly ExternalDiskPathKeyComparer Instance = new();
+
+        public bool Equals(
+            (string ScopeKey, string FileName, string PathName) x,
+            (string ScopeKey, string FileName, string PathName) y) =>
+            PathComparer.Equals(x.ScopeKey, y.ScopeKey)
+            && PathComparer.Equals(x.FileName, y.FileName)
+            && PathComparer.Equals(x.PathName, y.PathName);
+
+        public int GetHashCode((string ScopeKey, string FileName, string PathName) obj) =>
+            HashCode.Combine(
+                PathComparer.GetHashCode(obj.ScopeKey),
+                PathComparer.GetHashCode(obj.FileName),
+                PathComparer.GetHashCode(obj.PathName));
+    }
+
     private readonly AssetsManager _mainAssetsManager;
     private readonly Func<string, string?> _resolveDiskPathByFileName;
     private readonly Func<bool>? _isProjectScanComplete;
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private readonly ConcurrentDictionary<string, DiskPathCacheEntry> _diskPathCache = new(PathComparer);
+    private readonly ConcurrentDictionary<(string ScopeKey, string FileName, string PathName), DiskPathCacheEntry> _externalDiskPathCache =
+        new(ExternalDiskPathKeyComparer.Instance);
     private readonly ConcurrentDictionary<string, string> _fullPathCache = new(PathComparer);
 
     public AssetDiskPathResolver(
@@ -40,6 +60,7 @@ internal sealed class AssetDiskPathResolver
     public void Clear()
     {
         _diskPathCache.Clear();
+        _externalDiskPathCache.Clear();
         _fullPathCache.Clear();
     }
 
@@ -172,16 +193,55 @@ internal sealed class AssetDiskPathResolver
 
     public string? ResolveExternalDiskPath(FileIdentifier external, string? referrerOriginalPath)
     {
+        string fileName = external.fileName ?? string.Empty;
+        string pathName = external.pathName ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(fileName) && string.IsNullOrWhiteSpace(pathName))
+        {
+            return null;
+        }
+
         string? referrerDir = !string.IsNullOrWhiteSpace(referrerOriginalPath)
             ? Path.GetDirectoryName(referrerOriginalPath)
             : null;
+        string? playerDir = UnityPlayerScope.GetDataDirectory(referrerOriginalPath);
+        string scopeKey = playerDir != null
+            ? (referrerDir != null ? string.Concat(playerDir, "\0", referrerDir) : playerDir)
+            : (!string.IsNullOrWhiteSpace(referrerDir)
+                ? string.Concat("dir:", referrerDir)
+                : (!string.IsNullOrWhiteSpace(referrerOriginalPath)
+                    ? string.Concat("loose:", referrerOriginalPath.Trim())
+                    : string.Empty));
+        var cacheKey = (scopeKey, fileName, pathName);
 
+        if (_externalDiskPathCache.TryGetValue(cacheKey, out var fastEntry) && !string.IsNullOrEmpty(fastEntry.DiskPath))
+        {
+            return fastEntry.DiskPath;
+        }
+
+        int currentIndexCount = _mainAssetsManager.ProjectIndex.Count;
+        int currentLoadedFileCount = GetMainLoadedFileCount();
+        if (TryGetCachedDiskPath(_externalDiskPathCache, cacheKey, currentIndexCount, currentLoadedFileCount, out string? cached))
+        {
+            return cached;
+        }
+
+        string? resolved = ResolveExternalDiskPathUncached(external, referrerOriginalPath, referrerDir, playerDir);
+        StoreDiskPathCacheEntry(_externalDiskPathCache, cacheKey, resolved, currentIndexCount, currentLoadedFileCount);
+        return resolved;
+    }
+
+    private string? ResolveExternalDiskPathUncached(
+        FileIdentifier external,
+        string? referrerOriginalPath,
+        string? referrerDir,
+        string? player)
+    {
         var candidates = new List<string>(6);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         AddCandidateNamesOrdered(candidates, seen, external.fileName);
         AddCandidateNamesOrdered(candidates, seen, external.pathName);
 
-        if (UnityPlayerScope.GetDataDirectory(referrerOriginalPath) is { } player)
+        if (player != null)
         {
             string name = ExtractLeafFileName(external.fileName);
             if (string.IsNullOrEmpty(name))
@@ -414,9 +474,21 @@ internal sealed class AssetDiskPathResolver
         }
     }
 
-    private bool TryGetCachedDiskPath(string key, int currentIndexCount, int currentLoadedFileCount, out string? diskPath)
+    private bool TryGetCachedDiskPath(string key, int currentIndexCount, int currentLoadedFileCount, out string? diskPath) =>
+        TryGetCachedDiskPath(_diskPathCache, key, currentIndexCount, currentLoadedFileCount, out diskPath);
+
+    private void StoreDiskPathCacheEntry(string key, string? resolved, int currentIndexCount, int currentLoadedFileCount) =>
+        StoreDiskPathCacheEntry(_diskPathCache, key, resolved, currentIndexCount, currentLoadedFileCount);
+
+    private bool TryGetCachedDiskPath<TKey>(
+        ConcurrentDictionary<TKey, DiskPathCacheEntry> cache,
+        TKey key,
+        int currentIndexCount,
+        int currentLoadedFileCount,
+        out string? diskPath)
+        where TKey : notnull
     {
-        if (_diskPathCache.TryGetValue(key, out var entry))
+        if (cache.TryGetValue(key, out var entry))
         {
             if (!string.IsNullOrEmpty(entry.DiskPath))
             {
@@ -439,11 +511,17 @@ internal sealed class AssetDiskPathResolver
         return false;
     }
 
-    private void StoreDiskPathCacheEntry(string key, string? resolved, int currentIndexCount, int currentLoadedFileCount)
+    private void StoreDiskPathCacheEntry<TKey>(
+        ConcurrentDictionary<TKey, DiskPathCacheEntry> cache,
+        TKey key,
+        string? resolved,
+        int currentIndexCount,
+        int currentLoadedFileCount)
+        where TKey : notnull
     {
         if (!string.IsNullOrEmpty(resolved))
         {
-            _diskPathCache[key] = new DiskPathCacheEntry(resolved, 0, 0);
+            cache[key] = new DiskPathCacheEntry(resolved, 0, 0);
             return;
         }
 
@@ -453,7 +531,7 @@ internal sealed class AssetDiskPathResolver
             return;
         }
 
-        _diskPathCache[key] = new DiskPathCacheEntry(null, currentIndexCount, currentLoadedFileCount);
+        cache[key] = new DiskPathCacheEntry(null, currentIndexCount, currentLoadedFileCount);
     }
 
     private string? ResolveDiskPathUncached(List<string> candidates, string leaf, string? referrerOriginalPath)
@@ -637,10 +715,10 @@ internal sealed class AssetDiskPathResolver
 
         var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         string? uniqueMatch = null;
-        foreach (var handle in _mainAssetsManager.ProjectIndex.GetHandlesForFile(serializedFileName))
+        string[] originPaths = _mainAssetsManager.ProjectIndex.Arena.GetUniqueOriginPathsForFileName(serializedFileName);
+        for (int i = 0; i < originPaths.Length; i++)
         {
-            string? resolved = ResolveExistingOriginPath(handle.SourceFile?.originalPath, projectRoot)
-                ?? ResolveExistingOriginPath(handle.OriginalPath, projectRoot);
+            string? resolved = ResolveExistingOriginPath(originPaths[i], projectRoot);
             if (resolved == null)
             {
                 continue;

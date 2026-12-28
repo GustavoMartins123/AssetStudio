@@ -24,16 +24,20 @@ internal sealed class ShaderPreviewSceneCache
     internal const long DefaultMaxReaderBytes = 64L * 1024 * 1024;
     internal const int DefaultMaxTextureEntries = 1024;
     internal const long DefaultMaxTextureBytes = 128L * 1024 * 1024;
-    internal const long SharedMaxReaderBytes = 32L * 1024 * 1024;
     internal const long SharedMaxTextureBytes = 64L * 1024 * 1024;
     internal const int MinLz4CompressionBytes = 256;
     internal const int Lz4MaxCompressedRatioPercent = 92;
 
-    internal static ShaderPreviewSceneCache Shared { get; } = new(
-        maxReaderEntries: DefaultMaxReaderEntries,
-        maxTextureEntries: DefaultMaxTextureEntries,
-        maxTextureBytes: SharedMaxTextureBytes,
-        maxReaderBytes: SharedMaxReaderBytes);
+    internal static ShaderPreviewSceneCache Shared { get; } = CreateSessionCache();
+
+    internal static ShaderPreviewSceneCache CreateSessionCache(
+        long maxTextureBytes = SharedMaxTextureBytes,
+        int maxTextureEntries = DefaultMaxTextureEntries) =>
+        new(
+            maxReaderEntries: int.MaxValue,
+            maxTextureEntries: maxTextureEntries,
+            maxTextureBytes: maxTextureBytes,
+            maxReaderBytes: long.MaxValue);
 
     internal readonly record struct ReaderCacheKey(
         string SerializedFileName,
@@ -297,8 +301,12 @@ internal sealed class ShaderPreviewSceneCache
             MaxTextureEntries = maxTextureEntries;
             MaxTextureBytes = maxTextureBytes;
             MaxReaderBytes = maxReaderBytes;
-            ReaderProtectedMaxEntries = maxReaderEntries < 4 ? 0 : Math.Clamp((int)Math.Round(maxReaderEntries * (1.0 - ProbationRatio)), 1, maxReaderEntries - 1);
-            ReaderProtectedMaxBytes = maxReaderEntries < 4 || maxReaderBytes <= 1 ? 0 : Math.Clamp((long)Math.Round(maxReaderBytes * (1.0 - ProbationRatio)), 1L, maxReaderBytes - 1L);
+            ReaderProtectedMaxEntries = maxReaderEntries < 4
+                ? 0
+                : Math.Clamp(maxReaderEntries - Math.Max(1, maxReaderEntries / 4), 1, maxReaderEntries - 1);
+            ReaderProtectedMaxBytes = maxReaderEntries < 4 || maxReaderBytes <= 1
+                ? 0
+                : Math.Clamp(maxReaderBytes - Math.Max(1L, maxReaderBytes / 4L), 1L, maxReaderBytes - 1L);
             TextureProtectedMaxEntries = maxTextureEntries < 4 ? 0 : Math.Clamp((int)Math.Round(maxTextureEntries * (1.0 - ProbationRatio)), 1, maxTextureEntries - 1);
             TextureProtectedMaxBytes = maxTextureEntries < 4 || maxTextureBytes <= 1 ? 0 : Math.Clamp((long)Math.Round(maxTextureBytes * (1.0 - ProbationRatio)), 1L, maxTextureBytes - 1L);
             NextLiveTexturePruneCount = Math.Max(256, maxTextureEntries * 2);
@@ -333,8 +341,9 @@ internal sealed class ShaderPreviewSceneCache
     }
 
     /// <summary>
-    /// Creates a lightweight scoped view over this cache's reader, LZ4 texture, and live-reference storage
-    /// that consults <paramref name="gpuResidentStubLookup"/> first without mutating shared cache state.
+    /// Creates a lightweight scoped view over this cache's reader, existing LZ4 texture, and live-reference storage
+    /// that consults <paramref name="gpuResidentStubLookup"/> first without mutating shared cache state or LZ4-encoding
+    /// newly decoded textures owned by the GPU worker.
     /// </summary>
     internal ShaderPreviewSceneCache CreateScopedView(
         Func<string, bool, ShaderPreviewTextureDimension?, ShaderPreviewTexture?>? gpuResidentStubLookup)
@@ -940,6 +949,32 @@ internal sealed class ShaderPreviewSceneCache
         }
     }
 
+    internal long ClearReaders(bool clearSharedSegmentCache = false)
+    {
+        long reclaimedBytes;
+        lock (_state.ReaderLock)
+        {
+            Interlocked.Increment(ref _state.ReaderClearGeneration);
+            reclaimedBytes = _state.ReaderBytes;
+            _state.Readers.Clear();
+            _state.ReaderProbation.Clear();
+            _state.ReaderProtected.Clear();
+            _state.ReaderBytes = 0;
+            _state.ReaderProtectedBytes = 0;
+            _state.Readers.TrimExcess();
+            if (reclaimedBytes > 0L)
+            {
+                CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Shader, deltaBytes: -reclaimedBytes);
+            }
+        }
+        if (clearSharedSegmentCache)
+        {
+            SerializedShaderPreview.ClearSharedSegmentCache();
+        }
+
+        return reclaimedBytes;
+    }
+
     internal void Clear() => Clear(clearSharedSegmentCache: true);
 
     internal void Clear(bool clearSharedSegmentCache)
@@ -1093,11 +1128,6 @@ internal sealed class ShaderPreviewSceneCache
     private void StoreReader(ReaderCacheKey key, ShaderPreviewReader reader, long expectedGeneration)
     {
         long byteSize = EstimateReaderMemoryBytes(reader);
-        if (byteSize > _state.MaxReaderBytes)
-        {
-            return;
-        }
-
         lock (_state.ReaderLock)
         {
             if (Volatile.Read(ref _state.ReaderClearGeneration) != expectedGeneration)
@@ -1376,6 +1406,11 @@ internal sealed class ShaderPreviewSceneCache
 
                 RecordLiveTextureLocked(key, texture);
             }
+        }
+
+        if (_gpuResidentStubLookup != null)
+        {
+            return;
         }
 
         var entry = CreateTextureEntry(key, texture);

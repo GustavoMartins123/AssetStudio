@@ -749,7 +749,14 @@ internal sealed class EphemeralBundleStore : IDisposable
         return null;
     }
 
-    public SerializedFile? TryFindSerializedFile(string? leafFileName, long pathId, ClassIDType expectedClassId)
+    public SerializedFile? TryFindSerializedFile(string? leafFileName, long pathId, ClassIDType expectedClassId) =>
+        TryFindSerializedFile(leafFileName, pathId, expectedClassId, requiredDiskPath: null);
+
+    public SerializedFile? TryFindSerializedFile(
+        string? leafFileName,
+        long pathId,
+        ClassIDType expectedClassId,
+        string? requiredDiskPath)
     {
         if (_disposed || string.IsNullOrWhiteSpace(leafFileName))
         {
@@ -762,10 +769,29 @@ internal sealed class EphemeralBundleStore : IDisposable
             return null;
         }
 
+        bool hasRequiredPath = !string.IsNullOrEmpty(requiredDiskPath);
+        string? fullRequired = null;
+        StringComparison pathComparison = StringComparison.OrdinalIgnoreCase;
+        if (hasRequiredPath)
+        {
+            if (string.IsNullOrWhiteSpace(requiredDiskPath))
+            {
+                return null;
+            }
+
+            fullRequired = _diskPathResolver.GetFullPathCached(requiredDiskPath);
+            pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        }
+
         for (int i = 0; i < entries.Length; i++)
         {
             var entry = entries[i];
-            var sf = TryFindSerializedFileInEntry(entry, leafFileName, pathId, expectedClassId);
+            if (hasRequiredPath && !string.Equals(entry.FullDiskPath, fullRequired, pathComparison))
+            {
+                continue;
+            }
+
+            var sf = TryFindSerializedFileInEntry(entry, leafFileName, pathId, expectedClassId, requireFileName: hasRequiredPath);
             if (sf != null)
             {
                 TouchLruLockFree(entry);

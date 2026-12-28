@@ -3461,6 +3461,68 @@ namespace AssetStudio
             }
         }
 
+        public string[] GetUniqueOriginPathsForFileName(string? fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                return Array.Empty<string>();
+            }
+
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            lock (_syncRoot)
+            {
+                if (!TryGetOriginIdsForFileNameUnlocked(fileName, out List<int>? originIds)
+                    || originIds == null
+                    || originIds.Count == 0)
+                {
+                    return Array.Empty<string>();
+                }
+
+                string? first = null;
+                List<string>? multiple = null;
+                HashSet<string>? seen = null;
+                for (int i = 0; i < originIds.Count; i++)
+                {
+                    string candidate = _origins[originIds[i]].OriginalPath;
+                    if (string.IsNullOrEmpty(candidate))
+                    {
+                        continue;
+                    }
+
+                    if (first == null)
+                    {
+                        first = candidate;
+                        continue;
+                    }
+
+                    if (multiple == null)
+                    {
+                        if (string.Equals(first, candidate, pathComparison))
+                        {
+                            continue;
+                        }
+
+                        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                        seen = new HashSet<string>(comparer) { first, candidate };
+                        multiple = new List<string>(2) { first, candidate };
+                        continue;
+                    }
+
+                    if (seen!.Add(candidate))
+                    {
+                        multiple.Add(candidate);
+                    }
+                }
+
+                if (first == null)
+                {
+                    return Array.Empty<string>();
+                }
+
+                return multiple != null ? multiple.ToArray() : new[] { first };
+            }
+        }
+
         public bool TryGetSourcePath(string fileName, string? sourcePath, string? externalPath, out string? path)
         {
             path = null;

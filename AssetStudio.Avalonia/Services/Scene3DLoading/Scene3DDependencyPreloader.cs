@@ -20,7 +20,7 @@ internal sealed class Scene3DDependencyPreloader
         _materializer = materializer;
     }
 
-    public static bool AreAllExternalAssetsResolvableInMain(AssetsManager mainManager, Material material, Shader shader)
+    public static bool AreMaterialTexturesResolvableInMain(AssetsManager mainManager, Material material)
     {
         if (material.m_SavedProperties?.m_TexEnvs is { } texEnvs)
         {
@@ -50,6 +50,16 @@ internal sealed class Scene3DDependencyPreloader
                     }
                 }
             }
+        }
+
+        return true;
+    }
+
+    public static bool AreAllExternalAssetsResolvableInMain(AssetsManager mainManager, Material material, Shader shader)
+    {
+        if (!AreMaterialTexturesResolvableInMain(mainManager, material))
+        {
+            return false;
         }
 
         if (shader.m_Dependencies is { Length: > 0 } deps)

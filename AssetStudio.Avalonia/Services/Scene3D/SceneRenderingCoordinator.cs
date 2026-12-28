@@ -885,6 +885,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         _ = TeardownWorkerAndSession(worker, session, surfaceReset, shouldCompactLoh && !synchronousDispose);
+        if (!_host.IsSceneModeActive)
+        {
+            _sessionShaderCache?.ClearReaders();
+        }
         _state.ClearSceneState(clearStreamCaches: !_host.IsSceneModeActive);
         _state.Clock.Reset();
         _host.SetShaderViewStatusText(string.Empty);
@@ -2211,6 +2215,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             || _host.SupportsZeroCopyD3D11Interop;
         var currentOpenGlViewport = _host.SharedOpenGlViewport;
 
+        var oldSnapshot = _state.Snapshot;
         var oldWorker = _state.Worker;
         var oldSession = _state.AssetSession;
         _state.AssetSession = null;
@@ -2235,6 +2240,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             oldWorker, oldSession, canRecycleWorker);
 
         bool preserveStreamCache = ReferenceEquals(_state.StreamUsageMap?.Snapshot, snapshot);
+        if (oldSnapshot != null && !ReferenceEquals(oldSnapshot, snapshot))
+        {
+            _sessionShaderCache?.ClearReaders();
+        }
         _state.ClearSceneState(clearStreamCaches: !preserveStreamCache);
         _state.EnsureStreamCacheBoundToSnapshot(snapshot);
 
@@ -2439,7 +2448,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             ReferrerOriginalPath = _host.ActiveSceneSourcePath
         };
         _state.Snapshot = snapshot;
-        _state.PreparationOrder = new(() => Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot));
+        _state.PreparationOrder = new(() => Scene3DShaderWavePlanner.BuildShaderCoherentPreparationOrder(snapshot));
         _state.HasMoreToPrepare = snapshot.Items.Count > 0;
         _state.NeedsFrameRefresh = true;
 
@@ -2920,14 +2929,21 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         var session = _state.AssetSession;
+        var sessionShaderCache = _sessionShaderCache;
         bool hasStandaloneToRelease = session != null && session.OpenStandaloneFileCount > 0;
+        bool hasReadersToRelease = sessionShaderCache != null && sessionShaderCache.ReaderCount > 0;
         bool needsOneTimeIdleCompact = _state.IdleCompactedGeneration != generation;
-        if (!hasStandaloneToRelease && !needsOneTimeIdleCompact)
+        if (!hasStandaloneToRelease && !hasReadersToRelease && !needsOneTimeIdleCompact)
         {
             return;
         }
 
         _state.IdleCompactedGeneration = generation;
+        if (hasReadersToRelease)
+        {
+            _ = sessionShaderCache!.ClearReaders(clearSharedSegmentCache: false);
+        }
+
         _ = Task.Run(() =>
         {
             try

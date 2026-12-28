@@ -487,16 +487,55 @@ public sealed class SceneDependencyDiskPathCache
         string? sourcePath,
         string? externalPath)
     {
+        var resolveExisting = _options.TryResolveExistingPath ?? DefaultTryResolveExistingPath;
+        var projectRoot = assetsManager.ProjectRoot;
         var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         string? match = null;
         for (var i = 0; i < candidates.Count; i++)
         {
+            var originPaths = assetsManager.ProjectIndex.Arena.GetUniqueOriginPathsForFileName(candidates[i]);
+            bool allOriginsResolved = originPaths.Length > 0;
+            if (originPaths.Length > 0)
+            {
+                for (var j = 0; j < originPaths.Length; j++)
+                {
+                    var rawOrigin = originPaths[j];
+                    var indexedPath = resolveExisting(rawOrigin);
+                    if (string.IsNullOrWhiteSpace(indexedPath)
+                        && !string.IsNullOrWhiteSpace(rawOrigin)
+                        && !Path.IsPathRooted(rawOrigin)
+                        && !string.IsNullOrWhiteSpace(projectRoot))
+                    {
+                        indexedPath = resolveExisting(Path.Combine(projectRoot, rawOrigin));
+                    }
+                    if (string.IsNullOrWhiteSpace(indexedPath))
+                    {
+                        allOriginsResolved = false;
+                        continue;
+                    }
+                    if (sourcePath != null && !UnityPlayerScope.MatchesReference(sourcePath, externalPath, indexedPath))
+                        continue;
+                    if (match != null && !string.Equals(match, indexedPath, pathComparison))
+                        return null;
+                    match = indexedPath;
+                }
+                if (allOriginsResolved || _options.ResolveLazyHandleSourcePath == null)
+                    continue;
+            }
+
+            if (_options.ResolveLazyHandleSourcePath == null)
+                continue;
+
+            HashSet<(string FileName, string OriginalPath)>? seenOrigins = null;
             foreach (var handle in assetsManager.ProjectIndex.GetHandlesForFile(candidates[i]))
             {
-                var indexedPath = _options.ResolveLazyHandleSourcePath != null
-                    ? _options.ResolveLazyHandleSourcePath(handle)
-                    : handle?.OriginalPath;
-                if (string.IsNullOrWhiteSpace(indexedPath) || !File.Exists(indexedPath))
+                if (handle == null)
+                    continue;
+                seenOrigins ??= new HashSet<(string, string)>();
+                if (!seenOrigins.Add((handle.SerializedFileName ?? string.Empty, handle.OriginalPath ?? string.Empty)))
+                    continue;
+                var indexedPath = resolveExisting(_options.ResolveLazyHandleSourcePath(handle));
+                if (string.IsNullOrWhiteSpace(indexedPath))
                     continue;
                 if (sourcePath != null && !UnityPlayerScope.MatchesReference(sourcePath, externalPath, indexedPath))
                     continue;

@@ -404,9 +404,7 @@ internal sealed class EphemeralObjectMaterializer
         }
 
         string leafName = AssetDiskPathResolver.ExtractLeafFileName(serializedFileName);
-        var sf = string.IsNullOrEmpty(preferredDiskPath)
-            ? _bundleStore.TryFindSerializedFile(leafName, pathId, expectedClassId)
-            : null;
+        var sf = _bundleStore.TryFindSerializedFile(leafName, pathId, expectedClassId, preferredDiskPath);
         if (sf == null)
         {
             string? diskPath = preferredDiskPath ?? _diskPathResolver.ResolveDiskPathForSerializedFileName(serializedFileName);

@@ -931,11 +931,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         PreviewCoordinator = previewCoordinator ?? throw new ArgumentNullException(nameof(previewCoordinator));
         NavigationHistory = navigationHistory ?? throw new ArgumentNullException(nameof(navigationHistory));
         ModBatchQueue = modBatchQueue ?? throw new ArgumentNullException(nameof(modBatchQueue));
-        ShaderSceneCache = new ShaderPreviewSceneCache(
-            maxReaderEntries: ShaderPreviewSceneCache.DefaultMaxReaderEntries,
-            maxTextureEntries: ShaderPreviewSceneCache.DefaultMaxTextureEntries,
-            maxTextureBytes: ShaderPreviewSceneCache.SharedMaxTextureBytes,
-            maxReaderBytes: ShaderPreviewSceneCache.SharedMaxReaderBytes);
+        ShaderSceneCache = ShaderPreviewSceneCache.CreateSessionCache();
         Selection = new ProjectSelectionState();
         LoadState = new ProjectLoadState();
         ExportState = new ProjectExportState();
