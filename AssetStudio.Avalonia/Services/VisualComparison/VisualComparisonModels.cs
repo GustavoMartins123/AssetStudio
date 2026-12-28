@@ -79,7 +79,29 @@ public sealed record VisualCameraSettings(
     float? FocalLength = null,
     int? GateFitMode = null,
     float[]? ViewportRect = null,
-    uint? CullingMask = null);
+    uint? CullingMask = null)
+{
+    // Standalone scene bundles omit GraphicsSettings. Capture these from the active editor pipeline.
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string? UrpVersion { get; init; }
+
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string? UrpColorGradingMode { get; init; }
+
+    internal UrpVolumeContext? GetUrpVolumeContext()
+    {
+        if (string.IsNullOrEmpty(UrpVersion) && string.IsNullOrEmpty(UrpColorGradingMode))
+            return null;
+        if (!Version.TryParse(UrpVersion, out var version) || version.Major <= 0)
+            throw new InvalidDataException($"Invalid URP version '{UrpVersion}' for camera '{Name}'.");
+        return new UrpVolumeContext(version, UrpColorGradingMode switch
+        {
+            "LowDynamicRange" => false,
+            "HighDynamicRange" => true,
+            _ => throw new InvalidDataException($"Unknown URP grading mode '{UrpColorGradingMode}' for camera '{Name}'.")
+        });
+    }
+}
 
 public sealed record VisualLightSettings(
     string Name,

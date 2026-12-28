@@ -45,7 +45,14 @@ public sealed record VisualCaptureRequest(
     VisualCameraSettings? PreviousCamera = null,
     bool CaptureDepthBuffer = false,
     bool CapturePrePostProcessingHdr = false,
-    string? ColorSpaceOverride = null);
+    string? ColorSpaceOverride = null)
+{
+    public PostFxIsolationMask? PostFxIsolationMask { get; init; }
+    public bool SkipPostProcessing { get; init; }
+    public bool CapturePreTonemapHdr { get; init; }
+    public Scene3DColorVolume? AdvancedPostFxOverride { get; init; }
+    internal EvaluatedAdvancedPostFxState? EvaluatedAdvancedPostFxOverride { get; init; }
+}
 
 public sealed record VisualCaptureResult(
     VisualImageBuffer Image,
@@ -112,6 +119,59 @@ public sealed class Scene3DVisualCaptureService
     {
         var sceneCam = ToSceneCameraInfo(unityCamera, width, height);
         return (sceneCam.View, sceneCam.Projection(width, height), sceneCam.PositionRH);
+    }
+
+    internal static Scene3DCameraInfo ResolveCaptureCamera(VisualCameraSettings settings, int width, int height,
+        IReadOnlyList<Scene3DCameraInfo>? cameras)
+    {
+        var view = ToSceneCameraInfo(settings, width, height);
+        Scene3DCameraInfo? camera = null;
+        foreach (var candidate in cameras ?? Array.Empty<Scene3DCameraInfo>())
+        {
+            if (string.IsNullOrEmpty(settings.Name) || !string.Equals(candidate.Name, settings.Name, StringComparison.Ordinal)) continue;
+            if (camera != null)
+                throw new InvalidDataException($"The capture camera name '{settings.Name}' is ambiguous.");
+            camera = candidate;
+        }
+        if (camera == null && settings.GetUrpVolumeContext().HasValue)
+            throw new InvalidDataException($"The URP capture camera '{settings.Name}' was not found in the bundle.");
+        return ReframeCamera(camera, view, settings);
+    }
+
+    private static Scene3DCameraInfo ReframeCamera(Scene3DCameraInfo? camera, Scene3DCameraInfo view, VisualCameraSettings settings)
+    {
+        if (camera == null) return view;
+        // Capture settings describe projection only. Keep the scene lens's ISO, shutter
+        // and aperture for physical exposure, depth of field and motion blur.
+        var lens = camera.Lens;
+        if (view.Lens is { } projection)
+        {
+            lens = lens == null ? projection : lens with
+            {
+                FocalLength = projection.FocalLength,
+                SensorSize = projection.SensorSize,
+                Shift = projection.Shift,
+                GateFit = projection.GateFit
+            };
+        }
+        // The requested framing can move independently of the camera's serialized volume trigger and renderer.
+        return camera with
+        {
+            PositionRH = view.PositionRH,
+            ForwardRH = view.ForwardRH,
+            UpRH = view.UpRH,
+            NearClip = view.NearClip,
+            FarClip = view.FarClip,
+            FieldOfView = view.FieldOfView,
+            OrthographicSize = view.OrthographicSize,
+            Lens = lens,
+            CullingMask = settings.CullingMask ?? camera.CullingMask,
+            AllowHdr = view.AllowHdr,
+            AllowMsaa = view.AllowMsaa,
+            ClearFlags = view.ClearFlags,
+            BackgroundColor = view.BackgroundColor,
+            ViewportRect = view.ViewportRect
+        };
     }
 
     private static Scene3DCameraInfo ToSceneCameraInfo(
@@ -439,7 +499,10 @@ public sealed class Scene3DVisualCaptureService
         }
 
         string title = Path.GetFileName(bundleOrFolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        var snapshot = Scene3DSceneBuilder.BuildFromSerializedFiles(manager.assetsFileList, title);
+        var context = request.Camera?.GetUrpVolumeContext();
+        var snapshot = Scene3DSceneBuilder.BuildFromSerializedFiles(manager.assetsFileList, title, context);
+        if (context.HasValue && snapshot.Environment?.CameraVolumes == null)
+            throw new InvalidDataException(snapshot.Environment?.OriginalShaderError ?? "The bundle has no matching URP camera volume stack.");
         return CaptureLoadedSnapshot(manager, snapshot, request, cancellationToken: cancellationToken);
     }
 
@@ -466,17 +529,19 @@ public sealed class Scene3DVisualCaptureService
             ? BuildVisualCameraSettingsFromSceneCamera(defaultSceneCamera)
             : ResolveDefaultCamera(snapshot));
         var activeCamera = request.Camera != null
-            ? ToSceneCameraInfo(request.Camera, request.Width, request.Height)
+            ? ResolveCaptureCamera(request.Camera, request.Width, request.Height, snapshot.Environment?.Cameras)
             : (defaultSceneCamera ?? ToSceneCameraInfo(cameraSettings, request.Width, request.Height));
         var viewRh = activeCamera.View;
         var projGl = activeCamera.Projection(request.Width, request.Height);
         var eyeRh = activeCamera.PositionRH;
         var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, eyeRh);
         bool useSceneLights = useSceneLightsOverride ?? (snapshot.SceneLights.Count > 0);
+        var environment = ApplyCaptureVolume(snapshot.Environment, request);
+        activeCamera = ApplyCaptureGrading(activeCamera, environment, request);
         var effectiveLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
             snapshot.SceneLights,
             useSceneLights: useSceneLights,
-            snapshot.Environment,
+            environment,
             eyeRh) with
         {
             Camera = activeCamera
@@ -491,14 +556,14 @@ public sealed class Scene3DVisualCaptureService
 
         var cache = ShaderPreviewSceneCache.Shared;
         var variants = new SceneMaterialVariants();
-        var environment = snapshot.Environment;
         bool? projectLinearColorSpace = ParseColorSpaceOverride(request.ColorSpaceOverride)
             ?? TryResolveProjectLinearColorSpace(manager.assetsFileList, environment);
         bool effectiveLinearColorSpace = projectLinearColorSpace
             ?? Scene3DEnvironmentCoordinator.ResolveEffectiveLinearColorSpace(environment);
 
+        var loadedProbeBounds = new List<Scene3DReflectionProbeBounds>();
         bool hasEnvironmentReflections = UploadSceneEnvironment(
-            renderer, session, snapshot, environment, cache, variants, effectiveLinearColorSpace, cancellationToken);
+            renderer, session, snapshot, environment, cache, variants, effectiveLinearColorSpace, loadedProbeBounds, cancellationToken);
 
         var (animTransforms, animMeshes) = EvaluateSceneAnimations(manager.assetsFileList, snapshot, request.AnimationTimeSeconds);
 
@@ -529,28 +594,7 @@ public sealed class Scene3DVisualCaptureService
         var drawAttributionsByItemIndex = captureAttributions ? new Dictionary<int, Scene3DDrawAttribution>() : null;
         var drawAttributionsByMaterialKey = captureAttributions ? new Dictionary<int, Scene3DDrawAttribution>() : null;
         var draws = new List<Scene3DShaderDraw>(snapshot.Items.Count);
-        var loadedProbeBounds = new List<Scene3DReflectionProbeBounds>();
         string defaultPipelineLabel = ResolveEnvironmentPipelineLabel(environment);
-
-        if (snapshot.ReflectionProbes.Count > 0)
-        {
-            for (int i = 0; i < snapshot.ReflectionProbes.Count; i++)
-            {
-                var probe = snapshot.ReflectionProbes[i];
-                if (probe is { IsEnabled: true, EffectiveTexture.IsValid: true })
-                {
-                    var worldPosUnity = new Vector3(-probe.WorldPositionRH.X, probe.WorldPositionRH.Y, probe.WorldPositionRH.Z);
-                    var q = probe.WorldToProbeRotationUnity.LengthSquared() > 1e-8f
-                        ? probe.WorldToProbeRotationUnity
-                        : Quaternion.Identity;
-                    var halfSize = Vector3.Abs(probe.BoxSize) * 0.5f;
-                    var boxCenter = worldPosUnity + new Vector3(-probe.BoxOffsetRH.X, probe.BoxOffsetRH.Y, probe.BoxOffsetRH.Z);
-                    loadedProbeBounds.Add(new Scene3DReflectionProbeBounds(
-                        boxCenter - halfSize, boxCenter + halfSize, worldPosUnity, probe.Importance, q, probe.BlendDistance));
-                }
-            }
-        }
-
         var drawClassificationByItemIndex = new Dictionary<int, (bool UsedRealShader, ShaderExecutionMode? ExecutionMode)>();
         int hdrpPreparedCount = 0;
         int urpPreparedCount = 0;
@@ -558,7 +602,7 @@ public sealed class Scene3DVisualCaptureService
         bool hasTerrain = false;
         bool hasParticles = false;
         bool hasWorldSpaceUi = false;
-        var overlayCameras = request.Camera == null
+        var overlayCameras = request.Camera == null || activeCamera.Source.IsValid
             ? ResolveOverlayStackCameras(activeCamera, environment?.Cameras)
             : Array.Empty<Scene3DCameraInfo>();
 
@@ -759,8 +803,11 @@ public sealed class Scene3DVisualCaptureService
                     }
                 }
 
+                var probeAnchor = item.HasProbeAnchor
+                    ? new Vector3(-item.ProbeAnchorWorldPos.X, item.ProbeAnchorWorldPos.Y, item.ProbeAnchorWorldPos.Z)
+                    : worldCenterUnity;
                 var probeSel = item.ReflectionProbeUsage != 0 && loadedProbeBounds.Count > 0
-                    ? SceneReflectionProbes.SelectDualReflectionProbes(worldCenterUnity, loadedProbeBounds, useProbeRotation: usedRealShader && renderer.UsesProbeRotation(materialKey))
+                    ? SceneReflectionProbes.SelectDualReflectionProbes(probeAnchor, loadedProbeBounds, useProbeRotation: !usedRealShader || renderer.UsesProbeRotation(materialKey))
                     : new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
 
                 int lightmapIndex = declaredLightmaps.ContainsKey(item.LightmapIndex) ? item.LightmapIndex : -1;
@@ -783,7 +830,18 @@ public sealed class Scene3DVisualCaptureService
                     SecondaryReflectionProbeIndex: probeSel.SecondaryIndex,
                     ReflectionProbeBlendWeight: probeSel.BlendWeight,
                     UseHdrpProbeVolumes: !usedRealShader && IsHdrpPipeline(environment),
-                    Layer: item.Layer));
+                    Layer: item.Layer,
+                    StaticShadowCaster: item.StaticShadowCaster,
+                    HasProbeAnchor: item.HasProbeAnchor,
+                    ProbeAnchorWorldUnity: probeAnchor,
+                    LightProbeVolumeOverridePathId: item.LightProbeVolumeOverride.PathId,
+                    LightProbeUsage: item.LightProbeUsage,
+                    DynamicLightmapIndex: item.DynamicLightmapIndex,
+                    DynamicLightmapScaleOffset: item.DynamicLightmapScaleOffset)
+                {
+                    ReflectionProbeUsage = item.ReflectionProbeUsage,
+                    LightProbeVolumeOverrideSourceFileName = item.LightProbeVolumeOverride.SourceFileName
+                });
 
                 if (!item.IsShadowsOnly)
                 {
@@ -867,6 +925,9 @@ public sealed class Scene3DVisualCaptureService
 
         bool enableSkybox = request.EnableSkybox
             && (!hasExplicitOrSceneCamera || activeCamera.ClearFlags == Scene3DCameraInfo.ClearFlagsSkybox);
+        bool SkipCameraPostProcessing(Scene3DCameraInfo camera) =>
+            request.SkipPostProcessing || (environment?.CameraVolumes != null && !camera.RenderPostProcessing);
+        ApplyRequestPostFxOverrides(renderer, request);
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = request.EnableShadows,
@@ -878,12 +939,14 @@ public sealed class Scene3DVisualCaptureService
             DiagnosticMode = request.DiagnosticMode,
             CaptureIdBuffers = request.CaptureIdBuffers,
             CaptureDepthBuffer = request.CaptureDepthBuffer,
-            CapturePrePostProcessingHdr = request.CapturePrePostProcessingHdr
+            CapturePrePostProcessingHdr = request.CapturePrePostProcessingHdr,
+            SkipPostProcessing = SkipCameraPostProcessing(activeCamera)
         };
 
         if (request.PreviousCamera != null)
         {
-            var prevCamera = ToSceneCameraInfo(request.PreviousCamera, request.Width, request.Height);
+            var prevCamera = ResolveCaptureCamera(request.PreviousCamera, request.Width, request.Height, environment?.Cameras);
+            prevCamera = ApplyCaptureGrading(prevCamera, environment, request);
             var (prevViewUnity, prevProjUnity, prevEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
                 prevCamera.View,
                 prevCamera.Projection(request.Width, request.Height),
@@ -891,13 +954,14 @@ public sealed class Scene3DVisualCaptureService
             var prevLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
                 snapshot.SceneLights,
                 useSceneLights: snapshot.SceneLights.Count > 0,
-                snapshot.Environment,
+                environment,
                 prevCamera.PositionRH) with
             {
                 Camera = prevCamera
             };
             var warmUpOptions = renderOptions with
             {
+                SkipPostProcessing = SkipCameraPostProcessing(prevCamera),
                 DiagnosticMode = request.DiagnosticMode == Scene3DDiagnosticBufferMode.MotionVectors
                     ? Scene3DDiagnosticBufferMode.MotionVectors
                     : Scene3DDiagnosticBufferMode.None,
@@ -921,11 +985,12 @@ public sealed class Scene3DVisualCaptureService
 
         var startTimestamp = Stopwatch.GetTimestamp();
         bool hasOverlays = overlayCameras.Count > 0;
+        renderer.SetCapturePreTonemapHdr(request.CapturePreTonemapHdr && !hasOverlays);
         var baseRenderOptions = hasOverlays
             ? renderOptions with
             {
                 EnableShadows = request.EnableShadows && activeCamera.RenderShadows,
-                SkipPostProcessing = true,
+                HasFollowingOverlay = true,
                 PreserveColorTarget = false,
                 IsOverlayPass = false,
                 OverlayClearDepth = true,
@@ -949,7 +1014,8 @@ public sealed class Scene3DVisualCaptureService
             cameraNear: activeCamera.NearClip,
             cameraFar: activeCamera.FarClip);
         var renderedIndices = new HashSet<int>(frame.RenderedItemIndices);
-        bool stackPostFxEnabled = activeCamera.RenderPostProcessing;
+        var postCamera = activeCamera;
+        var postEye = eyeUnity;
         if (hasOverlays)
         {
             for (int overlayIdx = 0; overlayIdx < overlayCameras.Count; overlayIdx++)
@@ -957,17 +1023,22 @@ public sealed class Scene3DVisualCaptureService
                 cancellationToken.ThrowIfCancellationRequested();
                 var overlayCamera = overlayCameras[overlayIdx];
                 bool isFinalPass = overlayIdx == overlayCameras.Count - 1;
-                stackPostFxEnabled |= overlayCamera.RenderPostProcessing;
+                renderer.SetCapturePreTonemapHdr(isFinalPass && request.CapturePreTonemapHdr);
                 var (overlayViewUnity, overlayProjUnity, overlayEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
                     overlayCamera.View,
                     overlayCamera.Projection(request.Width, request.Height),
                     overlayCamera.PositionRH);
+                if (overlayCamera.RenderPostProcessing && overlayCamera.Grading.HasValue)
+                {
+                    postCamera = overlayCamera;
+                    postEye = overlayEyeUnity;
+                }
                 var overlayDraws = new List<Scene3DShaderDraw>();
                 BuildDrawsForCamera(overlayCamera, overlayEyeUnity, overlayDraws);
                 var overlayLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
                     snapshot.SceneLights,
                     useSceneLights: snapshot.SceneLights.Count > 0,
-                    snapshot.Environment,
+                    environment,
                     overlayCamera.PositionRH) with
                 {
                     Camera = overlayCamera
@@ -976,7 +1047,8 @@ public sealed class Scene3DVisualCaptureService
                 {
                     EnableShadows = request.EnableShadows && overlayCamera.RenderShadows,
                     EnableSkybox = false,
-                    SkipPostProcessing = !isFinalPass,
+                    SkipPostProcessing = SkipCameraPostProcessing(overlayCamera),
+                    HasFollowingOverlay = !isFinalPass,
                     PreserveColorTarget = true,
                     IsOverlayPass = true,
                     OverlayClearDepth = overlayCamera.ClearDepth,
@@ -1045,14 +1117,18 @@ public sealed class Scene3DVisualCaptureService
         if (collectedProbes.Contains(VisualReferenceProbeKind.Particles)) hasParticles = true;
         if (collectedProbes.Contains(VisualReferenceProbeKind.WorldSpaceUi3D)) hasWorldSpaceUi = true;
 
-        bool fogActive = request.EnableFog && environment?.FogEnabled == true;
-        bool hasPostFx = (environment?.CameraVolumes != null && stackPostFxEnabled) || environment?.HdrpVolumes != null;
-        string tonemapMode = ResolveTonemappingMode(environment, eyeUnity);
+        bool fogActive = request.EnableFog && (request.PostFxIsolationMask ?? PostFxIsolationMask.All).IsEnabled(PostFxEffectFlags.Fog)
+            && environment?.FogEnabled == true;
+        var isolation = request.PostFxIsolationMask ?? PostFxIsolationMask.All;
+        bool hasPostFx = !request.SkipPostProcessing && isolation != PostFxIsolationMask.None &&
+            ((environment?.CameraVolumes != null && postCamera.RenderPostProcessing && postCamera.Grading.HasValue) || environment?.HdrpVolumes != null);
+        string tonemapMode = hasPostFx && isolation.IsEnabled(PostFxEffectFlags.Tonemapping)
+            ? ResolveTonemappingMode(environment, postEye, postCamera) : "None";
         int shadowCascades = ResolveShadowCascades(environment);
         bool isSoftware = device.Capabilities.IsSoftwareRenderer;
         string deviceName = ResolveDeviceDisplayName(device);
         string resolvedColorSpace = effectiveLinearColorSpace ? "Linear" : "Gamma";
-        bool hdrCaptureEnabled = request.CaptureHdrPixels || request.CapturePrePostProcessingHdr;
+        bool hdrCaptureEnabled = request.CaptureHdrPixels || request.CapturePrePostProcessingHdr || request.CapturePreTonemapHdr;
         string? resolvedTracePipeline = !string.IsNullOrWhiteSpace(environment?.ActiveRenderPipeline)
             ? environment.ActiveRenderPipeline
             : hdrpPreparedCount > 0 && hdrpPreparedCount >= urpPreparedCount && hdrpPreparedCount >= lwrpPreparedCount
@@ -1110,7 +1186,7 @@ public sealed class Scene3DVisualCaptureService
             UncollectedProbes: uncollectedProbes);
 
         var image = new VisualImageBuffer(frame.Width, frame.Height, frame.RgbaPixels, frame.HdrRgbaPixels);
-        var preTonemapHdr = BuildPreTonemapHdrBuffer(frame);
+        var preTonemapHdr = BuildCapturedPreTonemapHdrBuffer(renderer, frame, request.CapturePreTonemapHdr);
         SaveCaptureArtifactIfRequested(image, preTonemapHdr, request.OutputArtifactsDirectory);
 
         return new VisualCaptureResult(
@@ -1142,20 +1218,18 @@ public sealed class Scene3DVisualCaptureService
         cancellationToken.ThrowIfCancellationRequested();
 
         var cameraSettings = request.Camera ?? syntheticScene.Camera;
-        var activeCamera = ToSceneCameraInfo(cameraSettings, request.Width, request.Height);
-        if (request.Camera == null && syntheticScene.EffectiveLighting.Camera is { } baseCam)
-        {
-            activeCamera = activeCamera with
-            {
-                Lens = baseCam.Lens ?? activeCamera.Lens,
-                Hdrp = baseCam.Hdrp ?? activeCamera.Hdrp
-            };
-        }
+        var activeCamera = ReframeCamera(syntheticScene.EffectiveLighting.Camera,
+            ToSceneCameraInfo(cameraSettings, request.Width, request.Height), cameraSettings);
+        activeCamera = ApplyCaptureGrading(activeCamera, syntheticScene.EffectiveLighting.Environment, request);
         var (viewUnity, projUnity, eyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
             activeCamera.View,
             activeCamera.Projection(request.Width, request.Height),
             activeCamera.PositionRH);
-        var syntheticLighting = syntheticScene.EffectiveLighting with { Camera = activeCamera };
+        var syntheticLighting = syntheticScene.EffectiveLighting with
+        {
+            Camera = activeCamera,
+            Environment = ApplyCaptureVolume(syntheticScene.EffectiveLighting.Environment, request)
+        };
 
         using var device = CreateHeadlessDevice(request.Backend, request.ForceSoftware);
         using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
@@ -1167,6 +1241,22 @@ public sealed class Scene3DVisualCaptureService
                 syntheticScene.EnvironmentCubemapFormat,
                 intensity: 1.0f,
                 isHdr: syntheticScene.EnvironmentCubemapIsHdr);
+        }
+        BindEffectVolumes(renderer, syntheticLighting.Environment);
+        foreach (var (asset, linear, label) in Scene3DEnvironmentCoordinator.CollectPostFxTextures(syntheticLighting.Environment))
+        {
+            if (syntheticScene.PostFxTextures == null || !syntheticScene.PostFxTextures.TryGetValue(asset, out var texture))
+                throw new InvalidDataException($"Missing {label} texture '{asset.SourceFileName}#{asset.PathId}'.");
+            renderer.SetPostFxTexture(asset, texture, linear);
+        }
+        if (syntheticScene.HdrpSkyCubemaps is { } skyCubemaps)
+        {
+            foreach (var (asset, cubemap) in skyCubemaps)
+            {
+                if (!asset.IsValid || cubemap.Dimension != ShaderPreviewTextureDimension.Cube)
+                    throw new InvalidDataException("HDRI sky requires an identified cubemap.");
+                renderer.AddHdrpSkyCubemap(asset.EffectiveUniqueId, cubemap);
+            }
         }
         if (syntheticScene.ReflectionProbes.Count > 0)
         {
@@ -1203,6 +1293,7 @@ public sealed class Scene3DVisualCaptureService
                 WorldBoundsExtentUnity: d.WorldBoundsExtentUnity);
         }
 
+        ApplyRequestPostFxOverrides(renderer, request);
         var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = request.EnableShadows,
@@ -1214,12 +1305,15 @@ public sealed class Scene3DVisualCaptureService
             DiagnosticMode = request.DiagnosticMode,
             CaptureIdBuffers = request.CaptureIdBuffers,
             CaptureDepthBuffer = request.CaptureDepthBuffer,
-            CapturePrePostProcessingHdr = request.CapturePrePostProcessingHdr
+            CapturePrePostProcessingHdr = request.CapturePrePostProcessingHdr,
+            SkipPostProcessing = request.SkipPostProcessing
         };
 
         if (request.PreviousCamera != null)
         {
-            var prevCamera = ToSceneCameraInfo(request.PreviousCamera, request.Width, request.Height);
+            var prevCamera = ReframeCamera(syntheticScene.EffectiveLighting.Camera,
+                ToSceneCameraInfo(request.PreviousCamera, request.Width, request.Height), request.PreviousCamera);
+            prevCamera = ApplyCaptureGrading(prevCamera, syntheticLighting.Environment, request);
             var (prevViewUnity, prevProjUnity, prevEyeUnity) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
                 prevCamera.View,
                 prevCamera.Projection(request.Width, request.Height),
@@ -1242,11 +1336,12 @@ public sealed class Scene3DVisualCaptureService
                 request.AnimationTimeSeconds,
                 cancellationToken,
                 warmUpOptions,
-                sceneLighting: syntheticScene.EffectiveLighting with { Camera = prevCamera },
+                sceneLighting: syntheticLighting with { Camera = prevCamera },
                 cameraNear: prevCamera.NearClip,
                 cameraFar: prevCamera.FarClip);
         }
 
+        renderer.SetCapturePreTonemapHdr(request.CapturePreTonemapHdr);
         var startTimestamp = Stopwatch.GetTimestamp();
         var frame = renderer.Render(
             draws, viewUnity, projUnity, eyeUnity,
@@ -1259,21 +1354,26 @@ public sealed class Scene3DVisualCaptureService
             cameraFar: activeCamera.FarClip);
         double renderDurationMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
 
-        var environment = syntheticScene.EffectiveLighting.Environment;
-        bool fogActive = request.EnableFog && environment?.FogEnabled == true;
+        var environment = syntheticLighting.Environment;
+        bool fogActive = request.EnableFog && (request.PostFxIsolationMask ?? PostFxIsolationMask.All).IsEnabled(PostFxEffectFlags.Fog)
+            && environment?.FogEnabled == true;
         bool hasParticles = syntheticScene.IncludedProbes.Contains(VisualReferenceProbeKind.Particles);
         bool hasTerrain = syntheticScene.IncludedProbes.Contains(VisualReferenceProbeKind.Terrain);
         bool hasWorldSpaceUi = syntheticScene.IncludedProbes.Contains(VisualReferenceProbeKind.WorldSpaceUi3D);
         bool isSoftware = device.Capabilities.IsSoftwareRenderer;
         string deviceName = ResolveDeviceDisplayName(device);
         int shadowCascades = ResolveShadowCascades(environment);
-        string tonemapMode = syntheticScene.Metadata.VolumeSettings.TonemappingMode;
+        var isolation = request.PostFxIsolationMask ?? PostFxIsolationMask.All;
+        bool hasPostFx = !request.SkipPostProcessing && isolation != PostFxIsolationMask.None &&
+            (environment?.HdrpVolumes != null || (environment?.CameraVolumes != null && activeCamera.RenderPostProcessing && activeCamera.Grading.HasValue));
+        string tonemapMode = !request.SkipPostProcessing && isolation.IsEnabled(PostFxEffectFlags.Tonemapping)
+            ? ResolveTonemappingMode(environment, eyeUnity, activeCamera) : "None";
 
         var trace = RendererPipelineTracer.CaptureSceneTrace(
             backendKind: device.BackendKind,
             deviceName: deviceName,
             isSoftwareBackend: isSoftware,
-            sceneLighting: syntheticScene.EffectiveLighting,
+            sceneLighting: syntheticLighting,
             renderOptions: renderOptions,
             colorSpace: syntheticScene.Metadata.ColorSpace,
             renderPipeline: syntheticScene.Metadata.RenderPipeline,
@@ -1285,11 +1385,11 @@ public sealed class Scene3DVisualCaptureService
             hasActiveParticles: hasParticles,
             hasActiveTerrain: hasTerrain,
             hasActiveWorldSpaceUi: hasWorldSpaceUi,
-            hasActivePostProcessing: syntheticScene.Metadata.VolumeSettings.HasVolume,
+            hasActivePostProcessing: hasPostFx,
             tonemappingMode: tonemapMode,
             hdrpCustomPasses: environment?.HdrpCustomPasses);
 
-        bool hdrCaptureEnabled = request.CaptureHdrPixels || request.CapturePrePostProcessingHdr;
+        bool hdrCaptureEnabled = request.CaptureHdrPixels || request.CapturePrePostProcessingHdr || request.CapturePreTonemapHdr;
         var conditions = new VisualCaptureConditions(
             BackendKind: device.BackendKind,
             BackendDeviceName: deviceName,
@@ -1302,7 +1402,7 @@ public sealed class Scene3DVisualCaptureService
             ShadowCascades: shadowCascades,
             SkyboxEnabled: renderOptions.EnableSkybox,
             FogEnabled: fogActive,
-            PostProcessingEnabled: syntheticScene.Metadata.VolumeSettings.HasVolume,
+            PostProcessingEnabled: hasPostFx,
             TonemappingMode: tonemapMode,
             AnimationTimeSeconds: syntheticScene.AnimationTimeSeconds,
             ParticleSimulationTimeSeconds: syntheticScene.ParticleSimulationTimeSeconds,
@@ -1325,7 +1425,7 @@ public sealed class Scene3DVisualCaptureService
         }
 
         var image = new VisualImageBuffer(frame.Width, frame.Height, frame.RgbaPixels, frame.HdrRgbaPixels);
-        var preTonemapHdr = BuildPreTonemapHdrBuffer(frame);
+        var preTonemapHdr = BuildCapturedPreTonemapHdrBuffer(renderer, frame, request.CapturePreTonemapHdr);
         SaveCaptureArtifactIfRequested(image, preTonemapHdr, request.OutputArtifactsDirectory);
 
         return new VisualCaptureResult(
@@ -2011,6 +2111,14 @@ public sealed class Scene3DVisualCaptureService
             hdrThresholds: hdrThresholds);
     }
 
+    private static void BindEffectVolumes(D3D11ShaderPreviewRenderer.SceneRenderer renderer, Scene3DEnvironmentInfo? environment)
+    {
+        if (environment == null) return;
+        renderer.SetAdvancedPostFxStack(AdvancedPostFxEvaluator.BuildStackFromEnvironment(environment));
+        renderer.SetPlanarReflectionProbes(AdvancedPostFxEvaluator.ConvertPlanarProbes(environment.PlanarReflectionProbes));
+        renderer.SetLocalVolumetricFogs(environment.LocalVolumetricFogs);
+    }
+
     private static bool UploadSceneEnvironment(
         D3D11ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderAssetSession session,
@@ -2019,9 +2127,30 @@ public sealed class Scene3DVisualCaptureService
         ShaderPreviewSceneCache cache,
         SceneMaterialVariants variants,
         bool linearColorSpace,
+        List<Scene3DReflectionProbeBounds> loadedProbeBounds,
         CancellationToken cancellationToken)
     {
         bool hasReflections = false;
+        BindEffectVolumes(renderer, environment);
+        if (environment?.HdrpVolumes is { } skyStack)
+        {
+            foreach (var sky in Scene3DEnvironmentCoordinator.EnumerateSkyCubemaps(skyStack))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var cubemap = session.TryPrepareTexture(sky, true, cache, cancellationToken, out _);
+                if (cubemap is not { Dimension: ShaderPreviewTextureDimension.Cube })
+                    throw new InvalidDataException($"Cannot load HDRI sky cubemap '{sky.EffectiveUniqueId}'.");
+                renderer.AddHdrpSkyCubemap(sky.EffectiveUniqueId, cubemap);
+            }
+        }
+        foreach (var (asset, linear, label) in Scene3DEnvironmentCoordinator.CollectPostFxTextures(environment))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var texture = session.TryPrepareTexture(asset, linear, cache, cancellationToken, out _);
+            if (texture == null)
+                throw new InvalidDataException($"Cannot load {label} texture '{asset.EffectiveUniqueId}'.");
+            renderer.SetPostFxTexture(asset, texture, linear);
+        }
 
         if (environment?.SkyboxMaterial.IsValid == true)
         {
@@ -2053,12 +2182,15 @@ public sealed class Scene3DVisualCaptureService
                     var reflTex = session.TryPrepareTexture(reflRef, linearColorSpace: linearColorSpace, cache, cancellationToken, out var reflFormat);
                     if (reflTex is { Dimension: ShaderPreviewTextureDimension.Cube })
                     {
-                        renderer.SetEnvironmentReflection(reflTex, reflFormat, intensity: environment.ReflectionIntensity);
+                        renderer.SetEnvironmentReflection(reflTex, reflFormat, isHdr: SceneReflectionProbes.IsHdrCubemap(reflFormat, reflTex));
                         hasReflections = true;
                     }
+                    else
+                        Logger.Warning($"Expected a reflection cubemap at '{reflRef.SourceFileName}#{reflRef.PathId}'.");
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    Logger.Warning($"Cannot load reflection '{reflRef.SourceFileName}#{reflRef.PathId}': {ex.Message}");
                 }
             }
         }
@@ -2090,6 +2222,7 @@ public sealed class Scene3DVisualCaptureService
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    Logger.Warning($"Cannot load lightmap {lm.Index}: {ex.Message}");
                 }
             }
         }
@@ -2110,11 +2243,15 @@ public sealed class Scene3DVisualCaptureService
                     var cubeTex = session.TryPrepareTexture(probe.EffectiveTexture, linearColorSpace: linearColorSpace, cache, cancellationToken, out var cubeFormat);
                     if (cubeTex is { Dimension: ShaderPreviewTextureDimension.Cube })
                     {
-                        probeEntries.Add(SceneReflectionProbes.ConvertReflectionProbeToGpuEntry(probe, cubeTex, cubeFormat, out _));
+                        probeEntries.Add(SceneReflectionProbes.ConvertReflectionProbeToGpuEntry(probe, cubeTex, cubeFormat, out var bounds));
+                        loadedProbeBounds.Add(bounds);
                     }
+                    else
+                        Logger.Warning($"Expected a cubemap for reflection probe {i}.");
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    Logger.Warning($"Cannot load reflection probe {i}: {ex.Message}");
                 }
             }
             if (probeEntries.Count > 0)
@@ -3063,27 +3200,151 @@ public sealed class Scene3DVisualCaptureService
         return 1;
     }
 
-    private static string ResolveTonemappingMode(Scene3DEnvironmentInfo? environment, Vector3 eyeUnity)
+    private static string ResolveTonemappingMode(Scene3DEnvironmentInfo? environment, Vector3 eyeUnity, Scene3DCameraInfo? camera = null)
     {
+        if (environment?.HdrpVolumes != null)
+        {
+            var evaluatedHdrp = HdrpVolumeSettings.Evaluate(environment.HdrpVolumes, eyeUnity, camera);
+            return evaluatedHdrp.TonemappingMode.ToString();
+        }
         if (environment?.CameraVolumes != null)
         {
-            var evaluated = environment.EvaluateCameraColor(eyeUnity);
+            var evaluated = environment.EvaluateCameraColor(eyeUnity, camera);
             if (evaluated.HasValue)
             {
                 return evaluated.Value.Tonemapping.ToString();
             }
         }
-        if (environment?.HdrpVolumes != null)
-        {
-            foreach (var vol in environment.HdrpVolumes.Volumes)
-            {
-                if (vol.Tonemapping?.Mode is { } mode)
-                {
-                    return mode.ToString();
-                }
-            }
-        }
         return "ACES";
+    }
+
+    private static void ApplyRequestPostFxOverrides(D3D11ShaderPreviewRenderer.SceneRenderer renderer, VisualCaptureRequest request)
+    {
+        renderer.SetPostFxIsolationMask(request.PostFxIsolationMask ?? PostFxIsolationMask.All);
+        renderer.SetAdvancedPostFxState(request.EvaluatedAdvancedPostFxOverride);
+    }
+
+    internal static Scene3DCameraInfo ApplyCaptureGrading(
+        Scene3DCameraInfo camera, Scene3DEnvironmentInfo? environment, VisualCaptureRequest request)
+    {
+        if (camera.Source.IsValid || camera.Grading.HasValue || !camera.RenderPostProcessing
+            || request.AdvancedPostFxOverride is not { HasAnyOverride: true } volume
+            || (uint)volume.Layer >= 32u || environment?.HdrpVolumes != null || IsHdrpPipeline(environment))
+            return camera;
+
+        var grading = environment?.CameraVolumes?.InspectionGrading ?? new Scene3DCameraGrading(1u << volume.Layer, null);
+        return camera with { Grading = grading };
+    }
+
+    internal static Scene3DEnvironmentInfo? ApplyCaptureVolume(Scene3DEnvironmentInfo? environment, VisualCaptureRequest request)
+    {
+        if (request.AdvancedPostFxOverride is not { HasAnyOverride: true } volume)
+            return environment;
+        if (request.EvaluatedAdvancedPostFxOverride.HasValue)
+            throw new ArgumentException("A capture cannot specify both a volume and an already evaluated post-processing state.", nameof(request));
+        if ((uint)volume.Layer >= 32u)
+            throw new ArgumentOutOfRangeException(nameof(request), "The capture volume layer must be a Unity layer from 0 to 31.");
+
+        // Add the requested profile before texture discovery. Both the color and spatial
+        // evaluators then apply the same priority, camera mask, distance and parameter weights.
+        environment ??= new Scene3DEnvironmentInfo();
+        if (environment.HdrpVolumes != null || IsHdrpPipeline(environment))
+        {
+            var stack = environment.HdrpVolumes ?? new Scene3DHdrpVolumeStack(null, [], DefaultVolumeLayerMask: 1u << volume.Layer);
+            return environment.WithVolumeStacks(environment.CameraVolumes, stack with
+            {
+                Volumes = [.. stack.Volumes, ConvertCaptureVolumeToHdrp(volume)]
+            });
+        }
+
+        var cameraStack = environment.CameraVolumes ?? new Scene3DCameraVolumeStack(
+            HdrGrading: true, InspectionGrading: new Scene3DCameraGrading(1u << volume.Layer, null), Volumes: []);
+        return environment.WithVolumeStacks(cameraStack with { Volumes = [.. cameraStack.Volumes, volume] }, environment.HdrpVolumes);
+    }
+
+    private static Scene3DHdrpVolume ConvertCaptureVolumeToHdrp(Scene3DColorVolume v)
+    {
+        var exposure = v.Exposure is { HasAnyOverride: true } e ? new Scene3DHdrpExposureOverride(
+            Mode: e.IsAutoExposure switch
+            {
+                true => Scene3DHdrpExposureMode.AutomaticHistogram,
+                false => Scene3DHdrpExposureMode.Fixed,
+                null => null
+            },
+            Compensation: e.KeyValue is { } key && key > 0f ? -MathF.Log2(key) : null,
+            LimitMin: e.MinLuminance, LimitMax: e.MaxLuminance,
+            AdaptationMode: e.AdaptationMode, AdaptationSpeedDarkToLight: e.SpeedUp, AdaptationSpeedLightToDark: e.SpeedDown,
+            HistogramLowPercent: e.Filtering?.X, HistogramHighPercent: e.Filtering?.Y)
+        {
+            WeightTextureMask = e.WeightTextureMask, LuminanceSource = e.LuminanceSource,
+            HistogramUseCurveRemapping = e.HistogramUseCurveRemapping, CenterAroundExposureTarget = e.CenterAroundExposureTarget
+        } : null;
+        var bloom = v.Bloom is { HasAnyOverride: true } b ? new Scene3DHdrpBloomOverride(
+            b.Threshold, b.Enabled == false ? 0f : b.Intensity, b.Scatter, b.TintLinear, b.Enabled == false ? 0f : b.DirtIntensity)
+        {
+            DirtTexture = b.DirtTexture, HighQualityFiltering = b.HighQualityFiltering,
+            SoftKnee = b.SoftKnee, Diffusion = b.Diffusion, AnamorphicRatio = b.AnamorphicRatio
+        } : null;
+        var vignette = v.Vignette is { HasAnyOverride: true } vg ? new Scene3DHdrpVignetteOverride(
+            vg.Mode, vg.ColorLinear, vg.Center, vg.Enabled == false ? 0f : vg.Intensity,
+            vg.Smoothness, vg.Roundness, vg.Rounded, vg.Enabled == false ? 0f : vg.Opacity)
+        {
+            MaskTexture = vg.MaskTexture
+        } : null;
+        var fog = v.Fog is { HasAnyOverride: true } f ? new Scene3DHdrpFogOverride(
+            f.Enabled, f.ColorMode, f.ColorLinear, f.TintLinear, f.MaxFogDistance,
+            BaseHeight: f.BaseHeight, MaximumHeight: f.MaximumHeight, MeanFreePath: f.MeanFreePath, EnableVolumetricFog: f.EnableVolumetricFog)
+        {
+            AlbedoLinear = f.AlbedoLinear, Anisotropy = f.Anisotropy, DepthExtent = f.DepthExtent,
+            SliceDistributionUniformity = f.SliceDistributionUniformity, GlobalLightProbeDimmer = f.GlobalLightProbeDimmer
+        } : null;
+        var ao = v.AmbientOcclusion is { HasAnyOverride: true } a ? new Scene3DHdrpAoOverride(
+            a.Enabled == false ? 0f : a.Intensity, a.DirectLightingStrength, a.Radius, a.SpecularOcclusion, a.StepCount, a.MaximumRadiusInPixels)
+        {
+            Source = a.Source, Quality = a.Quality, Downsample = a.Downsample
+        } : null;
+        return new Scene3DHdrpVolume(v.IsGlobal, v.Priority, v.Weight, v.BlendDistance, v.Layer, v.Colliders,
+            Exposure: exposure,
+            Tonemapping: v.Tonemapping.HasValue || v.TonemappingCustom.HasValue
+                ? new Scene3DHdrpTonemappingOverride((Scene3DHdrpTonemappingMode?)v.Tonemapping) { CustomParams = v.TonemappingCustom }
+                : null,
+            ColorAdjustments: new Scene3DHdrpColorAdjustmentsOverride(v.PostExposure, v.Contrast, v.ColorFilter, v.HueShift, v.Saturation),
+            Bloom: bloom, Vignette: vignette, AmbientOcclusion: ao, Fog: fog)
+        {
+            WhiteBalance = v.WhiteBalance, LiftGammaGain = v.LiftGammaGain, ShadowsMidtonesHighlights = v.ShadowsMidtonesHighlights,
+            ColorCurves = v.ColorCurves, ChannelMixer = v.ChannelMixer, ColorLookup = v.ColorLookup,
+            SplitToning = v.SplitToning, PaniniProjection = v.PaniniProjection, DepthOfField = v.DepthOfField,
+            MotionBlur = v.MotionBlur, ChromaticAberration = v.ChromaticAberration, LensDistortion = v.LensDistortion,
+            FilmGrain = v.FilmGrain, StopNaN = v.StopNaN, Dithering = v.Dithering,
+            ScreenSpaceReflection = v.ScreenSpaceReflection is { HasAnyOverride: true } s
+                ? new Scene3DHdrpSsrOverride(s.Enabled, s.Algorithm, s.MinSmoothness, s.SmoothnessFadeStart, s.MaxRaySteps, s.ScreenFadeDistance, s.ObjectThickness)
+                {
+                    MaxRayDistance = s.MaxRayDistance, Intensity = s.Intensity, ReflectSky = s.ReflectSky
+                }
+                : null
+        };
+    }
+
+    private static VisualHdrBuffer? BuildCapturedPreTonemapHdrBuffer(
+        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        Scene3DShaderFrame frame,
+        bool capturePreTonemapHdr)
+    {
+        if (capturePreTonemapHdr)
+        {
+            var preTonemapPixels = renderer.CapturePreTonemapHdrCopy(frame.Width, frame.Height)
+                ?? throw new InvalidOperationException("The renderer did not capture this frame before tonemapping.");
+            var exposureState = frame.IsPreExposedHdr
+                ? VisualHdrExposureState.PreExposed
+                : VisualHdrExposureState.SceneReferredUnexposed;
+            return new VisualHdrBuffer(
+                frame.Width,
+                frame.Height,
+                rgba16: preTonemapPixels,
+                exposureState: exposureState,
+                stage: VisualHdrStage.PreTonemapping);
+        }
+        return BuildPreTonemapHdrBuffer(frame);
     }
 
     private static VisualRenderTargetFormat BuildRenderTargetFormat(bool captureHdrPixels) =>

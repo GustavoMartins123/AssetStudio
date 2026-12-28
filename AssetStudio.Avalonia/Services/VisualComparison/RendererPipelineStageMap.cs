@@ -762,7 +762,7 @@ public static class RendererPipelineTracer
 
         return new RendererPipelineStageRecord(
             Stage: RendererPipelineStageKind.PostProcessing,
-            PrimaryComponents: "RenderHdrpAutoExposure, RenderHdrpBloom, RenderUrpBloom, RenderAdvancedSplitToningPass, ExecuteGpuTonemap*",
+            PrimaryComponents: "RenderHdrpAutoExposure, RenderHdrpBloom, RenderUrpBloom, RenderPostFxStopNaNPass, RenderPostFxDofPass, RenderPostFxMotionBlurPass, RenderPostFxPreTonemapSpatialPasses, PostFxColorGradingTonemap, PostFxFinalLdr",
             ActiveMode: $"{pipeline} post-FX (active={hasActivePostProcessing}, fog={hasFogSetting}, tonemap={tonemappingMode})",
             InputsSummary: $"HDR target Rgba16Float, fogEnabled={hasFogSetting}, postProcessing={hasActivePostProcessing}.",
             OutputsSummary: "Bloom/exposure/color-graded and tonemapped RGBA8 presentation buffer.",

@@ -58,7 +58,9 @@
             1.0
         ],
         "allowHdr": true,
-        "allowMsaa": false
+        "allowMsaa": false,
+        "urpVersion": "17.0.4",
+        "urpColorGradingMode": "LowDynamicRange"
     },
     "lightingSettings": {
         "ambientMode": "Trilight",
@@ -256,8 +258,8 @@
         }
     ],
     "referenceImagePath": "CloseupTerrainParticlesChar.png",
-    "referenceImageSha256": "aa06b829a983269902a158ee8d9ffede56c681bd5d1433b6a978e2746f2ef0b3",
+    "referenceImageSha256": "c2e65e951a99b2b37476083273dc523e56d2f771e15cd7c4db95d8e966b5a5eb",
     "bundlePath": "visual_reference_scene.bundle",
-    "bundleSha256": "5b47c0fd4aae91821fda129237a2529dd6a76851e40ba0f529b42ad1df3f4887",
-    "capturedUtc": "2026-12-25T01:49:21.7451120Z"
+    "bundleSha256": "2f8d22cebd5b9c70ff796456ea8c0e5ef1ff2ee3460b713a838945d340691620",
+    "capturedUtc": "2026-12-28T13:58:32.7035444Z"
 }

@@ -88,6 +88,8 @@ public static class BuildVisualReferenceScene
         public float[] backgroundColor;
         public bool allowHdr;
         public bool allowMsaa;
+        public string urpVersion;
+        public string urpColorGradingMode;
     }
 
     [Serializable]
@@ -283,6 +285,10 @@ public static class BuildVisualReferenceScene
 
         var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
         scene.name = SceneName;
+        if (ctx.IsUrp || ctx.IsHdrp)
+        {
+            ctx.Volume = CreateGlobalVolume(ctx, ctx.IsHdrp);
+        }
 
         var cubemap = CreateStudioReflectionCubemap();
         ConfigureRenderSettingsAndProbe(ctx, cubemap);
@@ -358,7 +364,7 @@ public static class BuildVisualReferenceScene
                 capturedViews.Add(new CapturedView
                 {
                     Spec = spec,
-                    CameraSnapshot = ReadCameraInfo(cam),
+                    CameraSnapshot = ReadCameraInfo(cam, ctx),
                     PngFileName = pngName,
                     PngSha256 = pngSha,
                     Regions = rois
@@ -605,6 +611,13 @@ public static class BuildVisualReferenceScene
 
         var rendererData = ScriptableObject.CreateInstance(rendererDataType);
         rendererData.name = "VisualReferenceUrpRendererData";
+        // Creating renderer data programmatically bypasses the URP editor's resource assignment.
+        const string postProcessPath = "Packages/com.unity.render-pipelines.universal/Runtime/Data/PostProcessData.asset";
+        var resources = AssetDatabase.LoadAssetAtPath<ScriptableObject>(postProcessPath);
+        var postProcessField = rendererDataType.GetField("postProcessData");
+        if (resources == null || postProcessField == null || !postProcessField.FieldType.IsInstanceOfType(resources))
+            throw new InvalidOperationException("Cannot render the URP reference without the package's post-processing resources.");
+        postProcessField.SetValue(rendererData, resources);
         string rendererPath = RootFolder + "/UrpRendererData.asset";
         AssetDatabase.CreateAsset(rendererData, rendererPath);
 
@@ -629,7 +642,6 @@ public static class BuildVisualReferenceScene
         GraphicsSettings.defaultRenderPipeline = pipelineAsset;
         QualitySettings.renderPipeline = pipelineAsset;
 
-        ctx.Volume = CreateGlobalVolume(ctx, false);
     }
 
     private static RenderPipelineAsset CreateUrpAssetInstance(Type urpAssetType, ScriptableObject rendererData)
@@ -682,7 +694,6 @@ public static class BuildVisualReferenceScene
         GraphicsSettings.defaultRenderPipeline = pipelineAsset;
         QualitySettings.renderPipeline = pipelineAsset;
 
-        ctx.Volume = CreateGlobalVolume(ctx, true);
     }
 
     private static VolumeInfo CreateGlobalVolume(PipelineContext ctx, bool includeHdrpOverrides)
@@ -705,20 +716,17 @@ public static class BuildVisualReferenceScene
             : "UnityEngine.Rendering.Universal.";
 
         Type tonemappingType = FindType(nsPrefix + "Tonemapping");
-        if (tonemappingType != null)
-        {
-            var tonemapping = AddVolumeComponent(profile, tonemappingType);
-            SetVolumeEnumParameter(tonemapping, "mode", "ACES");
-        }
-
         Type bloomType = FindType(nsPrefix + "Bloom");
-        if (bloomType != null)
+        if (tonemappingType == null || bloomType == null)
         {
-            var bloom = AddVolumeComponent(profile, bloomType);
-            SetVolumeParameter(bloom, "threshold", 1.0f);
-            SetVolumeParameter(bloom, "intensity", 0.35f);
-            SetVolumeParameter(bloom, "scatter", 0.65f);
+            throw new InvalidOperationException("The pipeline must provide Tonemapping and Bloom to capture the reference.");
         }
+        var tonemapping = AddVolumeComponent(profile, tonemappingType);
+        SetVolumeEnumParameter(tonemapping, "mode", "ACES");
+        var bloom = AddVolumeComponent(profile, bloomType);
+        SetVolumeParameter(bloom, "threshold", 1.0f);
+        SetVolumeParameter(bloom, "intensity", 0.35f);
+        SetVolumeParameter(bloom, "scatter", 0.65f);
 
         float postExposure = 0f;
 
@@ -761,20 +769,36 @@ public static class BuildVisualReferenceScene
         SetMemberOrSerializedProperty(volume, new[] { "weight" }, 1f);
         SetMemberOrSerializedProperty(volume, new[] { "sharedProfile", "m_Profile" }, profile);
 
-        bool hasBloom = bloomType != null;
+        if (volumeGo.scene != SceneManager.GetActiveScene() ||
+            new SerializedObject(volume).FindProperty("sharedProfile")?.objectReferenceValue != profile)
+        {
+            throw new InvalidOperationException("Global volume or its profile is missing from the captured scene.");
+        }
+        var toneMode = ReadVolumeParameter(tonemapping, "mode");
+        if (!string.Equals(toneMode.ToString(), "ACES", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The captured profile must have ACES enabled.");
         return new VolumeInfo
         {
             hasVolume = true,
-            tonemappingMode = tonemappingType != null ? "ACES" : "None",
-            bloomEnabled = hasBloom,
-            bloomThreshold = hasBloom ? 1.0f : 0f,
-            bloomIntensity = hasBloom ? 0.35f : 0f,
-            bloomScatter = hasBloom ? 0.65f : 0f,
+            tonemappingMode = toneMode.ToString(),
+            bloomEnabled = true,
+            bloomThreshold = (float)ReadVolumeParameter(bloom, "threshold"),
+            bloomIntensity = (float)ReadVolumeParameter(bloom, "intensity"),
+            bloomScatter = (float)ReadVolumeParameter(bloom, "scatter"),
             postExposure = postExposure,
             contrast = 0f,
             saturation = 0f,
             vignetteIntensity = 0f
         };
+    }
+
+    private static object ReadVolumeParameter(UnityEngine.Object component, string fieldName)
+    {
+        var parameter = component.GetType().GetField(fieldName)?.GetValue(component);
+        if (parameter == null || !(parameter.GetType().GetProperty("overrideState")?.GetValue(parameter) is true))
+            throw new InvalidOperationException($"Missing active override for {component.name}.{fieldName}.");
+        return parameter.GetType().GetProperty("value")?.GetValue(parameter)
+            ?? throw new InvalidOperationException($"Missing value for {component.name}.{fieldName}.");
     }
 
     private static UnityEngine.Object AddVolumeComponent(ScriptableObject profile, Type componentType)
@@ -2450,10 +2474,21 @@ public static class BuildVisualReferenceScene
         return true;
     }
 
-    private static CameraInfo ReadCameraInfo(Camera cam)
+    private static CameraInfo ReadCameraInfo(Camera cam, PipelineContext ctx)
     {
+        string gradingMode = null;
+        if (ctx.IsUrp)
+        {
+            var pipeline = GraphicsSettings.currentRenderPipeline;
+            var mode = pipeline.GetType().GetProperty("colorGradingMode")?.GetValue(pipeline);
+            if (mode == null)
+                throw new InvalidOperationException("Cannot capture URP without its active color grading mode.");
+            gradingMode = mode.ToString();
+        }
         return new CameraInfo
         {
+            urpVersion = ctx.IsUrp ? ctx.PipelineVersion : null,
+            urpColorGradingMode = gradingMode,
             name = cam.gameObject.name,
             position = ToFloat3(cam.transform.position),
             rotationEuler = ToFloat3(cam.transform.eulerAngles),

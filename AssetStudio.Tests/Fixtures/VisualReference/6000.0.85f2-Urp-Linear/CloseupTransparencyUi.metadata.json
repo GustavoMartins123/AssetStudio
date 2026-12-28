@@ -58,7 +58,9 @@
             1.0
         ],
         "allowHdr": true,
-        "allowMsaa": false
+        "allowMsaa": false,
+        "urpVersion": "17.0.4",
+        "urpColorGradingMode": "LowDynamicRange"
     },
     "lightingSettings": {
         "ambientMode": "Trilight",
@@ -265,8 +267,8 @@
         }
     ],
     "referenceImagePath": "CloseupTransparencyUi.png",
-    "referenceImageSha256": "91287d53d30a6d6c69d5f9e53656696c8f155720480b7b9ea948c1415b4e2fb9",
+    "referenceImageSha256": "17f187018c055cddf15d15566696d72394ce107f1fcc06c7ee31e62ddd90f19b",
     "bundlePath": "visual_reference_scene.bundle",
-    "bundleSha256": "5b47c0fd4aae91821fda129237a2529dd6a76851e40ba0f529b42ad1df3f4887",
-    "capturedUtc": "2026-12-25T01:49:21.7451120Z"
+    "bundleSha256": "2f8d22cebd5b9c70ff796456ea8c0e5ef1ff2ee3460b713a838945d340691620",
+    "capturedUtc": "2026-12-28T13:58:32.7035444Z"
 }

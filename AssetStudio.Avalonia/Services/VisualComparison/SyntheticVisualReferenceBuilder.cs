@@ -48,6 +48,8 @@ public sealed record SyntheticVisualReferenceScene
     internal IReadOnlyList<SyntheticMaterialAsset> Materials { get; init; } = Array.Empty<SyntheticMaterialAsset>();
     internal IReadOnlyList<SyntheticSceneDraw> Draws { get; init; } = Array.Empty<SyntheticSceneDraw>();
     internal ShaderPreviewTexture? EnvironmentCubemap { get; init; }
+    internal IReadOnlyDictionary<Scene3DAssetRef, ShaderPreviewTexture>? HdrpSkyCubemaps { get; init; }
+    internal IReadOnlyDictionary<Scene3DAssetRef, ShaderPreviewTexture>? PostFxTextures { get; init; }
     internal TextureFormat EnvironmentCubemapFormat { get; init; } = TextureFormat.RGBA32;
     internal bool EnvironmentCubemapIsHdr { get; init; }
     internal IReadOnlyList<Scene3DReflectionProbeGpuEntry> ReflectionProbes { get; init; } = Array.Empty<Scene3DReflectionProbeGpuEntry>();

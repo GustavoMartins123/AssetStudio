@@ -8,7 +8,10 @@ using System.Text.Json;
 using System.Threading;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Preview.Pipeline;
+using AssetStudio.Avalonia.Services.Scene3D;
+using AssetStudio.Avalonia.Services.Shaders.Binding;
 using AssetStudio.Avalonia.Services.VisualComparison;
+using AssetStudio.Models;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -38,6 +41,8 @@ public sealed class VisualComparisonInfrastructureTests(ITestOutputHelper output
         "AnimationTimeSeconds",
         "ParticleSimulationTimeSeconds",
         "ColorSpace",
+        "PostProcessing.Enabled",
+        "PostProcessing.TonemappingMode",
         "Shadows.Enabled",
         "Skybox.Enabled",
         "FogEnabled"
@@ -47,8 +52,6 @@ public sealed class VisualComparisonInfrastructureTests(ITestOutputHelper output
     {
         "RenderPipeline",
         "Shadows.Cascades",
-        "PostProcessing.Enabled",
-        "PostProcessing.TonemappingMode",
         "RenderTarget.ColorFormat",
         "RenderTarget.DepthFormat"
     };
@@ -628,6 +631,153 @@ public sealed class VisualComparisonInfrastructureTests(ITestOutputHelper output
             VisualPngCodec.SaveRgba8(Path.Combine(syntheticOutDir, "animated-t05.png"), animCaptureT05.Image);
             VisualPngCodec.SaveRgba8(Path.Combine(syntheticOutDir, "overlapping-transparencies.png"), overlapCapture.Image);
         }
+    }
+
+    [Fact]
+    public void FogAndBloom_IsolationControlsTheRenderedFrameAndLinearHdr()
+    {
+        const int width = 192, height = 108;
+        var scene = HdrpVisualReferenceBuilder.BuildReferenceScene(HdrpReferenceSceneKind.NightLighting, width, height);
+        var service = new Scene3DVisualCaptureService();
+        foreach (var backend in new[] { ShaderPreviewBackendKind.Direct3D11, ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.OpenGL })
+        {
+            VisualCaptureResult Capture(PostFxIsolationMask mask, bool fog) =>
+                service.CaptureSyntheticScene(scene, new VisualCaptureRequest(backend, Width: width, Height: height,
+                    EnableFog: fog, CaptureHdrPixels: true) { PostFxIsolationMask = mask, CapturePreTonemapHdr = true });
+
+            var clear = Capture(PostFxIsolationMask.None, false);
+            var excluded = Capture(PostFxIsolationMask.None, true);
+            Assert.True(clear.RenderedDrawCount > 0);
+            Assert.False(excluded.Conditions.FogEnabled);
+            Assert.False(excluded.Conditions.PostProcessingEnabled);
+            Assert.True(clear.Image.Rgba8.AsSpan().SequenceEqual(excluded.Image.Rgba8), $"{backend} leaked fog with all effects disabled.");
+            var bloom = Capture(PostFxIsolationMask.Solo(PostFxEffectFlags.Bloom), false);
+            var bloomWithFog = Capture(PostFxIsolationMask.Solo(PostFxEffectFlags.Bloom), true);
+            Assert.True(bloom.Image.Rgba8.AsSpan().SequenceEqual(bloomWithFog.Image.Rgba8), $"{backend} leaked fog into isolated Bloom.");
+            var hdr = Assert.IsType<Half[]>(bloom.PreTonemapHdr?.Rgba16);
+            var clearHdr = Assert.IsType<Half[]>(clear.PreTonemapHdr?.Rgba16);
+            Assert.True(hdr.All(Half.IsFinite));
+            Assert.Contains(hdr, value => (float)value > 1f);
+            Assert.False(hdr.AsSpan().SequenceEqual(clearHdr), $"{backend} captured linear HDR before Bloom.");
+            Assert.True(hdr.AsSpan().SequenceEqual(bloomWithFog.PreTonemapHdr!.Rgba16));
+            var fog = Capture(PostFxIsolationMask.Solo(PostFxEffectFlags.Fog), true);
+            Assert.True(fog.Conditions.FogEnabled);
+            Assert.False(excluded.Image.Rgba8.AsSpan().SequenceEqual(fog.Image.Rgba8), $"{backend} did not render isolated fog.");
+            var composed = Capture(PostFxIsolationMask.All, true);
+            Assert.False(fog.Image.Rgba8.AsSpan().SequenceEqual(composed.Image.Rgba8));
+            Assert.False(bloom.Image.Rgba8.AsSpan().SequenceEqual(composed.Image.Rgba8));
+        }
+    }
+
+    [Fact]
+    public void BuiltInScene_NoAuthoredTonemapping_CapturingHdrLeavesDisplayUnchanged()
+    {
+        var root = LocateVisualReferenceRoot();
+        var manifest = VisualReferenceManifest.ReadJson(Path.Combine(root, "manifest.json"));
+        var views = manifest.Entries.Where(e => e.ReferenceId.EndsWith("-BuiltIn-Linear-OverviewMain", StringComparison.Ordinal)).ToArray();
+        Assert.NotEmpty(views);
+        var service = new Scene3DVisualCaptureService();
+        var backend = ResolvePreferredBackend();
+        foreach (var entry in views)
+        {
+            var metadata = LoadReferenceMetadata(ResolveContainedPath(root, entry.MetadataPath));
+            Assert.False(metadata.VolumeSettings.HasVolume);
+            using var manager = new AssetsManager { LazyLoading = false };
+            manager.LoadFiles([ResolveContainedPath(root, entry.BundlePath!)]);
+            var snapshot = Scene3DSceneBuilder.BuildFromSerializedFiles(manager.assetsFileList, metadata.SceneName);
+            var request = new VisualCaptureRequest(backend.Backend, ForceSoftware: backend.ForceSoftware,
+                Width: metadata.Resolution.Width, Height: metadata.Resolution.Height,
+                Camera: metadata.CameraSettings, ColorSpaceOverride: metadata.ColorSpace);
+            var plain = service.CaptureLoadedSnapshot(manager, snapshot, request);
+            var withHdr = service.CaptureLoadedSnapshot(manager, snapshot,
+                request with { CapturePreTonemapHdr = true, CaptureHdrPixels = true });
+            var disabled = service.CaptureLoadedSnapshot(manager, snapshot, request with { SkipPostProcessing = true });
+            Assert.True(plain.RenderedDrawCount > 0);
+            Assert.False(plain.Conditions.PostProcessingEnabled);
+            Assert.Equal("None", plain.Conditions.TonemappingMode);
+            Assert.NotNull(withHdr.PreTonemapHdr?.Rgba16);
+            Assert.True(plain.Image.Rgba8.AsSpan().SequenceEqual(withHdr.Image.Rgba8), entry.ReferenceId);
+            Assert.True(plain.Image.Rgba8.AsSpan().SequenceEqual(disabled.Image.Rgba8), entry.ReferenceId);
+        }
+    }
+
+    [Fact]
+    public void UnitySceneBundle_CameraAndGlobalVolume_DriveIsolatedBloomAndAces()
+    {
+        var root = LocateVisualReferenceRoot();
+        var entry = VisualReferenceManifest.ReadJson(Path.Combine(root, "manifest.json")).Entries
+            .Single(e => e.ReferenceId.EndsWith("-Urp-Linear-CloseupColorMaterials", StringComparison.Ordinal));
+        var metadata = LoadReferenceMetadata(ResolveContainedPath(root, entry.MetadataPath));
+        var camera = metadata.CameraSettings;
+        var context = camera.GetUrpVolumeContext();
+        Assert.True(context.HasValue);
+        Assert.Equal(metadata.RenderPipelineVersion, context.Value.Version.ToString());
+        using var manager = new AssetsManager { LazyLoading = false };
+        manager.LoadFiles([ResolveContainedPath(root, entry.BundlePath!)]);
+        var snapshot = Scene3DSceneBuilder.BuildFromSerializedFiles(manager.assetsFileList, metadata.SceneName, context);
+        var env = Assert.IsType<Scene3DEnvironmentInfo>(snapshot.Environment);
+        Assert.Null(env.OriginalShaderError);
+        var probe = Assert.Single(snapshot.ReflectionProbes);
+        Assert.True(probe.IsHdr);
+        Assert.Equal(probe.CustomBakedTexture, probe.EffectiveTexture);
+        using (var session = new Scene3DShaderAssetSession(manager, _ => null))
+        {
+            var cube = session.TryPrepareTexture(probe.EffectiveTexture, true, ShaderPreviewSceneCache.Shared,
+                CancellationToken.None, out var format, out int usage);
+            Assert.NotNull(cube);
+            Assert.Equal(TextureFormat.RGBA32, format);
+            Assert.Equal(0, usage);
+            Assert.Equal(usage, cube.UnityTextureUsage);
+            var identity = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
+            Assert.Equal(identity, DrawConstantResolver.ComputeTextureHdrDecodeParams(cube, isLinear: true));
+            Assert.Equal(identity, DrawConstantResolver.ComputeTextureHdrDecodeParams(cube, isLinear: false));
+            var rgbm = cube with { UnityTextureUsage = 5 };
+            Assert.Equal(new System.Numerics.Vector4(34.493242f, 2.2f, 0f, 1f),
+                DrawConstantResolver.ComputeTextureHdrDecodeParams(rgbm, isLinear: true));
+            Assert.Equal(identity, DrawConstantResolver.ComputeTextureHdrDecodeParams(
+                rgbm with { Format = PreviewTextureFormat.Rgba16Float }, isLinear: true));
+            var entryLdr = SceneReflectionProbes.ConvertReflectionProbeToGpuEntry(probe, cube, format, out _);
+            Assert.False(entryLdr.IsHdr);
+            Assert.Same(probe, entryLdr.SourceProbeInfo);
+            Assert.True(SceneReflectionProbes.IsHdrCubemap(format, cube with { UnityTextureUsage = 5 }));
+            Assert.True(SceneReflectionProbes.IsHdrCubemap(TextureFormat.RGBAHalf, cube));
+        }
+        var sourceCamera = Assert.Single(env.Cameras, candidate => candidate.Name == camera.Name);
+        Assert.True(sourceCamera.RenderPostProcessing);
+        Assert.NotNull(sourceCamera.Grading);
+        var stack = Assert.IsType<Scene3DCameraVolumeStack>(env.CameraVolumes);
+        var volume = Assert.Single(stack.Volumes);
+        Assert.True(volume.IsGlobal);
+        Assert.Equal(Scene3DTonemapping.Aces, volume.Tonemapping);
+        Assert.Equal(metadata.VolumeSettings.BloomIntensity, volume.Bloom?.Intensity);
+        Assert.Equal(metadata.VolumeSettings.BloomThreshold, volume.Bloom?.Threshold);
+        Assert.Equal(metadata.VolumeSettings.BloomScatter, volume.Bloom?.Scatter);
+        Assert.Equal(context.Value.HdrGrading, stack.HdrGrading);
+        Assert.Equal(context.Value.Version.Major, stack.PipelineMajorVersion);
+        var service = new Scene3DVisualCaptureService();
+        var preferred = ResolvePreferredBackend();
+        Assert.Throws<InvalidDataException>(() => (camera with { UrpColorGradingMode = null }).GetUrpVolumeContext());
+        Assert.Throws<InvalidDataException>(() => service.CaptureLoadedSnapshot(manager, snapshot,
+            new VisualCaptureRequest(preferred.Backend, Camera: camera with { Name = string.Empty })));
+        VisualCaptureResult Capture(PostFxIsolationMask mask) => service.CaptureLoadedSnapshot(manager, snapshot,
+            new VisualCaptureRequest(preferred.Backend, ForceSoftware: preferred.ForceSoftware, Width: 320, Height: 180,
+                Camera: camera, ColorSpaceOverride: metadata.ColorSpace, CaptureHdrPixels: true)
+            { PostFxIsolationMask = mask, CapturePreTonemapHdr = true });
+        var clear = Capture(PostFxIsolationMask.None);
+        var bloom = Capture(PostFxIsolationMask.Solo(PostFxEffectFlags.Bloom));
+        var aces = Capture(PostFxIsolationMask.Solo(PostFxEffectFlags.Tonemapping));
+        Assert.True(clear.RenderedDrawCount > 0);
+        Assert.False(clear.Conditions.PostProcessingEnabled);
+        Assert.True(bloom.Conditions.PostProcessingEnabled);
+        Assert.Equal("None", bloom.Conditions.TonemappingMode);
+        Assert.Equal("ACES", aces.Conditions.TonemappingMode, ignoreCase: true);
+        var hdr = Assert.IsType<Half[]>(clear.PreTonemapHdr?.Rgba16);
+        Assert.False(hdr.AsSpan().SequenceEqual(bloom.PreTonemapHdr!.Rgba16));
+        Assert.True(hdr.AsSpan().SequenceEqual(aces.PreTonemapHdr!.Rgba16));
+        Assert.False(clear.Image.Rgba8.AsSpan().SequenceEqual(aces.Image.Rgba8));
+        var combined = Capture(PostFxIsolationMask.All);
+        Assert.False(combined.Image.Rgba8.AsSpan().SequenceEqual(aces.Image.Rgba8));
+        Assert.False(combined.Image.Rgba8.AsSpan().SequenceEqual(bloom.Image.Rgba8));
     }
 
     [Fact]
