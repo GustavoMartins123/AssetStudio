@@ -4012,10 +4012,22 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             bool writeDepth = ReadOptionalFlag(settings, "enableWrite", true);
             bool overrideStencil = false;
             int stencilRef = 0;
+            int stencilCompareFunction = 8;
+            int stencilPassOp = 0;
+            int stencilFailOp = 0;
+            int stencilZFailOp = 0;
+            byte stencilReadMask = 255;
+            byte stencilWriteMask = 255;
             if (settings.Contains("stencilSettings") && settings["stencilSettings"] is IDictionary st)
             {
                 overrideStencil = ReadOptionalFlag(st, "overrideStencilState", false);
-                stencilRef = st.Contains("stencilReference") && st["stencilReference"] is int sr ? sr : 0;
+                stencilRef = ReadOptionalStencilInt(st, "stencilReference", 0, 0, 255);
+                stencilCompareFunction = ReadOptionalStencilInt(st, "stencilCompareFunction", 8, 0, 8);
+                stencilPassOp = ReadOptionalStencilInt(st, "passOperation", 0, 0, 7);
+                stencilFailOp = ReadOptionalStencilInt(st, "failOperation", 0, 0, 7);
+                stencilZFailOp = ReadOptionalStencilInt(st, "zFailOperation", 0, 0, 7);
+                stencilReadMask = (byte)ReadOptionalStencilInt(st, "readMask", 255, 0, 255);
+                stencilWriteMask = (byte)ReadOptionalStencilInt(st, "writeMask", 255, 0, 255);
             }
             var overrideMatRef = Scene3DAssetRef.Empty;
             int overridePassIndex = settings.Contains("overrideMaterialPassIndex") && settings["overrideMaterialPassIndex"] is int mpi ? mpi : 0;
@@ -4056,7 +4068,13 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 OverrideStencil: overrideStencil,
                 StencilRef: stencilRef,
                 OverrideMaterial: overrideMatRef,
-                FullScreenPassIndex: overridePassIndex);
+                FullScreenPassIndex: overridePassIndex,
+                StencilCompareFunction: stencilCompareFunction,
+                StencilPassOp: stencilPassOp,
+                StencilFailOp: stencilFailOp,
+                StencilZFailOp: stencilZFailOp,
+                StencilReadMask: stencilReadMask,
+                StencilWriteMask: stencilWriteMask);
         }
 
         // Stripped binary fallback for RenderObjects.
@@ -4064,7 +4082,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         var decoded = ReadBinaryBody(feature, (reader, end) =>
         {
             if (end - reader.Position < 20)
-                return ((bool Ok, bool Active, int Event, int QueueType, uint LayerMask, PPtr<Material> OverrideMat, int PassIndex, bool OverrideDepth, int DepthFunc, bool WriteDepth, bool OverrideStencil, int StencilRef, int OverrideMode)?)null;
+                return ((bool Ok, bool Active, int Event, int QueueType, uint LayerMask, PPtr<Material> OverrideMat, int PassIndex, bool OverrideDepth, int DepthFunc, bool WriteDepth, bool OverrideStencil, int StencilRef, int StencilCompare, int StencilPass, int StencilFail, int StencilZFail, byte StencilReadMask, byte StencilWriteMask, int OverrideMode)?)null;
             bool active = ReadAlignedBool(reader, end);
             if (!TrySkipAlignedUtf8String(reader, end)) // passTag
                 return null;
@@ -4098,6 +4116,12 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             bool writeDepth = true;
             bool overrideStencil = false;
             int stencilRef = 0;
+            int stencilCompare = 8;
+            int stencilPass = 0;
+            int stencilFail = 0;
+            int stencilZFail = 0;
+            byte stencilReadMask = 255;
+            byte stencilWriteMask = 255;
             // URP 14-17 includes overrideShader(12), overrideShaderPassIndex(4), overrideMode(4) before depth/stencil flags.
             if (end - reader.Position >= 32)
             {
@@ -4139,9 +4163,31 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 {
                     overrideStencil = rawOs != 0;
                     stencilRef = rawSr;
+                    if (end - reader.Position >= 16)
+                    {
+                        long saveStencilOps = reader.Position;
+                        int rawComp = reader.ReadInt32();
+                        int rawPass = reader.ReadInt32();
+                        int rawFail = reader.ReadInt32();
+                        int rawZFail = reader.ReadInt32();
+                        if ((rawComp is >= 0 and <= 8)
+                            && (rawPass is >= 0 and <= 7)
+                            && (rawFail is >= 0 and <= 7)
+                            && (rawZFail is >= 0 and <= 7))
+                        {
+                            stencilCompare = rawComp;
+                            stencilPass = rawPass;
+                            stencilFail = rawFail;
+                            stencilZFail = rawZFail;
+                        }
+                        else
+                        {
+                            reader.Position = saveStencilOps;
+                        }
+                    }
                 }
             }
-            return (true, active, passEvent, queueType, layerMask, matPtr, passIdx, overrideDepth, depthFunc, writeDepth, overrideStencil, stencilRef, overrideMode);
+            return (true, active, passEvent, queueType, layerMask, matPtr, passIdx, overrideDepth, depthFunc, writeDepth, overrideStencil, stencilRef, stencilCompare, stencilPass, stencilFail, stencilZFail, stencilReadMask, stencilWriteMask, overrideMode);
         });
 
         if (decoded is { Ok: true } d)
@@ -4174,10 +4220,36 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 OverrideStencil: d.OverrideStencil,
                 StencilRef: d.StencilRef,
                 OverrideMaterial: matRef,
-                FullScreenPassIndex: d.PassIndex);
+                FullScreenPassIndex: d.PassIndex,
+                StencilCompareFunction: d.StencilCompare,
+                StencilPassOp: d.StencilPass,
+                StencilFailOp: d.StencilFail,
+                StencilZFailOp: d.StencilZFail,
+                StencilReadMask: d.StencilReadMask,
+                StencilWriteMask: d.StencilWriteMask);
         }
 
         return ReadUrpCustomRendererFeature(feature, script, orderIndex, featureName, fullClassName, assemblyName, Scene3DUrpFeatureKind.RenderObjects);
+
+        static int ReadOptionalStencilInt(IDictionary dict, string key, int fallback, int min, int max)
+        {
+            if (!dict.Contains(key) || dict[key] == null)
+            {
+                return fallback;
+            }
+            int parsed = dict[key] switch
+            {
+                int i => i,
+                uint u => unchecked((int)u),
+                byte b => b,
+                sbyte sb => sb,
+                short s => s,
+                ushort us => us,
+                long l => (int)Math.Clamp(l, min, max),
+                _ => fallback
+            };
+            return parsed >= min && parsed <= max ? parsed : fallback;
+        }
     }
 
     private Scene3DRendererFeatureDescriptor ReadUrpFullScreenPassFeature(

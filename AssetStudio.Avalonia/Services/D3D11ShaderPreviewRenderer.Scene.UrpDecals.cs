@@ -1316,7 +1316,39 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _ => ShaderPreviewDepth.LEqual
         };
 
-        private static ShaderPreviewState ApplyRenderObjectsStateOverrides(ShaderPreviewState baseState, Scene3DRendererFeatureDescriptor feature)
+        private static ShaderPreviewStencilOp MapUnityStencilOp(int stencilOp) => stencilOp switch
+        {
+            0 => ShaderPreviewStencilOp.Keep,
+            1 => ShaderPreviewStencilOp.Zero,
+            2 => ShaderPreviewStencilOp.Replace,
+            3 => ShaderPreviewStencilOp.IncrSat,
+            4 => ShaderPreviewStencilOp.DecrSat,
+            5 => ShaderPreviewStencilOp.Invert,
+            6 => ShaderPreviewStencilOp.IncrWrap,
+            7 => ShaderPreviewStencilOp.DecrWrap,
+            _ => ShaderPreviewStencilOp.Keep
+        };
+
+        private static ShaderPreviewState ApplyRenderObjectsStateOverrides(ShaderPreviewState baseState, Scene3DRendererFeatureDescriptor feature) =>
+            ApplyRenderObjectsStateOverrides(
+                baseState,
+                feature,
+                feature.StencilCompareFunction,
+                feature.StencilPassOp,
+                feature.StencilFailOp,
+                feature.StencilZFailOp,
+                feature.StencilReadMask,
+                feature.StencilWriteMask);
+
+        private static ShaderPreviewState ApplyRenderObjectsStateOverrides(
+            ShaderPreviewState baseState,
+            Scene3DRendererFeatureDescriptor feature,
+            int stencilCompareFunction,
+            int stencilPassOp,
+            int stencilFailOp,
+            int stencilZFailOp,
+            byte stencilReadMask,
+            byte stencilWriteMask)
         {
             var state = baseState;
             if (feature.OverrideDepthState)
@@ -1330,14 +1362,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (feature.OverrideStencil)
             {
                 byte stencilRef = (byte)Math.Clamp(feature.StencilRef, 0, 255);
+                var compare = MapUnityCompareFunction(stencilCompareFunction);
+                if (compare == ShaderPreviewDepth.Off)
+                {
+                    compare = ShaderPreviewDepth.Always;
+                }
                 var face = new ShaderPreviewStencilFace(
-                    ShaderPreviewDepth.Always,
-                    ShaderPreviewStencilOp.Replace,
-                    ShaderPreviewStencilOp.Keep,
-                    ShaderPreviewStencilOp.Keep);
+                    compare,
+                    MapUnityStencilOp(stencilPassOp),
+                    MapUnityStencilOp(stencilFailOp),
+                    MapUnityStencilOp(stencilZFailOp));
                 state = state with
                 {
-                    Stencil = new ShaderPreviewStencil(stencilRef, 255, 255, face, face)
+                    Stencil = new ShaderPreviewStencil(stencilRef, stencilReadMask, stencilWriteMask, face, face)
                 };
             }
             return state;
@@ -1488,7 +1525,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
                     bool isMirrored = IsMirroredTransform(item.WorldUnity);
                     var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, compiledPass.Gpu.CanUseSplitDepth20);
-                    var state = ApplyRenderObjectsStateOverrides(compiledPass.Operation.Pass.State, feature);
+                    var state = ApplyRenderObjectsStateOverrides(
+                        compiledPass.Operation.Pass.State,
+                        feature,
+                        feature.StencilCompareFunction,
+                        feature.StencilPassOp,
+                        feature.StencilFailOp,
+                        feature.StencilZFailOp,
+                        feature.StencilReadMask,
+                        feature.StencilWriteMask);
                     var pipeline = GetOrCreateGraphicsPipeline(
                         compiledPass.Operation.Pass.Vertex,
                         compiledPass.Operation.Pass.Fragment,

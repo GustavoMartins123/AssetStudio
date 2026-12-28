@@ -330,7 +330,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     {
         var invertedTest = InvertDepthTestForReversedZ(state.ZTest);
         float invertedFactor = state.OffsetFactor == 0f ? 0f : -state.OffsetFactor;
-        int invertedUnits = -state.OffsetUnits;
+        int invertedUnits = state.OffsetUnits == int.MinValue ? int.MaxValue : -state.OffsetUnits;
         if (invertedTest == state.ZTest && invertedFactor == state.OffsetFactor && invertedUnits == state.OffsetUnits)
         {
             return state;

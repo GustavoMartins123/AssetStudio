@@ -1290,14 +1290,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             hdrpDepthPass,
                             hdrpDecalBufferDepthPass,
                             hdrpDecalEmissivePass,
+                            hdrpTransparentBackfacePass,
+                            hdrpTransparentDepthPrepassPass,
+                            hdrpTransparentDepthPostpassPass,
+                            hdrpMotionVectorsPass,
                             urpDepthNormalsPass,
                             urpDecalEmissivePass,
-                            hdrpDistortionPass)
-                            || hdrpTransparentBackfacePass?.Operation.Pass.State.Stencil != null
-                            || hdrpTransparentDepthPrepassPass?.Operation.Pass.State.Stencil != null
-                            || hdrpTransparentDepthPostpassPass?.Operation.Pass.State.Stencil != null
-                            || hdrpMotionVectorsPass?.Operation.Pass.State.Stencil != null
-                            || (postDeferredAddPasses != null && postDeferredAddPasses.Any(static p => p.Operation.Pass.State.Stencil != null)),
+                            postDeferredAddPasses,
+                            hdrpDistortionPass),
                         CanUseSinglePassHdrpGBuffer = ComputeCanUseSinglePassHdrpGBuffer(
                             isDeferredGBuffer,
                             requiresHdrpDepthPrepass,
@@ -1553,8 +1553,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CompiledPass? hdrpDepthPass,
             CompiledPass? hdrpDecalBufferDepthPass,
             CompiledPass? hdrpDecalEmissivePass,
+            CompiledPass? hdrpTransparentBackfacePass,
+            CompiledPass? hdrpTransparentDepthPrepassPass,
+            CompiledPass? hdrpTransparentDepthPostpassPass,
+            CompiledPass? hdrpMotionVectorsPass,
             CompiledPass? urpDepthNormalsPass,
             CompiledPass? urpDecalEmissivePass,
+            List<CompiledPass>? postDeferredAddPasses,
             CompiledPass? hdrpDistortionPass) =>
             passes.Any(static p => p.Operation.Pass.State.Stencil != null)
             || forwardAddPass?.Operation.Pass.State.Stencil != null
@@ -1566,8 +1571,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             || hdrpDepthPass?.Operation.Pass.State.Stencil != null
             || hdrpDecalBufferDepthPass?.Operation.Pass.State.Stencil != null
             || hdrpDecalEmissivePass?.Operation.Pass.State.Stencil != null
+            || hdrpTransparentBackfacePass?.Operation.Pass.State.Stencil != null
+            || hdrpTransparentDepthPrepassPass?.Operation.Pass.State.Stencil != null
+            || hdrpTransparentDepthPostpassPass?.Operation.Pass.State.Stencil != null
+            || hdrpMotionVectorsPass?.Operation.Pass.State.Stencil != null
             || urpDepthNormalsPass?.Operation.Pass.State.Stencil != null
             || urpDecalEmissivePass?.Operation.Pass.State.Stencil != null
+            || (postDeferredAddPasses != null && postDeferredAddPasses.Any(static p => p.Operation.Pass.State.Stencil != null))
             || hdrpDistortionPass?.Operation.Pass.State.Stencil != null;
 
         private static bool ComputeCanUseSinglePassHdrpGBuffer(

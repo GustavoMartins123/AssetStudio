@@ -38,6 +38,10 @@ namespace AssetStudio
             var readMask = (byte)Integer(state.stencilReadMask, "Stencil ReadMask", 0, 255);
             var writeMask = (byte)Integer(state.stencilWriteMask, "Stencil WriteMask", 0, 255);
             var stencil = front == DefaultStencil && back == DefaultStencil ? null : new ShaderPreviewStencil(reference, readMask, writeMask, front, back);
+            bool hasExplicitSeparateAlpha = primary.Blend && (
+                primary.SourceAlpha != primary.Source
+                || primary.DestinationAlpha != primary.Destination
+                || primary.AlphaOperation != primary.Operation);
 
             return new ShaderPreviewState
             {
@@ -48,7 +52,9 @@ namespace AssetStudio
                 ZClip = state.zClip == null || Boolean(state.zClip, "ZClip"),
                 Blend = primary.Blend, Source = primary.Source, Destination = primary.Destination,
                 SourceAlpha = primary.SourceAlpha, DestinationAlpha = primary.DestinationAlpha,
-                Operation = primary.Operation, AlphaOperation = primary.AlphaOperation, ColorMask = primary.ColorMask,
+                Operation = primary.Operation, AlphaOperation = primary.AlphaOperation,
+                HasExplicitSeparateAlphaBlend = hasExplicitSeparateAlpha,
+                ColorMask = primary.ColorMask,
                 ColorTargetBlends = targets,
                 OffsetFactor = Value(state.offsetFactor, "Offset factor"),
                 OffsetUnits = Integer(state.offsetUnits, "Offset units", int.MinValue, int.MaxValue),

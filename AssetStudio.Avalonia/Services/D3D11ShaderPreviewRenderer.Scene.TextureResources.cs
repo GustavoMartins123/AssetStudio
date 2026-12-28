@@ -630,6 +630,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             AddTextureId(ids, _shadowFallbackWhiteTex.Image);
             AddTextureId(ids, _walkAvatarWhiteTex);
             AddTextureId(ids, _walkAvatarNormalTex);
+            CollectParticleProtectedTextureIds(ids);
+            CollectUiProtectedTextureIds(ids);
             AddTextureId(ids, _target);
             AddTextureId(ids, _depthTexture);
             AddTextureId(ids, _transparentDepthTexture);

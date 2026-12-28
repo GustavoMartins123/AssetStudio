@@ -116,7 +116,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             domain = desc.Domain != null ? GetOrCreateShader(desc.Domain.Bytecode, ShaderPreviewProgramKind.Domain) : 0;
             blend = desc.DepthOnly
                 ? 0
-                : CreateBlend(desc.State, desc.ColorTargetBlends, desc.Multisampled);
+                : CreateBlend(desc.State, desc.ColorTargetBlends ?? desc.State.ColorTargetBlends, desc.Multisampled);
             depth = CreateDepth(desc.State);
             rasterizer = GetOrCreateRasterizerState(new RasterizerDesc
             {

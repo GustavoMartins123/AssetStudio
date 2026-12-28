@@ -28,11 +28,17 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         string[] dxbcFiles = Directory.GetFiles(pipelinesDir, "*.dxbc")
             .OrderBy(static p => Path.GetFileName(p), StringComparer.Ordinal)
             .ToArray();
-        Assert.Equal(49, dxbcFiles.Length);
-        Assert.Contains("SceneReflectionSurface.dxbc", typeof(SceneRendererBuiltinShaders).Assembly.GetManifestResourceNames());
-        Assert.Contains("SceneVolumetricFogDensity.dxbc", typeof(SceneRendererBuiltinShaders).Assembly.GetManifestResourceNames());
+        Assert.Equal(53, dxbcFiles.Length);
+        string[] manifestResources = typeof(SceneRendererBuiltinShaders).Assembly.GetManifestResourceNames();
+        Assert.Contains("SceneReflectionSurface.dxbc", manifestResources);
+        Assert.Contains("SceneVolumetricFogDensity.dxbc", manifestResources);
         Assert.Contains(Path.Combine(pipelinesDir, "HighlightPlusComposite.dxbc"), dxbcFiles);
-        Assert.Contains("HighlightPlusComposite.dxbc", typeof(SceneRendererBuiltinShaders).Assembly.GetManifestResourceNames());
+        Assert.Contains("HighlightPlusComposite.dxbc", manifestResources);
+        foreach (string requiredDxbc in new[] { "SceneParticleVs.dxbc", "SceneParticlePs.dxbc", "SceneUiVs.dxbc", "SceneUiPs.dxbc" })
+        {
+            Assert.Contains(Path.Combine(pipelinesDir, requiredDxbc), dxbcFiles);
+            Assert.Contains(requiredDxbc, manifestResources);
+        }
 
         var reflector = CreatePermissiveReflector();
         var defaultProfile = VulkanShaderTargetProfile.DefaultVulkan11;

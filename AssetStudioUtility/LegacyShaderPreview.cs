@@ -119,6 +119,7 @@ namespace AssetStudio
         public ShaderPreviewBlend DestinationAlpha { get; init; } = ShaderPreviewBlend.Zero;
         public ShaderPreviewBlendOp Operation { get; init; }
         public ShaderPreviewBlendOp AlphaOperation { get; init; }
+        public bool HasExplicitSeparateAlphaBlend { get; init; }
         public byte ColorMask { get; init; } = 15;
         public IReadOnlyList<PreviewRenderTargetBlendDesc>? ColorTargetBlends { get; init; }
         public float OffsetFactor { get; init; }
@@ -149,6 +150,7 @@ namespace AssetStudio
                 && DestinationAlpha == other.DestinationAlpha
                 && Operation == other.Operation
                 && AlphaOperation == other.AlphaOperation
+                && HasExplicitSeparateAlphaBlend == other.HasExplicitSeparateAlphaBlend
                 && ColorMask == other.ColorMask
                 && OffsetFactor.Equals(other.OffsetFactor)
                 && OffsetUnits == other.OffsetUnits
@@ -172,6 +174,7 @@ namespace AssetStudio
             hash.Add(DestinationAlpha);
             hash.Add(Operation);
             hash.Add(AlphaOperation);
+            hash.Add(HasExplicitSeparateAlphaBlend);
             hash.Add(ColorMask);
             hash.Add(OffsetFactor);
             hash.Add(OffsetUnits);

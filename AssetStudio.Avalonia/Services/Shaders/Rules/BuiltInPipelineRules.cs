@@ -11,13 +11,18 @@ namespace AssetStudio.Avalonia.Services.Shaders.Rules;
 /// </summary>
 internal static class BuiltInPipelineRules
 {
-    internal static readonly string[] DefaultPreviewKeywords =
+    internal static readonly string[] BasePreviewKeywords =
     [
         "DIRECTIONAL",
         "SHADOWS_OFF",
         "LIGHTMAP_OFF",
         "DIRLIGHTMAP_OFF",
-        "DYNAMICLIGHTMAP_OFF",
+        "DYNAMICLIGHTMAP_OFF"
+    ];
+
+    internal static readonly string[] DefaultPreviewKeywords =
+    [
+        .. BasePreviewKeywords,
         "SOFTPARTICLES_OFF"
     ];
 
@@ -136,6 +141,31 @@ internal static class BuiltInPipelineRules
         {
             keywords.Add("VERTEXLIGHT_ON");
             allowed.Add("VERTEXLIGHT_ON");
+        }
+    }
+
+    internal static void ApplySoftParticleKeywords(
+        IReadOnlySet<string> passDeclared,
+        bool softParticlesEnabled,
+        bool depthTextureAvailable,
+        HashSet<string> keywords,
+        HashSet<string> allowed)
+    {
+        if (softParticlesEnabled && depthTextureAvailable)
+        {
+            keywords.Remove("SOFTPARTICLES_OFF");
+            if (passDeclared.Contains("SOFTPARTICLES_ON"))
+            {
+                keywords.Add("SOFTPARTICLES_ON");
+                allowed.Add("SOFTPARTICLES_ON");
+            }
+            return;
+        }
+
+        keywords.Remove("SOFTPARTICLES_ON");
+        if (passDeclared.Count == 0 || passDeclared.Contains("SOFTPARTICLES_OFF"))
+        {
+            keywords.Add("SOFTPARTICLES_OFF");
         }
     }
 }

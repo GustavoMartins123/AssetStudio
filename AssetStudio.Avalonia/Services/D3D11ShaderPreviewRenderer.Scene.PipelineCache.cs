@@ -618,10 +618,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             long start = Stopwatch.GetTimestamp();
             var effectiveFragment = desc.Fragment;
             var formatsKey = ColorTargetFormatsKey.From(desc.ColorTargetFormats);
+            var effectiveBlends = desc.DepthOnly ? null : (desc.ColorTargetBlends ?? desc.State.ColorTargetBlends);
             var effectiveState = desc.DepthOnly
                 ? desc.State
-                : desc.ColorTargetBlends != null && !ReferenceEquals(desc.State.ColorTargetBlends, desc.ColorTargetBlends)
-                    ? desc.State with { ColorTargetBlends = desc.ColorTargetBlends }
+                : effectiveBlends != null && !ReferenceEquals(desc.State.ColorTargetBlends, effectiveBlends)
+                    ? desc.State with { ColorTargetBlends = effectiveBlends }
                     : desc.State;
             var key = new PipelineCacheKey(
                 effectiveState,

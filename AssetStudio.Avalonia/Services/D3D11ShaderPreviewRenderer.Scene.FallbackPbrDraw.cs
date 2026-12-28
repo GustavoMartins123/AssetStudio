@@ -31,9 +31,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
             var pass = SelectPbrPass(frameCtx, material, in drawCtx);
             bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
-            var pipeline = GetFallbackPbrPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr);
+            var pipeline = GetFallbackPbrPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr, material.Data.Stencil);
 
-            bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
+            byte stencilRef = material.Data.Stencil?.Reference ?? 0;
+            bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != stencilRef;
             if (pipelineChanged)
             {
                 var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
@@ -42,11 +43,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ViewportX = vpX,
                     ViewportY = vpY,
                     ViewportWidth = vpW,
-                    ViewportHeight = vpH
+                    ViewportHeight = vpH,
+                    StencilReference = stencilRef
                 });
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
-                bindState.LastStencilRef = 0;
+                bindState.LastStencilRef = stencilRef;
                 bindState.LastMaterialPass = null;
             }
 
@@ -158,9 +160,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
             var pass = SelectPbrPass(frameCtx, material, in firstDrawCtx);
             bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
-            var pipeline = GetFallbackPbrInstancedPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr);
+            var pipeline = GetFallbackPbrInstancedPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr, material.Data.Stencil);
 
-            bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
+            byte stencilRef = material.Data.Stencil?.Reference ?? 0;
+            bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != stencilRef;
             if (pipelineChanged)
             {
                 var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
@@ -169,11 +172,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ViewportX = vpX,
                     ViewportY = vpY,
                     ViewportWidth = vpW,
-                    ViewportHeight = vpH
+                    ViewportHeight = vpH,
+                    StencilReference = stencilRef
                 });
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
-                bindState.LastStencilRef = 0;
+                bindState.LastStencilRef = stencilRef;
                 bindState.LastMaterialPass = null;
             }
 
@@ -307,9 +311,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
             var pass = SelectPbrPass(frameCtx, material, in drawCtx);
             bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
-            var pipeline = GetFallbackPbrPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr);
+            var pipeline = GetFallbackPbrPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr, material.Data.Stencil);
 
-            bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
+            byte stencilRef = material.Data.Stencil?.Reference ?? 0;
+            bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != stencilRef;
             if (pipelineChanged)
             {
                 var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
@@ -318,11 +323,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ViewportX = vpX,
                     ViewportY = vpY,
                     ViewportWidth = vpW,
-                    ViewportHeight = vpH
+                    ViewportHeight = vpH,
+                    StencilReference = stencilRef
                 });
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
-                bindState.LastStencilRef = 0;
+                bindState.LastStencilRef = stencilRef;
                 bindState.LastMaterialPass = null;
             }
 
@@ -363,9 +369,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
             var pass = SelectPbrPass(frameCtx, material, in firstDrawCtx);
             bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
-            var pipeline = GetFallbackPbrInstancedIndirectPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr);
+            var pipeline = GetFallbackPbrInstancedIndirectPipeline(material.PipelineStateKey, frontCounterClockwise: !isMirrored, layout, pass, ssr, material.Data.Stencil);
 
-            bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
+            byte stencilRef = material.Data.Stencil?.Reference ?? 0;
+            bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != stencilRef;
             if (pipelineChanged)
             {
                 var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
@@ -374,11 +381,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ViewportX = vpX,
                     ViewportY = vpY,
                     ViewportWidth = vpW,
-                    ViewportHeight = vpH
+                    ViewportHeight = vpH,
+                    StencilReference = stencilRef
                 });
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
-                bindState.LastStencilRef = 0;
+                bindState.LastStencilRef = stencilRef;
                 bindState.LastMaterialPass = null;
             }
 

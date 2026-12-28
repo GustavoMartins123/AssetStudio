@@ -981,7 +981,13 @@ public sealed record Scene3DRendererFeatureDescriptor(
     int StencilRef = 0,
     int FullScreenRequirements = 0,
     Scene3DAssetRef OverrideMaterial = default,
-    int FullScreenPassIndex = 0);
+    int FullScreenPassIndex = 0,
+    int StencilCompareFunction = 8,
+    int StencilPassOp = 0,
+    int StencilFailOp = 0,
+    int StencilZFailOp = 0,
+    byte StencilReadMask = 255,
+    byte StencilWriteMask = 255);
 
 public readonly record struct Scene3DUrpRendererSettings(
     int RenderingMode = 0, // 0=Forward, 1=Deferred, 2=ForwardPlus, 3=DeferredPlus
@@ -3869,6 +3875,11 @@ public sealed class Scene3DRenderItem
     public byte ReflectionProbeUsage { get; init; } = 1;
     public byte LightProbeUsage { get; init; } = 1;
     public uint RenderingLayerMask { get; init; } = 1;
+    public uint SortingLayerID { get; init; }
+    public short SortingLayer { get; init; }
+    public short SortingOrder { get; init; }
+    public int RendererPriority { get; init; }
+    public float SortingFudge { get; init; }
     public bool IsVertexColorMaterial { get; init; }
     public bool IsShadowsOnly => CastShadows == Renderer.ShadowCastingModeShadowsOnly;
     public int LodGroupIndex { get; init; } = -1;
@@ -3894,6 +3905,8 @@ public sealed record Scene3DPickHit(
 
 public sealed record SceneLayerSummary(int Layer, string Name, int ItemCount);
 
+public sealed record Scene3DSortingLayerEntry(uint UniqueId, string Name, int Order, bool Locked = false);
+
 public sealed class Scene3DPreviewSnapshot
 {
     private int _shadingCountsComputed;
@@ -3908,12 +3921,17 @@ public sealed class Scene3DPreviewSnapshot
     public IReadOnlyDictionary<int, Texture2D>? DirectTexturesByIndex { get; set; }
     public IReadOnlyList<Scene3DRenderItem> Items { get; init; } = Array.Empty<Scene3DRenderItem>();
     public IReadOnlyList<SceneLayerSummary> Layers { get; init; } = Array.Empty<SceneLayerSummary>();
+    public IReadOnlyList<Scene3DSortingLayerEntry> SortingLayers { get; init; } = Array.Empty<Scene3DSortingLayerEntry>();
     public IReadOnlyList<Scene3DLightInfo> SceneLights { get; init; } = Array.Empty<Scene3DLightInfo>();
     public Scene3DEnvironmentInfo? Environment { get; init; }
     public IReadOnlyList<Scene3DLightmapEntry> Lightmaps { get; init; } = Array.Empty<Scene3DLightmapEntry>();
     public IReadOnlyList<Scene3DReflectionProbeInfo> ReflectionProbes { get; init; } = Array.Empty<Scene3DReflectionProbeInfo>();
     public IReadOnlyList<Scene3DLodGroupInfo>? LodGroups { get; init; }
     public IReadOnlyList<Scene3DTerrainColliderInfo> TerrainColliders { get; init; } = Array.Empty<Scene3DTerrainColliderInfo>();
+    public IReadOnlyList<Scene3DAssetRef> ParticleSystems { get; init; } = Array.Empty<Scene3DAssetRef>();
+    public IReadOnlyList<Scene3DAssetRef> TrailAndLineRenderers { get; init; } = Array.Empty<Scene3DAssetRef>();
+    public IReadOnlyList<Scene3DAssetRef> Canvases { get; init; } = Array.Empty<Scene3DAssetRef>();
+    public IReadOnlyList<Scene3DAssetRef> UiDocuments { get; init; } = Array.Empty<Scene3DAssetRef>();
     public System.Numerics.Vector3 BoundsMin { get; init; }
     public System.Numerics.Vector3 BoundsMax { get; init; }
     /// <summary>

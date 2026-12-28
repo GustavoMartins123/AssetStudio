@@ -500,15 +500,51 @@ internal struct Scene3DTrailRibbonVertex
 
 internal sealed class Scene3DSceneVfxIntegrator
 {
+    public const string ParticleVertexShaderResourceName = "SceneParticleVs.dxbc";
+    public const string ParticlePixelShaderResourceName = "SceneParticlePs.dxbc";
+
     private readonly List<Scene3DIntegratedVfxDraw> _orderedDraws = new(128);
     private readonly List<Scene3DTrailRibbonVertex> _ribbonVertices = new(256);
     private readonly List<int> _ribbonIndices = new(512);
     private readonly List<Scene3DVfxGraphProgramDescriptor> _vfxPrograms = new(8);
+    private readonly Scene3D.Scene3DGpuParticleBatchBuilder _gpuParticleBatchBuilder = new();
+    private Scene3D.Scene3DGpuParticleBatchSet? _activeGpuParticleBatches;
 
     public IReadOnlyList<Scene3DIntegratedVfxDraw> OrderedDraws => _orderedDraws;
     public IReadOnlyList<Scene3DTrailRibbonVertex> RibbonVertices => _ribbonVertices;
     public IReadOnlyList<int> RibbonIndices => _ribbonIndices;
     public IReadOnlyList<Scene3DVfxGraphProgramDescriptor> VfxGraphPrograms => _vfxPrograms;
+    public Scene3D.Scene3DGpuParticleBatchSet? ActiveGpuParticleBatches => _activeGpuParticleBatches;
+
+    public void SetGpuParticleBatches(Scene3D.Scene3DGpuParticleBatchSet? batches)
+    {
+        _activeGpuParticleBatches = batches;
+    }
+
+    public Scene3D.Scene3DGpuParticleBatchSet IntegrateGpuParticleBatches(
+        ParticleSystemSimulator simulator,
+        Vec3 cameraEye,
+        Vec3 cameraRight,
+        Vec3 cameraUp,
+        Vec3 cameraForward,
+        IReadOnlyList<Scene3D.Scene3DTrailOrLineData>? extraTrailsAndLines = null,
+        ParticleBlendMode blendOverride = ParticleBlendMode.Auto,
+        Vec3? cameraVelocity = null)
+    {
+        ArgumentNullException.ThrowIfNull(simulator);
+        _activeGpuParticleBatches ??= new Scene3D.Scene3DGpuParticleBatchSet();
+        _gpuParticleBatchBuilder.BuildBatches(
+            simulator,
+            cameraEye,
+            cameraRight,
+            cameraUp,
+            cameraForward,
+            _activeGpuParticleBatches,
+            blendOverride,
+            extraTrailsAndLines,
+            cameraVelocity);
+        return _activeGpuParticleBatches;
+    }
 
     public void RegisterVfxGraphProgram(Scene3DVfxGraphProgramDescriptor descriptor)
     {

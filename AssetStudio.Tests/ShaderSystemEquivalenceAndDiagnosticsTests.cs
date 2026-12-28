@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -648,41 +649,153 @@ public sealed class ShaderSystemEquivalenceAndDiagnosticsTests
             var hdrpTerrainShader = (Shader)RuntimeHelpers.GetUninitializedObject(typeof(Shader));
             var hdrpTerrainForm = (SerializedShader)RuntimeHelpers.GetUninitializedObject(typeof(SerializedShader));
             hdrpTerrainForm.m_Name = HdrpTerrainLit.ShaderName;
+            hdrpTerrainForm.m_Dependencies = [];
             hdrpTerrainShader.m_ParsedForm = hdrpTerrainForm;
+            hdrpTerrainShader.m_Dependencies = [];
             hdrpTerrainShader.version = [6000, 3, 0];
 
             var terrainFile = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+            typeof(SerializedFile)
+                .GetField("objectCollectionLock", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(terrainFile, new object());
             terrainFile.fileName = "terrain9.assets";
+            terrainFile.fullName = "terrain9.assets";
+            terrainFile.originalPath = "terrain9.assets";
+            terrainFile.assetsManager = terrainMgr;
+            terrainFile.m_Externals = [];
+            terrainFile.m_Types = [];
+            terrainFile.m_Objects = [];
+            terrainFile.Objects = [];
+            terrainFile.ObjectsDic = new Dictionary<long, AssetStudio.Object>();
+            terrainFile.ObjectInfoDic = new Dictionary<long, ObjectInfo>();
+            terrainFile.SetVersion("6000.3.0f1");
+            hdrpTerrainShader.assetsFile = terrainFile;
+
+            Texture2D RegisterSolidTex(long id, string texName, byte r, byte g, byte b, byte a)
+            {
+                var tex = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));
+                tex.assetsFile = terrainFile;
+                tex.m_PathID = id;
+                tex.type = ClassIDType.Texture2D;
+                tex.m_Name = texName;
+                tex.version = [6000, 3, 0];
+                tex.m_Width = 2;
+                tex.m_Height = 2;
+                tex.m_TextureFormat = TextureFormat.RGBA32;
+                tex.m_MipCount = 1;
+                tex.m_ImageCount = 1;
+                tex.m_TextureDimension = 2;
+                byte[] px = new byte[16];
+                for (int p = 0; p < 4; p++)
+                {
+                    px[p * 4 + 0] = r;
+                    px[p * 4 + 1] = g;
+                    px[p * 4 + 2] = b;
+                    px[p * 4 + 3] = a;
+                }
+                tex.image_data = new ResourceReader(px);
+                tex.m_TextureSettings = new GLTextureSettings();
+                tex.m_StreamData = new StreamingInfo();
+                terrainFile.ObjectsDic[id] = tex;
+                return tex;
+            }
+
             var terrainData = (TerrainData)RuntimeHelpers.GetUninitializedObject(typeof(TerrainData));
             terrainData.m_Name = "NineLayerHdrpTerrain";
+            terrainData.m_PathID = 50L;
             terrainData.assetsFile = terrainFile;
-            var splatDb = new TerrainSplatDatabase
+            terrainData.m_Heightmap = new TerrainHeightmap
             {
-                m_TerrainLayers = [],
-                m_Splats = Enumerable.Range(0, 9).Select(i => new TerrainSplatPrototype
-                {
-                    texture = MakePPtr<Texture2D>(terrainFile, 0, 100L + i),
-                    normalMap = MakePPtr<Texture2D>(terrainFile, 0, 0L),
-                    tileSize = new Vector2(10f, 10f),
-                    tileOffset = new Vector2(0f, 0f)
-                }).ToList(),
+                m_Width = 3,
+                m_Height = 3,
+                m_Resolution = 3,
+                m_Scale = new Vector3(10f, 5f, 10f),
+                m_Heights = new short[9],
+                m_Holes = [1, 1, 1, 1]
+            };
+
+            var normalTex = RegisterSolidTex(150L, "T_Normal0", 128, 128, 255, 255);
+            var maskTex = RegisterSolidTex(160L, "T_Mask0", 100, 200, 0, 180);
+            var layerPtrs = new List<PPtr<TerrainLayer>>(9);
+            for (int i = 0; i < 9; i++)
+            {
+                var diff = RegisterSolidTex(100L + i, $"T_Diff{i}", (byte)(40 + i * 20), (byte)(180 - i * 12), (byte)(80 + i * 10), 255);
+                var layer = (TerrainLayer)RuntimeHelpers.GetUninitializedObject(typeof(TerrainLayer));
+                layer.assetsFile = terrainFile;
+                layer.m_PathID = 300L + i;
+                layer.type = ClassIDType.TerrainLayer;
+                layer.m_Name = $"Layer{i}";
+                layer.version = [6000, 3, 0];
+                layer.m_DiffuseTexture = MakePPtr<Texture2D>(terrainFile, 0, diff.m_PathID);
+                layer.m_NormalMapTexture = i == 0 ? MakePPtr<Texture2D>(terrainFile, 0, normalTex.m_PathID) : MakePPtr<Texture2D>(terrainFile, 0, 0L);
+                layer.m_MaskMapTexture = i == 0 ? MakePPtr<Texture2D>(terrainFile, 0, maskTex.m_PathID) : MakePPtr<Texture2D>(terrainFile, 0, 0L);
+                layer.m_TileSize = new Vector2(10f, 10f);
+                layer.m_TileOffset = Vector2.Zero;
+                layer.m_DiffuseRemapMax = new Vector4(1f, 1f, 1f, 1f);
+                layer.m_MaskMapRemapMax = new Vector4(1f, 1f, 1f, 1f);
+                layer.m_NormalScale = 1f;
+                terrainFile.ObjectsDic[layer.m_PathID] = layer;
+                layerPtrs.Add(MakePPtr<TerrainLayer>(terrainFile, 0, layer.m_PathID));
+            }
+
+            RegisterSolidTex(200L, "T_Control0", 255, 0, 0, 0);
+            RegisterSolidTex(201L, "T_Control1", 0, 255, 0, 0);
+            RegisterSolidTex(202L, "T_Control2", 255, 0, 0, 0);
+
+            terrainData.m_SplatDatabase = new TerrainSplatDatabase
+            {
+                m_TerrainLayers = layerPtrs,
                 m_AlphaTextures = Enumerable.Range(0, 3)
                     .Select(i => MakePPtr<Texture2D>(terrainFile, 0, 200L + i))
-                    .ToList()
+                    .ToList(),
+                m_AlphamapResolution = 2,
+                m_BaseMapResolution = 2
             };
-            terrainData.m_SplatDatabase = splatDb;
 
             var terrainMesh = new Scene3DUniqueMesh { MeshIndex = 0, Name = "Terrain9", SourceTerrain = terrainData };
             var terrainMat = CreateSyntheticMaterial("HdrpTerrain9Mat", assetsFile: terrainFile);
-            var terrainEx = Assert.Throws<NotSupportedException>(() =>
-                terrainSession.PrepareTerrainMaterial(
-                    hdrpTerrainShader,
-                    terrainMat,
-                    Scene3DShaderPrepareOptions.Default with { ScenePipeline = RenderPipelineKind.Hdrp, TerrainMesh = terrainMesh },
-                    new ShaderPreviewSceneCache(),
-                    static (_, _, _) => throw new InvalidOperationException("Should fail before preparing shader."),
-                    CancellationToken.None));
-            Assert.Contains("at most eight layers", terrainEx.Message, StringComparison.OrdinalIgnoreCase);
+            Scene3DTerrainLayerBindings? capturedBindings = null;
+            var preparedHdrpTerrain = terrainSession.PrepareTerrainMaterial(
+                hdrpTerrainShader,
+                terrainMat,
+                Scene3DShaderPrepareOptions.Default with { ScenePipeline = RenderPipelineKind.Hdrp, TerrainMesh = terrainMesh },
+                new ShaderPreviewSceneCache(),
+                (_, _, opts) =>
+                {
+                    capturedBindings = opts?.TerrainLayers;
+                    var stubPass = new LegacyShaderPreviewPass(
+                        HdrpTerrainLit.ShaderName, "Forward", "Forward", [], new ShaderPreviewState(), emptyStage, emptyStage);
+                    var stubLight = new ShaderPreviewLight(NVector3.UnitY, NVector3.One);
+                    return new ShaderPreviewScene(
+                        HdrpTerrainLit.ShaderName,
+                        ShaderPreviewGeometry.Terrain,
+                        false,
+                        [new ShaderPreviewDraw(stubPass, stubLight)],
+                        NVector3.Zero,
+                        [stubLight],
+                        new Dictionary<string, NVector4>(capturedBindings!.Values, StringComparer.Ordinal),
+                        new Dictionary<string, ShaderPreviewTexture>(capturedBindings.Textures, StringComparer.Ordinal),
+                        [],
+                        BuiltInLightingPass.None,
+                        null,
+                        new HashSet<string>(StringComparer.Ordinal));
+                },
+                CancellationToken.None);
+
+            Assert.NotNull(preparedHdrpTerrain);
+            Assert.NotNull(capturedBindings);
+            Assert.Equal(1, capturedBindings!.EffectivePassLayerCount);
+            Assert.Equal(new NVector4(1f, 1f, 0f, 0f), capturedBindings.Values["_Splat0_ST"]);
+            Assert.True(capturedBindings.HasNormals);
+            Assert.True(capturedBindings.HasMasks);
+            Assert.False(capturedBindings.Textures["_Control0"].Srgb);
+            Assert.False(capturedBindings.Textures["_Normal0"].Srgb);
+            Assert.False(capturedBindings.Textures["_Mask0"].Srgb);
+            Assert.False(capturedBindings.Textures["_TerrainHolesTexture"].Srgb);
+            int distinctTerrainSamplers = capturedBindings.Textures.Values
+                .Distinct(ReferenceEqualityComparer.Instance)
+                .Count();
+            Assert.True(distinctTerrainSamplers <= 5, $"Expected <= 5 distinct terrain samplers for composited HDRP terrain, got {distinctTerrainSamplers}.");
         }
 
         Assert.Equal(10, HdrpPipelineRules.DetectGenerationFromStructuredStrides(HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp10));

@@ -743,6 +743,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 using var target = _presentTargets.Acquire(width, height, options.UseSharedPresent, frameId);
                 RunPostFxFinalLdrPass(_postFxLinearScratch, target.Texture, width, height, frameCtx, evaluatedColor, inputIsLinear: true, passThroughGamma: passThroughGamma, options.PreserveOutputAlpha);
                 RenderWalkAvatarOverlayIfActive(target.Texture, width, height, frameCtx);
+                RenderGpuUiOverlayPassIfActive(target.Texture, width, height, frameCtx);
                 sharedHandle = target.SharedHandle;
                 presentSlotIndex = target.Slot;
                 return options.RequireCpuReadback
@@ -762,6 +763,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 outputLinearForFinalLdr: false,
                 passThroughGamma: passThroughGamma);
             RenderWalkAvatarOverlayIfActive(directTarget.Texture, width, height, frameCtx);
+            RenderGpuUiOverlayPassIfActive(directTarget.Texture, width, height, frameCtx);
             sharedHandle = directTarget.SharedHandle;
             presentSlotIndex = directTarget.Slot;
             return options.RequireCpuReadback

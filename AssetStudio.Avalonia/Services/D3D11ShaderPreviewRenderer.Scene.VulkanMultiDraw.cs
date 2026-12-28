@@ -429,6 +429,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private static bool RequiresExtendedFallbackBinding(FallbackSceneMaterial material) =>
             material.OwnsExtendedCbBuffer
             || (material.StaticFlags & ExtendedMdiBypassFlags) != 0
+            || material.Data.Stencil != null
             || material.DetailAlbedoMap.Image.IsValid
             || material.DetailNormalMap.Image.IsValid
             || material.HeightMap.Image.IsValid;

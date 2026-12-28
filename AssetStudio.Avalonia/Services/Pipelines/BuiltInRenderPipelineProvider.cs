@@ -262,10 +262,38 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         {
             AddIfAllowed("_SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A");
         }
-        if ((values.TryGetValue("_SoftParticlesEnabled", out var softParticles) && softParticles.X >= 0.5f)
+        bool softParticlesEnabled = (values.TryGetValue("_SoftParticlesEnabled", out var softParticles) && softParticles.X >= 0.5f)
+            || enabledKeywords.Contains("SOFTPARTICLES_ON");
+        if (softParticlesEnabled
             || (values.TryGetValue("_CameraFadingEnabled", out var camFading) && camFading.X >= 0.5f))
         {
             AddIfAllowed("_FADING_ON");
+        }
+        if (softParticlesEnabled)
+        {
+            declared ??= CollectSubShaderDeclaredKeywords(reader, subShader);
+            bool depthTextureAvailable = HasBoundTexture("_CameraDepthTexture");
+            var softAllowed = new HashSet<string>(StringComparer.Ordinal);
+            var softKeywords = new HashSet<string>(enabledKeywords, StringComparer.Ordinal);
+            BuiltInPipelineRules.ApplySoftParticleKeywords(
+                declared,
+                softParticlesEnabled: true,
+                depthTextureAvailable: depthTextureAvailable,
+                softKeywords,
+                softAllowed);
+            if (!depthTextureAvailable)
+            {
+                enabledKeywords.Remove("SOFTPARTICLES_ON");
+                if (softKeywords.Contains("SOFTPARTICLES_OFF") && (invalid == null || !invalid.Contains("SOFTPARTICLES_OFF")))
+                {
+                    enabledKeywords.Add("SOFTPARTICLES_OFF");
+                }
+            }
+            else if (softAllowed.Contains("SOFTPARTICLES_ON") && (invalid == null || !invalid.Contains("SOFTPARTICLES_ON")))
+            {
+                enabledKeywords.Remove("SOFTPARTICLES_OFF");
+                enabledKeywords.Add("SOFTPARTICLES_ON");
+            }
         }
         if (values.TryGetValue("_ColorMode", out var colorMode) && float.IsFinite(colorMode.X))
         {

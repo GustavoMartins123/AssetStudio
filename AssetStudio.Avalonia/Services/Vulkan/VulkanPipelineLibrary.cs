@@ -640,7 +640,7 @@ internal sealed unsafe class VulkanPipelineLibrary(
 
         int colorCount = rpKey.ColorCount;
         VkPipelineColorBlendAttachmentState* blendAttachments = stackalloc VkPipelineColorBlendAttachmentState[Math.Max(1, colorCount)];
-        var perRtBlends = pipeline.Desc.ColorTargetBlends;
+        var perRtBlends = pipeline.Desc.ColorTargetBlends ?? pipeline.Desc.State.ColorTargetBlends;
         for (int i = 0; i < colorCount; i++)
         {
             if (!caps.SupportsIndependentBlend && i > 0)

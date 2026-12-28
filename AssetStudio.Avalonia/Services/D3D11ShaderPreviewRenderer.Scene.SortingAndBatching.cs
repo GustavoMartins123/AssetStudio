@@ -23,6 +23,53 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        internal static int CompareTransparentDraws(
+            in Scene3DShaderDraw a,
+            int queueA,
+            in Scene3DShaderDraw b,
+            int queueB)
+        {
+            int cmp = a.SortingLayerOrder.CompareTo(b.SortingLayerOrder);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+            cmp = a.SortingOrder.CompareTo(b.SortingOrder);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+            cmp = queueA.CompareTo(queueB);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+            cmp = a.RendererPriority.CompareTo(b.RendererPriority);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+
+            float depthA = a.ViewDepth + a.SortingFudge;
+            float depthB = b.ViewDepth + b.SortingFudge;
+            bool finiteA = float.IsFinite(depthA);
+            bool finiteB = float.IsFinite(depthB);
+            if (finiteA != finiteB)
+            {
+                return finiteA ? -1 : 1;
+            }
+            if (finiteA)
+            {
+                cmp = depthB.CompareTo(depthA);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+            }
+
+            return a.ItemIndex.CompareTo(b.ItemIndex);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static uint FloatToSortableUInt(float value)
         {

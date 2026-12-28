@@ -133,6 +133,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly Stack<int> _freeFallbackSlots = new();
         private int _fallbackSlotHighWater;
         private int _fallbackMaterialCount;
+        private int _stencilFallbackMaterialCount;
         private readonly Dictionary<(int TextureIndex, bool Srgb), ShaderPreviewRenderer.GpuTexture> _fallbackSceneTextures = new();
         private readonly Dictionary<(int TextureIndex, bool Srgb), PreviewTextureFormat> _fallbackSceneTextureFormats = new();
         private readonly Dictionary<int, FallbackSamplerKey> _fallbackSceneTextureSamplers = new();
@@ -232,7 +233,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             material.ShadowRevision = ++_shadowResourceRevision;
             if (TryGetFallbackMaterialSlot(key, out int existingSlot))
             {
+                if (_denseFallbackMaterials[existingSlot]?.Data.Stencil != null)
+                {
+                    _stencilFallbackMaterialCount = Math.Max(0, _stencilFallbackMaterialCount - 1);
+                }
                 ReleaseFallbackMaterialResources(_denseFallbackMaterials[existingSlot]);
+                if (material.Data.Stencil != null)
+                {
+                    _stencilFallbackMaterialCount++;
+                }
                 material.DenseSlot = existingSlot;
                 _denseFallbackMaterials[existingSlot] = material;
                 return;
@@ -245,6 +254,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             material.DenseSlot = slot;
             _denseFallbackMaterials[slot] = material;
+            if (material.Data.Stencil != null)
+            {
+                _stencilFallbackMaterialCount++;
+            }
             if ((uint)key < DirectTableLimit)
             {
                 _fallbackPosDirectSlots[key] = slot;
@@ -280,6 +293,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
+            if (_denseFallbackMaterials[slot]?.Data.Stencil != null)
+            {
+                _stencilFallbackMaterialCount = Math.Max(0, _stencilFallbackMaterialCount - 1);
+            }
             ReleaseFallbackMaterialResources(_denseFallbackMaterials[slot]);
             _denseFallbackMaterials[slot] = null;
             _freeFallbackSlots.Push(slot);
@@ -429,10 +446,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ownsExtendedCbBuffer = true;
                 }
 
-                bool hasExplicitBlend = (data.SrcBlend.HasValue || data.DstBlend.HasValue)
+                bool hasExplicitBlend = (data.SrcBlend.HasValue || data.DstBlend.HasValue
+                        || data.SrcBlendAlpha.HasValue || data.DstBlendAlpha.HasValue
+                        || data.BlendOp.HasValue || data.BlendOpAlpha.HasValue)
                     && !((data.SrcBlend ?? ShaderPreviewBlend.One) == ShaderPreviewBlend.One
                         && (data.DstBlend ?? ShaderPreviewBlend.Zero) == ShaderPreviewBlend.Zero
-                        && (data.BlendOp ?? ShaderPreviewBlendOp.Add) == ShaderPreviewBlendOp.Add);
+                        && (data.BlendOp ?? ShaderPreviewBlendOp.Add) == ShaderPreviewBlendOp.Add
+                        && (data.SrcBlendAlpha ?? data.SrcBlend ?? ShaderPreviewBlend.One) == ShaderPreviewBlend.One
+                        && (data.DstBlendAlpha ?? data.DstBlend ?? ShaderPreviewBlend.Zero) == ShaderPreviewBlend.Zero
+                        && (data.BlendOpAlpha ?? data.BlendOp ?? ShaderPreviewBlendOp.Add) == ShaderPreviewBlendOp.Add);
                 bool transparent = data.AlphaMode == 2
                     || data.IsPremultipliedAlpha
                     || data.IsAdditiveBlend
@@ -877,6 +899,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _freeFallbackSlots.Clear();
             _fallbackSlotHighWater = 0;
             _fallbackMaterialCount = 0;
+            _stencilFallbackMaterialCount = 0;
             _fallbackSceneTextures.Clear();
             _fallbackSceneTextureFormats.Clear();
             _fallbackSceneTextureSamplers.Clear();
@@ -897,7 +920,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private void DisposeFallbackPbrResources()
         {
             for (int slot = 0; slot < _fallbackSlotHighWater; slot++)
+            {
                 ReleaseFallbackMaterialResources(_denseFallbackMaterials[slot]);
+            }
             ReleaseBuffer(_fallbackFrameCb);
             ReleaseBuffer(_hdrpProbeBlendCb);
             ReleaseBuffer(_cameraColorBuffer);
@@ -963,12 +988,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _freeFallbackSlots.Clear();
             _fallbackSlotHighWater = 0;
             _fallbackMaterialCount = 0;
+            _stencilFallbackMaterialCount = 0;
             _fallbackSceneTextures.Clear();
             _fallbackSceneTextureFormats.Clear();
             _fallbackSceneTextureSamplers.Clear();
             _fallbackPbrPipelines.Clear();
             _fallbackPbrInstancedPipelines.Clear();
             _fallbackPbrInstancedIndirectPipelines.Clear();
+            _fallbackPbrStencilPipelines.Clear();
+            _fallbackPbrInstancedStencilPipelines.Clear();
+            _fallbackPbrInstancedIndirectStencilPipelines.Clear();
         }
     }
 }

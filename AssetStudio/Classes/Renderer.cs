@@ -51,6 +51,7 @@ namespace AssetStudio
         public ushort m_GlobalIlluminationMeshLod;
         public uint m_RenderingLayerMask = 1;
         public int m_RendererPriority;
+        public uint m_SortingLayerID;
         public short m_SortingLayer;
         public short m_SortingOrder;
         public int m_MaskInteraction;
@@ -234,11 +235,11 @@ namespace AssetStudio
             {
                 if (version[0] == 4 && version[1] == 3) //4.3
                 {
-                    var m_SortingLayer = reader.ReadInt16();
+                    m_SortingLayer = reader.ReadInt16();
                 }
                 else
                 {
-                    var m_SortingLayerID = reader.ReadUInt32();
+                    m_SortingLayerID = reader.ReadUInt32();
                 }
 
                 if (version[0] > 5 || (version[0] == 5 && version[1] >= 6)) //5.6 and up

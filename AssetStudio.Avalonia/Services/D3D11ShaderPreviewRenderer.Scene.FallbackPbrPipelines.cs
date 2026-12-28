@@ -22,6 +22,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private static readonly ShaderPreviewStage FallbackPbrInstancedIndirectVsStage =
             SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrInstancedIndirectVs);
 
+        private readonly Dictionary<(FallbackPbrPipelineKey BaseKey, ShaderPreviewStencil Stencil), GpuGraphicsPipelineHandle> _fallbackPbrStencilPipelines = new();
+        private readonly Dictionary<(FallbackPbrPipelineKey BaseKey, ShaderPreviewStencil Stencil), GpuGraphicsPipelineHandle> _fallbackPbrInstancedStencilPipelines = new();
+        private readonly Dictionary<(FallbackPbrPipelineKey BaseKey, ShaderPreviewStencil Stencil), GpuGraphicsPipelineHandle> _fallbackPbrInstancedIndirectStencilPipelines = new();
+
         private static FallbackPbrPipelineStateKey ResolveFallbackPipelineStateKey(
             FallbackPbrMaterialData data,
             ShaderPreviewCull effectiveCull,
@@ -38,28 +42,44 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ShaderPreviewBlend srcAlpha;
             ShaderPreviewBlend dstAlpha;
             var blendOp = data.BlendOp ?? ShaderPreviewBlendOp.Add;
-            var blendOpAlpha = blendOp;
+            var blendOpAlpha = data.BlendOpAlpha ?? blendOp;
 
-            if (data.SrcBlend.HasValue || data.DstBlend.HasValue)
+            bool hasExplicitColorBlend = data.SrcBlend.HasValue
+                || data.DstBlend.HasValue
+                || (data.BlendOp.HasValue && data.BlendOp.Value != ShaderPreviewBlendOp.Add);
+            bool hasActiveAlphaBlend = (data.SrcBlendAlpha.HasValue && data.SrcBlendAlpha.Value != ShaderPreviewBlend.One)
+                || (data.DstBlendAlpha.HasValue && data.DstBlendAlpha.Value != ShaderPreviewBlend.Zero)
+                || (data.BlendOpAlpha.HasValue && data.BlendOpAlpha.Value != ShaderPreviewBlendOp.Add);
+            if (hasExplicitColorBlend || hasActiveAlphaBlend)
             {
                 src = data.SrcBlend ?? ShaderPreviewBlend.One;
                 dst = data.DstBlend ?? ShaderPreviewBlend.Zero;
-                blendEnabled = !(src == ShaderPreviewBlend.One && dst == ShaderPreviewBlend.Zero && blendOp == ShaderPreviewBlendOp.Add);
-                bool isExplicitAdditiveOrMultiply = data.IsAdditiveBlend
-                    || data.IsMultiplyBlend
-                    || dst == ShaderPreviewBlend.One
-                    || src == ShaderPreviewBlend.DstColor
-                    || dst == ShaderPreviewBlend.SrcColor;
-                if (isExplicitAdditiveOrMultiply)
+                bool colorBlendActive = !(src == ShaderPreviewBlend.One && dst == ShaderPreviewBlend.Zero && blendOp == ShaderPreviewBlendOp.Add);
+                if (data.SrcBlendAlpha.HasValue || data.DstBlendAlpha.HasValue)
                 {
-                    srcAlpha = ShaderPreviewBlend.Zero;
-                    dstAlpha = ShaderPreviewBlend.One;
+                    srcAlpha = data.SrcBlendAlpha ?? src;
+                    dstAlpha = data.DstBlendAlpha ?? dst;
                 }
                 else
                 {
-                    srcAlpha = ShaderPreviewBlend.One;
-                    dstAlpha = blendEnabled ? ShaderPreviewBlend.OneMinusSrcAlpha : ShaderPreviewBlend.Zero;
+                    bool isExplicitAdditiveOrMultiply = data.IsAdditiveBlend
+                        || data.IsMultiplyBlend
+                        || dst == ShaderPreviewBlend.One
+                        || src == ShaderPreviewBlend.DstColor
+                        || dst == ShaderPreviewBlend.SrcColor;
+                    if (isExplicitAdditiveOrMultiply)
+                    {
+                        srcAlpha = ShaderPreviewBlend.Zero;
+                        dstAlpha = ShaderPreviewBlend.One;
+                    }
+                    else
+                    {
+                        srcAlpha = ShaderPreviewBlend.One;
+                        dstAlpha = colorBlendActive ? ShaderPreviewBlend.OneMinusSrcAlpha : ShaderPreviewBlend.Zero;
+                    }
                 }
+                blendEnabled = colorBlendActive
+                    || !(srcAlpha == ShaderPreviewBlend.One && dstAlpha == ShaderPreviewBlend.Zero && blendOpAlpha == ShaderPreviewBlendOp.Add);
             }
             else if (data.IsPremultipliedAlpha)
             {
@@ -117,7 +137,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 AlphaToMask: alphaToMask);
         }
 
-        private static ShaderPreviewState BuildFallbackPbrState(FallbackPbrPipelineStateKey key) =>
+        private static ShaderPreviewState BuildFallbackPbrState(
+            FallbackPbrPipelineStateKey key,
+            ShaderPreviewStencil? stencil = null) =>
             AdaptStateForReversedZ(new ShaderPreviewState
             {
                 Cull = key.CullMode,
@@ -132,17 +154,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Operation = key.BlendOp,
                 AlphaOperation = key.BlendOpAlpha,
                 ColorMask = key.ColorMask,
+                Stencil = stencil,
                 AlphaToMask = key.AlphaToMask
             });
 
         private GpuGraphicsPipelineHandle GetOrCreateFallbackPbrPipeline(
             Dictionary<FallbackPbrPipelineKey, GpuGraphicsPipelineHandle> cache,
+            Dictionary<(FallbackPbrPipelineKey BaseKey, ShaderPreviewStencil Stencil), GpuGraphicsPipelineHandle> stencilCache,
             ShaderPreviewStage vertexStage,
             FallbackPbrPipelineStateKey stateKey,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
             PbrPass pass,
-            bool ssr)
+            bool ssr,
+            ShaderPreviewStencil? stencil = null)
         {
             var targetFormats = PbrTargetFormats(pass, ssr);
             var formatsKey = ColorTargetFormatsKey.From(targetFormats);
@@ -154,9 +179,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ssr,
                 formatsKey,
                 SampleCount: 1);
-            if (cache.TryGetValue(key, out var cached))
+            if (stencil == null)
             {
-                return cached;
+                if (cache.TryGetValue(key, out var cached))
+                {
+                    return cached;
+                }
+            }
+            else if (stencilCache.TryGetValue((key, stencil), out var cachedStencil))
+            {
+                return cachedStencil;
             }
 
             var desc = new PreviewGraphicsPipelineDesc(
@@ -164,14 +196,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Fragment: GetPbrFragment(pass),
                 ColorTargetCount: targetFormats.Length,
                 ColorTargetFormats: targetFormats,
-                State: BuildFallbackPbrState(stateKey),
+                State: BuildFallbackPbrState(stateKey, stencil),
                 VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
                 DepthOnly: false,
                 FrontCounterClockwise: frontCounterClockwise,
                 VertexLayout: vertexLayout);
             var pipeline = GetOrCreateGraphicsPipelineCore(desc, isDeviceLifetime: true);
-            cache.Add(key with { ColorTargetFormats = formatsKey.ToOwned() }, pipeline);
+            var ownedKey = key with { ColorTargetFormats = formatsKey.ToOwned() };
+            if (stencil == null)
+            {
+                cache.Add(ownedKey, pipeline);
+            }
+            else
+            {
+                stencilCache.Add((ownedKey, stencil), pipeline);
+            }
             return pipeline;
         }
 
@@ -180,42 +220,72 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
             PbrPass pass, bool ssr) =>
+            GetFallbackPbrPipeline(stateKey, frontCounterClockwise, vertexLayout, pass, ssr, stencil: null);
+
+        private GpuGraphicsPipelineHandle GetFallbackPbrPipeline(
+            FallbackPbrPipelineStateKey stateKey,
+            bool frontCounterClockwise,
+            PreviewVertexLayoutKind vertexLayout,
+            PbrPass pass, bool ssr,
+            ShaderPreviewStencil? stencil) =>
             GetOrCreateFallbackPbrPipeline(
                 _fallbackPbrPipelines,
+                _fallbackPbrStencilPipelines,
                 FallbackPbrVsStage,
                 stateKey,
                 frontCounterClockwise,
                 vertexLayout,
                 pass,
-                ssr);
+                ssr,
+                stencil);
 
         private GpuGraphicsPipelineHandle GetFallbackPbrInstancedPipeline(
             FallbackPbrPipelineStateKey stateKey,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
             PbrPass pass, bool ssr) =>
+            GetFallbackPbrInstancedPipeline(stateKey, frontCounterClockwise, vertexLayout, pass, ssr, stencil: null);
+
+        private GpuGraphicsPipelineHandle GetFallbackPbrInstancedPipeline(
+            FallbackPbrPipelineStateKey stateKey,
+            bool frontCounterClockwise,
+            PreviewVertexLayoutKind vertexLayout,
+            PbrPass pass, bool ssr,
+            ShaderPreviewStencil? stencil) =>
             GetOrCreateFallbackPbrPipeline(
                 _fallbackPbrInstancedPipelines,
+                _fallbackPbrInstancedStencilPipelines,
                 FallbackPbrInstancedVsStage,
                 stateKey,
                 frontCounterClockwise,
                 vertexLayout,
                 pass,
-                ssr);
+                ssr,
+                stencil);
 
         private GpuGraphicsPipelineHandle GetFallbackPbrInstancedIndirectPipeline(
             FallbackPbrPipelineStateKey stateKey,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
             PbrPass pass, bool ssr) =>
+            GetFallbackPbrInstancedIndirectPipeline(stateKey, frontCounterClockwise, vertexLayout, pass, ssr, stencil: null);
+
+        private GpuGraphicsPipelineHandle GetFallbackPbrInstancedIndirectPipeline(
+            FallbackPbrPipelineStateKey stateKey,
+            bool frontCounterClockwise,
+            PreviewVertexLayoutKind vertexLayout,
+            PbrPass pass, bool ssr,
+            ShaderPreviewStencil? stencil) =>
             GetOrCreateFallbackPbrPipeline(
                 _fallbackPbrInstancedIndirectPipelines,
+                _fallbackPbrInstancedIndirectStencilPipelines,
                 FallbackPbrInstancedIndirectVsStage,
                 stateKey,
                 frontCounterClockwise,
                 vertexLayout,
                 pass,
-                ssr);
+                ssr,
+                stencil);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private int MeasureFallbackInstancesCbRingBytes(int instanceCount) =>

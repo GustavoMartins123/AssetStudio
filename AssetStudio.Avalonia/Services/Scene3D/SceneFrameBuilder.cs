@@ -23,6 +23,31 @@ using Vector3 = System.Numerics.Vector3;
 // frames and commits outcomes on the UI thread.
 internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
 {
+    private Tuple<IReadOnlyList<Scene3DSortingLayerEntry>?, SceneSortingLayerRegistry>? _sortingLayerCache;
+
+    private SceneSortingLayerRegistry ResolveSortingLayerRegistry(IReadOnlyList<Scene3DSortingLayerEntry>? entries)
+    {
+        if (entries == null || entries.Count == 0)
+        {
+            return SceneSortingLayerRegistry.Empty;
+        }
+
+        var cached = Volatile.Read(ref _sortingLayerCache);
+        if (cached != null && ReferenceEquals(cached.Item1, entries))
+        {
+            return cached.Item2;
+        }
+
+        var converted = new SceneSortingLayerEntry[entries.Count];
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var e = entries[i];
+            converted[i] = new SceneSortingLayerEntry(e.UniqueId, e.Name, e.Order, e.Locked);
+        }
+        var registry = SceneSortingLayerRegistry.FromEntries(converted);
+        Volatile.Write(ref _sortingLayerCache, Tuple.Create<IReadOnlyList<Scene3DSortingLayerEntry>?, SceneSortingLayerRegistry>(entries, registry));
+        return registry;
+    }
     public static int ComputeRenderSignature(
         Scene3DShaderViewRequest request,
         Scene3DDisplayMode displayMode,
@@ -387,6 +412,10 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         hash.Add(draw.DynamicLightmapIndex);
         hash.Add(draw.DynamicLightmapScaleOffset);
         hash.Add(draw.RenderingLayerMask);
+        hash.Add(draw.SortingLayerOrder);
+        hash.Add(draw.SortingOrder);
+        hash.Add(draw.RendererPriority);
+        hash.Add(draw.SortingFudge);
         hash.Add(draw.WorldUnity);
     }
 
@@ -417,6 +446,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         try
         {
             renderer.SetWalkAvatar(request.WalkAvatar);
+            renderer.SetSortingLayerRegistry(ResolveSortingLayerRegistry(request.Snapshot.SortingLayers));
             bool shadowsSupported = Scene3DEnvironmentCoordinator.AreShadowsSupportedForEnvironment(request.Snapshot.Environment);
             var (hasAnimatedDraw, realDrawCount, fallbackDrawCount) = PopulateFrameDraws(
                 renderer, request, drawState, enableFog, shadowsSupported, draws, out var highlights);
@@ -526,6 +556,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         bool hasProbes = probes.Length > 0;
         var (variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind) =
             SceneMaterialVariants.ResolveVariantKeyOptions(request.Snapshot, backendKind: _state.WorkerBackendKind);
+        var sortingLayers = ResolveSortingLayerRegistry(request.Snapshot.SortingLayers);
 
         for (int i = 0; i < items.Count; i++)
         {
@@ -579,6 +610,9 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 renderer, item, selectedMaterialKey, isFallbackPbr, hasProbes, hasEffectiveBounds,
                 item.HasProbeAnchor ? probeAnchorWorldUnity : worldCenterUnity, probes, denseCache);
 
+            var (sortingLayerOrder, sortingOrder, rendererPriority, sortingFudge) =
+                ResolveDrawSorting(item, sortingLayers);
+
             draws.Add(new Scene3DShaderDraw(
                 ItemIndex: item.Index,
                 MaterialKey: selectedMaterialKey,
@@ -606,7 +640,11 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 LightProbeVolumeOverridePathId: item.LightProbeVolumeOverride.PathId,
                 LightProbeUsage: item.LightProbeUsage,
                 DynamicLightmapIndex: item.DynamicLightmapIndex,
-                DynamicLightmapScaleOffset: item.DynamicLightmapScaleOffset)
+                DynamicLightmapScaleOffset: item.DynamicLightmapScaleOffset,
+                SortingLayerOrder: sortingLayerOrder,
+                SortingOrder: sortingOrder,
+                RendererPriority: rendererPriority,
+                SortingFudge: sortingFudge)
             {
                 PlanarPassOnly = visible.IsPlanarOnlyCapture,
                 ReflectionProbeUsage = item.ReflectionProbeUsage,
@@ -695,6 +733,16 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
 
         selectedMaterialKey = realMatKey;
         return true;
+    }
+
+    private static (int SortingLayerOrder, int SortingOrder, int RendererPriority, float SortingFudge) ResolveDrawSorting(
+        Scene3DRenderItem item,
+        SceneSortingLayerRegistry? sortingLayers)
+    {
+        int layerOrder = sortingLayers != null
+            ? sortingLayers.ResolveLayerOrder(item.SortingLayerID, item.SortingLayer)
+            : item.SortingLayer;
+        return (layerOrder, item.SortingOrder, item.RendererPriority, item.SortingFudge);
     }
 
     private static bool TryGetCachedRealMaterialKey(

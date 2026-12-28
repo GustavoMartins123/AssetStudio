@@ -207,13 +207,45 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     private static byte ToByte(float value) =>
         (byte)Math.Clamp((int)MathF.Round(Math.Clamp(value, 0f, 1f) * 255f), 0, 255);
 
-    internal static ShaderPreviewState AdjustTransparentOverlayBlend(ShaderPreviewState state)
+    internal static ShaderPreviewState AdjustTransparentOverlayBlend(ShaderPreviewState state) =>
+        AdjustTransparentOverlayBlend(state, hasExplicitSeparateAlpha: HasExplicitSeparateAlphaBlend(state));
+
+    internal static ShaderPreviewState AdjustTransparentOverlayBlend(ShaderPreviewState state, bool hasExplicitSeparateAlpha)
     {
-        if (!state.Blend)
+        if (!state.Blend || hasExplicitSeparateAlpha)
         {
             return state;
         }
 
+        var adjusted = AdjustPrimaryAlphaBlend(state);
+        if (adjusted.SourceAlpha == state.SourceAlpha
+            && adjusted.DestinationAlpha == state.DestinationAlpha
+            && adjusted.AlphaOperation == state.AlphaOperation)
+        {
+            return state;
+        }
+
+        if (state.ColorTargetBlends is { Count: > 0 } blends && blends[0].Blend)
+        {
+            var updated = new PreviewRenderTargetBlendDesc[blends.Count];
+            for (int i = 0; i < blends.Count; i++)
+            {
+                updated[i] = blends[i];
+            }
+            updated[0] = updated[0] with
+            {
+                SourceAlpha = adjusted.SourceAlpha,
+                DestinationAlpha = adjusted.DestinationAlpha,
+                AlphaOperation = adjusted.AlphaOperation
+            };
+            return adjusted with { ColorTargetBlends = updated };
+        }
+
+        return adjusted;
+    }
+
+    private static ShaderPreviewState AdjustPrimaryAlphaBlend(ShaderPreviewState state)
+    {
         if (state.Operation != ShaderPreviewBlendOp.Add)
         {
             if (state.Operation is ShaderPreviewBlendOp.Max or ShaderPreviewBlendOp.Min)
@@ -267,6 +299,29 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
 
         return state;
+    }
+
+    private static bool HasExplicitSeparateAlphaBlend(ShaderPreviewState state)
+    {
+        if (state.HasExplicitSeparateAlphaBlend)
+        {
+            return true;
+        }
+
+        bool matchesColor = state.SourceAlpha == state.Source
+            && state.DestinationAlpha == state.Destination
+            && state.AlphaOperation == state.Operation;
+        if (matchesColor)
+        {
+            return false;
+        }
+
+        // Default uninitialized ShaderPreviewState alpha values (One, Zero, Add) are kept eligible
+        // for overlay alpha synthesis; authored explicit separate alpha modes are preserved as-is.
+        bool isDefaultAlpha = state.SourceAlpha == ShaderPreviewBlend.One
+            && state.DestinationAlpha == ShaderPreviewBlend.Zero
+            && state.AlphaOperation == ShaderPreviewBlendOp.Add;
+        return !isDefaultAlpha;
     }
 
     internal static void PromoteUnblendedTransparentAlpha(byte[] rgbaPixels, float[] transparentDepth) =>

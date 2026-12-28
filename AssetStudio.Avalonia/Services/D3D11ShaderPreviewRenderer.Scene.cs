@@ -405,12 +405,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             InitFallbackDenseTables();
             _decalSortComparison = CompareDecals;
             _transparentSortComparison = (a, b) =>
-            {
-                int qa = GetDrawRenderQueue(in a);
-                int qb = GetDrawRenderQueue(in b);
-                int cmp = qa.CompareTo(qb);
-                return cmp != 0 ? cmp : b.ViewDepth.CompareTo(a.ViewDepth);
-            };
+                CompareTransparentDraws(in a, GetDrawRenderQueue(in a), in b, GetDrawRenderQueue(in b));
         }
 
         private BitsetReadOnlySet AcquireRenderedSet()

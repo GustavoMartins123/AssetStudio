@@ -118,7 +118,11 @@ internal readonly record struct Scene3DShaderDraw(
     long LightProbeVolumeOverridePathId = 0,
     byte LightProbeUsage = 1,
     int DynamicLightmapIndex = -1,
-    NumericsVector4 DynamicLightmapScaleOffset = default)
+    NumericsVector4 DynamicLightmapScaleOffset = default,
+    int SortingLayerOrder = 0,
+    int SortingOrder = 0,
+    int RendererPriority = 0,
+    float SortingFudge = 0f)
 {
     internal string? LightProbeVolumeOverrideSourceFileName { get; init; }
     internal bool PlanarPassOnly { get; init; }
@@ -287,7 +291,11 @@ internal sealed record FallbackPbrMaterialData(
     public ShaderPreviewDepth? ZTest { get; init; }
     public ShaderPreviewBlend? SrcBlend { get; init; }
     public ShaderPreviewBlend? DstBlend { get; init; }
+    public ShaderPreviewBlend? SrcBlendAlpha { get; init; }
+    public ShaderPreviewBlend? DstBlendAlpha { get; init; }
     public ShaderPreviewBlendOp? BlendOp { get; init; }
+    public ShaderPreviewBlendOp? BlendOpAlpha { get; init; }
+    public ShaderPreviewStencil? Stencil { get; init; }
     public byte? ColorMask { get; init; }
     public bool AlphaToMask { get; init; }
     public bool IsPremultipliedAlpha { get; init; }

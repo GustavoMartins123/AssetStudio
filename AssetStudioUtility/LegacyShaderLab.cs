@@ -15,6 +15,24 @@ namespace AssetStudio
         private string? _next;
         private int _nextStart;
         private readonly IReadOnlyDictionary<string, NumericsVector4>? _properties;
+        private Dictionary<int, RtBlendOverride>? _rtOverrides;
+        private bool _hasExplicitSeparateAlphaFactor;
+        private bool _hasExplicitSeparateAlphaOp;
+
+        private struct RtBlendOverride
+        {
+            public bool HasBlend;
+            public bool Blend;
+            public ShaderPreviewBlend Source;
+            public ShaderPreviewBlend Destination;
+            public ShaderPreviewBlend SourceAlpha;
+            public ShaderPreviewBlend DestinationAlpha;
+            public bool HasOp;
+            public ShaderPreviewBlendOp Operation;
+            public ShaderPreviewBlendOp AlphaOperation;
+            public bool HasColorMask;
+            public byte ColorMask;
+        }
 
         internal string Name { get; private set; } = "";
         internal string? DeclaredFallback { get; private set; }
@@ -298,7 +316,7 @@ namespace AssetStudio
 
         private static bool IsStatement(string token) => token is
             "Tags" or "LOD" or "Pass" or "UsePass" or "GrabPass" or "Name" or "GpuProgramID" or "Program"
-            or "Cull" or "ZTest" or "ZWrite" or "ColorMask" or "Blend" or "BlendOp" or "Offset"
+            or "Cull" or "ZTest" or "ZWrite" or "ZClip" or "ColorMask" or "Blend" or "BlendOp" or "Offset"
             or "Lighting" or "Fog" or "Stencil" or "AlphaToMask" or "AlphaTest" or "ColorMaterial"
             or "Color" or "SeparateSpecular" or "Conservative" or "BindChannels" or "SetTexture";
 
@@ -312,6 +330,7 @@ namespace AssetStudio
                     case "Cull": State = State with { Cull = ReadEnum<ShaderPreviewCull>() }; break;
                     case "ZTest": State = State with { ZTest = ReadEnum<ShaderPreviewDepth>() }; break;
                     case "ZWrite": State = State with { ZWrite = ReadOnOff() }; break;
+                    case "ZClip": State = State with { ZClip = ReadOnOff() }; break;
                     case "ColorMask": State = State with { ColorMask = ReadColorMask() }; break;
                     case "Blend": ReadBlend(); break;
                     case "BlendOp": ReadBlendOp(); break;
@@ -326,6 +345,72 @@ namespace AssetStudio
                     default:
                         throw Unsupported(field);
                 }
+            }
+
+            if (_rtOverrides is { Count: > 0 } overrides)
+            {
+                int maxRtIndex = 0;
+                foreach (int index in overrides.Keys)
+                {
+                    if (index > maxRtIndex)
+                    {
+                        maxRtIndex = index;
+                    }
+                }
+
+                var targets = new PreviewRenderTargetBlendDesc[maxRtIndex + 1];
+                var primary = new PreviewRenderTargetBlendDesc(
+                    State.Blend,
+                    State.Source,
+                    State.Destination,
+                    State.SourceAlpha,
+                    State.DestinationAlpha,
+                    State.Operation,
+                    State.AlphaOperation,
+                    State.ColorMask);
+                for (int i = 0; i < targets.Length; i++)
+                {
+                    targets[i] = primary;
+                }
+
+                foreach (var (index, ov) in overrides)
+                {
+                    var rt = primary;
+                    if (ov.HasBlend)
+                    {
+                        rt = rt with
+                        {
+                            Blend = ov.Blend,
+                            Source = ov.Blend ? ov.Source : rt.Source,
+                            Destination = ov.Blend ? ov.Destination : rt.Destination,
+                            SourceAlpha = ov.Blend ? ov.SourceAlpha : rt.SourceAlpha,
+                            DestinationAlpha = ov.Blend ? ov.DestinationAlpha : rt.DestinationAlpha
+                        };
+                    }
+                    if (ov.HasOp)
+                    {
+                        rt = rt with
+                        {
+                            Operation = ov.Operation,
+                            AlphaOperation = ov.AlphaOperation
+                        };
+                    }
+                    if (ov.HasColorMask)
+                    {
+                        rt = rt with { ColorMask = ov.ColorMask };
+                    }
+                    targets[index] = rt;
+                }
+
+                State = State with
+                {
+                    ColorTargetBlends = targets,
+                    HasExplicitSeparateAlphaBlend = _hasExplicitSeparateAlphaFactor || _hasExplicitSeparateAlphaOp
+                };
+            }
+            else if (_hasExplicitSeparateAlphaFactor || _hasExplicitSeparateAlphaOp)
+            {
+                State = State with { HasExplicitSeparateAlphaBlend = true };
             }
         }
 
@@ -378,7 +463,16 @@ namespace AssetStudio
             {
                 if (rtIndex == 0)
                 {
+                    _hasExplicitSeparateAlphaFactor = false;
                     State = State with { Blend = false };
+                }
+                else
+                {
+                    _rtOverrides ??= new Dictionary<int, RtBlendOverride>();
+                    var ov = _rtOverrides.GetValueOrDefault(rtIndex);
+                    ov.HasBlend = true;
+                    ov.Blend = false;
+                    _rtOverrides[rtIndex] = ov;
                 }
                 return;
             }
@@ -386,18 +480,33 @@ namespace AssetStudio
             var destination = ReadEnum<ShaderPreviewBlend>();
             var sourceAlpha = source;
             var destinationAlpha = destination;
+            bool separateAlpha = false;
             if (Take(","))
             {
                 sourceAlpha = ReadEnum<ShaderPreviewBlend>();
                 destinationAlpha = ReadEnum<ShaderPreviewBlend>();
+                separateAlpha = true;
             }
             if (rtIndex == 0)
             {
+                _hasExplicitSeparateAlphaFactor = separateAlpha;
                 State = State with
                 {
                     Blend = true, Source = source, Destination = destination,
                     SourceAlpha = sourceAlpha, DestinationAlpha = destinationAlpha
                 };
+            }
+            else
+            {
+                _rtOverrides ??= new Dictionary<int, RtBlendOverride>();
+                var ov = _rtOverrides.GetValueOrDefault(rtIndex);
+                ov.HasBlend = true;
+                ov.Blend = true;
+                ov.Source = source;
+                ov.Destination = destination;
+                ov.SourceAlpha = sourceAlpha;
+                ov.DestinationAlpha = destinationAlpha;
+                _rtOverrides[rtIndex] = ov;
             }
         }
 
@@ -405,10 +514,21 @@ namespace AssetStudio
         {
             int rtIndex = ReadRenderTargetIndex();
             var op = ReadEnum<ShaderPreviewBlendOp>();
-            var alphaOp = Take(",") ? ReadEnum<ShaderPreviewBlendOp>() : op;
+            bool separateAlphaOp = Take(",");
+            var alphaOp = separateAlphaOp ? ReadEnum<ShaderPreviewBlendOp>() : op;
             if (rtIndex == 0)
             {
+                _hasExplicitSeparateAlphaOp = separateAlphaOp;
                 State = State with { Operation = op, AlphaOperation = alphaOp };
+            }
+            else
+            {
+                _rtOverrides ??= new Dictionary<int, RtBlendOverride>();
+                var ov = _rtOverrides.GetValueOrDefault(rtIndex);
+                ov.HasOp = true;
+                ov.Operation = op;
+                ov.AlphaOperation = alphaOp;
+                _rtOverrides[rtIndex] = ov;
             }
         }
 
@@ -419,19 +539,37 @@ namespace AssetStudio
             {
                 int rtIndex = ReadRenderTargetIndex();
                 byte numericMask = (byte)(((unityMask & 1) << 3) | ((unityMask & 2) << 1) | ((unityMask & 4) >> 1) | ((unityMask & 8) >> 3));
-                return rtIndex == 0 ? numericMask : State.ColorMask;
+                if (rtIndex == 0)
+                {
+                    return numericMask;
+                }
+                _rtOverrides ??= new Dictionary<int, RtBlendOverride>();
+                var numericOv = _rtOverrides.GetValueOrDefault(rtIndex);
+                numericOv.HasColorMask = true;
+                numericOv.ColorMask = numericMask;
+                _rtOverrides[rtIndex] = numericOv;
+                return State.ColorMask;
             }
             byte mask = 0;
             foreach (char channel in channels)
             {
-                mask |= channel switch
+                mask |= char.ToUpperInvariant(channel) switch
                 {
                     'R' => (byte)1, 'G' => (byte)2, 'B' => (byte)4, 'A' => (byte)8,
                     _ => throw Unsupported($"ColorMask {channels}")
                 };
             }
             int targetIndex = ReadRenderTargetIndex();
-            return targetIndex == 0 ? mask : State.ColorMask;
+            if (targetIndex == 0)
+            {
+                return mask;
+            }
+            _rtOverrides ??= new Dictionary<int, RtBlendOverride>();
+            var ov = _rtOverrides.GetValueOrDefault(targetIndex);
+            ov.HasColorMask = true;
+            ov.ColorMask = mask;
+            _rtOverrides[targetIndex] = ov;
+            return State.ColorMask;
         }
 
         private int ReadRenderTargetIndex()
@@ -439,6 +577,10 @@ namespace AssetStudio
             if (int.TryParse(Peek(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int index) && index >= 0)
             {
                 Read();
+                if (index >= 8)
+                {
+                    throw Unsupported($"render target index {index}");
+                }
                 return index;
             }
             return 0;
