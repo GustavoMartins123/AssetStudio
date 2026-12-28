@@ -1551,9 +1551,122 @@ namespace AssetStudio
 
             Variant SelectStage(ShaderPreviewProgramKind kind)
             {
-                var matches = MatchVariants(definition.GetVariants(kind), variant => variant.Keywords, enabledKeywords, pass, kind);
+                var variants = definition.GetVariants(kind);
+                if (variants.Length == 0)
+                {
+                    throw new NotSupportedException($"Pass '{pass.DisplayName}' has no exact D3D11 {kind.ToString().ToLowerInvariant()} variant for [].");
+                }
+
+                List<Variant>? candidates = null;
+                int enabledCount = enabledKeywords.Count;
+                if (enabledCount == 0)
+                {
+                    for (int i = 0; i < variants.Length; i++)
+                    {
+                        if (variants[i].Keywords.Length == 0)
+                        {
+                            (candidates ??= new List<Variant>(2)).Add(variants[i]);
+                        }
+                    }
+                    if (candidates == null || candidates.Count == 0)
+                    {
+                        throw new NotSupportedException($"Pass '{pass.DisplayName}' has no exact D3D11 {kind.ToString().ToLowerInvariant()} variant for [].");
+                    }
+                }
+                else
+                {
+                    var enabledArr = new string[enabledCount];
+                    int idx = 0;
+                    foreach (string kw in enabledKeywords)
+                    {
+                        enabledArr[idx++] = kw;
+                    }
+                    Span<bool> seenInStage = enabledCount <= 256 ? stackalloc bool[enabledCount] : new bool[enabledCount];
+                    int seenCount = 0;
+                    bool allSeen = false;
+
+                    for (int i = 0; i < variants.Length; i++)
+                    {
+                        var v = variants[i];
+                        var kws = v.Keywords;
+                        int kwLen = kws.Length;
+                        bool subset = true;
+                        for (int j = 0; j < kwLen; j++)
+                        {
+                            string kw = kws[j];
+                            if (!enabledKeywords.Contains(kw))
+                            {
+                                subset = false;
+                                if (allSeen)
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (!allSeen)
+                            {
+                                for (int e = 0; e < enabledCount; e++)
+                                {
+                                    if (!seenInStage[e] && string.Equals(enabledArr[e], kw, StringComparison.Ordinal))
+                                    {
+                                        seenInStage[e] = true;
+                                        seenCount++;
+                                        if (seenCount == enabledCount)
+                                        {
+                                            allSeen = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (subset && kwLen >= seenCount)
+                        {
+                            (candidates ??= new List<Variant>(2)).Add(v);
+                        }
+                    }
+
+                    if (candidates == null || candidates.Count == 0)
+                    {
+                        var missingList = new List<string>(seenCount);
+                        for (int e = 0; e < enabledCount; e++)
+                        {
+                            if (seenInStage[e])
+                            {
+                                missingList.Add(enabledArr[e]);
+                            }
+                        }
+                        missingList.Sort(StringComparer.Ordinal);
+                        throw new NotSupportedException($"Pass '{pass.DisplayName}' has no exact D3D11 {kind.ToString().ToLowerInvariant()} variant for [{string.Join(", ", missingList)}].");
+                    }
+
+                    if (seenCount > 0)
+                    {
+                        var expectedSet = new HashSet<string>(seenCount, StringComparer.Ordinal);
+                        for (int e = 0; e < enabledCount; e++)
+                        {
+                            if (seenInStage[e])
+                            {
+                                expectedSet.Add(enabledArr[e]);
+                            }
+                        }
+                        candidates.RemoveAll(v => !expectedSet.SetEquals(v.Keywords));
+                        if (candidates.Count == 0)
+                        {
+                            var missingList = expectedSet.Order(StringComparer.Ordinal);
+                            throw new NotSupportedException($"Pass '{pass.DisplayName}' has no exact D3D11 {kind.ToString().ToLowerInvariant()} variant for [{string.Join(", ", missingList)}].");
+                        }
+                    }
+                }
+
+                if (candidates.Count == 1)
+                {
+                    return candidates[0];
+                }
+                var matches = candidates.ToArray();
                 var eligible = matches.Where(variant => variant.Tier is 0 or PreviewHardwareTier).ToArray();
-                if (eligible.Length == 0 && matches.Length > 0)
+                if (eligible.Length == 0)
                 {
                     int bestTier = matches.Max(variant => variant.Tier);
                     eligible = matches.Where(variant => variant.Tier == bestTier).ToArray();
