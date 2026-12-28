@@ -164,7 +164,39 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                 VertexStride: 0));
 
-        private bool NeedsD3D11DepthStencil() => _stencilMaterialCount > 0;
+        private bool NeedsD3D11DepthStencil()
+        {
+            if (_stencilMaterialCount > 0 || _stencilFallbackMaterialCount > 0)
+            {
+                return true;
+            }
+            if (_urpFeatureMaterials.Count > 0)
+            {
+                foreach (var mat in _urpFeatureMaterials.Values)
+                {
+                    if (mat.UsesStencil)
+                    {
+                        return true;
+                    }
+                }
+            }
+            var urpFeatures = _frameContext.ResolvedUrpFeatures;
+            if (urpFeatures != null)
+            {
+                for (int i = 0; i < urpFeatures.Count; i++)
+                {
+                    if (urpFeatures[i].IsActive && urpFeatures[i].OverrideStencil)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return _frameContext.HdrpLitApv
+                || _apvStencilMarkPipelines.Count > 0
+                || _advApvApplyMaskedPipeline.IsValid
+                || _apvStencilClearPipeline.IsValid
+                || NeedsSceneDepthStencilForGpuUi();
+        }
 
         private void CopyTargetToOpaqueCopy()
         {

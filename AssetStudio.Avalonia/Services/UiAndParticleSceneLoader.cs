@@ -27,7 +27,6 @@ public sealed record UiOrParticleTargetDescriptor(
 public static class UiAndParticleSceneLoader
 {
     private const int DefaultMaxSubtreeNodes = int.MaxValue;
-    private const int MaxAncestorHops = 64;
 
     private static readonly object ExternalLoadGate = new();
     private static readonly ConditionalWeakTable<AssetsManager, ConcurrentDictionary<string, Lazy<AssemblyLoader?>>> AutoAssemblyLoadersByManager = new();
@@ -588,12 +587,13 @@ public static class UiAndParticleSceneLoader
 
         if (currentTr != null && (walkUpToCanvas || walkUpToParticleRoot))
         {
-            var visitedParents = new HashSet<long> { currentTr.m_PathID };
+            var visitedParents = new HashSet<(SerializedFile?, long)> { (currentTr.assetsFile, currentTr.m_PathID) };
+            var visitedTransforms = new HashSet<Transform>(ReferenceEqualityComparer.Instance) { currentTr };
             var walkTr = currentTr;
             GameObject? highestCanvasGo = GameObjectHasClassIdFast(seedGo, ClassIDType.Canvas) ? seedGo : null;
             GameObject? highestParticleGo = GameObjectHasClassIdFast(seedGo, ClassIDType.ParticleSystem) ? seedGo : null;
 
-            for (int hop = 0; hop < MaxAncestorHops; hop++)
+            while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (walkTr.m_Father == null || walkTr.m_Father.IsNull || walkTr.m_Father.m_FileID != 0)
@@ -602,13 +602,13 @@ public static class UiAndParticleSceneLoader
                 }
 
                 long fatherPathId = walkTr.m_Father.m_PathID;
-                if (!visitedParents.Add(fatherPathId))
+                if (!visitedParents.Add((walkTr.assetsFile, fatherPathId)))
                 {
                     break;
                 }
 
                 var parentTr = MaterializeSingleObject(walkTr.assetsFile, fatherPathId, cacheInFile: false, readerScope.GetOrClone(walkTr.assetsFile)) as Transform;
-                if (parentTr == null)
+                if (parentTr == null || !visitedTransforms.Add(parentTr))
                 {
                     break;
                 }
@@ -1159,12 +1159,14 @@ public static class UiAndParticleSceneLoader
             long rootCompPathId = compPathId;
             var tr = go.m_Transform;
             var visited = new HashSet<long>();
+            var visitedTransforms = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
             if (tr != null)
             {
                 visited.Add(tr.m_PathID);
+                visitedTransforms.Add(tr);
                 var cur = tr;
                 var sharedReader = readerScope.GetOrClone(sf);
-                for (int hop = 0; hop < MaxAncestorHops; hop++)
+                while (true)
                 {
                     if (cur.m_Father == null || cur.m_Father.IsNull || cur.m_Father.m_FileID != 0)
                     {
@@ -1177,7 +1179,7 @@ public static class UiAndParticleSceneLoader
                     }
 
                     var parentTr = MaterializeSingleObject(sf, cur.m_Father.m_PathID, cacheInFile: false, sharedReader) as Transform;
-                    if (parentTr == null)
+                    if (parentTr == null || !visitedTransforms.Add(parentTr))
                     {
                         break;
                     }
@@ -1263,8 +1265,9 @@ public static class UiAndParticleSceneLoader
 
         var sharedReader = readerScope.GetOrClone(sf);
         var visited = new HashSet<long> { tr.m_PathID };
+        var visitedTransforms = new HashSet<Transform>(ReferenceEqualityComparer.Instance) { tr };
         var cur = tr;
-        for (int hop = 0; hop < MaxAncestorHops; hop++)
+        while (true)
         {
             if (cur.m_Father == null || cur.m_Father.IsNull || cur.m_Father.m_FileID != 0)
             {
@@ -1277,7 +1280,7 @@ public static class UiAndParticleSceneLoader
             }
 
             var parentTr = MaterializeSingleObject(sf, cur.m_Father.m_PathID, cacheInFile: false, sharedReader) as Transform;
-            if (parentTr == null)
+            if (parentTr == null || !visitedTransforms.Add(parentTr))
             {
                 return false;
             }
@@ -1295,7 +1298,5 @@ public static class UiAndParticleSceneLoader
 
             cur = parentTr;
         }
-
-        return false;
     }
 }

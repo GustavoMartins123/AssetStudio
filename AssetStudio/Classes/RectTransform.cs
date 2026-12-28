@@ -21,5 +21,9 @@ namespace AssetStudio
             m_SizeDelta = reader.ReadVector2();
             m_Pivot = reader.ReadVector2();
         }
+
+        public Vector2 OffsetMin => m_AnchoredPosition - m_SizeDelta * m_Pivot;
+
+        public Vector2 OffsetMax => m_AnchoredPosition + m_SizeDelta * new Vector2(1f - m_Pivot.X, 1f - m_Pivot.Y);
     }
 }

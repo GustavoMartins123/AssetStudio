@@ -770,6 +770,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _warnedMissingDepthNormals = false;
                 ReleaseDiagnosticResources();
                 ReleaseHighlightPlusResources();
+                ResetParticleGpuResources(releasePipelines: false);
+                ResetUiGpuResources(releasePipelines: false);
+                SetSortingLayerRegistry(null);
 
                 for (int i = 0; i < _renderedSetRing.Length; i++)
                 {
@@ -824,6 +827,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DisposeEnvironmentResources();
                     DisposeFallbackPbrResources();
                     DisposeWalkAvatarResources();
+                    ResetParticleGpuResources(releasePipelines: true);
+                    ResetUiGpuResources(releasePipelines: true);
+                    SetSortingLayerRegistry(null);
                     DisposePickResources();
                     _preTonemapHdrReady = false;
                     _diagnosticPostFxBuffer = Scene3DPostFxDiagnosticBuffer.None;

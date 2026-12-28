@@ -113,32 +113,64 @@ public sealed class UnityUiReconstructionService
 
     public static float ComputeCanvasScaleFactor(UiCanvasSettings settings, float viewportWidth, float viewportHeight)
     {
+        return ComputeCanvasScaleFactor(settings, viewportWidth, viewportHeight, screenDpi: 0f);
+    }
+
+    public static float ComputeCanvasScaleFactor(UiCanvasSettings settings, float viewportWidth, float viewportHeight, float screenDpi)
+    {
         if (settings == null)
         {
             return 1f;
         }
 
-        float safeW = viewportWidth > 0f && !float.IsNaN(viewportWidth) ? viewportWidth : 1920f;
-        float safeH = viewportHeight > 0f && !float.IsNaN(viewportHeight) ? viewportHeight : 1080f;
+        float safeW = viewportWidth > 0f && float.IsFinite(viewportWidth) ? viewportWidth : 1920f;
+        float safeH = viewportHeight > 0f && float.IsFinite(viewportHeight) ? viewportHeight : 1080f;
 
         switch (settings.ScaleMode)
         {
             case UiScaleMode.ScaleWithScreenSize:
             {
-                float refW = settings.ReferenceResolutionX > 0f ? settings.ReferenceResolutionX : 800f;
-                float refH = settings.ReferenceResolutionY > 0f ? settings.ReferenceResolutionY : 600f;
-                float match = Math.Clamp(settings.MatchWidthOrHeight, 0f, 1f);
-                float logWidth = MathF.Log2(safeW / refW);
-                float logHeight = MathF.Log2(safeH / refH);
-                float logWeightedAverage = logWidth + (logHeight - logWidth) * match;
-                float factor = MathF.Pow(2f, logWeightedAverage);
-                return factor > 0f && !float.IsNaN(factor) && !float.IsInfinity(factor) ? factor : 1f;
+                float refW = settings.ReferenceResolutionX > 0f && float.IsFinite(settings.ReferenceResolutionX) ? settings.ReferenceResolutionX : 800f;
+                float refH = settings.ReferenceResolutionY > 0f && float.IsFinite(settings.ReferenceResolutionY) ? settings.ReferenceResolutionY : 600f;
+                float factor = settings.ScreenMatchMode switch
+                {
+                    UiScreenMatchMode.Expand => MathF.Min(safeW / refW, safeH / refH),
+                    UiScreenMatchMode.Shrink => MathF.Max(safeW / refW, safeH / refH),
+                    _ => ComputeWeightedScaleFactor(safeW, safeH, refW, refH, settings.MatchWidthOrHeight)
+                };
+                return factor > 0f && float.IsFinite(factor) ? factor : 1f;
+            }
+            case UiScaleMode.ConstantPhysicalSize:
+            {
+                float currentDpi = screenDpi > 0f && float.IsFinite(screenDpi)
+                    ? screenDpi
+                    : (settings.ScreenDpi > 0f && float.IsFinite(settings.ScreenDpi)
+                        ? settings.ScreenDpi
+                        : (settings.FallbackScreenDpi > 0f && float.IsFinite(settings.FallbackScreenDpi) ? settings.FallbackScreenDpi : 96f));
+                float unitDpi = settings.PhysicalUnit switch
+                {
+                    UiPhysicalUnit.Centimeters => 2.54f,
+                    UiPhysicalUnit.Millimeters => 25.4f,
+                    UiPhysicalUnit.Inches => 1f,
+                    UiPhysicalUnit.Points => 72f,
+                    UiPhysicalUnit.Picas => 6f,
+                    _ => 72f
+                };
+                float factor = currentDpi / unitDpi;
+                return factor > 0f && float.IsFinite(factor) ? factor : 1f;
             }
             case UiScaleMode.ConstantPixelSize:
-            case UiScaleMode.ConstantPhysicalSize:
             default:
-                return settings.ScaleFactor > 0f && !float.IsNaN(settings.ScaleFactor) ? settings.ScaleFactor : 1f;
+                return settings.ScaleFactor > 0f && float.IsFinite(settings.ScaleFactor) ? settings.ScaleFactor : 1f;
         }
+    }
+
+    private static float ComputeWeightedScaleFactor(float width, float height, float refWidth, float refHeight, float matchWidthOrHeight)
+    {
+        float match = float.IsFinite(matchWidthOrHeight) ? Math.Clamp(matchWidthOrHeight, 0f, 1f) : 0.5f;
+        float logWidth = MathF.Log2(width / refWidth);
+        float logHeight = MathF.Log2(height / refHeight);
+        return MathF.Pow(2f, logWidth + (logHeight - logWidth) * match);
     }
 
     public static void ComputeLayoutRects(UiCanvasDocument document)
@@ -378,17 +410,18 @@ public sealed class UnityUiReconstructionService
             sb.Append("  m_Enabled: 1\n");
             sb.Append("  serializedVersion: 3\n");
             sb.Append("  m_RenderMode: ").Append(((int)cs.RenderMode).ToString(CultureInfo.InvariantCulture)).Append('\n');
-            sb.Append("  m_Camera: {fileID: 0}\n");
-            sb.Append("  m_PlaneDistance: 100\n");
+            long localCamFileId = cs.CameraFileId == 0 ? cs.CameraPathId : 0L;
+            sb.Append("  m_Camera: {fileID: ").Append(localCamFileId.ToString(CultureInfo.InvariantCulture)).Append("}\n");
+            sb.Append("  m_PlaneDistance: ").Append(FormatFloat(cs.PlaneDistance, 100f)).Append('\n');
             sb.Append("  m_PixelPerfect: ").Append(cs.PixelPerfect ? "1\n" : "0\n");
             sb.Append("  m_ReceivesEvents: 1\n");
-            sb.Append("  m_OverrideSorting: 0\n");
+            sb.Append("  m_OverrideSorting: ").Append(cs.OverrideSorting ? "1\n" : "0\n");
             sb.Append("  m_OverridePixelPerfect: 0\n");
             sb.Append("  m_SortingBucketNormalizedSize: 0\n");
-            sb.Append("  m_AdditionalShaderChannelsFlag: 25\n");
-            sb.Append("  m_SortingLayerID: 0\n");
+            sb.Append("  m_AdditionalShaderChannelsFlag: ").Append(cs.AdditionalShaderChannelsFlag.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("  m_SortingLayerID: ").Append(cs.SortingLayerId.ToString(CultureInfo.InvariantCulture)).Append('\n');
             sb.Append("  m_SortingOrder: ").Append(cs.SortOrder.ToString(CultureInfo.InvariantCulture)).Append('\n');
-            sb.Append("  m_TargetDisplay: 0\n");
+            sb.Append("  m_TargetDisplay: ").Append(cs.TargetDisplay.ToString(CultureInfo.InvariantCulture)).Append('\n');
         }
 
         // 4. CanvasRenderer (classID 222)
@@ -736,8 +769,26 @@ public sealed class UnityUiReconstructionService
             2 => UiCanvasRenderMode.WorldSpace,
             _ => UiCanvasRenderMode.ScreenSpaceOverlay
         };
+
+        var camDict = GetNestedDictionary(fields, "m_Camera");
+        if (camDict != null)
+        {
+            settings.CameraFileId = ReadInt(camDict, "m_FileID", settings.CameraFileId);
+            settings.CameraPathId = ReadLong(camDict, "m_PathID", settings.CameraPathId);
+        }
+
+        float planeDist = ReadFloat(fields, "m_PlaneDistance", settings.PlaneDistance);
+        if (planeDist > 0f && float.IsFinite(planeDist))
+        {
+            settings.PlaneDistance = planeDist;
+        }
+
+        settings.SortingLayerId = ReadInt(fields, "m_SortingLayerID", settings.SortingLayerId);
         settings.SortOrder = ReadInt(fields, "m_SortingOrder", settings.SortOrder);
+        settings.TargetDisplay = ReadInt(fields, "m_TargetDisplay", settings.TargetDisplay);
         settings.PixelPerfect = ReadBool(fields, "m_PixelPerfect", settings.PixelPerfect);
+        settings.OverrideSorting = ReadBool(fields, "m_OverrideSorting", settings.OverrideSorting);
+        settings.AdditionalShaderChannelsFlag = ReadInt(fields, "m_AdditionalShaderChannelsFlag", settings.AdditionalShaderChannelsFlag);
         return settings;
     }
 
@@ -768,7 +819,44 @@ public sealed class UnityUiReconstructionService
             settings.ScaleFactor = scaleFactor;
         }
 
+        int screenMatchRaw = ReadInt(fields, "m_ScreenMatchMode", (int)settings.ScreenMatchMode);
+        settings.ScreenMatchMode = screenMatchRaw switch
+        {
+            1 => UiScreenMatchMode.Expand,
+            2 => UiScreenMatchMode.Shrink,
+            _ => UiScreenMatchMode.MatchWidthOrHeight
+        };
+
         settings.MatchWidthOrHeight = Math.Clamp(ReadFloat(fields, "m_MatchWidthOrHeight", settings.MatchWidthOrHeight), 0f, 1f);
+
+        int physUnitRaw = ReadInt(fields, "m_PhysicalUnit", (int)settings.PhysicalUnit);
+        settings.PhysicalUnit = physUnitRaw switch
+        {
+            0 => UiPhysicalUnit.Centimeters,
+            1 => UiPhysicalUnit.Millimeters,
+            2 => UiPhysicalUnit.Inches,
+            3 => UiPhysicalUnit.Points,
+            4 => UiPhysicalUnit.Picas,
+            _ => UiPhysicalUnit.Points
+        };
+
+        float fallbackDpi = ReadFloat(fields, "m_FallbackScreenDPI", ReadFloat(fields, "m_FallbackSpriteDPI", settings.FallbackScreenDpi));
+        if (fallbackDpi > 0f && float.IsFinite(fallbackDpi))
+        {
+            settings.FallbackScreenDpi = fallbackDpi;
+        }
+
+        float defaultSpriteDpi = ReadFloat(fields, "m_DefaultSpriteDPI", settings.DefaultSpriteDpi);
+        if (defaultSpriteDpi > 0f && float.IsFinite(defaultSpriteDpi))
+        {
+            settings.DefaultSpriteDpi = defaultSpriteDpi;
+        }
+
+        float refPpu = ReadFloat(fields, "m_ReferencePixelsPerUnit", settings.ReferencePixelsPerUnit);
+        if (refPpu > 0f && float.IsFinite(refPpu))
+        {
+            settings.ReferencePixelsPerUnit = refPpu;
+        }
     }
 
     private static UiTextMeshProData ExtractTextMeshProData(MonoBehaviour mb, OrderedDictionary? fields, bool isTextMeshPro)
@@ -918,10 +1006,20 @@ public sealed class UnityUiReconstructionService
     private static bool HasAncestorCanvas(GameObject go)
     {
         var current = go.m_Transform;
-        int guard = 0;
-        while (current != null && guard++ < 256)
+        var visited = new HashSet<(SerializedFile?, long)>();
+        if (current != null)
+        {
+            visited.Add((current.assetsFile, current.m_PathID));
+        }
+
+        while (current != null)
         {
             if (current.m_Father == null || current.m_Father.IsNull || !current.m_Father.TryGet(out var parent) || parent == null)
+            {
+                return false;
+            }
+
+            if (!visited.Add((parent.assetsFile, parent.m_PathID)))
             {
                 return false;
             }

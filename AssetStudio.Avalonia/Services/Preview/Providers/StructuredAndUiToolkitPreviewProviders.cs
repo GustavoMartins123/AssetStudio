@@ -15,8 +15,10 @@ using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Preview;
 using AssetStudio.Avalonia.Services.Preview.Pipeline;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Scripting;
+using SkiaSharp;
 
 namespace AssetStudio.Avalonia.Services.Preview.Providers
 {
@@ -75,6 +77,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
 
     public sealed class UiToolkitPreviewPayload : IDisposable
     {
+        private int _disposed;
+
         public UiToolkitAssetKind Kind { get; init; }
         public string FormattedContent { get; init; } = string.Empty;
         public string SummaryText { get; init; } = string.Empty;
@@ -84,9 +88,21 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
         public IReadOnlyList<UiToolkitColorSwatch> ColorSwatches { get; init; } = Array.Empty<UiToolkitColorSwatch>();
         public IReadOnlyDictionary<string, string> Bindings { get; init; } = new Dictionary<string, string>(StringComparer.Ordinal);
         public MonoBehaviourTreeBuildResult? PropertyTree { get; init; }
+        public UiToolkitComputedDocument? ComputedDocument { get; init; }
+        public SKBitmap? RenderedPreviewBitmap { get; init; }
+        public bool OwnsRenderedPreviewBitmap { get; init; } = true;
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            if (OwnsRenderedPreviewBitmap)
+            {
+                RenderedPreviewBitmap?.Dispose();
+            }
         }
     }
 
@@ -1178,12 +1194,13 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             };
 
             long managedBytes = (long)payload.FormattedContent.Length * 2L + (long)(payload.PropertyTree?.TotalNodeCount ?? 0) * 128L;
+            long bitmapBytes = PreviewProviderSupport.EstimateBitmapBytes(payload.RenderedPreviewBitmap);
             return ValueTask.FromResult(new PreviewPreparedData(
                 providerId: DefaultProviderId,
                 surfaceKind: PreviewSurfaceKind.UiToolkit,
                 data: payload,
                 sourceKind: decoded.SourceKind,
-                estimatedMemory: new PreviewMemorySnapshot(managedBytes, 0, 0, 0, 0, 0),
+                estimatedMemory: new PreviewMemorySnapshot(managedBytes, bitmapBytes, 0, 0, 0, 0),
                 ownsData: true));
         }
 
@@ -1241,7 +1258,10 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     ["RuleCount"] = payload.RuleCount,
                     ["ColorSwatches"] = payload.ColorSwatches,
                     ["Bindings"] = payload.Bindings,
-                    ["PropertyTree"] = payload.PropertyTree
+                    ["PropertyTree"] = payload.PropertyTree,
+                    ["ComputedDocument"] = payload.ComputedDocument,
+                    ["RenderedPreviewBitmap"] = payload.RenderedPreviewBitmap,
+                    ["HasVisualPreview"] = payload.RenderedPreviewBitmap != null
                 }
             };
         }
@@ -1436,13 +1456,28 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 elementCount = CountOccurrences(rawUxml, "<");
             }
 
+            UiToolkitComputedDocument? computedDoc = null;
+            SKBitmap? rendered = null;
+            try
+            {
+                computedDoc = Scene3DUiToolkitLayoutRenderer.LoadFromRawUxml(rawUxml);
+                rendered = Scene3DUiToolkitLayoutRenderer.RenderToBitmap(computedDoc, 1280, 720);
+            }
+            catch
+            {
+                rendered?.Dispose();
+                rendered = null;
+            }
+
             return new UiToolkitPreviewPayload
             {
                 Kind = UiToolkitAssetKind.RawUxmlTextAsset,
                 FormattedContent = formatted,
                 SummaryText = $"UXML • {elementCount} elements • {templateCount} templates",
                 ElementCount = elementCount,
-                TemplateCount = templateCount
+                TemplateCount = templateCount,
+                ComputedDocument = computedDoc,
+                RenderedPreviewBitmap = rendered
             };
         }
 
@@ -1597,6 +1632,22 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
 
             sb.Append("</ui:UXML>");
 
+            UiToolkitComputedDocument? computedDoc = null;
+            SKBitmap? rendered = null;
+            try
+            {
+                computedDoc = Scene3DUiToolkitLayoutRenderer.LoadFromVisualTreeFields(
+                    mono?.m_Name ?? "VisualTreeAsset",
+                    fields,
+                    mono?.assetsFile);
+                rendered = Scene3DUiToolkitLayoutRenderer.RenderToBitmap(computedDoc, 1280, 720);
+            }
+            catch
+            {
+                rendered?.Dispose();
+                rendered = null;
+            }
+
             return new UiToolkitPreviewPayload
             {
                 Kind = UiToolkitAssetKind.VisualTreeAsset,
@@ -1604,7 +1655,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 SummaryText = $"VisualTreeAsset • {nodes.Count} elements • {templateCount} template instances • {usings.Count} template imports",
                 ElementCount = nodes.Count,
                 TemplateCount = templateCount + usings.Count,
-                PropertyTree = tree
+                PropertyTree = tree,
+                ComputedDocument = computedDoc,
+                RenderedPreviewBitmap = rendered
             };
         }
 
@@ -1935,13 +1988,33 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             AddBinding(sb, bindings, "Parent UI", FormatPPtrSummary(fields, "m_ParentUI", mono?.assetsFile));
             AddBinding(sb, bindings, "Sorting Order", ReadFloat(fields, "m_SortingOrder").ToString("0.##", CultureInfo.InvariantCulture));
 
+            UiToolkitComputedDocument? computedDoc = null;
+            SKBitmap? rendered = null;
+            if (mono != null)
+            {
+                try
+                {
+                    computedDoc = Scene3DUiToolkitLayoutRenderer.LoadFromUiDocument(mono);
+                    int rw = computedDoc.PanelSettings.ReferenceResolution.X > 1f ? (int)MathF.Round(computedDoc.PanelSettings.ReferenceResolution.X) : 1280;
+                    int rh = computedDoc.PanelSettings.ReferenceResolution.Y > 1f ? (int)MathF.Round(computedDoc.PanelSettings.ReferenceResolution.Y) : 720;
+                    rendered = Scene3DUiToolkitLayoutRenderer.RenderToBitmap(computedDoc, rw, rh);
+                }
+                catch
+                {
+                    rendered?.Dispose();
+                    rendered = null;
+                }
+            }
+
             return new UiToolkitPreviewPayload
             {
                 Kind = UiToolkitAssetKind.UIDocument,
                 FormattedContent = sb.ToString().TrimEnd(),
                 SummaryText = $"UIDocument • {bindings.Count} bindings",
                 Bindings = bindings,
-                PropertyTree = tree
+                PropertyTree = tree,
+                ComputedDocument = computedDoc,
+                RenderedPreviewBitmap = rendered
             };
         }
 

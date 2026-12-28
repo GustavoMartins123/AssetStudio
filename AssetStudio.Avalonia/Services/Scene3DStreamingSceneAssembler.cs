@@ -200,6 +200,11 @@ public static class Scene3DStreamingSceneAssembler
         public System.Numerics.Vector3 ProbeAnchorWorldPos;
         public Scene3DAssetRef LightProbeVolumeOverride = Scene3DAssetRef.Empty;
         public uint RenderingLayerMask = 1;
+        public uint SortingLayerID;
+        public short SortingLayer;
+        public short SortingOrder;
+        public int RendererPriority;
+        public float SortingFudge { get; set; }
         public bool HasAdditionalVertexStreams;
         public int LodGroupIndex = -1;
         public uint LodMask;
@@ -225,6 +230,17 @@ public static class Scene3DStreamingSceneAssembler
         bool EnableTreeColliders,
         int TerrainDataFileId,
         long TerrainDataPathId);
+
+    private readonly record struct TerrainTileBuildMeta(
+        int GroupingId,
+        bool AllowAutoConnect,
+        float HeightmapPixelError,
+        int HeightmapMinimumLodSimplification,
+        int HeightmapMaximumLod,
+        bool DrawTreesAndFoliage,
+        float DetailObjectDensity,
+        float DetailObjectDistance,
+        float TreeDistance);
 
     private sealed class PendingTerrainColliderRecord
     {
@@ -459,7 +475,8 @@ public static class Scene3DStreamingSceneAssembler
 
             float y0 = Math.Max((short)0, minH) * unit;
             float y1 = Math.Max((short)0, maxH) * unit;
-            var localMin = new System.Numerics.Vector3(-cellsX * map.m_Scale.X, Math.Min(y0, y1), 0f);
+            float thickness = float.IsFinite(map.m_Thickness) && map.m_Thickness > 0f ? map.m_Thickness : 0f;
+            var localMin = new System.Numerics.Vector3(-cellsX * map.m_Scale.X, Math.Min(y0, y1) - thickness, 0f);
             var localMax = new System.Numerics.Vector3(0f, Math.Max(y0, y1), cellsZ * map.m_Scale.Z);
             Scene3DSceneBuilder.TransformAabb(localMin, localMax, worldMatrix, out worldMin, out worldMax);
         }
@@ -643,12 +660,18 @@ public static class Scene3DStreamingSceneAssembler
 
         var pendingRenderers = new List<PendingRendererRecord>(512);
         var terrains = new List<Scene3DTerrainPlacement>();
+        var terrainTileMetas = new List<TerrainTileBuildMeta>();
+        var sortingLayers = SceneSortingLayerRegistry.Empty;
         var pendingTerrainColliders = new List<PendingTerrainColliderRecord>();
         var pendingPrimitiveColliders = new List<PendingPrimitiveColliderRecord>(64);
         var pendingMeshColliders = new List<PendingMeshColliderRecord>(64);
         var collectedLights = new List<Scene3DLightInfo>(32);
         var collectedProbes = new List<Scene3DReflectionProbeInfo>(8);
         var collectedLppvs = new List<Scene3DLightProbeProxyVolumeInfo>();
+        var collectedParticleSystems = new List<Scene3DAssetRef>();
+        var collectedTrailAndLines = new List<Scene3DAssetRef>();
+        var collectedCanvases = new List<Scene3DAssetRef>();
+        var collectedUiDocuments = new List<Scene3DAssetRef>();
         IReadOnlyList<Scene3DLodGroupInfo>? extractedLodGroups = null;
         Scene3DEnvironmentInfo? environment = null;
         var lightmaps = new List<Scene3DLightmapEntry>();
@@ -794,12 +817,17 @@ public static class Scene3DStreamingSceneAssembler
                     mainAssetsManager,
                     pendingRenderers,
                     terrains,
+                    terrainTileMetas,
                     pendingTerrainColliders,
                     pendingPrimitiveColliders,
                     pendingMeshColliders,
                     collectedLights,
                     collectedProbes,
                     collectedLppvs,
+                    collectedParticleSystems,
+                    collectedTrailAndLines,
+                    collectedCanvases,
+                    collectedUiDocuments,
                     out extractedLodGroups,
                     ResolveSceneAssetRef,
                     loadedSceneFiles,
@@ -823,6 +851,7 @@ public static class Scene3DStreamingSceneAssembler
                     collectedProbes,
                     ResolveSceneMaterialMeta,
                     lightProbeProxyVolumes: collectedLppvs);
+                sortingLayers = SceneSortingLayerRegistry.LoadFromSerializedFiles(CollectSortingLayerCandidateFiles(loadedSceneFiles, mainAssetsManager));
             }
             else if (descriptor != null)
             {
@@ -883,12 +912,17 @@ public static class Scene3DStreamingSceneAssembler
                         mainAssetsManager,
                         pendingRenderers,
                         terrains,
+                        terrainTileMetas,
                         pendingTerrainColliders,
                         pendingPrimitiveColliders,
                         pendingMeshColliders,
                         collectedLights,
                         collectedProbes,
                         collectedLppvs,
+                        collectedParticleSystems,
+                        collectedTrailAndLines,
+                        collectedCanvases,
+                        collectedUiDocuments,
                         out extractedLodGroups,
                         ResolveSceneAssetRef,
                         materializedFiles,
@@ -915,6 +949,7 @@ public static class Scene3DStreamingSceneAssembler
                     ResolveSceneMaterialMeta,
                     alreadyOpenScope: sceneScope,
                     lightProbeProxyVolumes: collectedLppvs);
+                sortingLayers = SceneSortingLayerRegistry.LoadFromSerializedFiles(CollectSortingLayerCandidateFiles(materializedFiles, mainAssetsManager));
 
                 // Release all materialized Pass-1 GameObjects, Transforms, Renderers, Lights & LODGroups BEFORE Pass 2+3
                 // while keeping sceneScope's FileReaders & ObjectInfoDic alive for zero-reopen in-scene Material/Shader/Mesh reads!
@@ -926,9 +961,13 @@ public static class Scene3DStreamingSceneAssembler
 
             if (terrains.Count == 0 && pendingTerrainColliders.Count == 0 && pendingRenderers.Count == 0 && pendingPrimitiveColliders.Count == 0 && pendingMeshColliders.Count == 0)
             {
+                var emptySortingLayers = sortingLayers.Count > 0
+                    ? sortingLayers.Entries.Select(e => new Scene3DSortingLayerEntry(e.UniqueId, e.Name, e.Order, e.Locked)).ToArray()
+                    : Array.Empty<Scene3DSortingLayerEntry>();
                 return new Scene3DPreviewSnapshot
                 {
                     SceneTitle = sceneTitle,
+                    SortingLayers = emptySortingLayers,
                     SkippedLodRendererCount = skippedLodCount,
                     SkippedAuxiliaryRendererCount = skippedAuxCount,
                     UnassignedMeshRendererCount = unassignedMeshRenderers,
@@ -936,7 +975,11 @@ public static class Scene3DStreamingSceneAssembler
                     Environment = environment,
                     Lightmaps = lightmaps,
                     ReflectionProbes = collectedProbes,
-                    LodGroups = extractedLodGroups is { Count: > 0 } ? extractedLodGroups : null
+                    LodGroups = extractedLodGroups is { Count: > 0 } ? extractedLodGroups : null,
+                    ParticleSystems = collectedParticleSystems.Count > 0 ? collectedParticleSystems : Array.Empty<Scene3DAssetRef>(),
+                    TrailAndLineRenderers = collectedTrailAndLines.Count > 0 ? collectedTrailAndLines : Array.Empty<Scene3DAssetRef>(),
+                    Canvases = collectedCanvases.Count > 0 ? collectedCanvases : Array.Empty<Scene3DAssetRef>(),
+                    UiDocuments = collectedUiDocuments.Count > 0 ? collectedUiDocuments : Array.Empty<Scene3DAssetRef>()
                 };
             }
 
@@ -1010,15 +1053,21 @@ public static class Scene3DStreamingSceneAssembler
                 sceneTitle,
                 pendingRenderers,
                 terrains,
+                terrainTileMetas,
                 pendingTerrainColliders,
                 resolveDiskPathByFileName,
                 pendingPrimitiveColliders,
                 pendingMeshColliders,
                 collectedLights,
                 collectedProbes,
+                collectedParticleSystems,
+                collectedTrailAndLines,
+                collectedCanvases,
+                collectedUiDocuments,
                 extractedLodGroups,
                 environment,
                 lightmaps,
+                sortingLayers,
                 resolvedSurfaces,
                 meshMetaByKey,
                 meshColliderGeomByKey,
@@ -1273,7 +1322,9 @@ public static class Scene3DStreamingSceneAssembler
                         {
                             cancellationToken.ThrowIfCancellationRequested();
                             if (ShouldStopLoop()) break;
-                            Queue(entry, Scene3DTerrainGeometry.Build(data, entry.TerrainPatch!.Value));
+                            Queue(entry, entry.PreparedGeometry is { IsValid: true } prepared
+                                ? prepared
+                                : Scene3DTerrainGeometry.Build(data, entry.TerrainPatch!.Value));
                         }
                         continue;
                     }
@@ -1352,6 +1403,11 @@ public static class Scene3DStreamingSceneAssembler
             var um = inMemoryFallback[i];
             if (um.TerrainPatch is { } patch)
             {
+                if (um.PreparedGeometry is { IsValid: true } prepared)
+                {
+                    Queue(um, prepared);
+                    continue;
+                }
                 var data = um.SourceTerrain;
                 if (data == null && mainAssetsManager.TryFindSerializedFile(um.MeshSourceFileName, um.MeshOriginalPath, out var file)
                     && file.TryGetObject(um.MeshPathId, out var asset)) data = asset as TerrainData;
@@ -1468,12 +1524,17 @@ public static class Scene3DStreamingSceneAssembler
         AssetsManager mainAssetsManager,
         List<PendingRendererRecord> pendingRenderers,
         List<Scene3DTerrainPlacement> terrains,
+        List<TerrainTileBuildMeta> terrainTileMetas,
         List<PendingTerrainColliderRecord> pendingTerrainColliders,
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
         List<PendingMeshColliderRecord> pendingMeshColliders,
         List<Scene3DLightInfo> collectedLights,
         List<Scene3DReflectionProbeInfo> collectedProbes,
         List<Scene3DLightProbeProxyVolumeInfo> collectedLppvs,
+        List<Scene3DAssetRef> collectedParticleSystems,
+        List<Scene3DAssetRef> collectedTrailAndLines,
+        List<Scene3DAssetRef> collectedCanvases,
+        List<Scene3DAssetRef> collectedUiDocuments,
         out IReadOnlyList<Scene3DLodGroupInfo> extractedLodGroups,
         Func<SerializedFile?, int, long, Scene3DAssetRef> resolveAssetRef,
         HashSet<SerializedFile> discoveredSceneFiles,
@@ -1701,6 +1762,26 @@ public static class Scene3DStreamingSceneAssembler
                         probes ??= new List<ReflectionProbe>(1);
                         probes.Add(probeComp);
                     }
+                    else if (comp.type == ClassIDType.ParticleSystem && comp.assetsFile != null)
+                    {
+                        collectedParticleSystems.Add(new Scene3DAssetRef(comp.assetsFile.fileName ?? string.Empty, comp.m_PathID, AssetHandle.BuildUniqueID(comp.assetsFile, comp.m_PathID)));
+                    }
+                    else if (comp.type is ClassIDType.TrailRenderer or ClassIDType.LineRenderer && comp.assetsFile != null)
+                    {
+                        collectedTrailAndLines.Add(new Scene3DAssetRef(comp.assetsFile.fileName ?? string.Empty, comp.m_PathID, AssetHandle.BuildUniqueID(comp.assetsFile, comp.m_PathID)));
+                    }
+                    else if (comp.type == ClassIDType.Canvas && comp.assetsFile != null)
+                    {
+                        collectedCanvases.Add(new Scene3DAssetRef(comp.assetsFile.fileName ?? string.Empty, comp.m_PathID, AssetHandle.BuildUniqueID(comp.assetsFile, comp.m_PathID)));
+                    }
+                    else if (comp is MonoBehaviour mb && mb.m_Script != null && !mb.m_Script.IsNull && mb.assetsFile != null
+                        && mb.m_Script.TryGet(out var ms) && ms != null
+                        && string.Equals(ms.m_ClassName, "UIDocument", StringComparison.Ordinal)
+                        && (string.Equals(ms.m_Namespace, "UnityEngine.UIElements", StringComparison.Ordinal)
+                            || string.Equals(ms.m_Namespace, "UnityEngine.Experimental.UIElements", StringComparison.Ordinal)))
+                    {
+                        collectedUiDocuments.Add(new Scene3DAssetRef(mb.assetsFile.fileName ?? string.Empty, mb.m_PathID, AssetHandle.BuildUniqueID(mb.assetsFile, mb.m_PathID)));
+                    }
                     else if (comp.type == ClassIDType.LightProbeProxyVolume)
                     {
                         var lppvTr = Scene3DSceneBuilder.ResolveTransform(go);
@@ -1734,7 +1815,19 @@ public static class Scene3DStreamingSceneAssembler
             string sourceFile = stringPool.Intern(go.assetsFile?.fileName);
             string internedGoName = stringPool.Intern(go.m_Name);
             if (terrain != null && !terrain.m_TerrainData.IsNull)
+            {
                 terrains.Add(Scene3DTerrainPlacement.Read(terrain, go, path, effectiveActive, world, mainAssetsManager));
+                terrainTileMetas.Add(new TerrainTileBuildMeta(
+                    GroupingId: terrain.m_GroupingID,
+                    AllowAutoConnect: terrain.m_AllowAutoConnect,
+                    HeightmapPixelError: terrain.m_HeightmapPixelError,
+                    HeightmapMinimumLodSimplification: terrain.m_HeightmapMinimumLODSimplification,
+                    HeightmapMaximumLod: terrain.m_HeightmapMaximumLOD,
+                    DrawTreesAndFoliage: terrain.m_DrawTreesAndFoliage,
+                    DetailObjectDensity: terrain.m_DetailObjectDensity,
+                    DetailObjectDistance: terrain.m_DetailObjectDistance,
+                    TreeDistance: terrain.m_TreeDistance));
+            }
 
             if (terrainColliderObjects != null)
             {
@@ -1893,6 +1986,10 @@ public static class Scene3DStreamingSceneAssembler
                             ProbeAnchorWorldPos = spriteProbeAnchorWorldPos,
                             LightProbeVolumeOverride = spriteLppvOverride,
                             RenderingLayerMask = spriteRenderer.m_RenderingLayerMask,
+                            SortingLayerID = spriteRenderer.m_SortingLayerID,
+                            SortingLayer = spriteRenderer.m_SortingLayer,
+                            SortingOrder = spriteRenderer.m_SortingOrder,
+                            RendererPriority = spriteRenderer.m_RendererPriority,
                             LodGroupIndex = spriteLodGroupIndex,
                             LodMask = spriteLodMask,
                             GameObjectPathId = go.m_PathID,
@@ -1971,6 +2068,10 @@ public static class Scene3DStreamingSceneAssembler
                             ProbeAnchorWorldPos = rendererProbeAnchorWorldPos,
                             LightProbeVolumeOverride = rendererLppvOverride,
                             RenderingLayerMask = renderer.m_RenderingLayerMask,
+                            SortingLayerID = renderer.m_SortingLayerID,
+                            SortingLayer = renderer.m_SortingLayer,
+                            SortingOrder = renderer.m_SortingOrder,
+                            RendererPriority = renderer.m_RendererPriority,
                             HasAdditionalVertexStreams = renderer is MeshRenderer mr && mr.m_AdditionalVertexStreams is { IsNull: false },
                             LodGroupIndex = lodGroupIndex,
                             LodMask = lodMask,
@@ -4473,15 +4574,21 @@ public static class Scene3DStreamingSceneAssembler
         string sceneTitle,
         List<PendingRendererRecord> pendingRenderers,
         List<Scene3DTerrainPlacement> terrains,
+        List<TerrainTileBuildMeta> terrainTileMetas,
         List<PendingTerrainColliderRecord> pendingTerrainColliders,
         Func<string, string?> resolveDiskPathByFileName,
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
         List<PendingMeshColliderRecord> pendingMeshColliders,
         List<Scene3DLightInfo> collectedLights,
         List<Scene3DReflectionProbeInfo> collectedProbes,
+        List<Scene3DAssetRef> collectedParticleSystems,
+        List<Scene3DAssetRef> collectedTrailAndLines,
+        List<Scene3DAssetRef> collectedCanvases,
+        List<Scene3DAssetRef> collectedUiDocuments,
         IReadOnlyList<Scene3DLodGroupInfo>? lodGroups,
         Scene3DEnvironmentInfo? environment,
         List<Scene3DLightmapEntry> lightmaps,
+        SceneSortingLayerRegistry sortingLayers,
         Dictionary<AssetRefKey, Scene3DResolvedSurface> resolvedSurfaces,
         Dictionary<AssetRefKey, MeshMetaRecord> meshMetaByKey,
         Dictionary<AssetRefKey, ColliderMeshGeometry> meshColliderGeomByKey,
@@ -4668,6 +4775,11 @@ public static class Scene3DStreamingSceneAssembler
                     ProbeAnchorWorldPos = rec.ProbeAnchorWorldPos,
                     LightProbeVolumeOverride = rec.LightProbeVolumeOverride,
                     RenderingLayerMask = rec.RenderingLayerMask,
+                    SortingLayerID = rec.SortingLayerID,
+                    SortingLayer = rec.SortingLayer,
+                    SortingOrder = rec.SortingOrder,
+                    RendererPriority = rec.RendererPriority,
+                    SortingFudge = rec.SortingFudge,
                     LodGroupIndex = rec.LodGroupIndex,
                     LodMask = rec.LodMask,
                     GameObjectPathId = rec.GameObjectPathId,
@@ -4920,6 +5032,11 @@ public static class Scene3DStreamingSceneAssembler
                     ProbeAnchorWorldPos = rec.ProbeAnchorWorldPos,
                     LightProbeVolumeOverride = rec.LightProbeVolumeOverride,
                     RenderingLayerMask = rec.RenderingLayerMask,
+                    SortingLayerID = rec.SortingLayerID,
+                    SortingLayer = rec.SortingLayer,
+                    SortingOrder = rec.SortingOrder,
+                    RendererPriority = rec.RendererPriority,
+                    SortingFudge = rec.SortingFudge,
                     IsVertexColorMaterial = surface.IsVertexColorMaterial,
                     LodGroupIndex = rec.LodGroupIndex,
                     LodMask = rec.LodMask,
@@ -4944,15 +5061,81 @@ public static class Scene3DStreamingSceneAssembler
             using var assets = new Scene3DShaderAssetSession(mainAssetsManager, resolveDiskPathByFileName);
             using var terrainScope = assets.BeginTerrainDataCacheScope();
             var terrainGeometry = new Scene3DTerrainGeometry();
-            foreach (var tile in terrains)
+            var terrainDatas = new TerrainData[terrains.Count];
+            var tileNodes = new TerrainTileNode[terrains.Count];
+            for (int ti = 0; ti < terrains.Count; ti++)
             {
+                var tile = terrains[ti];
                 var data = assets.ReadTerrainData(tile.Data.FileName, tile.Data.OriginalPath, tile.Data.PathId, cancellationToken);
+                terrainDatas[ti] = data;
+                var meta = ti < terrainTileMetas.Count
+                    ? terrainTileMetas[ti]
+                    : new TerrainTileBuildMeta(0, true, 5f, 0, 0, true, 1f, 80f, 5000f);
+                tileNodes[ti] = new TerrainTileNode(
+                    ti,
+                    data,
+                    tile.World,
+                    meta.GroupingId,
+                    meta.AllowAutoConnect,
+                    meta.HeightmapPixelError,
+                    meta.HeightmapMinimumLodSimplification,
+                    meta.HeightmapMaximumLod);
+            }
+
+            var neighborGraph = terrains.Count > 0
+                ? Scene3DTerrainNeighborGraph.Build(tileNodes, isRightHandedWorld: true)
+                : null;
+            var foliageMeshCache = new Dictionary<(SerializedFile? File, long PathId, int SubMesh), int>();
+            for (int ti = 0; ti < terrains.Count; ti++)
+            {
+                var tile = terrains[ti];
+                var data = terrainDatas[ti];
                 var surface = tile.Material.IsValid ? resolvedSurfaces.GetValueOrDefault(tile.Material) : null;
-                int added = terrainGeometry.Append(tile, data, surface, false, uniqueMeshes, items, uniqueTextures,
+                var neighborLinks = neighborGraph?.GetNeighbors(ti).HasAnyNeighbor == true
+                    ? neighborGraph.GetNeighborHeightmaps(ti, alignBoundaryHeights: true)
+                    : null;
+                int added = terrainGeometry.Append(
+                    tile,
+                    data,
+                    surface,
+                    false,
+                    uniqueMeshes,
+                    items,
+                    uniqueTextures,
                     (id, alpha, _, normal) => InternTexture(id, alpha, normal),
-                    ref sceneMin, ref sceneMax, ref hasBounds, cancellationToken);
+                    ref sceneMin,
+                    ref sceneMax,
+                    ref hasBounds,
+                    cancellationToken,
+                    neighbors: neighborLinks,
+                    lodSpec: default);
                 layerCounts[tile.Layer] += added;
                 rendererCount += added;
+
+                var meta = ti < terrainTileMetas.Count
+                    ? terrainTileMetas[ti]
+                    : new TerrainTileBuildMeta(0, true, 5f, 0, 0, true, 1f, 80f, 5000f);
+                if (meta.DrawTreesAndFoliage && data.m_DetailDatabase != null)
+                {
+                    int foliageAdded = Scene3DTerrainFoliageAppendHelper.AppendTerrainFoliage(
+                        tile,
+                        data,
+                        meta.DrawTreesAndFoliage,
+                        meta.DetailObjectDensity,
+                        meta.DetailObjectDistance,
+                        meta.TreeDistance,
+                        uniqueMeshes,
+                        items,
+                        uniqueTextures,
+                        (id, alpha, normal) => InternTexture(id, alpha, normal),
+                        foliageMeshCache,
+                        ref sceneMin,
+                        ref sceneMax,
+                        ref hasBounds,
+                        cancellationToken);
+                    layerCounts[tile.Layer] += foliageAdded;
+                    rendererCount += foliageAdded;
+                }
             }
 
             for (int tci = 0; tci < pendingTerrainColliders.Count; tci++)
@@ -5113,6 +5296,10 @@ public static class Scene3DStreamingSceneAssembler
             }
         }
 
+        var sortingLayerModels = sortingLayers.Count > 0
+            ? sortingLayers.Entries.Select(e => new Scene3DSortingLayerEntry(e.UniqueId, e.Name, e.Order, e.Locked)).ToArray()
+            : Array.Empty<Scene3DSortingLayerEntry>();
+
         return new Scene3DPreviewSnapshot
         {
             SceneTitle = string.IsNullOrWhiteSpace(sceneTitle) ? "Scene 3D Preview" : sceneTitle,
@@ -5121,12 +5308,17 @@ public static class Scene3DStreamingSceneAssembler
             DirectTexturesByIndex = null,
             Items = items,
             Layers = layers,
+            SortingLayers = sortingLayerModels,
             SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, environment),
             Environment = environment,
             Lightmaps = lightmaps,
             ReflectionProbes = collectedProbes,
             LodGroups = lodGroups is { Count: > 0 } ? lodGroups : null,
             TerrainColliders = terrainColliderInfos is { Count: > 0 } ? terrainColliderInfos : Array.Empty<Scene3DTerrainColliderInfo>(),
+            ParticleSystems = collectedParticleSystems.Count > 0 ? collectedParticleSystems : Array.Empty<Scene3DAssetRef>(),
+            TrailAndLineRenderers = collectedTrailAndLines.Count > 0 ? collectedTrailAndLines : Array.Empty<Scene3DAssetRef>(),
+            Canvases = collectedCanvases.Count > 0 ? collectedCanvases : Array.Empty<Scene3DAssetRef>(),
+            UiDocuments = collectedUiDocuments.Count > 0 ? collectedUiDocuments : Array.Empty<Scene3DAssetRef>(),
             BoundsMin = sceneMin,
             BoundsMax = sceneMax,
             FocusBoundsMin = focusMin,
@@ -5583,6 +5775,34 @@ public static class Scene3DStreamingSceneAssembler
         return sorted;
     }
 
+    private static HashSet<SerializedFile> CollectSortingLayerCandidateFiles(
+        IEnumerable<SerializedFile> sceneFiles,
+        AssetsManager mainAssetsManager)
+    {
+        var result = new HashSet<SerializedFile>(sceneFiles, ReferenceEqualityComparer.Instance);
+        string? sourcePath = null;
+        foreach (var sf in result)
+        {
+            sourcePath = sf.originalPath;
+            break;
+        }
+        lock (mainAssetsManager.loadLock)
+        {
+            if (mainAssetsManager.assetsFileList != null)
+            {
+                for (int i = 0; i < mainAssetsManager.assetsFileList.Count; i++)
+                {
+                    var loaded = mainAssetsManager.assetsFileList[i];
+                    if (loaded != null && UnityPlayerScope.IsSamePlayer(sourcePath, loaded.originalPath))
+                    {
+                        result.Add(loaded);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
     private static string? ResolveExistingDiskPath(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;
@@ -5594,5 +5814,426 @@ public static class Scene3DStreamingSceneAssembler
         {
             return null;
         }
+    }
+}
+
+internal static class Scene3DTerrainFoliageAppendHelper
+{
+    internal static int AppendTerrainFoliage(
+        Scene3DTerrainPlacement tile,
+        TerrainData data,
+        bool drawTreesAndFoliage,
+        float detailObjectDensity,
+        float detailObjectDistance,
+        float treeDistance,
+        List<Scene3DUniqueMesh> uniqueMeshes,
+        List<Scene3DRenderItem> items,
+        List<Scene3DTextureRef> uniqueTextures,
+        Func<string, bool, bool, int> internTexture,
+        Dictionary<(SerializedFile? File, long PathId, int SubMesh), int> foliageMeshCache,
+        ref System.Numerics.Vector3 sceneMin,
+        ref System.Numerics.Vector3 sceneMax,
+        ref bool hasBounds,
+        CancellationToken cancellationToken,
+        Func<string, bool, Texture2D?, bool, int>? internDirectTexture = null)
+    {
+        if (!drawTreesAndFoliage || data?.m_DetailDatabase == null || !data.HasValidHeightmap)
+        {
+            return 0;
+        }
+
+        Scene3DTerrainFoliageBatchSet foliage;
+        try
+        {
+            var opts = new TerrainFoliageBuildOptions
+            {
+                DrawTreesAndFoliage = true,
+                DetailObjectDensity = float.IsFinite(detailObjectDensity) ? Math.Clamp(detailObjectDensity, 0f, 1f) : 1f,
+                DetailObjectDistance = float.IsFinite(detailObjectDistance) ? MathF.Max(0f, detailObjectDistance) : 0f,
+                TreeDistance = float.IsFinite(treeDistance) ? MathF.Max(0f, treeDistance) : 0f,
+                EnableLod = false
+            };
+            var terrainWorld = tile.World;
+            foliage = Scene3DTerrainFoliageBuilder.BuildFoliage(
+                data,
+                in terrainWorld,
+                opts,
+                resolveTreePrototype: prefabPtr =>
+                {
+                    try
+                    {
+                        return Scene3DTerrainFoliageBuilder.ResolvePrototypeAssets(prefabPtr);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warning($"Skipped terrain tree prototype ({prefabPtr.m_PathID}) on '{tile.Path}': {ex.Message}");
+                        return null;
+                    }
+                },
+                cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Skipped terrain foliage on '{tile.Path}': {ex.Message}");
+            return 0;
+        }
+
+        int added = 0;
+        int InternTex(string assetId, bool preserveAlpha, Texture2D? direct, bool isNormal) =>
+            internDirectTexture != null
+                ? internDirectTexture(assetId, preserveAlpha, direct, isNormal)
+                : internTexture(assetId, preserveAlpha, isNormal);
+
+        for (int b = 0; b < foliage.TreeBatches.Count; b++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var batch = foliage.TreeBatches[b];
+            var assets = batch.Assets;
+            if (assets == null || assets.SubMeshes.Count == 0 || batch.Instances.Count == 0)
+            {
+                continue;
+            }
+
+            added += AppendPrototypeSubMeshes(
+                tile,
+                assets.SubMeshes,
+                batch.Instances.Count,
+                idx => batch.Instances[idx].WorldMatrix,
+                idx => batch.Instances[idx].Color,
+                "Tree",
+                uniqueMeshes,
+                items,
+                InternTex,
+                foliageMeshCache,
+                ref sceneMin,
+                ref sceneMax,
+                ref hasBounds,
+                cancellationToken);
+        }
+
+        for (int b = 0; b < foliage.DetailMeshBatches.Count; b++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var batch = foliage.DetailMeshBatches[b];
+            if (batch.Prefab == null || batch.Prefab.IsNull || batch.Instances.Count == 0)
+            {
+                continue;
+            }
+
+            TerrainTreePrototypeAssets? assets;
+            try
+            {
+                assets = Scene3DTerrainFoliageBuilder.ResolvePrototypeAssets(batch.Prefab);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Skipped terrain detail mesh prototype ({batch.Prefab.m_PathID}) on '{tile.Path}': {ex.Message}");
+                continue;
+            }
+
+            if (assets == null || assets.SubMeshes.Count == 0)
+            {
+                continue;
+            }
+
+            added += AppendPrototypeSubMeshes(
+                tile,
+                assets.SubMeshes,
+                batch.Instances.Count,
+                idx => batch.Instances[idx].WorldMatrix,
+                idx => batch.Instances[idx].Color,
+                "DetailMesh",
+                uniqueMeshes,
+                items,
+                InternTex,
+                foliageMeshCache,
+                ref sceneMin,
+                ref sceneMax,
+                ref hasBounds,
+                cancellationToken);
+        }
+
+        for (int g = 0; g < foliage.GrassCardBatches.Count; g++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var grass = foliage.GrassCardBatches[g];
+            if (grass.Vertices.Length == 0 || grass.Indices.Length < 3)
+            {
+                continue;
+            }
+
+            var interleaved = new float[grass.Vertices.Length * Scene3DMeshGeometryPayload.VertexFloatStride];
+            var lMin = grass.Vertices[0].Position;
+            var lMax = lMin;
+            double rSum = 0, gSum = 0, bSum = 0, aSum = 0;
+            for (int v = 0; v < grass.Vertices.Length; v++)
+            {
+                var gv = grass.Vertices[v];
+                int o = v * Scene3DMeshGeometryPayload.VertexFloatStride;
+                interleaved[o] = gv.Position.X;
+                interleaved[o + 1] = gv.Position.Y;
+                interleaved[o + 2] = gv.Position.Z;
+                interleaved[o + 3] = gv.Normal.X;
+                interleaved[o + 4] = gv.Normal.Y;
+                interleaved[o + 5] = gv.Normal.Z;
+                interleaved[o + 6] = gv.Uv0.X;
+                interleaved[o + 7] = gv.Uv0.Y;
+                lMin = System.Numerics.Vector3.Min(lMin, gv.Position);
+                lMax = System.Numerics.Vector3.Max(lMax, gv.Position);
+                rSum += gv.Color.X;
+                gSum += gv.Color.Y;
+                bSum += gv.Color.Z;
+                aSum += gv.Color.W;
+            }
+
+            var payload = new Scene3DMeshGeometryPayload
+            {
+                InterleavedPosNormUv = interleaved,
+                Indices = grass.Indices,
+                OccluderMesh = null
+            };
+            int meshIdx = uniqueMeshes.Count;
+            uniqueMeshes.Add(new Scene3DUniqueMesh
+            {
+                MeshIndex = meshIdx,
+                Name = $"{tile.Name}_Grass_{grass.PrototypeIndex}",
+                PreparedGeometry = payload,
+                LocalMin = lMin,
+                LocalMax = lMax
+            });
+
+            int texIdx = -1;
+            if (grass.Texture != null && !grass.Texture.IsNull && grass.Texture.TryGet(out var grassTex) && grassTex != null)
+            {
+                string texId = AssetHandle.BuildUniqueID(grassTex.assetsFile, grassTex.m_PathID);
+                texIdx = InternTex(texId, preserveAlpha: true, grassTex, isNormal: false);
+            }
+
+            float invCount = 1f / grass.Vertices.Length;
+            var tint = new System.Numerics.Vector4(
+                (float)(rSum * invCount),
+                (float)(gSum * invCount),
+                (float)(bSum * invCount),
+                (float)Math.Clamp(aSum * invCount, 0.0, 1.0));
+            if (tint.W <= 0.001f)
+            {
+                tint = new System.Numerics.Vector4(1f, 1f, 1f, 1f);
+            }
+
+            items.Add(new Scene3DRenderItem
+            {
+                Index = items.Count,
+                MeshIndex = meshIdx,
+                TextureIndex = texIdx,
+                Name = $"{tile.Name}_Grass_{grass.PrototypeIndex}",
+                HierarchyPath = $"{tile.Path}/Grass_{grass.PrototypeIndex}",
+                SourceFileName = tile.SourceFile,
+                GameObjectPathId = tile.GameObjectId,
+                Layer = tile.Layer,
+                LayerName = Scene3DSceneBuilder.GetUnityLayerName(tile.Layer),
+                IsActive = tile.Active,
+                WorldMatrix = System.Numerics.Matrix4x4.Identity,
+                WorldMin = lMin,
+                WorldMax = lMax,
+                Tint = tint,
+                PreserveAlpha = true,
+                AlphaMode = 1,
+                AlphaCutoff = 0.35f,
+                IsDoubleSided = true,
+                CastShadows = 0,
+                ReceiveShadows = 1,
+                ReflectionProbeUsage = tile.ProbeUsage
+            });
+            Scene3DSceneBuilder.ExpandSceneBounds(lMin, lMax, ref sceneMin, ref sceneMax, ref hasBounds);
+            added++;
+        }
+
+        _ = uniqueTextures;
+        return added;
+    }
+
+    private static int AppendPrototypeSubMeshes(
+        Scene3DTerrainPlacement tile,
+        IReadOnlyList<TerrainTreePrototypeSubMesh> subMeshes,
+        int instanceCount,
+        Func<int, System.Numerics.Matrix4x4> getWorldMatrix,
+        Func<int, System.Numerics.Vector4> getColor,
+        string kindLabel,
+        List<Scene3DUniqueMesh> uniqueMeshes,
+        List<Scene3DRenderItem> items,
+        Func<string, bool, Texture2D?, bool, int> internTex,
+        Dictionary<(SerializedFile? File, long PathId, int SubMesh), int> foliageMeshCache,
+        ref System.Numerics.Vector3 sceneMin,
+        ref System.Numerics.Vector3 sceneMax,
+        ref bool hasBounds,
+        CancellationToken cancellationToken)
+    {
+        int added = 0;
+        for (int smIdx = 0; smIdx < subMeshes.Count; smIdx++)
+        {
+            var sm = subMeshes[smIdx];
+            Mesh? mesh = sm.Mesh;
+            if (mesh == null && sm.MeshPtr != null && !sm.MeshPtr.IsNull)
+            {
+                try
+                {
+                    sm.MeshPtr.TryGet(out mesh);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Skipped terrain {kindLabel} mesh ({sm.MeshPtr.m_PathID}) on '{tile.Path}': {ex.Message}");
+                    continue;
+                }
+            }
+
+            if (mesh == null)
+            {
+                continue;
+            }
+
+            int subMeshCount = Math.Max(1, mesh.m_SubMeshes?.Length ?? 1);
+            for (int subIdx = 0; subIdx < subMeshCount; subIdx++)
+            {
+                var cacheKey = (mesh.assetsFile, mesh.m_PathID, subIdx);
+                if (!foliageMeshCache.TryGetValue(cacheKey, out int uniqueIdx))
+                {
+                    Scene3DMeshGeometryPayload payload;
+                    try
+                    {
+                        payload = Scene3DMeshGeometryBuilder.BuildFromMesh(
+                            mesh,
+                            subMeshCount > 1 ? subIdx : 0,
+                            subMeshCount > 1 ? 1 : 0);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warning($"Skipped terrain {kindLabel} geometry '{mesh.m_Name}' on '{tile.Path}': {ex.Message}");
+                        foliageMeshCache[cacheKey] = -1;
+                        continue;
+                    }
+
+                    if (!payload.IsValid)
+                    {
+                        foliageMeshCache[cacheKey] = -1;
+                        continue;
+                    }
+
+                    var verts = payload.InterleavedPosNormUv;
+                    var lMin = new System.Numerics.Vector3(verts[0], verts[1], verts[2]);
+                    var lMax = lMin;
+                    for (int v = Scene3DMeshGeometryPayload.VertexFloatStride; v < verts.Length; v += Scene3DMeshGeometryPayload.VertexFloatStride)
+                    {
+                        var p = new System.Numerics.Vector3(verts[v], verts[v + 1], verts[v + 2]);
+                        lMin = System.Numerics.Vector3.Min(lMin, p);
+                        lMax = System.Numerics.Vector3.Max(lMax, p);
+                    }
+
+                    uniqueIdx = uniqueMeshes.Count;
+                    uniqueMeshes.Add(new Scene3DUniqueMesh
+                    {
+                        MeshIndex = uniqueIdx,
+                        Name = string.IsNullOrWhiteSpace(mesh.m_Name) ? $"{kindLabel}_{uniqueIdx}" : mesh.m_Name,
+                        PreparedGeometry = payload,
+                        MeshSourceFileName = mesh.assetsFile?.fileName ?? string.Empty,
+                        MeshOriginalPath = mesh.assetsFile?.originalPath,
+                        MeshPathId = mesh.m_PathID,
+                        FirstSubMesh = subMeshCount > 1 ? subIdx : 0,
+                        SubMeshCount = subMeshCount > 1 ? 1 : 0,
+                        LocalMin = lMin,
+                        LocalMax = lMax
+                    });
+                    foliageMeshCache[cacheKey] = uniqueIdx;
+                }
+
+                if (uniqueIdx < 0)
+                {
+                    continue;
+                }
+
+                Scene3DResolvedSurface? surface = null;
+                if (sm.Materials.Count > 0)
+                {
+                    var matPtr = subIdx < sm.Materials.Count ? sm.Materials[subIdx] : sm.Materials[0];
+                    if (matPtr != null && !matPtr.IsNull)
+                    {
+                        try
+                        {
+                            if (matPtr.TryGet(out var mat) && mat != null)
+                            {
+                                surface = Scene3DSceneBuilder.BuildResolvedSurfaceFromMaterial(mat);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warning($"Skipped terrain {kindLabel} material ({matPtr.m_PathID}) on '{tile.Path}': {ex.Message}");
+                        }
+                    }
+                }
+
+                int texIdx = surface != null ? internTex(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, false) : -1;
+                int normalIdx = surface != null ? internTex(surface.NormalTextureAssetId, true, surface.DirectNormalTexture, true) : -1;
+                int maskIdx = surface != null ? internTex(surface.MaskTextureAssetId, true, surface.DirectMaskTexture, false) : -1;
+                var baseColor = surface?.BaseColor ?? System.Numerics.Vector4.One;
+                var uMesh = uniqueMeshes[uniqueIdx];
+
+                for (int i = 0; i < instanceCount; i++)
+                {
+                    if ((i & 1023) == 0) cancellationToken.ThrowIfCancellationRequested();
+                    var world = sm.LocalTransform * getWorldMatrix(i);
+                    Scene3DSceneBuilder.TransformAabb(uMesh.LocalMin, uMesh.LocalMax, world, out var wMin, out var wMax);
+                    var instColor = getColor(i);
+                    var tint = new System.Numerics.Vector4(
+                        baseColor.X * instColor.X,
+                        baseColor.Y * instColor.Y,
+                        baseColor.Z * instColor.Z,
+                        baseColor.W * (instColor.W > 0f ? instColor.W : 1f));
+                    items.Add(new Scene3DRenderItem
+                    {
+                        Index = items.Count,
+                        MeshIndex = uniqueIdx,
+                        TextureIndex = texIdx,
+                        NormalTextureIndex = normalIdx,
+                        MaskTextureIndex = maskIdx,
+                        MaskPackingKind = maskIdx >= 0 ? (surface?.MaskPackingKind ?? 0) : 0,
+                        NormalScale = surface?.NormalScale ?? 1f,
+                        Metallic = surface?.Metallic ?? 0f,
+                        Roughness = surface?.Roughness ?? 0.85f,
+                        AlphaMode = surface?.AlphaMode ?? 0,
+                        AlphaCutoff = surface?.AlphaCutoff ?? 0.5f,
+                        PreserveAlpha = surface?.PreserveAlpha ?? false,
+                        IsDoubleSided = surface?.IsDoubleSided ?? false,
+                        IsUnlit = surface?.IsUnlit ?? false,
+                        MaterialName = surface?.MaterialName ?? string.Empty,
+                        ShaderName = surface?.ShaderName ?? string.Empty,
+                        MaterialAssetId = surface?.MaterialAssetId ?? string.Empty,
+                        MaterialSourceFileName = surface?.MaterialSourceFileName ?? string.Empty,
+                        MaterialPathId = surface?.MaterialPathId ?? 0,
+                        UvScaleOffset = surface?.UvScaleOffset ?? new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                        Name = $"{tile.Name}_{kindLabel}_{i}",
+                        HierarchyPath = $"{tile.Path}/{kindLabel}_{i}",
+                        SourceFileName = tile.SourceFile,
+                        GameObjectPathId = tile.GameObjectId,
+                        Layer = tile.Layer,
+                        LayerName = Scene3DSceneBuilder.GetUnityLayerName(tile.Layer),
+                        IsActive = tile.Active,
+                        WorldMatrix = world,
+                        WorldMin = wMin,
+                        WorldMax = wMax,
+                        Tint = tint,
+                        CastShadows = kindLabel == "Tree" ? tile.Shadows : (byte)0,
+                        ReceiveShadows = 1,
+                        ReflectionProbeUsage = tile.ProbeUsage
+                    });
+                    Scene3DSceneBuilder.ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                    added++;
+                }
+            }
+        }
+
+        return added;
     }
 }

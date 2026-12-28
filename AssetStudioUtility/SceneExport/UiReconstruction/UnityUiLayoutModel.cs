@@ -55,13 +55,26 @@ public sealed class UiRectTransformData
 public sealed class UiCanvasSettings
 {
     public UiCanvasRenderMode RenderMode { get; set; } = UiCanvasRenderMode.ScreenSpaceOverlay;
+    public int CameraFileId { get; set; }
+    public long CameraPathId { get; set; }
+    public float PlaneDistance { get; set; } = 100f;
+    public int SortingLayerId { get; set; }
     public int SortOrder { get; set; }
+    public int TargetDisplay { get; set; }
     public bool PixelPerfect { get; set; }
+    public bool OverrideSorting { get; set; }
+    public int AdditionalShaderChannelsFlag { get; set; } = 25;
     public UiScaleMode ScaleMode { get; set; } = UiScaleMode.ConstantPixelSize;
     public float ReferenceResolutionX { get; set; } = 800f;
     public float ReferenceResolutionY { get; set; } = 600f;
     public float ScaleFactor { get; set; } = 1f;
+    public UiScreenMatchMode ScreenMatchMode { get; set; } = UiScreenMatchMode.MatchWidthOrHeight;
     public float MatchWidthOrHeight { get; set; }
+    public UiPhysicalUnit PhysicalUnit { get; set; } = UiPhysicalUnit.Points;
+    public float FallbackScreenDpi { get; set; } = 96f;
+    public float DefaultSpriteDpi { get; set; } = 96f;
+    public float ScreenDpi { get; set; } = 96f;
+    public float ReferencePixelsPerUnit { get; set; } = 100f;
 }
 
 public sealed class UiTextMeshProData

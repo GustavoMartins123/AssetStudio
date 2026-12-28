@@ -1118,17 +1118,22 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             TmpSpriteAssetInfo? spriteInfo = null;
             TmpSceneTextInfo? sceneInfo = null;
             Texture2D? resolvedAtlas = null;
+            var resolvedAtlases = new List<Texture2D>();
             var fallbackFontNames = new List<string>();
 
             if (kind == TmpAssetKind.FontAsset)
             {
                 if (TmpFontPreviewService.TryExtract(mono, fields, out fontInfo, scriptName) && fontInfo != null)
                 {
-                    resolvedAtlas = ResolveAtlasTexture(mono, fontInfo.AtlasTextureRefs, fontInfo.MaterialRef);
-                    if (resolvedAtlas != null)
+                    resolvedAtlases = ResolveAllAtlasTextures(mono, fontInfo.AtlasTextureRefs, fontInfo.MaterialRef);
+                    if (resolvedAtlases.Count > 0)
                     {
-                        deps.Add(resolvedAtlas);
-                        PreviewProviderSupport.AddSourceFileIfPresent(pinnedFiles, resolvedAtlas);
+                        resolvedAtlas = resolvedAtlases[0];
+                        for (int i = 0; i < resolvedAtlases.Count; i++)
+                        {
+                            deps.Add(resolvedAtlases[i]);
+                            PreviewProviderSupport.AddSourceFileIfPresent(pinnedFiles, resolvedAtlases[i]);
+                        }
                     }
 
                     if (mono?.assetsFile != null)
@@ -1155,6 +1160,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 resolvedAtlas = ResolveAtlasTexture(mono, refs, spriteInfo.MaterialRef);
                 if (resolvedAtlas != null)
                 {
+                    resolvedAtlases.Add(resolvedAtlas);
                     deps.Add(resolvedAtlas);
                     PreviewProviderSupport.AddSourceFileIfPresent(pinnedFiles, resolvedAtlas);
                 }
@@ -1172,6 +1178,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 ["SpriteInfo"] = spriteInfo,
                 ["SceneTextInfo"] = sceneInfo,
                 ["AtlasTexture"] = resolvedAtlas,
+                ["AtlasTextures"] = resolvedAtlases,
                 ["FallbackFontNames"] = fallbackFontNames
             };
 
@@ -1675,10 +1682,21 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             IReadOnlyList<TmpPPtrRef> textureRefs,
             TmpPPtrRef? materialRef)
         {
+            var all = ResolveAllAtlasTextures(mono, textureRefs, materialRef);
+            return all.Count > 0 ? all[0] : null;
+        }
+
+        private static List<Texture2D> ResolveAllAtlasTextures(
+            MonoBehaviour? mono,
+            IReadOnlyList<TmpPPtrRef> textureRefs,
+            TmpPPtrRef? materialRef)
+        {
+            var results = new List<Texture2D>();
+            var seen = new HashSet<(SerializedFile?, long)>();
             var sourceFile = mono?.assetsFile;
             if (sourceFile == null)
             {
-                return null;
+                return results;
             }
 
             for (int i = 0; i < textureRefs.Count; i++)
@@ -1690,22 +1708,26 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 }
 
                 var ptr = new PPtr<Texture>(tr.FileId, tr.PathId, sourceFile);
-                if (ptr.TryGet<Texture2D>(out var tex) && tex != null)
+                if (ptr.TryGet<Texture2D>(out var tex) && tex != null && seen.Add((tex.assetsFile, tex.m_PathID)))
                 {
-                    return tex;
+                    results.Add(tex);
                 }
             }
 
-            if (materialRef is { IsValid: true } mr)
+            if (results.Count == 0 && materialRef is { IsValid: true } mr)
             {
                 var matPtr = new PPtr<Material>(mr.FileId, mr.PathId, sourceFile);
                 if (matPtr.TryGet(out var mat) && mat != null)
                 {
-                    return PreviewProviderSupport.ResolveTextureFromMaterial(mat);
+                    var matTex = PreviewProviderSupport.ResolveTextureFromMaterial(mat);
+                    if (matTex != null && seen.Add((matTex.assetsFile, matTex.m_PathID)))
+                    {
+                        results.Add(matTex);
+                    }
                 }
             }
 
-            return null;
+            return results;
         }
 
         private static string? TryResolveObjectName(SerializedFile sourceFile, int fileId, long pathId)

@@ -95,6 +95,266 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private bool _unifiedCacheHasHdrpDeferredDepthEqual;
         private bool _unifiedCacheHasHdrpDeferredRequiresPrepass;
         private Scene3DHdrpFrameSettings? _unifiedCacheHdrpDecalSettings;
+        private enum StageCEntryKind : byte
+        {
+            TransparentDraw = 0,
+            ParticleBatch = 1,
+            WorldSpaceUi = 2
+        }
+
+        private readonly record struct StageCEntry(
+            StageCEntryKind Kind,
+            int Index,
+            int Count,
+            int SortingLayerOrder,
+            int SortingOrder,
+            int RenderQueue,
+            int RendererPriority,
+            float SortDepth,
+            int TieOrder);
+
+        private static readonly Comparison<StageCEntry> StageCEntryComparison = static (a, b) =>
+        {
+            int cmp = a.SortingLayerOrder.CompareTo(b.SortingLayerOrder);
+            if (cmp != 0) return cmp;
+            cmp = a.SortingOrder.CompareTo(b.SortingOrder);
+            if (cmp != 0) return cmp;
+            cmp = a.RenderQueue.CompareTo(b.RenderQueue);
+            if (cmp != 0) return cmp;
+            cmp = a.RendererPriority.CompareTo(b.RendererPriority);
+            if (cmp != 0) return cmp;
+            bool finiteA = float.IsFinite(a.SortDepth);
+            bool finiteB = float.IsFinite(b.SortDepth);
+            if (finiteA != finiteB) return finiteA ? -1 : 1;
+            if (finiteA)
+            {
+                cmp = b.SortDepth.CompareTo(a.SortDepth);
+                if (cmp != 0) return cmp;
+            }
+            cmp = a.Kind.CompareTo(b.Kind);
+            if (cmp != 0) return cmp;
+            return a.TieOrder.CompareTo(b.TieOrder);
+        };
+
+        private readonly List<StageCEntry> _stageCEntriesScratch = new();
+        private readonly List<Scene3DShaderDraw> _stageCTransparentRunScratch = new();
+        private readonly List<Scene3D.Scene3DGpuUiBatch> _stageCWorldUiScratch = new();
+        private Scene3D.SceneSortingLayerRegistry? _activeSortingLayerRegistry;
+
+        internal void SetSortingLayerRegistry(Scene3D.SceneSortingLayerRegistry? registry)
+        {
+            _activeSortingLayerRegistry = registry;
+        }
+
+        private void RenderStageCTransparentsParticlesAndWorldUi(
+            SceneFrameContext frameCtx,
+            BitsetReadOnlySet rendered,
+            bool hasActiveGpuParticles,
+            bool hasActiveWorldUi,
+            PreviewTextureFormat colorFormat,
+            CancellationToken token)
+        {
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
+            bool reversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
+
+            if (!hasActiveGpuParticles && !hasActiveWorldUi)
+            {
+                if (_transparentScratch.Count > 0)
+                {
+                    if (frameCtx.IsHdrpScene)
+                    {
+                        DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 0);
+                        DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 1);
+                    }
+                    DrawUnifiedList(_target, _transparentScratch, frameCtx, rendered, unifiedTransparentPass: true, token);
+                    if (frameCtx.IsHdrpScene)
+                    {
+                        DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 2);
+                    }
+                }
+                return;
+            }
+
+            _stageCEntriesScratch.Clear();
+            var sortingRegistry = _activeSortingLayerRegistry;
+
+            for (int i = 0; i < _transparentScratch.Count; i++)
+            {
+                var d = _transparentScratch[i];
+                _stageCEntriesScratch.Add(new StageCEntry(
+                    StageCEntryKind.TransparentDraw,
+                    i,
+                    1,
+                    d.SortingLayerOrder,
+                    d.SortingOrder,
+                    GetDrawRenderQueue(in d),
+                    d.RendererPriority,
+                    d.ViewDepth + d.SortingFudge,
+                    i));
+            }
+
+            var particleSet = hasActiveGpuParticles ? ResolveActiveGpuParticleBatches() : null;
+            if (particleSet != null)
+            {
+                for (int i = 0; i < particleSet.Batches.Count; i++)
+                {
+                    var b = particleSet.Batches[i];
+                    int layerOrder = sortingRegistry != null
+                        ? sortingRegistry.ResolveLayerOrder(b.SortingLayerID)
+                        : unchecked((int)b.SortingLayerID);
+                    float dist = float.IsFinite(b.CameraDistanceSquared) && b.CameraDistanceSquared > 0f
+                        ? MathF.Sqrt(b.CameraDistanceSquared)
+                        : 0f;
+                    _stageCEntriesScratch.Add(new StageCEntry(
+                        StageCEntryKind.ParticleBatch,
+                        i,
+                        1,
+                        layerOrder,
+                        b.SortingOrder,
+                        b.RenderQueue,
+                        0,
+                        dist + b.SortingFudge,
+                        i));
+                }
+            }
+
+            _stageCWorldUiScratch.Clear();
+            if (hasActiveWorldUi && _gpuUiBatches != null)
+            {
+                var srcBatches = _gpuUiBatches.Batches;
+                for (int i = 0; i < srcBatches.Count; i++)
+                {
+                    if (srcBatches[i].Bucket == Scene3D.Scene3DUiCanvasBucket.WorldSpace)
+                    {
+                        _stageCWorldUiScratch.Add(srcBatches[i]);
+                    }
+                }
+                _stageCWorldUiScratch.Sort(static (a, b) =>
+                {
+                    int cmp = a.CanvasPathId.CompareTo(b.CanvasPathId);
+                    if (cmp != 0) return cmp;
+                    return a.SubmissionOrder.CompareTo(b.SubmissionOrder);
+                });
+
+                int runStart = 0;
+                int stencilDepth = 0;
+                for (int i = 0; i < _stageCWorldUiScratch.Count; i++)
+                {
+                    var b = _stageCWorldUiScratch[i];
+                    if (b.StencilCommand == Scene3D.Scene3DUiStencilCommandKind.PushMaskWrite)
+                    {
+                        stencilDepth++;
+                    }
+                    else if (b.StencilCommand == Scene3D.Scene3DUiStencilCommandKind.PopMaskDecrement)
+                    {
+                        stencilDepth = Math.Max(0, stencilDepth - 1);
+                    }
+                    else if (b.StencilCommand == Scene3D.Scene3DUiStencilCommandKind.ResetStencil)
+                    {
+                        stencilDepth = 0;
+                    }
+
+                    bool nextDiffCanvas = i + 1 < _stageCWorldUiScratch.Count
+                        && _stageCWorldUiScratch[i + 1].CanvasPathId != b.CanvasPathId;
+                    if (stencilDepth == 0 || nextDiffCanvas || i + 1 == _stageCWorldUiScratch.Count)
+                    {
+                        var head = _stageCWorldUiScratch[runStart];
+                        int layerOrder = sortingRegistry != null
+                            ? sortingRegistry.ResolveLayerOrder(unchecked((uint)head.SortingLayerID))
+                            : head.SortingLayerID;
+                        float dist = NumericsVector3.Distance(frameCtx.Eye, head.WorldAnchorPosition);
+                        _stageCEntriesScratch.Add(new StageCEntry(
+                            StageCEntryKind.WorldSpaceUi,
+                            runStart,
+                            i - runStart + 1,
+                            layerOrder,
+                            head.SortingOrder,
+                            3000,
+                            0,
+                            dist,
+                            head.SubmissionOrder));
+                        runStart = i + 1;
+                        stencilDepth = 0;
+                    }
+                }
+            }
+
+            if (_stageCEntriesScratch.Count == 0)
+            {
+                return;
+            }
+
+            _stageCEntriesScratch.Sort(StageCEntryComparison);
+
+            if (frameCtx.IsHdrpScene && _transparentScratch.Count > 0)
+            {
+                DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 0);
+                DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 1);
+            }
+
+            _stageCTransparentRunScratch.Clear();
+            void FlushTransparentRun()
+            {
+                if (_stageCTransparentRunScratch.Count == 0)
+                {
+                    return;
+                }
+                DrawUnifiedList(_target, _stageCTransparentRunScratch, frameCtx, rendered, unifiedTransparentPass: true, token);
+                _stageCTransparentRunScratch.Clear();
+            }
+
+            for (int i = 0; i < _stageCEntriesScratch.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var entry = _stageCEntriesScratch[i];
+                switch (entry.Kind)
+                {
+                    case StageCEntryKind.TransparentDraw:
+                        _stageCTransparentRunScratch.Add(_transparentScratch[entry.Index]);
+                        break;
+                    case StageCEntryKind.ParticleBatch:
+                        FlushTransparentRun();
+                        _device.ClearBindings();
+                        DrawGpuParticleBatch(particleSet!.Batches[entry.Index], _target, colorFormat, frameCtx, vpX, vpY, vpW, vpH);
+                        break;
+                    case StageCEntryKind.WorldSpaceUi:
+                        FlushTransparentRun();
+                        _device.ClearBindings();
+                        for (int k = 0; k < entry.Count; k++)
+                        {
+                            DrawGpuUiBatch(_stageCWorldUiScratch[entry.Index + k], _target, _depthTexture, colorFormat, reversedZ, allowDepthTest: true, vpX, vpY, vpW, vpH);
+                        }
+                        break;
+                }
+            }
+            FlushTransparentRun();
+            _device.ClearBindings();
+
+            if (frameCtx.IsHdrpScene && _transparentScratch.Count > 0)
+            {
+                DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 2);
+            }
+        }
+
+        private bool HasGpuUiBucket(Scene3D.Scene3DUiCanvasBucket bucket)
+        {
+            var set = _gpuUiBatches;
+            if (set == null || set.Vertices.Count == 0 || set.Indices.Count < 3)
+            {
+                return false;
+            }
+
+            var batches = set.Batches;
+            for (int i = 0; i < batches.Count; i++)
+            {
+                if (batches[i].Bucket == bucket)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private GpuTextureHandle _initializedUnifiedTarget;
 
         private void InvalidateUnifiedDrawListCache()
@@ -684,6 +944,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     _hasHdrpForwardDepthEqual = true;
                             }
                             _hdrpDecalSettings ??= mat.HdrpDBufferSettings;
+                            anyRefractiveDraw |= mat.IsHdrpDistortionOnly
+                                || mat.HdrpDistortionPass != null
+                                || (mat.Transparent && mat.HasCameraTextures);
                             if (mat.IsHdrpDistortionOnly)
                             {
                                 _hdrpDistortionScratch.Add(d);
@@ -1673,16 +1936,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ExecuteHdrpCustomPassesAtPoint(4, frameCtx, rendered, token);
                 }
 
-                if (anyTransparentSamplesCamera || urpNeedsOpaqueTexture || urpNeedsDepthTexture)
+                bool hasActiveGpuParticles = !skipCameraGeometry && HasActiveGpuParticleBatches();
+                bool hasActiveWorldUi = !skipCameraGeometry && HasGpuUiBucket(Scene3D.Scene3DUiCanvasBucket.WorldSpace);
+                bool hasActiveCameraUi = !skipCameraGeometry && HasGpuUiBucket(Scene3D.Scene3DUiCanvasBucket.ScreenSpaceCamera);
+                if (hasActiveGpuParticles)
+                {
+                    PrepareGpuParticleFrameBuffers();
+                }
+                if (hasActiveWorldUi || hasActiveCameraUi)
+                {
+                    PrepareGpuUiFrameBuffers();
+                }
+                var stageColorFormat = (options.UnifiedMode || _frameTargets.Linear)
+                    ? PreviewTextureFormat.Rgba16Float
+                    : PreviewTextureFormat.Rgba8Unorm;
+
+                if (hasActiveGpuParticles || anyTransparentSamplesCamera || urpNeedsOpaqueTexture || urpNeedsDepthTexture)
                 {
                     _device.ClearBindings();
-                    if (anyTransparentSamplesCamera || urpNeedsOpaqueTexture)
+                    if (hasActiveGpuParticles || anyTransparentSamplesCamera || urpNeedsOpaqueTexture)
                     {
                         CopyTargetToOpaqueCopy();
                     }
-                    if (anyTransparentSamplesCamera || urpNeedsDepthTexture)
+                    if (hasActiveGpuParticles || anyTransparentSamplesCamera || urpNeedsDepthTexture)
                     {
-                        CopyCameraDepth(depthViews | (urpNeedsDepthTexture ? CameraDepthViews.Texture2D : CameraDepthViews.None));
+                        CopyCameraDepth(depthViews | ((hasActiveGpuParticles || urpNeedsDepthTexture) ? CameraDepthViews.Texture2D : CameraDepthViews.None));
+                        if (hasActiveGpuParticles)
+                        {
+                            copiedDepthForAdvanced = true;
+                        }
                     }
                 }
 
@@ -1706,19 +1988,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         token);
                 }
 
-                // Unified transparent pass sorted back-to-front directly into HDR target
-                if (!skipCameraGeometry && _transparentScratch.Count > 0)
+                if (!skipCameraGeometry && (_transparentScratch.Count > 0 || hasActiveGpuParticles || hasActiveWorldUi))
                 {
-                    if (frameCtx.IsHdrpScene)
-                    {
-                        DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 0);
-                        DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 1);
-                    }
-                    DrawUnifiedList(_target, _transparentScratch, frameCtx, rendered, unifiedTransparentPass: true, token);
-                    if (frameCtx.IsHdrpScene)
-                    {
-                        DrawHdrpTransparentAuxPasses(frameCtx, rendered, token, stage: 2);
-                    }
+                    RenderStageCTransparentsParticlesAndWorldUi(frameCtx, rendered, hasActiveGpuParticles, hasActiveWorldUi, stageColorFormat, token);
                     if (deferVolumetricCompositeForTransparents && LastFrameVolumetricFogActive)
                     {
                         CompositeVolumetricFogOnTransparents(frameCtx, _target);
@@ -1740,6 +2012,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (frameCtx.IsHdrpScene && refractionAllowed)
                 {
                     RenderHdrpDistortion(frameCtx, rendered, token);
+                }
+
+                if (hasActiveCameraUi)
+                {
+                    var (camUiX, camUiY, camUiW, camUiH, _) = ResolveCameraViewport(frameCtx.SceneLighting, width, height);
+                    RenderScreenSpaceCameraUiPass(_target, stageColorFormat, frameCtx, camUiX, camUiY, camUiW, camUiH);
                 }
 
                 LastFrameDrawMilliseconds = Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds;
@@ -1966,7 +2244,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ExecuteHdrpCustomPassesAtPoint((int)HdrpCustomPassInjectionPoint.BeforePostProcess, frameCtx, rendered, token);
                 }
 
-                bool copiedDepthForPostFx = copiedDepthForAdvanced && _transparentScratch.Count == 0;
+                bool copiedDepthForPostFx = copiedDepthForAdvanced && _transparentScratch.Count == 0 && !hasActiveGpuParticles && !hasActiveWorldUi && !hasActiveCameraUi;
                 for (int pi = 0; pi < postFxPlan.Count; pi++)
                 {
                     switch (postFxPlan[pi].PassId)
@@ -2149,6 +2427,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         RunPostFxFinalLdrPass(_target, finalTarget.Texture, width, height, frameCtx, effectiveColor,
                             inputIsLinear: true, pureGammaNoTonemap, options.PreserveOutputAlpha, transferOnly: true);
                         RenderWalkAvatarOverlayIfActive(finalTarget.Texture, width, height, frameCtx);
+                        RenderGpuUiOverlayPassIfActive(finalTarget.Texture, width, height, frameCtx);
                         sharedHandle = finalTarget.SharedHandle;
                         presentSlotIndex = finalTarget.Slot;
                         presentPixels = options.RequireCpuReadback

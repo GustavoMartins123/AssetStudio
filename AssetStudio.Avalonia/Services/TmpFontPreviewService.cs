@@ -29,7 +29,9 @@ namespace AssetStudio.Avalonia.Services
         public string AtlasPopulationMode { get; init; } = string.Empty;
         public int GlyphCount { get; init; }
         public int CharacterCount { get; init; }
+        public int KerningPairCount { get; init; }
         public int AtlasPageCount { get; init; }
+        public bool IsSdf { get; init; }
         public IReadOnlyList<TmpPPtrRef> AtlasTextureRefs { get; init; } = Array.Empty<TmpPPtrRef>();
         public TmpPPtrRef? MaterialRef { get; init; }
         public IReadOnlyList<TmpPPtrRef> FallbackFontRefs { get; init; } = Array.Empty<TmpPPtrRef>();
@@ -103,7 +105,8 @@ namespace AssetStudio.Avalonia.Services
 
             if (GlyphCount > 0 || CharacterCount > 0)
             {
-                sb.AppendLine($"Glyphs: {GlyphCount:N0} | Characters: {CharacterCount:N0}");
+                var kernPart = KerningPairCount > 0 ? $" | Kerning Pairs: {KerningPairCount:N0}" : string.Empty;
+                sb.AppendLine($"Glyphs: {GlyphCount:N0} | Characters: {CharacterCount:N0}{kernPart}");
             }
 
             if (FallbackFontRefs.Count > 0)
@@ -238,10 +241,21 @@ namespace AssetStudio.Avalonia.Services
                 characterCount = glyphCount;
             }
 
+            var kerningPairCount = 0;
+            if (TryGetDictionary(fields, "m_FontFeatureTable", out var fontFeatureTable) && fontFeatureTable != null)
+            {
+                kerningPairCount = GetCollectionCount(fontFeatureTable, "m_GlyphPairAdjustmentRecords");
+            }
+            if (kerningPairCount == 0 && TryGetDictionary(fields, "m_KerningTable", out var kerningTable) && kerningTable != null)
+            {
+                kerningPairCount = GetCollectionCount(kerningTable, "kerningPairs");
+            }
+
             var renderModeRaw = ReadNullableInt(fields, "m_AtlasRenderMode");
             var atlasRenderMode = renderModeRaw.HasValue
                 ? FormatGlyphRenderMode(renderModeRaw.Value)
                 : FormatLegacyFontCreationMode(ReadNullableInt(fields, "m_CreationSettings"));
+            var isSdf = !renderModeRaw.HasValue || IsSdfRenderMode(renderModeRaw.Value);
 
             var popModeRaw = ReadNullableInt(fields, "m_AtlasPopulationMode");
             var atlasPopulationMode = popModeRaw.HasValue
@@ -309,12 +323,23 @@ namespace AssetStudio.Avalonia.Services
                 AtlasPopulationMode = atlasPopulationMode,
                 GlyphCount = glyphCount,
                 CharacterCount = characterCount,
+                KerningPairCount = kerningPairCount,
                 AtlasPageCount = atlasPageCount,
+                IsSdf = isSdf,
                 AtlasTextureRefs = atlasRefs,
                 MaterialRef = materialRef,
                 FallbackFontRefs = fallbackRefs
             };
             return true;
+        }
+
+        public static bool IsSdfRenderMode(int mode)
+        {
+            return mode switch
+            {
+                4116 or 4117 or 4122 or 4125 or 4170 or 4172 => false,
+                _ => true
+            };
         }
 
         public static string FormatGlyphRenderMode(int mode)

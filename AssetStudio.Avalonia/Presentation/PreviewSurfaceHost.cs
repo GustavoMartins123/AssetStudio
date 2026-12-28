@@ -553,6 +553,27 @@ internal sealed class PreviewSurfaceHost : IPreviewSurfaceHost, IDisposable
                 return true;
 
             case UiToolkitPreviewPayload uiToolkitPayload:
+                if (uiToolkitPayload.RenderedPreviewBitmap != null)
+                {
+                    PresentSkBitmapOnImageSurface(
+                        previewSession,
+                        PreviewSurfaceKind.UiToolkit,
+                        assetItem,
+                        presentation.Title,
+                        presentation.Subtitle,
+                        uiToolkitPayload.RenderedPreviewBitmap,
+                        uiToolkitPayload.SummaryText,
+                        $"UI Toolkit preview loaded: {presentation.Title} ({uiToolkitPayload.Kind})");
+                    if (_adapters.GetTextPreviewBox?.Invoke() is { } uiTextBox)
+                    {
+                        uiTextBox.FontFamily = _adapters.GetMonospaceFontFamily?.Invoke() ?? FontFamily.Default;
+                        uiTextBox.FontSize = 13;
+                        uiTextBox.Text = uiToolkitPayload.FormattedContent ?? string.Empty;
+                        uiTextBox.IsVisible = false;
+                    }
+                    return true;
+                }
+
                 PresentTextDocument(
                     previewSession,
                     PreviewSurfaceKind.UiToolkit,

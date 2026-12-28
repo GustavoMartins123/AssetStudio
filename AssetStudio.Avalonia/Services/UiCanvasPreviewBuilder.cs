@@ -31,7 +31,6 @@ public sealed record UiAssetResolver(
 public static class UiCanvasPreviewBuilder
 {
     private const float RadToDeg = 180f / MathF.PI;
-    private const int MaxCanPreviewScanNodes = 256;
     private const int ChildReadBatchSize = 256;
 
     private static readonly HashSet<string> KnownUiMonoScriptNames = new(StringComparer.OrdinalIgnoreCase)
@@ -44,6 +43,9 @@ public static class UiCanvasPreviewBuilder
         "TextMeshProUGUI",
         "TextMeshPro",
         "TMP_Text",
+        "TMP_SubMeshUI",
+        "TMP_SubMesh",
+        "TMP_SpriteAsset",
         "Mask",
         "RectMask2D",
         "HorizontalLayoutGroup",
@@ -180,12 +182,11 @@ public static class UiCanvasPreviewBuilder
                 var visited = new HashSet<(SerializedFile?, long)>();
                 queue.Enqueue(rootTransform);
                 visited.Add((rootTransform.assetsFile, rootTransform.m_PathID));
-                int scanned = 0;
 
-                while (queue.Count > 0 && scanned < MaxCanPreviewScanNodes)
+                while (queue.Count > 0)
                 {
+                    ctx.CancellationToken.ThrowIfCancellationRequested();
                     var cur = queue.Dequeue();
-                    scanned++;
 
                     if (cur is RectTransform)
                     {
@@ -287,9 +288,8 @@ public static class UiCanvasPreviewBuilder
             var queue = new Queue<Transform>();
             var bfsVisited = new HashSet<(SerializedFile?, long)> { (rootTransform.assetsFile, rootTransform.m_PathID) };
             queue.Enqueue(rootTransform);
-            int scanned = 0;
 
-            while (queue.Count > 0 && scanned++ < MaxCanPreviewScanNodes)
+            while (queue.Count > 0)
             {
                 ctx.CancellationToken.ThrowIfCancellationRequested();
                 var cur = queue.Dequeue();
@@ -516,6 +516,130 @@ public static class UiCanvasPreviewBuilder
         }
     }
 
+    /// <summary>
+    /// Extracts the unmodified single-channel signed-distance values from a TMP SDF atlas texture
+    /// into an Alpha8 bitmap so shaders can evaluate face dilation, outline, softness, and underlay accurately.
+    /// </summary>
+    public static SKBitmap ExtractTmpSdfDistanceBitmap(SKBitmap rawAtlas)
+    {
+        ArgumentNullException.ThrowIfNull(rawAtlas);
+        int width = rawAtlas.Width;
+        int height = rawAtlas.Height;
+        if (width <= 0 || height <= 0)
+        {
+            return new SKBitmap(1, 1, SKColorType.Alpha8, SKAlphaType.Premul);
+        }
+
+        if (rawAtlas.ColorType == SKColorType.Alpha8 || rawAtlas.ColorType == SKColorType.Gray8)
+        {
+            var copy = new SKBitmap(new SKImageInfo(width, height, SKColorType.Alpha8, SKAlphaType.Premul));
+            var srcSpan = rawAtlas.GetPixelSpan();
+            var dstSpan = copy.GetWritablePixelSpan();
+            int srcStride = rawAtlas.RowBytes;
+            int dstStride = copy.RowBytes;
+            for (int y = 0; y < height; y++)
+            {
+                srcSpan.Slice(y * srcStride, width).CopyTo(dstSpan.Slice(y * dstStride, width));
+            }
+            GC.KeepAlive(rawAtlas);
+            GC.KeepAlive(copy);
+            return copy;
+        }
+
+        SKBitmap source = rawAtlas;
+        SKBitmap? converted = null;
+        try
+        {
+            if (rawAtlas.ColorType != SKColorType.Bgra8888)
+            {
+                converted = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+                if (rawAtlas.CopyTo(converted, SKColorType.Bgra8888))
+                {
+                    source = converted;
+                }
+            }
+
+            var srcPixels = source.GetPixelSpan();
+            int srcRowBytes = source.RowBytes;
+
+            byte minA = 255;
+            byte maxA = 0;
+            byte minR = 255;
+            byte maxR = 0;
+            int stepY = Math.Max(1, height / 64);
+            int stepX = Math.Max(1, width / 64);
+            for (int y = 0; y < height; y += stepY)
+            {
+                var row = srcPixels.Slice(y * srcRowBytes, width * 4);
+                for (int x = 0; x < width; x += stepX)
+                {
+                    int off = x * 4;
+                    byte r = row[off + 2];
+                    byte a = row[off + 3];
+                    if (a < minA) minA = a;
+                    if (a > maxA) maxA = a;
+                    if (r < minR) minR = r;
+                    if (r > maxR) maxR = r;
+                }
+            }
+
+            if (minA == maxA && minR == maxR)
+            {
+                for (int y = 0; y < height; y++)
+                {
+                    var row = srcPixels.Slice(y * srcRowBytes, width * 4);
+                    for (int x = 0; x < width; x++)
+                    {
+                        int off = x * 4;
+                        byte r = row[off + 2];
+                        byte a = row[off + 3];
+                        if (a < minA) minA = a;
+                        if (a > maxA) maxA = a;
+                        if (r < minR) minR = r;
+                        if (r > maxR) maxR = r;
+                        if (minA < maxA)
+                        {
+                            break;
+                        }
+                    }
+                    if (minA < maxA)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            int channelOffset = (minA < maxA || minR == maxR) ? 3 : 2;
+            var dst = new SKBitmap(new SKImageInfo(width, height, SKColorType.Alpha8, SKAlphaType.Premul));
+            try
+            {
+                var dstPixels = dst.GetWritablePixelSpan();
+                int dstRowBytes = dst.RowBytes;
+                for (int y = 0; y < height; y++)
+                {
+                    var srcRow = srcPixels.Slice(y * srcRowBytes, width * 4);
+                    var dstRow = dstPixels.Slice(y * dstRowBytes, width);
+                    for (int x = 0; x < width; x++)
+                    {
+                        dstRow[x] = srcRow[x * 4 + channelOffset];
+                    }
+                }
+                GC.KeepAlive(source);
+                GC.KeepAlive(dst);
+                return dst;
+            }
+            catch
+            {
+                dst.Dispose();
+                throw;
+            }
+        }
+        finally
+        {
+            converted?.Dispose();
+        }
+    }
+
     private sealed class DefaultTmpFontDiscoveryCache
     {
         public readonly object SyncRoot = new();
@@ -555,6 +679,7 @@ public static class UiCanvasPreviewBuilder
         public Dictionary<long, UiPreviewNode> NodesByPathId { get; } = new();
         public HashSet<(SerializedFile?, long)> VisitedGameObjects { get; } = new();
         public HashSet<string> FailedResourceKeys { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> InProgressTmpFontKeys { get; } = new(StringComparer.Ordinal);
         public UiPreviewCanvasSettings? RootCanvasSettings { get; set; }
         public UiPreviewScalerSettings? RootScalerSettings { get; set; }
         public string? PrimaryResolvedTmpFontKey { get; set; }
@@ -827,6 +952,54 @@ public static class UiCanvasPreviewBuilder
 
             frame.Node.Children.Add(childNode);
 
+            if (childNode.TmpSubMesh != null && frame.Node.TmpText != null)
+            {
+                if (frame.Node.TmpText.SubMeshes is List<UiPreviewTmpSubMeshData> existingSubs)
+                {
+                    existingSubs.Add(childNode.TmpSubMesh);
+                }
+                else
+                {
+                    var updated = new List<UiPreviewTmpSubMeshData>(frame.Node.TmpText.SubMeshes.Count + 1);
+                    updated.AddRange(frame.Node.TmpText.SubMeshes);
+                    updated.Add(childNode.TmpSubMesh);
+                    frame.Node.TmpText = new UiPreviewTmpTextData
+                    {
+                        Text = frame.Node.TmpText.Text,
+                        Color = frame.Node.TmpText.Color,
+                        EnableVertexGradient = frame.Node.TmpText.EnableVertexGradient,
+                        TopLeft = frame.Node.TmpText.TopLeft,
+                        TopRight = frame.Node.TmpText.TopRight,
+                        BottomLeft = frame.Node.TmpText.BottomLeft,
+                        BottomRight = frame.Node.TmpText.BottomRight,
+                        FontSize = frame.Node.TmpText.FontSize,
+                        EnableAutoSizing = frame.Node.TmpText.EnableAutoSizing,
+                        FontSizeMin = frame.Node.TmpText.FontSizeMin,
+                        FontSizeMax = frame.Node.TmpText.FontSizeMax,
+                        FontStyle = frame.Node.TmpText.FontStyle,
+                        HorizontalAlignment = frame.Node.TmpText.HorizontalAlignment,
+                        VerticalAlignment = frame.Node.TmpText.VerticalAlignment,
+                        TextAlignment = frame.Node.TmpText.TextAlignment,
+                        WordWrapping = frame.Node.TmpText.WordWrapping,
+                        RichText = frame.Node.TmpText.RichText,
+                        LineSpacing = frame.Node.TmpText.LineSpacing,
+                        CharacterSpacing = frame.Node.TmpText.CharacterSpacing,
+                        Margin = frame.Node.TmpText.Margin,
+                        OverflowMode = frame.Node.TmpText.OverflowMode,
+                        OutlineColor = frame.Node.TmpText.OutlineColor,
+                        OutlineWidth = frame.Node.TmpText.OutlineWidth,
+                        ShadowColor = frame.Node.TmpText.ShadowColor,
+                        ShadowOffset = frame.Node.TmpText.ShadowOffset,
+                        SdfMaterial = frame.Node.TmpText.SdfMaterial,
+                        EnableKerning = frame.Node.TmpText.EnableKerning,
+                        TmpFontResourceKey = frame.Node.TmpText.TmpFontResourceKey,
+                        SpriteAssetResourceKey = frame.Node.TmpText.SpriteAssetResourceKey,
+                        FontName = frame.Node.TmpText.FontName,
+                        SubMeshes = updated
+                    };
+                }
+            }
+
             if (resolvedChildTransform?.m_Children is { Length: > 0 } grandChildren)
             {
                 stack.Push(new TraversalFrame(
@@ -1006,6 +1179,7 @@ public static class UiCanvasPreviewBuilder
         UiPreviewRawImageData? rawImageData = null;
         UiPreviewTextData? legacyTextData = null;
         UiPreviewTmpTextData? tmpTextData = null;
+        UiPreviewTmpSubMeshData? tmpSubMeshData = null;
         UiPreviewGraphicEffectData? outlineEffect = null;
         UiPreviewGraphicEffectData? shadowEffect = null;
 
@@ -1099,6 +1273,7 @@ public static class UiCanvasPreviewBuilder
                         ref rawImageData,
                         ref legacyTextData,
                         ref tmpTextData,
+                        ref tmpSubMeshData,
                         ref outlineEffect,
                         ref shadowEffect);
                 }
@@ -1123,6 +1298,7 @@ public static class UiCanvasPreviewBuilder
                     SizeDelta = Vector2.Zero,
                     Pivot = new Vector2(0.5f, 0.5f),
                     LocalPosition = transform.m_LocalPosition,
+                    LocalRotation = SanitizeQuaternion(transform.m_LocalRotation),
                     LocalRotationZDegrees = ExtractRotationZDegrees(transform.m_LocalRotation),
                     LocalScale = transform.m_LocalScale,
                     IsRectTransform = false
@@ -1165,6 +1341,8 @@ public static class UiCanvasPreviewBuilder
             RawImage = rawImageData,
             LegacyText = legacyTextData,
             TmpText = tmpTextData,
+            TmpSubMesh = tmpSubMeshData,
+            IsTmpSubMesh = tmpSubMeshData != null,
             OutlineEffect = outlineEffect,
             ShadowEffect = shadowEffect
         };
@@ -1194,6 +1372,7 @@ public static class UiCanvasPreviewBuilder
         ref UiPreviewRawImageData? rawImageData,
         ref UiPreviewTextData? legacyTextData,
         ref UiPreviewTmpTextData? tmpTextData,
+        ref UiPreviewTmpSubMeshData? tmpSubMeshData,
         ref UiPreviewGraphicEffectData? outlineEffect,
         ref UiPreviewGraphicEffectData? shadowEffect)
     {
@@ -1274,7 +1453,12 @@ public static class UiCanvasPreviewBuilder
             return;
         }
 
-        // 5. TextMeshProUGUI / TextMeshPro / TMP_Text (check BEFORE LegacyText and Image!)
+        if (IsTmpSubMesh(className))
+        {
+            tmpSubMeshData = ExtractTmpSubMeshData(mb, fields, ctx);
+            return;
+        }
+
         if (IsTmpText(className, fields))
         {
             tmpTextData = ExtractTmpTextData(mb, fields, ctx);
@@ -1312,6 +1496,7 @@ public static class UiCanvasPreviewBuilder
             SizeDelta = SanitizeVector2(rt.m_SizeDelta, Vector2.Zero),
             Pivot = SanitizeVector2(rt.m_Pivot, new Vector2(0.5f, 0.5f)),
             LocalPosition = SanitizeVector3(rt.m_LocalPosition, Vector3.Zero),
+            LocalRotation = SanitizeQuaternion(rt.m_LocalRotation),
             LocalRotationZDegrees = ExtractRotationZDegrees(rt.m_LocalRotation),
             LocalScale = SanitizeVector3(rt.m_LocalScale, Vector3.One),
             IsRectTransform = true
@@ -1321,9 +1506,21 @@ public static class UiCanvasPreviewBuilder
     private static UiPreviewCanvasSettings ExtractCanvasSettings(IDictionary? fields, out UiPreviewCanvasOverrideData overrideData)
     {
         int renderMode = ReadInt(fields, "m_RenderMode", 0);
+        int sortingLayerId = ReadInt(fields, "m_SortingLayerID", 0);
         int sortingOrder = ReadInt(fields, "m_SortingOrder", 0);
+        int targetDisplay = ReadInt(fields, "m_TargetDisplay", 0);
         bool pixelPerfect = ReadBool(fields, "m_PixelPerfect", false);
         bool overrideSorting = ReadBool(fields, "m_OverrideSorting", false);
+        int additionalShaderChannels = ReadInt(fields, "m_AdditionalShaderChannelsFlag", 0);
+        float planeDistance = ReadFloat(fields, "m_PlaneDistance", 100f);
+        if (!float.IsFinite(planeDistance) || planeDistance <= 0f)
+        {
+            planeDistance = 100f;
+        }
+
+        int camFileId = 0;
+        long camPathId = 0;
+        TryReadPPtr(fields, "m_Camera", out camFileId, out camPathId);
 
         overrideData = new UiPreviewCanvasOverrideData
         {
@@ -1334,8 +1531,15 @@ public static class UiCanvasPreviewBuilder
         return new UiPreviewCanvasSettings
         {
             RenderMode = renderMode is >= 0 and <= 2 ? renderMode : 0,
+            CameraFileId = camFileId,
+            CameraPathId = camPathId,
+            PlaneDistance = planeDistance,
+            SortingLayerId = sortingLayerId,
             SortingOrder = sortingOrder,
+            TargetDisplay = targetDisplay,
             PixelPerfect = pixelPerfect,
+            OverrideSorting = overrideSorting,
+            AdditionalShaderChannelsFlag = additionalShaderChannels,
             HasCanvasComponent = true
         };
     }
@@ -1369,6 +1573,18 @@ public static class UiCanvasPreviewBuilder
         float refPpu = ReadFloat(fields, "m_ReferencePixelsPerUnit", 100f);
         if (refPpu <= 0f) refPpu = 100f;
 
+        int physicalUnit = ReadInt(fields, "m_PhysicalUnit", 3);
+        if (physicalUnit is < 0 or > 4) physicalUnit = 3;
+
+        float fallbackScreenDpi = ReadFloat(fields, "m_FallbackScreenDPI", ReadFloat(fields, "m_FallbackSpriteDPI", 96f));
+        if (!float.IsFinite(fallbackScreenDpi) || fallbackScreenDpi <= 0f) fallbackScreenDpi = 96f;
+
+        float defaultSpriteDpi = ReadFloat(fields, "m_DefaultSpriteDPI", 96f);
+        if (!float.IsFinite(defaultSpriteDpi) || defaultSpriteDpi <= 0f) defaultSpriteDpi = 96f;
+
+        float dynamicPpu = ReadFloat(fields, "m_DynamicPixelsPerUnit", 1f);
+        if (!float.IsFinite(dynamicPpu) || dynamicPpu <= 0f) dynamicPpu = 1f;
+
         return new UiPreviewScalerSettings
         {
             ScaleMode = scaleMode is >= 0 and <= 2 ? scaleMode : 0,
@@ -1377,6 +1593,11 @@ public static class UiCanvasPreviewBuilder
             ScreenMatchMode = screenMatchMode is >= 0 and <= 2 ? screenMatchMode : 0,
             MatchWidthOrHeight = match,
             ReferencePixelsPerUnit = refPpu,
+            PhysicalUnit = physicalUnit,
+            FallbackScreenDpi = fallbackScreenDpi,
+            DefaultSpriteDpi = defaultSpriteDpi,
+            DynamicPixelsPerUnit = dynamicPpu,
+            ScreenDpi = fallbackScreenDpi,
             HasCanvasScalerComponent = true
         };
     }
@@ -1565,6 +1786,7 @@ public static class UiCanvasPreviewBuilder
         int verticalOverflow = ReadInt(fontData, "m_VerticalOverflow", 0);
 
         string? fontKey = null;
+        string? bitmapFontKey = null;
         string fontName = string.Empty;
 
         if (TryReadPPtr(fontData ?? fields, "m_Font", out int fileId, out long pathId) && pathId != 0)
@@ -1576,6 +1798,7 @@ public static class UiCanvasPreviewBuilder
                     ? unityFont.m_Name
                     : (unityFont.m_FontNames is { Length: > 0 } ? unityFont.m_FontNames[0] : string.Empty);
                 fontKey = EnsureUnityFontLoaded(unityFont, ctx);
+                bitmapFontKey = EnsureLegacyBitmapFontLoaded(unityFont, ctx);
             }
             else
             {
@@ -1598,6 +1821,7 @@ public static class UiCanvasPreviewBuilder
             HorizontalOverflow = horizontalOverflow,
             VerticalOverflow = verticalOverflow,
             FontResourceKey = fontKey,
+            BitmapFontResourceKey = bitmapFontKey,
             FontName = fontName
         };
     }
@@ -1697,11 +1921,53 @@ public static class UiCanvasPreviewBuilder
             }
         }
 
+        bool enableKerning = ReadBool(fields, "m_enableKerning", true);
+        if (!HasKeyExactOrInsensitive(fields, "m_enableKerning") && HasKeyExactOrInsensitive(fields, "m_ActiveFontFeatures"))
+        {
+            bool foundKern = false;
+            int featCount = 0;
+            foreach (var fItem in EnumerateCollection(fields, "m_ActiveFontFeatures"))
+            {
+                featCount++;
+                uint tag = fItem switch
+                {
+                    uint u => u,
+                    int ii => unchecked((uint)ii),
+                    _ => 0u
+                };
+                if (tag == 0x6B65726Eu || tag == 1801810542u)
+                {
+                    foundKern = true;
+                    break;
+                }
+            }
+            if (featCount > 0)
+            {
+                enableKerning = foundKern;
+            }
+        }
+
+        string? spriteAssetKey = null;
+        if (TryReadPPtr(fields, "m_spriteAsset", out int sprFileId, out long sprPathId) && sprPathId != 0)
+        {
+            var resolvedSpr = ResolveObjectByPPtr(mb.assetsFile, sprFileId, sprPathId, ctx, cacheInBuildScope: true);
+            if (resolvedSpr is MonoBehaviour sprMb)
+            {
+                spriteAssetKey = EnsureTmpSpriteAssetLoaded(sprMb, ctx);
+            }
+        }
+
+        UiPreviewTmpSdfMaterialParams sdfParams = UiPreviewTmpSdfMaterialParams.Default;
+        if (!string.IsNullOrEmpty(tmpFontKey) && ctx.Resources.TryGetTmpFont(tmpFontKey, out var fontEntryForMat) && fontEntryForMat != null)
+        {
+            sdfParams = fontEntryForMat.DefaultMaterialParams;
+        }
+
         Color outlineColor = new(0f, 0f, 0f, 0f);
         float outlineWidth = 0f;
         Color shadowColor = new(0f, 0f, 0f, 0f);
         Vector2 shadowOffset = Vector2.Zero;
-        ExtractTmpMaterialEffects(mb.assetsFile, fields, fontSize, ctx, ref outlineColor, ref outlineWidth, ref shadowColor, ref shadowOffset);
+        ExtractTmpMaterialParams(mb.assetsFile, fields, fontSize, ctx, ref sdfParams, ref outlineColor, ref outlineWidth, ref shadowColor, ref shadowOffset);
 
         return new UiPreviewTmpTextData
         {
@@ -1730,67 +1996,159 @@ public static class UiCanvasPreviewBuilder
             OutlineWidth = outlineWidth,
             ShadowColor = shadowColor,
             ShadowOffset = shadowOffset,
+            SdfMaterial = sdfParams,
+            EnableKerning = enableKerning,
             TmpFontResourceKey = tmpFontKey,
+            SpriteAssetResourceKey = spriteAssetKey,
             FontName = fontName
         };
     }
 
-    private static void ExtractTmpMaterialEffects(
-        SerializedFile? sourceFile,
-        IDictionary fields,
-        float fontSize,
-        BuildContext ctx,
-        ref Color outlineColor,
-        ref float outlineWidth,
-        ref Color shadowColor,
-        ref Vector2 shadowOffset)
+    private static UiPreviewTmpSubMeshData ExtractTmpSubMeshData(MonoBehaviour mb, IDictionary fields, BuildContext ctx)
     {
-        Material? mat = null;
-        if (TryReadPPtr(fields, "m_sharedMaterial", out int f1, out long p1) && p1 != 0)
+        string? fontKey = null;
+        if (TryReadPPtr(fields, "m_fontAsset", out int fId, out long pId) && pId != 0)
         {
-            mat = ResolveObjectByPPtr(sourceFile, f1, p1, ctx, cacheInBuildScope: true) as Material;
-        }
-        if (mat == null && TryReadPPtr(fields, "m_Material", out int f2, out long p2) && p2 != 0)
-        {
-            mat = ResolveObjectByPPtr(sourceFile, f2, p2, ctx, cacheInBuildScope: true) as Material;
-        }
-        if (mat == null && TryReadPPtr(fields, "m_fontMaterial", out int f3, out long p3) && p3 != 0)
-        {
-            mat = ResolveObjectByPPtr(sourceFile, f3, p3, ctx, cacheInBuildScope: true) as Material;
+            if (ResolveObjectByPPtr(mb.assetsFile, fId, pId, ctx, cacheInBuildScope: true) is MonoBehaviour fontMb)
+            {
+                fontKey = EnsureTmpFontAssetLoaded(fontMb, ctx, out _);
+            }
         }
 
-        if (mat?.m_SavedProperties == null)
+        string? spriteAssetKey = null;
+        bool isSprite = false;
+        if (TryReadPPtr(fields, "m_spriteAsset", out int sfId, out long spId) && spId != 0)
         {
-            return;
+            isSprite = true;
+            if (ResolveObjectByPPtr(mb.assetsFile, sfId, spId, ctx, cacheInBuildScope: true) is MonoBehaviour sprMb)
+            {
+                spriteAssetKey = EnsureTmpSpriteAssetLoaded(sprMb, ctx);
+            }
+        }
+
+        var sdf = UiPreviewTmpSdfMaterialParams.Default;
+        if (!string.IsNullOrEmpty(fontKey) && ctx.Resources.TryGetTmpFont(fontKey, out var fontEntry) && fontEntry != null)
+        {
+            sdf = fontEntry.DefaultMaterialParams;
+        }
+
+        string matName = string.Empty;
+        Material? mat = ResolveTmpMaterial(mb.assetsFile, fields, ctx);
+        if (mat != null)
+        {
+            matName = mat.m_Name ?? string.Empty;
+            sdf = ReadTmpMaterialSdfParams(mat, sdf);
+        }
+
+        bool isDefaultMat = ReadBool(fields, "m_isDefaultMaterial", true);
+        return new UiPreviewTmpSubMeshData
+        {
+            MaterialName = matName,
+            FontResourceKey = fontKey,
+            SpriteAssetResourceKey = spriteAssetKey,
+            SdfMaterial = sdf,
+            IsFallbackMaterial = !isDefaultMat && !isSprite,
+            IsSpriteSubMesh = isSprite
+        };
+    }
+
+    private static Material? ResolveTmpMaterial(SerializedFile? sourceFile, IDictionary fields, BuildContext ctx)
+    {
+        foreach (var key in new[] { "m_sharedMaterial", "m_Material", "m_fontMaterial", "material" })
+        {
+            if (TryReadPPtr(fields, key, out int f, out long p) && p != 0)
+            {
+                if (ResolveObjectByPPtr(sourceFile, f, p, ctx, cacheInBuildScope: true) is Material mat)
+                {
+                    return mat;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static UiPreviewTmpSdfMaterialParams ReadTmpMaterialSdfParams(Material mat, UiPreviewTmpSdfMaterialParams baseline)
+    {
+        if (mat.m_SavedProperties == null)
+        {
+            return baseline;
         }
 
         bool outlineEnabled = HasMaterialKeyword(mat, "OUTLINE_ON");
         bool underlayEnabled = HasMaterialKeyword(mat, "UNDERLAY_ON") || HasMaterialKeyword(mat, "UNDERLAY_INNER");
 
-        float rawOutlineWidth = TryGetMaterialFloat(mat, "_OutlineWidth", 0f);
-        if ((outlineEnabled || rawOutlineWidth > 0.001f) && rawOutlineWidth > 0.001f)
+        float faceDilate = TryGetMaterialFloat(mat, "_FaceDilate", baseline.FaceDilate);
+        float outlineWidth = TryGetMaterialFloat(mat, "_OutlineWidth", baseline.OutlineWidth);
+        float outlineSoftness = TryGetMaterialFloat(mat, "_OutlineSoftness", baseline.OutlineSoftness);
+        var outlineColor = TryGetMaterialColor(mat, "_OutlineColor", baseline.OutlineColor);
+        var underlayColor = TryGetMaterialColor(mat, "_UnderlayColor", baseline.UnderlayColor);
+        float underlayOffsetX = TryGetMaterialFloat(mat, "_UnderlayOffsetX", baseline.UnderlayOffsetX);
+        float underlayOffsetY = TryGetMaterialFloat(mat, "_UnderlayOffsetY", baseline.UnderlayOffsetY);
+        float underlayDilate = TryGetMaterialFloat(mat, "_UnderlayDilate", baseline.UnderlayDilate);
+        float underlaySoftness = TryGetMaterialFloat(mat, "_UnderlaySoftness", baseline.UnderlaySoftness);
+        float gradientScale = TryGetMaterialFloat(mat, "_GradientScale", baseline.GradientScale);
+        float texW = TryGetMaterialFloat(mat, "_TextureWidth", baseline.TextureWidth);
+        float texH = TryGetMaterialFloat(mat, "_TextureHeight", baseline.TextureHeight);
+        float weightNormal = TryGetMaterialFloat(mat, "_WeightNormal", baseline.WeightNormal);
+        float weightBold = TryGetMaterialFloat(mat, "_WeightBold", baseline.WeightBold);
+        float ratioA = TryGetMaterialFloat(mat, "_ScaleRatioA", baseline.ScaleRatioA);
+        float ratioB = TryGetMaterialFloat(mat, "_ScaleRatioB", baseline.ScaleRatioB);
+        float ratioC = TryGetMaterialFloat(mat, "_ScaleRatioC", baseline.ScaleRatioC);
+
+        return new UiPreviewTmpSdfMaterialParams(
+            FaceDilate: faceDilate,
+            OutlineWidth: MathF.Max(0f, outlineWidth),
+            OutlineSoftness: MathF.Max(0f, outlineSoftness),
+            OutlineColor: outlineColor,
+            UnderlayColor: underlayColor,
+            UnderlayOffsetX: underlayOffsetX,
+            UnderlayOffsetY: underlayOffsetY,
+            UnderlayDilate: underlayDilate,
+            UnderlaySoftness: MathF.Max(0f, underlaySoftness),
+            GradientScale: gradientScale > 1e-4f ? gradientScale : 5f,
+            TextureWidth: texW > 0f ? texW : 512f,
+            TextureHeight: texH > 0f ? texH : 512f,
+            HasOutline: (outlineEnabled || outlineWidth > 0.001f) && outlineWidth > 0.001f && outlineColor.A > 0.001f,
+            HasUnderlay: (underlayEnabled || (underlayColor.A > 0.001f && (MathF.Abs(underlayOffsetX) > 0.001f || MathF.Abs(underlayOffsetY) > 0.001f || MathF.Abs(underlayDilate) > 0.001f))) && underlayColor.A > 0.001f,
+            WeightNormal: weightNormal,
+            WeightBold: weightBold,
+            ScaleRatioA: ratioA > 1e-4f ? ratioA : 1f,
+            ScaleRatioB: ratioB > 1e-4f ? ratioB : 1f,
+            ScaleRatioC: ratioC > 1e-4f ? ratioC : 1f);
+    }
+
+    private static void ExtractTmpMaterialParams(
+        SerializedFile? sourceFile,
+        IDictionary fields,
+        float fontSize,
+        BuildContext ctx,
+        ref UiPreviewTmpSdfMaterialParams sdfParams,
+        ref Color outlineColor,
+        ref float outlineWidth,
+        ref Color shadowColor,
+        ref Vector2 shadowOffset)
+    {
+        var mat = ResolveTmpMaterial(sourceFile, fields, ctx);
+        if (mat?.m_SavedProperties == null)
         {
-            var col = TryGetMaterialColor(mat, "_OutlineColor", new Color(0f, 0f, 0f, 1f));
-            if (col.A > 0.001f)
-            {
-                outlineColor = col;
-                outlineWidth = Math.Clamp(rawOutlineWidth * MathF.Max(8f, fontSize) * 0.12f, 0.5f, 12f);
-            }
+            return;
         }
 
-        if (underlayEnabled)
+        sdfParams = ReadTmpMaterialSdfParams(mat, sdfParams);
+
+        if (sdfParams.HasOutline)
         {
-            var uCol = TryGetMaterialColor(mat, "_UnderlayColor", new Color(0f, 0f, 0f, 0.5f));
-            if (uCol.A > 0.001f)
-            {
-                float offX = TryGetMaterialFloat(mat, "_UnderlayOffsetX", 0f);
-                float offY = TryGetMaterialFloat(mat, "_UnderlayOffsetY", -0.5f);
-                float pxScale = MathF.Max(8f, fontSize) * 0.10f;
-                shadowColor = uCol;
-                shadowOffset = new Vector2(
-                    Math.Clamp(offX * pxScale, -16f, 16f),
-                    Math.Clamp(-offY * pxScale, -16f, 16f));
-            }
+            outlineColor = sdfParams.OutlineColor;
+            outlineWidth = MathF.Max(0f, sdfParams.OutlineWidth * MathF.Max(1f, fontSize) * 0.12f);
+        }
+
+        if (sdfParams.HasUnderlay)
+        {
+            float pxScale = MathF.Max(1f, fontSize) * 0.10f;
+            shadowColor = sdfParams.UnderlayColor;
+            shadowOffset = new Vector2(
+                sdfParams.UnderlayOffsetX * pxScale,
+                -sdfParams.UnderlayOffsetY * pxScale);
         }
     }
 
@@ -1948,6 +2306,255 @@ public static class UiCanvasPreviewBuilder
         return null;
     }
 
+    private static string? EnsureLegacyBitmapFontLoaded(Font unityFont, BuildContext ctx)
+    {
+        if (unityFont.m_CharacterRects is not { Length: > 0 } rects)
+        {
+            return null;
+        }
+
+        string key = BuildResourceKey("bmpfont", unityFont.assetsFile, unityFont.m_PathID);
+        if (ctx.Resources.ContainsBitmapFont(key))
+        {
+            return key;
+        }
+        if (ctx.FailedResourceKeys.Contains(key))
+        {
+            return null;
+        }
+
+        Texture2D? atlasTex = null;
+        if (unityFont.m_Texture != null && !unityFont.m_Texture.IsNull)
+        {
+            atlasTex = ResolveObjectByPPtr(unityFont.assetsFile, unityFont.m_Texture.m_FileID, unityFont.m_Texture.m_PathID, ctx, cacheInBuildScope: true) as Texture2D;
+        }
+        if (atlasTex == null && unityFont.m_DefaultMaterial != null && !unityFont.m_DefaultMaterial.IsNull)
+        {
+            if (ResolveObjectByPPtr(unityFont.assetsFile, unityFont.m_DefaultMaterial.m_FileID, unityFont.m_DefaultMaterial.m_PathID, ctx, cacheInBuildScope: true) is Material mat &&
+                mat.m_SavedProperties?.m_TexEnvs is { Length: > 0 } texEnvs)
+            {
+                for (int i = 0; i < texEnvs.Length; i++)
+                {
+                    var tp = texEnvs[i].Value?.m_Texture;
+                    if (tp == null || tp.IsNull) continue;
+                    if (ResolveObjectByPPtr(mat.assetsFile ?? unityFont.assetsFile, tp.m_FileID, tp.m_PathID, ctx, cacheInBuildScope: true) is Texture2D matTex)
+                    {
+                        if (string.Equals(texEnvs[i].Key, "_MainTex", StringComparison.OrdinalIgnoreCase))
+                        {
+                            atlasTex = matTex;
+                            break;
+                        }
+                        atlasTex ??= matTex;
+                    }
+                }
+            }
+        }
+
+        if (atlasTex == null)
+        {
+            ctx.FailedResourceKeys.Add(key);
+            return null;
+        }
+
+        SKBitmap? bmp = null;
+        try
+        {
+            bmp = atlasTex.ConvertToImage(flip: true);
+            if (bmp == null || bmp.Width <= 0 || bmp.Height <= 0)
+            {
+                bmp?.Dispose();
+                ctx.FailedResourceKeys.Add(key);
+                return null;
+            }
+
+            var chars = new Dictionary<uint, FontCharacterRect>(rects.Length);
+            for (int i = 0; i < rects.Length; i++)
+            {
+                if (rects[i].Index >= 0)
+                {
+                    chars[(uint)rects[i].Index] = rects[i];
+                }
+            }
+
+            var kerning = new Dictionary<ulong, float>();
+            if (unityFont.m_KerningValues != null)
+            {
+                for (int i = 0; i < unityFont.m_KerningValues.Length; i++)
+                {
+                    var kv = unityFont.m_KerningValues[i];
+                    kerning[((ulong)kv.First << 32) | kv.Second] = kv.Value;
+                }
+            }
+
+            ctx.Resources.AddBitmapFont(key, new UiPreviewBitmapFontEntry
+            {
+                ResourceKey = key,
+                AssetName = unityFont.m_Name ?? string.Empty,
+                FontSize = unityFont.m_FontSize > 0f ? unityFont.m_FontSize : 14f,
+                LineSpacing = unityFont.m_LineSpacing > 0f ? unityFont.m_LineSpacing : (unityFont.m_FontSize > 0f ? unityFont.m_FontSize * 1.2f : 16f),
+                Ascent = unityFont.m_Ascent,
+                AtlasBitmap = bmp,
+                CharactersByUnicode = chars,
+                KerningByPair = kerning
+            });
+            return key;
+        }
+        catch
+        {
+            bmp?.Dispose();
+            ctx.FailedResourceKeys.Add(key);
+            return null;
+        }
+    }
+
+    private static string? EnsureTmpSpriteAssetLoaded(MonoBehaviour spriteAssetMb, BuildContext ctx)
+    {
+        string key = BuildResourceKey("tmpsprite", spriteAssetMb.assetsFile, spriteAssetMb.m_PathID);
+        if (ctx.Resources.ContainsTmpSpriteAsset(key))
+        {
+            return key;
+        }
+        if (ctx.FailedResourceKeys.Contains(key))
+        {
+            return null;
+        }
+
+        OrderedDictionary? fields = ReadMonoBehaviourFieldsSafe(spriteAssetMb, ctx);
+        if (fields == null)
+        {
+            ctx.FailedResourceKeys.Add(key);
+            return null;
+        }
+
+        Texture2D? sheetTex = null;
+        foreach (var k in new[] { "spriteSheet", "m_SpriteSheet" })
+        {
+            if (TryReadPPtr(fields, k, out int fId, out long pId) && pId != 0 &&
+                ResolveObjectByPPtr(spriteAssetMb.assetsFile, fId, pId, ctx, cacheInBuildScope: true) is Texture2D tex)
+            {
+                sheetTex = tex;
+                break;
+            }
+        }
+        if (sheetTex == null)
+        {
+            var mat = ResolveTmpMaterial(spriteAssetMb.assetsFile, fields, ctx);
+            if (mat?.m_SavedProperties?.m_TexEnvs is { Length: > 0 } texEnvs)
+            {
+                for (int i = 0; i < texEnvs.Length; i++)
+                {
+                    var tp = texEnvs[i].Value?.m_Texture;
+                    if (tp == null || tp.IsNull) continue;
+                    if (ResolveObjectByPPtr(mat.assetsFile ?? spriteAssetMb.assetsFile, tp.m_FileID, tp.m_PathID, ctx, cacheInBuildScope: true) is Texture2D matTex)
+                    {
+                        if (string.Equals(texEnvs[i].Key, "_MainTex", StringComparison.OrdinalIgnoreCase))
+                        {
+                            sheetTex = matTex;
+                            break;
+                        }
+                        sheetTex ??= matTex;
+                    }
+                }
+            }
+        }
+
+        SKBitmap? sheetBmp = null;
+        try
+        {
+            if (sheetTex != null)
+            {
+                sheetBmp = sheetTex.ConvertToImage(flip: true);
+            }
+        }
+        catch
+        {
+            sheetBmp?.Dispose();
+            sheetBmp = null;
+        }
+
+        var byIndex = new Dictionary<int, UiPreviewTmpSpriteGlyph>();
+        var byName = new Dictionary<string, UiPreviewTmpSpriteGlyph>(StringComparer.OrdinalIgnoreCase);
+
+        var glyphsByTableIdx = new Dictionary<uint, (float ax, float ay, float aw, float ah, float w, float h, float bx, float by, float adv, float scale)>();
+        foreach (var item in EnumerateCollection(fields, "m_SpriteGlyphTable"))
+        {
+            if (item is not IDictionary gd) continue;
+            uint gIdx = ReadUInt(gd, "m_Index", 0);
+            var metrics = GetNestedDictionary(gd, "m_Metrics");
+            var rect = GetNestedDictionary(gd, "m_GlyphRect");
+            float scale = ReadFloat(gd, "m_Scale", 1f);
+            if (scale <= 0f) scale = 1f;
+            float ax = ReadFloat(rect, "m_X", 0f);
+            float ay = ReadFloat(rect, "m_Y", 0f);
+            float aw = ReadFloat(rect, "m_Width", 0f);
+            float ah = ReadFloat(rect, "m_Height", 0f);
+            float w = ReadFloat(metrics, "m_Width", aw);
+            float h = ReadFloat(metrics, "m_Height", ah);
+            float bx = ReadFloat(metrics, "m_HorizontalBearingX", 0f);
+            float by = ReadFloat(metrics, "m_HorizontalBearingY", h);
+            float adv = ReadFloat(metrics, "m_HorizontalAdvance", w);
+            glyphsByTableIdx[gIdx] = (ax, ay, aw, ah, w, h, bx, by, adv, scale);
+        }
+
+        int charIdx = 0;
+        foreach (var item in EnumerateCollection(fields, "m_SpriteCharacterTable"))
+        {
+            if (item is not IDictionary cd) continue;
+            string name = ReadString(cd, "m_Name", string.Empty);
+            uint unicode = ReadUInt(cd, "m_Unicode", 0);
+            uint gIdx = ReadUInt(cd, "m_GlyphIndex", 0);
+            float cScale = ReadFloat(cd, "m_Scale", 1f);
+            if (cScale <= 0f) cScale = 1f;
+            if (glyphsByTableIdx.TryGetValue(gIdx, out var g))
+            {
+                var entry = new UiPreviewTmpSpriteGlyph(charIdx, name, unicode, g.ax, g.ay, g.aw, g.ah, g.w, g.h, g.bx, g.by, g.adv, g.scale * cScale);
+                byIndex[charIdx] = entry;
+                if (!string.IsNullOrWhiteSpace(name) && !byName.ContainsKey(name))
+                {
+                    byName[name] = entry;
+                }
+            }
+            charIdx++;
+        }
+
+        if (byIndex.Count == 0)
+        {
+            int legIdx = 0;
+            foreach (var item in EnumerateCollection(fields, "spriteInfoList"))
+            {
+                if (item is not IDictionary sd) continue;
+                string name = ReadString(sd, "name", string.Empty);
+                uint unicode = ReadUInt(sd, "unicode", 0);
+                float x = ReadFloat(sd, "x", 0f);
+                float y = ReadFloat(sd, "y", 0f);
+                float w = ReadFloat(sd, "width", 0f);
+                float h = ReadFloat(sd, "height", 0f);
+                float bx = ReadFloat(sd, "xOffset", 0f);
+                float by = ReadFloat(sd, "yOffset", h);
+                float adv = ReadFloat(sd, "xAdvance", w);
+                float sc = ReadFloat(sd, "scale", 1f);
+                if (sc <= 0f) sc = 1f;
+                var entry = new UiPreviewTmpSpriteGlyph(legIdx, name, unicode, x, y, w, h, w, h, bx, by, adv, sc);
+                byIndex[legIdx] = entry;
+                if (!string.IsNullOrWhiteSpace(name) && !byName.ContainsKey(name))
+                {
+                    byName[name] = entry;
+                }
+                legIdx++;
+            }
+        }
+
+        ctx.Resources.AddTmpSpriteAsset(key, new UiPreviewTmpSpriteAssetEntry
+        {
+            ResourceKey = key,
+            AssetName = ReadString(fields, "m_Name", spriteAssetMb.m_Name ?? string.Empty),
+            SpriteSheetBitmap = sheetBmp,
+            GlyphsByIndex = byIndex,
+            GlyphsByName = byName
+        });
+        return key;
+    }
+
     private static string? EnsureTmpFontAssetLoaded(MonoBehaviour fontAssetMb, BuildContext ctx, out string resolvedName)
     {
         string key = BuildResourceKey("tmpfont", fontAssetMb.assetsFile, fontAssetMb.m_PathID);
@@ -1963,163 +2570,270 @@ public static class UiCanvasPreviewBuilder
             return null;
         }
 
-        OrderedDictionary? fields = ReadMonoBehaviourFieldsSafe(fontAssetMb, ctx);
-        if (fields == null)
+        if (!ctx.InProgressTmpFontKeys.Add(key))
         {
-            ctx.FailedResourceKeys.Add(key);
-            ctx.UnresolvedFontCount++;
             resolvedName = fontAssetMb.m_Name ?? string.Empty;
             return null;
         }
 
-        string assetName = ReadString(fields, "m_Name", fontAssetMb.m_Name ?? string.Empty);
-        string familyName = string.Empty;
-        string styleName = string.Empty;
-        float pointSize = 36f;
-        float lineHeight = 0f;
-        float ascentLine = 0f;
-        float descentLine = 0f;
-        int atlasWidth = ReadInt(fields, "m_AtlasWidth", 0);
-        int atlasHeight = ReadInt(fields, "m_AtlasHeight", 0);
-        int atlasPadding = ReadInt(fields, "m_AtlasPadding", 5);
-
-        var faceInfo = GetNestedDictionary(fields, "m_FaceInfo");
-        if (faceInfo != null)
+        try
         {
-            familyName = ReadString(faceInfo, "m_FamilyName", string.Empty);
-            styleName = ReadString(faceInfo, "m_StyleName", string.Empty);
-            float ps = ReadFloat(faceInfo, "m_PointSize", 0f);
-            if (ps > 0f) pointSize = ps;
-            lineHeight = ReadFloat(faceInfo, "m_LineHeight", 0f);
-            ascentLine = ReadFloat(faceInfo, "m_AscentLine", 0f);
-            descentLine = ReadFloat(faceInfo, "m_DescentLine", 0f);
-        }
-        else
-        {
-            var legacyInfo = GetNestedDictionary(fields, "m_fontInfo");
-            if (legacyInfo != null)
+            OrderedDictionary? fields = ReadMonoBehaviourFieldsSafe(fontAssetMb, ctx);
+            if (fields == null)
             {
-                familyName = ReadString(legacyInfo, "Name", string.Empty);
-                float ps = ReadFloat(legacyInfo, "PointSize", 0f);
-                if (ps > 0f) pointSize = ps;
-                lineHeight = ReadFloat(legacyInfo, "LineHeight", 0f);
-                ascentLine = ReadFloat(legacyInfo, "Ascender", 0f);
-                descentLine = ReadFloat(legacyInfo, "Descender", 0f);
-                if (atlasWidth <= 0) atlasWidth = (int)MathF.Round(ReadFloat(legacyInfo, "AtlasWidth", 0f));
-                if (atlasHeight <= 0) atlasHeight = (int)MathF.Round(ReadFloat(legacyInfo, "AtlasHeight", 0f));
-                if (atlasPadding <= 0) atlasPadding = (int)MathF.Round(ReadFloat(legacyInfo, "Padding", 5f));
+                ctx.FailedResourceKeys.Add(key);
+                ctx.UnresolvedFontCount++;
+                resolvedName = fontAssetMb.m_Name ?? string.Empty;
+                return null;
             }
-        }
 
-        int renderMode = ReadInt(fields, "m_AtlasRenderMode", 0);
-        bool isSdf = renderMode switch
-        {
-            4116 or 4117 or 4122 or 4125 or 4170 or 4172 => false, // RASTER / SMOOTH / COLOR
-            _ => true
-        };
+            string assetName = ReadString(fields, "m_Name", fontAssetMb.m_Name ?? string.Empty);
+            string familyName = string.Empty;
+            string styleName = string.Empty;
+            float pointSize = 36f;
+            float lineHeight = 0f;
+            float ascentLine = 0f;
+            float descentLine = 0f;
+            int atlasWidth = ReadInt(fields, "m_AtlasWidth", 0);
+            int atlasHeight = ReadInt(fields, "m_AtlasHeight", 0);
+            int atlasPadding = ReadInt(fields, "m_AtlasPadding", 5);
 
-        var glyphsByUnicode = ParseTmpGlyphTable(fields);
-
-        // Load primary atlas Texture2D (m_AtlasTextures[0], m_AtlasTexture, or legacy atlas)
-        SKBitmap? alphaAtlas = null;
-        Texture2D? atlasTex = ResolvePrimaryTmpAtlasTexture(fontAssetMb.assetsFile, fields, ctx);
-        if (atlasTex != null)
-        {
-            try
+            var faceInfo = GetNestedDictionary(fields, "m_FaceInfo");
+            if (faceInfo != null)
             {
-                using var rawAtlas = atlasTex.ConvertToImage(flip: true);
-                if (rawAtlas != null && rawAtlas.Width > 0 && rawAtlas.Height > 0)
+                familyName = ReadString(faceInfo, "m_FamilyName", string.Empty);
+                styleName = ReadString(faceInfo, "m_StyleName", string.Empty);
+                float ps = ReadFloat(faceInfo, "m_PointSize", 0f);
+                if (ps > 0f) pointSize = ps;
+                lineHeight = ReadFloat(faceInfo, "m_LineHeight", 0f);
+                ascentLine = ReadFloat(faceInfo, "m_AscentLine", 0f);
+                descentLine = ReadFloat(faceInfo, "m_DescentLine", 0f);
+            }
+            else
+            {
+                var legacyInfo = GetNestedDictionary(fields, "m_fontInfo");
+                if (legacyInfo != null)
                 {
-                    if (atlasWidth <= 0) atlasWidth = rawAtlas.Width;
-                    if (atlasHeight <= 0) atlasHeight = rawAtlas.Height;
-                    alphaAtlas = ConvertTmpAtlasToAlphaBitmap(rawAtlas, isSdf);
+                    familyName = ReadString(legacyInfo, "Name", string.Empty);
+                    float ps = ReadFloat(legacyInfo, "PointSize", 0f);
+                    if (ps > 0f) pointSize = ps;
+                    lineHeight = ReadFloat(legacyInfo, "LineHeight", 0f);
+                    ascentLine = ReadFloat(legacyInfo, "Ascender", 0f);
+                    descentLine = ReadFloat(legacyInfo, "Descender", 0f);
+                    if (atlasWidth <= 0) atlasWidth = (int)MathF.Round(ReadFloat(legacyInfo, "AtlasWidth", 0f));
+                    if (atlasHeight <= 0) atlasHeight = (int)MathF.Round(ReadFloat(legacyInfo, "AtlasHeight", 0f));
+                    if (atlasPadding <= 0) atlasPadding = (int)MathF.Round(ReadFloat(legacyInfo, "Padding", 5f));
                 }
             }
-            catch
-            {
-                alphaAtlas?.Dispose();
-                alphaAtlas = null;
-            }
-        }
 
-        // Optional embedded source Font fallback (m_SourceFontFile) for dynamic/missing glyphs
-        SKTypeface? fallbackTypeface = null;
-        if (TryReadPPtr(fields, "m_SourceFontFile", out int srcFontFileId, out long srcFontPathId) && srcFontPathId != 0)
-        {
-            var srcFontObj = ResolveObjectByPPtr(fontAssetMb.assetsFile, srcFontFileId, srcFontPathId, ctx, cacheInBuildScope: true);
-            if (srcFontObj is Font srcFont && srcFont.m_FontData is { Length: > 12 })
+            int renderMode = ReadInt(fields, "m_AtlasRenderMode", 0);
+            bool isSdf = TmpFontPreviewService.IsSdfRenderMode(renderMode);
+
+            var glyphsByUnicode = ParseTmpGlyphTable(fields);
+            var (pairAdjustments, legacyKerning) = ParseTmpKerningTables(fields);
+
+            var atlasTextures = ResolveAllTmpAtlasTextures(fontAssetMb.assetsFile, fields, ctx);
+            var sdfPages = new List<SKBitmap?>(atlasTextures.Count);
+            var alphaPages = new List<SKBitmap?>(atlasTextures.Count);
+            SKBitmap? primaryAlphaAtlas = null;
+
+            for (int pageIndex = 0; pageIndex < atlasTextures.Count; pageIndex++)
             {
+                var atlasTex = atlasTextures[pageIndex];
+                if (atlasTex == null)
+                {
+                    sdfPages.Add(null);
+                    alphaPages.Add(null);
+                    continue;
+                }
+
                 try
                 {
-                    using var skData = SKData.CreateCopy(srcFont.m_FontData);
-                    fallbackTypeface = SKTypeface.FromData(skData) ?? SKTypeface.FromData(skData, index: 0);
+                    using var rawAtlas = atlasTex.ConvertToImage(flip: true);
+                    if (rawAtlas != null && rawAtlas.Width > 0 && rawAtlas.Height > 0)
+                    {
+                        if (atlasWidth <= 0) atlasWidth = rawAtlas.Width;
+                        if (atlasHeight <= 0) atlasHeight = rawAtlas.Height;
+
+                        if (isSdf)
+                        {
+                            var sdfPage = ExtractTmpSdfDistanceBitmap(rawAtlas);
+                            sdfPages.Add(sdfPage);
+                            var alphaPage = ConvertTmpAtlasToAlphaBitmap(rawAtlas, isSdf: true);
+                            alphaPages.Add(alphaPage);
+                            if (pageIndex == 0)
+                            {
+                                primaryAlphaAtlas = alphaPage;
+                            }
+                        }
+                        else
+                        {
+                            sdfPages.Add(null);
+                            var alphaPage = ConvertTmpAtlasToAlphaBitmap(rawAtlas, isSdf: false);
+                            alphaPages.Add(alphaPage);
+                            if (pageIndex == 0)
+                            {
+                                primaryAlphaAtlas = alphaPage;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        sdfPages.Add(null);
+                        alphaPages.Add(null);
+                    }
                 }
                 catch
                 {
-                    fallbackTypeface = null;
+                    sdfPages.Add(null);
+                    alphaPages.Add(null);
                 }
             }
-        }
 
-        var entry = new UiPreviewTmpFontCacheEntry
-        {
-            ResourceKey = key,
-            AssetName = assetName,
-            FamilyName = familyName,
-            StyleName = styleName,
-            PointSize = pointSize,
-            LineHeight = lineHeight > 0f ? lineHeight : pointSize * 1.2f,
-            AscentLine = ascentLine > 0f ? ascentLine : pointSize * 0.85f,
-            DescentLine = descentLine,
-            AtlasWidth = atlasWidth,
-            AtlasHeight = atlasHeight,
-            AtlasPadding = Math.Max(0, atlasPadding),
-            IsSdf = isSdf,
-            AlphaAtlasBitmap = alphaAtlas,
-            GlyphsByUnicode = glyphsByUnicode,
-            FallbackTypeface = fallbackTypeface
-        };
+            var defaultMatParams = new UiPreviewTmpSdfMaterialParams(
+                FaceDilate: 0f,
+                OutlineWidth: 0f,
+                OutlineSoftness: 0f,
+                OutlineColor: new Color(0f, 0f, 0f, 1f),
+                UnderlayColor: new Color(0f, 0f, 0f, 0f),
+                UnderlayOffsetX: 0f,
+                UnderlayOffsetY: 0f,
+                UnderlayDilate: 0f,
+                UnderlaySoftness: 0f,
+                GradientScale: MathF.Max(1f, atlasPadding + 1f),
+                TextureWidth: atlasWidth > 0 ? atlasWidth : 512f,
+                TextureHeight: atlasHeight > 0 ? atlasHeight : 512f,
+                HasOutline: false,
+                HasUnderlay: false,
+                WeightNormal: 0f,
+                WeightBold: 0.75f,
+                ScaleRatioA: 1f,
+                ScaleRatioB: 1f,
+                ScaleRatioC: 1f);
+            var defaultMat = ResolveTmpMaterial(fontAssetMb.assetsFile, fields, ctx);
+            if (defaultMat != null)
+            {
+                defaultMatParams = ReadTmpMaterialSdfParams(defaultMat, defaultMatParams);
+            }
 
-        ctx.Resources.AddTmpFont(key, entry);
-        resolvedName = !string.IsNullOrWhiteSpace(familyName) ? familyName : assetName;
-        if (entry.HasRenderableAtlas && string.IsNullOrEmpty(ctx.PrimaryResolvedTmpFontKey))
-        {
-            ctx.PrimaryResolvedTmpFontKey = key;
-            ctx.PrimaryResolvedTmpFontName = resolvedName;
+            var fallbackFontKeys = new List<string>();
+            foreach (var fbKey in new[] { "m_FallbackFontAssetTable", "fallbackFontAssets", "fallbackFontAssetTable" })
+            {
+                foreach (var item in EnumerateCollection(fields, fbKey))
+                {
+                    if (item is IDictionary ptrDict && TryParsePPtrDictionary(ptrDict, out int fbF, out long fbP) && fbP != 0 &&
+                        ResolveObjectByPPtr(fontAssetMb.assetsFile, fbF, fbP, ctx, cacheInBuildScope: true) is MonoBehaviour fbMb)
+                    {
+                        var loadedFbKey = EnsureTmpFontAssetLoaded(fbMb, ctx, out _);
+                        if (!string.IsNullOrEmpty(loadedFbKey) && !string.Equals(loadedFbKey, key, StringComparison.Ordinal) &&
+                            !fallbackFontKeys.Exists(existingKey => string.Equals(existingKey, loadedFbKey, StringComparison.Ordinal)))
+                        {
+                            fallbackFontKeys.Add(loadedFbKey);
+                        }
+                    }
+                }
+            }
+
+            SKTypeface? fallbackTypeface = null;
+            if (TryReadPPtr(fields, "m_SourceFontFile", out int srcFontFileId, out long srcFontPathId) && srcFontPathId != 0)
+            {
+                var srcFontObj = ResolveObjectByPPtr(fontAssetMb.assetsFile, srcFontFileId, srcFontPathId, ctx, cacheInBuildScope: true);
+                if (srcFontObj is Font srcFont && srcFont.m_FontData is { Length: > 12 })
+                {
+                    try
+                    {
+                        using var skData = SKData.CreateCopy(srcFont.m_FontData);
+                        fallbackTypeface = SKTypeface.FromData(skData) ?? SKTypeface.FromData(skData, index: 0);
+                    }
+                    catch
+                    {
+                        fallbackTypeface = null;
+                    }
+                }
+            }
+
+            var entry = new UiPreviewTmpFontCacheEntry
+            {
+                ResourceKey = key,
+                AssetName = assetName,
+                FamilyName = familyName,
+                StyleName = styleName,
+                PointSize = pointSize,
+                LineHeight = lineHeight > 0f ? lineHeight : pointSize * 1.2f,
+                AscentLine = ascentLine > 0f ? ascentLine : pointSize * 0.85f,
+                DescentLine = descentLine,
+                AtlasWidth = atlasWidth,
+                AtlasHeight = atlasHeight,
+                AtlasPadding = Math.Max(0, atlasPadding),
+                IsSdf = isSdf,
+                AlphaAtlasBitmap = primaryAlphaAtlas,
+                AlphaAtlasPages = alphaPages,
+                SdfDistanceAtlasPages = sdfPages,
+                FallbackFontResourceKeys = fallbackFontKeys,
+                GlyphsByUnicode = glyphsByUnicode,
+                GlyphPairAdjustmentsByGlyphIndex = pairAdjustments,
+                LegacyKerningByUnicode = legacyKerning,
+                DefaultMaterialParams = defaultMatParams,
+                FallbackTypeface = fallbackTypeface
+            };
+
+            ctx.Resources.AddTmpFont(key, entry);
+            resolvedName = !string.IsNullOrWhiteSpace(familyName) ? familyName : assetName;
+            if (entry.HasRenderableAtlas && string.IsNullOrEmpty(ctx.PrimaryResolvedTmpFontKey))
+            {
+                ctx.PrimaryResolvedTmpFontKey = key;
+                ctx.PrimaryResolvedTmpFontName = resolvedName;
+            }
+            return key;
         }
-        return key;
+        finally
+        {
+            ctx.InProgressTmpFontKeys.Remove(key);
+        }
     }
 
-    private static Texture2D? ResolvePrimaryTmpAtlasTexture(
+    private static List<Texture2D?> ResolveAllTmpAtlasTextures(
         SerializedFile? sourceFile,
         IDictionary fields,
-        BuildContext ctx,
-        int fallbackDepth = 0)
+        BuildContext ctx)
     {
+        var results = new List<Texture2D?>();
+        bool anyNonNull = false;
+
         foreach (var item in EnumerateCollection(fields, "m_AtlasTextures"))
         {
-            if (item is IDictionary ptrDict && TryParsePPtrDictionary(ptrDict, out int fId, out long pId) && pId != 0)
+            if (item is IDictionary ptrDict && TryParsePPtrDictionary(ptrDict, out int fId, out long pId) && pId != 0 &&
+                ResolveObjectByPPtr(sourceFile, fId, pId, ctx, cacheInBuildScope: true) is Texture2D tex)
             {
-                if (ResolveObjectByPPtr(sourceFile, fId, pId, ctx, cacheInBuildScope: true) is Texture2D tex)
-                {
-                    return tex;
-                }
+                results.Add(tex);
+                anyNonNull = true;
+            }
+            else
+            {
+                results.Add(null);
             }
         }
 
+        if (anyNonNull)
+        {
+            return results;
+        }
+
+        results.Clear();
         if (TryReadPPtr(fields, "m_AtlasTexture", out int singleF, out long singleP) && singleP != 0 &&
             ResolveObjectByPPtr(sourceFile, singleF, singleP, ctx, cacheInBuildScope: true) is Texture2D singleTex)
         {
-            return singleTex;
+            results.Add(singleTex);
+            return results;
         }
 
         if (TryReadPPtr(fields, "atlas", out int legF, out long legP) && legP != 0 &&
             ResolveObjectByPPtr(sourceFile, legF, legP, ctx, cacheInBuildScope: true) is Texture2D legTex)
         {
-            return legTex;
+            results.Add(legTex);
+            return results;
         }
 
-        // Some TMP font assets store the SDF atlas only on their assigned Material (_MainTex).
         foreach (var matKey in new[] { "material", "m_Material" })
         {
             if (TryReadPPtr(fields, matKey, out int matF, out long matP) && matP != 0 &&
@@ -2138,43 +2852,95 @@ public static class UiCanvasPreviewBuilder
                     {
                         if (string.Equals(texEnvs[i].Key, "_MainTex", StringComparison.OrdinalIgnoreCase))
                         {
-                            return matTex;
+                            results.Add(matTex);
+                            return results;
                         }
                         anyTex ??= matTex;
                     }
                 }
                 if (anyTex != null)
                 {
-                    return anyTex;
+                    results.Add(anyTex);
+                    return results;
                 }
             }
         }
 
-        // Consult fallback font asset table (1 hop max) if primary font asset carries no packed atlas.
-        if (fallbackDepth < 1)
+        return results;
+    }
+
+    private static (Dictionary<ulong, UiPreviewGlyphPairAdjustment> PairAdjustments, Dictionary<ulong, float> LegacyKerning) ParseTmpKerningTables(IDictionary fields)
+    {
+        var pairAdjustments = new Dictionary<ulong, UiPreviewGlyphPairAdjustment>();
+        var legacyKerning = new Dictionary<ulong, float>();
+
+        var featureTable = GetNestedDictionary(fields, "m_FontFeatureTable");
+        if (featureTable != null)
         {
-            foreach (var fbKey in new[] { "m_FallbackFontAssetTable", "fallbackFontAssets", "fallbackFontAssetTable" })
+            foreach (var item in EnumerateCollection(featureTable, "m_GlyphPairAdjustmentRecords"))
             {
-                foreach (var item in EnumerateCollection(fields, fbKey))
+                if (item is not IDictionary rec) continue;
+                var first = GetNestedDictionary(rec, "m_FirstAdjustmentRecord");
+                var second = GetNestedDictionary(rec, "m_SecondAdjustmentRecord");
+                if (first == null || second == null) continue;
+
+                uint fIdx = ReadUInt(first, "m_GlyphIndex", 0);
+                uint sIdx = ReadUInt(second, "m_GlyphIndex", 0);
+                var fVal = GetNestedDictionary(first, "m_GlyphValueRecord");
+                var sVal = GetNestedDictionary(second, "m_GlyphValueRecord");
+
+                var adj = new UiPreviewGlyphPairAdjustment(
+                    fIdx,
+                    sIdx,
+                    ReadFloat(fVal, "m_XPlacement", 0f),
+                    ReadFloat(fVal, "m_YPlacement", 0f),
+                    ReadFloat(fVal, "m_XAdvance", 0f),
+                    ReadFloat(fVal, "m_YAdvance", 0f),
+                    ReadFloat(sVal, "m_XPlacement", 0f),
+                    ReadFloat(sVal, "m_YPlacement", 0f),
+                    ReadFloat(sVal, "m_XAdvance", 0f),
+                    ReadFloat(sVal, "m_YAdvance", 0f));
+                pairAdjustments[((ulong)fIdx << 32) | sIdx] = adj;
+            }
+        }
+
+        var kernTable = GetNestedDictionary(fields, "m_KerningTable");
+        if (kernTable != null)
+        {
+            foreach (var item in EnumerateCollection(kernTable, "kerningPairs"))
+            {
+                if (item is not IDictionary kp) continue;
+                uint firstGlyph = ReadUInt(kp, "firstGlyph", 0);
+                uint secondGlyph = ReadUInt(kp, "secondGlyph", 0);
+                float xOff = ReadFloat(kp, "xOffset", 0f);
+                if (MathF.Abs(xOff) > 1e-5f)
                 {
-                    if (item is IDictionary ptrDict && TryParsePPtrDictionary(ptrDict, out int fbF, out long fbP) && fbP != 0 &&
-                        ResolveObjectByPPtr(sourceFile, fbF, fbP, ctx, cacheInBuildScope: true) is MonoBehaviour fbMb)
+                    legacyKerning[((ulong)firstGlyph << 32) | secondGlyph] = xOff;
+                }
+                else
+                {
+                    var fa = GetNestedDictionary(kp, "firstGlyphAdjustments");
+                    var sa = GetNestedDictionary(kp, "secondGlyphAdjustments");
+                    if (fa != null || sa != null)
                     {
-                        var fbFields = ReadMonoBehaviourFieldsSafe(fbMb, ctx);
-                        if (fbFields != null)
-                        {
-                            var fbAtlas = ResolvePrimaryTmpAtlasTexture(fbMb.assetsFile, fbFields, ctx, fallbackDepth + 1);
-                            if (fbAtlas != null)
-                            {
-                                return fbAtlas;
-                            }
-                        }
+                        var adj = new UiPreviewGlyphPairAdjustment(
+                            firstGlyph,
+                            secondGlyph,
+                            ReadFloat(fa, "xPlacement", 0f),
+                            ReadFloat(fa, "yPlacement", 0f),
+                            ReadFloat(fa, "xAdvanceAdjustment", 0f),
+                            ReadFloat(fa, "yAdvanceAdjustment", 0f),
+                            ReadFloat(sa, "xPlacement", 0f),
+                            ReadFloat(sa, "yPlacement", 0f),
+                            ReadFloat(sa, "xAdvanceAdjustment", 0f),
+                            ReadFloat(sa, "yAdvanceAdjustment", 0f));
+                        pairAdjustments[((ulong)firstGlyph << 32) | secondGlyph] = adj;
                     }
                 }
             }
         }
 
-        return null;
+        return (pairAdjustments, legacyKerning);
     }
 
     private static string? ResolveFallbackTmpFontAsset(SerializedFile? sourceFile, BuildContext ctx, out string resolvedName)
@@ -2453,7 +3219,7 @@ public static class UiCanvasPreviewBuilder
                         }
                     }
                 }
-                else if (isFontAsset && rawFontAssets.Count < 64)
+                else if (isFontAsset)
                 {
                     int prio = 0;
                     if (ResolveObjectByPPtr(sf, 0, info.m_PathID, ctx, cacheInBuildScope: true) is MonoBehaviour faMb)
@@ -3516,7 +4282,7 @@ public static class UiCanvasPreviewBuilder
         }
 
         int len = reader.ReadInt32();
-        if (len < 0 || len > maxBytes || len > reader.RemainingBytes)
+        if (len < 0 || len > reader.RemainingBytes)
         {
             return false;
         }
@@ -3583,7 +4349,7 @@ public static class UiCanvasPreviewBuilder
 
         int count = reader.ReadInt32();
         int elemSize = GetPPtrByteSize(reader);
-        if (count < 0 || count > maxCount || (long)count * elemSize > reader.RemainingBytes)
+        if (count < 0 || (long)count * elemSize > reader.RemainingBytes)
         {
             return false;
         }
@@ -3665,7 +4431,7 @@ public static class UiCanvasPreviewBuilder
         }
 
         int callCount = reader.ReadInt32();
-        if (callCount < 0 || callCount > 1024)
+        if (callCount < 0 || (long)callCount * 24L > reader.RemainingBytes)
         {
             return false;
         }
@@ -4101,10 +4867,11 @@ public static class UiCanvasPreviewBuilder
         if (!TryReadColorRgba(reader, out var bl)) return null;
         if (!TryReadColorRgba(reader, out var br)) return null;
         if (!TryReadPPtrDict(reader, out _)) return null; // m_fontColorGradientPreset
-        if (!TryReadPPtrDict(reader, out _)) return null; // m_spriteAsset
+        if (!TryReadPPtrDict(reader, out var spriteAsset)) return null;
         if (!TryReadAlignedBool(reader, out _)) return null; // m_tintAllSprites
 
         fields["m_text"] = text;
+        fields["m_spriteAsset"] = spriteAsset;
         fields["m_isRightToLeft"] = isRtl;
         fields["m_fontAsset"] = fontAsset;
         fields["m_sharedMaterial"] = sharedMat;
@@ -4307,7 +5074,7 @@ public static class UiCanvasPreviewBuilder
         {
             if (reader.RemainingBytes < 4) return false;
             int len = reader.ReadInt32();
-            if (len < 0 || len > maxLen || len > reader.RemainingBytes) return false;
+            if (len < 0 || len > reader.RemainingBytes) return false;
             if (len == 0) return true;
             var bytes = reader.ReadBytes(Math.Min(len, 64));
             for (int i = 0; i < bytes.Length; i++)
@@ -4579,7 +5346,7 @@ public static class UiCanvasPreviewBuilder
         }
 
         int glyphCount = reader.ReadInt32();
-        if (glyphCount < 0 || glyphCount > 65536)
+        if (glyphCount < 0 || (long)glyphCount * 48L > reader.RemainingBytes)
         {
             return false;
         }
@@ -4587,7 +5354,6 @@ public static class UiCanvasPreviewBuilder
         long glyphsStart = reader.Position;
         int pptrSize = GetPPtrByteSize(reader);
 
-        // Auto-detect Glyph struct stride: 52 bytes (Unity 2021.3+ with m_ClassDefinitionType) vs 48 bytes (2019-2020).
         int detectedStride = 52;
         if (glyphCount > 0)
         {
@@ -4597,17 +5363,17 @@ public static class UiCanvasPreviewBuilder
                 if (charCountPos + 4 > reader.byteStart + reader.byteSize) return false;
                 reader.Position = charCountPos;
                 int cCount = reader.ReadInt32();
-                if (cCount < 0 || cCount > 65536) return false;
+                if (cCount < 0 || (long)cCount * 16L > reader.byteStart + reader.byteSize - (charCountPos + 4)) return false;
                 long atlasCountPos = charCountPos + 4 + (long)cCount * 16;
                 if (atlasCountPos + 4 > reader.byteStart + reader.byteSize) return false;
                 if (cCount > 0)
                 {
                     int elemType = reader.ReadInt32();
-                    if (elemType is not (1 or 2)) return false; // TMP_TextElementType.Character == 1
+                    if (elemType is not (1 or 2)) return false;
                 }
                 reader.Position = atlasCountPos;
                 int aCount = reader.ReadInt32();
-                return aCount >= 0 && aCount <= 64 && atlasCountPos + 4 + (long)aCount * pptrSize <= reader.byteStart + reader.byteSize;
+                return aCount >= 0 && atlasCountPos + 4 + (long)aCount * pptrSize <= reader.byteStart + reader.byteSize;
             }
 
             if (StrideLandsOnValidCharAndAtlas(52))
@@ -4670,7 +5436,7 @@ public static class UiCanvasPreviewBuilder
 
         if (reader.RemainingBytes < 4) return false;
         int charCount = reader.ReadInt32();
-        if (charCount < 0 || charCount > 65536 || (long)charCount * 16 > reader.RemainingBytes)
+        if (charCount < 0 || (long)charCount * 16 > reader.RemainingBytes)
         {
             return false;
         }
@@ -4705,7 +5471,7 @@ public static class UiCanvasPreviewBuilder
     {
         if (reader.RemainingBytes < 4) return false;
         int count = reader.ReadInt32();
-        if (count < 0 || count > 65536 || (long)count * 16 > reader.RemainingBytes) return false;
+        if (count < 0 || (long)count * 16 > reader.RemainingBytes) return false;
         reader.Position += (long)count * 16;
         return true;
     }
@@ -4759,7 +5525,7 @@ public static class UiCanvasPreviewBuilder
         if (reader.RemainingBytes >= 4)
         {
             int lgCount = reader.ReadInt32();
-            if (lgCount > 0 && lgCount <= 65536 && (long)lgCount * 36 <= reader.RemainingBytes)
+            if (lgCount > 0 && (long)lgCount * 36 <= reader.RemainingBytes)
             {
                 var lgList = new List<object>(lgCount);
                 for (int i = 0; i < lgCount; i++)
@@ -4802,7 +5568,7 @@ public static class UiCanvasPreviewBuilder
             if (!TryReadAlignedBool(reader, out _)) return null; // m_enableKerning
             if (reader.RemainingBytes < 4) return null;
             int featCount = reader.ReadInt32();
-            if (featCount < 0 || featCount > 4096 || (long)featCount * 4 > reader.RemainingBytes) return null;
+            if (featCount < 0 || (long)featCount * 4 > reader.RemainingBytes) return null;
             reader.Position += (long)featCount * 4;
             if (reader.RemainingBytes < 32) return null;
             for (int i = 0; i < 8; i++)
@@ -4899,8 +5665,6 @@ public static class UiCanvasPreviewBuilder
             || shortName.Equals("EventSystem", StringComparison.OrdinalIgnoreCase)
             || shortName.Equals("StandaloneInputModule", StringComparison.OrdinalIgnoreCase)
             || shortName.Equals("InputSystemUIInputModule", StringComparison.OrdinalIgnoreCase)
-            || shortName.Equals("TMP_SubMeshUI", StringComparison.OrdinalIgnoreCase)
-            || shortName.Equals("TMP_SubMesh", StringComparison.OrdinalIgnoreCase)
             || shortName.Equals("Button", StringComparison.OrdinalIgnoreCase)
             || shortName.Equals("Toggle", StringComparison.OrdinalIgnoreCase)
             || shortName.Equals("ToggleGroup", StringComparison.OrdinalIgnoreCase)
@@ -5014,6 +5778,13 @@ public static class UiCanvasPreviewBuilder
         return HasKeyExactOrInsensitive(fields, "m_EffectColor") && HasKeyExactOrInsensitive(fields, "m_EffectDistance");
     }
 
+    private static bool IsTmpSubMesh(string className)
+    {
+        string shortName = ShortClassName(className);
+        return shortName.Equals("TMP_SubMeshUI", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("TMP_SubMesh", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsTmpText(string className, IDictionary fields)
     {
         string shortName = ShortClassName(className);
@@ -5089,6 +5860,23 @@ public static class UiCanvasPreviewBuilder
         float cosyCosp = 1f - 2f * (q.Y * q.Y + q.Z * q.Z);
         float deg = MathF.Atan2(sinyCosp, cosyCosp) * RadToDeg;
         return float.IsFinite(deg) ? deg : 0f;
+    }
+
+    private static Quaternion SanitizeQuaternion(Quaternion q)
+    {
+        if (!float.IsFinite(q.X) || !float.IsFinite(q.Y) || !float.IsFinite(q.Z) || !float.IsFinite(q.W))
+        {
+            return new Quaternion(0f, 0f, 0f, 1f);
+        }
+
+        float lenSq = q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W;
+        if (lenSq <= 1e-8f)
+        {
+            return new Quaternion(0f, 0f, 0f, 1f);
+        }
+
+        float invLen = 1f / MathF.Sqrt(lenSq);
+        return new Quaternion(q.X * invLen, q.Y * invLen, q.Z * invLen, q.W * invLen);
     }
 
     private static Vector2 SanitizeVector2(Vector2 v, Vector2 fallback)

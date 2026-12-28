@@ -10,8 +10,15 @@ public sealed class UiPreviewCanvasSettings
 {
     /// <summary>0 = ScreenSpaceOverlay, 1 = ScreenSpaceCamera, 2 = WorldSpace.</summary>
     public int RenderMode { get; init; }
+    public int CameraFileId { get; init; }
+    public long CameraPathId { get; init; }
+    public float PlaneDistance { get; init; } = 100f;
+    public int SortingLayerId { get; init; }
     public int SortingOrder { get; init; }
+    public int TargetDisplay { get; init; }
     public bool PixelPerfect { get; init; }
+    public bool OverrideSorting { get; init; }
+    public int AdditionalShaderChannelsFlag { get; init; }
     public bool HasCanvasComponent { get; init; }
 
     public string RenderModeLabel => RenderMode switch
@@ -34,6 +41,13 @@ public sealed class UiPreviewScalerSettings
     public int ScreenMatchMode { get; init; }
     public float MatchWidthOrHeight { get; init; }
     public float ReferencePixelsPerUnit { get; init; } = 100f;
+
+    /// <summary>0 = Centimeters, 1 = Millimeters, 2 = Inches, 3 = Points, 4 = Picas.</summary>
+    public int PhysicalUnit { get; init; } = 3;
+    public float FallbackScreenDpi { get; init; } = 96f;
+    public float DefaultSpriteDpi { get; init; } = 96f;
+    public float DynamicPixelsPerUnit { get; init; } = 1f;
+    public float ScreenDpi { get; init; } = 96f;
     public bool HasCanvasScalerComponent { get; init; }
 }
 
@@ -45,6 +59,7 @@ public sealed class UiPreviewRectData
     public Vector2 SizeDelta { get; init; } = new(100f, 100f);
     public Vector2 Pivot { get; init; } = new(0.5f, 0.5f);
     public Vector3 LocalPosition { get; init; } = Vector3.Zero;
+    public Quaternion LocalRotation { get; init; } = new(0f, 0f, 0f, 1f);
     public float LocalRotationZDegrees { get; init; }
     public Vector3 LocalScale { get; init; } = Vector3.One;
     public bool IsRectTransform { get; init; } = true;
@@ -200,7 +215,141 @@ public sealed class UiPreviewTextData
     /// <summary>0 = Truncate, 1 = Overflow.</summary>
     public int VerticalOverflow { get; init; }
     public string? FontResourceKey { get; init; }
+    public string? BitmapFontResourceKey { get; init; }
     public string FontName { get; init; } = string.Empty;
+}
+
+public readonly record struct UiPreviewGlyphPairAdjustment(
+    uint FirstGlyphIndex,
+    uint SecondGlyphIndex,
+    float FirstXPlacement,
+    float FirstYPlacement,
+    float FirstXAdvance,
+    float FirstYAdvance,
+    float SecondXPlacement,
+    float SecondYPlacement,
+    float SecondXAdvance,
+    float SecondYAdvance);
+
+public readonly record struct UiPreviewTmpSdfMaterialParams(
+    float FaceDilate,
+    float OutlineWidth,
+    float OutlineSoftness,
+    Color OutlineColor,
+    Color UnderlayColor,
+    float UnderlayOffsetX,
+    float UnderlayOffsetY,
+    float UnderlayDilate,
+    float UnderlaySoftness,
+    float GradientScale,
+    float TextureWidth,
+    float TextureHeight,
+    bool HasOutline,
+    bool HasUnderlay,
+    float WeightNormal,
+    float WeightBold,
+    float ScaleRatioA,
+    float ScaleRatioB,
+    float ScaleRatioC)
+{
+    public static UiPreviewTmpSdfMaterialParams Default => new(
+        FaceDilate: 0f,
+        OutlineWidth: 0f,
+        OutlineSoftness: 0f,
+        OutlineColor: new Color(0f, 0f, 0f, 1f),
+        UnderlayColor: new Color(0f, 0f, 0f, 0f),
+        UnderlayOffsetX: 0f,
+        UnderlayOffsetY: 0f,
+        UnderlayDilate: 0f,
+        UnderlaySoftness: 0f,
+        GradientScale: 5f,
+        TextureWidth: 512f,
+        TextureHeight: 512f,
+        HasOutline: false,
+        HasUnderlay: false,
+        WeightNormal: 0f,
+        WeightBold: 0.75f,
+        ScaleRatioA: 1f,
+        ScaleRatioB: 1f,
+        ScaleRatioC: 1f);
+}
+
+public readonly record struct UiPreviewTmpSpriteGlyph(
+    int Index,
+    string Name,
+    uint Unicode,
+    float AtlasX,
+    float AtlasY,
+    float AtlasWidth,
+    float AtlasHeight,
+    float Width,
+    float Height,
+    float BearingX,
+    float BearingY,
+    float Advance,
+    float Scale);
+
+public sealed class UiPreviewTmpSpriteAssetEntry : IDisposable
+{
+    public string ResourceKey { get; init; } = string.Empty;
+    public string AssetName { get; init; } = string.Empty;
+    public SKBitmap? SpriteSheetBitmap { get; init; }
+    public Dictionary<int, UiPreviewTmpSpriteGlyph> GlyphsByIndex { get; init; } = new();
+    public Dictionary<string, UiPreviewTmpSpriteGlyph> GlyphsByName { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool TryGetGlyph(string? name, int index, out UiPreviewTmpSpriteGlyph glyph)
+    {
+        if (!string.IsNullOrEmpty(name) && GlyphsByName.TryGetValue(name, out glyph))
+        {
+            return true;
+        }
+
+        if (GlyphsByIndex.TryGetValue(index, out glyph))
+        {
+            return true;
+        }
+
+        glyph = default;
+        return false;
+    }
+
+    public void Dispose()
+    {
+        SpriteSheetBitmap?.Dispose();
+    }
+}
+
+public sealed class UiPreviewBitmapFontEntry : IDisposable
+{
+    public string ResourceKey { get; init; } = string.Empty;
+    public string AssetName { get; init; } = string.Empty;
+    public float FontSize { get; init; } = 14f;
+    public float LineSpacing { get; init; } = 16f;
+    public float Ascent { get; init; }
+    public SKBitmap? AtlasBitmap { get; init; }
+    public Dictionary<uint, FontCharacterRect> CharactersByUnicode { get; init; } = new();
+    public Dictionary<ulong, float> KerningByPair { get; init; } = new();
+
+    public float GetKerning(uint firstUnicode, uint secondUnicode)
+    {
+        ulong key = ((ulong)firstUnicode << 32) | secondUnicode;
+        return KerningByPair.TryGetValue(key, out float val) ? val : 0f;
+    }
+
+    public void Dispose()
+    {
+        AtlasBitmap?.Dispose();
+    }
+}
+
+public sealed class UiPreviewTmpSubMeshData
+{
+    public string MaterialName { get; init; } = string.Empty;
+    public string? FontResourceKey { get; init; }
+    public string? SpriteAssetResourceKey { get; init; }
+    public UiPreviewTmpSdfMaterialParams SdfMaterial { get; init; } = UiPreviewTmpSdfMaterialParams.Default;
+    public bool IsFallbackMaterial { get; init; }
+    public bool IsSpriteSubMesh { get; init; }
 }
 
 public sealed class UiPreviewTmpTextData
@@ -244,8 +393,12 @@ public sealed class UiPreviewTmpTextData
 
     /// <summary>Drop shadow / underlay offset in canvas pixels (X = right, Y = down).</summary>
     public Vector2 ShadowOffset { get; init; } = Vector2.Zero;
+    public UiPreviewTmpSdfMaterialParams SdfMaterial { get; init; } = UiPreviewTmpSdfMaterialParams.Default;
+    public bool EnableKerning { get; init; } = true;
     public string? TmpFontResourceKey { get; init; }
+    public string? SpriteAssetResourceKey { get; init; }
     public string FontName { get; init; } = string.Empty;
+    public IReadOnlyList<UiPreviewTmpSubMeshData> SubMeshes { get; init; } = Array.Empty<UiPreviewTmpSubMeshData>();
 }
 
 public sealed class UiPreviewNode
@@ -267,6 +420,8 @@ public sealed class UiPreviewNode
     public UiPreviewRawImageData? RawImage { get; set; }
     public UiPreviewTextData? LegacyText { get; set; }
     public UiPreviewTmpTextData? TmpText { get; set; }
+    public UiPreviewTmpSubMeshData? TmpSubMesh { get; set; }
+    public bool IsTmpSubMesh { get; set; }
     public UiPreviewGraphicEffectData? OutlineEffect { get; set; }
     public UiPreviewGraphicEffectData? ShadowEffect { get; set; }
     public List<UiPreviewNode> Children { get; init; } = new();
@@ -359,15 +514,130 @@ public sealed class UiPreviewTmpFontCacheEntry : IDisposable
     public bool IsSdf { get; init; } = true;
     public SKBitmap? RawAtlasBitmap { get; init; }
     public SKBitmap? AlphaAtlasBitmap { get; init; }
+    public IReadOnlyList<SKBitmap?> RawAtlasPages { get; init; } = Array.Empty<SKBitmap?>();
+    public IReadOnlyList<SKBitmap?> AlphaAtlasPages { get; init; } = Array.Empty<SKBitmap?>();
+    public IReadOnlyList<SKBitmap?> SdfDistanceAtlasPages { get; init; } = Array.Empty<SKBitmap?>();
+    public IReadOnlyList<string> FallbackFontResourceKeys { get; init; } = Array.Empty<string>();
     public Dictionary<uint, UiPreviewTmpGlyphMetric> GlyphsByUnicode { get; init; } = new();
+    public Dictionary<ulong, UiPreviewGlyphPairAdjustment> GlyphPairAdjustmentsByGlyphIndex { get; init; } = new();
+    public Dictionary<ulong, float> LegacyKerningByUnicode { get; init; } = new();
+    public UiPreviewTmpSdfMaterialParams DefaultMaterialParams { get; init; } = UiPreviewTmpSdfMaterialParams.Default;
     public SKTypeface? FallbackTypeface { get; init; }
 
-    public bool HasRenderableAtlas => AlphaAtlasBitmap != null && GlyphsByUnicode.Count > 0 && PointSize > 0f;
+    public int AtlasPageCount => Math.Max(
+        Math.Max(SdfDistanceAtlasPages.Count, AlphaAtlasPages.Count),
+        AlphaAtlasBitmap != null || RawAtlasBitmap != null ? 1 : 0);
+
+    public bool HasRenderableAtlas
+    {
+        get
+        {
+            if (GlyphsByUnicode.Count == 0 || PointSize <= 0f)
+            {
+                return false;
+            }
+
+            if (AlphaAtlasBitmap != null)
+            {
+                return true;
+            }
+
+            for (int i = 0; i < SdfDistanceAtlasPages.Count; i++)
+            {
+                if (SdfDistanceAtlasPages[i] != null)
+                {
+                    return true;
+                }
+            }
+
+            for (int i = 0; i < AlphaAtlasPages.Count; i++)
+            {
+                if (AlphaAtlasPages[i] != null)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    public SKBitmap? GetSdfAtlasPage(int atlasIndex)
+    {
+        if (atlasIndex >= 0 && atlasIndex < SdfDistanceAtlasPages.Count && SdfDistanceAtlasPages[atlasIndex] != null)
+        {
+            return SdfDistanceAtlasPages[atlasIndex];
+        }
+
+        return null;
+    }
+
+    public SKBitmap? GetAlphaAtlasPage(int atlasIndex)
+    {
+        if (atlasIndex >= 0 && atlasIndex < AlphaAtlasPages.Count && AlphaAtlasPages[atlasIndex] != null)
+        {
+            return AlphaAtlasPages[atlasIndex];
+        }
+
+        if (atlasIndex == 0)
+        {
+            return AlphaAtlasBitmap;
+        }
+
+        return null;
+    }
+
+    public bool TryGetPairAdjustment(uint firstGlyphIndex, uint secondGlyphIndex, uint firstUnicode, uint secondUnicode, out UiPreviewGlyphPairAdjustment adjustment)
+    {
+        if (GlyphPairAdjustmentsByGlyphIndex.Count > 0)
+        {
+            ulong gKey = ((ulong)firstGlyphIndex << 32) | secondGlyphIndex;
+            if (GlyphPairAdjustmentsByGlyphIndex.TryGetValue(gKey, out adjustment))
+            {
+                return true;
+            }
+        }
+
+        if (LegacyKerningByUnicode.Count > 0)
+        {
+            ulong uKey = ((ulong)firstUnicode << 32) | secondUnicode;
+            if (LegacyKerningByUnicode.TryGetValue(uKey, out float xOff))
+            {
+                adjustment = new UiPreviewGlyphPairAdjustment(firstGlyphIndex, secondGlyphIndex, 0f, 0f, xOff, 0f, 0f, 0f, 0f, 0f);
+                return true;
+            }
+        }
+
+        adjustment = default;
+        return false;
+    }
 
     public void Dispose()
     {
-        RawAtlasBitmap?.Dispose();
-        AlphaAtlasBitmap?.Dispose();
+        var disposed = new HashSet<SKBitmap>(ReferenceEqualityComparer.Instance);
+        void DisposeOnce(SKBitmap? bmp)
+        {
+            if (bmp != null && disposed.Add(bmp))
+            {
+                bmp.Dispose();
+            }
+        }
+
+        DisposeOnce(RawAtlasBitmap);
+        DisposeOnce(AlphaAtlasBitmap);
+        for (int i = 0; i < RawAtlasPages.Count; i++)
+        {
+            DisposeOnce(RawAtlasPages[i]);
+        }
+        for (int i = 0; i < AlphaAtlasPages.Count; i++)
+        {
+            DisposeOnce(AlphaAtlasPages[i]);
+        }
+        for (int i = 0; i < SdfDistanceAtlasPages.Count; i++)
+        {
+            DisposeOnce(SdfDistanceAtlasPages[i]);
+        }
+
         FallbackTypeface?.Dispose();
     }
 }
@@ -377,6 +647,8 @@ public sealed class UiPreviewResourceBank : IDisposable
     private readonly Dictionary<string, SKBitmap> _bitmaps = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SKTypeface> _typefaces = new(StringComparer.Ordinal);
     private readonly Dictionary<string, UiPreviewTmpFontCacheEntry> _tmpFonts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, UiPreviewTmpSpriteAssetEntry> _tmpSpriteAssets = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, UiPreviewBitmapFontEntry> _bitmapFonts = new(StringComparer.Ordinal);
     private readonly object _imageCacheSync = new();
     private readonly Dictionary<SKBitmap, SKImage> _cachedImages = new(ReferenceEqualityComparer.Instance);
     private bool _disposed;
@@ -384,7 +656,9 @@ public sealed class UiPreviewResourceBank : IDisposable
     public int BitmapCount => _bitmaps.Count;
     public int TypefaceCount => _typefaces.Count;
     public int TmpFontCount => _tmpFonts.Count;
-    public int TotalFontCount => _typefaces.Count + _tmpFonts.Count;
+    public int TmpSpriteAssetCount => _tmpSpriteAssets.Count;
+    public int BitmapFontCount => _bitmapFonts.Count;
+    public int TotalFontCount => _typefaces.Count + _tmpFonts.Count + _bitmapFonts.Count;
 
     public int CachedImageCount
     {
@@ -480,11 +754,19 @@ public sealed class UiPreviewResourceBank : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_tmpFonts.TryGetValue(key, out var existing) && !ReferenceEquals(existing, entry))
         {
-            EvictCachedImage(existing.AlphaAtlasBitmap);
-            EvictCachedImage(existing.RawAtlasBitmap);
+            EvictTmpFontImages(existing);
             existing.Dispose();
         }
         _tmpFonts[key] = entry;
+    }
+
+    private void EvictTmpFontImages(UiPreviewTmpFontCacheEntry entry)
+    {
+        EvictCachedImage(entry.AlphaAtlasBitmap);
+        EvictCachedImage(entry.RawAtlasBitmap);
+        for (int i = 0; i < entry.AlphaAtlasPages.Count; i++) EvictCachedImage(entry.AlphaAtlasPages[i]);
+        for (int i = 0; i < entry.RawAtlasPages.Count; i++) EvictCachedImage(entry.RawAtlasPages[i]);
+        for (int i = 0; i < entry.SdfDistanceAtlasPages.Count; i++) EvictCachedImage(entry.SdfDistanceAtlasPages[i]);
     }
 
     public bool TryGetTmpFont(string? key, out UiPreviewTmpFontCacheEntry? entry)
@@ -495,6 +777,52 @@ public sealed class UiPreviewResourceBank : IDisposable
             return false;
         }
         return _tmpFonts.TryGetValue(key, out entry);
+    }
+
+    public bool ContainsTmpSpriteAsset(string key) => _tmpSpriteAssets.ContainsKey(key);
+
+    public void AddTmpSpriteAsset(string key, UiPreviewTmpSpriteAssetEntry entry)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_tmpSpriteAssets.TryGetValue(key, out var existing) && !ReferenceEquals(existing, entry))
+        {
+            EvictCachedImage(existing.SpriteSheetBitmap);
+            existing.Dispose();
+        }
+        _tmpSpriteAssets[key] = entry;
+    }
+
+    public bool TryGetTmpSpriteAsset(string? key, out UiPreviewTmpSpriteAssetEntry? entry)
+    {
+        if (string.IsNullOrEmpty(key) || _disposed)
+        {
+            entry = null;
+            return false;
+        }
+        return _tmpSpriteAssets.TryGetValue(key, out entry);
+    }
+
+    public bool ContainsBitmapFont(string key) => _bitmapFonts.ContainsKey(key);
+
+    public void AddBitmapFont(string key, UiPreviewBitmapFontEntry entry)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_bitmapFonts.TryGetValue(key, out var existing) && !ReferenceEquals(existing, entry))
+        {
+            EvictCachedImage(existing.AtlasBitmap);
+            existing.Dispose();
+        }
+        _bitmapFonts[key] = entry;
+    }
+
+    public bool TryGetBitmapFont(string? key, out UiPreviewBitmapFontEntry? entry)
+    {
+        if (string.IsNullOrEmpty(key) || _disposed)
+        {
+            entry = null;
+            return false;
+        }
+        return _bitmapFonts.TryGetValue(key, out entry);
     }
 
     public void Dispose()
@@ -539,6 +867,18 @@ public sealed class UiPreviewResourceBank : IDisposable
             tmp.Dispose();
         }
         _tmpFonts.Clear();
+
+        foreach (var spriteAsset in _tmpSpriteAssets.Values)
+        {
+            spriteAsset.Dispose();
+        }
+        _tmpSpriteAssets.Clear();
+
+        foreach (var bitmapFont in _bitmapFonts.Values)
+        {
+            bitmapFont.Dispose();
+        }
+        _bitmapFonts.Clear();
     }
 }
 

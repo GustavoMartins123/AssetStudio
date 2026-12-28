@@ -718,7 +718,12 @@ internal static class FontAssetPreviewRenderer
             sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"Line Spacing: {font.m_LineSpacing:0.##}"));
         }
 
-        sb.AppendLine($"Characters: {font.m_CharacterRectCount:N0}");
+        int charCount = font.m_CharacterRects is { Length: > 0 } rects ? rects.Length : font.m_CharacterRectCount;
+        sb.AppendLine($"Characters: {charCount:N0}");
+        if (font.m_KerningValues is { Length: > 0 } kerns)
+        {
+            sb.AppendLine($"Kerning Pairs: {kerns.Length:N0}");
+        }
 
         if (font.m_FontNames is { Length: > 0 })
         {
@@ -755,7 +760,12 @@ internal static class FontAssetPreviewRenderer
             sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"Line Spacing: {font.m_LineSpacing:0.##}"));
         }
 
-        sb.AppendLine($"Character Rects: {font.m_CharacterRectCount:N0}");
+        int charCount = font.m_CharacterRects is { Length: > 0 } rects ? rects.Length : font.m_CharacterRectCount;
+        sb.AppendLine($"Character Rects: {charCount:N0}");
+        if (font.m_KerningValues is { Length: > 0 } kerns)
+        {
+            sb.AppendLine($"Kerning Pairs: {kerns.Length:N0}");
+        }
         if (font.m_FontNames is { Length: > 0 })
         {
             sb.AppendLine($"Referenced System Fonts: {string.Join(", ", font.m_FontNames)}");
@@ -930,6 +940,138 @@ internal static class FontAssetPreviewRenderer
         }
 
         return lines;
+    }
+
+    internal static SKBitmap? RenderLegacyBitmapFontSample(AssetStudio.Font font, SKBitmap atlasBitmap)
+    {
+        if (font.m_CharacterRects is not { Length: > 0 } rects || atlasBitmap == null || atlasBitmap.Width <= 0 || atlasBitmap.Height <= 0)
+        {
+            return null;
+        }
+
+        var charMap = new Dictionary<int, FontCharacterRect>(rects.Length);
+        var sampleChars = new List<char>(64);
+        for (int i = 0; i < rects.Length; i++)
+        {
+            var r = rects[i];
+            if (!charMap.ContainsKey(r.Index))
+            {
+                charMap[r.Index] = r;
+                if (r.Index is >= 33 and <= 126 && sampleChars.Count < 48)
+                {
+                    sampleChars.Add((char)r.Index);
+                }
+            }
+        }
+
+        if (sampleChars.Count == 0)
+        {
+            for (int i = 0; i < rects.Length && sampleChars.Count < 48; i++)
+            {
+                if (rects[i].Index > 0 && rects[i].Index <= 0xFFFF)
+                {
+                    sampleChars.Add((char)rects[i].Index);
+                }
+            }
+        }
+
+        if (sampleChars.Count == 0)
+        {
+            return null;
+        }
+
+        var kerningMap = new Dictionary<ulong, float>();
+        if (font.m_KerningValues != null)
+        {
+            for (int i = 0; i < font.m_KerningValues.Length; i++)
+            {
+                var k = font.m_KerningValues[i];
+                kerningMap[((ulong)k.First << 32) | k.Second] = k.Value;
+            }
+        }
+
+        const int outW = 1024;
+        const int outH = 384;
+        const float pad = 28f;
+        float fontSize = font.m_FontSize > 1f ? font.m_FontSize : 24f;
+        float lineStep = MathF.Max(fontSize * 1.3f, font.m_LineSpacing > 1f ? font.m_LineSpacing : fontSize * 1.3f);
+
+        var bmp = new SKBitmap(new SKImageInfo(outW, outH, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var canvas = new SKCanvas(bmp))
+        using (var atlasImg = SKImage.FromBitmap(atlasBitmap))
+        using (var paint = new SKPaint { IsAntialias = true })
+        {
+            canvas.Clear(new SKColor(30, 33, 39));
+            float atlasW = atlasBitmap.Width;
+            float atlasH = atlasBitmap.Height;
+            float penX = pad;
+            float baselineY = pad + fontSize * 1.2f;
+            int prevCp = -1;
+            var sampling = new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
+
+            for (int i = 0; i < sampleChars.Count; i++)
+            {
+                int cp = sampleChars[i];
+                if (!charMap.TryGetValue(cp, out var rect))
+                {
+                    continue;
+                }
+
+                float advance = rect.Advance > 0f ? rect.Advance : MathF.Max(rect.VertWidth, fontSize * 0.4f);
+                if (prevCp >= 0 && kerningMap.TryGetValue(((ulong)(uint)prevCp << 32) | (uint)cp, out float kern))
+                {
+                    penX += kern;
+                }
+
+                if (penX + MathF.Abs(rect.VertWidth) + advance > outW - pad)
+                {
+                    penX = pad;
+                    baselineY += lineStep;
+                    if (baselineY > outH - pad)
+                    {
+                        break;
+                    }
+                }
+
+                float u0 = rect.UvX;
+                float u1 = rect.UvX + rect.UvWidth;
+                float vTop = 1f - MathF.Max(rect.UvY, rect.UvY + rect.UvHeight);
+                float vBot = 1f - MathF.Min(rect.UvY, rect.UvY + rect.UvHeight);
+                float sx0 = Math.Clamp(MathF.Min(u0, u1), 0f, 1f) * atlasW;
+                float sx1 = Math.Clamp(MathF.Max(u0, u1), 0f, 1f) * atlasW;
+                float sy0 = Math.Clamp(vTop, 0f, 1f) * atlasH;
+                float sy1 = Math.Clamp(vBot, 0f, 1f) * atlasH;
+
+                float dw = MathF.Abs(rect.VertWidth);
+                float dh = MathF.Abs(rect.VertHeight);
+                if (sx1 - sx0 > 0.5f && sy1 - sy0 > 0.5f && dw > 0.5f && dh > 0.5f)
+                {
+                    float dl = penX + rect.VertX;
+                    float dt = baselineY - rect.VertY;
+                    var srcRect = new SKRect(sx0, sy0, sx1, sy1);
+                    var dstRect = SKRect.Create(dl, dt, dw, dh);
+                    if (rect.Flipped)
+                    {
+                        canvas.Save();
+                        canvas.Translate(dstRect.Left + dw, dstRect.Top + dh);
+                        canvas.RotateDegrees(90f);
+                        canvas.Scale(-1f, 1f);
+                        canvas.DrawImage(atlasImg, srcRect, SKRect.Create(0f, 0f, dh, dw), sampling, paint);
+                        canvas.Restore();
+                    }
+                    else
+                    {
+                        canvas.DrawImage(atlasImg, srcRect, dstRect, sampling, paint);
+                    }
+                }
+
+                penX += advance + 4f;
+                prevCp = cp;
+            }
+            canvas.Flush();
+        }
+
+        return bmp;
     }
 
     internal static string DetectFontFormat(byte[]? data)
