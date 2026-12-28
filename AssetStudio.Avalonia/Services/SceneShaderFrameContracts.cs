@@ -148,6 +148,8 @@ internal readonly record struct Scene3DShaderRenderOptions(
     internal bool SkipPostProcessing { get; init; }
     internal bool IsOverlayPass { get; init; }
     internal bool OverlayClearDepth { get; init; }
+    internal bool PreviewAllEffects { get; init; }
+    internal IReadOnlyDictionary<int, Scene3DHighlightEffectInfo>? Highlights { get; init; }
 
     internal static Scene3DShaderRenderOptions LegacyDefault => new(
         EnableShadows: false,

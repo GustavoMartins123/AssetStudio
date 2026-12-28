@@ -28,13 +28,15 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         string[] dxbcFiles = Directory.GetFiles(pipelinesDir, "*.dxbc")
             .OrderBy(static p => Path.GetFileName(p), StringComparer.Ordinal)
             .ToArray();
-        Assert.Equal(31, dxbcFiles.Length);
+        Assert.Equal(32, dxbcFiles.Length);
+        Assert.Contains(Path.Combine(pipelinesDir, "HighlightPlusComposite.dxbc"), dxbcFiles);
+        Assert.Contains("HighlightPlusComposite.dxbc", typeof(SceneRendererBuiltinShaders).Assembly.GetManifestResourceNames());
 
         var reflector = CreatePermissiveReflector();
         var defaultProfile = VulkanShaderTargetProfile.DefaultVulkan11;
         var bindlessProfile = defaultProfile with { SupportsBindlessTextures = true };
 
-        // All 31 embedded Services/Pipelines/*.dxbc files.
+        // Every embedded Services/Pipelines/*.dxbc file.
         foreach (string file in dxbcFiles)
         {
             byte[] dxbcBytes = File.ReadAllBytes(file);

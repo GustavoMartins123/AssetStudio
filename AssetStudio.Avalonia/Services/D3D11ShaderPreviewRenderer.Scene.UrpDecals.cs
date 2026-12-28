@@ -1352,7 +1352,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             for (int i = 0; i < features.Count; i++)
             {
                 var f = features[i];
-                if (f.IsActive && f.RenderPassEvent >= minEventInclusive && f.RenderPassEvent <= maxEventInclusive)
+                bool previewHighlight = f.Kind == Scene3DUrpFeatureKind.HighlightPlus
+                    && frameCtx.Options.PreviewAllEffects && frameCtx.Options.Highlights is { Count: > 0 };
+                if ((f.IsActive || previewHighlight) && f.RenderPassEvent >= minEventInclusive && f.RenderPassEvent <= maxEventInclusive)
                 {
                     _sortedUrpFeaturesScratch.Add(f);
                 }
@@ -1376,6 +1378,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var feature = _sortedUrpFeaturesScratch[i];
                 switch (feature.Kind)
                 {
+                    case Scene3DUrpFeatureKind.HighlightPlus:
+                        if (!skipGeometryDraws && frameCtx.Options.Highlights is { Count: > 0 } highlights)
+                            RenderHighlightPlus(frameCtx, highlights, token);
+                        break;
                     case Scene3DUrpFeatureKind.ScreenSpaceShadows:
                         if (frameCtx.ShadowActive && !frameCtx.ScreenSpaceShadowReady && _depthTexture.IsValid)
                         {

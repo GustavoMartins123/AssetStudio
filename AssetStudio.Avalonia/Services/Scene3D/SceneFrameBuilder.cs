@@ -62,6 +62,8 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         hash.Add(renderOptions.UseSharedPresent);
         hash.Add(renderOptions.UnifiedMode);
         hash.Add(renderOptions.EnableGpuOcclusionCulling);
+        hash.Add(request.PreviewAllEffects);
+        hash.Add(request.EffectiveLighting?.Camera?.GameObjectLayer);
         hash.Add((int)renderOptions.DiagnosticMode);
         hash.Add((int)request.DiagnosticBufferMode);
         hash.Add(hasUnconvergedTemporalState);
@@ -415,7 +417,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             renderer.SetWalkAvatar(request.WalkAvatar);
             bool shadowsSupported = Scene3DEnvironmentCoordinator.AreShadowsSupportedForEnvironment(request.Snapshot.Environment);
             var (hasAnimatedDraw, realDrawCount, fallbackDrawCount) = PopulateFrameDraws(
-                renderer, request, drawState, enableFog, shadowsSupported, draws);
+                renderer, request, drawState, enableFog, shadowsSupported, draws, out var highlights);
 
             bool useSharedPresent = requireVulkanPresent || (allowSharedPresent && renderer.SupportsSharedPresent);
             var renderOptions = new Scene3DShaderRenderOptions(
@@ -427,7 +429,11 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 UnifiedMode: true,
                 ReuseReadbackBuffer: !useSharedPresent,
                 EnableGpuOcclusionCulling: request.EnableGpuOcclusionCulling,
-                DiagnosticMode: request.DiagnosticBufferMode);
+                DiagnosticMode: request.DiagnosticBufferMode)
+            {
+                PreviewAllEffects = request.PreviewAllEffects,
+                Highlights = highlights
+            };
 
             bool hadUnconvergedTemporal = renderer.HasUnconvergedTemporalState || _state.HasUnconvergedTemporalState;
             int signature = ComputeRenderSignature(request, displayMode, draws, renderOptions, hadUnconvergedTemporal);
@@ -499,7 +505,8 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         Scene3DShaderDrawStateSnapshot drawState,
         bool enableFog,
         bool shadowsSupported,
-        List<Scene3DShaderDraw> draws)
+        List<Scene3DShaderDraw> draws,
+        out IReadOnlyDictionary<int, Scene3DHighlightEffectInfo>? highlights)
     {
         bool hasAnimatedDraw = false;
         int realDrawCount = 0;
@@ -511,6 +518,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         var pipelineOptions = SceneMaterialVariants.ResolveEffectivePipelineOptions(request.Snapshot, activeCamera);
         var denseCache = GetOrCreateItemDenseCache(
             request.Snapshot, drawState.DeclaredLightmaps, request.Uses2DRenderer, probes, drawState.Variants, pipelineOptions.EffectivePipelineSignature);
+        highlights = denseCache.HighlightBindings?.Resolve(request.PreviewAllEffects, activeCamera?.GameObjectLayer);
         var liveEdited = request.LiveEditedItemIndices;
         bool hasLiveEdited = liveEdited != null && liveEdited.Count > 0;
         bool hasProbes = probes.Length > 0;

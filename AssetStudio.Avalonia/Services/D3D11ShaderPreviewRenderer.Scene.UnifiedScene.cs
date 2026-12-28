@@ -384,6 +384,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 _readback.UpdateReadbackStorage(width, height, options);
                 EnsureTargets(width, height, unifiedMode: true);
+                if (_highlightMask.IsValid && options.Highlights is not { Count: > 0 })
+                    ReleaseHighlightPlusResources();
                 bool unifiedTargetWasUninitialized = _initializedUnifiedTarget != _target;
                 _initializedUnifiedTarget = _target;
                 var (vpX, vpY, vpW, vpH, isSubRect) = ResolveCameraViewport(sceneLighting, width, height);

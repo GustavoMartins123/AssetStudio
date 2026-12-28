@@ -426,9 +426,13 @@ internal sealed class Scene3DShaderItemDenseCache
 
         int maxIndex = -1;
         var snapshotItems = snapshot.Items;
+        if (snapshot.Environment?.HighlightEffects is { Count: > 0 } effects)
+            HighlightBindings = new SceneHighlightBindings(effects);
         for (int i = 0; i < snapshotItems.Count; i++)
         {
             var item = snapshotItems[i];
+            if (item != null && HighlightBindings != null)
+                HighlightBindings.Bind(item, snapshot.UniqueMeshes);
             if (item != null && item.Index > maxIndex)
             {
                 maxIndex = item.Index;
@@ -456,6 +460,7 @@ internal sealed class Scene3DShaderItemDenseCache
     }
 
     public Scene3DPreviewSnapshot Snapshot { get; }
+    internal SceneHighlightBindings? HighlightBindings { get; }
     public FrozenDictionary<int, Scene3DLightmapEntry> DeclaredLightmaps { get; }
     public bool Uses2DRenderer { get; }
     public string EffectivePipelineSignature { get; }

@@ -48,6 +48,7 @@ namespace AssetStudio.Avalonia
         Scene3DDiagnosticBufferMode DiagnosticBufferMode = Scene3DDiagnosticBufferMode.None)
     {
         internal IReadOnlyList<Scene3DRenderItem>? ActivatedItems { get; init; }
+        internal bool PreviewAllEffects { get; init; }
     }
 
     public partial class MeshPreviewControl
