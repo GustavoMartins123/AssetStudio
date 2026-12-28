@@ -782,13 +782,28 @@
 
         <Grid x:Name="StatusBarGrid"
               DockPanel.Dock="Bottom"
-              ColumnDefinitions="*, Auto, Auto, Auto, Auto"
+              ColumnDefinitions="*, *, Auto, Auto, Auto"
               Height="24"
               Margin="2,0"
               AutomationProperties.Name="{Binding Localization.A11yStatusBar}"
               KeyboardNavigation.TabNavigation="Continue">
             <ProgressBar x:Name="progressBar" Grid.Column="0" Height="20" Minimum="0" Maximum="100" Value="{Binding LoadingProgress}" />
-            <TextBlock x:Name="statusLabel" Grid.Column="1" VerticalAlignment="Center" Margin="6,0,4,0" Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" MaxWidth="420" />
+            <Button x:Name="CopyStatusTextButton"
+                    Grid.Column="1"
+                    Command="{Binding CopyStatusTextCommand}"
+                    AutomationProperties.Name="{Binding StatusText}"
+                    Focusable="False" Cursor="Hand"
+                    HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                    VerticalContentAlignment="Center"
+                    Background="Transparent" BorderThickness="0" Padding="0" Margin="6,0,4,0"
+                    ToolTip.Placement="Top">
+                <ToolTip.Tip>
+                    <ToolTip MaxWidth="{Binding #StatusBarGrid.Bounds.Width}">
+                        <TextBlock Text="{Binding #statusLabel.Text}" TextWrapping="Wrap" />
+                    </ToolTip>
+                </ToolTip.Tip>
+                <TextBlock x:Name="statusLabel" Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" />
+            </Button>
             <Button x:Name="TaskCenterStatusButton"
                     Grid.Column="2"
                     Content="{Binding TaskCenter.StatusBadgeText}"

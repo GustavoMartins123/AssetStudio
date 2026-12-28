@@ -568,6 +568,10 @@ namespace AssetStudio.Avalonia.ViewModels
             PauseIndexingCommand = new RelayCommand(ExecutePauseIndexing, () => IsPauseEnabled);
             ResumeIndexingCommand = new RelayCommand(ExecuteResumeIndexing, () => IsResumeEnabled);
             StopIndexingCommand = new RelayCommand(ExecuteStopIndexing, () => IsStopEnabled);
+            CopyStatusTextCommand = new AsyncRelayCommand(
+                ExecuteCopyStatusTextAsync,
+                canExecute: () => !_disposed && StatusText.Length != 0,
+                onException: HandleCommandException);
 
             ClearClassFilterCommand = new RelayCommand(ExecuteClearClassFilter);
             SetAssetListViewModeCommand = new RelayCommand<string>(ExecuteSetAssetListViewMode);
@@ -859,6 +863,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand PauseIndexingCommand { get; }
         public RelayCommand ResumeIndexingCommand { get; }
         public RelayCommand StopIndexingCommand { get; }
+        public AsyncRelayCommand CopyStatusTextCommand { get; }
 
         public RelayCommand ClearClassFilterCommand { get; }
         public RelayCommand<string> SetAssetListViewModeCommand { get; }
@@ -950,7 +955,12 @@ namespace AssetStudio.Avalonia.ViewModels
         public string StatusText
         {
             get => _statusText;
-            set => SetProperty(ref _statusText, value ?? string.Empty);
+            set
+            {
+                bool wasEmpty = _statusText.Length == 0;
+                if (SetProperty(ref _statusText, value ?? string.Empty) && wasEmpty != (_statusText.Length == 0))
+                    CopyStatusTextCommand.NotifyCanExecuteChanged();
+            }
         }
 
         public double LoadingProgress
@@ -2535,6 +2545,22 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             AssetList.ClearClassFilterOverride();
+        }
+
+        private async Task ExecuteCopyStatusTextAsync()
+        {
+            try
+            {
+                if (await _dialogService.CopyTextToClipboardAsync(StatusText))
+                    return;
+            }
+            catch (Exception ex)
+            {
+                await _dialogService.ShowErrorAsync(Localization.A11yStatusBar, ex.Message);
+                return;
+            }
+
+            await _dialogService.ShowErrorAsync(Localization.A11yStatusBar, Localization.GetString("PerfDiag.StatusCopyUnavailable"));
         }
 
         private async Task ExecuteCopyAssetCellTextAsync()

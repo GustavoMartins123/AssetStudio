@@ -39,6 +39,49 @@ namespace AssetStudio.Tests
             RegexOptions.CultureInvariant | RegexOptions.Singleline);
 
         [Fact]
+        public async Task CopyStatusText_UsesTheEntireMessageAtClickTimeAndPreservesSubsequentUpdates()
+        {
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var dialogs = new RecordingDialogService { ClipboardResult = completion.Task };
+            using var vm = new MainWindowViewModel(dialogService: dialogs);
+            var message = "  Cena 🌐\n" + new string('界', 2048) + " — iluminação  ";
+            vm.StatusText = message;
+            var copy = vm.CopyStatusTextCommand.ExecuteAsync();
+            Assert.Equal(message, dialogs.LastClipboardText);
+            vm.StatusText = "✓";
+            completion.SetResult(true);
+            await copy;
+
+            Assert.Equal("✓", vm.StatusText);
+            Assert.Null(dialogs.LastError.Message);
+            await vm.CopyStatusTextCommand.ExecuteAsync();
+            Assert.Equal("✓", dialogs.LastClipboardText);
+            Assert.Equal("✓", vm.StatusText);
+            vm.StatusText = string.Empty;
+            Assert.False(vm.CopyStatusTextCommand.CanExecute());
+            vm.StatusText = message;
+            Assert.True(vm.CopyStatusTextCommand.CanExecute());
+        }
+
+        [Fact]
+        public async Task CopyStatusText_ReportsUnavailableClipboardAndWriteErrorsWithoutLosingTheMessage()
+        {
+            var dialogs = new RecordingDialogService { ClipboardResult = Task.FromResult(false) };
+            using var vm = new MainWindowViewModel(dialogService: dialogs);
+            const string message = "A → B";
+            vm.StatusText = message;
+            await vm.CopyStatusTextCommand.ExecuteAsync();
+            Assert.Equal((vm.Localization.A11yStatusBar, vm.Localization.GetString("PerfDiag.StatusCopyUnavailable")), dialogs.LastError);
+            Assert.Equal(message, vm.StatusText);
+
+            var failure = new IOException("Clipboard write denied");
+            dialogs.ClipboardResult = Task.FromException<bool>(failure);
+            await vm.CopyStatusTextCommand.ExecuteAsync();
+            Assert.Equal((vm.Localization.A11yStatusBar, failure.Message), dialogs.LastError);
+            Assert.Equal(message, vm.StatusText);
+        }
+
+        [Fact]
         public async Task MainWindowViewModel_HeadlessCommands_ExecuteEndToEndWithFakeDialogService()
         {
             var fakeDialogs = new RecordingDialogService();
@@ -1533,6 +1576,7 @@ namespace AssetStudio.Tests
             public (string Title, string Message) LastMessage { get; private set; }
             public (string Title, string Message) LastError { get; private set; }
             public string? LastClipboardText { get; private set; }
+            public Task<bool> ClipboardResult { get; set; } = Task.FromResult(true);
             public string? LastRevealedPath { get; private set; }
             public int ShowExportOptionsCalls { get; private set; }
 
@@ -1596,7 +1640,7 @@ namespace AssetStudio.Tests
             public Task<bool> CopyTextToClipboardAsync(string text)
             {
                 LastClipboardText = text;
-                return Task.FromResult(true);
+                return ClipboardResult;
             }
 
             public Task<bool> OpenPathInExplorerAsync(string path)
