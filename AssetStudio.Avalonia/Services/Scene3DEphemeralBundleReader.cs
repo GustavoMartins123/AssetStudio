@@ -214,6 +214,7 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
             ClassIDType.Light => typeof(Light),
             ClassIDType.LightmapSettings => typeof(LightmapSettings),
             ClassIDType.LightProbes => typeof(LightProbes),
+            ClassIDType.LightProbeProxyVolume => typeof(LightProbeProxyVolume),
             ClassIDType.LODGroup => typeof(LODGroup),
             ClassIDType.Material => typeof(Material),
             ClassIDType.Mesh => typeof(Mesh),

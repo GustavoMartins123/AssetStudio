@@ -40,6 +40,8 @@ internal static class AssetObjectFactory
                 return new LightmapSettings(objectReader);
             case ClassIDType.LightProbes:
                 return new LightProbes(objectReader);
+            case ClassIDType.LightProbeProxyVolume:
+                return new LightProbeProxyVolume(objectReader);
             case ClassIDType.LODGroup:
                 return new LODGroup(objectReader);
             case ClassIDType.Material:
@@ -58,6 +60,8 @@ internal static class AssetObjectFactory
                 return new MovieTexture(objectReader);
             case ClassIDType.PlayerSettings:
                 return new PlayerSettings(objectReader);
+            case ClassIDType.QualitySettings:
+                return new QualitySettings(objectReader);
             case ClassIDType.RectTransform:
                 return new RectTransform(objectReader);
             case ClassIDType.ReflectionProbe:
@@ -121,6 +125,7 @@ internal static class AssetObjectFactory
         ClassIDType.Light => typeof(Light),
         ClassIDType.LightmapSettings => typeof(LightmapSettings),
         ClassIDType.LightProbes => typeof(LightProbes),
+        ClassIDType.LightProbeProxyVolume => typeof(LightProbeProxyVolume),
         ClassIDType.LODGroup => typeof(LODGroup),
         ClassIDType.Material => typeof(Material),
         ClassIDType.Mesh => typeof(Mesh),
@@ -130,6 +135,7 @@ internal static class AssetObjectFactory
         ClassIDType.MonoScript => typeof(MonoScript),
         ClassIDType.MovieTexture => typeof(MovieTexture),
         ClassIDType.PlayerSettings => typeof(PlayerSettings),
+        ClassIDType.QualitySettings => typeof(QualitySettings),
         ClassIDType.RectTransform => typeof(RectTransform),
         ClassIDType.ReflectionProbe => typeof(ReflectionProbe),
         ClassIDType.RenderSettings => typeof(RenderSettings),

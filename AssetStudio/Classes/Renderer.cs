@@ -35,6 +35,7 @@ namespace AssetStudio
         public Vector4 m_LightmapTilingOffset = new Vector4(1f, 1f, 0f, 0f);
         public Vector4 m_LightmapTilingOffsetDynamic = new Vector4(1f, 1f, 0f, 0f);
         public PPtr<Transform>? m_ProbeAnchor;
+        public PPtr<GameObject>? m_LightProbeVolumeOverride;
         public PPtr<Material>[] m_Materials;
         public StaticBatchInfo? m_StaticBatchInfo;
         public uint[]? m_SubsetIndices;
@@ -208,7 +209,7 @@ namespace AssetStudio
             if (version[0] > 5 || (version[0] == 5 && version[1] >= 4)) //5.4 and up
             {
                 m_ProbeAnchor = new PPtr<Transform>(reader);
-                var m_LightProbeVolumeOverride = new PPtr<GameObject>(reader);
+                m_LightProbeVolumeOverride = new PPtr<GameObject>(reader);
                 if (reader.m_Version >= SerializedFileFormatVersion.SharedTypeTrees)
                 {
                     m_GlobalIlluminationMeshLod = reader.ReadUInt16();

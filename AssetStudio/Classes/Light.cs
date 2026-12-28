@@ -12,7 +12,10 @@ namespace AssetStudio
         Directional = 1,
         Point = 2,
         Area = 3,
-        Disc = 4
+        Disc = 4,
+        Pyramid = 5,
+        Box = 6,
+        Tube = 7
     }
 
     public sealed class ShadowSettings
@@ -185,10 +188,13 @@ namespace AssetStudio
                 if (RemainingObjectBytes(reader) >= 1)
                 {
                     m_DrawHalo = reader.ReadBoolean();
-                    reader.AlignStream();
+                    if (is5_6OrUp)
+                    {
+                        reader.AlignStream();
+                    }
                 }
 
-                if (is2017_3OrUp && platform != BuildTarget.NoTarget)
+                if (is2017_3OrUp && ShouldReadBakingOutput2017_3(reader, pptrSize, is2018_2OrUp, is2019_1OrUp, is6000_0OrUp, IsVersionAtLeast(6000, 4)))
                 {
                     if (RemainingObjectBytes(reader) >= 20)
                     {
@@ -202,9 +208,12 @@ namespace AssetStudio
                 }
                 else if (!is2017_3OrUp)
                 {
-                    if (!is5_6OrUp && RemainingObjectBytes(reader) >= 1)
+                    if (!is5_6OrUp)
                     {
-                        m_BakingOutput.m_IsBaked = reader.ReadBoolean(); // m_ActuallyLightmapped
+                        if (RemainingObjectBytes(reader) >= 1)
+                        {
+                            m_BakingOutput.m_IsBaked = reader.ReadBoolean(); // m_ActuallyLightmapped
+                        }
                         reader.AlignStream();
                     }
                     if (is5_4OrUp && RemainingObjectBytes(reader) >= 4)
@@ -236,6 +245,10 @@ namespace AssetStudio
                 if (RemainingObjectBytes(reader) >= 4)
                 {
                     m_Lightmapping = reader.ReadInt32();
+                    if (!is2017_3OrUp && m_BakingOutput.m_IsBaked)
+                    {
+                        m_BakingOutput.m_LightmapBakeType = m_Lightmapping;
+                    }
                 }
 
                 if (is2018_2OrUp && RemainingObjectBytes(reader) >= 4)
@@ -243,7 +256,7 @@ namespace AssetStudio
                     m_LightShadowCasterMode = reader.ReadInt32();
                 }
 
-                if (is5_0OrUp && RemainingObjectBytes(reader) >= 8)
+                if (is5_0OrUp && (is5_4OrUp || platform == BuildTarget.NoTarget) && RemainingObjectBytes(reader) >= 8)
                 {
                     m_AreaSize = reader.ReadVector2();
                 }
@@ -272,17 +285,18 @@ namespace AssetStudio
                     reader.AlignStream();
                 }
 
+                long minEditorShadowRemaining = is6000_0OrUp ? 16L : 4L;
                 if (IsVersionAtLeast(6000, 4))
                 {
                     EnsureRemainingBytes(reader, sizeof(float));
                     m_ShapeRadius = reader.ReadSingle();
                 }
-                else if (platform == BuildTarget.NoTarget && RemainingObjectBytes(reader) >= 4)
+                else if (platform == BuildTarget.NoTarget && RemainingObjectBytes(reader) >= minEditorShadowRemaining)
                 {
                     m_ShadowRadius = reader.ReadSingle();
                 }
 
-                if (platform == BuildTarget.NoTarget && RemainingObjectBytes(reader) >= 4)
+                if (platform == BuildTarget.NoTarget && RemainingObjectBytes(reader) >= minEditorShadowRemaining)
                 {
                     m_ShadowAngle = reader.ReadSingle();
                 }
@@ -438,6 +452,10 @@ namespace AssetStudio
                 if (TryReadInt(dict, "m_Lightmapping", out var lightmapping))
                 {
                     m_Lightmapping = lightmapping;
+                    if (!dict.Contains("m_BakingOutput") && m_BakingOutput.m_IsBaked)
+                    {
+                        m_BakingOutput.m_LightmapBakeType = m_Lightmapping;
+                    }
                 }
 
                 if (TryReadInt(dict, "m_LightShadowCasterMode", out var shadowCasterMode))
@@ -508,6 +526,97 @@ namespace AssetStudio
                 return true;
             }
         }
+
+        private bool ShouldReadBakingOutput2017_3(
+            ObjectReader reader,
+            int pptrSize,
+            bool is2018_2OrUp,
+            bool is2019_1OrUp,
+            bool is6000_0OrUp,
+            bool is6000_4OrUp)
+        {
+            long remaining = RemainingObjectBytes(reader);
+            if (remaining < 20)
+            {
+                return false;
+            }
+            if (platform != BuildTarget.NoTarget)
+            {
+                return true;
+            }
+
+            long tailBase = pptrSize
+                + 4 // m_RenderMode
+                + 4 // m_CullingMask
+                + (is2019_1OrUp ? 4L : 0L) // m_RenderingLayerMask
+                + 4 // m_Lightmapping
+                + (is2018_2OrUp ? 4L : 0L) // m_LightShadowCasterMode
+                + 8 // m_AreaSize
+                + 4 // m_BounceIntensity
+                + 4 // m_ColorTemperature
+                + 4 // m_UseColorTemperature (aligned)
+                + (is2019_1OrUp ? 20L : 0L) // m_BoundingSphereOverride + bools
+                + (is6000_4OrUp ? 4L : 0L) // m_ShapeRadius
+                + (is6000_0OrUp ? 12L : 0L); // m_LightUnit + m_LuxAtDistance + m_EnableSpotReflector
+            long editorExtra = is6000_4OrUp ? 4L : 8L;
+
+            if (remaining == tailBase || remaining == tailBase + editorExtra)
+            {
+                return false;
+            }
+
+            long savedPos = reader.Position;
+            try
+            {
+                bool exactWithBaking = remaining == tailBase + 20L || remaining == tailBase + 20L + editorExtra;
+                int probeOccIndex = reader.ReadInt32();
+                int occChannel = reader.ReadInt32();
+                int bakeType = reader.ReadInt32();
+                int mixedMode = reader.ReadInt32();
+                byte isBaked = reader.ReadByte();
+                byte pad0 = reader.ReadByte();
+                byte pad1 = reader.ReadByte();
+                byte pad2 = reader.ReadByte();
+                if (isBaked > 1 || pad0 != 0 || pad1 != 0 || pad2 != 0)
+                {
+                    return false;
+                }
+
+                if (remaining < 20 + pptrSize)
+                {
+                    return false;
+                }
+                int flareFileId = reader.ReadInt32();
+                long flarePathId = pptrSize >= 12 ? reader.ReadInt64() : reader.ReadInt32();
+                if (!IsValidExternalFileId(flareFileId) || (flareFileId > 0 && flarePathId == 0))
+                {
+                    return false;
+                }
+
+                if (exactWithBaking)
+                {
+                    return true;
+                }
+
+                if (remaining < 20 + pptrSize + 4)
+                {
+                    return false;
+                }
+                int renderMode = reader.ReadInt32();
+                return probeOccIndex >= -1
+                    && occChannel is >= -1 and <= 3
+                    && bakeType is 0 or 1 or 2 or 4
+                    && mixedMode is >= 0 and <= 2
+                    && renderMode is >= 0 and <= 2;
+            }
+            finally
+            {
+                reader.Position = savedPos;
+            }
+        }
+
+        private bool IsValidExternalFileId(int fileId) =>
+            fileId >= 0 && fileId <= (assetsFile?.m_Externals?.Count ?? 0);
 
         private bool IsVersionAtLeast(int major, int minor)
         {

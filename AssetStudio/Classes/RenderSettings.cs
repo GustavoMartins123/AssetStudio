@@ -36,6 +36,7 @@ namespace AssetStudio
         public Color m_IndirectSpecularColor = new Color(0f, 0f, 0f, 1f);
         public bool m_UseRadianceAmbientProbe;
         public SphericalHarmonicsL2? m_AmbientProbe;
+        public bool m_AmbientProbeInGamma;
         public PPtr<Texture>? m_GeneratedSkyboxReflection;
         public bool IsTruncated { get; private set; }
 
@@ -136,6 +137,19 @@ namespace AssetStudio
                     m_AmbientProbe = probe;
                 }
 
+                if (dict.Contains("m_AmbientProbeInGamma"))
+                {
+                    if (dict["m_AmbientProbeInGamma"] is IDictionary gammaDict
+                        && SphericalHarmonicsL2.TryReadFromTypeTree(gammaDict, out var gammaProbe))
+                    {
+                        m_AmbientProbeInGamma = HasNonZeroCoefficient(gammaProbe);
+                    }
+                    else if (TypeTreeHelper.TryExtractBoolean(dict, "m_AmbientProbeInGamma", out var isGamma))
+                    {
+                        m_AmbientProbeInGamma = isGamma;
+                    }
+                }
+
                 if (TypeTreeHelper.TryExtractPPtr<Texture>(dict, "m_GeneratedSkyboxReflection", assetsFile, out var genSkyRefl))
                     m_GeneratedSkyboxReflection = genSkyRefl;
 
@@ -222,24 +236,49 @@ namespace AssetStudio
 
                     EnsureRemainingBytes(reader, pptrSize);
                     m_CustomReflection = new PPtr<Texture>(reader);
-                    if (player)
+                    bool hasRadianceFlag = IsVersionAtLeast(2018, 1);
+                    bool hasIndirectSpecularColor = IsVersionAtLeast(5, 4);
+                    int probeBytes = SphericalHarmonicsL2.CoefficientCount * sizeof(float);
+                    bool hasSecondProbe = !is5_3OrUp;
+                    if (is5_3OrUp && player)
                     {
-                        int probeBytes = SphericalHarmonicsL2.CoefficientCount * sizeof(float);
-                        EnsureRemainingBytes(reader, (is5_3OrUp ? 1 : 2) * probeBytes + pptrSize);
+                        long remaining = RemainingObjectBytes(reader);
+                        long expectedTwoProbesRemaining = 2L * probeBytes + pptrSize + pptrSize
+                            + (hasIndirectSpecularColor ? 16L : 0L)
+                            + (hasRadianceFlag ? 1L : 0L);
+                        long delta = remaining - expectedTwoProbesRemaining;
+                        if (delta is >= 0 and <= 3)
+                        {
+                            long probeStart = reader.Position;
+                            reader.Position = probeStart + 2L * probeBytes;
+                            int genReflFileId = reader.ReadInt32();
+                            reader.Position += pptrSize - 4;
+                            int sunFileId = reader.ReadInt32();
+                            reader.Position = probeStart;
+                            hasSecondProbe = IsValidExternalFileId(genReflFileId) && IsValidExternalFileId(sunFileId);
+                        }
+                    }
+                    int probeBlockBytes = (hasSecondProbe ? 2 : 1) * probeBytes + pptrSize;
+                    if (player || RemainingObjectBytes(reader) >= probeBlockBytes + pptrSize)
+                    {
+                        EnsureRemainingBytes(reader, probeBlockBytes);
                         m_AmbientProbe = SphericalHarmonicsL2.ReadBinary(reader);
-                        if (!is5_3OrUp)
-                            _ = SphericalHarmonicsL2.ReadBinary(reader); // m_AmbientProbeInGamma
+                        if (hasSecondProbe)
+                        {
+                            var gammaProbe = SphericalHarmonicsL2.ReadBinary(reader);
+                            m_AmbientProbeInGamma = HasNonZeroCoefficient(gammaProbe);
+                        }
                         m_GeneratedSkyboxReflection = new PPtr<Texture>(reader);
                     }
 
                     EnsureRemainingBytes(reader, pptrSize);
                     m_Sun = new PPtr<Light>(reader);
-                    bool hasRadianceFlag = IsVersionAtLeast(2018, 1);
-                    // The editor removed the indirect color in different patch releases on each LTS line.
-                    // When present it precedes the single final flag.
-                    if (IsVersionAtLeast(5, 4) && (player || RemainingObjectBytes(reader) == 16 + (hasRadianceFlag ? 1 : 0)))
+                    // Some editor patch releases and stripped players omit the indirect specular color before the final flag.
+                    long expectedWithIndirect = 16L + (hasRadianceFlag ? 1L : 0L);
+                    if (hasIndirectSpecularColor
+                        && RemainingObjectBytes(reader) >= expectedWithIndirect
+                        && (player || RemainingObjectBytes(reader) == expectedWithIndirect))
                     {
-                        EnsureRemainingBytes(reader, 16);
                         m_IndirectSpecularColor = reader.ReadColor4();
                     }
                     if (hasRadianceFlag)
@@ -254,6 +293,26 @@ namespace AssetStudio
                 IsTruncated = true;
                 Logger.Warning($"RenderSettings (PathID {m_PathID}): failed to read binary fields ({ex.GetType().Name}: {ex.Message}).");
             }
+        }
+
+        private bool IsValidExternalFileId(int fileId) =>
+            fileId >= 0 && fileId <= (assetsFile?.m_Externals?.Count ?? 0);
+
+        private static bool HasNonZeroCoefficient(in SphericalHarmonicsL2 probe)
+        {
+            if (!probe.IsValid)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < SphericalHarmonicsL2.CoefficientCount; i++)
+            {
+                if (MathF.Abs(probe[i]) > 0f)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private bool IsVersionAtLeast(int major, int minor)

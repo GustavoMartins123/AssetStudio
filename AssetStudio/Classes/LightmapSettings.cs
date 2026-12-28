@@ -24,27 +24,20 @@ namespace AssetStudio
 
         public LightmapSettings(ObjectReader reader) : base(reader)
         {
-            if (serializedType?.m_Type?.m_Nodes is { Count: > 0 })
+            if (serializedType?.m_Type is { m_Nodes.Count: > 0 } tree)
             {
-                if (!TryReadFromTypeTree(reader))
-                    throw new InvalidDataException($"Cannot read LightmapSettings type tree for object {m_PathID}.");
+                ReadFromTypeTree(reader, tree);
                 return;
             }
 
             ReadBinary(reader);
         }
 
-        private bool TryReadFromTypeTree(ObjectReader reader)
+        private void ReadFromTypeTree(ObjectReader reader, TypeTree typeTree)
         {
-            var typeTree = serializedType?.m_Type;
-            if (typeTree?.m_Nodes == null || typeTree.m_Nodes.Count == 0)
+            if (!TypeTreeHelper.TryReadType(typeTree, reader, out OrderedDictionary? dict, out var error) || dict == null)
             {
-                return false;
-            }
-
-            if (!TypeTreeHelper.TryReadType(typeTree, reader, out OrderedDictionary? dict, out _) || dict == null)
-            {
-                return false;
+                throw new InvalidDataException($"Cannot read LightmapSettings type tree for object {m_PathID}: {error}");
             }
 
             try
@@ -92,14 +85,11 @@ namespace AssetStudio
                 {
                     m_UseShadowmask = useShadowmask;
                 }
-
-                return true;
             }
             catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)
             {
                 IsTruncated = true;
                 Logger.Warning($"LightmapSettings (PathID {m_PathID}): TypeTree read failed ({ex.GetType().Name}: {ex.Message}).");
-                return true;
             }
         }
 
