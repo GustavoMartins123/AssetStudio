@@ -96,6 +96,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     : (byte)0;
                 uint layerMask = cb.HasRenderingLayer ? drawCtx.Draw.RenderingLayerMask : 0u;
                 bool requiresPerFrame = cb.NeedsFrameRefresh || cb.HasMainLightShadowParams;
+                // Each shadow cascade packs a different light view and projection within the same frame.
+                long uploadId = cb.NeedsFrameRefresh ? slGroup.BaseLastUpdatedFrameId : frameCtx.FrameId;
                 var variantKey = (shadowState, layerMask);
                 GpuBufferHandle boundHandle;
                 bool uploaded = false;
@@ -103,7 +105,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (slGroup.Variants.TryGetValue(variantKey, out var variant))
                 {
                     bool valid = requiresPerFrame
-                        ? variant.LastUploadedFrameId == frameCtx.FrameId
+                        ? variant.LastUploadedFrameId == uploadId
                         : variant.HasUploadedStaticState;
                     if (!valid)
                     {
@@ -117,7 +119,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             }
                         }
                         _device.UpdateBuffer<byte>(variant.GpuBuffer, slDest);
-                        variant.LastUploadedFrameId = frameCtx.FrameId;
+                        variant.LastUploadedFrameId = uploadId;
                         variant.HasUploadedStaticState = true;
                         uploaded = true;
                     }
@@ -137,7 +139,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     var gpuBuf = _device.CreateBuffer<byte>(slDest, PreviewBufferKind.Constant, mutable: true);
                     var created = new SharedShadowLayerVariant(gpuBuf)
                     {
-                        LastUploadedFrameId = frameCtx.FrameId,
+                        LastUploadedFrameId = uploadId,
                         HasUploadedStaticState = true
                     };
                     slGroup.Variants.Add(variantKey, created);
@@ -172,6 +174,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         {
                             PerDrawMatrixKind.WorldToLight => drawCtx.ForwardAddWorldToLight,
                             PerDrawMatrixKind.HdrpDecalNormalToWorld => drawCtx.HdrpDecalNormalToWorld,
+                            PerDrawMatrixKind.ProbeVolumeWorldToObject => drawCtx.Lppv is { } spLppv ? spLppv.WorldToObject : NumericsMatrix4x4.Identity,
                             _ => ResolvePerDrawMatrix(slot.Kind, ref cache, view, projection)
                         };
                         WriteMatrixInto(spDest, slot.Offset, slot.Rows, slot.Columns, in matrix);
@@ -203,9 +206,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ? (byte)2
                     : (byte)1;
                 uint layerMask = cb.HasRenderingLayer ? drawCtx.Draw.RenderingLayerMask : 0u;
+                long uploadId = cb.NeedsFrameRefresh ? cb.LastUpdatedFrameId : frameCtx.FrameId;
                 bool frameValid = !(cb.NeedsFrameRefresh || cb.HasMainLightShadowParams)
                     ? cb.HasUploadedStaticState
-                    : cb.LastUploadedStateFrameId == frameCtx.FrameId;
+                    : cb.LastUploadedStateFrameId == uploadId;
                 if (frameValid
                     && (!cb.HasMainLightShadowParams || cb.LastUploadedShadowState == shadowState)
                     && (!cb.HasRenderingLayer || cb.LastUploadedRenderingLayerMask == layerMask))
@@ -217,7 +221,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     return;
                 }
                 cb.HasUploadedStaticState = true;
-                cb.LastUploadedStateFrameId = frameCtx.FrameId;
+                cb.LastUploadedStateFrameId = uploadId;
                 cb.LastUploadedShadowState = shadowState;
                 cb.LastUploadedRenderingLayerMask = layerMask;
             }
@@ -234,6 +238,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         PerDrawMatrixKind.WorldToLight => drawCtx.ForwardAddWorldToLight,
                         PerDrawMatrixKind.HdrpDecalNormalToWorld => drawCtx.HdrpDecalNormalToWorld,
+                        PerDrawMatrixKind.ProbeVolumeWorldToObject => drawCtx.Lppv is { } lppv ? lppv.WorldToObject : NumericsMatrix4x4.Identity,
                         _ => ResolvePerDrawMatrix(slot.Kind, ref cache, view, projection)
                     };
                     WriteMatrixInto(dest, slot.Offset, slot.Rows, slot.Columns, in matrix);
@@ -291,6 +296,64 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         WriteVectorRaw(dest, slot.Offset, slot.Columns, isLinear ? drawCtx.Lightmap.HdrLinear : drawCtx.Lightmap.HdrGamma);
                     }
+                    break;
+                case PerDrawVectorKind.DynamicLightmapST:
+                    WriteVectorRaw(dest, slot.Offset, slot.Columns,
+                        drawCtx.DynamicLightmap != null ? drawCtx.DynamicLightmapST : new NumericsVector4(1f, 1f, 0f, 0f));
+                    break;
+                case PerDrawVectorKind.DynamicLightmapHdr:
+                    WriteVectorRaw(dest, slot.Offset, slot.Columns,
+                        drawCtx.DynamicLightmap != null
+                            ? (isLinear ? drawCtx.DynamicLightmap.HdrLinear : drawCtx.DynamicLightmap.HdrGamma)
+                            : new NumericsVector4(1f, 1f, 0f, 0f));
+                    break;
+                case PerDrawVectorKind.ShAr:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.HasProbeSh ? drawCtx.ProbeSh.ShAr : frameCtx.AmbientSh.ShAr);
+                    break;
+                case PerDrawVectorKind.ShAg:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.HasProbeSh ? drawCtx.ProbeSh.ShAg : frameCtx.AmbientSh.ShAg);
+                    break;
+                case PerDrawVectorKind.ShAb:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.HasProbeSh ? drawCtx.ProbeSh.ShAb : frameCtx.AmbientSh.ShAb);
+                    break;
+                case PerDrawVectorKind.ShBr:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.HasProbeSh ? drawCtx.ProbeSh.ShBr : frameCtx.AmbientSh.ShBr);
+                    break;
+                case PerDrawVectorKind.ShBg:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.HasProbeSh ? drawCtx.ProbeSh.ShBg : frameCtx.AmbientSh.ShBg);
+                    break;
+                case PerDrawVectorKind.ShBb:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.HasProbeSh ? drawCtx.ProbeSh.ShBb : frameCtx.AmbientSh.ShBb);
+                    break;
+                case PerDrawVectorKind.ShC:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.HasProbeSh ? drawCtx.ProbeSh.ShC : frameCtx.AmbientSh.ShC);
+                    break;
+                case PerDrawVectorKind.ProbesOcclusion:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.OcclusionMaskSelector != default ? drawCtx.ProbesOcclusion : NumericsVector4.One);
+                    break;
+                case PerDrawVectorKind.OcclusionMaskSelector:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.OcclusionMaskSelector != default ? drawCtx.OcclusionMaskSelector : NumericsVector4.UnitX);
+                    break;
+                case PerDrawVectorKind.ProbeVolumeParams:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.Lppv is { } pvParams ? pvParams.ProbeVolumeParams : NumericsVector4.Zero);
+                    break;
+                case PerDrawVectorKind.ProbeVolumeMin:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.Lppv is { } pvMin ? pvMin.ProbeVolumeMin : NumericsVector4.Zero);
+                    break;
+                case PerDrawVectorKind.ProbeVolumeSizeInv:
+                    if (frameCtx.Options.UnifiedMode)
+                        WriteVectorRaw(dest, slot.Offset, slot.Columns, drawCtx.Lppv is { } pvSize ? pvSize.ProbeVolumeSizeInv : NumericsVector4.One);
                     break;
                 case PerDrawVectorKind.LightData:
                     EnsureUrpPerObjectLightIndices(frameCtx, ref drawCtx);

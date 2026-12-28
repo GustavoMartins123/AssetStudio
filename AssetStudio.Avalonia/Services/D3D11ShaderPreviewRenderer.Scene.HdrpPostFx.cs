@@ -345,6 +345,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_apvShL1XTex);
             ReleaseTexture(_apvShL1YTex);
             ReleaseTexture(_apvShL1ZTex);
+            ReleaseAdaptiveProbeVolumeExtraTextures();
             _apvShL0Tex = default;
             _apvShL1XTex = default;
             _apvShL1YTex = default;
@@ -434,6 +435,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_apvShL1XTex);
             ReleaseTexture(_apvShL1YTex);
             ReleaseTexture(_apvShL1ZTex);
+            ReleaseAdaptiveProbeVolumeExtraTextures();
             ReleaseBuffer(_advApvApplyCb);
             ReleaseBuffer(_hdrpLitApvCb);
             _hdrpLitApvCb = default;

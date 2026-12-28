@@ -13,6 +13,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Lighting;
 using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Vulkan;
@@ -86,6 +87,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsMatrix4x4 InvViewProj;
             public NumericsVector3 Eye;
             public Scene3DEffectiveLighting? SceneLighting;
+            public IReadOnlyList<Scene3DLightInfo> ActiveAdditionalLights = Array.Empty<Scene3DLightInfo>();
             public (Scene3DHeightFogVolume? Volume, float Weight) HeightFog;
             public Scene3DShaderRenderOptions Options;
 
@@ -106,6 +108,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsVector4 ShadowBiasUrp;
             public NumericsVector4 ShadowBiasBuiltIn;
             public PackedMainLightShadowUniforms PackedShadows;
+            public ShadowCascadeResult MainShadowCascades;
+            public bool HasMainShadowCascades;
+            public PackedAdditionalLightShadowUniforms AdditionalShadows;
+            public bool HasAdditionalShadows;
+            public GpuTextureHandle AdditionalShadowAtlas;
+            public GpuTextureHandle HdrpShadowMaskTarget;
+            public GpuTextureHandle HdrpLightmapMaskTarget;
+            public Scene3DLightingProvenance? LightingProvenance;
 
             internal static readonly PackedUrpAdditionalLights EmptyUrpLights = UrpRenderPipelineProvider.PackAdditionalLights(null);
             public PackedUrpAdditionalLights PackedAdditionalLinear = EmptyUrpLights;
@@ -248,6 +258,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool IsForwardAddPass;
             public NumericsMatrix4x4 HdrpDecalNormalToWorld;
             public uint HdrpDecalLayerMask;
+            public CompiledLightmap? DynamicLightmap;
+            public NumericsVector4 DynamicLightmapST;
+            public UnityShaderShVectors ProbeSh;
+            public bool HasProbeSh;
+            public NumericsVector4 ProbesOcclusion;
+            public NumericsVector4 OcclusionMaskSelector;
+            public CompiledLppvVolume? Lppv;
+        }
+
+        private readonly List<Scene3DLightInfo> _activeAdditionalLightsScratch = new();
+        private readonly List<Scene3DLightInfo> _frustumCulledAdditionalLightsScratch = new();
+
+        private void ClearFrameLighting()
+        {
+            _activeAdditionalLightsScratch.Clear();
+            _frustumCulledAdditionalLightsScratch.Clear();
+            _frameContext.SceneLighting = null;
+            _frameContext.LightingProvenance = null;
+            _frameContext.ActiveAdditionalLights = Array.Empty<Scene3DLightInfo>();
+            _frameContext.PackedAdditionalLinear = SceneFrameContext.EmptyUrpLights;
+            _frameContext.AdditionalShadows = default;
+            _frameContext.ReflectionAtlas = null;
         }
 
         private float ComputeFrameDeltaTime(float time)
@@ -302,6 +334,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ctx.Options = options;
             ctx.ShadowActive = false;
             ctx.ScreenSpaceShadowReady = false;
+            ctx.MainShadowCascades = default;
+            ctx.HasMainShadowCascades = false;
+            ctx.AdditionalShadows = default;
+            ctx.HasAdditionalShadows = false;
+            ctx.AdditionalShadowAtlas = default;
+            ctx.HdrpShadowMaskTarget = default;
+            ctx.HdrpLightmapMaskTarget = default;
+            ctx.LightingProvenance = sceneLighting?.Provenance ?? sceneLighting?.Environment?.LightingProvenance;
             ctx.ReflectionAtlas = null;
 
             // Main directional light resolution (RH -> Unity LH -X)
@@ -313,18 +353,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (mainInfo.IsRealtimeContributor)
                 {
                     float intensity = float.IsFinite(mainInfo.Intensity) ? MathF.Max(0f, mainInfo.Intensity) : 1f;
-                    var srgbRgb = mainInfo.EffectiveColorRgb;
-                    var linRgb = sceneLighting.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition
-                        ? mainInfo.EffectiveColorLinear
-                        : SrgbVectorToLinear(srgbRgb);
+                    var linRgb = mainInfo.EffectiveColorLinear;
+                    var srgbRgb = ToSrgbVector(linRgb);
                     ctx.MainLightColorLinear = SanitizeColor(linRgb * intensity);
                     ctx.MainLightColorGamma = SanitizeColor(srgbRgb * intensity);
                     ctx.MainLightShadowStrength = mainInfo.ShadowType != 0
-                        ? Math.Clamp(float.IsFinite(mainInfo.ShadowStrength) ? mainInfo.ShadowStrength : 1f, 0f, 1f)
+                        ? (float.IsFinite(mainInfo.ShadowStrength) ? Math.Clamp(mainInfo.ShadowStrength, 0f, 1f) : 1f)
                         : 0f;
                     ctx.MainLightSoftShadows = mainInfo.ShadowType >= 2;
-                    ctx.MainLightShadowBias = float.IsFinite(mainInfo.ShadowBias) ? mainInfo.ShadowBias : 0.05f;
-                    ctx.MainLightShadowNormalBias = float.IsFinite(mainInfo.ShadowNormalBias) ? mainInfo.ShadowNormalBias : 0.4f;
+                    ctx.MainLightShadowBias = float.IsFinite(mainInfo.ShadowBias) ? MathF.Max(0f, mainInfo.ShadowBias) : 0f;
+                    ctx.MainLightShadowNormalBias = float.IsFinite(mainInfo.ShadowNormalBias) ? MathF.Max(0f, mainInfo.ShadowNormalBias) : 0f;
                 }
                 else
                 {
@@ -333,8 +371,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ctx.MainLightColorGamma = NumericsVector3.Zero;
                     ctx.MainLightShadowStrength = 0f;
                     ctx.MainLightSoftShadows = false;
-                    ctx.MainLightShadowBias = 0.05f;
-                    ctx.MainLightShadowNormalBias = 0.4f;
+                    ctx.MainLightShadowBias = 0f;
+                    ctx.MainLightShadowNormalBias = 0f;
                 }
             }
             else if (sceneLighting != null)
@@ -369,6 +407,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ?? urpSettings?.RendererFeatures;
             ctx.ResolvedHdrpFrameSettings = activeEnv?.ResolveHdrpFrameSettingsForCamera(activeCam);
             var additionalLights = sceneLighting?.AdditionalLights;
+            _activeAdditionalLightsScratch.Clear();
+            if (additionalLights is { Count: > 0 })
+            {
+                for (int i = 0; i < additionalLights.Count; i++)
+                {
+                    var l = additionalLights[i];
+                    if (l is { IsRealtimeContributor: true })
+                    {
+                        _activeAdditionalLightsScratch.Add(l);
+                    }
+                }
+            }
             bool isHdrpEnv = sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
             bool isLwrpEnv = urpSettings is { UrpGeneration: >= 4 and <= 6 };
             bool explicitNonClustered = urpSettings is { RenderingMode: 0 or 1 };
@@ -376,7 +426,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && (anyForwardPlusMaterial
                     || (!isLwrpEnv && urpSettings is { UsesClusteredLighting: true })
                     || (!isLwrpEnv && !explicitNonClustered
-                        && ((additionalLights?.Count ?? 0) > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights
+                        && (_activeAdditionalLightsScratch.Count > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights
                             || _reflectionProbes.Count > 2)));
             ctx.UrpForwardPlusActive = urpForwardPlusActive;
             ctx.UrpDeferredPlusActive = !isHdrpEnv && !isLwrpEnv && urpSettings is { IsDeferredPlus: true };
@@ -386,10 +436,38 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ctx.ReflectionAtlas = GetProbeAtlas(token);
             }
 
-            // Pack additional lights (URP Forward + Forward+ with aspect-aware Z-bin/tile clustering and probe bounds), cached across unchanged frames
+            // Pack enabled realtime additional lights (frustum-culled when exceeding the per-object limit).
+            ctx.ActiveAdditionalLights = _activeAdditionalLightsScratch;
+            if (!isHdrpEnv && _activeAdditionalLightsScratch.Count > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights)
+            {
+                Span<NumericsVector4> camPlanes = stackalloc NumericsVector4[6];
+                SceneVisibility.ExtractFrustumPlanes6(in ctx.ViewProj, IsReversedZProjection(in renderProjection), camPlanes);
+                _frustumCulledAdditionalLightsScratch.Clear();
+                for (int i = 0; i < _activeAdditionalLightsScratch.Count; i++)
+                {
+                    var l = _activeAdditionalLightsScratch[i];
+                    if (l.Kind == LightType.Directional)
+                    {
+                        _frustumCulledAdditionalLightsScratch.Add(l);
+                    }
+                    else if (l.Kind is LightType.Point or LightType.Spot)
+                    {
+                        var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(l.DirectionOrPositionRH);
+                        float range = float.IsFinite(l.Range) && l.Range > 1e-3f ? l.Range : 10f;
+                        var rangeExt = new NumericsVector3(range);
+                        if (SceneVisibility.AabbIntersectsFrustum(posLH - rangeExt, posLH + rangeExt, camPlanes))
+                        {
+                            _frustumCulledAdditionalLightsScratch.Add(l);
+                        }
+                    }
+                }
+                // Shadow indices and light buffers must use the same sequence after camera culling.
+                ctx.ActiveAdditionalLights = _frustumCulledAdditionalLightsScratch;
+            }
+
             int probeCount = ctx.ReflectionAtlas?.Position.Length ?? 0;
             ForwardPlusClusterCamera? clusterCam = null;
-            if (urpForwardPlusActive && ((additionalLights?.Count ?? 0) + probeCount) > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights)
+            if (urpForwardPlusActive && (ctx.ActiveAdditionalLights.Count + probeCount) > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights)
             {
                 var (_, _, vpW, vpH, _) = ResolveCameraViewport(sceneLighting, width, height);
                 int clusterTilesX = 16;
@@ -420,7 +498,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             ctx.PackedAdditionalLinear = isHdrpEnv
                 ? SceneFrameContext.EmptyUrpLights
-                : GetOrPackAdditionalLights(additionalLights, probeCount, clusterCam, ctx.ReflectionAtlas);
+                : GetOrPackAdditionalLights(ctx.ActiveAdditionalLights, probeCount, clusterCam, ctx.ReflectionAtlas);
             ctx.HasDynamicAdditionalLights = ctx.PackedAdditionalLinear.Count > 0;
 
             if ((anyForwardPlusMaterial || urpForwardPlusActive) && (options.UnifiedMode || ctx.HasDynamicAdditionalLights))

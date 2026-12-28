@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Lighting;
 using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -88,6 +89,55 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public float FallbackHdrScale { get; } = fallbackHdrScale;
         }
 
+        private readonly record struct LppvGameObjectKey(string? SourceFileName, long PathId)
+        {
+            public bool Equals(LppvGameObjectKey other) =>
+                PathId == other.PathId && string.Equals(SourceFileName, other.SourceFileName, StringComparison.OrdinalIgnoreCase);
+
+            public override int GetHashCode() =>
+                HashCode.Combine(PathId, SourceFileName?.GetHashCode(StringComparison.OrdinalIgnoreCase) ?? 0);
+        }
+
+        private sealed class CompiledLppvVolume(
+            long gameObjectPathId,
+            NumericsVector3 minBoundsUnity,
+            NumericsVector3 maxBoundsUnity,
+            NumericsMatrix4x4 worldToObject,
+            bool transformToLocal,
+            NumericsVector4 probeVolumeParams,
+            NumericsVector4 probeVolumeMin,
+            NumericsVector4 probeVolumeSizeInv,
+            GpuTextureHandle textureHandle,
+            ShaderPreviewRenderer.GpuTexture gpuTexture,
+            int resolutionX,
+            int resolutionY,
+            int resolutionZ,
+            bool hasOcclusion)
+        {
+            public long GameObjectPathId { get; } = gameObjectPathId;
+            public NumericsVector3 MinBoundsUnity { get; } = minBoundsUnity;
+            public NumericsVector3 MaxBoundsUnity { get; } = maxBoundsUnity;
+            public NumericsMatrix4x4 WorldToObject { get; } = worldToObject;
+            public bool TransformToLocal { get; } = transformToLocal;
+            public NumericsVector4 ProbeVolumeParams { get; } = probeVolumeParams;
+            public NumericsVector4 ProbeVolumeMin { get; } = probeVolumeMin;
+            public NumericsVector4 ProbeVolumeSizeInv { get; } = probeVolumeSizeInv;
+            public GpuTextureHandle TextureHandle { get; } = textureHandle;
+            public ShaderPreviewRenderer.GpuTexture GpuTexture { get; } = gpuTexture;
+            public int ResolutionX { get; } = resolutionX;
+            public int ResolutionY { get; } = resolutionY;
+            public int ResolutionZ { get; } = resolutionZ;
+            public bool HasOcclusion { get; } = hasOcclusion;
+        }
+
+        private readonly record struct CachedLightProbeEval(
+            long FieldGeneration,
+            NumericsVector3 AnchorPos,
+            UnityShaderShVectors Sh,
+            NumericsVector4 Occlusion,
+            int TetraHint,
+            bool Valid);
+
         private readonly record struct CustomEnvReflectionEntry(
             ShaderPreviewRenderer.GpuTexture Cubemap,
             TextureFormat Format,
@@ -126,14 +176,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private long _adaptiveProbeVolumeGeneration;
         private Scene3DReflectionProbeInfo[] _hdrpProbeInfos = [];
         private readonly Dictionary<int, CompiledLightmap> _lightmaps = new();
+        private bool _hasSceneShadowmask;
+        private readonly Dictionary<int, CompiledLightmap> _dynamicLightmaps = new();
+        private LightProbeField? _lightProbeField;
+        private long _lightProbeFieldGeneration;
+        private readonly Dictionary<int, CachedLightProbeEval> _lightProbeEvalCache = new();
+        private readonly List<Scene3DLightProbeProxyVolumeInfo> _lppvInfos = new();
+        private readonly Dictionary<LppvGameObjectKey, CompiledLppvVolume?> _lppvVolumesByGameObject = new();
+        private readonly List<CompiledLppvVolume> _lppvVolumesList = new();
+        private long _lppvVolumesGeneration;
+        private long _lppvBuiltFieldGeneration = -1;
+        private long _lppvBuiltVolumesGeneration = -1;
         private ShaderPreviewRenderer.GpuTexture _defaultEnvSpecCube;
 
         public bool HasSkyboxMaterial => _skyboxMaterial != null;
         public bool HasEnvironmentReflection => _customEnvReflection.HasValue || _skyboxCubemapBaked;
         public int LightmapCount => _lightmaps.Count;
+        internal int DynamicLightmapCount => _dynamicLightmaps.Count;
         public int ReflectionProbeCount => _reflectionProbes.Count;
         internal int PlanarReflectionProbeCount => _planarReflectionProbes.Count + _autoPlanarReflectionProbes.Count;
         internal bool HasAdaptiveProbeVolume => _adaptiveProbeVolume is { IsValid: true };
+        internal bool HasLightProbeField => _lightProbeField is { ProbeCount: > 0 };
+        internal int LightProbeProxyVolumeCount => _lppvInfos.Count;
 
         internal void SetPlanarReflectionProbes(IReadOnlyList<Scene3DPlanarReflectionProbe>? probes)
         {
@@ -155,9 +219,363 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         internal void SetAdaptiveProbeVolume(AdaptiveProbeVolumeData? apv)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            _adaptiveProbeVolume = apv is { IsValid: true } ? apv : null;
+            var normalized = apv is { IsValid: true } ? apv : null;
+            _adaptiveProbeVolume = normalized;
             _adaptiveProbeVolumeGeneration++;
+            if (normalized == null && (_apvResL0L1RxTex.IsValid || _apvResL1GL1RyTex.IsValid || _apvResL1BL1RzTex.IsValid
+                || _apvValidityTex.IsValid || _apvSkyOcclusionTex.IsValid
+                || _apvFallbackIndex3DTex.IsValid || _apvFallbackCellIndices2DTex.IsValid
+                || _apvFallbackColor3DTex.IsValid || _apvFallbackValidity3DTex.IsValid))
+            {
+                using (_device.EnterContextScope())
+                {
+                    ReleaseAdaptiveProbeVolumeExtraTextures();
+                }
+            }
         }
+
+        internal void SetLightProbeField(LightProbeField? field)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _lightProbeField = field is { ProbeCount: > 0 } ? field : null;
+            _lightProbeFieldGeneration++;
+            _lightProbeEvalCache.Clear();
+        }
+
+        internal void SetLightProbeProxyVolumes(IReadOnlyList<Scene3DLightProbeProxyVolumeInfo>? volumes)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _lppvInfos.Clear();
+            if (volumes is { Count: > 0 })
+            {
+                for (int i = 0; i < volumes.Count; i++)
+                {
+                    if (volumes[i] is { } vol)
+                    {
+                        _lppvInfos.Add(vol);
+                    }
+                }
+            }
+            _lppvVolumesGeneration++;
+            if (_lppvInfos.Count == 0 && (_lppvVolumesList.Count > 0 || _lppvVolumesByGameObject.Count > 0))
+            {
+                using (_device.EnterContextScope())
+                {
+                    ReleaseLppvGpuTextures();
+                }
+            }
+        }
+
+        internal void AddDynamicLightmap(Scene3DLightmapGpuEntry entry)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (entry == null || entry.Index < 0 || entry.ColorLightmap == null) return;
+            using (_device.EnterContextScope())
+            {
+                var colorGpu = GetOrUploadSharedTexture(entry.ColorLightmap, $"unity_DynamicLightmap_{entry.Index}");
+                var dirGpu = entry.DirLightmap != null
+                    ? GetOrUploadSharedTexture(entry.DirLightmap, $"unity_DynamicDirectionality_{entry.Index}") : default;
+                var maskGpu = entry.ShadowMask != null
+                    ? GetOrUploadSharedTexture(entry.ShadowMask, $"unity_DynamicShadowMask_{entry.Index}") : default;
+
+                var hdrLinear = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, entry.LightmapFormat, linearColorSpace: true);
+                var hdrGamma = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, entry.LightmapFormat, linearColorSpace: false);
+                _dynamicLightmaps[entry.Index] = new CompiledLightmap(entry.Index, colorGpu, dirGpu, maskGpu, hdrLinear, hdrGamma, hdrLinear.X);
+            }
+        }
+
+        internal void ClearDynamicLightmaps()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _dynamicLightmaps.Clear();
+        }
+
+        private void ReleaseLppvGpuTextures()
+        {
+            for (int i = 0; i < _lppvVolumesList.Count; i++)
+            {
+                ReleaseTexture(_lppvVolumesList[i].TextureHandle);
+            }
+            _lppvVolumesList.Clear();
+            _lppvVolumesByGameObject.Clear();
+            _lppvBuiltFieldGeneration = -1;
+            _lppvBuiltVolumesGeneration = -1;
+        }
+
+        private void ResetEnvironmentGiState()
+        {
+            ReleaseLppvGpuTextures();
+            ReleaseAdaptiveProbeVolumeExtraTextures();
+            _lppvInfos.Clear();
+            _lppvVolumesGeneration++;
+            _lightProbeField = null;
+            _lightProbeFieldGeneration++;
+            _lightProbeEvalCache.Clear();
+            _dynamicLightmaps.Clear();
+        }
+
+        private void EnsureLppvGpuVolumesBuilt()
+        {
+            if (_lppvInfos.Count == 0)
+            {
+                return;
+            }
+            if (_lppvBuiltFieldGeneration == _lightProbeFieldGeneration
+                && _lppvBuiltVolumesGeneration == _lppvVolumesGeneration)
+            {
+                return;
+            }
+
+            ReleaseLppvGpuTextures();
+            if (_lightProbeField == null)
+            {
+                _lppvBuiltFieldGeneration = _lightProbeFieldGeneration;
+                _lppvBuiltVolumesGeneration = _lppvVolumesGeneration;
+                Logger.Warning("Light probe proxy volumes cannot be built without source probes.");
+                return;
+            }
+            var sampler = EnsureLinearClampSampler();
+            for (int i = 0; i < _lppvInfos.Count; i++)
+            {
+                var info = _lppvInfos[i];
+                var size = info.Size;
+                var w2l = info.WorldToLocal;
+                bool transformToLocal = info.BoundingBoxMode != 1 && w2l != NumericsMatrix4x4.Identity;
+                var desc = new LppvVolumeDescriptor(
+                    Origin: info.Origin,
+                    Size: size,
+                    WorldToLocal: transformToLocal ? info.WorldToLocal : NumericsMatrix4x4.Identity,
+                    ResolutionX: info.ResolutionX,
+                    ResolutionY: info.ResolutionY,
+                    ResolutionZ: info.ResolutionZ,
+                    TransformToLocal: transformToLocal,
+                    HighPrecisionFloat: info.DataFormat == 1);
+
+                CompiledLppvVolume? compiled = null;
+                GpuTextureHandle handle = default;
+                try
+                {
+                    if (transformToLocal && !HasFiniteMatrix(in w2l))
+                        throw new InvalidDataException("Non-finite world-to-local matrix.");
+                    var data = LightProbeField.BuildLppvVolumeTexture(in desc, _lightProbeField);
+                    var texFormat = data.HighPrecisionFloat ? PreviewTextureFormat.Rgba32Float : PreviewTextureFormat.Rgba16Float;
+                    int bytesPerTexel = data.HighPrecisionFloat ? 16 : 8;
+                    int rowPitch = checked(data.TextureWidth * bytesPerTexel);
+                    int slicePitch = checked(rowPitch * data.TextureHeight);
+                    var sub = new PreviewTextureSubresource(Offset: 0, Length: data.Pixels.Length, RowPitch: rowPitch, SlicePitch: slicePitch);
+                    handle = _device.CreateTexture(
+                        new PreviewTextureDesc(
+                            Width: data.TextureWidth,
+                            Height: data.TextureHeight,
+                            Format: texFormat,
+                            Usage: PreviewTextureUsage.ShaderResource,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Dimension: ShaderPreviewTextureDimension.Texture3D,
+                            Depth: data.TextureDepth),
+                        data.Pixels,
+                        [sub]);
+                    if (!handle.IsValid)
+                        throw new InvalidOperationException("The graphics device returned an invalid 3D texture.");
+
+                    var minBounds = new NumericsVector3(data.ProbeVolumeMin.X, data.ProbeVolumeMin.Y, data.ProbeVolumeMin.Z);
+                    var volume = new CompiledLppvVolume(
+                        info.GameObjectPathId,
+                        minBounds,
+                        minBounds + size,
+                        data.WorldToObject,
+                        transformToLocal,
+                        data.ProbeVolumeParams,
+                        data.ProbeVolumeMin,
+                        data.ProbeVolumeSizeInv,
+                        handle,
+                        new ShaderPreviewRenderer.GpuTexture(handle, sampler),
+                        data.CellResolutionX,
+                        data.CellResolutionY,
+                        data.CellResolutionZ,
+                        data.HasOcclusion);
+                    _lppvVolumesList.Add(volume);
+                    compiled = volume;
+                    handle = default;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not ObjectDisposedException)
+                {
+                    Logger.Warning($"Light probe proxy volume '{info.SourceFileName}#{info.GameObjectPathId}' rejected: {ex.Message}");
+                }
+                finally
+                {
+                    ReleaseTexture(handle);
+                }
+
+                if (info.GameObjectPathId != 0)
+                {
+                    // Keep failed volumes in the identity index so a broken upload cannot
+                    // make an ambiguous PathID point to an unrelated GameObject.
+                    RegisterLppvVolume(new(null, info.GameObjectPathId), compiled);
+                    if (!string.IsNullOrWhiteSpace(info.SourceFileName))
+                        RegisterLppvVolume(new(info.SourceFileName, info.GameObjectPathId), compiled);
+                }
+            }
+
+            _lppvBuiltFieldGeneration = _lightProbeFieldGeneration;
+            _lppvBuiltVolumesGeneration = _lppvVolumesGeneration;
+        }
+
+        private void RegisterLppvVolume(LppvGameObjectKey key, CompiledLppvVolume? volume)
+        {
+            if (!_lppvVolumesByGameObject.TryAdd(key, volume))
+                _lppvVolumesByGameObject[key] = null;
+        }
+
+        private CompiledLppvVolume? ResolveLppvVolumeForDraw(
+            in Scene3DShaderDraw draw,
+            NumericsVector3 anchorUnity)
+        {
+            if (draw.LightProbeUsage != 2 || _lppvInfos.Count == 0)
+            {
+                return null;
+            }
+
+            if (_lppvVolumesList.Count == 0)
+            {
+                return null;
+            }
+
+            if (draw.LightProbeVolumeOverridePathId != 0)
+            {
+                var source = draw.LightProbeVolumeOverrideSourceFileName;
+                var key = new LppvGameObjectKey(string.IsNullOrWhiteSpace(source) ? null : source, draw.LightProbeVolumeOverridePathId);
+                _lppvVolumesByGameObject.TryGetValue(key, out var overrideVol);
+                return overrideVol;
+            }
+
+            CompiledLppvVolume? best = null;
+            float bestVolume = float.PositiveInfinity;
+            for (int i = 0; i < _lppvVolumesList.Count; i++)
+            {
+                var vol = _lppvVolumesList[i];
+                var testPos = vol.TransformToLocal
+                    ? NumericsVector3.Transform(anchorUnity, vol.WorldToObject)
+                    : anchorUnity;
+                if (testPos.X < vol.MinBoundsUnity.X || testPos.X > vol.MaxBoundsUnity.X
+                    || testPos.Y < vol.MinBoundsUnity.Y || testPos.Y > vol.MaxBoundsUnity.Y
+                    || testPos.Z < vol.MinBoundsUnity.Z || testPos.Z > vol.MaxBoundsUnity.Z)
+                {
+                    continue;
+                }
+
+                var ext = vol.MaxBoundsUnity - vol.MinBoundsUnity;
+                float volSize = MathF.Abs(ext.X * ext.Y * ext.Z);
+                if (volSize < bestVolume)
+                {
+                    bestVolume = volSize;
+                    best = vol;
+                }
+            }
+
+            return best;
+        }
+
+        private bool TryEvaluateLightProbeForDraw(
+            in Scene3DShaderDraw draw,
+            NumericsVector3 anchorUnity,
+            out UnityShaderShVectors sh,
+            out NumericsVector4 occlusion)
+        {
+            var field = _lightProbeField;
+            if (field == null || field.ProbeCount <= 0)
+            {
+                sh = default;
+                occlusion = NumericsVector4.One;
+                return false;
+            }
+
+            int tetraHint = -1;
+            if (_lightProbeEvalCache.TryGetValue(draw.ItemIndex, out var cached)
+                && cached.FieldGeneration == _lightProbeFieldGeneration)
+            {
+                if (cached.AnchorPos == anchorUnity)
+                {
+                    sh = cached.Sh;
+                    occlusion = cached.Occlusion;
+                    return cached.Valid;
+                }
+                tetraHint = cached.TetraHint;
+            }
+
+            bool valid;
+            try
+            {
+                var eval = field.Evaluate(anchorUnity, ref tetraHint);
+                sh = eval.Sh;
+                occlusion = eval.ProbesOcclusion;
+                valid = true;
+            }
+            catch (InvalidDataException ex)
+            {
+                if (cached.FieldGeneration != _lightProbeFieldGeneration || cached.Valid)
+                    Logger.Warning($"Light probe interpolation failed for scene item {draw.ItemIndex}: {ex.Message}");
+                sh = default;
+                occlusion = NumericsVector4.One;
+                valid = false;
+            }
+            _lightProbeEvalCache[draw.ItemIndex] = new CachedLightProbeEval(
+                _lightProbeFieldGeneration,
+                anchorUnity,
+                sh,
+                occlusion,
+                tetraHint,
+                valid);
+            return valid;
+        }
+
+        private bool TryGetCachedLightProbeForDraw(
+            in Scene3DShaderDraw draw,
+            NumericsVector3 anchorUnity,
+            out UnityShaderShVectors sh,
+            out NumericsVector4 occlusion)
+        {
+            if (_lightProbeEvalCache.TryGetValue(draw.ItemIndex, out var cached)
+                && cached.FieldGeneration == _lightProbeFieldGeneration
+                && cached.AnchorPos == anchorUnity && cached.Valid)
+            {
+                sh = cached.Sh;
+                occlusion = cached.Occlusion;
+                return true;
+            }
+            sh = default;
+            occlusion = NumericsVector4.One;
+            return false;
+        }
+
+        private static NumericsVector4 ResolveOcclusionMaskSelector(Scene3DLightInfo? mainInfo)
+        {
+            if (mainInfo == null)
+            {
+                return NumericsVector4.Zero;
+            }
+
+            return mainInfo.OcclusionMaskChannel switch
+            {
+                0 => NumericsVector4.UnitX,
+                1 => NumericsVector4.UnitY,
+                2 => NumericsVector4.UnitZ,
+                3 => NumericsVector4.UnitW,
+                _ => mainInfo.OcclusionProbeChannels.X >= 0f
+                    && mainInfo.OcclusionProbeChannels.Y >= 0f
+                    && mainInfo.OcclusionProbeChannels.Z >= 0f
+                    && mainInfo.OcclusionProbeChannels.W >= 0f
+                    && mainInfo.OcclusionProbeChannels.LengthSquared() > 1e-6f
+                    ? mainInfo.OcclusionProbeChannels
+                    : NumericsVector4.Zero
+            };
+        }
+
+        private static bool HasFiniteMatrix(in NumericsMatrix4x4 m) =>
+            float.IsFinite(m.M11) && float.IsFinite(m.M12) && float.IsFinite(m.M13) && float.IsFinite(m.M14)
+            && float.IsFinite(m.M21) && float.IsFinite(m.M22) && float.IsFinite(m.M23) && float.IsFinite(m.M24)
+            && float.IsFinite(m.M31) && float.IsFinite(m.M32) && float.IsFinite(m.M33) && float.IsFinite(m.M34)
+            && float.IsFinite(m.M41) && float.IsFinite(m.M42) && float.IsFinite(m.M43) && float.IsFinite(m.M44);
 
         private bool HasAnyPlanarReflectionProbe() =>
             _planarReflectionProbes.Count > 0 || _autoPlanarReflectionProbes.Count > 0;
@@ -187,6 +605,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
+            EnsureAdaptiveProbeVolumeResources(apv);
             frameCtx.ApvActive = true;
             frameCtx.ApvBaseSh = apv.AverageShUnscaled;
             frameCtx.AmbientSh = apv.AverageSh;
@@ -456,6 +875,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _lightmaps.Clear();
+            _hasSceneShadowmask = false;
             if (lightmaps == null) return;
             foreach (var entry in lightmaps) AddLightmap(entry);
         }
@@ -470,6 +890,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ? GetOrUploadSharedTexture(entry.DirLightmap, $"unity_LightmapInd_{entry.Index}") : default;
                 var maskGpu = entry.ShadowMask != null
                     ? GetOrUploadSharedTexture(entry.ShadowMask, $"unity_ShadowMask_{entry.Index}") : default;
+                if (maskGpu.Image.IsValid)
+                {
+                    _hasSceneShadowmask = true;
+                }
 
                 var hdrLinear = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, entry.LightmapFormat, linearColorSpace: true);
                 var hdrGamma = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, entry.LightmapFormat, linearColorSpace: false);
@@ -795,6 +1219,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             ApplyAdaptiveProbeVolumeToFrame(frameCtx);
+            EnsureLppvGpuVolumesBuilt();
             UpdateTemporalAndEffectsFrameState(frameCtx);
 
             // Environment Reflection Priority:
@@ -1191,6 +1616,55 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 drawCtx.LightmapST = new NumericsVector4(1f, 1f, 0f, 0f);
             }
 
+            // Dynamic / realtime lightmap resolution
+            if (draw.DynamicLightmapIndex >= 0 && _dynamicLightmaps.TryGetValue(draw.DynamicLightmapIndex, out var dynLightmap))
+            {
+                drawCtx.DynamicLightmap = dynLightmap;
+                var dynSt = draw.DynamicLightmapScaleOffset;
+                drawCtx.DynamicLightmapST = (dynSt.X == 0f && dynSt.Y == 0f)
+                    ? new NumericsVector4(1f, 1f, 0f, 0f)
+                    : dynSt;
+            }
+            else
+            {
+                drawCtx.DynamicLightmap = null;
+                drawCtx.DynamicLightmapST = new NumericsVector4(1f, 1f, 0f, 0f);
+            }
+
+            // Shadowmask channel selector applies only when the scene has baked shadowmasks or the main light carries a valid occlusion channel.
+            var mainInfo = frameCtx.SceneLighting?.MainLightInfo;
+            bool hasShadowmaskOrMainOcc = _hasSceneShadowmask
+                || (mainInfo?.OcclusionMaskChannel is >= 0 and <= 3);
+            drawCtx.OcclusionMaskSelector = hasShadowmaskOrMainOcc
+                ? ResolveOcclusionMaskSelector(mainInfo)
+                : NumericsVector4.Zero;
+
+            // Per-draw Light Probe / LPPV evaluation for non-lightmapped dynamic objects
+            var probeAnchorUnity = draw.HasProbeAnchor ? draw.ProbeAnchorWorldUnity : drawCtx.WorldCenterLH;
+            if (draw.LightmapIndex < 0 && draw.LightProbeUsage == 2)
+            {
+                drawCtx.Lppv = ResolveLppvVolumeForDraw(in draw, probeAnchorUnity);
+                drawCtx.HasProbeSh = false;
+                drawCtx.ProbeSh = default;
+                drawCtx.ProbesOcclusion = NumericsVector4.One;
+            }
+            else if (draw.LightmapIndex < 0 && draw.LightProbeUsage == 1 && _lightProbeField != null)
+            {
+                drawCtx.Lppv = null;
+                drawCtx.HasProbeSh = TryEvaluateLightProbeForDraw(in draw, probeAnchorUnity, out drawCtx.ProbeSh, out drawCtx.ProbesOcclusion);
+                if (!hasShadowmaskOrMainOcc)
+                {
+                    drawCtx.ProbesOcclusion = NumericsVector4.One;
+                }
+            }
+            else
+            {
+                drawCtx.Lppv = null;
+                drawCtx.HasProbeSh = false;
+                drawCtx.ProbeSh = default;
+                drawCtx.ProbesOcclusion = NumericsVector4.One;
+            }
+
             bool hdrpLit = frameCtx.HasHdrpLitDraws && draw.IsFallbackPbr && GetFallbackMaterialByKey(draw.MaterialKey).IsLit;
             bool filterHdrpLayers = frameCtx.IsHdrpScene && (frameCtx.ResolvedHdrpFrameSettings ?? frameCtx.SceneLighting?.Environment?.HdrpSettings) is { LightLayers: true };
             uint drawLayerMask = filterHdrpLayers ? draw.RenderingLayerMask : uint.MaxValue;
@@ -1536,6 +2010,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _adaptiveProbeVolumeGeneration++;
             _hdrpProbeInfos = [];
             _lightmaps.Clear();
+            _hasSceneShadowmask = false;
+            ResetEnvironmentGiState();
+            DisposeApvStencilResources();
         }
     }
 }

@@ -54,11 +54,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     case FramePatchKind.MainLightWorldToShadow:
                     case FramePatchKind.BuiltInWorldToShadow:
                     {
+                        bool hasCascades = frameCtx.HasMainShadowCascades && frameCtx.ShadowActive;
                         var m0 = frameCtx.ShadowActive ? frameCtx.WorldToShadow0 : default;
                         int stride = p.Rows * 16;
                         for (int elem = 0; elem < p.ArraySize; elem++)
                         {
-                            var mat = elem == 0 ? m0 : default;
+                            NumericsMatrix4x4 mat = elem switch
+                            {
+                                0 => hasCascades ? frameCtx.MainShadowCascades.WorldToShadow0 : m0,
+                                1 => hasCascades ? frameCtx.MainShadowCascades.WorldToShadow1 : default,
+                                2 => hasCascades ? frameCtx.MainShadowCascades.WorldToShadow2 : default,
+                                3 => hasCascades ? frameCtx.MainShadowCascades.WorldToShadow3 : default,
+                                _ => default
+                            };
                             WriteMatrixInto(dest, p.Offset + elem * stride, p.Rows, p.Columns, in mat);
                         }
                         break;

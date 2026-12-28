@@ -260,12 +260,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return _defaultPointLightLutTex;
         }
 
-        private static bool IsEligibleBuiltInForwardAddLight(Scene3DLightInfo? light) =>
+        private static bool IsEligibleBuiltInForwardAddLight(
+            Scene3DLightInfo? light,
+            int drawLayer = 0,
+            uint drawRenderingLayerMask = uint.MaxValue,
+            int drawLightmapIndex = -1) =>
             light != null
             && light.IsRealtimeContributor
             && light.Kind is LightType.Point or LightType.Spot or LightType.Directional
-            && float.IsFinite(light.Intensity)
-            && light.Intensity > 1e-5f;
+            && ((uint)drawLayer >= 32u || (light.CullingMask & (1u << drawLayer)) != 0u)
+            && !(light.IsSubtractive && drawLightmapIndex >= 0);
 
         private static readonly Comparison<(float Score, int OriginalIndex, Scene3DLightInfo Light)> ForwardAddLightComparison =
             static (a, b) =>
@@ -294,20 +298,43 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Scene3DLightInfo light,
             bool isLinear,
             bool useSpotProjection,
+            bool usePointCookie,
             ref DrawContext drawCtx)
         {
             float intensity = MathF.Max(0f, light.Intensity);
-            var lightColor = isLinear ? SrgbVectorToLinear(light.EffectiveColorRgb) : light.EffectiveColorRgb;
+            var lightColor = isLinear ? light.EffectiveColorLinear : light.EffectiveColorRgb;
             drawCtx.IsForwardAddPass = true;
             drawCtx.ForwardAddLightColor = new NumericsVector4(lightColor * intensity, 1f);
+
+            var cookieRef = light.CookieRef.IsValid ? light.CookieRef : (light.Hdrp?.CookieTextureRef ?? Scene3DAssetRef.Empty);
+            var requiredCookieDimension = light.Kind == LightType.Point
+                ? ShaderPreviewTextureDimension.Cube
+                : ShaderPreviewTextureDimension.Texture2D;
+            bool hasAuthoredCookie = TryGetLightCookieTexture(cookieRef, requiredCookieDimension, out var authoredCookie);
 
             if (light.Kind == LightType.Directional)
             {
                 var fwdLH = UrpRenderPipelineProvider.ConvertDirectionRhToLh(light.EffectiveDirectionRH, -NumericsVector3.UnitY);
                 drawCtx.ForwardAddLightPos = new NumericsVector4(-fwdLH, 0f);
-                drawCtx.ForwardAddWorldToLight = NumericsMatrix4x4.Identity;
+                if (hasAuthoredCookie && (light.CookieSize2D.X > 1e-4f || light.CookieSize2D.Y > 1e-4f))
+                {
+                    var refUp = MathF.Abs(fwdLH.Y) > 0.99f ? NumericsVector3.UnitZ : NumericsVector3.UnitY;
+                    var right = NumericsVector3.Normalize(NumericsVector3.Cross(refUp, fwdLH));
+                    var up = NumericsVector3.Cross(fwdLH, right);
+                    float sx = light.CookieSize2D.X > 1e-4f ? 1f / light.CookieSize2D.X : 1f;
+                    float sy = light.CookieSize2D.Y > 1e-4f ? 1f / light.CookieSize2D.Y : 1f;
+                    drawCtx.ForwardAddWorldToLight = new NumericsMatrix4x4(
+                        right.X * sx, up.X * sy, fwdLH.X, 0f,
+                        right.Y * sx, up.Y * sy, fwdLH.Y, 0f,
+                        right.Z * sx, up.Z * sy, fwdLH.Z, 0f,
+                        0.5f, 0.5f, 0f, 1f);
+                }
+                else
+                {
+                    drawCtx.ForwardAddWorldToLight = NumericsMatrix4x4.Identity;
+                }
                 drawCtx.ForwardAddSpotDirection = new NumericsVector4(0f, 0f, 1f, 0f);
-                drawCtx.ForwardAddSpotCookie = default;
+                drawCtx.ForwardAddSpotCookie = hasAuthoredCookie ? authoredCookie : default;
                 drawCtx.ForwardAddRadialLut = default;
                 return;
             }
@@ -329,13 +356,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     range,
                     spotAngle);
                 drawCtx.ForwardAddSpotDirection = new NumericsVector4(-fwdLH, 0f);
-                drawCtx.ForwardAddSpotCookie = EnsureDefaultSpotCookieTexture();
+                drawCtx.ForwardAddSpotCookie = hasAuthoredCookie ? authoredCookie : EnsureDefaultSpotCookieTexture();
             }
             else
             {
                 drawCtx.ForwardAddWorldToLight = BuiltInRenderPipelineProvider.BuildWorldToLightMatrix(light);
                 drawCtx.ForwardAddSpotDirection = new NumericsVector4(0f, 0f, 1f, 0f);
-                drawCtx.ForwardAddSpotCookie = default;
+                drawCtx.ForwardAddSpotCookie = usePointCookie && hasAuthoredCookie ? authoredCookie : default;
             }
         }
 
@@ -363,9 +390,29 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 for (int li = 0; li < additionalLights.Count; li++)
                 {
                     var light = additionalLights[li];
-                    if (!IsEligibleBuiltInForwardAddLight(light))
+                    if (light == null
+                        || !light.IsRealtimeContributor
+                        || light.Kind is not (LightType.Point or LightType.Spot or LightType.Directional))
                     {
                         continue;
+                    }
+                    int eligibleCount = 0;
+                    for (int b = 0; b < batchCount; b++)
+                    {
+                        ref readonly var bi = ref items[startIndex + b];
+                        if (IsEligibleBuiltInForwardAddLight(light, bi.Layer, bi.RenderingLayerMask, bi.LightmapIndex))
+                        {
+                            eligibleCount++;
+                        }
+                    }
+                    if (eligibleCount == 0)
+                    {
+                        continue;
+                    }
+                    if (eligibleCount != batchCount)
+                    {
+                        canBatchAllLights = false;
+                        break;
                     }
                     if (light.Kind != LightType.Point)
                     {
@@ -442,19 +489,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     for (int li = 0; li < additionalLights.Count; li++)
                     {
                         var light = additionalLights[li];
-                        if (!IsEligibleBuiltInForwardAddLight(light) || light.Kind != LightType.Point)
+                        ref readonly var firstItem = ref items[startIndex];
+                        if (!IsEligibleBuiltInForwardAddLight(light, firstItem.Layer, firstItem.RenderingLayerMask, firstItem.LightmapIndex) || light.Kind != LightType.Point)
                         {
                             continue;
                         }
                         var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
                         float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
-                        ComputeDrawWorldAabb(in items[startIndex], out var minW0, out var maxW0);
+                        ComputeDrawWorldAabb(in firstItem, out var minW0, out var maxW0);
                         if (NumericsVector3.Distance(0.5f * (minW0 + maxW0), posLH) > range + 0.5f * NumericsVector3.Distance(minW0, maxW0))
                         {
                             continue;
                         }
 
-                        PopulateForwardAddLightContext(light, material.IsLinear, useSpotProjection: false, ref drawCtx);
+                        bool usePointCookie = instAddPass.Operation.Pass.Keywords.Contains("POINT_COOKIE", StringComparer.Ordinal);
+                        PopulateForwardAddLightContext(light, material.IsLinear, useSpotProjection: false, usePointCookie: usePointCookie, ref drawCtx);
                         long addSeq = ++_drawSeq;
 
                         if (instAddPass.Vertex.PerDrawBuffers.Length > 0)
@@ -518,7 +567,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 for (int i = 0; i < additionalLights.Count; i++)
                 {
                     var light = additionalLights[i];
-                    if (!IsEligibleBuiltInForwardAddLight(light))
+                    if (!IsEligibleBuiltInForwardAddLight(light, item.Layer, item.RenderingLayerMask, item.LightmapIndex))
                     {
                         continue;
                     }
@@ -563,7 +612,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         continue;
                     }
 
-                    PopulateForwardAddLightContext(light, material.IsLinear, useSpotProjection, ref drawCtx);
+                    bool usePointCookie = light.Kind == LightType.Point
+                        && selectedPass.Operation.Pass.Keywords.Contains("POINT_COOKIE", StringComparer.Ordinal);
+                    PopulateForwardAddLightContext(light, material.IsLinear, useSpotProjection, usePointCookie, ref drawCtx);
                     IssueSingleBuiltInForwardAddPass(
                         colorTarget,
                         material,

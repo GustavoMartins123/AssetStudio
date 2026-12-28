@@ -26,6 +26,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     {
         private readonly List<Scene3DShaderDraw> _builtinDeferredPartitionScratch = new();
         private readonly List<Scene3DShaderDraw> _hdrpDeferredPartitionScratch = new();
+        private readonly List<UrpDeferredPartitionKey> _urpDeferredSeenKeysScratch = new(4);
 
         private void DrawDeferredOpaques(
             SceneFrameContext frame,
@@ -262,7 +263,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             // Mixed URP deferred scenes partition by (UsesOctNormals, NeedsFallbackIbl, HasShadowmask, WritesRenderingLayers)
             // so every render pass matches its pipeline MRT attachments exactly on D3D11, Vulkan, and OpenGL.
-            var seenKeys = new List<UrpDeferredPartitionKey>(4);
+            var seenKeys = _urpDeferredSeenKeysScratch;
+            seenKeys.Clear();
             for (int i = 0; i < urpList.Count; i++)
             {
                 var key = ClassifyUrpDeferredMaterial(GetMaterialByKey(urpList[i].MaterialKey));
@@ -342,7 +344,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             if (urpRenderingLayers && _urpRenderingLayersTexture.IsValid && !frameCtx.UrpRenderingLayersReady)
             {
-                _device.ClearColor(_urpRenderingLayersTexture, NumericsVector4.Zero);
+                _device.ClearColor(_urpRenderingLayersTexture, new NumericsVector4(1f / 255f, 0f, 0f, 0f));
             }
             IReadOnlyList<GpuTextureHandle> extraTargets = layers
                 ? _hdrpGBufferExtra

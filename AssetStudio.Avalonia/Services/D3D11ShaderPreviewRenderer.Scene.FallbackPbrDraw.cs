@@ -352,6 +352,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuComputeBufferHandle visibleIndicesBuffer,
             GpuIndirectBufferHandle indirectArgs,
             int argByteOffset,
+            int instanceCount,
             ref bool indirectSrvsBound)
         {
             EnsureFallbackPbrResources();
@@ -400,6 +401,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.DrawIndexedInstancedIndirect(indirectArgs, argByteOffset);
             LastFrameDrawCallCount++;
             LastFrameInstancedDrawCallCount++;
+            LastFrameInstancedInstanceCount += instanceCount;
         }
 
         private void BindFallbackPbrCommonResources(

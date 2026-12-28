@@ -1,9 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
-using BitOperations = System.Numerics.BitOperations;
 using System.Runtime.InteropServices;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Lighting;
 using AssetStudio.Avalonia.Services.Pipelines;
 using Mat4 = System.Numerics.Matrix4x4;
 using Vec2 = System.Numerics.Vector2;
@@ -21,12 +20,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Vec3 lightForwardLH,
             in EvaluatedHdrpShadowSettings settings,
             int cascadeCount,
+            ReadOnlySpan<float> splits,
+            int atlasCols,
             int tileSize,
             int atlasW,
             int atlasH,
             float normalBias,
             float slopeBias,
+            float angularDiameterDeg,
+            uint dirCullingMask,
+            uint? dirRenderingLayers,
             int casterCount,
+            bool hasWalkCaster,
             CancellationToken token)
         {
             BuildHdrpLightBasis(lightForwardLH, out var xAxis, out var yAxis, out var zAxis);
@@ -36,38 +41,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 xAxis.Z, yAxis.Z, zAxis.Z, 0f,
                 0f, 0f, 0f, 1f);
 
-            float maxDist = MathF.Min(MathF.Max(settings.MaxShadowDistance, 1f), MathF.Max(frameCtx.Far, frameCtx.Near + 1f));
-            float nearDist = MathF.Min(MathF.Max(frameCtx.Near, 0.05f), maxDist * 0.5f);
-            Span<float> splits = stackalloc float[5];
-            splits[0] = nearDist;
-            if (cascadeCount == 1)
-            {
-                splits[1] = maxDist;
-            }
-            else if (cascadeCount == 2)
-            {
-                float s0 = Math.Clamp(settings.CascadeShadowSplit0, 0.01f, 0.98f);
-                splits[1] = MathF.Max(nearDist + 0.05f, s0 * maxDist);
-                splits[2] = MathF.Max(splits[1] + 0.05f, maxDist);
-            }
-            else if (cascadeCount == 3)
-            {
-                float s0 = Math.Clamp(settings.CascadeShadowSplit0, 0.01f, 0.96f);
-                float s1 = Math.Clamp(settings.CascadeShadowSplit1, s0 + 0.01f, 0.98f);
-                splits[1] = MathF.Max(nearDist + 0.05f, s0 * maxDist);
-                splits[2] = MathF.Max(splits[1] + 0.05f, s1 * maxDist);
-                splits[3] = MathF.Max(splits[2] + 0.05f, maxDist);
-            }
-            else
-            {
-                float s0 = Math.Clamp(settings.CascadeShadowSplit0, 0.01f, 0.94f);
-                float s1 = Math.Clamp(settings.CascadeShadowSplit1, s0 + 0.01f, 0.96f);
-                float s2 = Math.Clamp(settings.CascadeShadowSplit2, s1 + 0.01f, 0.98f);
-                splits[1] = MathF.Max(nearDist + 0.05f, s0 * maxDist);
-                splits[2] = MathF.Max(splits[1] + 0.05f, s1 * maxDist);
-                splits[3] = MathF.Max(splits[2] + 0.05f, s2 * maxDist);
-                splits[4] = MathF.Max(splits[3] + 0.05f, maxDist);
-            }
+            float maxDist = splits[cascadeCount];
 
             Span<Vec4> sphereCascades = stackalloc Vec4[4];
             sphereCascades.Clear();
@@ -77,8 +51,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var absZ = Vec3.Abs(zAxis);
             var dirToLight = zAxis;
             const float lightNear = 0.5f;
+            Vec3 walkMin = default, walkMax = default;
+            if (hasWalkCaster)
+            {
+                ComputeWalkAvatarShadowBounds(out walkMin, out walkMax);
+            }
 
-            // Determine per-cascade static cache hits and LBVH-cull dirty cascades on CPU.
             const ulong fnvPrime = 1099511628211UL;
             int staticDirtyCount = 0;
             bool anyDynamicOverlayNeeded = false;
@@ -87,14 +65,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 token.ThrowIfCancellationRequested();
                 ComputeHdrpCascadeSphere(frameCtx.View, frameCtx.RenderProjection, splits[c], splits[c + 1], out var centerRWS, out float radius);
-                radius = MathF.Max(radius, 0.5f);
                 sphereCascades[c] = new Vec4(centerRWS, radius * radius);
 
-                // Pad by 4 texels per side so 7x7 / 5x5 PCF never crosses cascade tile edges in the 2x2 atlas.
                 float halfExtent = radius * (tileSize / MathF.Max(1f, tileSize - 8f));
                 float worldTexelSize = (2f * halfExtent) / tileSize;
 
-                // Snap ortho XY center in absolute world light-basis space to prevent shadow edge swimming on camera motion.
                 var centerWS = centerRWS + frameCtx.Eye;
                 float cx = MathF.Round(Vec3.Dot(centerWS, xAxis) / worldTexelSize) * worldTexelSize;
                 float cy = MathF.Round(Vec3.Dot(centerWS, yAxis) / worldTexelSize) * worldTexelSize;
@@ -103,7 +78,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 float sphereMaxZ = sphereCenterZ + radius;
                 float sphereMinZ = sphereCenterZ - radius;
                 float zPad = MathF.Max(radius * 0.25f, 4f);
-                float maxNearPullback = sphereMaxZ + MathF.Max(radius * 4f, 150f);
 
                 _hdrpCascadeCxScratch[c] = cx;
                 _hdrpCascadeCyScratch[c] = cy;
@@ -114,12 +88,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var culledIndices = _hdrpCascadeCulledIndices[c];
                 culledIndices.Clear();
                 float casterMaxZ = sphereMaxZ;
-                float rawCasterMaxZ = float.NegativeInfinity;
 
-                if (!ForceBruteForceShadowCulling)
+                if (hasWalkCaster)
                 {
-                    // Use a conservative epsilon on the LBVH query so 1-ULP rounding can never drop a boundary caster,
-                    // then refine with the exact light-basis test so casterMaxZ and rendered casters match brute-force bit-for-bit.
+                    var walkCenter = 0.5f * (walkMin + walkMax);
+                    var walkExtent = 0.5f * (walkMax - walkMin);
+                    float wpx = Vec3.Dot(walkCenter, xAxis);
+                    float wex = Vec3.Dot(walkExtent, absX);
+                    float wpy = Vec3.Dot(walkCenter, yAxis);
+                    float wey = Vec3.Dot(walkExtent, absY);
+                    if (wpx + wex >= cx - halfExtent && wpx - wex <= cx + halfExtent
+                        && wpy + wey >= cy - halfExtent && wpy - wey <= cy + halfExtent)
+                    {
+                        float wpzMax = Vec3.Dot(walkCenter, zAxis) + Vec3.Dot(walkExtent, absZ);
+                        if (wpzMax > casterMaxZ) casterMaxZ = wpzMax;
+                    }
+                }
+
+                if (!ForceBruteForceShadowCulling && casterCount > 0)
+                {
                     const float lbvhEps = 1e-3f;
                     _hdrpShadowLbvh.QueryOrthoBox(
                         xAxis, yAxis, zAxis,
@@ -136,6 +123,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         int i = span[k];
                         ref readonly var b = ref _hdrpCasterBoundsScratch[i];
+                        if (!ShadowCasterMatchesLight(dirCullingMask, dirRenderingLayers, in _hdrpShadowCasterCache[i])) continue;
                         float px = Vec3.Dot(b.Center, xAxis);
                         float ex = Vec3.Dot(b.Extent, absX);
                         if (px + ex < cx - halfExtent || px - ex > cx + halfExtent) continue;
@@ -143,7 +131,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         float ey = Vec3.Dot(b.Extent, absY);
                         if (py + ey < cy - halfExtent || py - ey > cy + halfExtent) continue;
                         float pzMax = Vec3.Dot(b.Center, zAxis) + Vec3.Dot(b.Extent, absZ);
-                        if (pzMax > rawCasterMaxZ) rawCasterMaxZ = pzMax;
                         if (pzMax > casterMaxZ) casterMaxZ = pzMax;
                         if (pzMax >= farWorldZ)
                         {
@@ -164,6 +151,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     for (int i = 0; i < casterCount; i++)
                     {
                         ref readonly var b = ref _hdrpCasterBoundsScratch[i];
+                        if (!ShadowCasterMatchesLight(dirCullingMask, dirRenderingLayers, in _hdrpShadowCasterCache[i])) continue;
                         float px = Vec3.Dot(b.Center, xAxis);
                         float ex = Vec3.Dot(b.Extent, absX);
                         if (px + ex < cx - halfExtent || px - ex > cx + halfExtent) continue;
@@ -171,7 +159,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         float ey = Vec3.Dot(b.Extent, absY);
                         if (py + ey < cy - halfExtent || py - ey > cy + halfExtent) continue;
                         float pzMax = Vec3.Dot(b.Center, zAxis) + Vec3.Dot(b.Extent, absZ);
-                        if (pzMax > rawCasterMaxZ) rawCasterMaxZ = pzMax;
                         if (pzMax > casterMaxZ) casterMaxZ = pzMax;
                         if (pzMax >= farWorldZ)
                         {
@@ -203,10 +190,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 _hdrpCascadeStaticHashScratch[c] = staticHash;
                 _hdrpCascadeDynamicHashScratch[c] = dynamicHash;
-                if (dynamicIndices.Count > 0)
+                if (dynamicIndices.Count > 0 || hasWalkCaster)
                 {
                     anyCascadeHasDynamic = true;
                 }
+
+                // Derive near pullback from actual scene caster bounds without an arbitrary distance clamp.
+                float nearWorldZ = casterMaxZ + zPad;
+                float zSpan = MathF.Max(nearWorldZ - farWorldZ, 2f);
+                float lightFar = lightNear + zSpan;
+                var originWS = xAxis * cx + yAxis * cy + zAxis * (nearWorldZ + lightNear);
+                var orthoForward = Mat4.CreateOrthographic(2f * halfExtent, 2f * halfExtent, lightNear, lightFar);
+                var orthoRev = ConvertProjectionToReversedZ(orthoForward);
 
                 ref readonly var cached = ref _hdrpCascadeCache[c];
                 bool staticHit = !ForceDisableShadowCache
@@ -214,18 +209,30 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     && cached.LightForwardLH == lightForwardLH
                     && cached.TileSize == tileSize
                     && cached.SlopeBias == slopeBias
+                    && cached.CullingMask == dirCullingMask
                     && cached.HalfExtent == halfExtent
                     && cached.Cx == cx
                     && cached.Cy == cy
                     && cached.StaticCastersHash == staticHash
                     && cached.StaticCasterCount == staticIndices.Count
                     && sphereMinZ >= cached.FarWorldZ
-                    && MathF.Min(MathF.Max(sphereMaxZ, cached.RawCasterMaxZ), maxNearPullback) <= cached.NearWorldZ;
+                    && casterMaxZ <= cached.NearWorldZ;
 
-                if (staticHit && ((dynamicIndices.Count == 0 && cached.DynamicCasterCount == 0)
+                var evalOrigin = staticHit ? cached.OriginWS : originWS;
+                var evalOrtho = staticHit ? cached.OrthoRev : orthoRev;
+                var walkLvp = Mat4.CreateTranslation(-evalOrigin) * lightViewPureRot * evalOrtho;
+                ulong walkKey = hasWalkCaster ? ComputeWalkAvatarShadowKeyForMatrix(in walkLvp, Vec4.Zero) : 0UL;
+                _hdrpCascadeWalkKeyScratch[c] = walkKey;
+
+                bool walkUnchanged = hasWalkCaster
+                    ? (cached.ContainsWalkAvatar && cached.WalkAvatarKey == walkKey)
+                    : !cached.ContainsWalkAvatar;
+                bool dynUnchanged = (dynamicIndices.Count == 0 && cached.DynamicCasterCount == 0)
                     || (cached.DynamicCasterCount == dynamicIndices.Count
                         && cached.DynamicCastersHash == dynamicHash
-                        && cached.LastTime == frameCtx.Time)))
+                        && cached.LastTime == frameCtx.Time);
+
+                if (staticHit && dynUnchanged && walkUnchanged)
                 {
                     _hdrpCascadeCacheHitScratch[c] = true;
                     _hdrpCascadeDynamicOnlyScratch[c] = false;
@@ -249,14 +256,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpCascadeDynamicOnlyScratch[c] = false;
                 staticDirtyCount++;
 
-                float nearWorldZ = MathF.Min(casterMaxZ + zPad, maxNearPullback);
-                float zSpan = MathF.Max(nearWorldZ - farWorldZ, 2f);
-                float lightFar = lightNear + zSpan;
-                var originWS = xAxis * cx + yAxis * cy + zAxis * (nearWorldZ + lightNear);
-                var orthoForward = Mat4.CreateOrthographic(2f * halfExtent, 2f * halfExtent, lightNear, lightFar);
-                var orthoRev = ConvertProjectionToReversedZ(orthoForward);
-
-                _hdrpCascadeRawMaxZScratch[c] = rawCasterMaxZ;
                 _hdrpCascadeNearZScratch[c] = nearWorldZ;
                 _hdrpCascadeFarZScratch[c] = farWorldZ;
                 _hdrpCascadeLightFarScratch[c] = lightFar;
@@ -264,7 +263,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpCascadeOrthoRevScratch[c] = orthoRev;
             }
 
-            // Ensure every cascade is backed up in _hdrpStaticCascadeShadowAtlas before copying it over _hdrpCascadeShadowAtlas.
             bool needStaticBackup = anyCascadeHasDynamic || anyDynamicOverlayNeeded;
             bool missingStaticBackup = false;
             if (needStaticBackup && _hdrpStaticCascadeShadowAtlas.IsValid)
@@ -305,7 +303,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             }
                             else
                             {
-                                _hdrpCascadeRawMaxZScratch[c] = _hdrpCascadeCache[c].RawCasterMaxZ;
                                 _hdrpCascadeNearZScratch[c] = _hdrpCascadeCache[c].NearWorldZ;
                                 _hdrpCascadeFarZScratch[c] = _hdrpCascadeCache[c].FarWorldZ;
                                 _hdrpCascadeLightFarScratch[c] = lightNear + MathF.Max(_hdrpCascadeNearZScratch[c] - _hdrpCascadeFarZScratch[c], 2f);
@@ -318,7 +315,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
-            // Clear and render static-dirty cascades (into backup atlas when dynamic overlays exist), then overlay dynamic casters.
             if (staticDirtyCount > 0 || anyDynamicOverlayNeeded)
             {
                 _device.ClearBindings();
@@ -339,8 +335,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             continue;
                         }
 
-                        int col = c & 1;
-                        int row = c >> 1;
+                        int col = c % atlasCols;
+                        int row = c / atlasCols;
                         int vpX = col * tileSize;
                         int vpY = row * tileSize;
 
@@ -373,27 +369,47 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _device.CopySubresource(_hdrpStaticCascadeShadowAtlas, 0, 0, _hdrpCascadeShadowAtlas, 0, 0);
                     for (int c = 0; c < cascadeCount; c++)
                     {
-                        if (_hdrpCascadeDynamicIndices[c].Count == 0)
+                        bool drawDyn = _hdrpCascadeDynamicIndices[c].Count > 0;
+                        if (!drawDyn && !hasWalkCaster)
                         {
                             continue;
                         }
-                        int col = c & 1;
-                        int row = c >> 1;
-                        RenderHdrpShadowTile(
-                            _hdrpCascadeShadowAtlas,
-                            col * tileSize,
-                            row * tileSize,
-                            tileSize,
-                            in lightViewPureRot,
-                            in _hdrpCascadeOrthoRevScratch[c],
-                            _hdrpCascadeOriginScratch[c],
-                            lightNear,
-                            _hdrpCascadeLightFarScratch[c],
-                            dirToLight,
-                            slopeBias,
-                            frameCtx,
-                            _hdrpCascadeDynamicIndices[c],
-                            token);
+                        int col = c % atlasCols;
+                        int row = c / atlasCols;
+                        int vpX = col * tileSize;
+                        int vpY = row * tileSize;
+                        if (drawDyn)
+                        {
+                            RenderHdrpShadowTile(
+                                _hdrpCascadeShadowAtlas,
+                                vpX,
+                                vpY,
+                                tileSize,
+                                in lightViewPureRot,
+                                in _hdrpCascadeOrthoRevScratch[c],
+                                _hdrpCascadeOriginScratch[c],
+                                lightNear,
+                                _hdrpCascadeLightFarScratch[c],
+                                dirToLight,
+                                slopeBias,
+                                frameCtx,
+                                _hdrpCascadeDynamicIndices[c],
+                                token);
+                        }
+                        if (hasWalkCaster)
+                        {
+                            var walkLvp = Mat4.CreateTranslation(-_hdrpCascadeOriginScratch[c]) * lightViewPureRot * _hdrpCascadeOrthoRevScratch[c];
+                            DrawWalkAvatarShadowToTarget(
+                                _hdrpCascadeShadowAtlas,
+                                vpX,
+                                vpY,
+                                tileSize,
+                                tileSize,
+                                in walkLvp,
+                                dirToLight,
+                                Vec4.Zero,
+                                countAsDirShadowDraw: false);
+                        }
                     }
                 }
 
@@ -412,10 +428,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             LightForwardLH = lightForwardLH,
                             TileSize = tileSize,
                             SlopeBias = slopeBias,
+                            CullingMask = dirCullingMask,
                             HalfExtent = _hdrpCascadeHalfExtentScratch[c],
                             Cx = _hdrpCascadeCxScratch[c],
                             Cy = _hdrpCascadeCyScratch[c],
-                            RawCasterMaxZ = wasDynamicOnly ? _hdrpCascadeCache[c].RawCasterMaxZ : _hdrpCascadeRawMaxZScratch[c],
                             NearWorldZ = wasDynamicOnly ? _hdrpCascadeCache[c].NearWorldZ : _hdrpCascadeNearZScratch[c],
                             FarWorldZ = wasDynamicOnly ? _hdrpCascadeCache[c].FarWorldZ : _hdrpCascadeFarZScratch[c],
                             OriginWS = _hdrpCascadeOriginScratch[c],
@@ -425,6 +441,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             DynamicCastersHash = _hdrpCascadeDynamicHashScratch[c],
                             DynamicCasterCount = _hdrpCascadeDynamicIndices[c].Count,
                             HasStaticBackup = useStaticBackup,
+                            ContainsWalkAvatar = hasWalkCaster,
+                            WalkAvatarKey = _hdrpCascadeWalkKeyScratch[c],
                             LastTime = frameCtx.Time
                         };
                     LastFrameHdrpShadowCascadeRedraws++;
@@ -433,7 +451,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.ClearBindings();
             }
 
-            // 3. Write camera-relative HdShadowData for every cascade (hits and redraws alike).
+            float tanHalfAngle = MathF.Tan(angularDiameterDeg * (MathF.PI / 360f));
             for (int c = 0; c < cascadeCount; c++)
             {
                 if (_hdrpCascadeCacheHitScratch[c])
@@ -441,17 +459,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     LastFrameHdrpShadowCascadeCacheHits++;
                 }
 
-                int col = c & 1;
-                int row = c >> 1;
+                int col = c % atlasCols;
+                int row = c / atlasCols;
                 int vpX = col * tileSize;
                 int vpY = row * tileSize;
                 var originWS = _hdrpCascadeOriginScratch[c];
                 var orthoRev = _hdrpCascadeOrthoRevScratch[c];
                 var relEye = frameCtx.Eye - originWS;
                 var orthoPos = new Vec3(Vec3.Dot(xAxis, relEye), Vec3.Dot(yAxis, relEye), Vec3.Dot(zAxis, relEye));
-                // proj.y MUST have opposite sign to D3D11 RT M22 because HDRP samples uv.y = ndc.y * 0.5 + 0.5.
                 var hdProj = new Vec4(orthoRev.M11, -orthoRev.M22, orthoRev.M33, orthoRev.M43);
                 var atlasOffset = new Vec2(vpX / (float)atlasW, vpY / (float)atlasH);
+                float worldTexelSize = _hdrpCascadeTexelSizeScratch[c];
+                float invOrthoProjZ = 1f / MathF.Max(MathF.Abs(hdProj.Z), 1e-6f);
+                float searchTexels = MathF.Max(1f, (tanHalfAngle * 0.5f * invOrthoProjZ) / MathF.Max(worldTexelSize, 1e-6f));
 
                 HdrpRenderPipelineProvider.WriteHdShadowData(
                     _hdrpShadowDatasScratch.AsSpan(c * HdrpRenderPipelineProvider.HdShadowDataStride, HdrpRenderPipelineProvider.HdShadowDataStride),
@@ -461,9 +481,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     pos: orthoPos,
                     proj: hdProj,
                     atlasOffset: atlasOffset,
-                    worldTexelSize: _hdrpCascadeTexelSizeScratch[c],
+                    worldTexelSize: worldTexelSize,
                     normalBias: normalBias,
-                    shadowMapSize: new Vec2(tileSize, tileSize));
+                    shadowMapSize: new Vec2(tileSize, tileSize),
+                    shadowFilterParams0: new Vec4(searchTexels, tanHalfAngle, 0f, 0f));
             }
 
             bool inter = settings.InterCascadeBorders;
@@ -480,21 +501,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 2 => borders.Y,
                 _ => borders.X
             };
-            float maxDistSq = maxDist * maxDist;
-            float fadeScale, fadeBias;
-            if (lastBorder < 0.0001f)
-            {
-                fadeScale = 1000f;
-                fadeBias = -maxDistSq * 1000f;
-            }
-            else
-            {
-                float b = 1f - lastBorder;
-                float fadeNear = b * b * maxDistSq;
-                float denom = MathF.Max(1e-4f, maxDistSq - fadeNear);
-                fadeScale = 1f / denom;
-                fadeBias = -fadeNear / denom;
-            }
+            ShadowCascadeMath.ComputeBorderAndDistanceFade(maxDist, lastBorder, out float fadeScale, out float fadeBias, out _);
 
             HdrpRenderPipelineProvider.WriteDirectionalShadowData(
                 _hdrpDirectionalShadowDataScratch,
@@ -506,192 +513,435 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 fadeBias);
         }
 
-        private void WriteAndRenderPunctualShadow(
+        private void RenderHdrpPunctualShadows(
             SceneFrameContext frameCtx,
-            in HdrpAllocatedPunctualShadow alloc,
-            int flatBaseIndex,
-            List<int> sphereCasterIndices,
+            int casterCount,
+            bool hasWalkCaster,
+            int flatTileCount,
             CancellationToken token)
         {
-            var posRWS = alloc.PositionWS - frameCtx.Eye;
+            const ulong fnvPrime = 1099511628211UL;
+            int tileSize = _hdrpPunctualTileSize;
+            int gridDim = _hdrpPunctualGridDim;
+            int atlasSize = _hdrpPunctualAtlasSize;
+            int slotCap = gridDim * gridDim;
             Span<Vec4> planes = stackalloc Vec4[6];
-
-            if (alloc.TileCount == 1)
+            Vec3 walkMin = default, walkMax = default;
+            if (hasWalkCaster)
             {
-                BuildHdrpLightBasis(alloc.ForwardLH, out var xAxis, out var yAxis, out var zAxis);
-                var lightViewPureRot = new Mat4(
-                    xAxis.X, yAxis.X, zAxis.X, 0f,
-                    xAxis.Y, yAxis.Y, zAxis.Y, 0f,
-                    xAxis.Z, yAxis.Z, zAxis.Z, 0f,
-                    0f, 0f, 0f, 1f);
-                var perspForward = Mat4.CreatePerspectiveFieldOfView(alloc.FovDeg * (MathF.PI / 180f), 1f, alloc.NearPlane, alloc.FarPlane);
-                var perspRev = ConvertProjectionToReversedZ(perspForward);
-
-                int tileIdx = _hdrpPunctualAssignedTile[flatBaseIndex];
-                bool renderTile = _hdrpPunctualTileNeedsRender[flatBaseIndex];
-                int vpX = (tileIdx % HdrpPunctualGridDim) * HdrpPunctualTileSize;
-                int vpY = (tileIdx / HdrpPunctualGridDim) * HdrpPunctualTileSize;
-
-                if (renderTile)
-                {
-                    ClearHdrpShadowAtlasTile(_hdrpPunctualShadowAtlas, vpX, vpY, HdrpPunctualTileSize);
-                    var vp = lightViewPureRot * perspRev;
-                    SceneVisibility.ExtractFrustumPlanes6(in vp, reversedZ: true, planes);
-                    _hdrpPunctualFaceIndices.Clear();
-                    for (int sIdx = 0; sIdx < sphereCasterIndices.Count; sIdx++)
-                    {
-                        int c = sphereCasterIndices[sIdx];
-                        ref readonly var b = ref _hdrpCasterBoundsScratch[c];
-                        if (SceneVisibility.AabbIntersectsFrustum(b.Min - alloc.PositionWS, b.Max - alloc.PositionWS, planes))
-                        {
-                            _hdrpPunctualFaceIndices.Add(c);
-                        }
-                    }
-
-                    RenderHdrpShadowTile(
-                        _hdrpPunctualShadowAtlas,
-                        vpX,
-                        vpY,
-                        HdrpPunctualTileSize,
-                        in lightViewPureRot,
-                        in perspRev,
-                        alloc.PositionWS,
-                        alloc.NearPlane,
-                        alloc.FarPlane,
-                        zAxis,
-                        alloc.SlopeBias,
-                        frameCtx,
-                        _hdrpPunctualFaceIndices,
-                        token);
-
-                    _hdrpPunctualTileSlots[tileIdx] = new HdrpPunctualTileSlot
-                    {
-                        Valid = !ForceDisableShadowCache,
-                        SourceLightIndex = alloc.SourceIndex,
-                        FaceIndex = 0,
-                        IsPoint = false,
-                        PositionWS = alloc.PositionWS,
-                        ForwardLH = alloc.ForwardLH,
-                        FovDeg = alloc.FovDeg,
-                        NearPlane = alloc.NearPlane,
-                        FarPlane = alloc.FarPlane,
-                        SlopeBias = alloc.SlopeBias,
-                        IntersectingCasterHash = alloc.IntersectingCasterHash,
-                        AnyAnimatedCaster = alloc.AnyAnimatedCaster,
-                        LastTime = frameCtx.Time,
-                        LastUsedFrameId = frameCtx.FrameId
-                    };
-                }
-
-                float worldTexelSize = MathF.Min(2f / MathF.Max(1e-4f, MathF.Abs(perspRev.M11)), 4f) / HdrpPunctualTileSize;
-                var hdProj = new Vec4(perspRev.M11, -perspRev.M22, perspRev.M33, perspRev.M43);
-                var atlasOffset = new Vec2(vpX / (float)HdrpPunctualAtlasSize, vpY / (float)HdrpPunctualAtlasSize);
-                HdrpRenderPipelineProvider.WriteHdShadowData(
-                    _hdrpShadowDatasScratch.AsSpan(alloc.ShadowSlotBase * HdrpRenderPipelineProvider.HdShadowDataStride, HdrpRenderPipelineProvider.HdShadowDataStride),
-                    rotRow0: xAxis,
-                    rotRow1: yAxis,
-                    rotRow2: zAxis,
-                    pos: posRWS,
-                    proj: hdProj,
-                    atlasOffset: atlasOffset,
-                    worldTexelSize: worldTexelSize,
-                    normalBias: alloc.NormalBias,
-                    shadowMapSize: new Vec2(HdrpPunctualTileSize, HdrpPunctualTileSize));
-                return;
+                ComputeWalkAvatarShadowBounds(out walkMin, out walkMax);
             }
 
-            // Point light: 6 cubemap faces (+X, -X, +Y, -Y, +Z, -Z) with 2-texel seam guard for 5x5 PCF.
-            float paddedPointFov = 2f * MathF.Atan(1f + 4f / HdrpPunctualTileSize);
-            var pointForward = Mat4.CreatePerspectiveFieldOfView(paddedPointFov, 1f, alloc.NearPlane, alloc.FarPlane);
-            var pointRev = ConvertProjectionToReversedZ(pointForward);
-            float pointTexelSize = (2f / MathF.Abs(pointRev.M11)) / HdrpPunctualTileSize;
-            var pointProj = new Vec4(pointRev.M11, -pointRev.M22, pointRev.M33, pointRev.M43);
+            float paddedPointFov = 2f * MathF.Atan(1f + 4f / tileSize);
+            bool anyStaticDirty = false;
+            bool anyDynamicOverlayNeeded = false;
+            bool anyTileHasDynamic = false;
 
-            for (int face = 0; face < 6; face++)
+            bool useRenderingLayers = (frameCtx.ResolvedHdrpFrameSettings ?? frameCtx.SceneLighting?.Environment?.HdrpSettings) is { LightLayers: true };
+            _hdrpPunctualTileLookup.Clear();
+            if (!ForceDisableShadowCache)
+            {
+                for (int s = 0; s < slotCap; s++)
+                {
+                    ref readonly var cached = ref _hdrpPunctualTileSlots[s];
+                    if (!cached.Valid) continue;
+                    var key = (cached.SourceLightIndex, cached.FaceIndex);
+                    if (!_hdrpPunctualTileLookup.TryGetValue(key, out int previous)
+                        || cached.LastUsedFrameId > _hdrpPunctualTileSlots[previous].LastUsedFrameId)
+                    {
+                        _hdrpPunctualTileLookup[key] = s;
+                    }
+                }
+            }
+
+            bool hasUnassignedTiles = false;
+            for (int i = 0; i < _hdrpAllocatedPunctualScratch.Count; i++)
             {
                 token.ThrowIfCancellationRequested();
-                BuildHdrpLightBasis(HdrpPointFaceForwards[face], out var xAxis, out var yAxis, out var zAxis);
-                int tileIdx = _hdrpPunctualAssignedTile[flatBaseIndex + face];
-                bool renderTile = _hdrpPunctualTileNeedsRender[flatBaseIndex + face];
-                int vpX = (tileIdx % HdrpPunctualGridDim) * HdrpPunctualTileSize;
-                int vpY = (tileIdx / HdrpPunctualGridDim) * HdrpPunctualTileSize;
+                var alloc = _hdrpAllocatedPunctualScratch[i];
+                bool isPoint = alloc.TileCount == 6;
+                uint cullingMask = alloc.Light.CullingMask;
+                uint? renderingLayers = useRenderingLayers ? alloc.Light.RenderingLayerMask : null;
 
-                if (renderTile)
+                var sphereList = _hdrpPunctualSphereIndices[i];
+                sphereList.Clear();
+                if (!ForceBruteForceShadowCulling && casterCount > 0)
                 {
-                    ClearHdrpShadowAtlasTile(_hdrpPunctualShadowAtlas, vpX, vpY, HdrpPunctualTileSize);
+                    _hdrpShadowLbvh.QuerySphere(alloc.PositionWS, alloc.FarPlane, sphereList, shadowCastersOnly: false);
+                    if (sphereList.Count > 1)
+                    {
+                        CollectionsMarshal.AsSpan(sphereList).Sort();
+                    }
+                }
+                else
+                {
+                    float rangeSq = alloc.FarPlane * alloc.FarPlane;
+                    for (int c = 0; c < casterCount; c++)
+                    {
+                        ref readonly var cb = ref _hdrpCasterBoundsScratch[c];
+                        if (SceneVisibility.AabbIntersectsSphereSq(cb.Min, cb.Max, alloc.PositionWS, rangeSq))
+                        {
+                            sphereList.Add(c);
+                        }
+                    }
+                }
+
+                float fovRad = isPoint ? paddedPointFov : alloc.FovDeg * (MathF.PI / 180f);
+                var perspForward = Mat4.CreatePerspectiveFieldOfView(fovRad, 1f, alloc.NearPlane, alloc.FarPlane);
+                var perspRev = ConvertProjectionToReversedZ(perspForward);
+
+                for (int face = 0; face < alloc.TileCount; face++)
+                {
+                    int flatIdx = alloc.FlatBaseIndex + face;
+                    var faceFwd = isPoint ? HdrpPointFaceForwards[face] : alloc.ForwardLH;
+                    BuildHdrpLightBasis(faceFwd, out var xAxis, out var yAxis, out var zAxis);
                     var lightViewPureRot = new Mat4(
                         xAxis.X, yAxis.X, zAxis.X, 0f,
                         xAxis.Y, yAxis.Y, zAxis.Y, 0f,
                         xAxis.Z, yAxis.Z, zAxis.Z, 0f,
                         0f, 0f, 0f, 1f);
-                    var vp = lightViewPureRot * pointRev;
+                    var vp = lightViewPureRot * perspRev;
                     SceneVisibility.ExtractFrustumPlanes6(in vp, reversedZ: true, planes);
-                    _hdrpPunctualFaceIndices.Clear();
-                    for (int sIdx = 0; sIdx < sphereCasterIndices.Count; sIdx++)
+
+                    var staticList = _hdrpPunctualFaceStaticIndices[flatIdx];
+                    var dynamicList = _hdrpPunctualFaceDynamicIndices[flatIdx];
+                    staticList.Clear();
+                    dynamicList.Clear();
+                    ulong staticHash = 14695981039346656037UL;
+                    ulong dynamicHash = 14695981039346656037UL;
+
+                    var sphereSpan = CollectionsMarshal.AsSpan(sphereList);
+                    for (int sIdx = 0; sIdx < sphereSpan.Length; sIdx++)
                     {
-                        int c = sphereCasterIndices[sIdx];
+                        int c = sphereSpan[sIdx];
                         ref readonly var b = ref _hdrpCasterBoundsScratch[c];
-                        if (SceneVisibility.AabbIntersectsFrustum(b.Min - alloc.PositionWS, b.Max - alloc.PositionWS, planes))
+                        if (!ShadowCasterMatchesLight(cullingMask, renderingLayers, in _hdrpShadowCasterCache[c]))
                         {
-                            _hdrpPunctualFaceIndices.Add(c);
+                            continue;
+                        }
+                        if (!SceneVisibility.AabbIntersectsFrustum(b.Min - alloc.PositionWS, b.Max - alloc.PositionWS, planes))
+                        {
+                            continue;
+                        }
+                        ulong itemHash = _hdrpShadowCasterCache[c].Hash;
+                        if (b.IsAnimated)
+                        {
+                            dynamicList.Add(c);
+                            dynamicHash = (dynamicHash ^ itemHash) * fnvPrime;
+                        }
+                        else
+                        {
+                            staticList.Add(c);
+                            staticHash = (staticHash ^ itemHash) * fnvPrime;
                         }
                     }
 
-                    RenderHdrpShadowTile(
-                        _hdrpPunctualShadowAtlas,
-                        vpX,
-                        vpY,
-                        HdrpPunctualTileSize,
-                        in lightViewPureRot,
-                        in pointRev,
-                        alloc.PositionWS,
-                        alloc.NearPlane,
-                        alloc.FarPlane,
-                        zAxis,
-                        alloc.SlopeBias,
-                        frameCtx,
-                        _hdrpPunctualFaceIndices,
-                        token);
+                    bool faceWalk = hasWalkCaster
+                        && SceneVisibility.AabbIntersectsFrustum(walkMin - alloc.PositionWS, walkMax - alloc.PositionWS, planes);
+                    var walkLvp = Mat4.CreateTranslation(-alloc.PositionWS) * lightViewPureRot * perspRev;
+                    ulong walkKey = faceWalk ? ComputeWalkAvatarShadowKeyForMatrix(in walkLvp, Vec4.Zero) : 0UL;
 
-                    _hdrpPunctualTileSlots[tileIdx] = new HdrpPunctualTileSlot
+                    _hdrpPunctualFaceStaticHashes[flatIdx] = staticHash;
+                    _hdrpPunctualFaceDynamicHashes[flatIdx] = dynamicHash;
+                    _hdrpPunctualFaceWalkKeys[flatIdx] = walkKey;
+                    _hdrpPunctualFaceViewRots[flatIdx] = lightViewPureRot;
+                    _hdrpPunctualFaceProjs[flatIdx] = perspRev;
+                    _hdrpPunctualFaceXAxes[flatIdx] = xAxis;
+                    _hdrpPunctualFaceYAxes[flatIdx] = yAxis;
+                    _hdrpPunctualFaceZAxes[flatIdx] = zAxis;
+                    _hdrpPunctualTileHasDynamic[flatIdx] = dynamicList.Count > 0 || faceWalk;
+                    if (_hdrpPunctualTileHasDynamic[flatIdx])
                     {
-                        Valid = !ForceDisableShadowCache,
-                        SourceLightIndex = alloc.SourceIndex,
-                        FaceIndex = face,
-                        IsPoint = true,
-                        PositionWS = alloc.PositionWS,
-                        ForwardLH = alloc.ForwardLH,
-                        FovDeg = alloc.FovDeg,
-                        NearPlane = alloc.NearPlane,
-                        FarPlane = alloc.FarPlane,
-                        SlopeBias = alloc.SlopeBias,
-                        IntersectingCasterHash = alloc.IntersectingCasterHash,
-                        AnyAnimatedCaster = alloc.AnyAnimatedCaster,
-                        LastTime = frameCtx.Time,
-                        LastUsedFrameId = frameCtx.FrameId
-                    };
+                        anyTileHasDynamic = true;
+                    }
+
+                    int hitSlot = -1;
+                    if (_hdrpPunctualTileLookup.TryGetValue((alloc.SourceIndex, face), out int s))
+                    {
+                        ref var slot = ref _hdrpPunctualTileSlots[s];
+                        if (slot.LastUsedFrameId != frameCtx.FrameId
+                            && slot.IsPoint == isPoint
+                            && slot.TileSize == tileSize
+                            && slot.CullingMask == cullingMask
+                            && slot.PositionWS == alloc.PositionWS
+                            && slot.ForwardLH == alloc.ForwardLH
+                            && slot.FovDeg == alloc.FovDeg
+                            && slot.NearPlane == alloc.NearPlane
+                            && slot.FarPlane == alloc.FarPlane
+                            && slot.SlopeBias == alloc.SlopeBias
+                            && slot.StaticCasterHash == staticHash
+                            && slot.StaticCasterCount == staticList.Count)
+                        {
+                            hitSlot = s;
+                            slot.LastUsedFrameId = frameCtx.FrameId;
+                        }
+                    }
+
+                    _hdrpPunctualAssignedTile[flatIdx] = hitSlot;
+                    if (hitSlot >= 0)
+                    {
+                        ref readonly var slot = ref _hdrpPunctualTileSlots[hitSlot];
+                        bool dynUnchanged = (dynamicList.Count == 0 && slot.DynamicCasterCount == 0)
+                            || (slot.DynamicCasterCount == dynamicList.Count
+                                && slot.DynamicCasterHash == dynamicHash
+                                && slot.LastTime == frameCtx.Time);
+                        bool walkUnchanged = faceWalk
+                            ? (slot.ContainsWalkAvatar && slot.WalkAvatarKey == walkKey)
+                            : !slot.ContainsWalkAvatar;
+                        if (dynUnchanged && walkUnchanged)
+                        {
+                            _hdrpPunctualTileCacheHit[flatIdx] = true;
+                            _hdrpPunctualTileNeedsStatic[flatIdx] = false;
+                        }
+                        else if (_hdrpPunctualStaticMapValid && slot.HasStaticBackup)
+                        {
+                            _hdrpPunctualTileCacheHit[flatIdx] = false;
+                            _hdrpPunctualTileNeedsStatic[flatIdx] = false;
+                            anyDynamicOverlayNeeded = true;
+                        }
+                        else
+                        {
+                            _hdrpPunctualTileCacheHit[flatIdx] = false;
+                            _hdrpPunctualTileNeedsStatic[flatIdx] = true;
+                            anyStaticDirty = true;
+                        }
+                    }
+                    else
+                    {
+                        hasUnassignedTiles = true;
+                        _hdrpPunctualTileCacheHit[flatIdx] = false;
+                        _hdrpPunctualTileNeedsStatic[flatIdx] = true;
+                        anyStaticDirty = true;
+                    }
+                }
+            }
+
+            if (hasUnassignedTiles)
+            {
+                // Dequeue each free or least-recently-used tile once, even before its first draw.
+                _hdrpAvailableShadowTiles.Clear();
+                for (int s = 0; s < slotCap; s++)
+                {
+                    ref readonly var slot = ref _hdrpPunctualTileSlots[s];
+                    if (slot.Valid && slot.LastUsedFrameId == frameCtx.FrameId) continue;
+                    _hdrpAvailableShadowTiles.Enqueue(s, (slot.Valid ? slot.LastUsedFrameId : long.MinValue, s));
+                }
+                for (int flat = 0; flat < flatTileCount; flat++)
+                {
+                    if (_hdrpPunctualAssignedTile[flat] >= 0) continue;
+                    int tile = _hdrpAvailableShadowTiles.Dequeue();
+                    _hdrpPunctualAssignedTile[flat] = tile;
+                    _hdrpPunctualTileSlots[tile].LastUsedFrameId = frameCtx.FrameId;
+                }
+            }
+
+            bool useStaticBackup = anyTileHasDynamic || anyDynamicOverlayNeeded;
+            if (useStaticBackup)
+            {
+                bool missingBackup = !_hdrpStaticPunctualShadowAtlas.IsValid || !_hdrpPunctualStaticMapValid;
+                if (!missingBackup)
+                {
+                    for (int flat = 0; flat < flatTileCount; flat++)
+                    {
+                        int slotIdx = _hdrpPunctualAssignedTile[flat];
+                        if (!_hdrpPunctualTileSlots[slotIdx].HasStaticBackup && !_hdrpPunctualTileNeedsStatic[flat])
+                        {
+                            missingBackup = true;
+                            break;
+                        }
+                    }
+                }
+                if (missingBackup)
+                {
+                    EnsureHdrpStaticPunctualShadowAtlas();
+                    anyStaticDirty = true;
+                    for (int flat = 0; flat < flatTileCount; flat++)
+                    {
+                        _hdrpPunctualTileCacheHit[flat] = false;
+                        _hdrpPunctualTileNeedsStatic[flat] = true;
+                    }
+                }
+            }
+
+            if (anyStaticDirty || anyDynamicOverlayNeeded)
+            {
+                _device.ClearBindings();
+                var staticTarget = useStaticBackup ? _hdrpStaticPunctualShadowAtlas : _hdrpPunctualShadowAtlas;
+
+                for (int i = 0; i < _hdrpAllocatedPunctualScratch.Count; i++)
+                {
+                    var alloc = _hdrpAllocatedPunctualScratch[i];
+                    for (int face = 0; face < alloc.TileCount; face++)
+                    {
+                        int flatIdx = alloc.FlatBaseIndex + face;
+                        if (!_hdrpPunctualTileNeedsStatic[flatIdx]) continue;
+                        int tileIdx = _hdrpPunctualAssignedTile[flatIdx];
+                        int vpX = (tileIdx % gridDim) * tileSize;
+                        int vpY = (tileIdx / gridDim) * tileSize;
+                        ClearHdrpShadowAtlasTile(staticTarget, vpX, vpY, tileSize);
+
+                        if (_hdrpPunctualFaceStaticIndices[flatIdx].Count > 0)
+                        {
+                            RenderHdrpShadowTile(
+                                staticTarget,
+                                vpX,
+                                vpY,
+                                tileSize,
+                                in _hdrpPunctualFaceViewRots[flatIdx],
+                                in _hdrpPunctualFaceProjs[flatIdx],
+                                alloc.PositionWS,
+                                alloc.NearPlane,
+                                alloc.FarPlane,
+                                _hdrpPunctualFaceZAxes[flatIdx],
+                                alloc.SlopeBias,
+                                frameCtx,
+                                _hdrpPunctualFaceStaticIndices[flatIdx],
+                                token);
+                        }
+                    }
                 }
 
-                var atlasOffset = new Vec2(vpX / (float)HdrpPunctualAtlasSize, vpY / (float)HdrpPunctualAtlasSize);
-                HdrpRenderPipelineProvider.WriteHdShadowData(
-                    _hdrpShadowDatasScratch.AsSpan((alloc.ShadowSlotBase + face) * HdrpRenderPipelineProvider.HdShadowDataStride, HdrpRenderPipelineProvider.HdShadowDataStride),
-                    rotRow0: xAxis,
-                    rotRow1: yAxis,
-                    rotRow2: zAxis,
-                    pos: posRWS,
-                    proj: pointProj,
-                    atlasOffset: atlasOffset,
-                    worldTexelSize: pointTexelSize,
-                    normalBias: alloc.NormalBias,
-                    shadowMapSize: new Vec2(HdrpPunctualTileSize, HdrpPunctualTileSize));
+                if (useStaticBackup)
+                {
+                    // The whole atlas is copied, including tiles of lights outside this frame.
+                    for (int s = 0; s < slotCap; s++)
+                    {
+                        ref var slot = ref _hdrpPunctualTileSlots[s];
+                        if (slot.LastUsedFrameId != frameCtx.FrameId
+                            && (!slot.HasStaticBackup || slot.DynamicCasterCount != 0 || slot.ContainsWalkAvatar))
+                        {
+                            slot.Valid = false;
+                        }
+                    }
+                    _device.CopySubresource(_hdrpStaticPunctualShadowAtlas, 0, 0, _hdrpPunctualShadowAtlas, 0, 0);
+                    for (int i = 0; i < _hdrpAllocatedPunctualScratch.Count; i++)
+                    {
+                        var alloc = _hdrpAllocatedPunctualScratch[i];
+                        for (int face = 0; face < alloc.TileCount; face++)
+                        {
+                            int flatIdx = alloc.FlatBaseIndex + face;
+                            if (!_hdrpPunctualTileHasDynamic[flatIdx]) continue;
+                            int tileIdx = _hdrpPunctualAssignedTile[flatIdx];
+                            int vpX = (tileIdx % gridDim) * tileSize;
+                            int vpY = (tileIdx / gridDim) * tileSize;
+
+                            if (_hdrpPunctualFaceDynamicIndices[flatIdx].Count > 0)
+                            {
+                                RenderHdrpShadowTile(
+                                    _hdrpPunctualShadowAtlas,
+                                    vpX,
+                                    vpY,
+                                    tileSize,
+                                    in _hdrpPunctualFaceViewRots[flatIdx],
+                                    in _hdrpPunctualFaceProjs[flatIdx],
+                                    alloc.PositionWS,
+                                    alloc.NearPlane,
+                                    alloc.FarPlane,
+                                    _hdrpPunctualFaceZAxes[flatIdx],
+                                    alloc.SlopeBias,
+                                    frameCtx,
+                                    _hdrpPunctualFaceDynamicIndices[flatIdx],
+                                    token);
+                            }
+                            if (_hdrpPunctualFaceWalkKeys[flatIdx] != 0UL)
+                            {
+                                var walkLvp = Mat4.CreateTranslation(-alloc.PositionWS) * _hdrpPunctualFaceViewRots[flatIdx] * _hdrpPunctualFaceProjs[flatIdx];
+                                DrawWalkAvatarShadowToTarget(
+                                    _hdrpPunctualShadowAtlas,
+                                    vpX,
+                                    vpY,
+                                    tileSize,
+                                    tileSize,
+                                    in walkLvp,
+                                    _hdrpPunctualFaceZAxes[flatIdx],
+                                    Vec4.Zero,
+                                    countAsDirShadowDraw: false);
+                            }
+                        }
+                    }
+                }
+
+                for (int i = 0; i < _hdrpAllocatedPunctualScratch.Count; i++)
+                {
+                    var alloc = _hdrpAllocatedPunctualScratch[i];
+                    bool isPoint = alloc.TileCount == 6;
+                    for (int face = 0; face < alloc.TileCount; face++)
+                    {
+                        int flatIdx = alloc.FlatBaseIndex + face;
+                        if (_hdrpPunctualTileCacheHit[flatIdx]) continue;
+                        int tileIdx = _hdrpPunctualAssignedTile[flatIdx];
+                        _hdrpPunctualTileSlots[tileIdx] = ForceDisableShadowCache
+                            ? default
+                            : new HdrpPunctualTileSlot
+                            {
+                                Valid = true,
+                                SourceLightIndex = alloc.SourceIndex,
+                                FaceIndex = face,
+                                IsPoint = isPoint,
+                                TileSize = tileSize,
+                                CullingMask = alloc.Light.CullingMask,
+                                PositionWS = alloc.PositionWS,
+                                ForwardLH = alloc.ForwardLH,
+                                FovDeg = alloc.FovDeg,
+                                NearPlane = alloc.NearPlane,
+                                FarPlane = alloc.FarPlane,
+                                SlopeBias = alloc.SlopeBias,
+                                StaticCasterHash = _hdrpPunctualFaceStaticHashes[flatIdx],
+                                StaticCasterCount = _hdrpPunctualFaceStaticIndices[flatIdx].Count,
+                                DynamicCasterHash = _hdrpPunctualFaceDynamicHashes[flatIdx],
+                                DynamicCasterCount = _hdrpPunctualFaceDynamicIndices[flatIdx].Count,
+                                HasStaticBackup = useStaticBackup,
+                                ContainsWalkAvatar = _hdrpPunctualFaceWalkKeys[flatIdx] != 0UL,
+                                WalkAvatarKey = _hdrpPunctualFaceWalkKeys[flatIdx],
+                                LastTime = frameCtx.Time,
+                                LastUsedFrameId = frameCtx.FrameId
+                            };
+                    }
+                }
+
+                _device.ClearBindings();
+            }
+
+            // Write camera-relative HDShadowData for every punctual/area face including PCSS filterParams0.
+            for (int i = 0; i < _hdrpAllocatedPunctualScratch.Count; i++)
+            {
+                var alloc = _hdrpAllocatedPunctualScratch[i];
+                var posRWS = alloc.PositionWS - frameCtx.Eye;
+                bool isPoint = alloc.TileCount == 6;
+                float midDist = MathF.Max(alloc.NearPlane, alloc.FarPlane * 0.25f);
+                for (int face = 0; face < alloc.TileCount; face++)
+                {
+                    int flatIdx = alloc.FlatBaseIndex + face;
+                    int tileIdx = _hdrpPunctualAssignedTile[flatIdx];
+                    int vpX = (tileIdx % gridDim) * tileSize;
+                    int vpY = (tileIdx / gridDim) * tileSize;
+                    var projRev = _hdrpPunctualFaceProjs[flatIdx];
+                    float worldTexelSize = isPoint
+                        ? (2f / MathF.Abs(projRev.M11)) / tileSize
+                        : MathF.Min(2f / MathF.Max(1e-4f, MathF.Abs(projRev.M11)), 4f) / tileSize;
+                    float searchTexels = MathF.Max(1f, alloc.LightRadiusWS / MathF.Max(worldTexelSize * midDist, 1e-4f));
+                    var hdProj = new Vec4(projRev.M11, -projRev.M22, projRev.M33, projRev.M43);
+                    var atlasOffset = new Vec2(vpX / (float)atlasSize, vpY / (float)atlasSize);
+
+                    HdrpRenderPipelineProvider.WriteHdShadowData(
+                        _hdrpShadowDatasScratch.AsSpan((alloc.ShadowSlotBase + face) * HdrpRenderPipelineProvider.HdShadowDataStride, HdrpRenderPipelineProvider.HdShadowDataStride),
+                        rotRow0: _hdrpPunctualFaceXAxes[flatIdx],
+                        rotRow1: _hdrpPunctualFaceYAxes[flatIdx],
+                        rotRow2: _hdrpPunctualFaceZAxes[flatIdx],
+                        pos: posRWS,
+                        proj: hdProj,
+                        atlasOffset: atlasOffset,
+                        worldTexelSize: worldTexelSize,
+                        normalBias: alloc.NormalBias,
+                        shadowMapSize: new Vec2(tileSize, tileSize),
+                        shadowFilterParams0: new Vec4(alloc.LightRadiusWS, searchTexels, 0f, 0f));
+                }
             }
         }
 
         private static void BuildHdrpLightBasis(Vec3 lightForwardLH, out Vec3 xAxis, out Vec3 yAxis, out Vec3 zAxis)
         {
             var fwd = NormalizeDirectionOrDefault(lightForwardLH, new Vec3(0f, -1f, 0f));
-            // Left-handed light view basis (det = -1) matching main camera's X-mirror convention
-            // so FrontCounterClockwise = !isMirrored matches 1:1.
             zAxis = -fwd;
             var upRef = MathF.Abs(zAxis.Y) > 0.96f ? Vec3.UnitZ : Vec3.UnitY;
             var xAxisRh = Vec3.Normalize(Vec3.Cross(upRef, zAxis));

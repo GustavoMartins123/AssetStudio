@@ -336,15 +336,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool isLinear,
             ReadOnlySpan<int> indexMap = default)
         {
+            ValidateInstancedBufferDestination(dest.Length, cb, instanceCount);
+
             if (cb.InstancedStaticPrefixEnd > 0 && cb.BaseData != null)
             {
-                int copyLen = Math.Min(cb.InstancedStaticPrefixEnd, Math.Min(cb.BaseData.Length, dest.Length));
+                int copyLen = Math.Min(cb.InstancedStaticPrefixEnd, cb.BaseData.Length);
                 cb.BaseData.AsSpan(0, copyLen).CopyTo(dest);
             }
             else if (!cb.HasInstancedDynamicArrays && cb.BaseData != null)
             {
-                int copyLen = Math.Min(cb.BaseData.Length, dest.Length);
-                cb.BaseData.AsSpan(0, copyLen).CopyTo(dest);
+                cb.BaseData.AsSpan().CopyTo(dest);
             }
 
             if (cb.PerDrawVectors is { Length: > 0 } vectorSlots)
@@ -355,7 +356,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
-            if (cb.InstanceCountSlot is { } countSlot && countSlot.Offset >= 0 && countSlot.Offset + sizeof(uint) <= dest.Length)
+            if (cb.InstanceCountSlot is { } countSlot)
             {
                 if (countSlot.ParamType is 0 or 3)
                 {
@@ -378,10 +379,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     for (int inst = 0; inst < instanceCount; inst++)
                     {
                         int elemOff = arr.BaseOffset + inst * stride;
-                        if (elemOff + stride <= dest.Length)
-                        {
-                            tmpl.CopyTo(dest.Slice(elemOff, stride));
-                        }
+                        tmpl.CopyTo(dest.Slice(elemOff, stride));
                     }
                 }
             }
@@ -397,14 +395,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     bool copyTemplate = !arr.FullyOverwritten;
                     var tmpl = arr.Element0Template.AsSpan();
                     var fields = arr.DynamicFields;
+                    bool arrHasLightProbes = false;
+                    for (int f = 0; f < fields.Length; f++)
+                    {
+                        if (fields[f].Kind is >= InstancedFieldKind.ShAr and <= InstancedFieldKind.ProbesOcclusion)
+                        {
+                            arrHasLightProbes = true;
+                            break;
+                        }
+                    }
+                    bool unifiedMode = frameCtx.Options.UnifiedMode;
+                    bool hasOccMaskSelector = false;
+                    bool hasShadowmaskOrMainOcc = false;
+                    if (arrHasLightProbes && unifiedMode)
+                    {
+                        hasOccMaskSelector = firstDrawCtx.OcclusionMaskSelector != default;
+                        hasShadowmaskOrMainOcc = _hasSceneShadowmask
+                            || (frameCtx.SceneLighting?.MainLightInfo?.OcclusionMaskChannel is >= 0 and <= 3);
+                    }
 
                     for (int inst = 0; inst < instanceCount; inst++)
                     {
                         int elemOff = arr.BaseOffset + inst * stride;
-                        if (elemOff + stride > dest.Length)
-                        {
-                            break;
-                        }
                         if (copyTemplate)
                         {
                             tmpl.CopyTo(dest.Slice(elemOff, stride));
@@ -416,6 +428,30 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         bool hasPrevMatrices = false;
                         NumericsMatrix4x4 prevM = default;
                         NumericsMatrix4x4 prevMi = default;
+                        bool instHasProbeSh = false;
+                        UnityShaderShVectors instSh = default;
+                        NumericsVector4 instOcc = NumericsVector4.One;
+                        if (arrHasLightProbes && unifiedMode)
+                        {
+                            if (inst == 0 && indexMap.IsEmpty)
+                            {
+                                instHasProbeSh = firstDrawCtx.HasProbeSh;
+                                instSh = firstDrawCtx.ProbeSh;
+                                instOcc = hasOccMaskSelector ? firstDrawCtx.ProbesOcclusion : NumericsVector4.One;
+                            }
+                            else if (item.LightmapIndex < 0 && _lightProbeField != null && item.LightProbeUsage == 1)
+                            {
+                                var worldCenter = item.WorldBoundsExtentUnity != default || item.WorldCenterUnity != default
+                                    ? item.WorldCenterUnity
+                                    : new NumericsVector3(item.WorldUnity.M41, item.WorldUnity.M42, item.WorldUnity.M43);
+                                var probeAnchorUnity = item.HasProbeAnchor ? item.ProbeAnchorWorldUnity : worldCenter;
+                                instHasProbeSh = TryEvaluateLightProbeForDraw(in item, probeAnchorUnity, out instSh, out instOcc);
+                                if (!hasOccMaskSelector || !hasShadowmaskOrMainOcc)
+                                {
+                                    instOcc = NumericsVector4.One;
+                                }
+                            }
+                        }
 
                         for (int f = 0; f < fields.Length; f++)
                         {
@@ -487,6 +523,63 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     WriteVectorRaw(dest, fieldOff, field.Columns, lmSt);
                                     break;
                                 }
+                                case InstancedFieldKind.DynamicLightmapST:
+                                {
+                                    var dynSt = item.DynamicLightmapScaleOffset;
+                                    var resolvedDynSt = firstDrawCtx.DynamicLightmap != null && !(dynSt.X == 0f && dynSt.Y == 0f)
+                                        ? dynSt
+                                        : identitySt;
+                                    WriteVectorRaw(dest, fieldOff, field.Columns, resolvedDynSt);
+                                    break;
+                                }
+                                case InstancedFieldKind.ShAr:
+                                    if (unifiedMode)
+                                        WriteVectorRaw(dest, fieldOff, field.Columns, instHasProbeSh ? instSh.ShAr : frameCtx.AmbientSh.ShAr);
+                                    else
+                                        tmpl.Slice(field.RelativeOffset, field.Columns * 4).CopyTo(dest.Slice(fieldOff, field.Columns * 4));
+                                    break;
+                                case InstancedFieldKind.ShAg:
+                                    if (unifiedMode)
+                                        WriteVectorRaw(dest, fieldOff, field.Columns, instHasProbeSh ? instSh.ShAg : frameCtx.AmbientSh.ShAg);
+                                    else
+                                        tmpl.Slice(field.RelativeOffset, field.Columns * 4).CopyTo(dest.Slice(fieldOff, field.Columns * 4));
+                                    break;
+                                case InstancedFieldKind.ShAb:
+                                    if (unifiedMode)
+                                        WriteVectorRaw(dest, fieldOff, field.Columns, instHasProbeSh ? instSh.ShAb : frameCtx.AmbientSh.ShAb);
+                                    else
+                                        tmpl.Slice(field.RelativeOffset, field.Columns * 4).CopyTo(dest.Slice(fieldOff, field.Columns * 4));
+                                    break;
+                                case InstancedFieldKind.ShBr:
+                                    if (unifiedMode)
+                                        WriteVectorRaw(dest, fieldOff, field.Columns, instHasProbeSh ? instSh.ShBr : frameCtx.AmbientSh.ShBr);
+                                    else
+                                        tmpl.Slice(field.RelativeOffset, field.Columns * 4).CopyTo(dest.Slice(fieldOff, field.Columns * 4));
+                                    break;
+                                case InstancedFieldKind.ShBg:
+                                    if (unifiedMode)
+                                        WriteVectorRaw(dest, fieldOff, field.Columns, instHasProbeSh ? instSh.ShBg : frameCtx.AmbientSh.ShBg);
+                                    else
+                                        tmpl.Slice(field.RelativeOffset, field.Columns * 4).CopyTo(dest.Slice(fieldOff, field.Columns * 4));
+                                    break;
+                                case InstancedFieldKind.ShBb:
+                                    if (unifiedMode)
+                                        WriteVectorRaw(dest, fieldOff, field.Columns, instHasProbeSh ? instSh.ShBb : frameCtx.AmbientSh.ShBb);
+                                    else
+                                        tmpl.Slice(field.RelativeOffset, field.Columns * 4).CopyTo(dest.Slice(fieldOff, field.Columns * 4));
+                                    break;
+                                case InstancedFieldKind.ShC:
+                                    if (unifiedMode)
+                                        WriteVectorRaw(dest, fieldOff, field.Columns, instHasProbeSh ? instSh.ShC : frameCtx.AmbientSh.ShC);
+                                    else
+                                        tmpl.Slice(field.RelativeOffset, field.Columns * 4).CopyTo(dest.Slice(fieldOff, field.Columns * 4));
+                                    break;
+                                case InstancedFieldKind.ProbesOcclusion:
+                                    if (unifiedMode)
+                                        WriteVectorRaw(dest, fieldOff, field.Columns, instOcc);
+                                    else
+                                        tmpl.Slice(field.RelativeOffset, field.Columns * 4).CopyTo(dest.Slice(fieldOff, field.Columns * 4));
+                                    break;
                             }
                         }
                     }

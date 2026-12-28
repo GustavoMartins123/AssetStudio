@@ -86,6 +86,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ? frame.UrpSsaoDirectLightingStrength
                 : (urpSettings?.SsaoDirectLightingStrength ?? 0.25f);
 
+            bool hasAdditionalShadows = frame.HasAdditionalShadows
+                && frame.AdditionalShadowAtlas.IsValid
+                && frame.AdditionalShadows.WorldToShadow.Length > 0
+                && additionalCount > 0;
+            int mainOccChannel = frame.SceneLighting?.MainLightInfo?.OcclusionMaskChannel is >= 0 and <= 3
+                ? frame.SceneLighting.MainLightInfo.OcclusionMaskChannel
+                : -1;
+
+            Span<NumericsMatrix4x4> cascadeMats = stackalloc NumericsMatrix4x4[4];
+            if (frame.HasMainShadowCascades && shadowActive)
+            {
+                var c = frame.MainShadowCascades;
+                cascadeMats[0] = c.WorldToShadow0;
+                cascadeMats[1] = c.WorldToShadow1;
+                cascadeMats[2] = c.WorldToShadow2;
+                cascadeMats[3] = c.WorldToShadow3;
+            }
+
             Span<NumericsVector4> cb = stackalloc NumericsVector4[UrpDeferredLighting.SceneConstantVectorCount];
             UrpDeferredLighting.WriteSceneResolveConstants(
                 cb,
@@ -119,14 +137,60 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 hasRenderingLayers: renderingLayersActive,
                 mainLightLayerMask: mainLightLayerMask,
                 useLightLayers: useLightLayers,
-                // cb[19].w is reserved because ScenePixelBytecode evaluates the full unbounded _AdditionalLightsBuffer (t8)
-                // directly for both Deferred and Deferred+ while cluster buffers remain bound for forward-only passes
-                // composited after Deferred+ resolve.
-                isDeferredPlus: false);
+                isDeferredPlus: false,
+                cascadeWorldToShadow: cascadeMats,
+                cascadeSplitSphere0: frame.HasMainShadowCascades ? frame.MainShadowCascades.SplitSphere0 : default,
+                cascadeSplitSphere1: frame.HasMainShadowCascades ? frame.MainShadowCascades.SplitSphere1 : default,
+                cascadeSplitSphere2: frame.HasMainShadowCascades ? frame.MainShadowCascades.SplitSphere2 : default,
+                cascadeSplitSphere3: frame.HasMainShadowCascades ? frame.MainShadowCascades.SplitSphere3 : default,
+                cascadeSplitSqRadii: frame.HasMainShadowCascades ? frame.MainShadowCascades.SplitSqRadii : default,
+                cascadeBorders: frame.HasMainShadowCascades ? frame.MainShadowCascades.CascadeBorders : default,
+                cascadeCount: frame.HasMainShadowCascades ? frame.MainShadowCascades.CascadeCount : 0,
+                shadowFadeScale: frame.HasMainShadowCascades ? frame.MainShadowCascades.ShadowFadeScale : 0f,
+                shadowFadeBias: frame.HasMainShadowCascades ? frame.MainShadowCascades.ShadowFadeBias : 0f,
+                hasAdditionalShadows: hasAdditionalShadows,
+                additionalShadowmapSize: hasAdditionalShadows ? frame.AdditionalShadows.ShadowmapSize : default,
+                mainLightOcclusionChannel: mainOccChannel);
             _device.UpdateBuffer<NumericsVector4>(_urpGbufferResolveCb, cb);
 
+            const int addShadowStride = 80;
+            int addShadowSlots = Math.Max(1, additionalCount);
+            int addShadowBytes = addShadowSlots * addShadowStride;
+            if (_urpAdditionalShadowDatasScratch.Length < addShadowBytes)
+            {
+                _urpAdditionalShadowDatasScratch = new byte[addShadowBytes];
+            }
+            var addShadowSpan = _urpAdditionalShadowDatasScratch.AsSpan(0, addShadowBytes);
+            addShadowSpan.Clear();
+            if (hasAdditionalShadows)
+            {
+                int copyCount = Math.Min(additionalCount, Math.Min(frame.AdditionalShadows.WorldToShadow.Length, frame.AdditionalShadows.ShadowParams.Length));
+                for (int i = 0; i < copyCount; i++)
+                {
+                    var sm = frame.AdditionalShadows.WorldToShadow[i];
+                    var sp = frame.AdditionalShadows.ShadowParams[i];
+                    var slot = addShadowSpan.Slice(i * addShadowStride, addShadowStride);
+                    MemoryMarshal.Write(slot.Slice(0, 64), in sm);
+                    MemoryMarshal.Write(slot.Slice(64, 16), in sp);
+                }
+            }
+            else
+            {
+                var unshadowed = new NumericsVector4(0f, 0f, 0f, -1f);
+                for (int i = 0; i < addShadowSlots; i++)
+                {
+                    MemoryMarshal.Write(addShadowSpan.Slice(i * addShadowStride + 64, 16), in unshadowed);
+                }
+            }
+            UploadOrResizeMutableStructuredBuffer(
+                ref _urpAdditionalShadowDatasSb,
+                ref _urpAdditionalShadowDatasSbBytes,
+                addShadowSpan,
+                addShadowStride);
+
             var shadowTex = shadowActive ? _shadowMap : _fallbackEmptyShadowMap;
-            var shadowCmp = shadowActive && _shadowComparisonSampler.IsValid
+            var addShadowTex = hasAdditionalShadows ? frame.AdditionalShadowAtlas : _fallbackEmptyShadowMap;
+            var shadowCmp = (shadowActive || hasAdditionalShadows) && _shadowComparisonSampler.IsValid
                 ? _shadowComparisonSampler
                 : _fallbackShadowCmpSampler;
             var ssaoTex = ssaoActive ? _urpAoTexture : EnsureHdrpWhite2D();
@@ -150,9 +214,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReadOnlySpan<(int Slot, GpuTextureHandle Texture)> extraTextures =
             [
                 (9, shadowmaskTex),
-                (10, renderingLayersTex)
+                (10, renderingLayersTex),
+                (11, addShadowTex)
             ];
-            ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structured = [(8, additionalLightsSb)];
+            ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structured =
+            [
+                (8, additionalLightsSb),
+                (12, _urpAdditionalShadowDatasSb)
+            ];
             DrawDeferredResolve(
                 frame,
                 _urpGbufferResolvePipeline,
@@ -170,7 +239,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _builtinDeferredLightsTexHeight;
         private NumericsVector4[] _builtinDeferredLightsScratch = Array.Empty<NumericsVector4>();
 
-        private int UploadBuiltInDeferredAdditionalLights(SceneFrameContext frame, bool targetIsLinear)
+        private int UploadBuiltInDeferredAdditionalLights(SceneFrameContext frame, bool targetIsLinear, uint unionLayerBits)
         {
             var source = frame.SceneLighting?.AdditionalLights;
             int count = 0;
@@ -181,9 +250,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     var light = source[i];
                     if (light == null
                         || !light.IsRealtimeContributor
-                        || light.Kind is not (LightType.Point or LightType.Spot or LightType.Directional)
-                        || !float.IsFinite(light.Intensity)
-                        || light.Intensity <= 1e-5f)
+                        || light.Kind is not (LightType.Point or LightType.Spot or LightType.Directional))
+                    {
+                        continue;
+                    }
+                    if (unionLayerBits != 0u && (light.CullingMask & unionLayerBits) == 0u)
                     {
                         continue;
                     }
@@ -195,7 +266,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         Array.Resize(ref _builtinDeferredLightsScratch, rowsNeeded * BuiltInDeferredLightsTexWidth);
                     }
                     float intensity = MathF.Max(0f, light.Intensity);
-                    var color = targetIsLinear ? SrgbVectorToLinear(light.EffectiveColorRgb) : light.EffectiveColorRgb;
+                    var color = targetIsLinear ? light.EffectiveColorLinear : light.EffectiveColorRgb;
                     if (light.Kind == LightType.Directional)
                     {
                         var fwdLH = UrpRenderPipelineProvider.ConvertDirectionRhToLh(light.EffectiveDirectionRH, -NumericsVector3.UnitY);
@@ -292,7 +363,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (!_builtinGbufferResolvePipeline.IsValid)
             {
                 _builtinGbufferResolvePipeline = CreateDeferredResolvePipeline(SceneRendererBuiltinShaders.CreateStage(BuiltInSceneDeferredResolvePsBytecode.Value));
-                Span<NumericsVector4> initCb = stackalloc NumericsVector4[14];
+                Span<NumericsVector4> initCb = stackalloc NumericsVector4[38];
                 _builtinGbufferResolveCb = _device.CreateBuffer<NumericsVector4>(initCb, PreviewBufferKind.Constant, mutable: true);
             }
 
@@ -305,9 +376,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool targetIsLinear = frame.Options.UnifiedMode || _linearTargets;
             bool allGamma = builtinList.Count > 0;
             bool isHdrDeferred = builtinList.Count > 0;
+            uint unionLayerBits = 0u;
+            bool anyLightmapped = false;
+            bool allLightmapped = builtinList.Count > 0;
             for (int i = 0; i < builtinList.Count; i++)
             {
-                var mat = GetMaterialByKey(builtinList[i].MaterialKey);
+                var draw = builtinList[i];
+                if ((uint)draw.Layer < 32u) unionLayerBits |= 1u << draw.Layer;
+                if (draw.LightmapIndex >= 0) anyLightmapped = true;
+                else allLightmapped = false;
+
+                var mat = GetMaterialByKey(draw.MaterialKey);
                 if (mat.IsLinear)
                 {
                     allGamma = false;
@@ -316,12 +395,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     isHdrDeferred = false;
                 }
-                if (!allGamma && !isHdrDeferred)
-                {
-                    break;
-                }
             }
             bool convertGammaToLinear = targetIsLinear && allGamma;
+
+            var mainInfo = frame.SceneLighting?.MainLightInfo;
+            bool mainLightExcluded = mainInfo != null
+                && unionLayerBits != 0u && (mainInfo.CullingMask & unionLayerBits) == 0u;
+            bool subtractiveDedup = mainInfo?.IsSubtractive == true && anyLightmapped && allLightmapped;
 
             var lightColor = targetIsLinear ? frame.MainLightColorLinear : frame.MainLightColorGamma;
             var ambientSky = targetIsLinear ? frame.AmbientSkyLinear : ToSrgbVector(frame.AmbientSkyLinear);
@@ -332,38 +412,64 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int fogMode = frame.Options.EnableFog ? frame.ActiveFogMode : 0;
             bool hasSpecCube = frame.DefaultSpecCube.Image.IsValid;
             var specHdr = targetIsLinear ? frame.DefaultSpecCubeHdrLinear : frame.DefaultSpecCubeHdrGamma;
-            int addLightCount = UploadBuiltInDeferredAdditionalLights(frame, targetIsLinear);
+            int addLightCount = UploadBuiltInDeferredAdditionalLights(frame, targetIsLinear, unionLayerBits);
             var invVp = frame.InvViewProj;
 
-            ReadOnlySpan<NumericsVector4> cb =
-            [
-                new(invVp.M11, invVp.M12, invVp.M13, invVp.M14),
-                new(invVp.M21, invVp.M22, invVp.M23, invVp.M24),
-                new(invVp.M31, invVp.M32, invVp.M33, invVp.M34),
-                new(invVp.M41, invVp.M42, invVp.M43, invVp.M44),
-                new(frame.Eye, 1f),
-                new(frame.MainLightDirLH, 0f),
-                new(lightColor, frame.MainLightShadowStrength),
-                new(ambientSky, shadowActive && frame.ScreenSpaceShadowReady ? 1f : 0f),
-                new(ambientEq, hasSpecCube ? 1f : 0f),
-                new(ambientGnd, 0f),
-                fogParams,
-                fogColor,
-                new(convertGammaToLinear ? 1f : 0f, convertGammaToLinear ? 0f : 1f, isHdrDeferred ? 1f : 0f, fogMode),
-                new(addLightCount, ResolveSpecCubeMaxMip(frame.DefaultSpecCube.Image), specHdr.X, specHdr.Y)
-            ];
+            Span<NumericsVector4> cb = stackalloc NumericsVector4[38];
+            cb.Clear();
+            cb[0] = new(invVp.M11, invVp.M12, invVp.M13, invVp.M14);
+            cb[1] = new(invVp.M21, invVp.M22, invVp.M23, invVp.M24);
+            cb[2] = new(invVp.M31, invVp.M32, invVp.M33, invVp.M34);
+            cb[3] = new(invVp.M41, invVp.M42, invVp.M43, invVp.M44);
+            cb[4] = new(frame.Eye, 1f);
+            cb[5] = new(frame.MainLightDirLH, 0f);
+            cb[6] = new(lightColor, frame.MainLightShadowStrength);
+            cb[7] = new(ambientSky, shadowActive && frame.ScreenSpaceShadowReady ? 1f : 0f);
+            cb[8] = new(ambientEq, hasSpecCube ? 1f : 0f);
+            cb[9] = new(ambientGnd, 0f);
+            cb[10] = fogParams;
+            cb[11] = fogColor;
+            cb[12] = new(convertGammaToLinear ? 1f : 0f, convertGammaToLinear ? 0f : 1f, isHdrDeferred ? 1f : 0f, fogMode);
+            cb[13] = new(addLightCount, ResolveSpecCubeMaxMip(frame.DefaultSpecCube.Image), specHdr.X, specHdr.Y);
+            if (frame.HasMainShadowCascades && shadowActive)
+            {
+                var c = frame.MainShadowCascades;
+                var w0 = c.WorldToShadow0;
+                var w1 = c.WorldToShadow1;
+                var w2 = c.WorldToShadow2;
+                var w3 = c.WorldToShadow3;
+                MemoryMarshal.Write(MemoryMarshal.AsBytes(cb.Slice(14, 4)), in w0);
+                MemoryMarshal.Write(MemoryMarshal.AsBytes(cb.Slice(18, 4)), in w1);
+                MemoryMarshal.Write(MemoryMarshal.AsBytes(cb.Slice(22, 4)), in w2);
+                MemoryMarshal.Write(MemoryMarshal.AsBytes(cb.Slice(26, 4)), in w3);
+                cb[30] = c.SplitSphere0;
+                cb[31] = c.SplitSphere1;
+                cb[32] = c.SplitSphere2;
+                cb[33] = c.SplitSphere3;
+                cb[34] = c.SplitSqRadii;
+                cb[35] = c.CascadeBorders;
+                cb[36] = new(c.CascadeCount, frame.MainLightSoftShadows ? 1f : 0f, c.ShadowFadeScale, c.ShadowFadeBias);
+            }
+            cb[37] = new(
+                frame.PackedShadows.ShadowmapSize.X > 0f ? frame.PackedShadows.ShadowmapSize.X : 1f / 2048f,
+                frame.PackedShadows.ShadowmapSize.Y > 0f ? frame.PackedShadows.ShadowmapSize.Y : 1f / 2048f,
+                subtractiveDedup ? 1f : 0f,
+                mainLightExcluded ? 1f : 0f);
             _device.UpdateBuffer<NumericsVector4>(_builtinGbufferResolveCb, cb);
 
             var shadowTex = shadowActive && frame.ScreenSpaceShadowReady && _screenSpaceShadowTarget.IsValid
                 ? _screenSpaceShadowTarget
                 : _fallbackWhiteTex.Image;
             var specCubeTex = hasSpecCube ? frame.DefaultSpecCube.Image : EnsureHdrpBlackCube();
+            var rawShadowMap = shadowActive && _shadowMap.IsValid ? _shadowMap : _fallbackEmptyShadowMap;
+            var shadowCmp = shadowActive && _shadowComparisonSampler.IsValid ? _shadowComparisonSampler : _fallbackShadowCmpSampler;
             DrawDeferredResolve(
                 frame,
                 _builtinGbufferResolvePipeline,
                 _builtinGbufferResolveCb,
-                [_gbuffer0, _gbuffer1, _gbuffer2, _gbuffer3, _depthTexture, shadowTex, specCubeTex, _builtinDeferredLightsTex],
-                EnsureLinearClampSampler());
+                [_gbuffer0, _gbuffer1, _gbuffer2, _gbuffer3, _depthTexture, shadowTex, specCubeTex, _builtinDeferredLightsTex, rawShadowMap],
+                EnsureLinearClampSampler(),
+                secondarySampler: shadowCmp);
         }
 
         private GpuTextureHandle _hdrpLtcLutImage;
@@ -403,27 +509,110 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int hdrpGen = ResolveHdrpGeneration(frame);
             if (!_hdrpResolvePipeline.IsValid)
                 _hdrpResolvePipeline = CreateDeferredResolvePipeline(HdrpDeferredLighting.SceneFragment.Value);
-            uint lightMask = frame.SceneLighting?.MainLightInfo?.RenderingLayerMask ?? 0xFFFFu;
+            uint lightMask = frame.SceneLighting?.MainLightInfo?.RenderingLayerMask ?? uint.MaxValue;
             uint tileWords = PrepareHdrpLightTiles(frame);
-            cb[8] = new(Bits(lightMask & 0xFFFFu), Bits(tileWords), Bits(layers ? 1u : 0u), Bits(HdrpLobes(frame.SceneLighting?.MainLightInfo?.Hdrp)));
+            var cbUints = MemoryMarshal.Cast<NumericsVector4, uint>(cb);
+            cbUints[8 * 4 + 0] = lightMask;
+            cbUints[8 * 4 + 1] = tileWords;
+            cbUints[8 * 4 + 2] = layers ? 1u : 0u;
+            cbUints[8 * 4 + 3] = HdrpLobes(frame.SceneLighting?.MainLightInfo?.Hdrp);
             bool hasIbl = frame.HdrpDeferredIblCube.IsValid && frame.HdrpDeferredIblIntensity > 0f;
             cb[9] = new(
                 frame.HdrpAutoExposureActive ? -1f : frame.HdrpExposureMultiplier,
                 hasIbl ? frame.HdrpDeferredIblIntensity : 0f,
                 hasIbl ? frame.HdrpDeferredIblMaxMip : 0f,
-                Bits(frame.HdrpDeferredIblLayers & 0xFFFFu));
+                0f);
+            cbUints[9 * 4 + 3] = frame.HdrpDeferredIblLayers;
             cb[10] = frame.HdrpCascadeShadowAtlasSize;
             cb[11] = frame.HdrpShadowAtlasSize;
             cb[12] = new(frame.HdrpDirectionalShadowTintLinear, frame.HdrpDirectionalShadowActive ? frame.HdrpDirectionalShadowDimmer : 0f);
-            cb[13] = new(
-                Bits(unchecked((uint)(frame.HdrpDirectionalShadowActive ? frame.HdrpDirectionalShadowIndex : -1))),
-                Bits(frame.HdrpDirectionalShadowActive ? frame.HdrpCascadeShadowCount : 0u),
-                frame.HdrpDirectionalShadowPenumbraTint,
-                Bits((uint)hdrpGen));
+            cb[13] = new(0f, 0f, frame.HdrpDirectionalShadowPenumbraTint, 0f);
+            cbUints[13 * 4 + 0] = unchecked((uint)(frame.HdrpDirectionalShadowActive ? frame.HdrpDirectionalShadowIndex : -1));
+            cbUints[13 * 4 + 1] = frame.HdrpDirectionalShadowActive ? frame.HdrpCascadeShadowCount : 0u;
+            cbUints[13 * 4 + 3] = (uint)hdrpGen;
             var camHdrp = frame.SceneLighting?.Camera?.Hdrp;
             FillHdrpFogAndExtraResolveCb(cb, frame, skyOnlyPass: false,
                 skySolidColor: camHdrp?.ClearColorMode == Scene3DHdrpClearColorMode.Color,
                 skyBackgroundHdr: camHdrp?.BackgroundColorHdr ?? NumericsVector4.Zero);
+
+            var mainInfo = frame.SceneLighting?.MainLightInfo;
+            var dirCookieRef = mainInfo?.Hdrp?.CookieTextureRef is { IsValid: true } hCookieRef
+                ? hCookieRef
+                : (mainInfo?.CookieRef ?? Scene3DAssetRef.Empty);
+            uint dirCookieMode = 0u;
+            NumericsVector4 dirCookieRect = default;
+            if (TryResolveHdrpCookieRect(dirCookieRef, out var resolvedDirCookieRect))
+            {
+                dirCookieRect = resolvedDirCookieRect;
+                dirCookieMode = mainInfo?.Hdrp is { CookieMode: > 0 } hdCm ? (uint)hdCm.CookieMode : 2u;
+            }
+
+            uint filterTier = 0u;
+            uint blockerSamples = 0u;
+            uint filterSamples = 0u;
+            float minPenumbraTexels = 0.5f;
+            float angularDiameterDeg = mainInfo?.Hdrp?.AngularDiameter ?? Scene3DHdrpLight.DefaultAngularDiameter;
+            if (frame.SceneLighting?.Environment?.ShaderVectors is { } shaderVecs)
+            {
+                if (shaderVecs.TryGetValue("_HdrpShadowFilterParams", out var hdrpFilter) && hdrpFilter.W > 0.5f)
+                {
+                    int dirQual = (int)MathF.Round(hdrpFilter.X);
+                    filterTier = dirQual switch { 0 => 1u, 1 => 2u, >= 2 => 3u, _ => 2u };
+                }
+                if (shaderVecs.TryGetValue("_HdrpDirPcssParams", out var hdrpPcss))
+                {
+                    if (hdrpPcss.X > 0.5f) blockerSamples = (uint)Math.Clamp((int)MathF.Round(hdrpPcss.X), 1, 255);
+                    if (hdrpPcss.Y > 0.5f) filterSamples = (uint)Math.Clamp((int)MathF.Round(hdrpPcss.Y), 1, 255);
+                    if (hdrpPcss.Z >= 0f && float.IsFinite(hdrpPcss.Z)) minPenumbraTexels = hdrpPcss.Z;
+                    if (hdrpPcss.W is >= 0f and <= 90f) angularDiameterDeg = hdrpPcss.W;
+                }
+            }
+            if (filterTier == 0u)
+            {
+                if (mainInfo?.ShadowType == 1) filterTier = 1u;
+                else if (frame.SceneLighting?.Environment?.ShadowSettings is { SoftShadows: false }) filterTier = 1u;
+                else if (frame.SceneLighting?.Environment?.ShadowSettings is { SoftShadows: true, SoftShadowQuality: >= 3 }) filterTier = 3u;
+                else filterTier = 2u;
+            }
+            if (filterTier == 3u)
+            {
+                if (blockerSamples == 0u) blockerSamples = 16u;
+                if (filterSamples == 0u) filterSamples = 16u;
+            }
+            uint shadowFilterParams = (filterTier & 15u) | ((blockerSamples & 255u) << 4) | ((filterSamples & 255u) << 12);
+
+            bool hasShadowMaskTex = frame.HdrpShadowMaskTarget.IsValid;
+            bool hasLightmapMaskTex = frame.HdrpLightmapMaskTarget.IsValid;
+            bool isDistanceShadowMask = frame.SceneLighting?.Environment?.ShadowSettings?.ShadowmaskMode == 1;
+            bool isSubtractiveDedup = mainInfo?.IsSubtractive == true;
+            int dirMaskCh = mainInfo != null ? ResolveHdrpShadowMaskChannel(mainInfo) : -1;
+            uint shadowMaskFlags = 0u;
+            if (hasShadowMaskTex) shadowMaskFlags |= 1u;
+            if (isDistanceShadowMask) shadowMaskFlags |= 2u;
+            if (isSubtractiveDedup) shadowMaskFlags |= 4u;
+            if (dirMaskCh >= 0) shadowMaskFlags |= (uint)(dirMaskCh + 1) << 4;
+            if (hasLightmapMaskTex) shadowMaskFlags |= 128u;
+
+            float tanHalfAngular = MathF.Tan(angularDiameterDeg * (MathF.PI / 360f));
+            var dirRight = mainInfo?.Hdrp?.RightLH ?? default;
+            var dirUp = mainInfo?.Hdrp?.UpLH ?? default;
+            float invCookieX = mainInfo is { CookieSize2D.X: > 1e-4f } ? 1f / mainInfo.CookieSize2D.X : 1f;
+            float invCookieY = mainInfo is { CookieSize2D.Y: > 1e-4f } ? 1f / mainInfo.CookieSize2D.Y : 1f;
+            var dirOriginRws = mainInfo != null
+                && mainInfo.DirectionRH != default
+                && mainInfo.DirectionOrPositionRH != mainInfo.DirectionRH
+                ? UrpRenderPipelineProvider.ConvertPointRhToLh(mainInfo.DirectionOrPositionRH) - frame.Eye
+                : -frame.Eye;
+
+            cb[28] = dirCookieRect;
+            cbUints[29 * 4 + 0] = dirCookieMode;
+            cbUints[29 * 4 + 1] = shadowFilterParams;
+            cbUints[29 * 4 + 2] = shadowMaskFlags;
+            cbUints[29 * 4 + 3] = 0u;
+            cb[30] = new(tanHalfAngular, 0f, 1f, minPenumbraTexels);
+            cb[31] = new(dirRight, invCookieX);
+            cb[32] = new(dirUp, invCookieY);
+            cb[33] = new(dirOriginRws, 0f);
 
             if (!_hdrpResolveCb.IsValid)
                 _hdrpResolveCb = _device.CreateBuffer<NumericsVector4>(cb, PreviewBufferKind.Constant, mutable: true);
@@ -451,18 +640,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ? _hdrpAoTexture : EnsureHdrpBlack2DArray();
             var expTex = _hdrpExposureTexture.IsValid
                 ? _hdrpExposureTexture : EnsureHdrpNeutralAutoExpTexture();
+            var shadowMaskTex = hasShadowMaskTex ? frame.HdrpShadowMaskTarget : EnsureHdrpWhite2D();
+            var lightmapMaskTex = hasLightmapMaskTex ? frame.HdrpLightmapMaskTarget : EnsureHdrpBlack2D();
+            var dirShadowBuffer = GetOrUpdateHdrpDirectionalShadowDataBuffer(HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14);
 
             ReadOnlySpan<GpuTextureHandle> inputs = [_gbuffer0, _gbuffer1, _gbuffer2, _gbuffer3, _depthTexture, layers ? _hdrpLightLayerTarget : default];
             ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structured =
             [
                 (6, tileWords == 0 ? default : _hdrpLightBuffer),
                 (7, tileWords == 0 ? default : _hdrpTileBuffer),
-                (11, _hdrpDirectionalShadowDataBuffer),
+                (11, dirShadowBuffer),
                 (12, _hdrpShadowDatasBuffer),
                 (16, _hdrpActiveProbesBuffer)
             ];
             ReadOnlySpan<(int Slot, GpuTextureHandle Texture)> extraTextures =
-                [(8, envCube), (9, cascadeAtlas), (10, punctualAtlas), (13, _hdrpLtcLutImage), (14, fgd), (15, cookieAtlas), (17, probeCubes), (18, aoTex), (19, expTex)];
+                [(8, envCube), (9, cascadeAtlas), (10, punctualAtlas), (13, _hdrpLtcLutImage), (14, fgd), (15, cookieAtlas), (17, probeCubes), (18, aoTex), (19, expTex), (20, shadowMaskTex), (21, lightmapMaskTex)];
             DrawDeferredResolve(frame, _hdrpResolvePipeline, _hdrpResolveCb, inputs,
                 sampler: _cubemapLinearClampSampler,
                 structuredInputs: structured,
@@ -595,134 +787,201 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
 
         private static readonly byte[] BuiltInDeferredResolvePsDxbcBytes = Convert.FromBase64String(
-        "RFhCQ4wfDA9HarEV9d8kA1MFRIwBAAAAeCUAAAUAAAA0AAAABAQAAFwEAACQBAAA/CQAAFJERUbIAwAAAQAAAOABAAAKAAAAHAAA" +
-        "AAAE//8AgQAAnQMAAFwBAAADAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAABAAAAaAEAAAIAAAAFAAAABAAAAP////8AAAAAAQAAAA0A" +
-        "AABxAQAAAgAAAAUAAAAEAAAA/////wEAAAABAAAADQAAAHoBAAACAAAABQAAAAQAAAD/////AgAAAAEAAAANAAAAgwEAAAIAAAAF" +
-        "AAAABAAAAP////8DAAAAAQAAAA0AAACMAQAAAgAAAAUAAAAEAAAA/////wQAAAABAAAADQAAAJcBAAACAAAABQAAAAQAAAD/////" +
-        "BQAAAAEAAAANAAAAqQEAAAIAAAAFAAAACQAAAP////8GAAAAAQAAAA0AAACzAQAAAgAAAAUAAAAEAAAA/////wcAAAABAAAADQAA" +
-        "AMcBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAABAAAATGluZWFyQ2xhbXAAR0J1ZmZlcjAAR0J1ZmZlcjEAR0J1ZmZlcjIAR0J1" +
-        "ZmZlcjMAU2NlbmVEZXB0aABTY3JlZW5TcGFjZVNoYWRvdwBTcGVjQ3ViZTAAQWRkaXRpb25hbExpZ2h0c1RleABCdWlsdEluRGVm" +
-        "ZXJyZWRSZXNvbHZlQ2IAxwEAAAsAAAD4AQAA4AAAAAAAAAAAAAAAAAMAAAAAAABAAAAAAgAAAAwDAAAAAAAAHAMAAEAAAAAQAAAA" +
-        "AgAAACgDAAAAAAAAOAMAAFAAAAAQAAAAAgAAACgDAAAAAAAARQMAAGAAAAAQAAAAAgAAACgDAAAAAAAAVAMAAHAAAAAQAAAAAgAA" +
-        "ACgDAAAAAAAAXwMAAIAAAAAQAAAAAgAAACgDAAAAAAAAbgMAAJAAAAAQAAAAAgAAACgDAAAAAAAAfAMAAKAAAAAQAAAAAgAAACgD" +
-        "AAAAAAAAhgMAALAAAAAQAAAAAgAAACgDAAAAAAAAjwMAAMAAAAAQAAAAAgAAACgDAAAAAAAAlgMAANAAAAAQAAAAAgAAACgDAAAA" +
-        "AAAASW52Vmlld1Byb2oAAgADAAQABAAAAAAAAAAAAENhbWVyYVBvcwCrqwEAAwABAAQAAAAAAAAAAABNYWluTGlnaHREaXIATWFp" +
-        "bkxpZ2h0Q29sb3IAQW1iaWVudFNreQBBbWJpZW50RXF1YXRvcgBBbWJpZW50R3JvdW5kAEZvZ1BhcmFtcwBGb2dDb2xvcgBGbGFn" +
-        "czAARmxhZ3MxAE1pY3Jvc29mdCAoUikgSExTTCBTaGFkZXIgQ29tcGlsZXIgMTAuMQCrq6tJU0dOUAAAAAIAAAAIAAAAOAAAAAAA" +
-        "AAABAAAAAwAAAAAAAAAPAwAARAAAAAAAAAAAAAAAAwAAAAEAAAADAwAAU1ZfUG9zaXRpb24AVEVYQ09PUkQAq6urT1NHTiwAAAAB" +
-        "AAAACAAAACAAAAAAAAAAAAAAAAMAAAAAAAAADwAAAFNWX1RhcmdldACrq1NIRFJkIAAAQAAAABkIAABZAAAERo4gAAAAAAAOAAAA" +
-        "WgAAAwBgEAAAAAAAWBgABABwEAAAAAAAVVUAAFgYAAQAcBAAAQAAAFVVAABYGAAEAHAQAAIAAABVVQAAWBgABABwEAADAAAAVVUA" +
-        "AFgYAAQAcBAABAAAAFVVAABYGAAEAHAQAAUAAABVVQAAWDAABABwEAAGAAAAVVUAAFgYAAQAcBAABwAAAFVVAABkIAAEMhAQAAAA" +
-        "AAABAAAAYhAAAzIQEAABAAAAZQAAA/IgEAAAAAAAaAAAAhMAAAAbAAAFMgAQAAAAAABGEBAAAAAAADYAAAjCABAAAAAAAAJAAAAA" +
-        "AAAAAAAAAAAAAAAAAAAALQAAB/IAEAABAAAARg8QAAAAAABGfhAAAgAAADEAAAeCABAAAQAAAAoAEAABAAAAAUAAAAAAwL8NAAQD" +
-        "OgAQAAEAAAAyAAAPcgAQAAEAAABGAhAAAQAAAAJAAAAAAABAAAAAQAAAAEAAAAAAAkAAAAAAgL8AAIC/AACAvwAAAAAQAAAHggAQ" +
-        "AAEAAABGAhAAAQAAAEYCEAABAAAAMQAABxIAEAACAAAAAUAAAL03hjU6ABAAAQAAAEQAAAWCABAAAQAAADoAEAABAAAAOAAAB3IA" +
-        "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" +
-        "DAAAAJYHEAAFAAAARgIQAA0AAAAQAAAHggAQAA0AAABGAhAADAAAAEYCEAAMAAAAMQAABxIAEAAOAAAAAUAAAAAAAAA6ABAADQAA" +
-        "AEQAAAWCABAADQAAADoAEAANAAAAOAAAB3IAEAAMAAAARgIQAAwAAAD2DxAADQAAADcAAAlyABAADAAAAAYAEAAOAAAARgIQAAwA" +
-        "AABGAhAAAQAAABAgAAeCABAADQAAAEYCEAABAAAARgIQAAwAAAAQIAAHEgAQAAwAAABGAhAADQAAAEYCEAAMAAAAOAAAByIAEAAM" +
-        "AAAAOgAQAA0AAAA6ABAADQAAADIAAAkiABAADAAAABoAEAAMAAAAKgAQAAcAAAABQAAAAACAPzgAAAciABAADAAAABoAEAAMAAAA" +
-        "GgAQAAwAAAAOAAAHIgAQAAwAAAAKABAABQAAABoAEAAMAAAAMgAACUIAEAAMAAAAGgAQAAcAAAA6ABAACAAAADoAEAAHAAAADgAA" +
-        "B0IAEAAMAAAAGgAQAAcAAAAqABAADAAAAAAAAAgSABAADAAAAAoAEIBBAAAADAAAAAFAAAAAAIA/OAAABxIAEAANAAAACgAQAAwA" +
-        "AAAKABAADAAAADgAAAcSABAADQAAAAoAEAANAAAACgAQAA0AAAA4AAAHEgAQAAwAAAAKABAADAAAAAoAEAANAAAAMgAACXIAEAAN" +
-        "AAAARgIQAAoAAAAGABAADAAAAEYCEAADAAAAOAAABxIAEAAMAAAACgAQAAkAAAAaABAADAAAADgAAAcSABAADAAAACoAEAAMAAAA" +
-        "CgAQAAwAAAA4AAAHcgAQAAwAAAAGABAADAAAAEYCEAANAAAAOAAABxIAEAANAAAAGgAQAAcAAAAKABAABwAAADQAAAcSABAADQAA" +
-        "AAoAEAANAAAAAUAAABe30TgOAAAHcgAQAAwAAABGAhAADAAAAAYAEAANAAAAAAAAB3IAEAAMAAAARgIQAAIAAABGAhAADAAAADgA" +
-        "AAeyABAACwAAAEYMEAALAAAARggQAAwAAAA4AAAHsgAQAAsAAABWBRAABwAAAEYMEAALAAAAAQAAB7IAEAALAAAA9g8QAAoAAABG" +
-        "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");
+        "RFhCQ7gk/1kPRp2yp2er2XJ6AV4BAAAAdEQAAAUAAAA0AAAAEAcAAGgHAACcBwAA2EMAAFJERUbUBgAAAQAAAGQCAAAMAAAAPAAAAAAF//8AgQAAqgYAAFJE" +
+        "MTE8AAAAGAAAACAAAAAoAAAAJAAAAAwAAAAAAAAAvAEAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAEAAADIAQAAAwAAAAAAAAAAAAAAAAAAAAEAAAABAAAA" +
+        "AwAAANkBAAACAAAABQAAAAQAAAD/////AAAAAAEAAAANAAAA4gEAAAIAAAAFAAAABAAAAP////8BAAAAAQAAAA0AAADrAQAAAgAAAAUAAAAEAAAA/////wIA" +
+        "AAABAAAADQAAAPQBAAACAAAABQAAAAQAAAD/////AwAAAAEAAAANAAAA/QEAAAIAAAAFAAAABAAAAP////8EAAAAAQAAAAEAAAAIAgAAAgAAAAUAAAAEAAAA" +
+        "/////wUAAAABAAAADQAAABoCAAACAAAABQAAAAkAAAD/////BgAAAAEAAAANAAAAJAIAAAIAAAAFAAAABAAAAP////8HAAAAAQAAAA0AAAA4AgAAAgAAAAUA" +
+        "AAAEAAAA/////wgAAAABAAAAAQAAAEsCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAABAAAATGluZWFyQ2xhbXAAU2hhZG93Q21wU2FtcGxlcgBHQnVmZmVy" +
+        "MABHQnVmZmVyMQBHQnVmZmVyMgBHQnVmZmVyMwBTY2VuZURlcHRoAFNjcmVlblNwYWNlU2hhZG93AFNwZWNDdWJlMABBZGRpdGlvbmFsTGlnaHRzVGV4AE1h" +
+        "aW5MaWdodFNoYWRvd21hcABCdWlsdEluRGVmZXJyZWRSZXNvbHZlQ2IASwIAABEAAAB8AgAAYAIAAAAAAAAAAAAAJAUAAAAAAABAAAAAAgAAADwFAAAAAAAA" +
+        "/////wAAAAD/////AAAAAGAFAABAAAAAEAAAAAIAAAB0BQAAAAAAAP////8AAAAA/////wAAAACYBQAAUAAAABAAAAACAAAAdAUAAAAAAAD/////AAAAAP//" +
+        "//8AAAAApQUAAGAAAAAQAAAAAgAAAHQFAAAAAAAA/////wAAAAD/////AAAAALQFAABwAAAAEAAAAAIAAAB0BQAAAAAAAP////8AAAAA/////wAAAAC/BQAA" +
+        "gAAAABAAAAACAAAAdAUAAAAAAAD/////AAAAAP////8AAAAAzgUAAJAAAAAQAAAAAgAAAHQFAAAAAAAA/////wAAAAD/////AAAAANwFAACgAAAAEAAAAAIA" +
+        "AAB0BQAAAAAAAP////8AAAAA/////wAAAADmBQAAsAAAABAAAAACAAAAdAUAAAAAAAD/////AAAAAP////8AAAAA7wUAAMAAAAAQAAAAAgAAAHQFAAAAAAAA" +
+        "/////wAAAAD/////AAAAAPYFAADQAAAAEAAAAAIAAAB0BQAAAAAAAP////8AAAAA/////wAAAAD9BQAA4AAAAAABAAACAAAAFAYAAAAAAAD/////AAAAAP//" +
+        "//8AAAAAOAYAAOABAABAAAAAAgAAAEgGAAAAAAAA/////wAAAAD/////AAAAAGwGAAAgAgAAEAAAAAIAAAB0BQAAAAAAAP////8AAAAA/////wAAAAB5BgAA" +
+        "MAIAABAAAAACAAAAdAUAAAAAAAD/////AAAAAP////8AAAAAiAYAAEACAAAQAAAAAgAAAHQFAAAAAAAA/////wAAAAD/////AAAAAJYGAABQAgAAEAAAAAIA" +
+        "AAB0BQAAAAAAAP////8AAAAA/////wAAAABJbnZWaWV3UHJvagBmbG9hdDR4NACrq6sCAAMABAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAFAABDYW1l" +
+        "cmFQb3MAZmxvYXQ0AKurqwEAAwABAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAagUAAE1haW5MaWdodERpcgBNYWluTGlnaHRDb2xvcgBBbWJpZW50U2t5" +
+        "AEFtYmllbnRFcXVhdG9yAEFtYmllbnRHcm91bmQARm9nUGFyYW1zAEZvZ0NvbG9yAEZsYWdzMABGbGFnczEAQ2FzY2FkZVdvcmxkVG9TaGFkb3cAq6sCAAMA" +
+        "BAAEAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAFAABTcGxpdFNwaGVyZXMAq6urAQADAAEABAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABqBQAAU3BsaXRT" +
+        "cVJhZGlpAENhc2NhZGVCb3JkZXJzAENhc2NhZGVQYXJhbXMAU2hhZG93VGV4ZWxBbmRGbGFncwBNaWNyb3NvZnQgKFIpIEhMU0wgU2hhZGVyIENvbXBpbGVy" +
+        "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" +
+        "CgAQAAIAAAAxAAAIEgAQAAIAAAABQAAAAADAPwqAIAAAAAAAJAAAADEAAAgSABAAAwAAAAFAAAAXt9E4OoAgAAAAAAAGAAAAAQAABxIAEAACAAAACgAQAAIA" +
+        "AAAKABAAAwAAAB8ABAMKABAAAgAAABsAAAYSABAAAgAAAAqAIAAAAAAAJAAAACUAAAcSABAAAgAAAAoAEAACAAAAAUAAAAQAAAAiAAAK8gAQAAcAAAACQAAA" +
+        "AAAAAAEAAAACAAAAAwAAAAYAEAACAAAAAAAACXIAEAAIAAAARgIQAAUAAABGgiCAQQAAAAAAAAAeAAAAEAAABxIAEAADAAAARgIQAAgAAABGAhAACAAAADEA" +
+        "AAvyABAACAAAAAJAAAC9N4Y1vTeGNb03hjW9N4Y1Ro4gAAAAAAAiAAAAHQAACBIAEAAJAAAACoAgAAAAAAAiAAAACgAQAAMAAAABAAAHEgAQAAgAAAAKABAA" +
+        "CAAAAAoAEAAJAAAAOwAABRIAEAAJAAAACgAQAAgAAAAOAAAIEgAQAAMAAAAKABAAAwAAAAqAIAAAAAAAIgAAAAEAAAciABAACQAAAAoAEAADAAAACgAQAAgA" +
+        "AAA3AAAMMgAQAAkAAAAGABAABwAAAEYAEAAJAAAAAkAAAP////8AAAAAAAAAAAAAAAAiAAAHEgAQAAMAAAAKABAACQAAAAFAAAAAAAAAAQAABxIAEAADAAAA" +
+        "CgAQAAMAAAAaABAABwAAAAAAAAlyABAACgAAAEYCEAAFAAAARoIggEEAAAAAAAAAHwAAABAAAAcSABAABwAAAEYCEAAKAAAARgIQAAoAAAAdAAAIIgAQAAcA" +
+        "AAAagCAAAAAAACIAAAAKABAABwAAAAEAAAciABAABwAAABoAEAAHAAAAGgAQAAgAAAAOAAAIIgAQAAoAAAAKABAABwAAABqAIAAAAAAAIgAAADYAAAhSABAA" +
+        "CgAAAAJAAAABAAAAAAAAAAIAAAAAAAAANwAACTIAEAAHAAAAVgUQAAcAAABGABAACgAAAEYAEAAJAAAANwAACTIAEAAHAAAABgAQAAMAAABGABAABwAAAEYA" +
+        "EAAJAAAAIgAABxIAEAADAAAACgAQAAcAAAABQAAAAAAAAAEAAAcSABAAAwAAAAoAEAADAAAAKgAQAAcAAAAAAAAJcgAQAAkAAABGAhAABQAAAEaCIIBBAAAA" +
+        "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");
 
         private static byte[] BuildBuiltInSceneDeferredResolvePsDxbc() => BuiltInDeferredResolvePsDxbcBytes;
     }

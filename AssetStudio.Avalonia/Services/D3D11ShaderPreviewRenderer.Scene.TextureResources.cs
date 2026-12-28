@@ -561,6 +561,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 AddTextureId(ids, lm.ShadowMask.Image);
             }
 
+            foreach (var lm in _dynamicLightmaps.Values)
+            {
+                AddTextureId(ids, lm.Color.Image);
+                AddTextureId(ids, lm.Dir.Image);
+                AddTextureId(ids, lm.ShadowMask.Image);
+            }
+
+            foreach (var cookie in _hdrpCookieTiles)
+            {
+                AddTextureId(ids, cookie.Source.Image);
+            }
+
             for (int i = 0; i < _reflectionProbes.Count; i++)
             {
                 var probe = _reflectionProbes[i];
@@ -633,10 +645,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             AddTextureId(ids, _builtinGammaOpaqueCopy.Image);
             AddTextureId(ids, _shadowMap);
             AddTextureId(ids, _staticShadowMap);
+            AddTextureId(ids, _additionalShadowAtlas);
+            AddTextureId(ids, _staticAdditionalShadowAtlas);
             AddTextureId(ids, _screenSpaceShadowTarget);
             AddTextureId(ids, _hdrpCascadeShadowAtlas);
             AddTextureId(ids, _hdrpStaticCascadeShadowAtlas);
             AddTextureId(ids, _hdrpPunctualShadowAtlas);
+            AddTextureId(ids, _hdrpStaticPunctualShadowAtlas);
             AddTextureId(ids, _hdrpShadowDummyDepth);
             AddTextureId(ids, _hdrpCookieAtlas);
             AddTextureId(ids, _hdrpCookieScratchA);
@@ -679,6 +694,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             AddTextureId(ids, _apvShL1XTex);
             AddTextureId(ids, _apvShL1YTex);
             AddTextureId(ids, _apvShL1ZTex);
+            AddTextureId(ids, _apvResL0L1RxTex);
+            AddTextureId(ids, _apvResL1GL1RyTex);
+            AddTextureId(ids, _apvResL1BL1RzTex);
+            AddTextureId(ids, _apvValidityTex);
+            AddTextureId(ids, _apvSkyOcclusionTex);
+            AddTextureId(ids, _apvFallbackIndex3DTex);
+            AddTextureId(ids, _apvFallbackCellIndices2DTex);
+            for (int i = 0; i < _lppvVolumesList.Count; i++)
+            {
+                AddTextureId(ids, _lppvVolumesList[i].TextureHandle);
+            }
             AddTextureId(ids, _volumetricFogFroxel3D);
             AddTextureId(ids, _pickColorTarget);
             AddTextureId(ids, _pickDepthTarget);
@@ -1343,6 +1369,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
+            foreach (var lm in _dynamicLightmaps.Values)
+            {
+                if (lm.Color.Image == handle || lm.Dir.Image == handle || lm.ShadowMask.Image == handle)
+                {
+                    return true;
+                }
+            }
+
+            foreach (var cookie in _hdrpCookieTiles)
+            {
+                if (cookie.Source.Image == handle)
+                {
+                    return true;
+                }
+            }
+
             return false;
         }
 
@@ -1596,8 +1638,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (mat.AlphaTestShadowBaseMap.Image == evictedHandle)
                 {
                     mat.AlphaTestShadowBaseMap = default;
+                    mat.AlphaTestShadowMapEvicted = true;
                     mat.ShadowRevision = ++_shadowResourceRevision;
                     RecordEvictedMaterialKey(mat.Key, evictedMaterialKeysOut, evictedMaterialKeySet);
+                    if (_warnedPassErrors.Add((mat.Key, "AlphaTestShadowEvicted")))
+                    {
+                        Logger.Warning($"Alpha-cutout shadow map evicted for material '{mat.Scene.ShaderName}'; deferring cutout fallback shadow until re-fetched.");
+                    }
                     if (trackForRebind)
                     {
                         if (!string.IsNullOrEmpty(evictedKey.AssetCacheKey))
@@ -1882,6 +1929,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (mat.AlphaTestShadowBaseMap.Image == oldHandle)
                 {
                     mat.AlphaTestShadowBaseMap = newGpu;
+                    mat.AlphaTestShadowMapEvicted = false;
+                    _warnedPassErrors.Remove((mat.Key, "AlphaTestShadowEvicted"));
                     matTouched = true;
                 }
 
@@ -2254,6 +2303,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         if (mat.DenseSlot < _materialSlotHighWater && ReferenceEquals(_denseMaterials[mat.DenseSlot], mat))
                         {
                             mat.AlphaTestShadowBaseMap = restoredGpu;
+                            mat.AlphaTestShadowMapEvicted = false;
+                            _warnedPassErrors.Remove((mat.Key, "AlphaTestShadowEvicted"));
                             mat.ShadowRevision = ++_shadowResourceRevision;
                             reboundAny = true;
                         }
@@ -2353,6 +2404,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         if (mat.DenseSlot < _materialSlotHighWater && ReferenceEquals(_denseMaterials[mat.DenseSlot], mat))
                         {
                             mat.AlphaTestShadowBaseMap = restoredGpu;
+                            mat.AlphaTestShadowMapEvicted = false;
+                            _warnedPassErrors.Remove((mat.Key, "AlphaTestShadowEvicted"));
                             mat.ShadowRevision = ++_shadowResourceRevision;
                             reboundAny = true;
                         }

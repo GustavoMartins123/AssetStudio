@@ -906,6 +906,44 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return bestIndex;
         }
 
+        private long _lastBatchLightProbeFieldGeneration = -1;
+        private int _lastBatchLightProbeItemIndex = -1;
+        private NumericsVector3 _lastBatchLightProbeAnchor;
+        private bool _lastBatchLightProbeValid;
+        private UnityShaderShVectors _lastBatchLightProbeSh;
+        private NumericsVector4 _lastBatchLightProbeOcc;
+        private long _lastBatchUrpLiFrameId = -1;
+        private int _lastBatchUrpLiCount = -1;
+        private int _lastBatchUrpLiItemIndex = -1;
+        private NumericsVector3 _lastBatchUrpLiCenter;
+        private CachedPerObjectLightIndices _lastBatchUrpLiValue;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryGetCachedLightProbeForBatch(
+            in Scene3DShaderDraw draw,
+            NumericsVector3 anchor,
+            out UnityShaderShVectors sh,
+            out NumericsVector4 occlusion)
+        {
+            if (_lastBatchLightProbeFieldGeneration == _lightProbeFieldGeneration
+                && _lastBatchLightProbeItemIndex == draw.ItemIndex
+                && _lastBatchLightProbeAnchor == anchor)
+            {
+                sh = _lastBatchLightProbeSh;
+                occlusion = _lastBatchLightProbeOcc;
+                return _lastBatchLightProbeValid;
+            }
+
+            bool found = TryGetCachedLightProbeForDraw(in draw, anchor, out sh, out occlusion);
+            _lastBatchLightProbeFieldGeneration = _lightProbeFieldGeneration;
+            _lastBatchLightProbeItemIndex = draw.ItemIndex;
+            _lastBatchLightProbeAnchor = anchor;
+            _lastBatchLightProbeValid = found;
+            _lastBatchLightProbeSh = sh;
+            _lastBatchLightProbeOcc = occlusion;
+            return found;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool CanBatchRealColorItems(
             in Scene3DShaderDraw first,
@@ -933,6 +971,90 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && (_lightmaps.ContainsKey(first.LightmapIndex) || _lightmaps.ContainsKey(candidate.LightmapIndex)))
             {
                 return false;
+            }
+            if (instPass.UsesPerDrawLightmap || instPass.HasPerInstanceDynamicLightmapST)
+            {
+                if (candidate.DynamicLightmapIndex != first.DynamicLightmapIndex
+                    && (_dynamicLightmaps.ContainsKey(first.DynamicLightmapIndex) || _dynamicLightmaps.ContainsKey(candidate.DynamicLightmapIndex)))
+                {
+                    return false;
+                }
+                if (instPass.RequiresSameDynamicLightmapST
+                    && first.DynamicLightmapIndex >= 0
+                    && _dynamicLightmaps.ContainsKey(first.DynamicLightmapIndex)
+                    && candidate.DynamicLightmapScaleOffset != first.DynamicLightmapScaleOffset)
+                {
+                    return false;
+                }
+            }
+            if (instPass.UsesPerDrawLightProbes && (_lightProbeField != null || _lppvInfos.Count > 0))
+            {
+                bool bothSampleSameLightmap = instPass.UsesPerDrawLightmap
+                    && first.LightmapIndex >= 0
+                    && candidate.LightmapIndex == first.LightmapIndex
+                    && _lightmaps.ContainsKey(first.LightmapIndex);
+                if (!bothSampleSameLightmap)
+                {
+                    bool hasShadowmaskOrMainOcc = _hasSceneShadowmask
+                        || (frameCtx.SceneLighting?.MainLightInfo?.OcclusionMaskChannel is >= 0 and <= 3);
+                    bool checkScalarSh = instPass.HasScalarProbeSh;
+                    bool checkScalarOcc = instPass.HasScalarProbesOcclusion && hasShadowmaskOrMainOcc;
+                    bool canMixNonLppvUsage = !checkScalarSh && !checkScalarOcc
+                        && first.LightProbeUsage != 2 && candidate.LightProbeUsage != 2;
+
+                    if ((candidate.LightProbeUsage != first.LightProbeUsage
+                            || candidate.LightProbeVolumeOverridePathId != first.LightProbeVolumeOverridePathId
+                            || (first.LightProbeVolumeOverridePathId != 0 && !string.Equals(
+                                candidate.LightProbeVolumeOverrideSourceFileName,
+                                first.LightProbeVolumeOverrideSourceFileName, StringComparison.OrdinalIgnoreCase)))
+                        && !canMixNonLppvUsage)
+                    {
+                        return false;
+                    }
+                    if (first.LightProbeUsage == 1 && candidate.LightProbeUsage == 1
+                        && first.LightmapIndex < 0 && candidate.LightmapIndex < 0
+                        && _lightProbeField != null
+                        && (checkScalarSh || checkScalarOcc))
+                    {
+                        var firstAnchor = first.HasProbeAnchor
+                            ? first.ProbeAnchorWorldUnity
+                            : (first.WorldBoundsExtentUnity != default || first.WorldCenterUnity != default
+                                ? first.WorldCenterUnity
+                                : new NumericsVector3(first.WorldUnity.M41, first.WorldUnity.M42, first.WorldUnity.M43));
+                        var candAnchor = candidate.HasProbeAnchor
+                            ? candidate.ProbeAnchorWorldUnity
+                            : (candidate.WorldBoundsExtentUnity != default || candidate.WorldCenterUnity != default
+                                ? candidate.WorldCenterUnity
+                                : new NumericsVector3(candidate.WorldUnity.M41, candidate.WorldUnity.M42, candidate.WorldUnity.M43));
+                        if (!TryGetCachedLightProbeForBatch(in first, firstAnchor, out var firstSh, out var firstOcc)
+                            || !TryGetCachedLightProbeForDraw(in candidate, candAnchor, out var candSh, out var candOcc)
+                            || (checkScalarSh && firstSh != candSh)
+                            || (checkScalarOcc && firstOcc != candOcc))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (first.LightProbeUsage == 2 && candidate.LightProbeUsage == 2
+                        && first.LightmapIndex < 0 && candidate.LightmapIndex < 0)
+                    {
+                        var firstAnchor = first.HasProbeAnchor
+                            ? first.ProbeAnchorWorldUnity
+                            : (first.WorldBoundsExtentUnity != default || first.WorldCenterUnity != default
+                                ? first.WorldCenterUnity
+                                : new NumericsVector3(first.WorldUnity.M41, first.WorldUnity.M42, first.WorldUnity.M43));
+                        var candAnchor = candidate.HasProbeAnchor
+                            ? candidate.ProbeAnchorWorldUnity
+                            : (candidate.WorldBoundsExtentUnity != default || candidate.WorldCenterUnity != default
+                                ? candidate.WorldCenterUnity
+                                : new NumericsVector3(candidate.WorldUnity.M41, candidate.WorldUnity.M42, candidate.WorldUnity.M43));
+                        var firstLppv = ResolveLppvVolumeForDraw(in first, firstAnchor);
+                        var candLppv = ResolveLppvVolumeForDraw(in candidate, candAnchor);
+                        if (!ReferenceEquals(firstLppv, candLppv))
+                        {
+                            return false;
+                        }
+                    }
+                }
             }
             if (instPass.UsesPerDrawSpecCube)
             {
@@ -964,7 +1086,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             if (instPass.HasScalarUrpLightIndices && frameCtx.PackedAdditionalLinear.Count > 0)
             {
-                var liFirst = ResolveUrpLightIndicesForBatch(in first, frameCtx);
+                var liFirst = ResolveFirstUrpLightIndicesForBatch(in first, frameCtx);
                 var liCand = ResolveUrpLightIndicesForBatch(in candidate, frameCtx);
                 if (liFirst.LightData != liCand.LightData
                     || liFirst.LightIndices0 != liCand.LightIndices0
@@ -990,6 +1112,30 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
             return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private CachedPerObjectLightIndices ResolveFirstUrpLightIndicesForBatch(in Scene3DShaderDraw draw, SceneFrameContext frameCtx)
+        {
+            var center = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
+                ? draw.WorldCenterUnity
+                : new NumericsVector3(draw.WorldUnity.M41, draw.WorldUnity.M42, draw.WorldUnity.M43);
+            int lightCount = frameCtx.PackedAdditionalLinear.Count;
+            if (_lastBatchUrpLiFrameId == frameCtx.FrameId
+                && _lastBatchUrpLiCount == lightCount
+                && _lastBatchUrpLiItemIndex == draw.ItemIndex
+                && _lastBatchUrpLiCenter == center)
+            {
+                return _lastBatchUrpLiValue;
+            }
+
+            var value = ResolveUrpLightIndicesForBatch(in draw, frameCtx);
+            _lastBatchUrpLiFrameId = frameCtx.FrameId;
+            _lastBatchUrpLiCount = lightCount;
+            _lastBatchUrpLiItemIndex = draw.ItemIndex;
+            _lastBatchUrpLiCenter = center;
+            _lastBatchUrpLiValue = value;
+            return value;
         }
 
         private CachedPerObjectLightIndices ResolveUrpLightIndicesForBatch(in Scene3DShaderDraw draw, SceneFrameContext frameCtx)

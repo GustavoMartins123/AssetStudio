@@ -19,13 +19,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         [StructLayout(LayoutKind.Sequential)]
         private readonly record struct HdrpGpuLight(
             Vec4 PositionRange,
-            Vec4 ColorLayers,
+            Vec3 ColorLinearIntensity,
+            uint LightLayers,
             Vec4 ForwardAngle,
-            Vec4 Attenuation,
+            Vec3 AttenuationParams,
+            uint AttenuationFlags,
             Vec4 ShadowTintDimmer,
-            Vec4 ShadowMeta,
+            int ShadowIndex,
+            uint GpuLightType,
+            float PenumbraTint,
+            float Range,
             Vec4 RightIesCut,
-            Vec4 UpCookieMode,
+            Vec3 UpLH,
+            uint CookieMode,
             Vec4 Size,
             Vec4 CookieScaleOffset);
         private readonly record struct PreparedHdrpLight(
@@ -36,9 +42,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float BoundRadius,
             Vec3 LinearColorIntensity,
             Vec4 ForwardAngleScale,
-            Vec4 Attenuation,
+            Vec3 AttenuationParams,
+            uint AttenuationFlags,
             Vec4 RightIesCut,
-            Vec4 UpCookieMode,
+            Vec3 UpLH,
+            uint CookieMode,
             Vec4 Size,
             Vec4 CookieScaleOffset,
             float Range,
@@ -47,7 +55,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float FadeDistanceSq,
             float InnerFadeSq,
             float InvFadeBand,
-            float LayersBits,
+            uint LightLayers,
             bool IsDirectional,
             bool HasFade);
         private HdrpGpuLight[] _hdrpLights = [];
@@ -69,10 +77,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _hdrpDirectionalLightsBufferBytes;
         private GpuBufferHandle _hdrpDirectionalLightsBuffer176;
         private int _hdrpDirectionalLightsBuffer176Bytes;
+        private GpuBufferHandle _hdrpDirectionalLightsBuffer244;
+        private int _hdrpDirectionalLightsBuffer244Bytes;
         private byte[] _hdrpDirectionalLightsScratch = [];
         private byte[] _hdrpDirectionalLightsScratch176 = [];
+        private byte[] _hdrpDirectionalLightsScratch244 = [];
         private long _hdrpDirectionalLightsVersion;
         private long _hdrpDirectionalLights176Version = -1;
+        private long _hdrpDirectionalLights244Version = -1;
         private uint _hdrpDirectionalLightCount;
         private bool _hdrpDirectionalLightsInitialized;
         private bool _hdrpDirectionalCachedUseSceneLights;
@@ -85,6 +97,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private float _hdrpDirectionalCachedShadowDimmer;
         private Vec3 _hdrpDirectionalCachedShadowTintLinear;
         private float _hdrpDirectionalCachedShadowPenumbraTint;
+        private long _hdrpDirectionalCachedCookieVersion = -1;
 
         private GpuBufferHandle _hdrpForwardLightDatasBuffer;
         private int _hdrpForwardLightDatasBufferBytes;
@@ -93,27 +106,49 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private GpuBufferHandle GetOrUpdateHdrpDirectionalLightsBuffer(int declaredStride)
         {
-            if (declaredStride != HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17)
+            if (declaredStride == HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp10)
             {
-                return _hdrpDirectionalLightsBuffer;
+                return GetOrUpdateHdrpDirectionalLightsBufferForStride(
+                    ref _hdrpDirectionalLightsBuffer244,
+                    ref _hdrpDirectionalLightsBuffer244Bytes,
+                    ref _hdrpDirectionalLightsScratch244,
+                    ref _hdrpDirectionalLights244Version,
+                    HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp10);
+            }
+            if (declaredStride == HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17)
+            {
+                return GetOrUpdateHdrpDirectionalLightsBufferForStride(
+                    ref _hdrpDirectionalLightsBuffer176,
+                    ref _hdrpDirectionalLightsBuffer176Bytes,
+                    ref _hdrpDirectionalLightsScratch176,
+                    ref _hdrpDirectionalLights176Version,
+                    HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17);
+            }
+            return _hdrpDirectionalLightsBuffer;
+        }
+
+        private GpuBufferHandle GetOrUpdateHdrpDirectionalLightsBufferForStride(
+            ref GpuBufferHandle buffer,
+            ref int bufferBytes,
+            ref byte[] scratch,
+            ref long version,
+            int stride)
+        {
+            if (buffer.IsValid && version == _hdrpDirectionalLightsVersion)
+            {
+                return buffer;
             }
 
-            if (_hdrpDirectionalLightsBuffer176.IsValid && _hdrpDirectionalLights176Version == _hdrpDirectionalLightsVersion)
-            {
-                return _hdrpDirectionalLightsBuffer176;
-            }
-
-            const int stride176 = HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17;
             int count = (int)_hdrpDirectionalLightCount;
-            int uploadBytes = Math.Max(1, count) * stride176;
-            if (_hdrpDirectionalLightsScratch176.Length < uploadBytes)
+            int uploadBytes = Math.Max(1, count) * stride;
+            if (scratch.Length < uploadBytes)
             {
-                _hdrpDirectionalLightsScratch176 = new byte[uploadBytes];
+                scratch = new byte[uploadBytes];
             }
 
             if (count == 0)
             {
-                _hdrpDirectionalLightsScratch176.AsSpan(0, stride176).Clear();
+                scratch.AsSpan(0, stride).Clear();
             }
             else if (_hdrpDirectionalCachedUseSceneLights)
             {
@@ -121,7 +156,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (_hdrpDirectionalCachedMainLight is { Kind: LightType.Directional, IsRealtimeContributor: true } mainLight)
                 {
                     WriteSceneDirectionalLightWithStride(
-                        _hdrpDirectionalLightsScratch176.AsSpan(slot++ * stride176, stride176),
+                        scratch.AsSpan(slot++ * stride, stride),
                         mainLight,
                         shadowIndex: _hdrpDirectionalCachedShadowIndex,
                         shadowTintLinear: _hdrpDirectionalCachedShadowTintLinear,
@@ -137,7 +172,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         if (l.Kind == LightType.Directional && l.IsRealtimeContributor)
                         {
                             WriteSceneDirectionalLightWithStride(
-                                _hdrpDirectionalLightsScratch176.AsSpan(slot++ * stride176, stride176),
+                                scratch.AsSpan(slot++ * stride, stride),
                                 l,
                                 shadowIndex: -1,
                                 shadowTintLinear: default,
@@ -149,8 +184,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             else
             {
-                HdrpRenderPipelineProvider.WriteDirectionalLightDataHdrp17(
-                    _hdrpDirectionalLightsScratch176.AsSpan(0, stride176),
+                HdrpRenderPipelineProvider.WriteDirectionalLightData(
+                    scratch.AsSpan(0, stride),
                     forwardLH: -_hdrpDirectionalCachedFallbackDirLH,
                     linearColorIntensity: _hdrpDirectionalCachedFallbackColorLinear,
                     lightLayers: uint.MaxValue,
@@ -163,12 +198,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             UploadOrResizeMutableStructuredBuffer(
-                ref _hdrpDirectionalLightsBuffer176,
-                ref _hdrpDirectionalLightsBuffer176Bytes,
-                _hdrpDirectionalLightsScratch176.AsSpan(0, uploadBytes),
-                stride176);
-            _hdrpDirectionalLights176Version = _hdrpDirectionalLightsVersion;
-            return _hdrpDirectionalLightsBuffer176;
+                ref buffer,
+                ref bufferBytes,
+                scratch.AsSpan(0, uploadBytes),
+                stride);
+            version = _hdrpDirectionalLightsVersion;
+            return buffer;
         }
 
         private GpuBufferHandle GetOrUpdateHdrpForwardLightDatasBuffer(SceneFrameContext frameCtx)
@@ -199,11 +234,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 for (int i = 0; i < count; i++)
                 {
                     ref readonly var gl = ref _hdrpLights[i];
-                    int lightType = unchecked((int)BitConverter.SingleToUInt32Bits(gl.ShadowMeta.Y));
-                    int shadowIdx = unchecked((int)BitConverter.SingleToUInt32Bits(gl.ShadowMeta.X));
-                    uint layers = BitConverter.SingleToUInt32Bits(gl.ColorLayers.W);
-                    uint lobes = BitConverter.SingleToUInt32Bits(gl.Attenuation.W);
-                    int cookieMode = unchecked((int)BitConverter.SingleToUInt32Bits(gl.UpCookieMode.W));
+                    int lightType = unchecked((int)gl.GpuLightType);
+                    int shadowIdx = gl.ShadowIndex;
+                    uint layers = gl.LightLayers;
+                    uint attenFlags = gl.AttenuationFlags;
+                    uint lobes = attenFlags & 3u;
+                    bool nonLightMappedOnly = (attenFlags & 4u) != 0u;
+                    int contactShadowIndex = (attenFlags & 8u) != 0u ? 0 : -1;
+                    int shadowMaskChannel = (int)((attenFlags >> 4) & 7u) - 1;
+                    int cookieMode = unchecked((int)gl.CookieMode);
                     bool isArea = lightType is HdrpRenderPipelineProvider.HdrpLightTypeTube
                         or HdrpRenderPipelineProvider.HdrpLightTypeRectangle
                         or HdrpRenderPipelineProvider.HdrpLightTypeDisc;
@@ -213,26 +252,29 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         lightType: lightType,
                         positionRWS: new Vec3(gl.PositionRange.X, gl.PositionRange.Y, gl.PositionRange.Z),
                         forwardLH: new Vec3(gl.ForwardAngle.X, gl.ForwardAngle.Y, gl.ForwardAngle.Z),
-                        linearColorIntensity: new Vec3(gl.ColorLayers.X, gl.ColorLayers.Y, gl.ColorLayers.Z),
-                        range: gl.ShadowMeta.W,
+                        linearColorIntensity: gl.ColorLinearIntensity,
+                        range: gl.Range,
                         lightLayers: layers,
                         angleScale: gl.ForwardAngle.W,
-                        angleOffset: gl.Attenuation.X,
+                        angleOffset: gl.AttenuationParams.X,
                         rangeAttenuationScale: MathF.Max(0f, gl.PositionRange.W),
-                        rangeAttenuationBias: gl.Attenuation.Y,
-                        radiusSq: gl.Attenuation.Z,
+                        rangeAttenuationBias: gl.AttenuationParams.Y,
+                        radiusSq: gl.AttenuationParams.Z,
                         affectDiffuse: (lobes & 1u) != 0u,
                         affectSpecular: (lobes & 2u) != 0u,
                         shadowIndex: shadowIdx,
                         shadowTintLinear: new Vec3(gl.ShadowTintDimmer.X, gl.ShadowTintDimmer.Y, gl.ShadowTintDimmer.Z),
                         shadowDimmer: gl.ShadowTintDimmer.W,
-                        penumbraTint: gl.ShadowMeta.Z,
+                        penumbraTint: gl.PenumbraTint,
+                        shadowMaskChannel: shadowMaskChannel,
                         rightLH: new Vec3(gl.RightIesCut.X, gl.RightIesCut.Y, gl.RightIesCut.Z),
-                        upLH: new Vec3(gl.UpCookieMode.X, gl.UpCookieMode.Y, gl.UpCookieMode.Z),
+                        upLH: gl.UpLH,
                         size: isArea ? gl.Size : null,
                         cookieMode: cookieMode,
                         cookieScaleOffset: gl.CookieScaleOffset,
-                        iesCut: gl.RightIesCut.W);
+                        iesCut: gl.RightIesCut.W,
+                        nonLightMappedOnly: nonLightMappedOnly,
+                        contactShadowIndex: contactShadowIndex);
                 }
             }
 
@@ -258,11 +300,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var linearColor = light.EffectiveColorLinear * light.Intensity;
             int cookieMode = 0;
             Vec4 cookieRect = default;
-            if (TryResolveHdrpCookieRect(light.Hdrp?.CookieTextureRef, out var resolvedRect))
+            var resolvedCookieRef = light.Hdrp?.CookieTextureRef is { IsValid: true } hdrpCookieRef
+                ? hdrpCookieRef
+                : light.CookieRef;
+            if (TryResolveHdrpCookieRect(resolvedCookieRef, out var resolvedRect))
             {
                 cookieRect = resolvedRect;
                 cookieMode = light.Hdrp is { CookieMode: > 0 } hd ? hd.CookieMode : 2;
             }
+            int smChannel = ResolveHdrpShadowMaskChannel(light);
+            bool nonLightMappedOnly = false;
+            int contactShadowIndex = -1;
             HdrpRenderPipelineProvider.WriteDirectionalLightData(
                 dest,
                 forwardLH: forward,
@@ -274,9 +322,43 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 shadowTintLinear: shadowTintLinear,
                 shadowDimmer: shadowDimmer,
                 penumbraTint: penumbraTint,
-                shadowMaskChannel: light.Hdrp?.ShadowMaskChannel ?? light.OcclusionMaskChannel,
+                shadowMaskChannel: smChannel,
                 cookieMode: cookieMode,
-                cookieScaleOffset: cookieRect);
+                cookieScaleOffset: cookieRect,
+                nonLightMappedOnly: nonLightMappedOnly,
+                contactShadowIndex: contactShadowIndex);
+        }
+
+        private static int ResolveHdrpShadowMaskChannel(Scene3DLightInfo light)
+        {
+            if (light.Hdrp?.ShadowMaskChannel is >= 0 and <= 3)
+            {
+                return light.Hdrp.Value.ShadowMaskChannel;
+            }
+            if (light.OcclusionMaskChannel is >= 0 and <= 3)
+            {
+                return light.OcclusionMaskChannel;
+            }
+            return -1;
+        }
+
+        private static uint PackHdrpAttenuationFlags(Scene3DLightInfo light)
+        {
+            uint flags = HdrpLobes(light.Hdrp) & 3u;
+            int smChannel = ResolveHdrpShadowMaskChannel(light);
+            if (smChannel >= 0)
+            {
+                flags |= (uint)(smChannel + 1) << 4;
+            }
+            if (light.Hdrp is { ApplyRangeAttenuation: false })
+            {
+                flags |= 128u;
+            }
+            if (light.ShadowType == 1)
+            {
+                flags |= 1u << 8;
+            }
+            return flags;
         }
 
         private void PrepareHdrpDirectionalLights(SceneFrameContext frame)
@@ -305,7 +387,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && _hdrpDirectionalCachedShadowIndex == dirShadowIndex
                 && _hdrpDirectionalCachedShadowDimmer == dirShadowDimmer
                 && _hdrpDirectionalCachedShadowTintLinear == dirShadowTint
-                && _hdrpDirectionalCachedShadowPenumbraTint == dirShadowPenumbra)
+                && _hdrpDirectionalCachedShadowPenumbraTint == dirShadowPenumbra
+                && _hdrpDirectionalCachedCookieVersion == _hdrpCookieAtlasVersion)
             {
                 frame.HdrpDirectionalLightCount = _hdrpDirectionalLightCount;
                 return;
@@ -414,6 +497,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpDirectionalCachedShadowDimmer = dirShadowDimmer;
             _hdrpDirectionalCachedShadowTintLinear = dirShadowTint;
             _hdrpDirectionalCachedShadowPenumbraTint = dirShadowPenumbra;
+            _hdrpDirectionalCachedCookieVersion = _hdrpCookieAtlasVersion;
             _hdrpDirectionalLightCount = (uint)count;
             _hdrpDirectionalLightsVersion++;
             _hdrpDirectionalLightsInitialized = true;
@@ -433,37 +517,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             ReleaseBuffer(_hdrpDirectionalLightsBuffer);
             ReleaseBuffer(_hdrpDirectionalLightsBuffer176);
+            ReleaseBuffer(_hdrpDirectionalLightsBuffer244);
             ReleaseBuffer(_hdrpForwardLightDatasBuffer);
-            ReleaseTexture(_hdrpCookieAtlas);
-            ReleaseTexture(_hdrpCookieScratchA);
-            ReleaseTexture(_hdrpCookieScratchB);
-            ReleaseBuffer(_hdrpCookieCb);
+            ResetHdrpCookieAtlasResources();
             _hdrpDirectionalLightsBuffer = default;
             _hdrpDirectionalLightsBufferBytes = 0;
             _hdrpDirectionalLightsBuffer176 = default;
             _hdrpDirectionalLightsBuffer176Bytes = 0;
             _hdrpDirectionalLights176Version = -1;
+            _hdrpDirectionalLightsBuffer244 = default;
+            _hdrpDirectionalLightsBuffer244Bytes = 0;
+            _hdrpDirectionalLights244Version = -1;
             _hdrpForwardLightDatasBuffer = default;
             _hdrpForwardLightDatasBufferBytes = 0;
             _hdrpForwardLightDatasVersion = -1;
-            _hdrpCookieAtlas = default;
-            _hdrpCookieScratchA = default;
-            _hdrpCookieScratchB = default;
-            _hdrpWhite2D = default;
-            if (_hdrpCookieBlit2DPipeline.IsValid) _device.DestroyGraphicsPipeline(_hdrpCookieBlit2DPipeline);
-            if (_hdrpCookieBlitCubeOctPipeline.IsValid) _device.DestroyGraphicsPipeline(_hdrpCookieBlitCubeOctPipeline);
-            if (_hdrpCookieDownsamplePipeline.IsValid) _device.DestroyGraphicsPipeline(_hdrpCookieDownsamplePipeline);
-            _hdrpCookieBlit2DPipeline = default;
-            _hdrpCookieBlitCubeOctPipeline = default;
-            _hdrpCookieDownsamplePipeline = default;
-            _hdrpCookieCb = default;
-            _hdrpCookieResourcesInitialized = false;
-            _hdrpCookieTiles.Clear();
-            _hdrpCookieNextSlot = 0;
             _hdrpDirectionalLightCount = 0;
             _hdrpDirectionalLightsInitialized = false;
             _hdrpDirectionalCachedMainLight = null;
             _hdrpDirectionalCachedAdditionalLights = null;
+            _hdrpDirectionalCachedCookieVersion = -1;
         }
 
         private void RebuildPreparedHdrpLights(IReadOnlyList<Scene3DLightInfo> source)
@@ -483,9 +555,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 forward.X = -forward.X;
                 forward = NormalizeDirectionOrDefault(forward, new Vec3(0f, -1f, 0f));
                 var linearColorIntensity = light.EffectiveColorLinear * light.Intensity;
-                float layersBits = Bits(light.RenderingLayerMask & 0xFFFFu);
-                float lobesBits = Bits(HdrpLobes(light.Hdrp));
-                float radius = light.Hdrp?.Radius ?? 0f;
+                uint lightLayers = light.RenderingLayerMask;
+                uint attenFlags = PackHdrpAttenuationFlags(light);
+                float radius = light.Hdrp?.Radius ?? light.ShapeRadius;
                 float radiusSq = radius * radius;
                 int gpuLightType = light.Hdrp is { } hdType
                     ? hdType.ResolveGpuLightType(light.Kind)
@@ -504,6 +576,31 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 if (gpuLightType == HdrpRenderPipelineProvider.HdrpLightTypeDirectional)
                 {
+                    Vec3 dirRight = light.Hdrp is { RightLH: var rDir } && rDir.LengthSquared() > 1e-8f ? Vec3.Normalize(rDir) : default;
+                    Vec3 dirUp = light.Hdrp is { UpLH: var uDir } && uDir.LengthSquared() > 1e-8f ? Vec3.Normalize(uDir) : default;
+                    if (dirRight.LengthSquared() < 1e-6f || dirUp.LengthSquared() < 1e-6f)
+                    {
+                        var refUp = MathF.Abs(forward.Y) < 0.99f ? Vec3.UnitY : Vec3.UnitZ;
+                        dirRight = Vec3.Normalize(Vec3.Cross(refUp, forward));
+                        dirUp = Vec3.Cross(forward, dirRight);
+                    }
+                    else if (Vec3.Dot(Vec3.Cross(dirRight, dirUp), forward) < 0f)
+                    {
+                        dirRight = -dirRight;
+                    }
+                    uint dirCookieMode = 0u;
+                    Vec4 dirCookieRect = default;
+                    var dirCookieRef = light.Hdrp?.CookieTextureRef is { IsValid: true } hdrpDirCookieRef
+                        ? hdrpDirCookieRef
+                        : light.CookieRef;
+                    if (TryResolveHdrpCookieRect(dirCookieRef, out var resolvedDirRect))
+                    {
+                        dirCookieRect = resolvedDirRect;
+                        int reqDirMode = light.Hdrp?.CookieMode ?? 0;
+                        dirCookieMode = reqDirMode > 0 ? (uint)reqDirMode : 2u;
+                    }
+                    float invCookieX = light.CookieSize2D.X > 1e-4f ? 1f / light.CookieSize2D.X : 1f;
+                    float invCookieY = light.CookieSize2D.Y > 1e-4f ? 1f / light.CookieSize2D.Y : 1f;
                     _hdrpPreparedLights[preparedCount++] = new(
                         SourceIndex: i,
                         GpuLightType: gpuLightType,
@@ -512,18 +609,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         BoundRadius: 0f,
                         LinearColorIntensity: linearColorIntensity,
                         ForwardAngleScale: new(forward, 0f),
-                        Attenuation: new(1f, 1f, radiusSq, lobesBits),
-                        RightIesCut: new(Vec3.UnitX, 1f),
-                        UpCookieMode: new(Vec3.UnitY, 0f),
-                        Size: default,
-                        CookieScaleOffset: default,
+                        AttenuationParams: new(1f, 1f, radiusSq),
+                        AttenuationFlags: attenFlags,
+                        RightIesCut: new(dirRight, invCookieX),
+                        UpLH: dirUp,
+                        CookieMode: dirCookieMode,
+                        Size: new(invCookieY, 0f, 0f, 0f),
+                        CookieScaleOffset: dirCookieRect,
                         Range: 0f,
                         Scale: -1f,
                         FadeDistance: 0f,
                         FadeDistanceSq: 0f,
                         InnerFadeSq: 0f,
                         InvFadeBand: 0f,
-                        LayersBits: layersBits,
+                        LightLayers: lightLayers,
                         IsDirectional: true,
                         HasFade: false);
                     continue;
@@ -571,8 +670,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     right = -right;
                 }
 
-                float shapeWidth = light.Hdrp is { } hdW && float.IsFinite(hdW.ShapeWidth) && hdW.ShapeWidth > 1e-4f ? hdW.ShapeWidth : 0.5f;
-                float shapeHeight = light.Hdrp is { } hdH && float.IsFinite(hdH.ShapeHeight) && hdH.ShapeHeight > 1e-4f ? hdH.ShapeHeight : 0.5f;
+                float fallbackW = light.AreaSize.X > 1e-4f && float.IsFinite(light.AreaSize.X) ? light.AreaSize.X : 0.5f;
+                float fallbackH = light.AreaSize.Y > 1e-4f && float.IsFinite(light.AreaSize.Y) ? light.AreaSize.Y : 0.5f;
+                float shapeWidth = light.Hdrp is { } hdW && float.IsFinite(hdW.ShapeWidth) && hdW.ShapeWidth > 1e-4f ? hdW.ShapeWidth : fallbackW;
+                float shapeHeight = light.Hdrp is { } hdH && float.IsFinite(hdH.ShapeHeight) && hdH.ShapeHeight > 1e-4f ? hdH.ShapeHeight : fallbackH;
                 float aspectRatio = light.Hdrp is { } hdA && float.IsFinite(hdA.AspectRatio) && hdA.AspectRatio > 1e-4f ? hdA.AspectRatio : 1f;
                 float barnDoorAngle = light.Hdrp is { } hdBda && float.IsFinite(hdBda.BarnDoorAngle) ? Math.Clamp(hdBda.BarnDoorAngle, 0f, 90f) : 90f;
                 float barnDoorLen = light.Hdrp is { } hdBdl && float.IsFinite(hdBdl.BarnDoorLength) ? MathF.Max(hdBdl.BarnDoorLength, 0f) : 0.05f;
@@ -623,7 +724,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 uint cookieMode = 0u;
                 Vec4 cookieScaleOffset = default;
-                if (TryResolveHdrpCookieRect(light.Hdrp?.CookieTextureRef, out var resolvedCookieRect))
+                var resolvedCookieRef = light.Hdrp?.CookieTextureRef is { IsValid: true } hdrpCookieRef
+                    ? hdrpCookieRef
+                    : light.CookieRef;
+                if (TryResolveHdrpCookieRect(resolvedCookieRef, out var resolvedCookieRect))
                 {
                     cookieScaleOffset = resolvedCookieRect;
                     int reqMode = light.Hdrp?.CookieMode ?? 0;
@@ -642,9 +746,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     BoundRadius: boundRadius,
                     LinearColorIntensity: linearColorIntensity,
                     ForwardAngleScale: new(forward, angleScale),
-                    Attenuation: new(angleOffset, bias, radiusSq, lobesBits),
+                    AttenuationParams: new(angleOffset, bias, radiusSq),
+                    AttenuationFlags: attenFlags,
                     RightIesCut: new(scaledRight, iesCut),
-                    UpCookieMode: new(scaledUp, Bits(cookieMode)),
+                    UpLH: scaledUp,
+                    CookieMode: cookieMode,
                     Size: new(shapeWidth, shapeHeight, cosBarnDoor, barnDoorLen),
                     CookieScaleOffset: cookieScaleOffset,
                     Range: light.Range,
@@ -653,7 +759,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     FadeDistanceSq: fadeDistSq,
                     InnerFadeSq: innerFadeSq,
                     InvFadeBand: invFadeBand,
-                    LayersBits: layersBits,
+                    LightLayers: lightLayers,
                     IsDirectional: false,
                     HasFade: hasFade);
             }
@@ -708,7 +814,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var prepared = _hdrpPreparedLights;
             int preparedCount = _hdrpPreparedLightCount;
             var eye = frame.Eye;
-            float noShadowBits = Bits(unchecked((uint)-1));
 
             for (int i = 0; i < preparedCount; i++)
             {
@@ -744,13 +849,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpVisibleLightSourceIndices[count] = light.SourceIndex;
                 _hdrpLights[count++] = new(
                     PositionRange: new(position, light.Scale),
-                    ColorLayers: new(fade == 1f ? light.LinearColorIntensity : light.LinearColorIntensity * fade, light.LayersBits),
+                    ColorLinearIntensity: fade == 1f ? light.LinearColorIntensity : light.LinearColorIntensity * fade,
+                    LightLayers: light.LightLayers,
                     ForwardAngle: light.ForwardAngleScale,
-                    Attenuation: light.Attenuation,
+                    AttenuationParams: light.AttenuationParams,
+                    AttenuationFlags: light.AttenuationFlags,
                     ShadowTintDimmer: default,
-                    ShadowMeta: new(noShadowBits, Bits((uint)light.GpuLightType), 0f, light.Range),
+                    ShadowIndex: -1,
+                    GpuLightType: (uint)light.GpuLightType,
+                    PenumbraTint: 0f,
+                    Range: light.Range,
                     RightIesCut: light.RightIesCut,
-                    UpCookieMode: light.UpCookieMode,
+                    UpLH: light.UpLH,
+                    CookieMode: light.CookieMode,
                     Size: light.Size,
                     CookieScaleOffset: light.CookieScaleOffset);
             }

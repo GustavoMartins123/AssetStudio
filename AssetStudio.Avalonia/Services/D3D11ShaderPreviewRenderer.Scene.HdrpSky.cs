@@ -263,17 +263,60 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private void ResolveHdrpFrameEnvironment(SceneFrameContext frameCtx, CancellationToken token)
         {
             var env = frameCtx.SceneLighting?.Environment;
-            if (env?.HdrpVolumes is { } volumeStack)
+            var mainLight = frameCtx.SceneLighting is { UsingSceneLights: true } sl ? sl.MainLightInfo : null;
+            bool hasVolumeStack = env?.HdrpVolumes is not null;
+            EvaluatedHdrpVolumeState evaluated = HdrpVolumeSettings.Evaluate(
+                hasVolumeStack ? env!.HdrpVolumes : null,
+                frameCtx.Eye,
+                frameCtx.SceneLighting?.Camera);
+
+            bool exceedsExposureCeiling = mainLight is { IsEnabled: true, IsRealtimeContributor: true }
+                && float.IsFinite(mainLight.Intensity)
+                && mainLight.Intensity > 0f
+                && MathF.Log2(mainLight.Intensity / MathF.Max(evaluated.Exposure.LensAttenuation, 1e-6f)) > evaluated.Exposure.LimitMax;
+            bool useAutomaticFallback = false;
+
+            if (hasVolumeStack)
             {
-                var evaluated = HdrpVolumeSettings.Evaluate(volumeStack, frameCtx.Eye, frameCtx.SceneLighting?.Camera);
+                useAutomaticFallback = !evaluated.Exposure.HasExplicitOverride && exceedsExposureCeiling;
                 frameCtx.HasHdrpVolumeState = true;
+            }
+            else if (exceedsExposureCeiling)
+            {
+                useAutomaticFallback = true;
+                frameCtx.HasHdrpVolumeState = true;
+            }
+            else
+            {
+                frameCtx.HasHdrpVolumeState = false;
+            }
+
+            if (frameCtx.HasHdrpVolumeState)
+            {
+                if (useAutomaticFallback)
+                {
+                    float lo = evaluated.Exposure.LimitMin;
+                    float hi = evaluated.Exposure.LimitMax;
+                    float midEv = 0.5f * (lo + hi);
+                    var (expMul, invExpMul) = HdrpVolumeSettings.ComputeExposureMultipliers(midEv, evaluated.Exposure.LensAttenuation);
+                    evaluated = evaluated with
+                    {
+                        Exposure = evaluated.Exposure with
+                        {
+                            Mode = Scene3DHdrpExposureMode.Automatic,
+                            EffectiveEv100 = midEv,
+                            ExposureMultiplier = expMul,
+                            InverseExposureMultiplier = invExpMul,
+                            HasExplicitOverride = false
+                        }
+                    };
+                }
                 frameCtx.HdrpVolumeState = evaluated;
                 frameCtx.HdrpExposureMultiplier = evaluated.Exposure.ExposureMultiplier;
                 frameCtx.HdrpInverseExposureMultiplier = evaluated.Exposure.InverseExposureMultiplier;
             }
             else
             {
-                frameCtx.HasHdrpVolumeState = false;
                 frameCtx.HdrpVolumeState = default;
                 frameCtx.HdrpExposureMultiplier = 1f;
                 frameCtx.HdrpInverseExposureMultiplier = 1f;
@@ -363,16 +406,61 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             else
             {
+                bool requestedUnbakedRealSky = frameCtx.HasHdrpVolumeState
+                    && frameCtx.HdrpVolumeState.SkyType is Scene3DHdrpSkyType.Hdri or Scene3DHdrpSkyType.PhysicallyBased or Scene3DHdrpSkyType.Gradient;
+
                 if (!frameCtx.ApvActive)
                 {
-                    frameCtx.AmbientSh = env is { HasRenderSettings: true, AmbientMode: 4, AmbientProbeSh: { } probe }
-                        ? SphericalHarmonicsL2.ToUnityShaderVectors(probe)
-                        : default;
-                    var sh = frameCtx.AmbientSh;
-                    var ambient = Vec3.Max(Vec3.Zero, new Vec3(sh.ShAr.W, sh.ShAg.W, sh.ShAb.W));
-                    frameCtx.AmbientSkyLinear = ambient;
-                    frameCtx.AmbientEquatorLinear = ambient;
-                    frameCtx.AmbientGroundLinear = ambient;
+                    if (env is { HasRenderSettings: true })
+                    {
+                        float ambIntensity = float.IsFinite(env.AmbientIntensity)
+                            ? MathF.Max(0f, env.AmbientIntensity)
+                            : 1f;
+                        if (env.AmbientMode == 4)
+                        {
+                            frameCtx.AmbientSh = env.AmbientProbeSh is { Length: >= SphericalHarmonicsL2.CoefficientCount } probe
+                                ? SphericalHarmonicsL2.ToUnityShaderVectors(probe)
+                                : default;
+                            var sh = frameCtx.AmbientSh;
+                            var ambient = Vec3.Max(Vec3.Zero, new Vec3(sh.ShAr.W, sh.ShAg.W, sh.ShAb.W));
+                            frameCtx.AmbientSkyLinear = ambient;
+                            frameCtx.AmbientEquatorLinear = ambient;
+                            frameCtx.AmbientGroundLinear = ambient;
+                        }
+                        else if (env.AmbientMode == 1)
+                        {
+                            frameCtx.AmbientSh = UrpRenderPipelineProvider.ComputeSceneEnvironmentSh(env, Vec3.Zero, default, useSceneEnvironment: true);
+                            frameCtx.AmbientSkyLinear = SrgbVectorToLinear(env.AmbientSkyColor) * ambIntensity;
+                            frameCtx.AmbientEquatorLinear = SrgbVectorToLinear(env.AmbientEquatorColor) * ambIntensity;
+                            frameCtx.AmbientGroundLinear = SrgbVectorToLinear(env.AmbientGroundColor) * ambIntensity;
+                        }
+                        else if (env.AmbientMode == 0
+                            && (env.AmbientProbeSh is not { Length: >= SphericalHarmonicsL2.CoefficientCount } ambientProbe
+                                || !UrpRenderPipelineProvider.HasNonZeroShEnergy(ambientProbe)))
+                        {
+                            // Do not substitute Built-in ambientSkyColor when AmbientMode is Skybox and no baked probe exists.
+                            frameCtx.AmbientSh = default;
+                            frameCtx.AmbientSkyLinear = Vec3.Zero;
+                            frameCtx.AmbientEquatorLinear = Vec3.Zero;
+                            frameCtx.AmbientGroundLinear = Vec3.Zero;
+                        }
+                        else
+                        {
+                            frameCtx.AmbientSh = UrpRenderPipelineProvider.ComputeSceneEnvironmentSh(env, Vec3.Zero, default, useSceneEnvironment: true);
+                            var sh = frameCtx.AmbientSh;
+                            var ambient = Vec3.Max(Vec3.Zero, new Vec3(sh.ShAr.W, sh.ShAg.W, sh.ShAb.W));
+                            frameCtx.AmbientSkyLinear = ambient;
+                            frameCtx.AmbientEquatorLinear = ambient;
+                            frameCtx.AmbientGroundLinear = ambient;
+                        }
+                    }
+                    else
+                    {
+                        frameCtx.AmbientSh = default;
+                        frameCtx.AmbientSkyLinear = Vec3.Zero;
+                        frameCtx.AmbientEquatorLinear = Vec3.Zero;
+                        frameCtx.AmbientGroundLinear = Vec3.Zero;
+                    }
                 }
 
                 var ambTop = Vec3.Max(frameCtx.AmbientSkyLinear, Vec3.Zero);
@@ -382,8 +470,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     || ambMid.LengthSquared() > 1e-8f
                     || ambBot.LengthSquared() > 1e-8f;
                 bool hasRenderSettingsAmbient = env is { HasRenderSettings: true } && hasAmbientEnergy;
-                bool requestedUnbakedRealSky = frameCtx.HasHdrpVolumeState
-                    && frameCtx.HdrpVolumeState.SkyType is Scene3DHdrpSkyType.Hdri or Scene3DHdrpSkyType.PhysicallyBased or Scene3DHdrpSkyType.Gradient;
 
                 if (hasRenderSettingsAmbient)
                 {
@@ -430,6 +516,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
+            EnsureLppvGpuVolumesBuilt();
             frameCtx.HdrpSceneReflection = frameCtx.DefaultSpecCube;
             frameCtx.HdrpSceneReflectionParams = frameCtx.DefaultSpecCubeHdrFallback;
             UpdateHdrpActiveReflectionProbes(frameCtx, reflectionMult, probeMult, probeLayerMask, token);

@@ -1,9 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
-using BitOperations = System.Numerics.BitOperations;
-using System.Runtime.InteropServices;
-using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
 using Mat4 = System.Numerics.Matrix4x4;
 using Vec2 = System.Numerics.Vector2;
@@ -16,15 +12,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
-        // --- HDRP 14 Real-Time Shadow Atlases (Directional CSM + Punctual Spot/Point) ---
-
-        private const int HdrpPunctualAtlasSize = 2048;
-        private const int HdrpPunctualTileSize = 512;
-        private const int HdrpPunctualGridDim = HdrpPunctualAtlasSize / HdrpPunctualTileSize;
-        private const int HdrpMaxPunctualTiles = HdrpPunctualGridDim * HdrpPunctualGridDim;
-        private const int HdrpMaxPointShadowLights = 2;
-        private const int HdrpMaxTotalShadowSlots = 4 + HdrpMaxPunctualTiles;
-
         private static readonly Vec3[] HdrpPointFaceForwards =
         [
             new(1f, 0f, 0f),
@@ -40,23 +27,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Vec3 Max,
             Vec3 Center,
             Vec3 Extent,
+            int Layer,
             bool IsAnimated);
 
         private readonly record struct HdrpPunctualCandidate(
             int VisibleIndex,
             int SourceIndex,
             Scene3DLightInfo Light,
+            int GpuType,
             Vec3 PositionWS,
             Vec3 ForwardLH,
             float Score,
-            bool IsPoint);
+            bool IsPoint,
+            bool IsArea,
+            float LightRadiusWS,
+            int TileCount,
+            float FovDeg,
+            float NearPlane,
+            float FarPlane,
+            float NormalBias,
+            float SlopeBias);
 
         private readonly record struct HdrpAllocatedPunctualShadow(
             int VisibleIndex,
             int SourceIndex,
-            int TileBaseIndex,
+            int FlatBaseIndex,
             int ShadowSlotBase,
             int TileCount,
+            int GpuType,
             Scene3DLightInfo Light,
             Vec3 PositionWS,
             Vec3 ForwardLH,
@@ -65,8 +63,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float FarPlane,
             float NormalBias,
             float SlopeBias,
-            ulong IntersectingCasterHash,
-            bool AnyAnimatedCaster);
+            float LightRadiusWS);
 
         private readonly record struct HdrpDirectionalShadowCacheKey(
             Mat4 View,
@@ -76,6 +73,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int TileSize,
             float NormalBias,
             float SlopeBias,
+            float AngularDiameterDeg,
+            uint CullingMask,
+            uint? RenderingLayers,
             EvaluatedHdrpShadowSettings Settings,
             ulong StaticCasterHash,
             int StaticCasterCount);
@@ -86,14 +86,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int SourceLightIndex;
             public int FaceIndex;
             public bool IsPoint;
+            public int TileSize;
+            public uint CullingMask;
             public Vec3 PositionWS;
             public Vec3 ForwardLH;
             public float FovDeg;
             public float NearPlane;
             public float FarPlane;
             public float SlopeBias;
-            public ulong IntersectingCasterHash;
-            public bool AnyAnimatedCaster;
+            public ulong StaticCasterHash;
+            public int StaticCasterCount;
+            public ulong DynamicCasterHash;
+            public int DynamicCasterCount;
+            public bool HasStaticBackup;
+            public bool ContainsWalkAvatar;
+            public ulong WalkAvatarKey;
             public float LastTime;
             public long LastUsedFrameId;
         }
@@ -104,10 +111,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public Vec3 LightForwardLH;
             public int TileSize;
             public float SlopeBias;
+            public uint CullingMask;
             public float HalfExtent;
             public float Cx;
             public float Cy;
-            public float RawCasterMaxZ;
             public float NearWorldZ;
             public float FarWorldZ;
             public Vec3 OriginWS;
@@ -117,17 +124,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public ulong DynamicCastersHash;
             public int DynamicCasterCount;
             public bool HasStaticBackup;
+            public bool ContainsWalkAvatar;
+            public ulong WalkAvatarKey;
             public float LastTime;
-        }
-
-        private static List<int>[] CreatePunctualIndexLists()
-        {
-            var lists = new List<int>[HdrpMaxPunctualTiles];
-            for (int i = 0; i < lists.Length; i++)
-            {
-                lists[i] = new List<int>();
-            }
-            return lists;
         }
 
         private readonly List<Scene3DShaderDraw> _hdrpShadowCastersScratch = new();
@@ -144,18 +143,31 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly List<int>[] _hdrpCascadeCulledIndices = [new(), new(), new(), new()];
         private readonly List<int>[] _hdrpCascadeStaticIndices = [new(), new(), new(), new()];
         private readonly List<int>[] _hdrpCascadeDynamicIndices = [new(), new(), new(), new()];
-        private readonly List<int>[] _hdrpPunctualSphereIndices = CreatePunctualIndexLists();
+        private List<int>[] _hdrpPunctualSphereIndices = [];
+        private List<int>[] _hdrpPunctualFaceStaticIndices = [];
+        private List<int>[] _hdrpPunctualFaceDynamicIndices = [];
+        private ulong[] _hdrpPunctualFaceStaticHashes = [];
+        private ulong[] _hdrpPunctualFaceDynamicHashes = [];
+        private ulong[] _hdrpPunctualFaceWalkKeys = [];
+        private Mat4[] _hdrpPunctualFaceViewRots = [];
+        private Mat4[] _hdrpPunctualFaceProjs = [];
+        private Vec3[] _hdrpPunctualFaceXAxes = [];
+        private Vec3[] _hdrpPunctualFaceYAxes = [];
+        private Vec3[] _hdrpPunctualFaceZAxes = [];
+        private bool[] _hdrpPunctualTileHasDynamic = [];
+        private bool[] _hdrpPunctualTileNeedsStatic = [];
+        private bool[] _hdrpPunctualTileCacheHit = [];
         private readonly List<int> _hdrpPunctualFaceIndices = new();
         private readonly HdrpCascadeCacheEntry[] _hdrpCascadeCache = new HdrpCascadeCacheEntry[4];
         private readonly bool[] _hdrpCascadeCacheHitScratch = new bool[4];
         private readonly bool[] _hdrpCascadeDynamicOnlyScratch = new bool[4];
         private readonly ulong[] _hdrpCascadeStaticHashScratch = new ulong[4];
         private readonly ulong[] _hdrpCascadeDynamicHashScratch = new ulong[4];
+        private readonly ulong[] _hdrpCascadeWalkKeyScratch = new ulong[4];
         private readonly float[] _hdrpCascadeCxScratch = new float[4];
         private readonly float[] _hdrpCascadeCyScratch = new float[4];
         private readonly float[] _hdrpCascadeHalfExtentScratch = new float[4];
         private readonly float[] _hdrpCascadeTexelSizeScratch = new float[4];
-        private readonly float[] _hdrpCascadeRawMaxZScratch = new float[4];
         private readonly float[] _hdrpCascadeNearZScratch = new float[4];
         private readonly float[] _hdrpCascadeFarZScratch = new float[4];
         private readonly float[] _hdrpCascadeLightFarScratch = new float[4];
@@ -168,9 +180,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly Dictionary<(LegacyShaderPreviewPass Pass, ShaderPreviewCull Cull, bool FrontCcw, int SlopeBiasQuarter, PreviewVertexLayoutKind Layout), (GpuGraphicsPipelineHandle Pipeline, bool KeepFragment)> _hdrpShadowCasterPipelines = new();
         private readonly List<HdrpPunctualCandidate> _hdrpPunctualCandidatesScratch = new();
         private readonly List<HdrpAllocatedPunctualShadow> _hdrpAllocatedPunctualScratch = new();
-        private readonly HdrpPunctualTileSlot[] _hdrpPunctualTileSlots = new HdrpPunctualTileSlot[HdrpMaxPunctualTiles];
-        private readonly int[] _hdrpPunctualAssignedTile = new int[HdrpMaxPunctualTiles];
-        private readonly bool[] _hdrpPunctualTileNeedsRender = new bool[HdrpMaxPunctualTiles];
+        private HdrpPunctualTileSlot[] _hdrpPunctualTileSlots = [];
+        private int[] _hdrpPunctualAssignedTile = [];
+        private readonly Dictionary<(int Source, int Face), int> _hdrpPunctualTileLookup = new();
+        private readonly PriorityQueue<int, (long LastFrame, int Index)> _hdrpAvailableShadowTiles = new();
+        private int _hdrpPunctualAtlasSize;
+        private int _hdrpPunctualTileSize;
+        private int _hdrpPunctualGridDim;
+        private int _hdrpPunctualSlotCapacity;
+        private bool _hdrpPunctualStaticMapValid;
         private static readonly Comparison<HdrpPunctualCandidate> HdrpPunctualCandidateComparison = static (a, b) =>
         {
             int cmp = b.Score.CompareTo(a.Score);
@@ -185,12 +203,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _hdrpCascadeAtlasWidth;
         private int _hdrpCascadeAtlasHeight;
         private GpuTextureHandle _hdrpPunctualShadowAtlas;
+        private GpuTextureHandle _hdrpStaticPunctualShadowAtlas;
         private GpuBufferHandle _hdrpDirectionalShadowDataBuffer;
         private int _hdrpDirectionalShadowDataBufferBytes;
         private GpuBufferHandle _hdrpDirectionalShadowDataBuffer104;
         private int _hdrpDirectionalShadowDataBuffer104Bytes;
         private long _hdrpDirShadowDataVersion;
         private long _hdrpDirShadowData104Version = -1;
+        private ulong _hdrpDirShadowDataUploadedHash;
+        private int _hdrpDirShadowDataUploadedBytes;
         private readonly byte[] _hdrpDirectionalShadowDataScratch = new byte[HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14];
         private GpuBufferHandle _hdrpShadowDatasBuffer;
         private int _hdrpShadowDatasBufferBytes;
@@ -199,8 +220,130 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _hdrpShadowDatasSlotCount;
         private long _hdrpShadowDatasVersion;
         private long _hdrpShadowDatas240Version = -1;
-        private readonly byte[] _hdrpShadowDatasScratch = new byte[HdrpMaxTotalShadowSlots * HdrpRenderPipelineProvider.HdShadowDataStride];
-        private readonly byte[] _hdrpShadowDatasScratch240 = new byte[HdrpMaxTotalShadowSlots * HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17];
+        private ulong _hdrpShadowDatasUploadedHash;
+        private int _hdrpShadowDatasUploadedBytes;
+        private byte[] _hdrpShadowDatasScratch = new byte[16 * HdrpRenderPipelineProvider.HdShadowDataStride];
+        private byte[] _hdrpShadowDatasScratch240 = new byte[16 * HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17];
+
+        private static ulong ComputeBufferFnv1a64(ReadOnlySpan<byte> bytes)
+        {
+            const ulong fnvPrime = 1099511628211UL;
+            ulong hash = 14695981039346656037UL;
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                hash = (hash ^ bytes[i]) * fnvPrime;
+            }
+            return hash;
+        }
+
+        private void PreUploadHdrpShadowBuffers(bool hasDirShadow, int totalShadowSlots)
+        {
+            if (hasDirShadow)
+            {
+                ulong dirHash = ComputeBufferFnv1a64(_hdrpDirectionalShadowDataScratch);
+                bool dirDirty = !_hdrpDirectionalShadowDataBuffer.IsValid
+                    || _hdrpDirShadowDataUploadedBytes != _hdrpDirectionalShadowDataScratch.Length
+                    || _hdrpDirShadowDataUploadedHash != dirHash;
+                if (dirDirty)
+                {
+                    var dirSpan = _hdrpDirectionalShadowDataScratch.AsSpan(0, HdrpRenderPipelineProvider.DirectionalShadowDataStride);
+                    UploadOrResizeMutableStructuredBuffer(
+                        ref _hdrpDirectionalShadowDataBuffer,
+                        ref _hdrpDirectionalShadowDataBufferBytes,
+                        dirSpan,
+                        HdrpRenderPipelineProvider.DirectionalShadowDataStride);
+                    _hdrpDirShadowDataUploadedHash = dirHash;
+                    _hdrpDirShadowDataUploadedBytes = _hdrpDirectionalShadowDataScratch.Length;
+                    _hdrpDirShadowDataVersion++;
+                }
+                if (!_hdrpDirectionalShadowDataBuffer104.IsValid || _hdrpDirShadowData104Version != _hdrpDirShadowDataVersion)
+                {
+                    UploadOrResizeMutableStructuredBuffer(
+                        ref _hdrpDirectionalShadowDataBuffer104,
+                        ref _hdrpDirectionalShadowDataBuffer104Bytes,
+                        _hdrpDirectionalShadowDataScratch,
+                        HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14);
+                    _hdrpDirShadowData104Version = _hdrpDirShadowDataVersion;
+                }
+            }
+
+            if (totalShadowSlots > 0)
+            {
+                int byteCount = totalShadowSlots * HdrpRenderPipelineProvider.HdShadowDataStride;
+                var shadowSpan = _hdrpShadowDatasScratch.AsSpan(0, byteCount);
+                ulong shadowHash = ComputeBufferFnv1a64(shadowSpan);
+                bool shadowDirty = !_hdrpShadowDatasBuffer.IsValid
+                    || _hdrpShadowDatasSlotCount != totalShadowSlots
+                    || _hdrpShadowDatasUploadedBytes != byteCount
+                    || _hdrpShadowDatasUploadedHash != shadowHash;
+                if (shadowDirty)
+                {
+                    UploadOrResizeMutableStructuredBuffer(
+                        ref _hdrpShadowDatasBuffer,
+                        ref _hdrpShadowDatasBufferBytes,
+                        shadowSpan,
+                        HdrpRenderPipelineProvider.HdShadowDataStride);
+                    _hdrpShadowDatasSlotCount = totalShadowSlots;
+                    _hdrpShadowDatasUploadedHash = shadowHash;
+                    _hdrpShadowDatasUploadedBytes = byteCount;
+                    _hdrpShadowDatasVersion++;
+                }
+                if (!_hdrpShadowDatasBuffer240.IsValid || _hdrpShadowDatas240Version != _hdrpShadowDatasVersion)
+                {
+                    _ = GetOrUpdateHdrpShadowDatasBuffer(HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17);
+                }
+            }
+        }
+
+        private void EnsureHdrpShadowDataCapacity(int requiredSlots)
+        {
+            int min208 = Math.Max(1, requiredSlots) * HdrpRenderPipelineProvider.HdShadowDataStride;
+            if (_hdrpShadowDatasScratch.Length < min208)
+            {
+                int newSlots = Math.Max(requiredSlots, (_hdrpShadowDatasScratch.Length / HdrpRenderPipelineProvider.HdShadowDataStride) * 2);
+                Array.Resize(ref _hdrpShadowDatasScratch, newSlots * HdrpRenderPipelineProvider.HdShadowDataStride);
+            }
+            int min240 = Math.Max(1, requiredSlots) * HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17;
+            if (_hdrpShadowDatasScratch240.Length < min240)
+            {
+                int newSlots = Math.Max(requiredSlots, (_hdrpShadowDatasScratch240.Length / HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17) * 2);
+                Array.Resize(ref _hdrpShadowDatasScratch240, newSlots * HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17);
+            }
+        }
+
+        private void EnsureHdrpPunctualSlotCapacity(int requiredSlots)
+        {
+            if (_hdrpPunctualSlotCapacity >= requiredSlots)
+            {
+                return;
+            }
+
+            int oldCap = _hdrpPunctualTileSlots.Length;
+            int newCap = Math.Max(4, requiredSlots);
+            Array.Resize(ref _hdrpPunctualTileSlots, newCap);
+            Array.Resize(ref _hdrpPunctualSphereIndices, newCap);
+            Array.Resize(ref _hdrpPunctualFaceStaticIndices, newCap);
+            Array.Resize(ref _hdrpPunctualFaceDynamicIndices, newCap);
+            for (int i = oldCap; i < newCap; i++)
+            {
+                _hdrpPunctualSphereIndices[i] = new List<int>();
+                _hdrpPunctualFaceStaticIndices[i] = new List<int>();
+                _hdrpPunctualFaceDynamicIndices[i] = new List<int>();
+            }
+            Array.Resize(ref _hdrpPunctualFaceStaticHashes, newCap);
+            Array.Resize(ref _hdrpPunctualFaceDynamicHashes, newCap);
+            Array.Resize(ref _hdrpPunctualFaceWalkKeys, newCap);
+            Array.Resize(ref _hdrpPunctualFaceViewRots, newCap);
+            Array.Resize(ref _hdrpPunctualFaceProjs, newCap);
+            Array.Resize(ref _hdrpPunctualFaceXAxes, newCap);
+            Array.Resize(ref _hdrpPunctualFaceYAxes, newCap);
+            Array.Resize(ref _hdrpPunctualFaceZAxes, newCap);
+            Array.Resize(ref _hdrpPunctualAssignedTile, newCap);
+            Array.Resize(ref _hdrpPunctualTileHasDynamic, newCap);
+            Array.Resize(ref _hdrpPunctualTileNeedsStatic, newCap);
+            Array.Resize(ref _hdrpPunctualTileCacheHit, newCap);
+            _hdrpPunctualSlotCapacity = newCap;
+        }
 
         private GpuBufferHandle GetOrUpdateHdrpDirectionalShadowDataBuffer(int declaredStride)
         {
@@ -231,7 +374,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 return _hdrpShadowDatasBuffer240;
             }
-            int slots = Math.Clamp(_hdrpShadowDatasSlotCount, 1, HdrpMaxTotalShadowSlots);
+            int slots = Math.Max(1, _hdrpShadowDatasSlotCount);
+            EnsureHdrpShadowDataCapacity(slots);
             const int s208 = HdrpRenderPipelineProvider.HdShadowDataStride;
             const int s240 = HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17;
             for (int i = 0; i < slots; i++)
@@ -250,6 +394,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpShadowDatas240Version = _hdrpShadowDatasVersion;
             return _hdrpShadowDatasBuffer240;
         }
+
         private bool _hdrpShadowBaseInitialized;
         private long _hdrpShadowPassSeq;
         private HdrpDirectionalShadowCacheKey _hdrpDirShadowCacheKey;
@@ -257,6 +402,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private float _hdrpDirShadowLastTime;
         private ulong _hdrpDirShadowDynamicHash;
         private int _hdrpDirShadowDynamicCount;
+        private bool _hdrpDirShadowCachedHasWalkAvatar;
+        private ulong _hdrpDirShadowCachedWalkAvatarKey;
 
         private void EnsureHdrpShadowBaseResources()
         {
@@ -323,6 +470,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             ReleaseTexture(_hdrpCascadeShadowAtlas);
+            _hdrpCascadeShadowAtlas = default;
             ReleaseTexture(_hdrpStaticCascadeShadowAtlas);
             _hdrpStaticCascadeShadowAtlas = default;
             _hdrpCascadeShadowAtlas = _device.CreateTexture(new PreviewTextureDesc(
@@ -353,22 +501,60 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.TagTextureCategory(_hdrpStaticCascadeShadowAtlas, GpuMemoryCategory.ShadowMaps);
         }
 
-        private void EnsureHdrpPunctualShadowAtlas()
+        private void EnsureHdrpPunctualShadowAtlas(int tileSize, int neededGridDim)
         {
-            if (_hdrpPunctualShadowAtlas.IsValid)
+            int maxAtlasDim = GetMaxShadowAtlasDimension();
+            if (tileSize <= 0 || neededGridDim <= 0 || tileSize > maxAtlasDim / neededGridDim)
+            {
+                throw new ArgumentOutOfRangeException(nameof(tileSize),
+                    $"HDRP requires a {neededGridDim}x{neededGridDim} grid of {tileSize}px shadow tiles on a device supporting {maxAtlasDim}px textures.");
+            }
+            if (_hdrpPunctualShadowAtlas.IsValid
+                && _hdrpPunctualTileSize == tileSize
+                && _hdrpPunctualGridDim >= neededGridDim)
             {
                 return;
             }
 
+            int atlasSize = tileSize * neededGridDim;
+            ReleaseTexture(_hdrpPunctualShadowAtlas);
+            _hdrpPunctualShadowAtlas = default;
+            ReleaseTexture(_hdrpStaticPunctualShadowAtlas);
+            _hdrpStaticPunctualShadowAtlas = default;
+            _hdrpPunctualStaticMapValid = false;
+
             _hdrpPunctualShadowAtlas = _device.CreateTexture(new PreviewTextureDesc(
-                Width: HdrpPunctualAtlasSize,
-                Height: HdrpPunctualAtlasSize,
+                Width: atlasSize,
+                Height: atlasSize,
                 Format: PreviewTextureFormat.Depth32Float,
                 Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
                 IncludeStencil: false));
             _device.TagTextureCategory(_hdrpPunctualShadowAtlas, GpuMemoryCategory.ShadowMaps);
             _device.ClearDepth(_hdrpPunctualShadowAtlas, 0f, clearStencil: false);
+            _hdrpPunctualAtlasSize = atlasSize;
+            _hdrpPunctualTileSize = tileSize;
+            _hdrpPunctualGridDim = neededGridDim;
+            EnsureHdrpPunctualSlotCapacity(neededGridDim * neededGridDim);
             Array.Clear(_hdrpPunctualTileSlots);
+        }
+
+        private void EnsureHdrpStaticPunctualShadowAtlas()
+        {
+            if (_hdrpStaticPunctualShadowAtlas.IsValid && _hdrpPunctualStaticMapValid)
+            {
+                return;
+            }
+            if (!_hdrpStaticPunctualShadowAtlas.IsValid)
+            {
+                _hdrpStaticPunctualShadowAtlas = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: _hdrpPunctualAtlasSize,
+                    Height: _hdrpPunctualAtlasSize,
+                    Format: PreviewTextureFormat.Depth32Float,
+                    Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
+                    IncludeStencil: false));
+                _device.TagTextureCategory(_hdrpStaticPunctualShadowAtlas, GpuMemoryCategory.ShadowMaps);
+            }
+            _hdrpPunctualStaticMapValid = true;
         }
 
         private void ClearHdrpShadowAtlasTile(GpuTextureHandle atlasTarget, int viewportX, int viewportY, int tileSize)
@@ -402,7 +588,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool keepFragment = pass.State.AlphaToMask || ShaderPreviewRenderer.NeedsFragmentInDepthPass(pass.Fragment.Bytecode);
             float effectiveSlope = slopeBiasQuarter * 0.25f;
-            // GetOrCreateGraphicsPipeline calls AdaptStateForReversedZ, flipping LEqual->GEqual and negating depth bias.
             var state = new ShaderPreviewState
             {
                 Cull = cullOverride,
@@ -410,6 +595,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ZWrite = true,
                 ZClip = pass.State.ZClip,
                 Blend = false,
+                AlphaToMask = pass.State.AlphaToMask,
                 OffsetFactor = effectiveSlope > 0f ? MathF.Max(effectiveSlope * 2f, 1f) : 0f,
                 OffsetUnits = effectiveSlope > 0f ? 2 : 0
             };

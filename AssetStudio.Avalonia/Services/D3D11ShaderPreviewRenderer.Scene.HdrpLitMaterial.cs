@@ -32,7 +32,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return false;
         }
 
-        private HdrpLitResources CreateHdrpLitResources(HdrpLitMaterial material, HdrpLitTexture[] maps)
+        internal static float PackHdrpEmissiveFlags(bool applyEmissiveIntensity, bool applyLiveInverseExposure)
+        {
+            uint flags = 0u;
+            if (applyEmissiveIntensity) flags |= 1u;
+            if (applyLiveInverseExposure) flags |= 2u;
+            return flags;
+        }
+
+        private HdrpLitResources CreateHdrpLitResources(HdrpLitMaterial material, HdrpLitTexture[] maps, bool emissionPreScaledOnCpu = true)
         {
             if (maps.Length != material.Maps.Length)
                 throw new InvalidOperationException("The HDRP material is missing assigned textures.");
@@ -103,7 +111,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     material.UseEmissiveIntensity ? 1f : 0f,
                     material.EmissiveIntensity,
                     (float)material.SpecializedKind);
-                parameters[29] = new(material.SpecializedFlags, 0f, 0f, 0f);
+                parameters[29] = new(
+                    material.SpecializedFlags,
+                    PackHdrpEmissiveFlags(
+                        applyEmissiveIntensity: !emissionPreScaledOnCpu && material.UseEmissiveIntensity,
+                        applyLiveInverseExposure: !emissionPreScaledOnCpu),
+                    0f,
+                    0f);
                 parameters[30] = material.SpecializedParams0;
                 parameters[31] = material.SpecializedParams1;
             }

@@ -323,6 +323,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var tex = textures[i];
                 if (tex.DynamicKind is DynamicTextureKind.SpecCube0 or DynamicTextureKind.SpecCube1
                     or DynamicTextureKind.Lightmap or DynamicTextureKind.LightmapDir or DynamicTextureKind.ShadowMask
+                    or DynamicTextureKind.DynamicLightmap or DynamicTextureKind.DynamicLightmapDir
+                    or DynamicTextureKind.ProbeVolumeSH
                     or DynamicTextureKind.ForwardAddLightCookie or DynamicTextureKind.ForwardAddRadialLut)
                 {
                     var gpu = ResolveCompiledTexture(in tex, frameCtx, in drawCtx);
@@ -559,6 +561,57 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     return drawCtx.Lightmap is { ShadowMask.Image.IsValid: true } lmMask
                         ? lmMask.ShadowMask
                         : tex.StaticTexture;
+                case DynamicTextureKind.DynamicLightmap:
+                    return drawCtx.DynamicLightmap is { Color.Image.IsValid: true } dynLmColor
+                        ? dynLmColor.Color
+                        : tex.StaticTexture;
+                case DynamicTextureKind.DynamicLightmapDir:
+                    return drawCtx.DynamicLightmap is { Dir.Image.IsValid: true } dynLmDir
+                        ? dynLmDir.Dir
+                        : tex.StaticTexture;
+                case DynamicTextureKind.ProbeVolumeSH:
+                    return drawCtx.Lppv is { GpuTexture.Image.IsValid: true } lppv
+                        ? lppv.GpuTexture
+                        : tex.StaticTexture;
+                case DynamicTextureKind.ApvResL0L1Rx:
+                    return frameCtx.ApvActive && _apvResL0L1RxTex.IsValid
+                        ? new(_apvResL0L1RxTex, EnsureLinearClampSampler())
+                        : tex.StaticTexture.Image.IsValid
+                            ? tex.StaticTexture
+                            : new(EnsureApvFallbackColor3D(), EnsureLinearClampSampler());
+                case DynamicTextureKind.ApvResL1GL1Ry:
+                    return frameCtx.ApvActive && _apvResL1GL1RyTex.IsValid
+                        ? new(_apvResL1GL1RyTex, EnsureLinearClampSampler())
+                        : tex.StaticTexture.Image.IsValid
+                            ? tex.StaticTexture
+                            : new(EnsureApvFallbackColor3D(), EnsureLinearClampSampler());
+                case DynamicTextureKind.ApvResL1BL1Rz:
+                    return frameCtx.ApvActive && _apvResL1BL1RzTex.IsValid
+                        ? new(_apvResL1BL1RzTex, EnsureLinearClampSampler())
+                        : tex.StaticTexture.Image.IsValid
+                            ? tex.StaticTexture
+                            : new(EnsureApvFallbackColor3D(), EnsureLinearClampSampler());
+                case DynamicTextureKind.ApvResValidity:
+                    return frameCtx.ApvActive && _adaptiveProbeVolume is { IsValid: true, HasValidity: true } && _apvValidityTex.IsValid
+                        ? new(_apvValidityTex, EnsureLinearClampSampler())
+                        : tex.StaticTexture.Image.IsValid
+                            ? tex.StaticTexture
+                            : new(EnsureApvFallbackValidity3D(), EnsureLinearClampSampler());
+                case DynamicTextureKind.ApvResSkyOcclusion:
+                    return frameCtx.ApvActive && _adaptiveProbeVolume is { IsValid: true, HasSkyOcclusion: true } && _apvSkyOcclusionTex.IsValid
+                        ? new(_apvSkyOcclusionTex, EnsureLinearClampSampler())
+                        : tex.StaticTexture.Image.IsValid
+                            ? tex.StaticTexture
+                            : new(EnsureApvFallbackColor3D(), EnsureLinearClampSampler());
+                case DynamicTextureKind.ApvResIndex:
+                case DynamicTextureKind.ApvResSkyShadingDirectionIndices:
+                    return tex.StaticTexture.Image.IsValid
+                        ? tex.StaticTexture
+                        : new(EnsureApvFallbackIndex3D(), EnsureLinearClampSampler());
+                case DynamicTextureKind.ApvResCellIndices:
+                    return tex.StaticTexture.Image.IsValid
+                        ? tex.StaticTexture
+                        : new(EnsureApvFallbackCellIndices2D(), EnsureLinearClampSampler());
                 case DynamicTextureKind.HdrpExposure:
                     return _hdrpExposureTexture.IsValid
                         ? new(_hdrpExposureTexture, _hdrpPointClampSampler)

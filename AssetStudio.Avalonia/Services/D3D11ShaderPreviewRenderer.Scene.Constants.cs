@@ -171,7 +171,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             values["_MainLightOcclusionProbes"] = mainOcc;
             values["_MainLightOcclusionProbesChannel"] = mainOcc;
             values["_WorldSpaceLightPos0"] = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
-            values["_LightColor0"] = new NumericsVector4(mainColor, 1f);
+            values["_LightColor0"] = new NumericsVector4(mainColor, mainInfo?.IsSubtractive == true ? 0f : 1f);
 
             // Real L2/Trilight/Flat/Studio SH (always linear in Unity; UNITY_COLORSPACE_GAMMA shaders convert after evaluation).
             var sh = frameCtx.AmbientSh;
@@ -213,20 +213,46 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             values["_CascadeShadowSplitSpheres3"] = ps.CascadeSplitSphere3;
             values["_CascadeShadowSplitSphereRadii"] = ps.CascadeSplitSphereRadii;
 
-            // Built-in shadow data: _LightShadowData.x = 1 - shadowStrength
+            // Built-in shadow data: _LightShadowData.x = 1 - shadowStrength, zw = fade scale/bias
             float biShadowUnshadowed = frameCtx.ShadowActive ? Math.Clamp(1f - frameCtx.MainLightShadowStrength, 0f, 1f) : 1f;
-            values["_LightShadowData"] = new NumericsVector4(biShadowUnshadowed, 0f, 0f, 0f);
-            values["unity_ShadowFadeCenterAndType"] = NumericsVector4.Zero;
-            values["_LightSplitsNear"] = new NumericsVector4(frameCtx.Near, frameCtx.Far, frameCtx.Far, frameCtx.Far);
-            values["_LightSplitsFar"] = new NumericsVector4(frameCtx.Far, 0f, 0f, 0f);
+            if (frameCtx.HasMainShadowCascades && frameCtx.ShadowActive)
+            {
+                var cascades = frameCtx.MainShadowCascades;
+                values["_LightShadowData"] = new NumericsVector4(biShadowUnshadowed, 0f, cascades.ShadowFadeScale, cascades.ShadowFadeBias);
+                values["unity_ShadowSplitSpheres0"] = cascades.SplitSphere0;
+                values["unity_ShadowSplitSpheres1"] = cascades.SplitSphere1;
+                values["unity_ShadowSplitSpheres2"] = cascades.SplitSphere2;
+                values["unity_ShadowSplitSpheres3"] = cascades.SplitSphere3;
+                values["unity_ShadowSplitSqRadii"] = cascades.SplitSqRadii;
+                values["_LightSplitsNear"] = cascades.LightSplitsNear;
+                values["_LightSplitsFar"] = cascades.LightSplitsFar;
+                values["_MainLightShadowFadeParams"] = cascades.ShadowFadeParams;
+                values["unity_ShadowFadeCenterAndType"] = new NumericsVector4(frameCtx.Eye, 1f);
+            }
+            else
+            {
+                values["_LightShadowData"] = new NumericsVector4(biShadowUnshadowed, 0f, 0f, 0f);
+                values["unity_ShadowFadeCenterAndType"] = NumericsVector4.Zero;
+                values["unity_ShadowSplitSpheres0"] = NumericsVector4.Zero;
+                values["unity_ShadowSplitSpheres1"] = NumericsVector4.Zero;
+                values["unity_ShadowSplitSpheres2"] = NumericsVector4.Zero;
+                values["unity_ShadowSplitSpheres3"] = NumericsVector4.Zero;
+                values["unity_ShadowSplitSqRadii"] = NumericsVector4.Zero;
+                values["_LightSplitsNear"] = new NumericsVector4(frameCtx.Near, frameCtx.Far, frameCtx.Far, frameCtx.Far);
+                values["_LightSplitsFar"] = new NumericsVector4(frameCtx.Far, 0f, 0f, 0f);
+                values.Remove("_MainLightShadowFadeParams");
+            }
             if (frameCtx.SceneLighting?.Environment is { HasRenderSettings: true } env)
             {
                 var sub = isLinear ? SrgbVectorToLinear(env.SubtractiveShadowColor) : env.SubtractiveShadowColor;
-                values["_SubtractiveShadowColor"] = new NumericsVector4(sub, 1f);
+                var subVec = new NumericsVector4(sub, 1f);
+                values["_SubtractiveShadowColor"] = subVec;
+                values["unity_ShadowColor"] = subVec;
             }
             else
             {
                 values.Remove("_SubtractiveShadowColor");
+                values.Remove("unity_ShadowColor");
             }
 
             // Additional lights count + Forward+ params (full light count when Forward+/Clustered is active)

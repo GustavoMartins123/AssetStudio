@@ -9,6 +9,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Services.Lighting;
 using AssetStudio.Avalonia.Services.Pipelines;
 
 namespace AssetStudio.Avalonia.Services.Scene3D;
@@ -125,8 +126,12 @@ internal sealed class Scene3DEnvironmentCoordinator
         bool hasProbes = snapshot.ReflectionProbes is { Count: > 0 };
         bool hasUrpDecals = snapshot.Environment?.UrpDecalProjectors is { Count: > 0 };
         bool hasHdrpCookies = SceneLightmapPlanner.HasHdrpLightCookies(snapshot);
+        bool hasAnyCookies = hasHdrpCookies || HasSceneLightCookies(snapshot);
+        bool hasLightProbes = snapshot.Environment?.LightProbesAsset.IsValid == true;
+        bool hasLppv = snapshot.Environment?.LightProbeProxyVolumes is { Count: > 0 };
+        bool hasApv = snapshot.Environment?.AdaptiveProbeVolumeAsset.IsValid == true;
 
-        if (!hasEnv && !hasLightmaps && !hasProbes && !hasHdrpCookies && !hasUrpDecals)
+        if (!hasEnv && !hasLightmaps && !hasProbes && !hasAnyCookies && !hasUrpDecals && !hasLightProbes && !hasLppv && !hasApv)
         {
             _state.EnvironmentLoadCompleted = true;
             _tryReleaseIdleHeaders(generation);
@@ -154,7 +159,7 @@ internal sealed class Scene3DEnvironmentCoordinator
                 request,
                 initialLightmapQueue,
                 attemptedLightmapIndices,
-                hasHdrpCookies,
+                hasAnyCookies,
                 capturedVariants,
                 generation,
                 prepToken).ConfigureAwait(false);
@@ -269,7 +274,7 @@ internal sealed class Scene3DEnvironmentCoordinator
         Scene3DShaderViewRequest request,
         List<Scene3DLightmapEntry>? initialLightmapQueue,
         HashSet<int>? attemptedLightmapIndices,
-        bool hasHdrpCookies,
+        bool hasAnyCookies,
         SceneMaterialVariants variants,
         int generation,
         CancellationToken prepToken)
@@ -297,11 +302,17 @@ internal sealed class Scene3DEnvironmentCoordinator
             hasSkybox |= hdrpHasSky;
             anyEnvUploaded |= hdrpUploaded;
 
-            if (hasHdrpCookies || env?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
+            if (hasAnyCookies || env?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
             {
-                anyEnvUploaded |= await LoadHdrpLightCookiesAsync(
+                anyEnvUploaded |= await LoadLightCookiesAsync(
                     worker, session, snapshot, cache, prepToken, err => fatalError = err).ConfigureAwait(false);
             }
+
+            anyEnvUploaded |= await LoadLightProbesAndLppvAsync(
+                worker, session, env, prepToken, err => fatalError = err).ConfigureAwait(false);
+
+            anyEnvUploaded |= await LoadAdaptiveProbeVolumeAsync(
+                worker, session, env, prepToken, err => fatalError = err).ConfigureAwait(false);
 
             anyEnvUploaded |= await LoadEnvironmentReflectionCubemapAsync(
                 worker, session, env, cache, effectiveLinearColorSpace, prepToken, err => fatalError = err).ConfigureAwait(false);
@@ -514,7 +525,26 @@ internal sealed class Scene3DEnvironmentCoordinator
         }
     }
 
-    private async Task<bool> LoadHdrpLightCookiesAsync(
+    private static bool HasSceneLightCookies(Scene3DPreviewSnapshot snapshot)
+    {
+        if (snapshot.SceneLights is not { Count: > 0 } lights)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < lights.Count; i++)
+        {
+            var light = lights[i];
+            if (light != null && (light.CookieRef.IsValid || light.Hdrp?.CookieTextureRef is { IsValid: true }))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<bool> LoadLightCookiesAsync(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
@@ -526,49 +556,107 @@ internal sealed class Scene3DEnvironmentCoordinator
         try
         {
             var hdrpLightCookies = new Dictionary<string, ShaderPreviewTexture>(StringComparer.OrdinalIgnoreCase);
+            var loadedByUniqueId = new Dictionary<string, ShaderPreviewTexture>(StringComparer.OrdinalIgnoreCase);
+            var genericLightCookies = new List<(Scene3DAssetRef CookieRef, ShaderPreviewTexture Texture)>();
+            var seenGenericKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            ShaderPreviewTexture? TryLoadCookieTexture(Scene3DAssetRef cookieRef, string logTag)
+            {
+                string key = cookieRef.EffectiveUniqueId;
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    return null;
+                }
+                if (loadedByUniqueId.TryGetValue(key, out var existing))
+                {
+                    return existing;
+                }
+
+                prepToken.ThrowIfCancellationRequested();
+                try
+                {
+                    var cookieTex = session.TryPrepareTexture(cookieRef, linearColorSpace: true, cache, prepToken, out _);
+                    if (cookieTex is { Dimension: ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Cube })
+                    {
+                        loadedByUniqueId[key] = cookieTex;
+                        return cookieTex;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                {
+                    setFatalError(ex.Message);
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logWarningOnce($"{logTag}:{key}", ex.Message,
+                        $"Light cookie skipped: {FormatEnvironmentException(ex)}");
+                }
+
+                return null;
+            }
+
             if (snapshot.SceneLights is { Count: > 0 } lights)
             {
                 for (int i = 0; i < lights.Count; i++)
                 {
-                    if (lights[i].Hdrp?.CookieTextureRef is not { IsValid: true } cookieRef)
+                    var light = lights[i];
+                    if (light == null)
                     {
                         continue;
                     }
 
-                    string key = cookieRef.EffectiveUniqueId;
-                    if (string.IsNullOrWhiteSpace(key) || hdrpLightCookies.ContainsKey(key))
+                    if (light.Hdrp?.CookieTextureRef is { IsValid: true } hdrpCookieRef)
                     {
-                        continue;
-                    }
-
-                    prepToken.ThrowIfCancellationRequested();
-                    try
-                    {
-                        var cookieTex = session.TryPrepareTexture(cookieRef, linearColorSpace: true, cache, prepToken, out _);
-                        if (cookieTex is { Dimension: ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Cube })
+                        string key = hdrpCookieRef.EffectiveUniqueId;
+                        if (!string.IsNullOrWhiteSpace(key) && !hdrpLightCookies.ContainsKey(key))
                         {
-                            hdrpLightCookies[key] = cookieTex;
+                            var tex = TryLoadCookieTexture(hdrpCookieRef, "env:hdrpcookie");
+                            if (tex != null)
+                            {
+                                hdrpLightCookies[key] = tex;
+                            }
                         }
                     }
-                    catch (OperationCanceledException)
+
+                    if (light.CookieRef.IsValid)
                     {
-                        throw;
-                    }
-                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
-                    {
-                        setFatalError(ex.Message);
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logWarningOnce($"env:hdrpcookie:{key}", ex.Message,
-                            $"HDRP light cookie skipped: {FormatEnvironmentException(ex)}");
+                        string key = light.CookieRef.EffectiveUniqueId;
+                        if (!string.IsNullOrWhiteSpace(key) && seenGenericKeys.Add(key))
+                        {
+                            var tex = TryLoadCookieTexture(light.CookieRef, "env:cookie");
+                            if (tex != null)
+                            {
+                                genericLightCookies.Add((light.CookieRef, tex));
+                            }
+                        }
                     }
                 }
             }
 
-            await worker.EnqueueUploadAsync(r => r.SetHdrpLightCookies(hdrpLightCookies), prepToken).ConfigureAwait(false);
-            return hdrpLightCookies.Count > 0;
+            bool isHdrp = snapshot.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
+            if (isHdrp || hdrpLightCookies.Count > 0)
+            {
+                await worker.EnqueueUploadAsync(r => r.SetHdrpLightCookies(hdrpLightCookies), prepToken).ConfigureAwait(false);
+            }
+
+            if (genericLightCookies.Count > 0)
+            {
+                await worker.EnqueueUploadAsync(r =>
+                {
+                    for (int i = 0; i < genericLightCookies.Count; i++)
+                    {
+                        var (cookieRef, tex) = genericLightCookies[i];
+                        r.SetLightCookie(cookieRef, tex);
+                    }
+                }, prepToken).ConfigureAwait(false);
+            }
+
+            return hdrpLightCookies.Count > 0 || genericLightCookies.Count > 0;
         }
         catch (OperationCanceledException)
         {
@@ -582,9 +670,118 @@ internal sealed class Scene3DEnvironmentCoordinator
         catch (Exception ex)
         {
             _logWarningOnce("env:hdrpcookie:stage", ex.Message,
-                $"HDRP light cookies stage skipped: {FormatEnvironmentException(ex)}");
+                $"Light cookies stage skipped: {FormatEnvironmentException(ex)}");
             return false;
         }
+    }
+
+    private async Task<bool> LoadLightProbesAndLppvAsync(
+        Scene3DShaderViewWorker worker,
+        Scene3DShaderAssetSession session,
+        Scene3DEnvironmentInfo? env,
+        CancellationToken prepToken,
+        Action<string> setFatalError)
+    {
+        if (env == null)
+        {
+            return false;
+        }
+
+        bool uploaded = false;
+        if (env.LightProbesAsset.IsValid)
+        {
+            prepToken.ThrowIfCancellationRequested();
+            try
+            {
+                var probes = session.TryLoadLightProbes(env.LightProbesAsset, prepToken)
+                    ?? throw new InvalidDataException($"Unable to read light probes '{env.LightProbesAsset.EffectiveUniqueId}'.");
+                var field = LightProbeField.FromLightProbes(probes);
+                if (field.ProbeCount == 0)
+                {
+                    throw new InvalidDataException($"Light probes '{env.LightProbesAsset.EffectiveUniqueId}' contain no coefficients.");
+                }
+                await worker.EnqueueUploadAsync(r => r.SetLightProbeField(field), prepToken).ConfigureAwait(false);
+                uploaded = true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+            {
+                setFatalError(ex.Message);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logWarningOnce("env:lightprobes", ex.Message,
+                    $"Scene light probes skipped: {FormatEnvironmentException(ex)}");
+            }
+        }
+
+        if (env.LightProbeProxyVolumes is { Count: > 0 } lppvs)
+        {
+            prepToken.ThrowIfCancellationRequested();
+            try
+            {
+                await worker.EnqueueUploadAsync(r => r.SetLightProbeProxyVolumes(lppvs), prepToken).ConfigureAwait(false);
+                uploaded = true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+            {
+                setFatalError(ex.Message);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logWarningOnce("env:lppv", ex.Message,
+                    $"Light probe proxy volumes skipped: {FormatEnvironmentException(ex)}");
+            }
+        }
+
+        return uploaded;
+    }
+
+    private async Task<bool> LoadAdaptiveProbeVolumeAsync(
+        Scene3DShaderViewWorker worker,
+        Scene3DShaderAssetSession session,
+        Scene3DEnvironmentInfo? env,
+        CancellationToken prepToken,
+        Action<string> setFatalError)
+    {
+        if (env?.AdaptiveProbeVolumeAsset is not { IsValid: true } apvRef)
+        {
+            return false;
+        }
+
+        prepToken.ThrowIfCancellationRequested();
+        try
+        {
+            var apvData = session.TryLoadAdaptiveProbeVolume(apvRef, prepToken)
+                ?? throw new InvalidDataException($"Unable to read adaptive probe volume '{apvRef.EffectiveUniqueId}'.");
+            await worker.EnqueueUploadAsync(r => r.SetAdaptiveProbeVolume(apvData), prepToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+        {
+            setFatalError(ex.Message);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logWarningOnce("env:apv", ex.Message,
+                $"Adaptive probe volume skipped: {FormatEnvironmentException(ex)}");
+        }
+
+        return false;
     }
 
     private async Task<bool> LoadEnvironmentReflectionCubemapAsync(

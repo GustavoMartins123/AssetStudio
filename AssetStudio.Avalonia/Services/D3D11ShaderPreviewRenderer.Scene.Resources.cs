@@ -620,6 +620,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _adaptiveProbeVolumeGeneration++;
                 _hdrpProbeInfos = [];
                 _lightmaps.Clear();
+                ResetEnvironmentGiState();
 
                 ResetFallbackPbrSceneState();
                 ResetWalkAvatarSceneState();
@@ -738,6 +739,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _probeFrameValuesScratch.Clear();
                 _sharedShadowCasterFrameValues.Clear();
                 _perObjectLightIndicesCache.Clear();
+                ClearFrameLighting();
                 _cachedAdditionalLightsSource = null;
                 _cachedAdditionalLightsProbeCount = -1;
                 _cachedAdditionalLightsClusterCamera = null;
@@ -979,8 +981,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _probeFrameValuesScratch.Clear();
                 _sharedShadowCasterFrameValues.Clear();
                 _perObjectLightIndicesCache.Clear();
+                ClearFrameLighting();
                 _cachedAdditionalLightsSource = null;
                 _cachedAdditionalLightsProbeCount = -1;
+                _cachedAdditionalLightsClusterCamera = null;
+                _cachedAdditionalLightsClusterAtlas = null;
                 _cachedPackedAdditionalLinear = null;
                 _cachedPackedAdditionalGamma = null;
                 _namedStructuredBuffers.Clear();

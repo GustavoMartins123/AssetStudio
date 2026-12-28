@@ -53,9 +53,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private CameraDepthViews _unifiedCacheDepthViews;
         private bool _unifiedCacheAnyForwardPlusMaterial;
         private bool _unifiedCacheAnyHdrpMaterial;
+        private bool _unifiedCacheHdrpEnvironment;
         private bool _unifiedCacheAnySrpMaterial;
         private bool _unifiedCacheNeedsProbeAtlas;
         private bool _unifiedCacheAnyFallbackDraw;
+        private bool _unifiedCacheAnyNonHdrpLitFallbackDraw;
         private bool _unifiedCacheAnyLitDraw;
         private bool _unifiedCacheAnyOpaqueLit;
         private int _unifiedCacheNativeLinearCount;
@@ -186,6 +188,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool anySrpMaterial = false;
                 bool needsProbeAtlas = false;
                 bool anyFallbackDraw = false;
+                bool anyNonHdrpLitFallbackDraw = false;
                 bool anyLitDraw = false;
                 bool anyOpaqueLit = false;
                 int nativeLinearCount = 0;
@@ -193,7 +196,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool multiplePbrMeshes = false;
                 bool hasCameraRelativeFog = false;
 
-                if (MatchesUnifiedDrawListCache(draws, options, eye, far, drawListRevision))
+                bool hdrpEnvironment = sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
+                if (_unifiedCacheHdrpEnvironment == hdrpEnvironment
+                    && MatchesUnifiedDrawListCache(draws, options, eye, far, drawListRevision))
                 {
                     anyOpaqueSamplesCamera = _unifiedCacheAnyOpaqueSamplesCamera;
                     anyTransparentSamplesCamera = _unifiedCacheAnyTransparentSamplesCamera;
@@ -209,6 +214,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     anySrpMaterial = _unifiedCacheAnySrpMaterial;
                     needsProbeAtlas = _unifiedCacheNeedsProbeAtlas;
                     anyFallbackDraw = _unifiedCacheAnyFallbackDraw;
+                    anyNonHdrpLitFallbackDraw = _unifiedCacheAnyNonHdrpLitFallbackDraw;
                     anyLitDraw = _unifiedCacheAnyLitDraw;
                     anyOpaqueLit = _unifiedCacheAnyOpaqueLit;
                     nativeLinearCount = _unifiedCacheNativeLinearCount;
@@ -254,6 +260,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     int totalPbrOpaqueCount = 0;
                     int nonSharedVisiblePbrMaterials = 0;
                     int nonSharedOpaqueCount = 0;
+                    var pbrCasters = hdrpEnvironment ? _hdrpShadowCastersScratch : _shadowCastersScratch;
 
                     if (_unifiedCacheDraws.Length < draws.Count)
                     {
@@ -289,7 +296,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                             if (options.EnableShadows && d.CastShadows != 0 && (!fbMat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
                             {
-                                _shadowCastersScratch.Add(d);
+                                pbrCasters.Add(d);
                             }
 
                             if (d.ShadowPassOnly || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly)
@@ -298,6 +305,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             }
 
                             anyFallbackDraw = true;
+                            anyNonHdrpLitFallbackDraw |= fbMat.HdrpLit == null && !fbMat.IsLit;
                             anyLitDraw |= fbMat.IsLit;
                             if (options.EnableShadows && d.ReceiveShadows != 0)
                                 _visibleScratch.Add(d);
@@ -353,7 +361,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             if (mat.Scene.PipelineKind == RenderPipelineKind.Hdrp)
                             {
                                 if (options.EnableShadows
-                                    && mat.ShadowCasterPass != null
                                     && d.CastShadows != 0
                                     && (!mat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
                                 {
@@ -485,6 +492,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                     }
 
+                    if (!hdrpEnvironment && anyHdrpMaterial)
+                    {
+                        // The material can identify HDRP even when the scene has no pipeline metadata.
+                        foreach (ref readonly var caster in CollectionsMarshal.AsSpan(_shadowCastersScratch))
+                        {
+                            if (caster.IsFallbackPbr)
+                            {
+                                _hdrpShadowCastersScratch.Add(caster);
+                            }
+                        }
+                    }
                     SortOpaqueDrawsRadix(_shadowCastersScratch, isShadowPass: true);
                     SortOpaqueDrawsRadix(_hdrpShadowCastersScratch, isShadowPass: true);
                     // Compare per-object data with the transform table and one constant buffer per material.
@@ -525,9 +543,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _unifiedCacheDepthViews = depthViews;
                     _unifiedCacheAnyForwardPlusMaterial = anyForwardPlusMaterial;
                     _unifiedCacheAnyHdrpMaterial = anyHdrpMaterial;
+                    _unifiedCacheHdrpEnvironment = hdrpEnvironment;
                     _unifiedCacheAnySrpMaterial = anySrpMaterial;
                     _unifiedCacheNeedsProbeAtlas = needsProbeAtlas;
                     _unifiedCacheAnyFallbackDraw = anyFallbackDraw;
+                    _unifiedCacheAnyNonHdrpLitFallbackDraw = anyNonHdrpLitFallbackDraw;
                     _unifiedCacheAnyLitDraw = anyLitDraw;
                     _unifiedCacheAnyOpaqueLit = anyOpaqueLit;
                     _unifiedCacheNativeLinearCount = nativeLinearCount;
@@ -1038,7 +1058,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseSubsurfaceTargets();
 
                 // 5.7 Optional Post-Opaque Advanced Effects: APV Spatial SH, Planar Reflection Composite, SSR, Volumetric Fog
-                bool needPostOpaqueApv = frameCtx.ApvActive && !frameCtx.HdrpLitApv && _adaptiveProbeVolume is { IsValid: true, HasSpatialVariation: true };
+                bool needPostOpaqueApv = frameCtx.ApvActive
+                    && !frameCtx.HdrpLitApv
+                    && _adaptiveProbeVolume is { IsValid: true, HasSpatialVariation: true }
+                    && HasUnlightmappedOpaqueDraws();
                 bool needPostOpaquePlanar = frameCtx.PlanarReflectionReady && !frameCtx.HasHdrpLitDraws;
                 bool needPostOpaqueSsr = frameCtx.AdvancedPostFx.HasSsr;
                 bool needPostOpaqueVolumetricFog = frameCtx.AdvancedPostFx.HasVolumetricFog && options.EnableFog;
