@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using AssetStudio;
 using AssetStudio.Analysis;
@@ -283,23 +284,36 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         };
         var cullOpts = noCullOpts with { EnableGpuOcclusionCulling = true };
 
-        // Render 3-frame sequence (Frame 0 occluded, Frame 1 occluded w/ prev Hi-Z, Frame 2 camera shifts aside uncovering behind-cubes).
-        byte[][] refFrames = new byte[3][];
+        var drawsNoWall = scene.Draws.Where(d => d.ItemIndex != 0).ToArray();
+        Assert.Equal(scene.Draws.Length - 1, drawsNoWall.Length);
+        var frameCameras = new[] { scene.Cameras[0], scene.Cameras[1], scene.Cameras[2], scene.Cameras[0], scene.Cameras[0] };
+        var frameDraws = new[] { scene.Draws, scene.Draws, scene.Draws, scene.Draws, drawsNoWall };
+        int frameCount = frameCameras.Length;
+
+        // Render 5-frame sequence:
+        // 0: occluded (no Hi-Z history)
+        // 1: identical static occluded frame (exact Hi-Z match skips redundant rescue)
+        // 2: camera shifts aside uncovering behind-wall geometry (camera disocclusion rescue)
+        // 3: camera returns occluded
+        // 4: static camera with occluder wall removed (draw-list change forces disocclusion rescue)
+        byte[][] refFrames = new byte[frameCount][];
         using (var vkRef = new VulkanPreviewDevice(new VulkanContextOptions(
             ForceSoftware: false, DisableMultiDrawIndirect: true, DisableDrawIndirectCount: true, DisableBindlessTextures: true)))
         using (var srRef = new D3D11ShaderPreviewRenderer.SceneRenderer(vkRef))
         {
             scene.Upload(srRef);
-            for (int f = 0; f < 3; f++)
+            for (int f = 0; f < frameCount; f++)
             {
-                var (v, p, e) = scene.Cameras[f];
-                refFrames[f] = srRef.Render(scene.Draws, v, p, e, width, height, 0f, CancellationToken.None, noCullOpts, null, scene.Near, scene.Far).RgbaPixels.ToArray();
+                var (v, p, e) = frameCameras[f];
+                refFrames[f] = srRef.Render(frameDraws[f], v, p, e, width, height, 0f, CancellationToken.None, noCullOpts, null, scene.Near, scene.Far).RgbaPixels.ToArray();
             }
         }
 
-        // Confirm camera move on Frame 2 actually reveals behind-wall geometry (different image from Frame 1).
+        // Confirm camera move on Frame 2 and wall removal on Frame 4 actually reveal behind-wall geometry.
         var (camMoveMae, _) = ComparePixels(refFrames[2], refFrames[1]);
         Assert.True(camMoveMae > 2.0, $"Expected camera shift to uncover hidden geometry, got MAE={camMoveMae:F2}");
+        var (wallRemovedMae, _) = ComparePixels(refFrames[4], refFrames[3]);
+        Assert.True(wallRemovedMae > 2.0, $"Expected removing front occluder on static camera to uncover hidden geometry, got MAE={wallRemovedMae:F2}");
 
         var modes = new (string Name, VulkanContextOptions Options, bool ExpectCount, bool ExpectMdi)[]
         {
@@ -313,10 +327,10 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             using var vk = new VulkanPreviewDevice(vkOpts);
             using var sr = new D3D11ShaderPreviewRenderer.SceneRenderer(vk);
             scene.Upload(sr);
-            for (int f = 0; f < 3; f++)
+            for (int f = 0; f < frameCount; f++)
             {
-                var (v, p, e) = scene.Cameras[f];
-                var frame = sr.Render(scene.Draws, v, p, e, width, height, 0f, CancellationToken.None, cullOpts, null, scene.Near, scene.Far);
+                var (v, p, e) = frameCameras[f];
+                var frame = sr.Render(frameDraws[f], v, p, e, width, height, 0f, CancellationToken.None, cullOpts, null, scene.Near, scene.Far);
                 var (mae, maxDiff) = ComparePixels(frame.RgbaPixels.ToArray(), refFrames[f]);
                 _output.WriteLine($"GpuCull [{name}] frame {f}: hiz={sr.LastGpuHiZBuildActive}, rescue={sr.LastGpuPhase2RescueDispatched}, mdi={sr.LastFrameMdiCallCount}, count={sr.LastFrameMdiCountActive}, ind={sr.LastIndirectDrawCount}, mae={mae:F4}, maxDiff={maxDiff}");
 
@@ -324,9 +338,17 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
                 Assert.Equal(0.0, mae);
                 Assert.True(sr.LastGpuHiZBuildActive, $"Expected Hi-Z build active on Vulkan in {name} frame {f}.");
                 Assert.True(sr.LastIndirectDrawCount > 0, $"Expected indirect draws > 0 in {name} frame {f}.");
-                if (f >= 1)
+                if (f == 0)
                 {
-                    Assert.True(sr.LastGpuPhase2RescueDispatched, $"Expected Phase-2 rescue pass on frame {f} in {name}.");
+                    Assert.False(sr.LastGpuPhase2RescueDispatched, $"Expected no rescue pass without prior Hi-Z history on frame 0 in {name}.");
+                }
+                else if (f == 1)
+                {
+                    Assert.False(sr.LastGpuPhase2RescueDispatched, $"Expected static identical frame 1 to skip redundant rescue pass in {name}.");
+                }
+                else
+                {
+                    Assert.True(sr.LastGpuPhase2RescueDispatched, $"Expected rescue pass on frame {f} in {name}.");
                 }
                 if (expectMdi && vk.Capabilities.SupportsMultiDrawIndirect && vk.ContextCapabilities.DrawIndirectFirstInstance)
                 {
@@ -353,11 +375,19 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             using var d3d = new D3D11PreviewDevice();
             using var srD3d = new D3D11ShaderPreviewRenderer.SceneRenderer(d3d);
             scene.Upload(srD3d);
-            for (int f = 0; f < 3; f++)
+            for (int f = 0; f < frameCount; f++)
             {
-                var (v, p, e) = scene.Cameras[f];
-                var d3dFrame = srD3d.Render(scene.Draws, v, p, e, width, height, 0f, CancellationToken.None, cullOpts, null, scene.Near, scene.Far);
+                var (v, p, e) = frameCameras[f];
+                var d3dFrame = srD3d.Render(frameDraws[f], v, p, e, width, height, 0f, CancellationToken.None, cullOpts, null, scene.Near, scene.Far);
                 Assert.True(srD3d.LastGpuHiZBuildActive);
+                if (f <= 1)
+                {
+                    Assert.False(srD3d.LastGpuPhase2RescueDispatched, $"Expected no rescue pass on D3D11 frame {f}.");
+                }
+                else
+                {
+                    Assert.True(srD3d.LastGpuPhase2RescueDispatched, $"Expected rescue pass on D3D11 frame {f}.");
+                }
                 var (mae, maxDiff) = ComparePixels(refFrames[f], d3dFrame.RgbaPixels.ToArray());
                 Assert.True(mae <= 1.0 && maxDiff <= 16, $"D3D11 vs Vulkan GPU cull frame {f}: mae={mae:F4}, maxDiff={maxDiff}");
             }
@@ -462,6 +492,501 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             var (maeD3d, maxD3d) = ComparePixels(mdiPixels, d3dPixels);
             Assert.Equal(0, maxD3d);
             Assert.Equal(0.0, maeD3d);
+        }
+    }
+
+    [Fact]
+    public void SceneRenderer_GpuOcclusionCulling_StaticCameraAdvancingTime_SkipsRescueForStaticAndRescuesAnimated()
+    {
+        const int width = 160;
+        const int height = 120;
+        var (view, proj, eye) = CreateSceneCamera(new NumericsVector3(0f, 0f, 4f), 0f, MathF.PI, (float)width / height, 0.2f, 100f);
+        var opts = Scene3DShaderRenderOptions.UnifiedDefault with
+        {
+            EnableShadows = false,
+            EnableSkybox = false,
+            EnableFog = false,
+            RequireCpuReadback = true,
+            EnableGpuOcclusionCulling = true
+        };
+
+        float[] quadVerts =
+        [
+            -1f, -1f, 0f, 0f, 0f, 1f, 0f, 0f,
+             1f, -1f, 0f, 0f, 0f, 1f, 1f, 0f,
+             1f,  1f, 0f, 0f, 0f, 1f, 1f, 1f,
+            -1f,  1f, 0f, 0f, 0f, 1f, 0f, 1f
+        ];
+        int[] quadIdx = [0, 1, 2, 0, 2, 3];
+        var draws = new[]
+        {
+            new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1,
+                WorldUnity: NumericsMatrix4x4.Identity,
+                ViewDepth: 4f,
+                WorldCenterUnity: NumericsVector3.Zero,
+                WorldBoundsExtentUnity: new NumericsVector3(1f, 1f, 0.1f))
+        };
+
+        var staticMat = BuildSyntheticUrpSolidScene("Synthetic/StaticOpaque", new NumericsVector4(0.2f, 0.7f, 0.3f, 1f), isAnimated: false);
+        var animatedMat = BuildSyntheticUrpSolidScene("Synthetic/AnimatedOpaque", new NumericsVector4(0.8f, 0.4f, 0.1f, 1f), isAnimated: true);
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal,
+            UrpSettings = new Scene3DUrpRendererSettings(),
+            HasRenderSettings = true
+        };
+        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], false, env, eye);
+
+        Func<IShaderPreviewDevice>[] devices =
+        [
+            static () => new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false)),
+            static () => new D3D11PreviewDevice()
+        ];
+
+        foreach (var createDevice in devices)
+        {
+            using (var dev = createDevice())
+            using (var srStatic = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+            {
+                srStatic.AddMesh(1, quadVerts, quadIdx);
+                srStatic.AddMaterial(1, staticMat);
+                byte[]? prevStatic = null;
+                for (int f = 0; f < 3; f++)
+                {
+                    var frame = srStatic.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, opts, lighting, 0.2f, 100f);
+                    Assert.True(srStatic.LastGpuHiZBuildActive);
+                    Assert.False(srStatic.LastGpuPhase2RescueDispatched,
+                        $"[{dev.BackendName}] Frame {f}: static non-animated scene must not dispatch rescue when only Time advances.");
+                    if (prevStatic != null)
+                    {
+                        var (mae, maxDiff) = ComparePixels(frame.RgbaPixels.ToArray(), prevStatic);
+                        Assert.Equal(0, maxDiff);
+                        Assert.Equal(0.0, mae);
+                    }
+                    prevStatic = frame.RgbaPixels.ToArray();
+                }
+            }
+
+            using (var dev = createDevice())
+            using (var srAnim = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+            {
+                srAnim.AddMesh(1, quadVerts, quadIdx);
+                srAnim.AddMaterial(1, animatedMat);
+                for (int f = 0; f < 3; f++)
+                {
+                    srAnim.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, opts, lighting, 0.2f, 100f);
+                    Assert.True(srAnim.LastGpuHiZBuildActive);
+                    if (f == 0)
+                    {
+                        Assert.False(srAnim.LastGpuPhase2RescueDispatched);
+                    }
+                    else
+                    {
+                        Assert.True(srAnim.LastGpuPhase2RescueDispatched,
+                            $"[{dev.BackendName}] Frame {f}: animated opaque scene must dispatch rescue when Time advances.");
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void SceneRenderer_GpuOcclusionCulling_FrameLevelHiZProvenance_DetectsRemovedPass()
+    {
+        const int width = 128;
+        const int height = 128;
+        var (view, proj, eye) = CreateSceneCamera(new NumericsVector3(0f, 0f, 4f), 0f, MathF.PI, 1f, 0.2f, 100f);
+        var optsCull = Scene3DShaderRenderOptions.UnifiedDefault with
+        {
+            EnableShadows = false,
+            EnableSkybox = false,
+            EnableFog = false,
+            RequireCpuReadback = true,
+            EnableGpuOcclusionCulling = true
+        };
+        var optsNoCull = optsCull with { EnableGpuOcclusionCulling = false };
+
+        float[] quadVerts =
+        [
+            -1f, -1f, 0f, 0f, 0f, 1f, 0f, 0f,
+             1f, -1f, 0f, 0f, 0f, 1f, 1f, 0f,
+             1f,  1f, 0f, 0f, 0f, 1f, 1f, 1f,
+            -1f,  1f, 0f, 0f, 0f, 1f, 0f, 1f
+        ];
+        int[] quadIdx = [0, 1, 2, 0, 2, 3];
+        var passAMat = BuildSyntheticUrpSolidScene("Synthetic/PassA", new NumericsVector4(0.15f, 0.75f, 0.25f, 1f), isAnimated: false);
+        var passBGammaMat = BuildSyntheticUrpSolidScene("Synthetic/PassBGamma", new NumericsVector4(0.9f, 0.2f, 0.1f, 1f), isAnimated: false) with
+        {
+            LinearColorSpace = false
+        };
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal,
+            UrpSettings = new Scene3DUrpRendererSettings(),
+            HasRenderSettings = true
+        };
+        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], false, env, eye);
+
+        var passAOnly = new[]
+        {
+            new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1,
+                WorldUnity: NumericsMatrix4x4.Identity, ViewDepth: 4f,
+                WorldCenterUnity: NumericsVector3.Zero, WorldBoundsExtentUnity: new NumericsVector3(1f, 1f, 0.1f))
+        };
+        var passAAndB = new[]
+        {
+            passAOnly[0],
+            new Scene3DShaderDraw(1, MaterialKey: 2, MeshKey: 1,
+                WorldUnity: NumericsMatrix4x4.CreateTranslation(0f, 0f, 1.5f), ViewDepth: 2.5f,
+                WorldCenterUnity: new NumericsVector3(0f, 0f, 1.5f), WorldBoundsExtentUnity: new NumericsVector3(1f, 1f, 0.1f))
+        };
+
+        using var devCull = new D3D11PreviewDevice();
+        using var srCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull);
+        srCull.AddMesh(1, quadVerts, quadIdx);
+        srCull.AddMaterial(1, passAMat);
+        srCull.AddMaterial(2, passBGammaMat);
+
+        srCull.Render(passAAndB, view, proj, eye, width, height, 0f, CancellationToken.None, optsCull, lighting, 0.2f, 100f);
+        Assert.True(srCull.LastGpuHiZBuildActive);
+        Assert.False(srCull.LastGpuPhase2RescueDispatched);
+
+        // Removing Pass B must invalidate frame-level Hi-Z provenance for Pass A as well.
+        var afterRemoveCull = srCull.Render(passAOnly, view, proj, eye, width, height, 0f, CancellationToken.None, optsCull, lighting, 0.2f, 100f).RgbaPixels.ToArray();
+        Assert.True(srCull.LastGpuHiZBuildActive);
+        Assert.True(srCull.LastGpuPhase2RescueDispatched);
+
+        using var devRef = new D3D11PreviewDevice();
+        using var srRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef);
+        srRef.AddMesh(1, quadVerts, quadIdx);
+        srRef.AddMaterial(1, passAMat);
+        var afterRemoveRef = srRef.Render(passAOnly, view, proj, eye, width, height, 0f, CancellationToken.None, optsNoCull, lighting, 0.2f, 100f).RgbaPixels.ToArray();
+        var (mae, maxDiff) = ComparePixels(afterRemoveCull, afterRemoveRef);
+        Assert.Equal(0, maxDiff);
+        Assert.Equal(0.0, mae);
+    }
+
+    [Fact]
+    public void SceneRenderer_GpuOcclusionCulling_MissingFrameProducerSigAndStaticSnapshotGuard()
+    {
+        const int width = 128;
+        const int height = 128;
+        var (view, proj, eye) = CreateSceneCamera(new NumericsVector3(0f, 0f, 4f), 0f, MathF.PI, 1f, 0.2f, 100f);
+        var optsCull = Scene3DShaderRenderOptions.UnifiedDefault with
+        {
+            EnableShadows = false,
+            EnableSkybox = false,
+            EnableFog = false,
+            RequireCpuReadback = true,
+            EnableGpuOcclusionCulling = true
+        };
+
+        float[] quadVerts =
+        [
+            -1f, -1f, 0f, 0f, 0f, 1f, 0f, 0f,
+             1f, -1f, 0f, 0f, 0f, 1f, 1f, 0f,
+             1f,  1f, 0f, 0f, 0f, 1f, 1f, 1f,
+            -1f,  1f, 0f, 0f, 0f, 1f, 0f, 1f
+        ];
+        int[] quadIdx = [0, 1, 2, 0, 2, 3];
+        var staticMat = BuildSyntheticUrpSolidScene("Synthetic/ProvStatic", new NumericsVector4(0.2f, 0.7f, 0.3f, 1f), isAnimated: false);
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal,
+            UrpSettings = new Scene3DUrpRendererSettings(),
+            HasRenderSettings = true
+        };
+        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], false, env, eye);
+        var draws = new[]
+        {
+            new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1,
+                WorldUnity: NumericsMatrix4x4.Identity, ViewDepth: 4f,
+                WorldCenterUnity: NumericsVector3.Zero, WorldBoundsExtentUnity: new NumericsVector3(1f, 1f, 0.1f))
+        };
+
+        using var dev = new D3D11PreviewDevice();
+        using var sr = new D3D11ShaderPreviewRenderer.SceneRenderer(dev);
+        sr.AddMesh(1, quadVerts, quadIdx);
+        sr.AddMaterial(1, staticMat);
+
+        sr.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, optsCull, lighting, 0.2f, 100f);
+        Assert.True(sr.LastGpuHiZBuildActive);
+        Assert.False(sr.LastGpuPhase2RescueDispatched);
+
+        const System.Reflection.BindingFlags bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var srType = typeof(D3D11ShaderPreviewRenderer.SceneRenderer);
+        var frameCtxType = srType.GetNestedType("SceneFrameContext", System.Reflection.BindingFlags.NonPublic)!;
+        var frameCtx = Activator.CreateInstance(frameCtxType)!;
+        frameCtxType.GetField("Width")!.SetValue(frameCtx, width);
+        frameCtxType.GetField("Height")!.SetValue(frameCtx, height);
+        frameCtxType.GetField("Near")!.SetValue(frameCtx, 0.2f);
+        frameCtxType.GetField("Far")!.SetValue(frameCtx, 100f);
+        frameCtxType.GetField("View")!.SetValue(frameCtx, view);
+        frameCtxType.GetField("RenderProjection")!.SetValue(frameCtx, proj);
+        frameCtxType.GetField("ViewProj")!.SetValue(frameCtx, view * proj);
+        frameCtxType.GetField("Eye")!.SetValue(frameCtx, eye);
+        frameCtxType.GetField("SceneLighting")!.SetValue(frameCtx, lighting);
+        frameCtxType.GetField("Options")!.SetValue(frameCtx, optsCull);
+
+        var prevSigField = srType.GetField("_prevHiZFrameProducerSig", bf)!;
+        var prevSigSetField = srType.GetField("_prevHiZFrameProducerSigSet", bf)!;
+        var frameSigSetField = srType.GetField("_frameProducerSigSet", bf)!;
+        var renderSeqField = srType.GetField("_renderCallSeq", bf)!;
+        var rescueProp = srType.GetProperty("LastGpuPhase2RescueDispatched", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var target = (GpuTextureHandle)srType.GetField("_target", bf)!.GetValue(sr)!;
+        var depthTex = (GpuTextureHandle)srType.GetField("_depthTexture", bf)!.GetValue(sr)!;
+        var opaqueList = srType.GetField("_opaqueLinearScratch", bf)!.GetValue(sr)!;
+        var savedPrevSig = prevSigField.GetValue(sr)!;
+        Assert.True((bool)prevSigSetField.GetValue(sr)!);
+        var savedProj = (NumericsMatrix4x4)srType.GetField("_prevHiZProjection", bf)!.GetValue(sr)!;
+        var savedViewProj = (NumericsMatrix4x4)srType.GetField("_prevHiZViewProj", bf)!.GetValue(sr)!;
+        var savedEye = (NumericsVector3)srType.GetField("_prevHiZEye", bf)!.GetValue(sr)!;
+        frameCtxType.GetField("RenderProjection")!.SetValue(frameCtx, savedProj);
+        frameCtxType.GetField("ViewProj")!.SetValue(frameCtx, savedViewProj);
+        frameCtxType.GetField("Eye")!.SetValue(frameCtx, savedEye);
+
+        var beginFrame = srType.GetMethod("BeginGpuOcclusionFrame", bf)!;
+        var setSig = srType.GetMethod("SetFrameHiZProducerSignature", bf)!;
+        var drawCulled = srType.GetMethod("DrawOpaqueListGpuCulled", bf)!;
+        var endPasses = srType.GetMethod("EndGpuOcclusionOpaquePasses", bf)!;
+        var captureSnapshot = srType.GetMethod("CaptureStaticOnlyHiZSnapshot", bf)!;
+        var buildHiZ = srType.GetMethod("BuildHiZPyramid", bf)!;
+        var emptySlice = Activator.CreateInstance(srType.GetNestedType("CbRingSlice", System.Reflection.BindingFlags.NonPublic)!, 0, 0)!;
+
+        // Without SetFrameHiZProducerSignature, rescue must not be suppressed even for identical draws.
+        renderSeqField.SetValue(sr, (long)renderSeqField.GetValue(sr)! + 1L);
+        rescueProp.SetValue(sr, false);
+        beginFrame.Invoke(sr, [frameCtx]);
+        Assert.False((bool)frameSigSetField.GetValue(sr)!);
+        drawCulled.Invoke(sr, [target, opaqueList, frameCtx, new BitsetReadOnlySet(), CancellationToken.None, default(GpuTextureHandle), null, false, false, false, null]);
+        Assert.True(sr.LastGpuPhase2RescueDispatched);
+        endPasses.Invoke(sr, [frameCtx]);
+        Assert.False((bool)prevSigSetField.GetValue(sr)!);
+
+        // Next frame cannot suppress rescue either when previous frame lacked verified frame provenance.
+        renderSeqField.SetValue(sr, (long)renderSeqField.GetValue(sr)! + 1L);
+        rescueProp.SetValue(sr, false);
+        beginFrame.Invoke(sr, [frameCtx]);
+        setSig.Invoke(sr, [frameCtx, savedPrevSig, 0, 0, width, height, false]);
+        drawCulled.Invoke(sr, [target, opaqueList, frameCtx, new BitsetReadOnlySet(), CancellationToken.None, default(GpuTextureHandle), null, false, false, false, null]);
+        Assert.True(sr.LastGpuPhase2RescueDispatched);
+
+        // After static snapshot capture, overwriting _currHiZTexture throws and rescue uses _scratchHiZTexture instead.
+        captureSnapshot.Invoke(sr, [frameCtx]);
+        var currHiZ = (GpuTextureHandle)srType.GetField("_currHiZTexture", bf)!.GetValue(sr)!;
+        var tie = Assert.Throws<System.Reflection.TargetInvocationException>(() =>
+            buildHiZ.Invoke(sr, [depthTex, currHiZ, width, height, true, emptySlice]));
+        Assert.IsType<InvalidOperationException>(tie.InnerException);
+
+        rescueProp.SetValue(sr, false);
+        drawCulled.Invoke(sr, [target, opaqueList, frameCtx, new BitsetReadOnlySet(), CancellationToken.None, default(GpuTextureHandle), null, false, false, false, null]);
+        Assert.True(sr.LastGpuPhase2RescueDispatched);
+        var scratchHiZ = (GpuTextureHandle)srType.GetField("_scratchHiZTexture", bf)!.GetValue(sr)!;
+        Assert.True(scratchHiZ.IsValid);
+        Assert.NotEqual(currHiZ, scratchHiZ);
+        endPasses.Invoke(sr, [frameCtx]);
+    }
+
+    [Fact]
+    public void SceneRenderer_GpuOcclusionCulling_MixedStaticAndAnimated_SkipsRescueAndMatchesReference()
+    {
+        const int width = 128;
+        const int height = 128;
+        var (view, proj, eye) = CreateSceneCamera(new NumericsVector3(0f, 0f, 4f), 0f, MathF.PI, 1f, 0.2f, 100f);
+        var optsCull = Scene3DShaderRenderOptions.UnifiedDefault with
+        {
+            EnableShadows = false,
+            EnableSkybox = false,
+            EnableFog = false,
+            RequireCpuReadback = true,
+            EnableGpuOcclusionCulling = true
+        };
+        var optsNoCull = optsCull with { EnableGpuOcclusionCulling = false };
+
+        float[] quadVerts =
+        [
+            -1f, -1f, 0f, 0f, 0f, 1f, 0f, 0f,
+             1f, -1f, 0f, 0f, 0f, 1f, 1f, 0f,
+             1f,  1f, 0f, 0f, 0f, 1f, 1f, 1f,
+            -1f,  1f, 0f, 0f, 0f, 1f, 0f, 1f
+        ];
+        int[] quadIdx = [0, 1, 2, 0, 2, 3];
+        var staticMat = BuildSyntheticUrpSolidScene("Synthetic/MixedStatic", new NumericsVector4(0.2f, 0.7f, 0.3f, 1f), isAnimated: false);
+        var animMat = BuildSyntheticUrpSolidScene("Synthetic/MixedAnim", new NumericsVector4(0.85f, 0.45f, 0.1f, 1f), isAnimated: true);
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal,
+            UrpSettings = new Scene3DUrpRendererSettings(),
+            HasRenderSettings = true
+        };
+        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], false, env, eye);
+
+        var draws = new[]
+        {
+            new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1,
+                WorldUnity: NumericsMatrix4x4.Identity, ViewDepth: 4f,
+                WorldCenterUnity: NumericsVector3.Zero, WorldBoundsExtentUnity: new NumericsVector3(1f, 1f, 0.1f)),
+            new Scene3DShaderDraw(1, MaterialKey: 2, MeshKey: 1,
+                WorldUnity: NumericsMatrix4x4.CreateScale(0.35f) * NumericsMatrix4x4.CreateTranslation(0.4f, 0f, 0.5f), ViewDepth: 3.5f,
+                WorldCenterUnity: new NumericsVector3(0.4f, 0f, 0.5f), WorldBoundsExtentUnity: new NumericsVector3(0.35f, 0.35f, 0.1f))
+        };
+
+        using var devCull = new D3D11PreviewDevice();
+        using var srCull = new D3D11ShaderPreviewRenderer.SceneRenderer(devCull);
+        srCull.AddMesh(1, quadVerts, quadIdx);
+        srCull.AddMaterial(1, staticMat);
+        srCull.AddMaterial(2, animMat);
+
+        byte[]? lastCull = null;
+        for (int f = 0; f < 3; f++)
+        {
+            lastCull = srCull.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, optsCull, lighting, 0.2f, 100f).RgbaPixels.ToArray();
+            Assert.True(srCull.LastGpuHiZBuildActive);
+            Assert.False(srCull.LastGpuPhase2RescueDispatched,
+                $"Frame {f}: static-only Hi-Z must keep rescue disabled when advancing Time with mixed static and animated opaques.");
+        }
+
+        using var devRef = new D3D11PreviewDevice();
+        using var srRef = new D3D11ShaderPreviewRenderer.SceneRenderer(devRef);
+        srRef.AddMesh(1, quadVerts, quadIdx);
+        srRef.AddMaterial(1, staticMat);
+        srRef.AddMaterial(2, animMat);
+        var refPixels = srRef.Render(draws, view, proj, eye, width, height, 2 * 0.016f, CancellationToken.None, optsNoCull, lighting, 0.2f, 100f).RgbaPixels.ToArray();
+        var (mae, maxDiff) = ComparePixels(lastCull!, refPixels);
+        Assert.Equal(0, maxDiff);
+        Assert.Equal(0.0, mae);
+    }
+
+    [Fact]
+    public void SceneRenderer_UrpCameraDepthOpaqueSplit_EliminatesPrepassAndSamplesOpaqueDepth()
+    {
+        const int width = 128;
+        const int height = 128;
+        var (view, proj, eye) = CreateSceneCamera(new NumericsVector3(0f, 0f, 4f), 0f, MathF.PI, 1f, 0.2f, 100f);
+        var optsNoCull = Scene3DShaderRenderOptions.UnifiedDefault with
+        {
+            EnableShadows = false,
+            EnableSkybox = false,
+            EnableFog = false,
+            RequireCpuReadback = true,
+            EnableGpuOcclusionCulling = false
+        };
+        var optsCull = optsNoCull with { EnableGpuOcclusionCulling = true };
+
+        float[] quadVerts =
+        [
+            -1f, -1f, 0f, 0f, 0f, 1f, 0f, 0f,
+             1f, -1f, 0f, 0f, 0f, 1f, 1f, 0f,
+             1f,  1f, 0f, 0f, 0f, 1f, 1f, 1f,
+            -1f,  1f, 0f, 0f, 0f, 1f, 0f, 1f
+        ];
+        int[] quadIdx = [0, 1, 2, 0, 2, 3];
+
+        var bgMat = BuildSyntheticUrpSolidScene("Synthetic/UrpBgOpaque", new NumericsVector4(0.1f, 0.2f, 0.8f, 1f), isAnimated: false);
+        var depthReaderMat = BuildSyntheticUrpDepthReaderScene("Synthetic/UrpDepthReaderOpaque", depthScale: 8f);
+        var draws = new[]
+        {
+            new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1,
+                WorldUnity: NumericsMatrix4x4.CreateScale(10f, 10f, 1f),
+                ViewDepth: 4f,
+                WorldCenterUnity: NumericsVector3.Zero,
+                WorldBoundsExtentUnity: new NumericsVector3(10f, 10f, 0.1f)),
+            new Scene3DShaderDraw(1, MaterialKey: 2, MeshKey: 1,
+                WorldUnity: NumericsMatrix4x4.CreateScale(1.5f, 1.5f, 1f) * NumericsMatrix4x4.CreateTranslation(0f, 0f, 2f),
+                ViewDepth: 2f,
+                WorldCenterUnity: new NumericsVector3(0f, 0f, 2f),
+                WorldBoundsExtentUnity: new NumericsVector3(1.5f, 1.5f, 0.1f))
+        };
+
+        var envNoPreOpaque = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal,
+            UrpSettings = new Scene3DUrpRendererSettings(),
+            HasRenderSettings = true
+        };
+        var envWithPreOpaque = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.Universal,
+            UrpSettings = new Scene3DUrpRendererSettings(),
+            HasRenderSettings = true,
+            RendererFeatures =
+            [
+                new Scene3DRendererFeatureDescriptor(
+                    Name: "PreOpaqueDepthConsumer",
+                    ClassName: "UnityEngine.Rendering.Universal.FullScreenPassRendererFeature",
+                    AssemblyName: "Unity.RenderPipelines.Universal.Runtime",
+                    Kind: Scene3DUrpFeatureKind.FullScreenPass,
+                    IsActive: true,
+                    RenderPassEvent: (int)UrpRenderPassEvent.BeforeRenderingOpaques,
+                    OrderIndex: 1,
+                    SupportKind: Scene3DRendererFeatureSupportKind.Supported,
+                    Detail: "Pre-opaque depth consumer",
+                    FullScreenRequirements: 1,
+                    FullScreenPassIndex: 0)
+            ]
+        };
+
+        var lightingNoPre = Scene3DSceneBuilder.ComputeEffectiveLighting([], false, envNoPreOpaque, eye);
+        var lightingWithPre = Scene3DSceneBuilder.ComputeEffectiveLighting([], false, envWithPreOpaque, eye);
+
+        Func<IShaderPreviewDevice>[] devices =
+        [
+            static () => new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false)),
+            static () => new D3D11PreviewDevice()
+        ];
+
+        int centerOffset = ((height / 2) * width + (width / 2)) * 4;
+        foreach (var createDevice in devices)
+        {
+            byte[] splitPixels;
+            byte splitCenterR;
+            using (var dev = createDevice())
+            using (var srSplit = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+            {
+                srSplit.AddMesh(1, quadVerts, quadIdx);
+                srSplit.AddMaterial(1, bgMat);
+                srSplit.AddMaterial(2, depthReaderMat);
+
+                var splitFrame = srSplit.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, optsNoCull, lightingNoPre, 0.2f, 100f);
+                Assert.False(srSplit.LastUrpDepthPrepassRan, $"[{dev.BackendName}] Expected CPU depth prepass to be skipped without pre-opaque consumers.");
+                Assert.Equal(2, srSplit.LastFrameDrawCallCount);
+                splitPixels = splitFrame.RgbaPixels.ToArray();
+                splitCenterR = splitPixels[centerOffset];
+                Assert.True(splitCenterR > 80,
+                    $"[{dev.BackendName}] Expected split camera-depth opaque draw to sample real background depth, got R={splitCenterR}.");
+            }
+
+            using (var dev = createDevice())
+            using (var srSplitGpuCull = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+            {
+                srSplitGpuCull.AddMesh(1, quadVerts, quadIdx);
+                srSplitGpuCull.AddMaterial(1, bgMat);
+                srSplitGpuCull.AddMaterial(2, depthReaderMat);
+                for (int f = 0; f < 3; f++)
+                {
+                    var cullFrame = srSplitGpuCull.Render(draws, view, proj, eye, width, height, f * 0.016f, CancellationToken.None, optsCull, lightingNoPre, 0.2f, 100f);
+                    Assert.False(srSplitGpuCull.LastUrpDepthPrepassRan);
+                    Assert.False(srSplitGpuCull.LastGpuPhase2RescueDispatched,
+                        $"[{dev.BackendName}] Frame {f}: expected static split pass with advancing Time to skip rescue.");
+                    var (mae, maxDiff) = ComparePixels(cullFrame.RgbaPixels.ToArray(), splitPixels);
+                    Assert.Equal(0, maxDiff);
+                    Assert.Equal(0.0, mae);
+                }
+            }
+
+            using (var dev = createDevice())
+            using (var srPrepass = new D3D11ShaderPreviewRenderer.SceneRenderer(dev))
+            {
+                srPrepass.AddMesh(1, quadVerts, quadIdx);
+                srPrepass.AddMaterial(1, bgMat);
+                srPrepass.AddMaterial(2, depthReaderMat);
+                var preFrame = srPrepass.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, optsNoCull, lightingWithPre, 0.2f, 100f);
+                Assert.True(srPrepass.LastUrpDepthPrepassRan, $"[{dev.BackendName}] Expected CPU depth prepass when a genuine pre-opaque consumer exists.");
+                Assert.Equal(4, srPrepass.LastFrameDrawCallCount);
+                byte preCenterR = preFrame.RgbaPixels[centerOffset];
+                Assert.True(preCenterR > splitCenterR,
+                    $"[{dev.BackendName}] Expected prepass self-depth R={preCenterR} > split background-depth R={splitCenterR}.");
+            }
         }
     }
 
@@ -1260,6 +1785,268 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             ["_BaseColor"] = new NumericsVector4(0.35f, 0.72f, 0.92f, 1f)
         });
         return ShaderPreviewService.PrepareFromReader(reader, sceneOptions: Scene3DShaderPrepareOptions.Default);
+    }
+
+    private static ShaderPreviewScene BuildSyntheticUrpSolidScene(string name, NumericsVector4 color, bool isAnimated)
+    {
+        var state = new ShaderPreviewState
+        {
+            Cull = ShaderPreviewCull.Off,
+            ZTest = ShaderPreviewDepth.LEqual,
+            ZWrite = true,
+            Blend = false
+        };
+        var pass = new LegacyShaderPreviewPass(name, "UniversalForward", "UniversalForward", [], state,
+            BuildSyntheticWorldTransformVsStage(), BuildSyntheticSolidColorPsStage(color));
+        var draw = new ShaderPreviewDraw(pass, new ShaderPreviewLight(new NumericsVector3(0f, 0f, -1f), NumericsVector3.One));
+        return new ShaderPreviewScene(
+            name,
+            ShaderPreviewGeometry.Plane,
+            isAnimated,
+            [draw],
+            AmbientLinear: NumericsVector3.Zero,
+            Lights: [],
+            Values: new Dictionary<string, NumericsVector4>(StringComparer.Ordinal),
+            Textures: new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal),
+            UnusedMaterialKeywords: [],
+            BuiltInLightingPass.None,
+            ImageEffect: null,
+            CameraTextures: new HashSet<string>(StringComparer.Ordinal))
+        {
+            PipelineKind = RenderPipelineKind.Urp,
+            PipelineProvider = UrpRenderPipelineProvider.Instance,
+            LinearColorSpace = true,
+            RenderQueue = 2000
+        };
+    }
+
+    private static ShaderPreviewScene BuildSyntheticUrpDepthReaderScene(string name, float depthScale)
+    {
+        var state = new ShaderPreviewState
+        {
+            Cull = ShaderPreviewCull.Off,
+            ZTest = ShaderPreviewDepth.LEqual,
+            ZWrite = true,
+            Blend = false
+        };
+        var pass = new LegacyShaderPreviewPass(name, "UniversalForward", "UniversalForward", [], state,
+            BuildSyntheticWorldTransformVsStage(), BuildSyntheticDepthSamplePsStage(depthScale));
+        var draw = new ShaderPreviewDraw(pass, new ShaderPreviewLight(new NumericsVector3(0f, 0f, -1f), NumericsVector3.One));
+        return new ShaderPreviewScene(
+            name,
+            ShaderPreviewGeometry.Plane,
+            IsAnimated: false,
+            [draw],
+            AmbientLinear: NumericsVector3.Zero,
+            Lights: [],
+            Values: new Dictionary<string, NumericsVector4>(StringComparer.Ordinal),
+            Textures: new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal),
+            UnusedMaterialKeywords: [],
+            BuiltInLightingPass.None,
+            ImageEffect: null,
+            CameraTextures: new HashSet<string>(StringComparer.Ordinal) { "_CameraDepthTexture" })
+        {
+            PipelineKind = RenderPipelineKind.Urp,
+            PipelineProvider = UrpRenderPipelineProvider.Instance,
+            LinearColorSpace = true,
+            RenderQueue = 2000
+        };
+    }
+
+    private readonly record struct SyntheticSigSpec(string Name, uint Index, DxbcSystemValue Sv, DxbcComponentType CompType, uint Register, byte Mask);
+
+    private static ShaderPreviewStage BuildSyntheticWorldTransformVsStage()
+    {
+        static uint[] OpReg(DxbcOperandType type, uint reg, byte mask) =>
+            [2u | ((uint)mask << 4) | ((uint)type << 12) | (1u << 20), reg];
+        static uint[] OpSrc(DxbcOperandType type, uint reg) =>
+            [2u | (1u << 2) | (0xE4u << 4) | ((uint)type << 12) | (1u << 20), reg];
+        static uint[] OpSrcSelect(DxbcOperandType type, uint reg, uint lane) =>
+            [2u | (2u << 2) | (lane << 4) | ((uint)type << 12) | (1u << 20), reg];
+        static uint[] OpCb(uint slot, uint vecCount) =>
+            [2u | (1u << 2) | (0xE4u << 4) | ((uint)DxbcOperandType.ConstantBuffer << 12) | (2u << 20), slot, vecCount];
+        static uint[] OpCbSrc(uint slot, uint index) =>
+            [2u | (1u << 2) | (0xE4u << 4) | ((uint)DxbcOperandType.ConstantBuffer << 12) | (2u << 20), slot, index];
+
+        var body = new List<uint>();
+        EmitSyntheticInst(body, DxbcOpcode.DclConstantBuffer, 0, OpCb(0, 8));
+        EmitSyntheticInst(body, DxbcOpcode.DclInput, 0, OpReg(DxbcOperandType.Input, 0, 0xF));
+        EmitSyntheticInst(body, DxbcOpcode.DclOutputSiv, 0, OpReg(DxbcOperandType.Output, 0, 0xF), (uint)DxbcSystemValue.Position);
+        EmitSyntheticInst(body, DxbcOpcode.DclTemps, 0, 2u);
+        EmitSyntheticInst(body, DxbcOpcode.Mul, 0, OpReg(DxbcOperandType.Temp, 0, 0xF), OpSrcSelect(DxbcOperandType.Input, 0, 0), OpCbSrc(0, 0));
+        EmitSyntheticInst(body, DxbcOpcode.Mad, 0, OpReg(DxbcOperandType.Temp, 0, 0xF), OpSrcSelect(DxbcOperandType.Input, 0, 1), OpCbSrc(0, 1), OpSrc(DxbcOperandType.Temp, 0));
+        EmitSyntheticInst(body, DxbcOpcode.Mad, 0, OpReg(DxbcOperandType.Temp, 0, 0xF), OpSrcSelect(DxbcOperandType.Input, 0, 2), OpCbSrc(0, 2), OpSrc(DxbcOperandType.Temp, 0));
+        EmitSyntheticInst(body, DxbcOpcode.Mad, 0, OpReg(DxbcOperandType.Temp, 0, 0xF), OpSrcSelect(DxbcOperandType.Input, 0, 3), OpCbSrc(0, 3), OpSrc(DxbcOperandType.Temp, 0));
+        EmitSyntheticInst(body, DxbcOpcode.Mul, 0, OpReg(DxbcOperandType.Temp, 1, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 0), OpCbSrc(0, 4));
+        EmitSyntheticInst(body, DxbcOpcode.Mad, 0, OpReg(DxbcOperandType.Temp, 1, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 1), OpCbSrc(0, 5), OpSrc(DxbcOperandType.Temp, 1));
+        EmitSyntheticInst(body, DxbcOpcode.Mad, 0, OpReg(DxbcOperandType.Temp, 1, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 2), OpCbSrc(0, 6), OpSrc(DxbcOperandType.Temp, 1));
+        EmitSyntheticInst(body, DxbcOpcode.Mad, 0, OpReg(DxbcOperandType.Temp, 1, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 3), OpCbSrc(0, 7), OpSrc(DxbcOperandType.Temp, 1));
+        EmitSyntheticInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 0, 0xF), OpSrc(DxbcOperandType.Temp, 1));
+        EmitSyntheticInst(body, DxbcOpcode.Ret, 0);
+
+        byte[] bytecode = AssembleSyntheticDxbc(DxbcShaderStage.Vertex, 5, 0,
+            [new("POSITION", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 0, 0xF)],
+            [new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF)],
+            body);
+        return new ShaderPreviewStage(
+            bytecode,
+            [
+                new ShaderPreviewBuffer("UnityPerDraw", Slot: 0, Size: 128,
+                [
+                    new("unity_ObjectToWorld", 0, 4, 4, true, 1, 0),
+                    new("unity_MatrixVP", 0, 4, 4, true, 1, 64)
+                ])
+            ],
+            []);
+    }
+
+    private static ShaderPreviewStage BuildSyntheticSolidColorPsStage(NumericsVector4 color)
+    {
+        static uint[] OpReg(DxbcOperandType type, uint reg, byte mask) =>
+            [2u | ((uint)mask << 4) | ((uint)type << 12) | (1u << 20), reg];
+        static uint[] OpImm4(uint x, uint y, uint z, uint w) =>
+            [2u | ((uint)DxbcOperandType.Immediate32 << 12), x, y, z, w];
+        static uint FloatBits(float f) => BitConverter.SingleToUInt32Bits(f);
+
+        var body = new List<uint>();
+        EmitSyntheticInst(body, DxbcOpcode.DclOutput, 0, OpReg(DxbcOperandType.Output, 0, 0xF));
+        EmitSyntheticInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 0, 0xF),
+            OpImm4(FloatBits(color.X), FloatBits(color.Y), FloatBits(color.Z), FloatBits(color.W)));
+        EmitSyntheticInst(body, DxbcOpcode.Ret, 0);
+
+        byte[] bytecode = AssembleSyntheticDxbc(DxbcShaderStage.Pixel, 5, 0,
+            [new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF)],
+            [new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF)],
+            body);
+        return new ShaderPreviewStage(bytecode, [], []);
+    }
+
+    private static ShaderPreviewStage BuildSyntheticDepthSamplePsStage(float depthScale)
+    {
+        static uint[] OpReg(DxbcOperandType type, uint reg, byte mask) =>
+            [2u | ((uint)mask << 4) | ((uint)type << 12) | (1u << 20), reg];
+        static uint[] OpSrc(DxbcOperandType type, uint reg) =>
+            [2u | (1u << 2) | (0xE4u << 4) | ((uint)type << 12) | (1u << 20), reg];
+        static uint[] OpSrcSelect(DxbcOperandType type, uint reg, uint lane) =>
+            [2u | (2u << 2) | (lane << 4) | ((uint)type << 12) | (1u << 20), reg];
+        static uint[] OpSimple(DxbcOperandType type, uint reg) =>
+            [1u | ((uint)type << 12) | (1u << 20), reg];
+        static uint[] OpImm1(uint value) =>
+            [1u | ((uint)DxbcOperandType.Immediate32 << 12), value];
+        static uint[] OpImm4(uint x, uint y, uint z, uint w) =>
+            [2u | ((uint)DxbcOperandType.Immediate32 << 12), x, y, z, w];
+        static uint FloatBits(float f) => BitConverter.SingleToUInt32Bits(f);
+
+        uint scaleBits = FloatBits(depthScale);
+        var body = new List<uint>();
+        EmitSyntheticInst(body, DxbcOpcode.DclResource, (uint)DxbcResourceDimension.Texture2D, OpSimple(DxbcOperandType.Resource, 0), 0x5555u);
+        EmitSyntheticInst(body, DxbcOpcode.DclSampler, 0u, OpSimple(DxbcOperandType.Sampler, 0));
+        EmitSyntheticInst(body, DxbcOpcode.DclOutput, 0, OpReg(DxbcOperandType.Output, 0, 0xF));
+        EmitSyntheticInst(body, DxbcOpcode.DclTemps, 0, 2u);
+        EmitSyntheticInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Temp, 0, 0xF),
+            OpImm4(FloatBits(0.5f), FloatBits(0.5f), 0u, 0u));
+        EmitSyntheticInst(body, DxbcOpcode.Sample, 0, OpReg(DxbcOperandType.Temp, 1, 0xF),
+            OpSrc(DxbcOperandType.Temp, 0), OpSrc(DxbcOperandType.Resource, 0), OpSimple(DxbcOperandType.Sampler, 0));
+        EmitSyntheticInst(body, DxbcOpcode.Mul, 0, OpReg(DxbcOperandType.Temp, 1, 0xF),
+            OpSrc(DxbcOperandType.Temp, 1), OpImm4(scaleBits, scaleBits, scaleBits, scaleBits));
+        EmitSyntheticInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 0, 0x1),
+            OpSrcSelect(DxbcOperandType.Temp, 1, 0));
+        EmitSyntheticInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 0, 0x2), OpImm1(FloatBits(0.25f)));
+        EmitSyntheticInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 0, 0x4), OpImm1(FloatBits(0.5f)));
+        EmitSyntheticInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 0, 0x8), OpImm1(FloatBits(1f)));
+        EmitSyntheticInst(body, DxbcOpcode.Ret, 0);
+
+        byte[] bytecode = AssembleSyntheticDxbc(DxbcShaderStage.Pixel, 5, 0,
+            [new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF)],
+            [new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF)],
+            body);
+        return new ShaderPreviewStage(
+            bytecode,
+            [],
+            [new ShaderPreviewTextureBinding("_CameraDepthTexture", 0, 0, ShaderPreviewTextureDimension.Texture2D)]);
+    }
+
+    private static void EmitSyntheticInst(List<uint> body, uint opcode, uint controls, params object[] parts)
+    {
+        var words = new List<uint> { 0u };
+        foreach (var p in parts)
+        {
+            if (p is uint u) words.Add(u);
+            else if (p is uint[] arr) words.AddRange(arr);
+        }
+        words[0] = (opcode & 0x7FFu) | ((controls & 0x1FFFu) << 11) | ((uint)words.Count << 24);
+        body.AddRange(words);
+    }
+
+    private static byte[] AssembleSyntheticDxbc(
+        DxbcShaderStage stage,
+        int major,
+        int minor,
+        List<SyntheticSigSpec> inputs,
+        List<SyntheticSigSpec> outputs,
+        List<uint> body)
+    {
+        static byte[] BuildSig(List<SyntheticSigSpec> specs)
+        {
+            var stringTable = new List<byte>();
+            var offsets = new int[specs.Count];
+            int entriesEnd = 8 + specs.Count * 24;
+            for (int i = 0; i < specs.Count; i++)
+            {
+                offsets[i] = entriesEnd + stringTable.Count;
+                stringTable.AddRange(Encoding.ASCII.GetBytes(specs[i].Name));
+                stringTable.Add(0);
+            }
+            while ((entriesEnd + stringTable.Count) % 4 != 0) stringTable.Add(0);
+
+            var data = new byte[entriesEnd + stringTable.Count];
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(0), (uint)specs.Count);
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), 8u);
+            for (int i = 0; i < specs.Count; i++)
+            {
+                int pos = 8 + i * 24;
+                BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(pos + 0), (uint)offsets[i]);
+                BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(pos + 4), specs[i].Index);
+                BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(pos + 8), (uint)specs[i].Sv);
+                BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(pos + 12), (uint)specs[i].CompType);
+                BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(pos + 16), specs[i].Register);
+                data[pos + 20] = specs[i].Mask;
+                data[pos + 21] = specs[i].Mask;
+            }
+            stringTable.CopyTo(data, entriesEnd);
+            return data;
+        }
+
+        var chunks = new List<(string FourCc, byte[] Payload)>();
+        if (inputs.Count > 0) chunks.Add(("ISGN", BuildSig(inputs)));
+        if (outputs.Count > 0) chunks.Add(("OSGN", BuildSig(outputs)));
+
+        var shex = new byte[(2 + body.Count) * 4];
+        BinaryPrimitives.WriteUInt32LittleEndian(shex.AsSpan(0), ((uint)stage << 16) | ((uint)major << 4) | (uint)minor);
+        BinaryPrimitives.WriteUInt32LittleEndian(shex.AsSpan(4), (uint)(2 + body.Count));
+        for (int i = 0; i < body.Count; i++)
+            BinaryPrimitives.WriteUInt32LittleEndian(shex.AsSpan((2 + i) * 4), body[i]);
+        chunks.Add((major >= 5 ? "SHEX" : "SHDR", shex));
+
+        int headerSize = 32 + chunks.Count * 4;
+        int totalSize = headerSize + chunks.Sum(static c => 8 + c.Payload.Length);
+        var result = new byte[totalSize];
+        Encoding.ASCII.GetBytes("DXBC", result.AsSpan(0, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(20), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(24), (uint)totalSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(28), (uint)chunks.Count);
+
+        int cursor = headerSize;
+        for (int i = 0; i < chunks.Count; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(32 + i * 4), (uint)cursor);
+            Encoding.ASCII.GetBytes(chunks[i].FourCc, result.AsSpan(cursor, 4));
+            BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(cursor + 4), (uint)chunks[i].Payload.Length);
+            chunks[i].Payload.CopyTo(result.AsSpan(cursor + 8));
+            cursor += 8 + chunks[i].Payload.Length;
+        }
+        UrpRenderPipelineProvider.ComputeDxbcChecksum(result, result.AsSpan(4, 16));
+        return result;
     }
 
     private sealed record SyntheticPassDef(

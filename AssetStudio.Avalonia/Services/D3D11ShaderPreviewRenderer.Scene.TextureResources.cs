@@ -682,6 +682,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             AddTextureId(ids, _hdrpExposureTexture);
             AddTextureId(ids, _prevHiZTexture);
             AddTextureId(ids, _currHiZTexture);
+            AddTextureId(ids, _scratchHiZTexture);
             AddTextureId(ids, _planarReflColor);
             AddTextureId(ids, _planarReflDepth);
             AddTextureId(ids, _planarGbuffer0);

@@ -701,7 +701,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
             }
             else if (f == 1)
             {
-                Assert.True(renCull.LastGpuPhase2RescueDispatched, "Frame 1: expected two-pass rescue dispatch.");
+                Assert.False(renCull.LastGpuPhase2RescueDispatched, "Frame 1: static camera with static meshes should skip two-pass rescue even when Time advances.");
                 Assert.Equal(0, redPx);
             }
             else if (f == 2)
@@ -890,7 +890,7 @@ public sealed class GpuOcclusionCullingCoherenceTests
                 r.AddMaterial(2, hdrpSingleMat);
                 AddCompactBoxMesh(r, meshKey: 1);
             }
-            RunThreeFrameCoherenceSequence("HDRP (DepthPrepass + GBuffer + Instanced)", renRef, renCull, draws, env, sun, optsRef, optsCull, width, height);
+            RunThreeFrameCoherenceSequence("HDRP (DepthPrepass + GBuffer + Instanced)", renRef, renCull, draws, env, sun, optsRef, optsCull, width, height, expectStaticFrame1RescueSkip: false);
         }
     }
 
@@ -973,7 +973,8 @@ public sealed class GpuOcclusionCullingCoherenceTests
         Scene3DShaderRenderOptions optsRef,
         Scene3DShaderRenderOptions optsCull,
         int width,
-        int height)
+        int height,
+        bool expectStaticFrame1RescueSkip = true)
     {
         FreeFlyCameraState[] cameras =
         [
@@ -999,7 +1000,11 @@ public sealed class GpuOcclusionCullingCoherenceTests
             Assert.True(lit > 500, $"{label} Frame {f}: expected > 500 lit pixels, got {lit}.");
             Assert.True(renCull.LastGpuHiZBuildActive, $"{label} Frame {f}: expected LastGpuHiZBuildActive == true.");
             Assert.True(renCull.LastIndirectDrawCount > 0, $"{label} Frame {f}: expected LastIndirectDrawCount > 0.");
-            if (f >= 1)
+            if (f == 1 && expectStaticFrame1RescueSkip)
+            {
+                Assert.False(renCull.LastGpuPhase2RescueDispatched, $"{label} Frame {f}: static camera with static meshes should skip two-pass rescue even when Time advances.");
+            }
+            else if (f == 1 || f >= 2)
             {
                 Assert.True(renCull.LastGpuPhase2RescueDispatched, $"{label} Frame {f}: expected LastGpuPhase2RescueDispatched == true.");
             }

@@ -276,8 +276,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             ReleaseTexture(_prevHiZTexture);
             ReleaseTexture(_currHiZTexture);
+            ReleaseTexture(_scratchHiZTexture);
             _prevHiZTexture = default;
             _currHiZTexture = default;
+            _scratchHiZTexture = default;
             _hiZFullWidth = 0;
             _hiZFullHeight = 0;
             _hiZMip0Width = 0;
@@ -304,6 +306,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hiZMip0Height = mip0H;
             _hiZMipCount = mipCount;
             InvalidateGpuOcclusionHistory();
+        }
+
+        private GpuTextureHandle EnsureScratchHiZTexture(int width, int height)
+        {
+            if (_scratchHiZTexture.IsValid && _hiZFullWidth == width && _hiZFullHeight == height)
+            {
+                return _scratchHiZTexture;
+            }
+            ReleaseTexture(_scratchHiZTexture);
+            _scratchHiZTexture = default;
+            int mip0W = Math.Max(1, width >> 1);
+            int mip0H = Math.Max(1, height >> 1);
+            int mipCount = PreviewTextureFormatInfo.ComputeFullMipCount(mip0W, mip0H);
+            var hizDesc = new PreviewTextureDesc(
+                Width: mip0W,
+                Height: mip0H,
+                Format: PreviewTextureFormat.R32Float,
+                Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.UnorderedAccess,
+                MipLevels: mipCount);
+            _scratchHiZTexture = _device.CreateTexture(hizDesc);
+            _device.TagTextureCategory(_scratchHiZTexture, GpuMemoryCategory.TemporalHistoryBuffers);
+            return _scratchHiZTexture;
         }
 
         private GpuBufferHandle CreateZeroedCullStructuredBuffer(int byteLength, int stride)
@@ -668,6 +692,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     total += hizBytes;
                 }
+                if (_scratchHiZTexture.IsValid)
+                {
+                    total += hizBytes;
+                }
             }
             return total;
         }
@@ -677,7 +705,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             long beforeBytes = EstimateGpuCullBufferBytes();
             if (level >= GpuMemoryTrimLevel.Aggressive)
             {
-                if (beforeBytes <= 0L && !_prevHiZTexture.IsValid && !_currHiZTexture.IsValid)
+                if (beforeBytes <= 0L && !_prevHiZTexture.IsValid && !_currHiZTexture.IsValid && !_scratchHiZTexture.IsValid)
                 {
                     return default;
                 }
@@ -756,8 +784,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             ReleaseTexture(_prevHiZTexture);
             ReleaseTexture(_currHiZTexture);
+            ReleaseTexture(_scratchHiZTexture);
             _prevHiZTexture = default;
             _currHiZTexture = default;
+            _scratchHiZTexture = default;
             _hiZFullWidth = 0;
             _hiZFullHeight = 0;
             _hiZMip0Width = 0;
@@ -854,6 +884,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseBuffer(_unityCbCompactCb);
             ReleaseTexture(_prevHiZTexture);
             ReleaseTexture(_currHiZTexture);
+            ReleaseTexture(_scratchHiZTexture);
             ReleaseBuffer(_cullInstancesBuffer);
             ReleaseBuffer(_cullBatchesBuffer);
             if (_cullIndirectArgsBuffer.IsValid)
@@ -909,12 +940,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _gpuCullPipelinesInitialized = false;
             _prevHiZTexture = default;
             _currHiZTexture = default;
+            _scratchHiZTexture = default;
             _hiZFullWidth = 0;
             _hiZFullHeight = 0;
             _hiZMip0Width = 0;
             _hiZMip0Height = 0;
             _hiZMipCount = 0;
             _prevHiZValid = false;
+            _prevHiZFrameProducerSigSet = false;
             _prevHiZRenderSeq = -1;
             _frameUsePrevHiZ = false;
             _frameDirtyDepthSinceHiZ = false;

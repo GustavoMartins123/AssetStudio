@@ -2212,7 +2212,10 @@ public sealed class Scene3DVisualCaptureService
             {
                 try
                 {
-                    renderer.SetUrpFeatureMaterial(feature.OrderIndex, featureScene);
+                    renderer.SetUrpFeatureMaterial(
+                        feature.OrderIndex,
+                        featureScene,
+                        bindBlitToCameraOpaque: feature.Kind == Scene3DUrpFeatureKind.FullScreenPass);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -3052,6 +3055,10 @@ public sealed class Scene3DVisualCaptureService
                     return count;
                 }
             }
+        }
+        if (environment?.ShadowSettings is { CascadeCount: > 0 } shadowSettings)
+        {
+            return shadowSettings.CascadeCount;
         }
         return 1;
     }

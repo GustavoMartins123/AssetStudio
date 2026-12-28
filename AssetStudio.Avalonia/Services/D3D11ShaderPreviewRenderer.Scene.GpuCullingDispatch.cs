@@ -246,6 +246,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool reversedZ,
             CbRingSlice prepackedCbSlice = default)
         {
+            if (_frameHiZSnapshotTaken && dstHiZ == _currHiZTexture)
+            {
+                throw new InvalidOperationException("Cannot overwrite captured static Hi-Z snapshot during the same frame.");
+            }
             _device.ClearBindings();
             _device.BindComputePipeline(_hiZBuildPipeline);
 

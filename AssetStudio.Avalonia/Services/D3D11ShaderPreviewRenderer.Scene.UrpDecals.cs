@@ -69,6 +69,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _urpRenderingLayersWidth;
         private int _urpRenderingLayersHeight;
 
+        internal bool LastUrpDepthPrepassRan { get; private set; }
+
         public void SetUrpDecalProjectors(IReadOnlyList<Scene3DHdrpDecalProjectorDraw>? projectors)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -86,7 +88,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _urpDecalProjectors = copy;
         }
 
-        public void SetUrpFeatureMaterial(int featureOrderKey, ShaderPreviewScene? scene)
+        public void SetUrpFeatureMaterial(int featureOrderKey, ShaderPreviewScene? scene) =>
+            SetUrpFeatureMaterial(featureOrderKey, scene, bindBlitToCameraOpaque: false);
+
+        public void SetUrpFeatureMaterial(int featureOrderKey, ShaderPreviewScene? scene, bool bindBlitToCameraOpaque)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_urpFeatureMaterials.Remove(featureOrderKey, out var previous))
@@ -105,7 +110,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            var compiled = CompileUrpFeatureMaterial(scene);
+            var compiled = CompileUrpFeatureMaterial(scene, bindBlitToCameraOpaque);
             _urpFeatureMaterials[featureOrderKey] = compiled;
         }
 
@@ -149,7 +154,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _urpNeutralNormalsFallbackTex = default;
         }
 
-        private SceneMaterial CompileUrpFeatureMaterial(ShaderPreviewScene scene)
+        private SceneMaterial CompileUrpFeatureMaterial(ShaderPreviewScene scene, bool bindBlitToCameraOpaque)
         {
             var draws = new List<ShaderPreviewDraw>(scene.Operations.Count);
             var grabTextures = new HashSet<string>(StringComparer.Ordinal);
@@ -157,6 +162,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 if (scene.Operations[i] is ShaderPreviewDraw d) draws.Add(d);
                 else if (scene.Operations[i] is ShaderPreviewGrab g) grabTextures.Add(g.TextureName);
+            }
+            if (bindBlitToCameraOpaque)
+            {
+                grabTextures.Add("_BlitTexture");
             }
             if (draws.Count == 0)
             {
@@ -447,6 +456,45 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return false;
         }
 
+        private static bool HasUrpFullScreenRequirementInWindow(
+            IReadOnlyList<Scene3DRendererFeatureDescriptor>? features,
+            int flagBit,
+            int minEventInclusive,
+            int maxEventInclusive)
+        {
+            if (features == null) return false;
+            for (int i = 0; i < features.Count; i++)
+            {
+                var f = features[i];
+                if (f.IsActive
+                    && f.Kind == Scene3DUrpFeatureKind.FullScreenPass
+                    && f.RenderPassEvent >= minEventInclusive
+                    && f.RenderPassEvent <= maxEventInclusive
+                    && (f.FullScreenRequirements & flagBit) != 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasUrpFeaturesInWindow(
+            IReadOnlyList<Scene3DRendererFeatureDescriptor>? features,
+            int minEventInclusive,
+            int maxEventInclusive)
+        {
+            if (features == null) return false;
+            for (int i = 0; i < features.Count; i++)
+            {
+                var f = features[i];
+                if (f.IsActive && f.RenderPassEvent >= minEventInclusive && f.RenderPassEvent <= maxEventInclusive)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private static bool IsUrpScreenSpaceShadowsActive(
             Scene3DUrpRendererSettings? urpSettings,
             IReadOnlyList<Scene3DRendererFeatureDescriptor>? urpFeatures,
@@ -491,12 +539,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CameraDepthViews depthViews,
             CancellationToken token,
             List<Scene3DShaderDraw>? opaqueGamma = null,
-            bool skipGeometry = false)
+            bool skipGeometry = false,
+            bool anyNonSplittableOpaqueSamplesCamera = false,
+            bool anyLinearOpaqueSamplesCamera = false,
+            bool anyGammaOpaqueSamplesCamera = false)
         {
             frameCtx.UrpDepthNormalsReady = false;
+            frameCtx.UrpDepthPrepassReady = false;
+            frameCtx.UrpSplitCameraTextureOpaques = false;
             frameCtx.UrpRenderingLayersReady = false;
             frameCtx.UrpSsaoReady = false;
             frameCtx.UrpSsaoDirectLightingStrength = 0f;
+            LastUrpDepthPrepassRan = false;
 
             if (frameCtx.IsHdrpScene || skipGeometry)
             {
@@ -604,17 +658,43 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.UrpRenderingLayersReady = wroteAnyRenderingLayers;
             }
 
-            bool needDepthCopyBeforeOpaques = urpNeedsDepthTexture
-                || (anyOpaqueSamplesCamera && anySrpMaterial)
+            bool preOpaqueFeatureNeedsDepth = HasUrpFullScreenRequirementInWindow(
+                urpFeatures,
+                flagBit: 1,
+                minEventInclusive: (int)UrpRenderPassEvent.BeforeRendering,
+                maxEventInclusive: (int)UrpRenderPassEvent.BeforeRenderingOpaques);
+            if (!preOpaqueFeatureNeedsDepth && urpFeatures != null)
+            {
+                for (int i = 0; i < urpFeatures.Count; i++)
+                {
+                    var f = urpFeatures[i];
+                    if (f.IsActive
+                        && f.Kind == Scene3DUrpFeatureKind.RenderObjects
+                        && f.RenderPassEvent >= (int)UrpRenderPassEvent.BeforeRendering
+                        && f.RenderPassEvent <= (int)UrpRenderPassEvent.BeforeRenderingOpaques
+                        && _urpFeatureMaterials.TryGetValue(f.OrderIndex, out var roMat)
+                        && (roMat.DepthViews != CameraDepthViews.None || roMat.HasCameraTextures))
+                    {
+                        preOpaqueFeatureNeedsDepth = true;
+                        break;
+                    }
+                }
+            }
+
+            // Defer forward opaque draws that sample camera textures until regular opaques finish,
+            // avoiding a full-scene CPU depth prepass when no genuine pre-opaque consumer exists.
+            bool hasGenuinePreOpaqueDepthConsumer = (anyNonSplittableOpaqueSamplesCamera && anySrpMaterial)
                 || _anyVisibleUrpDBufferProjector
                 || _anyVisibleUrpDBufferMeshDecal
                 || (ssaoEnabled && !ssaoAfterOpaque)
-                || sssActive;
+                || sssActive
+                || preOpaqueFeatureNeedsDepth;
+            bool canSplitCameraTextureOpaques = !hasGenuinePreOpaqueDepthConsumer
+                && anySrpMaterial
+                && (anyLinearOpaqueSamplesCamera || anyGammaOpaqueSamplesCamera);
 
-            if (needDepthCopyBeforeOpaques)
+            if (hasGenuinePreOpaqueDepthConsumer)
             {
-                // Populate depth for opaque materials that do not have a DepthNormals pass so depth copies,
-                // SSAO, screen-space shadows, and DBuffer decals reconstruct real scene depth before opaques.
                 DrawDepthPrePassForBuiltIn(opaqueLinear, frameCtx, token, skipUrpDepthNormals: needsDepthNormals);
                 DrawDepthPrePassForBuiltIn(opaqueDeferred, frameCtx, token, skipUrpDepthNormals: needsDepthNormals);
                 if (opaqueGamma is { Count: > 0 })
@@ -624,6 +704,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.ClearBindings();
                 CopyCameraDepth(depthViews | CameraDepthViews.Texture2D);
                 _device.ClearBindings();
+                frameCtx.UrpDepthPrepassReady = true;
+                LastUrpDepthPrepassRan = true;
+            }
+            else if (canSplitCameraTextureOpaques)
+            {
+                frameCtx.UrpSplitCameraTextureOpaques = true;
             }
 
             if (sssActive && !frameCtx.ScreenSpaceShadowReady)
@@ -1482,14 +1568,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.UrpDepthNormalsReady = true;
                 frameCtx.UrpRenderingLayersReady |= wroteAnyLayers;
             }
-            if ((req & 4) != 0)
+            int passIdx = Math.Clamp(feature.FullScreenPassIndex, 0, fsMat.Passes.Length - 1);
+            var compiledPass = fsMat.Passes[passIdx];
+            if ((req & 4) != 0 || PassUsesCameraOpaque(compiledPass))
             {
                 _device.ClearBindings();
                 CopyTargetToOpaqueCopy();
             }
-
-            int passIdx = Math.Clamp(feature.FullScreenPassIndex, 0, fsMat.Passes.Length - 1);
-            var compiledPass = fsMat.Passes[passIdx];
             var basePass = compiledPass.Operation.Pass;
             var fsState = basePass.State with
             {
@@ -1540,6 +1625,62 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.DrawVertices(3);
             LastFrameDrawCallCount++;
             _device.ClearBindings();
+        }
+
+        private static bool PassUsesCameraOpaque(CompiledPass pass)
+        {
+            var vsTex = pass.Vertex.Textures;
+            for (int i = 0; i < vsTex.Length; i++)
+            {
+                if (vsTex[i].DynamicKind == DynamicTextureKind.CameraOpaque) return true;
+            }
+            var psTex = pass.Fragment.Textures;
+            for (int i = 0; i < psTex.Length; i++)
+            {
+                if (psTex[i].DynamicKind == DynamicTextureKind.CameraOpaque) return true;
+            }
+            return false;
+        }
+
+        private static bool MaterialUsesCameraOpaque(SceneMaterial mat)
+        {
+            if (mat.GrabTextures.Count > 0)
+            {
+                return true;
+            }
+            for (int p = 0; p < mat.Passes.Length; p++)
+            {
+                var pass = mat.Passes[p];
+                if (PassUsesCameraOpaque(pass))
+                {
+                    return true;
+                }
+                if (pass.Hull != null)
+                {
+                    var hsTex = pass.Hull.Textures;
+                    for (int i = 0; i < hsTex.Length; i++)
+                    {
+                        if (hsTex[i].DynamicKind == DynamicTextureKind.CameraOpaque) return true;
+                    }
+                }
+                if (pass.Domain != null)
+                {
+                    var dsTex = pass.Domain.Textures;
+                    for (int i = 0; i < dsTex.Length; i++)
+                    {
+                        if (dsTex[i].DynamicKind == DynamicTextureKind.CameraOpaque) return true;
+                    }
+                }
+                if (pass.Geometry != null)
+                {
+                    var gsTex = pass.Geometry.Textures;
+                    for (int i = 0; i < gsTex.Length; i++)
+                    {
+                        if (gsTex[i].DynamicKind == DynamicTextureKind.CameraOpaque) return true;
+                    }
+                }
+            }
+            return false;
         }
     }
 }

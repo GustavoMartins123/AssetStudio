@@ -2188,7 +2188,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         Assert.Contains(ShaderPreviewBackendKind.Direct3D11, backends);
         Assert.Contains(ShaderPreviewBackendKind.Vulkan, backends);
 
-        var (view, projection, eye, near, far) = CreateFrontCamera(distance: 6f);
+        var (_, _, eye, _, _) = CreateFrontCamera(distance: 6f);
         var env = new Scene3DEnvironmentInfo
         {
             ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition,
@@ -2283,11 +2283,6 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         Assert.NotNull(cbRingAllocatedField);
         Assert.NotNull(cbRingOffsetField);
 
-        var (instX, instY) = ProjectWorldToPixel(new NumericsVector3(-1.65f, 1.3f, 0.4f), view, projection, size, size);
-        var (cyanX, cyanY) = ProjectWorldToPixel(new NumericsVector3(-1.65f, 0.1f, 0.5f), view, projection, size, size);
-        var (redX, redY) = ProjectWorldToPixel(new NumericsVector3(-1.65f, -1.2f, 0.45f), view, projection, size, size);
-        var (goldX, goldY) = ProjectWorldToPixel(new NumericsVector3(-0.45f, 0.1f, 0.5f), view, projection, size, size);
-
         int[] tailRemainders = [0, 256, 2048];
         foreach (var backend in backends)
         {
@@ -2316,8 +2311,14 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
                     cbRingOffsetField.SetValue(renCull, allocated - tailRemainders[f]);
                 }
 
-                var refPixels = renRef.Render(drawArray, view, projection, eye, size, size, f * 0.016f, CancellationToken.None, optsRef, lighting, near, far).RgbaPixels;
-                var cullPixels = renCull.Render(drawArray, view, projection, eye, size, size, f * 0.016f, CancellationToken.None, optsCull, lighting, near, far).RgbaPixels;
+                var (frameView, frameProj, frameEye, frameNear, frameFar) = CreateFrontCamera(distance: 6f + f * 0.05f);
+                var (frameInstX, frameInstY) = ProjectWorldToPixel(new NumericsVector3(-1.65f, 1.3f, 0.4f), frameView, frameProj, size, size);
+                var (frameCyanX, frameCyanY) = ProjectWorldToPixel(new NumericsVector3(-1.65f, 0.1f, 0.5f), frameView, frameProj, size, size);
+                var (frameRedX, frameRedY) = ProjectWorldToPixel(new NumericsVector3(-1.65f, -1.2f, 0.45f), frameView, frameProj, size, size);
+                var (frameGoldX, frameGoldY) = ProjectWorldToPixel(new NumericsVector3(-0.45f, 0.1f, 0.5f), frameView, frameProj, size, size);
+
+                var refPixels = renRef.Render(drawArray, frameView, frameProj, frameEye, size, size, f * 0.016f, CancellationToken.None, optsRef, lighting, frameNear, frameFar).RgbaPixels;
+                var cullPixels = renCull.Render(drawArray, frameView, frameProj, frameEye, size, size, f * 0.016f, CancellationToken.None, optsCull, lighting, frameNear, frameFar).RgbaPixels;
 
                 Assert.True(renCull.LastGpuHiZBuildActive, $"[{backend}] Frame {f}: expected Hi-Z build active.");
                 Assert.True(renCull.LastIndirectDrawCount > 0, $"[{backend}] Frame {f}: expected indirect draws > 0.");
@@ -2341,10 +2342,10 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
                 Assert.True(diffCount == 0,
                     $"[{backend}] Frame {f} (tail={tailRemainders[f]}): GPU occlusion culling differed from reference (diff={diffCount}, maxDelta={maxDelta}).");
 
-                var instPx = ReadPixel(cullPixels, size, instX, instY);
-                var cyanPx = ReadPixel(cullPixels, size, cyanX, cyanY);
-                var redPx = ReadPixel(cullPixels, size, redX, redY);
-                var goldPx = ReadPixel(cullPixels, size, goldX, goldY);
+                var instPx = ReadPixel(cullPixels, size, frameInstX, frameInstY);
+                var cyanPx = ReadPixel(cullPixels, size, frameCyanX, frameCyanY);
+                var redPx = ReadPixel(cullPixels, size, frameRedX, frameRedY);
+                var goldPx = ReadPixel(cullPixels, size, frameGoldX, frameGoldY);
 
                 Assert.True(instPx.G > 140 && instPx.G > instPx.R + 60,
                     $"[{backend}] Frame {f}: instanced real-shader green quad missing; got={instPx}.");

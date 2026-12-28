@@ -84,6 +84,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         // Double-buffered conservative NPOT Hi-Z pyramid textures
         private GpuTextureHandle _prevHiZTexture;
         private GpuTextureHandle _currHiZTexture;
+        private GpuTextureHandle _scratchHiZTexture;
         private int _hiZFullWidth;
         private int _hiZFullHeight;
         private int _hiZMip0Width;
@@ -100,6 +101,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private NumericsVector3 _prevHiZForward;
         private bool _prevHiZReversedZ;
         private bool _prevHiZOrtho;
+        private long _prevHiZUnifiedCacheVersion = -1;
+        private bool _prevHiZHasAnimatedOpaque;
+        private float _prevHiZTime;
+        private int _prevHiZWidth;
+        private int _prevHiZHeight;
+        private int _prevHiZViewportX;
+        private int _prevHiZViewportY;
+        private int _prevHiZViewportW;
+        private int _prevHiZViewportH;
+        private (ulong H1, ulong H2, int PassCount, int TotalDraws) _prevHiZFrameProducerSig;
+        private (ulong H1, ulong H2, int PassCount, int TotalDraws) _currHiZFrameProducerSig;
+        private bool _prevHiZFrameProducerSigSet;
+        private bool _frameProducerSigSet;
+        private bool _frameExactPrevHiZMatch;
+        private bool _frameHiZSnapshotTaken;
+        private bool _currHiZHasAnimatedUnseparatedOpaque;
         private bool _frameUsePrevHiZ;
         private bool _frameDirtyDepthSinceHiZ;
 
@@ -164,12 +181,26 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             _prevHiZValid = false;
             _prevHiZRenderSeq = -1;
+            _prevHiZUnifiedCacheVersion = -1;
+            _prevHiZHasAnimatedOpaque = false;
+            _prevHiZFrameProducerSig = default;
+            _currHiZFrameProducerSig = default;
+            _prevHiZFrameProducerSigSet = false;
+            _frameProducerSigSet = false;
+            _frameExactPrevHiZMatch = false;
+            _frameHiZSnapshotTaken = false;
+            _currHiZHasAnimatedUnseparatedOpaque = false;
         }
 
         private void BeginGpuOcclusionFrame(SceneFrameContext frameCtx)
         {
             EnsureGpuCullingResources(frameCtx.Width, frameCtx.Height);
             _frameDirtyDepthSinceHiZ = false;
+            _frameHiZSnapshotTaken = false;
+            _frameProducerSigSet = false;
+            _frameExactPrevHiZMatch = false;
+            _currHiZFrameProducerSig = default;
+            _currHiZHasAnimatedUnseparatedOpaque = _unifiedCacheHasAnimatedOpaque;
 
             bool currReversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
             bool currOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
@@ -198,14 +229,84 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _frameUsePrevHiZ = _prevHiZValid;
         }
 
+        private void SetFrameHiZProducerSignature(
+            SceneFrameContext frameCtx,
+            (ulong H1, ulong H2, int PassCount, int TotalDraws) producerSig,
+            int vpX,
+            int vpY,
+            int vpW,
+            int vpH,
+            bool hasAnimatedUnseparatedOpaque)
+        {
+            _currHiZFrameProducerSig = producerSig;
+            _currHiZHasAnimatedUnseparatedOpaque = hasAnimatedUnseparatedOpaque;
+            _frameProducerSigSet = true;
+
+            bool currReversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
+            bool currOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
+            bool timeMatches = !(hasAnimatedUnseparatedOpaque || _prevHiZHasAnimatedOpaque)
+                || _prevHiZTime == frameCtx.Time;
+            _frameExactPrevHiZMatch = _frameUsePrevHiZ
+                && _prevHiZFrameProducerSigSet
+                && _prevHiZReversedZ == currReversedZ
+                && _prevHiZOrtho == currOrtho
+                && _prevHiZViewProj == frameCtx.ViewProj
+                && _prevHiZProjection == frameCtx.RenderProjection
+                && _prevHiZEye == frameCtx.Eye
+                && _prevHiZWidth == frameCtx.Width
+                && _prevHiZHeight == frameCtx.Height
+                && _prevHiZViewportX == vpX
+                && _prevHiZViewportY == vpY
+                && _prevHiZViewportW == vpW
+                && _prevHiZViewportH == vpH
+                && _prevHiZUnifiedCacheVersion == _unifiedCacheVersion
+                && _prevHiZFrameProducerSig == producerSig
+                && timeMatches;
+        }
+
+        private void CaptureStaticOnlyHiZSnapshot(SceneFrameContext frameCtx)
+        {
+            if (_frameHiZSnapshotTaken)
+            {
+                return;
+            }
+            bool currReversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
+            BuildHiZPyramid(_depthTexture, _currHiZTexture, frameCtx.Width, frameCtx.Height, currReversedZ);
+            _frameHiZSnapshotTaken = true;
+        }
+
+        private static (ulong H1, ulong H2, int PassCount, int TotalDraws) CombineProducerPassSignature(
+            (ulong H1, ulong H2, int PassCount, int TotalDraws) acc,
+            (ulong H1, ulong H2, int Count) passSig)
+        {
+            const ulong fnvPrime = 1099511628211UL;
+            ulong h1 = acc.PassCount == 0 ? 14695981039346656037UL : acc.H1;
+            ulong h2 = acc.PassCount == 0 ? 0x517CC1B727220A95UL : acc.H2;
+
+            static void Mix(ref ulong a, ref ulong b, ulong v)
+            {
+                a = (a ^ v) * fnvPrime;
+                b ^= v + 0x9E3779B97F4A7C15UL + (b << 6) + (b >> 2);
+                b *= 0xBF58476D1CE4E5B9UL;
+                b ^= b >> 31;
+            }
+
+            Mix(ref h1, ref h2, (uint)acc.PassCount);
+            Mix(ref h1, ref h2, (uint)passSig.Count);
+            Mix(ref h1, ref h2, passSig.H1);
+            Mix(ref h1, ref h2, passSig.H2);
+            return (h1, h2, acc.PassCount + 1, acc.TotalDraws + passSig.Count);
+        }
+
         private void EndGpuOcclusionOpaquePasses(SceneFrameContext frameCtx)
         {
             bool currReversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
-            if (_frameDirtyDepthSinceHiZ || !LastGpuHiZBuildActive)
+            if (!_frameHiZSnapshotTaken && (_frameDirtyDepthSinceHiZ || !LastGpuHiZBuildActive))
             {
                 BuildHiZPyramid(_depthTexture, _currHiZTexture, frameCtx.Width, frameCtx.Height, currReversedZ);
             }
 
+            var (vpX, vpY, vpW, vpH, _) = ResolveCameraViewport(frameCtx.SceneLighting, frameCtx.Width, frameCtx.Height);
             (_prevHiZTexture, _currHiZTexture) = (_currHiZTexture, _prevHiZTexture);
 
             var rawForward = new NumericsVector3(-frameCtx.View.M13, -frameCtx.View.M23, -frameCtx.View.M33);
@@ -217,8 +318,69 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _prevHiZProjection = frameCtx.RenderProjection;
             _prevHiZReversedZ = currReversedZ;
             _prevHiZOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
+            _prevHiZUnifiedCacheVersion = _unifiedCacheVersion;
+            _prevHiZHasAnimatedOpaque = _currHiZHasAnimatedUnseparatedOpaque;
+            _prevHiZTime = frameCtx.Time;
+            _prevHiZWidth = frameCtx.Width;
+            _prevHiZHeight = frameCtx.Height;
+            _prevHiZViewportX = vpX;
+            _prevHiZViewportY = vpY;
+            _prevHiZViewportW = vpW;
+            _prevHiZViewportH = vpH;
+            _prevHiZFrameProducerSig = _frameProducerSigSet ? _currHiZFrameProducerSig : default;
+            _prevHiZFrameProducerSigSet = _frameProducerSigSet;
             _prevHiZRenderSeq = _renderCallSeq;
             _prevHiZValid = true;
+            _frameHiZSnapshotTaken = false;
+            _frameProducerSigSet = false;
+            _frameExactPrevHiZMatch = false;
+        }
+
+        private static (ulong H1, ulong H2, int Count) ComputeOpaqueDrawsSignature(ReadOnlySpan<Scene3DShaderDraw> span)
+        {
+            const ulong fnvOffset = 14695981039346656037UL;
+            const ulong fnvPrime = 1099511628211UL;
+            ulong h1 = fnvOffset;
+            ulong h2 = 0x9E3779B97F4A7C15UL ^ (ulong)span.Length;
+
+            static void MixU64(ref ulong a, ref ulong b, ulong value)
+            {
+                a = (a ^ value) * fnvPrime;
+                b ^= value + 0x9E3779B97F4A7C15UL + (b << 6) + (b >> 2);
+                b *= 0xBF58476D1CE4E5B9UL;
+                b ^= b >> 31;
+            }
+
+            static ulong Pack2U32(uint lo, uint hi) => lo | ((ulong)hi << 32);
+
+            for (int i = 0; i < span.Length; i++)
+            {
+                ref readonly var d = ref span[i];
+                MixU64(ref h1, ref h2, Pack2U32((uint)d.ItemIndex, (uint)d.MaterialKey));
+                uint flags = (d.IsFallbackPbr ? 1u : 0u)
+                    | (d.ShadowPassOnly ? 2u : 0u)
+                    | (d.StaticShadowCaster ? 4u : 0u)
+                    | ((uint)d.CastShadows << 8)
+                    | ((uint)d.ReceiveShadows << 16);
+                MixU64(ref h1, ref h2, Pack2U32((uint)d.MeshKey, flags));
+                MixU64(ref h1, ref h2, Pack2U32((uint)d.Layer, d.RenderingLayerMask));
+
+                var m = d.WorldUnity;
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(m.M11), BitConverter.SingleToUInt32Bits(m.M12)));
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(m.M13), BitConverter.SingleToUInt32Bits(m.M14)));
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(m.M21), BitConverter.SingleToUInt32Bits(m.M22)));
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(m.M23), BitConverter.SingleToUInt32Bits(m.M24)));
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(m.M31), BitConverter.SingleToUInt32Bits(m.M32)));
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(m.M33), BitConverter.SingleToUInt32Bits(m.M34)));
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(m.M41), BitConverter.SingleToUInt32Bits(m.M42)));
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(m.M43), BitConverter.SingleToUInt32Bits(m.M44)));
+
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(d.WorldCenterUnity.X), BitConverter.SingleToUInt32Bits(d.WorldCenterUnity.Y)));
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(d.WorldCenterUnity.Z), BitConverter.SingleToUInt32Bits(d.WorldBoundsExtentUnity.X)));
+                MixU64(ref h1, ref h2, Pack2U32(BitConverter.SingleToUInt32Bits(d.WorldBoundsExtentUnity.Y), BitConverter.SingleToUInt32Bits(d.WorldBoundsExtentUnity.Z)));
+            }
+
+            return (h1, h2, span.Length);
         }
 
         private void DrawOpaqueListGpuCulled(
@@ -270,8 +432,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             int fbObjAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<FallbackObjectCb>());
             int fbBatchAlignedBytes = AlignCbRingSize(FallbackIndirectBatchCb.SizeInBytes);
-            bool hasBuiltInAddLights = frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 };
-            bool hasPass1Rescue = !useCurrentDepthHiZSinglePass && _frameUsePrevHiZ;
+            bool hasBuiltInAddLights = frameCtx.ActiveAdditionalLights.Count > 0;
+            bool exactPrevHiZMatch = !depthOnly && !isBuiltInDepthPrePass && _frameProducerSigSet && _frameExactPrevHiZMatch;
+            bool hasPass1Rescue = !useCurrentDepthHiZSinglePass && _frameUsePrevHiZ && !exactPrevHiZMatch;
             bool useComputeCbRing = _device.Capabilities.SupportsConstantBufferRange;
             int dispatchPassCount = hasPass1Rescue ? 2 : 1;
             int cullCbAligned = useComputeCbRing ? AlignCbRingSize(Unsafe.SizeOf<GpuCullConstants>()) : 0;
@@ -934,8 +1097,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                // Initialize both InitialPass [0..batchCount-1] and RescuePass [batchCount..2*batchCount-1] indirect args.
-                int totalArgUInts = checked(batchCount * 2 * 5);
+                // Initialize indirect args (and rescue slots only when the rescue pass will execute).
+                int totalArgUInts = hasPass1Rescue ? checked(batchCount * 2 * 5) : checked(batchCount * 5);
                 EnsureArrayCapacity(ref _cpuIndirectInitArgs, totalArgUInts, GpuCullInitialBatchCapacity * 10);
                 for (int b = 0; b < batchCount; b++)
                 {
@@ -955,12 +1118,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _cpuIndirectInitArgs[o0 + 3] = 0u;
                     _cpuIndirectInitArgs[o0 + 4] = 0u;
 
-                    int o1 = rescueBaseUInt + o0;
-                    _cpuIndirectInitArgs[o1] = idxCount;
-                    _cpuIndirectInitArgs[o1 + 1] = 0u;
-                    _cpuIndirectInitArgs[o1 + 2] = startIdx;
-                    _cpuIndirectInitArgs[o1 + 3] = 0u;
-                    _cpuIndirectInitArgs[o1 + 4] = 0u;
+                    if (hasPass1Rescue)
+                    {
+                        int o1 = rescueBaseUInt + o0;
+                        _cpuIndirectInitArgs[o1] = idxCount;
+                        _cpuIndirectInitArgs[o1 + 1] = 0u;
+                        _cpuIndirectInitArgs[o1 + 2] = startIdx;
+                        _cpuIndirectInitArgs[o1 + 3] = 0u;
+                        _cpuIndirectInitArgs[o1 + 4] = 0u;
+                    }
                 }
                 _device.UpdateIndirectArgumentsBuffer(_cullIndirectArgsBuffer, _cpuIndirectInitArgs.AsSpan(0, totalArgUInts));
 
@@ -1039,7 +1205,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 // Disocclusion rescue pass: build current-frame Hi-Z from initial pass depth and re-test occluded instances.
                 if (hasPass1Rescue)
                 {
-                    BuildHiZPyramid(_depthTexture, _currHiZTexture, frameCtx.Width, frameCtx.Height, currReversedZ, pass1HiZSlice);
+                    var rescueHiZTex = _frameHiZSnapshotTaken
+                        ? EnsureScratchHiZTexture(frameCtx.Width, frameCtx.Height)
+                        : _currHiZTexture;
+                    BuildHiZPyramid(_depthTexture, rescueHiZTex, frameCtx.Width, frameCtx.Height, currReversedZ, pass1HiZSlice);
 
                     DispatchGpuCullAndCompact(
                         frameCtx,
@@ -1047,7 +1216,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         batchCount,
                         passMode: 1,
                         useHiZ: true,
-                        _currHiZTexture,
+                        rescueHiZTex,
                         in frameCtx.ViewProj,
                         indirectArgBaseUInt: checked((uint)rescueBaseUInt),
                         unityTaskCount,

@@ -185,6 +185,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public GpuTextureHandle HdrpAutoExposureStateTex;
             public GpuTextureHandle HdrpBloomTexture;
             public bool UrpDepthNormalsReady;
+            public bool UrpDepthPrepassReady;
+            public bool UrpSplitCameraTextureOpaques;
             public bool UrpRenderingLayersReady;
             public bool UrpSsaoReady;
             public float UrpSsaoDirectLightingStrength;
