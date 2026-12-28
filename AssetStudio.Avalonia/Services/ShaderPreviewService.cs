@@ -109,6 +109,7 @@ public sealed record Scene3DShaderPrepareOptions(
     public bool? ProjectLinearColorSpace { get; init; }
     internal Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
     internal Scene3DUrpRendererSettings? UrpSettings { get; init; }
+    internal bool UseMainLightShadowCascades { get; init; }
     internal int AdditionalLightCount { get; init; }
     internal int ReflectionProbeCount { get; init; }
     internal IReadOnlyDictionary<string, NumericsVector4>? ShaderVectors { get; init; }
@@ -246,6 +247,7 @@ public sealed record Scene3DShaderPrepareOptions(
         {
             ScenePipeline = RenderPipelineKind.Urp,
             UrpSettings = urpSettings,
+            UseMainLightShadowCascades = environment.ShadowSettings is { CascadeCount: > 1 },
             ShaderVectors = environment.ShaderVectors,
             Use2DRenderer = options?.Use2DRenderer ?? inferred2D,
             RendererIndex = rendererIndex,

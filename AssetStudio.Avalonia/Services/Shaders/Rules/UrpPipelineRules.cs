@@ -172,7 +172,7 @@ internal static class UrpPipelineRules
         bool enableShadows,
         HashSet<string> keywords,
         HashSet<string> allowed) =>
-        ApplyScene3DShadowKeywords(passDeclared, enableShadows, keywords, allowed, urpSettings: null, isLwrp: false);
+        ApplyScene3DShadowKeywords(passDeclared, enableShadows, keywords, allowed, urpSettings: null, isLwrp: false, useCascades: false);
 
     internal static void ApplyScene3DShadowKeywords(
         IReadOnlySet<string> passDeclared,
@@ -180,42 +180,32 @@ internal static class UrpPipelineRules
         HashSet<string> keywords,
         HashSet<string> allowed,
         Scene3DUrpRendererSettings? urpSettings,
-        bool isLwrp)
+        bool isLwrp,
+        bool useCascades)
     {
+        keywords.Remove("_MAIN_LIGHT_SHADOWS");
+        keywords.Remove("_MAIN_LIGHT_SHADOWS_CASCADE");
+        keywords.Remove("_MAIN_LIGHT_SHADOWS_SCREEN");
         if (enableShadows)
         {
             keywords.Remove("_MAIN_LIGHT_SHADOWS_OFF");
             keywords.Remove("SHADOWS_OFF");
+            bool simple = passDeclared.Contains("_MAIN_LIGHT_SHADOWS");
+            bool cascaded = passDeclared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE");
             if (!isLwrp && urpSettings is { ScreenSpaceShadowsEnabled: true } && passDeclared.Contains("_MAIN_LIGHT_SHADOWS_SCREEN"))
             {
                 keywords.Add("_MAIN_LIGHT_SHADOWS_SCREEN");
                 allowed.Add("_MAIN_LIGHT_SHADOWS_SCREEN");
-                if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS"))
-                {
-                    allowed.Add("_MAIN_LIGHT_SHADOWS");
-                }
-                if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
-                {
-                    allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
-                }
             }
-            else
+            else if (cascaded && (useCascades || !simple))
             {
-                keywords.Remove("_MAIN_LIGHT_SHADOWS_SCREEN");
-                if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS"))
-                {
-                    keywords.Add("_MAIN_LIGHT_SHADOWS");
-                    allowed.Add("_MAIN_LIGHT_SHADOWS");
-                    if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
-                    {
-                        allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
-                    }
-                }
-                else if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
-                {
-                    keywords.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
-                    allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
-                }
+                keywords.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+            }
+            else if (simple)
+            {
+                keywords.Add("_MAIN_LIGHT_SHADOWS");
+                allowed.Add("_MAIN_LIGHT_SHADOWS");
             }
 
             string[] preferredSoft = ["_SHADOWS_SOFT_HIGH", "_SHADOWS_SOFT", "_SHADOWS_SOFT_MEDIUM", "_SHADOWS_SOFT_LOW"];
@@ -235,9 +225,6 @@ internal static class UrpPipelineRules
         }
         else
         {
-            keywords.Remove("_MAIN_LIGHT_SHADOWS");
-            keywords.Remove("_MAIN_LIGHT_SHADOWS_CASCADE");
-            keywords.Remove("_MAIN_LIGHT_SHADOWS_SCREEN");
             keywords.Remove("_SHADOWS_SOFT");
             keywords.Remove("_SHADOWS_SOFT_LOW");
             keywords.Remove("_SHADOWS_SOFT_MEDIUM");

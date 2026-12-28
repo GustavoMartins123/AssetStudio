@@ -31,7 +31,30 @@ internal static class Scene3DKeywordPolicy
         RenderPipelineKind pipelineKind,
         IReadOnlySet<string> baseKeywords,
         IReadOnlyDictionary<string, NumericsVector4> values,
-        Scene3DShaderPrepareOptions options)
+        Scene3DShaderPrepareOptions options) =>
+        BuildScene3DPassKeywords(
+            reader,
+            pass,
+            pipelineKind,
+            baseKeywords,
+            values,
+            options,
+            enableDynamicLightmap: false,
+            lightmapsMode: -1,
+            useShadowmask: options.HasSceneShadowmask,
+            mixedLightingMode: -1);
+
+    internal static (HashSet<string> Keywords, HashSet<string> AllowedRuntime) BuildScene3DPassKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewPassDefinition pass,
+        RenderPipelineKind pipelineKind,
+        IReadOnlySet<string> baseKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        Scene3DShaderPrepareOptions options,
+        bool enableDynamicLightmap,
+        int lightmapsMode,
+        bool useShadowmask,
+        int mixedLightingMode)
     {
         var passDeclared = reader.GetDeclaredKeywords(pass);
         var keywords = new HashSet<string>(baseKeywords, StringComparer.Ordinal);
@@ -43,7 +66,7 @@ internal static class Scene3DKeywordPolicy
         {
             UrpPipelineRules.ApplyProbesDecalsAndSsaoKeywords(passDeclared, options, preferForwardPlus, keywords, allowed);
         }
-        ApplyLightmapKeywords(pipelineKind, passDeclared, options, keywords, allowed);
+        ApplyLightmapKeywords(pipelineKind, passDeclared, options, enableDynamicLightmap, lightmapsMode, useShadowmask, mixedLightingMode, keywords, allowed);
         ApplyFogKeywords(passDeclared, options, keywords, allowed);
 
         return (keywords, allowed);
@@ -70,7 +93,8 @@ internal static class Scene3DKeywordPolicy
         if (pipelineKind != RenderPipelineKind.BuiltIn)
         {
             bool isLwrp = LwrpPipelineRules.IsLwrpOptions(options);
-            UrpPipelineRules.ApplyScene3DShadowKeywords(passDeclared, enableShadows, keywords, allowed, options.UrpSettings, isLwrp);
+            UrpPipelineRules.ApplyScene3DShadowKeywords(
+                passDeclared, enableShadows, keywords, allowed, options.UrpSettings, isLwrp, options.UseMainLightShadowCascades);
         }
         else
         {
@@ -149,9 +173,16 @@ internal static class Scene3DKeywordPolicy
         RenderPipelineKind pipelineKind,
         IReadOnlySet<string> passDeclared,
         Scene3DShaderPrepareOptions options,
+        bool enableDynamicLightmap,
+        int lightmapsMode,
+        bool useShadowmask,
+        int mixedLightingMode,
         HashSet<string> keywords,
         HashSet<string> allowed)
     {
+        bool dirLightmapAllowed = lightmapsMode != 0 && options.EnableDirLightmap;
+        bool hasAnyShadowmaskSignal = options.EnableShadowmask || options.HasSceneShadowmask || useShadowmask;
+
         if (options.EnableLightmap)
         {
             keywords.Remove("LIGHTMAP_OFF");
@@ -165,28 +196,80 @@ internal static class Scene3DKeywordPolicy
                     keywords.Remove("VERTEXLIGHT_ON");
                 }
             }
-            if (options.EnableDirLightmap && passDeclared.Contains("DIRLIGHTMAP_COMBINED"))
+            if (dirLightmapAllowed && passDeclared.Contains("DIRLIGHTMAP_COMBINED"))
             {
                 keywords.Add("DIRLIGHTMAP_COMBINED");
                 allowed.Add("DIRLIGHTMAP_COMBINED");
             }
-            if (options.EnableShadowmask && passDeclared.Contains("SHADOWS_SHADOWMASK"))
+            else if (lightmapsMode == 0)
+            {
+                keywords.Remove("DIRLIGHTMAP_COMBINED");
+            }
+
+            // Mixed lighting modes: 0=BakedIndirect, 1=Subtractive, 2=Shadowmask/DistanceShadowmask.
+            bool enableShadowmaskKw = mixedLightingMode switch
+            {
+                0 or 1 => false,
+                2 => hasAnyShadowmaskSignal || options.EnableShadowmask,
+                _ => options.EnableShadowmask
+            };
+            bool enableShadowMixingKw = mixedLightingMode switch
+            {
+                0 => false,
+                1 => true,
+                2 => hasAnyShadowmaskSignal || options.EnableShadowmask,
+                _ => options.EnableShadowmask
+            };
+
+            if (enableShadowmaskKw && passDeclared.Contains("SHADOWS_SHADOWMASK"))
             {
                 keywords.Add("SHADOWS_SHADOWMASK");
                 allowed.Add("SHADOWS_SHADOWMASK");
+            }
+            else if (mixedLightingMode is 0 or 1)
+            {
+                keywords.Remove("SHADOWS_SHADOWMASK");
+            }
+
+            if (enableShadowMixingKw && passDeclared.Contains("LIGHTMAP_SHADOW_MIXING"))
+            {
+                keywords.Add("LIGHTMAP_SHADOW_MIXING");
+                allowed.Add("LIGHTMAP_SHADOW_MIXING");
+            }
+            else if (mixedLightingMode == 0)
+            {
+                keywords.Remove("LIGHTMAP_SHADOW_MIXING");
             }
         }
         else
         {
             keywords.Remove("LIGHTMAP_ON");
-            keywords.Remove("DYNAMICLIGHTMAP_ON");
             keywords.Remove("DIRLIGHTMAP_COMBINED");
             keywords.Remove("SHADOWS_SHADOWMASK");
+            keywords.Remove("LIGHTMAP_SHADOW_MIXING");
             keywords.Add("LIGHTMAP_OFF");
             if (pipelineKind == RenderPipelineKind.BuiltIn)
             {
                 keywords.Add("DIRLIGHTMAP_OFF");
             }
+        }
+
+        if (enableDynamicLightmap)
+        {
+            if (passDeclared.Contains("DYNAMICLIGHTMAP_ON"))
+            {
+                keywords.Add("DYNAMICLIGHTMAP_ON");
+                allowed.Add("DYNAMICLIGHTMAP_ON");
+            }
+            if (dirLightmapAllowed && passDeclared.Contains("DIRLIGHTMAP_COMBINED"))
+            {
+                keywords.Add("DIRLIGHTMAP_COMBINED");
+                allowed.Add("DIRLIGHTMAP_COMBINED");
+            }
+        }
+        else
+        {
+            keywords.Remove("DYNAMICLIGHTMAP_ON");
         }
     }
 

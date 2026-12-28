@@ -1461,6 +1461,7 @@ internal sealed class Scene3DMaterialPreparer
         }
         builder.AppendBool(true);
         builder.AppendBool(options.EnableShadows);
+        builder.AppendBool(options.UseMainLightShadowCascades);
         builder.AppendBool(options.EnableAdditionalLights);
         builder.AppendBool(options.EnableLightmap);
         builder.AppendBool(options.EnableDirLightmap);

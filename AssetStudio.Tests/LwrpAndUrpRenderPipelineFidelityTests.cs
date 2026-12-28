@@ -609,6 +609,42 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
         Assert.False(UrpRenderPipelineProvider.Instance.IsColorPass(graphReader, plainUnlitFallbackPass, graphSub.Passes, BuiltInLightingPass.None, 1));
     }
 
+    [Theory]
+    [InlineData(1, false, "_MAIN_LIGHT_SHADOWS")]
+    [InlineData(2, false, "_MAIN_LIGHT_SHADOWS_CASCADE")]
+    [InlineData(3, false, "_MAIN_LIGHT_SHADOWS_CASCADE")]
+    [InlineData(4, false, "_MAIN_LIGHT_SHADOWS_CASCADE")]
+    [InlineData(4, true, "_MAIN_LIGHT_SHADOWS_SCREEN")]
+    public void UniversalForward_UsesOnlyTheShadowVariantForTheActiveAtlas(int cascades, bool screenSpace, string expected)
+    {
+        string[] modes = ["_MAIN_LIGHT_SHADOWS", "_MAIN_LIGHT_SHADOWS_CASCADE", "_MAIN_LIGHT_SHADOWS_SCREEN"];
+        var pass = new SyntheticPassDef(
+            "Forward", "UniversalForward", new ShaderPreviewState(),
+            VertexVariants: [([], EmptyStage)],
+            PixelVariants: modes.Select(static k => (new[] { k }, EmptyStage)).Prepend((Array.Empty<string>(), EmptyStage)).ToArray());
+        var sub = new ShaderPreviewSubShader(
+            new Dictionary<string, string> { ["RenderPipeline"] = "UniversalPipeline" }, string.Empty, [pass]);
+        var reader = new SyntheticShaderPreviewReader("Universal Render Pipeline/Lit", [sub]);
+        var environment = new Scene3DEnvironmentInfo
+        {
+            UrpSettings = new Scene3DUrpRendererSettings(RenderingMode: 0) { ScreenSpaceShadowsEnabled = screenSpace, UrpGeneration = 14 },
+            ShadowSettings = new Scene3DShadowSettingsInfo(150f, cascades, 1f / 3f, new NumericsVector3(0.067f, 0.2f, 0.467f),
+                0.1f, 2048, 1024, true, 2, 1, IsOriginalData: true)
+        };
+        var options = Scene3DShaderPrepareOptions.ForEnvironment(Scene3DShaderPrepareOptions.Default, environment)!;
+        var inherited = new HashSet<string>(modes, StringComparer.Ordinal);
+        var values = new Dictionary<string, NumericsVector4>();
+        var (active, allowed) = Scene3DKeywordPolicy.BuildScene3DPassKeywords(
+            reader, pass, RenderPipelineKind.Urp, inherited, values, options);
+        Assert.Equal(expected, Assert.Single(modes, active.Contains));
+        Assert.Equal(expected, Assert.Single(modes, allowed.Contains));
+
+        values["_ReceiveShadows"] = NumericsVector4.Zero;
+        var (disabled, _) = Scene3DKeywordPolicy.BuildScene3DPassKeywords(
+            reader, pass, RenderPipelineKind.Urp, inherited, values, options);
+        Assert.DoesNotContain(modes, disabled.Contains);
+    }
+
     [Fact]
     public void UrpLightingPaths_ForwardPlusNon16By9DynamicBinsUnboundedHdrAndDeferredPlusRouting()
     {
@@ -980,7 +1016,7 @@ public sealed class LwrpAndUrpRenderPipelineFidelityTests(ITestOutputHelper outp
             UrpSettings = new Scene3DUrpRendererSettings(RenderingMode: 1) { UrpGeneration = 17 }
         };
         var whiteSun = new Scene3DLightInfo("Sun", LightType.Directional, NumericsVector3.Zero, NumericsVector3.One, 1.8f, 0f, true,
-            DirectionRH: new NumericsVector3(0f, 0f, -1f), ShadowType: 2, ShadowStrength: 1.0f, IsSun: true);
+            DirectionRH: new NumericsVector3(0f, 0f, -1f), ShadowType: 2, ShadowStrength: 1.0f, OcclusionMaskChannel: 0, IsSun: true);
         var shadowmaskLighting = Scene3DSceneBuilder.ComputeEffectiveLighting([whiteSun], true, shadowmaskEnv, eye);
 
         var layerEnv = new Scene3DEnvironmentInfo
