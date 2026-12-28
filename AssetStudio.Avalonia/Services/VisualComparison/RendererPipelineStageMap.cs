@@ -453,10 +453,27 @@ public static class RendererPipelineTracer
         {
             return explicitPipeline;
         }
+        if (sceneLighting?.Environment?.PipelineDescriptor?.Family is { } family && family != RenderPipelineFamily.Unknown)
+        {
+            return family switch
+            {
+                RenderPipelineFamily.Hdrp => "HDRP",
+                RenderPipelineFamily.Lwrp => "LWRP",
+                RenderPipelineFamily.Urp => "URP",
+                RenderPipelineFamily.BuiltIn => "Built-in",
+                RenderPipelineFamily.CustomSrp => "Custom SRP",
+                _ => "Built-in"
+            };
+        }
         string? envPipeline = sceneLighting?.Environment?.ActiveRenderPipeline;
         if (!string.IsNullOrWhiteSpace(envPipeline))
         {
             return envPipeline;
+        }
+        string? volumeFamily = sceneLighting?.Environment?.CameraVolumes?.PipelineFamilyName;
+        if (!string.IsNullOrWhiteSpace(volumeFamily))
+        {
+            return volumeFamily;
         }
         if (sceneLighting?.Environment?.HdrpSettings != null)
         {

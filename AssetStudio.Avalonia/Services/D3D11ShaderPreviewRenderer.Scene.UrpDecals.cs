@@ -123,19 +123,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             using (_device.EnterContextScope())
             {
-                foreach (var mat in _urpFeatureMaterials.Values)
-                {
-                    foreach (var cb in mat.OwnedConstantBuffers)
-                    {
-                        ReleaseBuffer(cb);
-                    }
-                }
+                ReleaseUrpFeatureMaterialsUnlocked();
             }
-            _urpFeatureMaterials.Clear();
         }
 
-        internal void DisposeUrpFeatureAndForwardPlusResources()
+        private void ReleaseUrpFeatureMaterialsUnlocked()
         {
+            if (_urpFeatureMaterials.Count == 0)
+            {
+                return;
+            }
             foreach (var mat in _urpFeatureMaterials.Values)
             {
                 foreach (var cb in mat.OwnedConstantBuffers)
@@ -144,7 +141,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
             _urpFeatureMaterials.Clear();
+        }
+
+        internal void DisposeUrpFeatureAndForwardPlusResources()
+        {
+            ReleaseUrpFeatureMaterialsUnlocked();
+            if (_dynamicForwardPlusZBinSb4.IsValid)
+            {
+                _structuredBufferHysteresis.Remove(_dynamicForwardPlusZBinSb4.Id);
+            }
             ReleaseBuffer(_dynamicForwardPlusZBinSb4);
+            if (_dynamicForwardPlusTileSb4.IsValid)
+            {
+                _structuredBufferHysteresis.Remove(_dynamicForwardPlusTileSb4.Id);
+            }
             ReleaseBuffer(_dynamicForwardPlusTileSb4);
             _dynamicForwardPlusZBinSb4 = default;
             _dynamicForwardPlusTileSb4 = default;

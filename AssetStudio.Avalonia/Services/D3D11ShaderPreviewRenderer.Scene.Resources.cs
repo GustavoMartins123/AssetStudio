@@ -624,9 +624,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _adaptiveProbeVolumeGeneration++;
                 _hdrpProbeInfos = [];
                 _lightmaps.Clear();
+                _hasSceneShadowmask = false;
                 ResetEnvironmentGiState();
 
                 ResetFallbackPbrSceneState();
+                _fallbackFrameCbDirty = true;
+                _fallbackFrameCbSyncedSeq = -1;
                 ResetWalkAvatarSceneState();
                 ResetShadowSceneState();
                 ResetGpuCullingSceneBuffers();
@@ -635,6 +638,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ResetHdrpSceneState();
                 ResetHdrpPostFxSceneState();
                 ReleaseHdrpPostFxTargets();
+                ResetAutoExposureHistory();
+                SetHdrpWaterSurface(null);
+                DisposeUrpFeatureAndForwardPlusResources();
                 DisposeTemporalAndEffectsResources();
                 _readback.Clear();
                 if (_device is D3D11PreviewDevice d3d11Readback)
@@ -738,6 +744,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpFgdLutImage = default;
                 _hdrpCharlieFgdLutImage = default;
                 _decalInputs.Clear();
+                _frameTargets.ReleaseDecalTargets();
+                _decalTargets.Clear();
+                _specCubeMipCache.Clear();
 
                 _sharedFrameValues.Clear();
                 _probeFrameValuesScratch.Clear();
@@ -756,6 +765,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hasLastFrameTime = false;
                 _hasPrevFrameViewProj = false;
                 _lastDeferredGBufferLayout = DeferredGBufferLayout.None;
+                _preTonemapHdrReady = false;
+                _diagnosticPostFxBuffer = Scene3DPostFxDiagnosticBuffer.None;
+                _warnedMissingDepthNormals = false;
                 ReleaseDiagnosticResources();
                 ReleaseHighlightPlusResources();
 
@@ -779,6 +791,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _defaultPointLightLutTex = default;
                 _builtinDepthNormalsFallbackTex = default;
                 _urpDeferredBatchScratch.Clear();
+                _urpPostDeferredAddScratch.Clear();
+                _urpDBufferMeshDecalsScratch.Clear();
+                _urpGBufferMeshDecalsScratch.Clear();
+                _urpScreenSpaceMeshDecalsScratch.Clear();
+                _urpEmissiveMeshDecalsScratch.Clear();
+                _sortedUrpFeaturesScratch.Clear();
                 _warnedPassErrors.Clear();
 
                 _device.TrimUnusedMemory(GpuMemoryTrimLevel.Moderate);
@@ -807,6 +825,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DisposeFallbackPbrResources();
                     DisposeWalkAvatarResources();
                     DisposePickResources();
+                    _preTonemapHdrReady = false;
+                    _diagnosticPostFxBuffer = Scene3DPostFxDiagnosticBuffer.None;
+                    _warnedMissingDepthNormals = false;
                     ReleaseDiagnosticResources();
                     ReleaseHighlightPlusResources();
                     DisposeGpuCullingResources();

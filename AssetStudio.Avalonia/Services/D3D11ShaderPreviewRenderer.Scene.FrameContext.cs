@@ -681,12 +681,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             RenderPipelineKind kind;
             if (ctx.IsHdrpScene || descriptor?.Family == RenderPipelineFamily.Hdrp
                 || family.Contains("HighDefinition", StringComparison.OrdinalIgnoreCase)
+                || family.Contains("High Definition", StringComparison.OrdinalIgnoreCase)
                 || family.Contains("HDRP", StringComparison.OrdinalIgnoreCase))
             {
                 kind = RenderPipelineKind.Hdrp;
                 isLwrp = false;
             }
-            else if (descriptor?.Family == RenderPipelineFamily.BuiltIn || family.Equals("Built-in", StringComparison.OrdinalIgnoreCase))
+            else if (descriptor?.Family == RenderPipelineFamily.CustomSrp
+                || family.Contains("Custom SRP", StringComparison.OrdinalIgnoreCase)
+                || family.Contains("CustomSrp", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = RenderPipelineKind.CustomSrp;
+                isLwrp = false;
+            }
+            else if (descriptor?.Family == RenderPipelineFamily.BuiltIn
+                || family.Equals("Built-in", StringComparison.OrdinalIgnoreCase)
+                || family.Equals("BuiltIn", StringComparison.OrdinalIgnoreCase)
+                || family.Equals("Built-in Render Pipeline", StringComparison.OrdinalIgnoreCase))
             {
                 kind = RenderPipelineKind.BuiltIn;
                 isLwrp = false;

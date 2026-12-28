@@ -2725,7 +2725,63 @@ public sealed class Scene3DEnvironmentInfo
     }
 
     // A URP camera with post-processing disabled has an empty stack.
-    public bool UsesUniversalPipeline => CameraVolumes != null || UrpSettings.HasValue;
+    public bool UsesUniversalPipeline
+    {
+        get
+        {
+            if (PipelineDescriptor?.Family is RenderPipelineFamily.BuiltIn
+                or RenderPipelineFamily.Hdrp
+                or RenderPipelineFamily.CustomSrp)
+            {
+                return false;
+            }
+
+            if (IsNonUniversalPipelineLabel(ActiveRenderPipeline)
+                || IsNonUniversalPipelineLabel(CameraVolumes?.PipelineFamilyName))
+            {
+                return false;
+            }
+
+            if (PipelineDescriptor?.Family is RenderPipelineFamily.Urp or RenderPipelineFamily.Lwrp
+                || IsUniversalOrLightweightPipelineLabel(ActiveRenderPipeline)
+                || IsUniversalOrLightweightPipelineLabel(CameraVolumes?.PipelineFamilyName)
+                || UrpSettings.HasValue)
+            {
+                return true;
+            }
+
+            return CameraVolumes != null
+                && string.IsNullOrWhiteSpace(CameraVolumes.PipelineFamilyName)
+                && PipelineDescriptor == null
+                && string.IsNullOrWhiteSpace(ActiveRenderPipeline);
+        }
+    }
+
+    private static bool IsNonUniversalPipelineLabel(string? label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) return false;
+        string trimmed = label.Trim();
+        return string.Equals(trimmed, "Built-in", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "BuiltIn", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Built-in Render Pipeline", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "High Definition", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "High Definition Render Pipeline", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "HDRP", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Custom SRP", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "CustomSRP", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsUniversalOrLightweightPipelineLabel(string? label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) return false;
+        string trimmed = label.Trim();
+        return string.Equals(trimmed, "Universal", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Universal Render Pipeline", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "URP", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Lightweight", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Lightweight Render Pipeline", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "LWRP", StringComparison.OrdinalIgnoreCase);
+    }
     public string? ActiveRenderPipeline { get; init; }
     public string DefaultRenderer { get; init; } = string.Empty;
     public Scene3DCameraInfo[] Cameras { get; init; } = [];

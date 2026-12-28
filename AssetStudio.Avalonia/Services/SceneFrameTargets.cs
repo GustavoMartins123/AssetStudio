@@ -12,6 +12,7 @@ namespace AssetStudio.Avalonia.Services;
 internal sealed class SceneFrameTargets(IShaderPreviewDevice device) : IDisposable
 {
     private readonly List<GpuTextureHandle> _textures = new(8);
+    private readonly List<GpuTextureHandle> _decalTextures = new(2);
     private readonly List<GpuSamplerHandle> _samplers = new(2);
     private bool _disposed;
     private bool _unified;
@@ -117,13 +118,22 @@ internal sealed class SceneFrameTargets(IShaderPreviewDevice device) : IDisposab
         try
         {
             device.ClearColor(image, clearColor);
-            return TrackTexture(image);
+            _decalTextures.Add(image);
+            return image;
         }
         catch
         {
             device.DestroyTexture(image);
             throw;
         }
+    }
+
+    internal void ReleaseDecalTargets()
+    {
+        foreach (var texture in _decalTextures)
+            if (texture.IsValid)
+                device.DestroyTexture(texture);
+        _decalTextures.Clear();
     }
 
     private GpuTextureHandle TrackTexture(GpuTextureHandle handle)
@@ -140,6 +150,7 @@ internal sealed class SceneFrameTargets(IShaderPreviewDevice device) : IDisposab
 
     private void Release()
     {
+        ReleaseDecalTargets();
         foreach (var texture in _textures)
             if (texture.IsValid)
                 device.DestroyTexture(texture);

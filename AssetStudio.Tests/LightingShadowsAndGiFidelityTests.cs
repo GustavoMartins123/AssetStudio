@@ -3110,7 +3110,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     [Fact]
     public void Scene3DLayoutCache_RoundTrip_PreservesAllLightingAndGiFields()
     {
-        Assert.Equal(41, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        Assert.Equal(42, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
         var overrideRef = new Scene3DAssetRef("overrides.assets", 4242L, "lppv_override");
         var cookieRef = new Scene3DAssetRef("cookies.assets", 9001L, "spot_cookie");

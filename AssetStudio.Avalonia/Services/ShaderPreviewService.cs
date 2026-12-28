@@ -198,8 +198,15 @@ public sealed record Scene3DShaderPrepareOptions(
             }
         }
 
-        if (environment.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition
-            || descriptor?.Family == RenderPipelineFamily.Hdrp)
+        string? activePipelineLabel = environment.ActiveRenderPipeline?.Trim();
+        string? volumeFamilyLabel = environment.CameraVolumes?.PipelineFamilyName?.Trim();
+        bool isHdrp = descriptor?.Family == RenderPipelineFamily.Hdrp
+            || (!string.IsNullOrEmpty(activePipelineLabel)
+                && (string.Equals(activePipelineLabel, PlayerRenderPipelineSettings.HighDefinition, StringComparison.OrdinalIgnoreCase)
+                    || HdrpPipelineRules.IsHdrpProjectHint(activePipelineLabel)))
+            || (!string.IsNullOrEmpty(volumeFamilyLabel)
+                && HdrpPipelineRules.IsHdrpProjectHint(volumeFamilyLabel));
+        if (isHdrp)
         {
             var resolvedHdrp = ResolveHdrpSettingsForCamera(environment.HdrpSettings, activeCamera?.Hdrp);
             int litShaderMode = ResolveEffectiveHdrpLitShaderMode(resolvedHdrp ?? environment.HdrpSettings, activeCamera?.Hdrp, options?.SupportedLitShaderMode ?? -1);
@@ -207,6 +214,9 @@ public sealed record Scene3DShaderPrepareOptions(
             {
                 ScenePipeline = RenderPipelineKind.Hdrp,
                 HdrpSettings = resolvedHdrp,
+                UrpSettings = null,
+                Use2DRenderer = false,
+                UseMainLightShadowCascades = false,
                 ShaderVectors = environment.ShaderVectors,
                 HasHeightFogVolumes = environment.HeightFog is { Volumes.Length: > 0 },
                 RendererIndex = rendererIndex,
@@ -219,21 +229,68 @@ public sealed record Scene3DShaderPrepareOptions(
             };
         }
 
+        bool isCustomSrp = descriptor?.Family == RenderPipelineFamily.CustomSrp
+            || (!string.IsNullOrEmpty(activePipelineLabel) && CustomShaderRules.IsCustomSrpProjectHint(activePipelineLabel))
+            || (!string.IsNullOrEmpty(volumeFamilyLabel) && CustomShaderRules.IsCustomSrpProjectHint(volumeFamilyLabel));
+        bool isBuiltIn = descriptor?.Family == RenderPipelineFamily.BuiltIn
+            || (!string.IsNullOrEmpty(activePipelineLabel)
+                && (string.Equals(activePipelineLabel, "Built-in", StringComparison.OrdinalIgnoreCase)
+                    || BuiltInPipelineRules.IsBuiltInProjectHint(activePipelineLabel)))
+            || (!string.IsNullOrEmpty(volumeFamilyLabel)
+                && (string.Equals(volumeFamilyLabel, "Built-in", StringComparison.OrdinalIgnoreCase)
+                    || BuiltInPipelineRules.IsBuiltInProjectHint(volumeFamilyLabel)));
+        if (isBuiltIn || isCustomSrp)
+        {
+            return (options ?? Default) with
+            {
+                ScenePipeline = isCustomSrp ? RenderPipelineKind.CustomSrp : RenderPipelineKind.BuiltIn,
+                UrpSettings = null,
+                HdrpSettings = null,
+                Use2DRenderer = false,
+                UseMainLightShadowCascades = false,
+                HasHeightFogVolumes = false,
+                ShaderVectors = environment.ShaderVectors,
+                IsLwrp = false,
+                SupportedLitShaderMode = -1,
+                RendererIndex = rendererIndex,
+                RenderingPath = renderingPath,
+                QualityLevel = qualityLevel,
+                Platform = platform,
+                ProjectLinearColorSpace = projectLinear
+            };
+        }
+
         if (!environment.UsesUniversalPipeline && !isLwrp && descriptor?.Family != RenderPipelineFamily.Urp)
         {
-            if (descriptor == null && activeCamera == null && projectLinear == null)
+            bool hasStalePipelineState = options != null && (
+                options.ScenePipeline != null
+                || options.UrpSettings.HasValue
+                || options.HdrpSettings.HasValue
+                || options.Use2DRenderer == true
+                || options.UseMainLightShadowCascades
+                || options.HasHeightFogVolumes
+                || options.IsLwrp
+                || options.SupportedLitShaderMode != -1);
+            if (!hasStalePipelineState && descriptor == null && activeCamera == null && projectLinear == null)
             {
                 return options;
             }
 
             return (options ?? Default) with
             {
+                ScenePipeline = null,
+                UrpSettings = null,
+                HdrpSettings = null,
+                Use2DRenderer = false,
+                UseMainLightShadowCascades = false,
+                HasHeightFogVolumes = false,
+                ShaderVectors = environment.ShaderVectors,
                 RendererIndex = rendererIndex,
                 RenderingPath = renderingPath,
                 QualityLevel = qualityLevel,
                 Platform = platform,
                 IsLwrp = false,
-                SupportedLitShaderMode = options?.SupportedLitShaderMode ?? -1,
+                SupportedLitShaderMode = -1,
                 ProjectLinearColorSpace = projectLinear
             };
         }
@@ -243,19 +300,24 @@ public sealed record Scene3DShaderPrepareOptions(
         string resolvedRendererName = environment.ResolveRendererNameForCamera(activeCamera);
         bool inferred2D = renderingPath == RenderPathKind.Renderer2D
             || string.Equals(resolvedRendererName, PlayerRenderPipelineSettings.Renderer2D, StringComparison.Ordinal);
+        bool use2D = options?.ScenePipeline is null or RenderPipelineKind.Urp
+            ? (options?.Use2DRenderer ?? inferred2D)
+            : inferred2D;
         return (options ?? Default) with
         {
             ScenePipeline = RenderPipelineKind.Urp,
             UrpSettings = urpSettings,
+            HdrpSettings = null,
+            HasHeightFogVolumes = false,
             UseMainLightShadowCascades = environment.ShadowSettings is { CascadeCount: > 1 },
             ShaderVectors = environment.ShaderVectors,
-            Use2DRenderer = options?.Use2DRenderer ?? inferred2D,
+            Use2DRenderer = use2D,
             RendererIndex = rendererIndex,
             RenderingPath = renderingPath,
             QualityLevel = qualityLevel,
             Platform = platform,
             IsLwrp = isLwrp,
-            SupportedLitShaderMode = options?.SupportedLitShaderMode ?? -1,
+            SupportedLitShaderMode = -1,
             ProjectLinearColorSpace = projectLinear
         };
     }

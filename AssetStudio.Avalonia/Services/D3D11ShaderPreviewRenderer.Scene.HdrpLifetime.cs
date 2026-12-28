@@ -186,7 +186,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _urpDepthNormalsIndicesScratch.Clear();
             _anyVisibleUrpDBufferProjector = false;
             _anyVisibleUrpScreenSpaceProjector = false;
+            _anyVisibleUrpGBufferProjector = false;
             _anyVisibleUrpEmissiveProjector = false;
+            _anyVisibleUrpDBufferMeshDecal = false;
+            _anyVisibleUrpGBufferMeshDecal = false;
+            _anyVisibleUrpScreenSpaceMeshDecal = false;
+            _anyVisibleUrpEmissiveMeshDecal = false;
             _urpDBufferDirty = false;
             ReleaseHdrpAndUrpDecalTargets();
             ReleaseHdrpAuxiliaryRenderTargets();
@@ -239,7 +244,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _urpDepthNormalsIndicesScratch.Clear();
             _anyVisibleUrpDBufferProjector = false;
             _anyVisibleUrpScreenSpaceProjector = false;
+            _anyVisibleUrpGBufferProjector = false;
             _anyVisibleUrpEmissiveProjector = false;
+            _anyVisibleUrpDBufferMeshDecal = false;
+            _anyVisibleUrpGBufferMeshDecal = false;
+            _anyVisibleUrpScreenSpaceMeshDecal = false;
+            _anyVisibleUrpEmissiveMeshDecal = false;
             if (_hdrpDecalCubeInitialized)
             {
                 ReleaseSceneMesh(in _hdrpDecalCubeMesh);

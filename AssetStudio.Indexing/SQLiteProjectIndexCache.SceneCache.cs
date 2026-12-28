@@ -130,7 +130,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 3;
-        internal const int Scene3DLayoutCacheFormatVersion = 41;
+        internal const int Scene3DLayoutCacheFormatVersion = 42;
         private const int LegacySceneHierarchyCacheFormatVersion = 2;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
@@ -3408,6 +3408,9 @@ namespace AssetStudio.Indexing
             bw.Write(stack != null);
             if (stack == null) return;
             bw.Write(stack.HdrGrading);
+            WriteNullableString(bw, stack.PipelineFamilyName);
+            bw.Write(stack.PipelineMajorVersion);
+            bw.Write(stack.PipelineMinorVersion);
             WriteGrading(bw, stack.InspectionGrading);
             bw.Write(stack.DefaultProfile != null);
             if (stack.DefaultProfile is { } defaultProfile)
@@ -3494,6 +3497,9 @@ namespace AssetStudio.Indexing
         {
             if (!br.ReadBoolean()) return null;
             bool hdr = br.ReadBoolean();
+            string? pipelineFamilyName = ReadNullableString(br);
+            int pipelineMajorVersion = br.ReadInt32();
+            int pipelineMinorVersion = br.ReadInt32();
             var grading = ReadGrading(br);
             Scene3DColorVolume? defaultProfile = br.ReadBoolean() ? ReadColorVolume(br) : null;
             int count = br.ReadInt32();
@@ -3504,7 +3510,13 @@ namespace AssetStudio.Indexing
             {
                 volumes[i] = ReadColorVolume(br);
             }
-            return new(hdr, grading, volumes) { DefaultProfile = defaultProfile };
+            return new(hdr, grading, volumes)
+            {
+                DefaultProfile = defaultProfile,
+                PipelineFamilyName = pipelineFamilyName,
+                PipelineMajorVersion = pipelineMajorVersion,
+                PipelineMinorVersion = pipelineMinorVersion
+            };
         }
 
         private static Scene3DColorVolume ReadColorVolume(BinaryReader br)
@@ -3516,7 +3528,7 @@ namespace AssetStudio.Indexing
             float? exposure = ReadNullableFloat(br), contrast = ReadNullableFloat(br), saturation = ReadNullableFloat(br);
             int mode = br.ReadInt32();
             int n = br.ReadInt32();
-            if (mode < -1 || mode > (int)Scene3DTonemapping.Aces ||
+            if (mode < -1 || mode > (int)Scene3DTonemapping.External ||
                 n < -1 || n > (br.BaseStream.Length - br.BaseStream.Position) / 44)
                 throw new InvalidDataException("Invalid scene color volume.");
             var colliders = n >= 0 ? new Scene3DVolumeCollider[n] : null;

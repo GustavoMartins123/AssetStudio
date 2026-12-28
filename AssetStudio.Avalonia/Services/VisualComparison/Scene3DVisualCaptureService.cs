@@ -1129,15 +1129,27 @@ public sealed class Scene3DVisualCaptureService
         string deviceName = ResolveDeviceDisplayName(device);
         string resolvedColorSpace = effectiveLinearColorSpace ? "Linear" : "Gamma";
         bool hdrCaptureEnabled = request.CaptureHdrPixels || request.CapturePrePostProcessingHdr || request.CapturePreTonemapHdr;
-        string? resolvedTracePipeline = !string.IsNullOrWhiteSpace(environment?.ActiveRenderPipeline)
-            ? environment.ActiveRenderPipeline
-            : hdrpPreparedCount > 0 && hdrpPreparedCount >= urpPreparedCount && hdrpPreparedCount >= lwrpPreparedCount
-                ? "HDRP"
-                : lwrpPreparedCount > urpPreparedCount
-                    ? "LWRP"
-                    : urpPreparedCount > 0
-                        ? "URP"
-                        : null;
+        string? envPipeline = environment?.ActiveRenderPipeline;
+        string? envVolumeFamily = environment?.CameraVolumes?.PipelineFamilyName;
+        string? resolvedTracePipeline = environment?.PipelineDescriptor?.Family switch
+        {
+            RenderPipelineFamily.Hdrp => "HDRP",
+            RenderPipelineFamily.Lwrp => "LWRP",
+            RenderPipelineFamily.Urp => "URP",
+            RenderPipelineFamily.BuiltIn => "Built-in",
+            RenderPipelineFamily.CustomSrp => "Custom SRP",
+            _ => !string.IsNullOrWhiteSpace(envPipeline)
+                ? envPipeline
+                : hdrpPreparedCount > 0 && hdrpPreparedCount >= urpPreparedCount && hdrpPreparedCount >= lwrpPreparedCount
+                    ? "HDRP"
+                    : lwrpPreparedCount > urpPreparedCount
+                        ? "LWRP"
+                        : urpPreparedCount > 0
+                            ? "URP"
+                            : !string.IsNullOrWhiteSpace(envVolumeFamily)
+                                ? envVolumeFamily
+                                : null
+        };
 
         var trace = RendererPipelineTracer.CaptureSceneTrace(
             backendKind: device.BackendKind,
@@ -3518,9 +3530,34 @@ public sealed class Scene3DVisualCaptureService
 
     private static string ResolveEnvironmentPipelineLabel(Scene3DEnvironmentInfo? environment)
     {
+        switch (environment?.PipelineDescriptor?.Family)
+        {
+            case RenderPipelineFamily.Hdrp:
+                return "HDRP";
+            case RenderPipelineFamily.Lwrp:
+                return "LWRP";
+            case RenderPipelineFamily.Urp:
+                return "URP";
+            case RenderPipelineFamily.BuiltIn:
+                return "Built-in";
+            case RenderPipelineFamily.CustomSrp:
+                return "Custom SRP";
+        }
         if (IsHdrpPipeline(environment))
         {
             return "HDRP";
+        }
+        if (string.Equals(environment?.ActiveRenderPipeline, "Built-in", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(environment?.ActiveRenderPipeline, "BuiltIn", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(environment?.CameraVolumes?.PipelineFamilyName, "Built-in", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(environment?.CameraVolumes?.PipelineFamilyName, "BuiltIn", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Built-in";
+        }
+        if (string.Equals(environment?.ActiveRenderPipeline, "LWRP", StringComparison.OrdinalIgnoreCase)
+            || (environment?.ActiveRenderPipeline?.Contains("Lightweight", StringComparison.OrdinalIgnoreCase) == true))
+        {
+            return "LWRP";
         }
         if (environment?.UsesUniversalPipeline == true
             || string.Equals(environment?.ActiveRenderPipeline, "URP", StringComparison.OrdinalIgnoreCase)

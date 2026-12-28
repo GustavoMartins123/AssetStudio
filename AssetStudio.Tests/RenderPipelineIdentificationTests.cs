@@ -817,7 +817,7 @@ public sealed class RenderPipelineIdentificationTests
     }
 
     [Fact]
-    public void ProjectRuntimeDetector_MultipleDataDirectories_PrefersSiblingExecutableAndRecordsConflict()
+    public void ProjectRuntimeDetector_MultipleDataDirectories_ResolvesEachPlayerEvenWhenOnlyOneHasAnExecutable()
     {
         using var dir = new TempDir();
         string alphaData = Path.Combine(dir.Path, "Alpha_Data");
@@ -832,20 +832,124 @@ public sealed class RenderPipelineIdentificationTests
         var detector = new ProjectRuntimeDetector();
         var result = detector.Detect(dir.Path);
 
-        Assert.NotNull(result.RenderPipelineDescriptor);
-        Assert.Equal(RenderPipelineFamily.Urp, result.RenderPipelineDescriptor!.Family);
-        Assert.Contains(result.RenderPipelineDescriptor.Conflicts, c =>
-            c.Category == "MultipleDataDirectories"
-            && c.ChosenSource != null
-            && c.ChosenSource.EndsWith("Beta_Data", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(result.Warnings, w => w.Contains("Multiple Unity data directories", StringComparison.OrdinalIgnoreCase));
-        Assert.StartsWith("URP", result.RenderPipeline, StringComparison.Ordinal);
+        Assert.Null(result.RenderPipelineDescriptor);
+        Assert.Empty(result.RenderPipeline);
+        Assert.Collection(result.PlayerPipelines,
+            alpha =>
+            {
+                Assert.Equal(alphaData, alpha.DataDirectory);
+                Assert.Equal(RenderPipelineFamily.BuiltIn, alpha.Descriptor.Family);
+                Assert.Equal("Built-in", alpha.RenderPipeline);
+            },
+            beta =>
+            {
+                Assert.Equal(betaData, beta.DataDirectory);
+                Assert.Equal(RenderPipelineFamily.Urp, beta.Descriptor.Family);
+                Assert.StartsWith("URP", beta.RenderPipeline, StringComparison.Ordinal);
+            });
+        Assert.DoesNotContain(result.Warnings, w => w.Contains("ignored", StringComparison.OrdinalIgnoreCase));
 
         string sigBefore = result.Signature;
-        string ignoredGgm = Path.Combine(alphaData, "globalgamemanagers");
-        File.SetLastWriteTimeUtc(ignoredGgm, File.GetLastWriteTimeUtc(ignoredGgm).AddSeconds(5));
+        string alphaGgm = Path.Combine(alphaData, "globalgamemanagers");
+        File.SetLastWriteTimeUtc(alphaGgm, File.GetLastWriteTimeUtc(alphaGgm).AddSeconds(5));
         var afterTouch = detector.Detect(dir.Path);
         Assert.NotEqual(sigBefore, afterTouch.Signature);
+
+        string betaSettings = Path.Combine(betaData, "globalgamemanagers.assets");
+        File.SetLastWriteTimeUtc(betaSettings, File.GetLastWriteTimeUtc(betaSettings).AddSeconds(5));
+        Assert.NotEqual(afterTouch.Signature, detector.Detect(dir.Path).Signature);
+    }
+
+    [Fact]
+    public async Task ProjectAnalysisService_PreservesNestedPlayersAndTheirRenderersAcrossCacheReloads()
+    {
+        using var dir = new TempDir();
+        string root = Path.Combine(dir.Path, "Collection");
+        string classic = Path.Combine(root, "Release_Data");
+        string modern = Path.Combine(root, "Tools", "Editors", "Windows", "Release_Data");
+        string classicLevel = Path.Combine(classic, "level0");
+        string modernLevel = Path.Combine(modern, "level0");
+        Directory.CreateDirectory(classic);
+        Directory.CreateDirectory(modern);
+        WriteBuiltInGraphicsPlayer(classic, "2022.3.20f1", BuildTarget.StandaloneWindows64, [(1, 2, 1, false, false, false, false)], 0, 0L);
+        WriteMultiRendererUrpPlayer(modern, defaultRendererIndex: 0);
+        Directory.CreateDirectory(Path.Combine(classic, "Managed"));
+        Directory.CreateDirectory(Path.Combine(modern, "Managed"));
+        File.WriteAllBytes(Path.Combine(classic, "Managed", "Assembly-CSharp.dll"), [1]);
+        File.WriteAllBytes(Path.Combine(modern, "Managed", "Assembly-CSharp.dll"), [2]);
+        File.WriteAllBytes(Path.Combine(modern, "Managed", "Renderer.dll"), [3]);
+        string catalogDir = Path.Combine(modern, "StreamingAssets", "aa");
+        Directory.CreateDirectory(catalogDir);
+        File.WriteAllText(Path.Combine(catalogDir, "catalog.json"),
+            """{"m_ProviderIds":[],"m_InternalIds":["assets.bundle"]}""");
+
+        var service = new ProjectAnalysisService(Path.Combine(dir.Path, "Cache"));
+        string cacheDir = service.GetProjectCacheDirectory(root);
+        Directory.CreateDirectory(cacheDir);
+        File.WriteAllText(Path.Combine(cacheDir, ProjectAnalysisService.AnalysisFileName),
+            """{"Status":"Ready","RenderPipeline":"Built-in"}""");
+        Assert.Null(service.TryLoadCachedReport(root));
+        var analysis = await service.AnalyzeProjectAsync(root);
+        Assert.False(analysis.FromCache);
+        Assert.Equal(ProjectAnalysisStatus.Ready, analysis.Report.Status);
+        var cached = await service.AnalyzeProjectAsync(root);
+        Assert.True(cached.FromCache);
+        var report = cached.Report.Clone();
+        Assert.Equal(2, report.PlayerPipelines.Count);
+        Assert.Equal(3, report.ManagedAssemblyCount);
+        Assert.Equal(1, report.AddressablesBundleCount);
+        Assert.Contains("2 projects", report.BuildRuntimeBadge(), StringComparison.Ordinal);
+        Assert.Contains("Built-in", report.BuildRuntimeBadge(), StringComparison.Ordinal);
+        Assert.Contains("URP", report.BuildRuntimeBadge(), StringComparison.Ordinal);
+        Assert.Null(report.FindPlayerPipeline(Path.Combine(root, "Release_Data_copy", "level0")));
+        Assert.Null(report.FindPlayerPipeline(Path.Combine(classic, "..", "level0")));
+        Assert.Null(report.FindPlayerPipeline("level0"));
+        var first = Assert.IsType<PlayerPipelineInfo>(report.FindPlayerPipeline(classicLevel));
+        var second = Assert.IsType<PlayerPipelineInfo>(report.FindPlayerPipeline(Path.GetRelativePath(root, modernLevel)));
+        Assert.Equal(RenderPipelineFamily.BuiltIn, first.Descriptor.Family);
+        Assert.Equal(RenderPipelineFamily.Urp, second.Descriptor.Family);
+        Assert.Equal(1, first.ManagedAssemblyCount);
+        Assert.Equal(2, second.ManagedAssemblyCount);
+        Assert.False(first.HasAddressables);
+        Assert.True(second.HasAddressables);
+        Assert.Equal(0, first.AddressablesBundleCount);
+        Assert.Equal(1, second.AddressablesBundleCount);
+        Assert.Contains("Renderer: Built-in", report.BuildRuntimeBadge(classicLevel), StringComparison.Ordinal);
+        Assert.DoesNotContain("URP", report.BuildRuntimeBadge(classicLevel), StringComparison.Ordinal);
+        Assert.Contains("Renderer: URP", report.BuildRuntimeBadge(modernLevel), StringComparison.Ordinal);
+        Assert.DoesNotContain("Built-in", report.BuildRuntimeBadge(modernLevel), StringComparison.Ordinal);
+
+        var standalone = await service.AnalyzeProjectAsync(modern);
+        Assert.Single(standalone.Report.PlayerPipelines);
+        Assert.Equal(second.RenderPipeline, standalone.Report.RenderPipeline);
+        Assert.Equal(standalone.Report.BuildRuntimeBadge(), standalone.Report.BuildRuntimeBadge(modernLevel));
+    }
+
+    [Fact]
+    public void ProjectRuntimeDetector_PlainDataDirectories_StayConsistentWithUnityPlayerScope()
+    {
+        using var dir = new TempDir();
+        string alphaData = Path.Combine(dir.Path, "Alpha", "Data");
+        string betaData = Path.Combine(dir.Path, "Beta", "Data");
+        Directory.CreateDirectory(alphaData);
+        Directory.CreateDirectory(betaData);
+
+        WriteBuiltInGraphicsPlayer(alphaData, "2022.3.20f1", BuildTarget.StandaloneWindows64, [(1, 2, 1, false, false, false, false)], 0, 0L);
+        WriteMultiRendererUrpPlayer(betaData, defaultRendererIndex: 0);
+
+        var detector = new ProjectRuntimeDetector();
+        var result = detector.Detect(dir.Path);
+
+        Assert.Equal(2, result.PlayerPipelines.Count);
+        foreach (var player in result.PlayerPipelines)
+        {
+            string? scopeDir = UnityPlayerScope.GetDataDirectory(Path.Combine(player.DataDirectory, "globalgamemanagers"));
+            Assert.NotNull(scopeDir);
+            Assert.Equal(
+                player.DataDirectory.Replace('\\', '/').TrimEnd('/'),
+                scopeDir,
+                ignoreCase: OperatingSystem.IsWindows());
+        }
     }
 
     [Theory]
@@ -1608,7 +1712,7 @@ public sealed class RenderPipelineIdentificationTests
     [Fact]
     public void SqliteScene3DLayoutCache_V36FullRoundtrip_PreservesPipelineDescriptorAndRejectsV35()
     {
-        Assert.Equal(41, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        Assert.Equal(42, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
         using var tempRoot = new TempDir();
         string cacheDir = Path.Combine(tempRoot.Path, "cache");
@@ -4309,6 +4413,215 @@ public sealed class RenderPipelineIdentificationTests
             {
                 w.Write((byte)0);
             }
+        }
+    }
+
+    [Fact]
+    public void BuiltInEnvironmentWithCameraVolumes_IsNotMisclassifiedAsUrp_AndResetsPrepareOptionsAndHud()
+    {
+        var builtInStack = new Scene3DCameraVolumeStack(HdrGrading: true, InspectionGrading: null, Volumes: [])
+        {
+            PipelineFamilyName = "Built-in",
+            PipelineMajorVersion = 2,
+            PipelineMinorVersion = 3
+        };
+        var builtInEnv = new Scene3DEnvironmentInfo
+        {
+            HasRenderSettings = true,
+            ActiveRenderPipeline = "Built-in",
+            CameraVolumes = builtInStack,
+            PipelineDescriptor = new RenderPipelineDescriptor { Family = RenderPipelineFamily.BuiltIn, DisplayName = "Built-in" }
+        };
+        var builtInStackOnlyEnv = new Scene3DEnvironmentInfo
+        {
+            CameraVolumes = builtInStack
+        };
+        var legacyUnnamedStackEnv = new Scene3DEnvironmentInfo
+        {
+            CameraVolumes = new Scene3DCameraVolumeStack(HdrGrading: false, InspectionGrading: null, Volumes: [])
+        };
+        var hdrpEnv = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = "HDRP",
+            HdrpSettings = new Scene3DHdrpFrameSettings(true, true, 4, SupportedLitShaderMode: 2),
+            HeightFog = new Scene3DHeightFog(
+                new Scene3DAssetRef("level0", 99L),
+                3000,
+                null,
+                [new Scene3DHeightFogVolume(new Scene3DVolumeCollider(NVector3.Zero, System.Numerics.Quaternion.Identity, NVector3.One, 0f), 0f, new Dictionary<string, NVector4>())]),
+            PipelineDescriptor = new RenderPipelineDescriptor { Family = RenderPipelineFamily.Hdrp, DisplayName = "HDRP" }
+        };
+        var urp3dEnv = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = "URP",
+            UrpSettings = new Scene3DUrpRendererSettings(RenderingMode: 0) { UrpGeneration = 14 },
+            ShadowSettings = new Scene3DShadowSettingsInfo(
+                ShadowDistance: 50f,
+                CascadeCount: 4,
+                Cascade2Split: 0.25f,
+                Cascade4Split: new NVector3(0.1f, 0.25f, 0.5f),
+                CascadeBorder: 0f,
+                MainLightShadowResolution: 2048,
+                AdditionalLightShadowResolution: 1024,
+                SoftShadows: true,
+                SoftShadowQuality: 2,
+                ShadowmaskMode: 0,
+                IsOriginalData: true),
+            PipelineDescriptor = new RenderPipelineDescriptor { Family = RenderPipelineFamily.Urp, DisplayName = "URP" }
+        };
+        var lwrpEnv = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = "LWRP",
+            UrpSettings = new Scene3DUrpRendererSettings(RenderingMode: 0) { UrpGeneration = 5 },
+            PipelineDescriptor = new RenderPipelineDescriptor { Family = RenderPipelineFamily.Lwrp, DisplayName = "LWRP" }
+        };
+        var customSrpEnv = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = "Custom SRP",
+            PipelineDescriptor = new RenderPipelineDescriptor { Family = RenderPipelineFamily.CustomSrp, DisplayName = "Custom SRP" }
+        };
+
+        var builtInVerboseLabelEnv = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = "Built-in Render Pipeline",
+            CameraVolumes = builtInStack
+        };
+        Assert.False(builtInEnv.UsesUniversalPipeline);
+        Assert.False(builtInStackOnlyEnv.UsesUniversalPipeline);
+        Assert.False(builtInVerboseLabelEnv.UsesUniversalPipeline);
+        Assert.False(hdrpEnv.UsesUniversalPipeline);
+        Assert.False(customSrpEnv.UsesUniversalPipeline);
+        Assert.True(legacyUnnamedStackEnv.UsesUniversalPipeline);
+        Assert.True(urp3dEnv.UsesUniversalPipeline);
+        Assert.True(lwrpEnv.UsesUniversalPipeline);
+
+        var staleUrp2d = Scene3DShaderPrepareOptions.Default with
+        {
+            ScenePipeline = RenderPipelineKind.Urp,
+            UrpSettings = new Scene3DUrpRendererSettings(RenderingMode: 0) { UrpGeneration = 14 },
+            Use2DRenderer = true,
+            UseMainLightShadowCascades = true,
+            IsLwrp = true
+        };
+
+        var toBuiltIn = Scene3DShaderPrepareOptions.ForEnvironment(staleUrp2d, builtInEnv)!;
+        Assert.Equal(RenderPipelineKind.BuiltIn, toBuiltIn.ScenePipeline);
+        Assert.Null(toBuiltIn.UrpSettings);
+        Assert.Null(toBuiltIn.HdrpSettings);
+        Assert.False(toBuiltIn.Use2DRenderer);
+        Assert.False(toBuiltIn.UseMainLightShadowCascades);
+        Assert.False(toBuiltIn.HasHeightFogVolumes);
+        Assert.False(toBuiltIn.IsLwrp);
+        Assert.Equal(-1, toBuiltIn.SupportedLitShaderMode);
+
+        var toHdrp = Scene3DShaderPrepareOptions.ForEnvironment(toBuiltIn, hdrpEnv)!;
+        Assert.Equal(RenderPipelineKind.Hdrp, toHdrp.ScenePipeline);
+        Assert.NotNull(toHdrp.HdrpSettings);
+        Assert.Null(toHdrp.UrpSettings);
+        Assert.False(toHdrp.Use2DRenderer);
+        Assert.False(toHdrp.UseMainLightShadowCascades);
+        Assert.True(toHdrp.HasHeightFogVolumes);
+        Assert.Equal(2, toHdrp.SupportedLitShaderMode);
+
+        var backToBuiltIn = Scene3DShaderPrepareOptions.ForEnvironment(toHdrp, builtInEnv)!;
+        Assert.Equal(RenderPipelineKind.BuiltIn, backToBuiltIn.ScenePipeline);
+        Assert.Null(backToBuiltIn.HdrpSettings);
+        Assert.Null(backToBuiltIn.UrpSettings);
+        Assert.False(backToBuiltIn.HasHeightFogVolumes);
+        Assert.False(backToBuiltIn.Use2DRenderer);
+        Assert.Equal(-1, backToBuiltIn.SupportedLitShaderMode);
+
+        var toUrp = Scene3DShaderPrepareOptions.ForEnvironment(backToBuiltIn, urp3dEnv)!;
+        Assert.Equal(RenderPipelineKind.Urp, toUrp.ScenePipeline);
+        Assert.NotNull(toUrp.UrpSettings);
+        Assert.Null(toUrp.HdrpSettings);
+        Assert.False(toUrp.HasHeightFogVolumes);
+        Assert.True(toUrp.UseMainLightShadowCascades);
+        Assert.False(toUrp.Use2DRenderer);
+        Assert.False(toUrp.IsLwrp);
+        Assert.Equal(-1, toUrp.SupportedLitShaderMode);
+
+        var toCustom = Scene3DShaderPrepareOptions.ForEnvironment(toUrp, customSrpEnv)!;
+        Assert.Equal(RenderPipelineKind.CustomSrp, toCustom.ScenePipeline);
+        Assert.Null(toCustom.UrpSettings);
+        Assert.Null(toCustom.HdrpSettings);
+        Assert.False(toCustom.Use2DRenderer);
+        Assert.False(toCustom.UseMainLightShadowCascades);
+
+        var toLwrp = Scene3DShaderPrepareOptions.ForEnvironment(toCustom, lwrpEnv)!;
+        Assert.Equal(RenderPipelineKind.Urp, toLwrp.ScenePipeline);
+        Assert.True(toLwrp.IsLwrp);
+
+        var vm = new global::AssetStudio.Avalonia.ViewModels.Scene3DPreviewViewModel();
+        vm.LoadSnapshot(new Scene3DPreviewSnapshot { SceneTitle = "BuiltIn", Environment = builtInEnv });
+        Assert.Equal("Pipeline: Built-in", vm.ShadingSummaryText);
+        vm.LoadSnapshot(new Scene3DPreviewSnapshot { SceneTitle = "URP", Environment = urp3dEnv });
+        Assert.Equal("Pipeline: Universal Render Pipeline", vm.ShadingSummaryText);
+        vm.LoadSnapshot(new Scene3DPreviewSnapshot { SceneTitle = "LWRP", Environment = lwrpEnv });
+        Assert.Equal("Pipeline: Lightweight Render Pipeline", vm.ShadingSummaryText);
+        vm.LoadSnapshot(new Scene3DPreviewSnapshot { SceneTitle = "HDRP", Environment = hdrpEnv });
+        Assert.Equal("Pipeline: High Definition Render Pipeline", vm.ShadingSummaryText);
+        vm.LoadSnapshot(new Scene3DPreviewSnapshot { SceneTitle = "Custom", Environment = customSrpEnv });
+        Assert.Equal("Pipeline: Custom SRP", vm.ShadingSummaryText);
+    }
+
+    [Fact]
+    public void SqliteScene3DLayoutCache_RoundTripsCameraVolumePipelineIdentity_AndExtendedTonemapping()
+    {
+        using var tempRoot = new TempDir();
+        string cacheDir = Path.Combine(tempRoot.Path, "cache");
+        string projectDir = Path.Combine(tempRoot.Path, "project");
+        Directory.CreateDirectory(cacheDir);
+        Directory.CreateDirectory(projectDir);
+        File.WriteAllBytes(Path.Combine(projectDir, "level0"), new byte[64]);
+
+        try
+        {
+            var scan = ProjectScanner.ScanFolder(projectDir);
+            using var cache = new SQLiteProjectIndexCache(cacheDir);
+            string signature = cache.GetFolderSignature(scan);
+            Assert.True(cache.SaveIndexCache(projectDir, signature, scan, "2022.3.20f1", [], preserveSemanticRelations: false));
+
+            var customVolume = new Scene3DColorVolume(1f, 0f, null, 0.25f, 10f, 5f, Scene3DTonemapping.Custom);
+            var externalVolume = new Scene3DColorVolume(0.5f, 1f, null, 0f, 0f, 0f, Scene3DTonemapping.External);
+            var builtInStack = new Scene3DCameraVolumeStack(HdrGrading: true, InspectionGrading: null, Volumes: [customVolume, externalVolume])
+            {
+                PipelineFamilyName = "Built-in",
+                PipelineMajorVersion = 2,
+                PipelineMinorVersion = 3
+            };
+            var snapshot = new Scene3DPreviewSnapshot
+            {
+                SceneTitle = "BuiltInPostFxScene",
+                BoundsMin = -NVector3.One,
+                BoundsMax = NVector3.One,
+                FocusBoundsMin = -NVector3.One,
+                FocusBoundsMax = NVector3.One,
+                Environment = new Scene3DEnvironmentInfo
+                {
+                    HasRenderSettings = true,
+                    ActiveRenderPipeline = "Built-in",
+                    CameraVolumes = builtInStack
+                }
+            };
+
+            const string sceneKey = "file:level0";
+            Assert.True(cache.SaveCachedScene3DLayout(projectDir, signature, sceneKey, snapshot));
+            Assert.True(cache.TryLoadCachedScene3DLayout(projectDir, signature, sceneKey, out var loaded));
+            Assert.NotNull(loaded?.Environment?.CameraVolumes);
+
+            var reloadedStack = loaded!.Environment!.CameraVolumes!;
+            Assert.Equal("Built-in", reloadedStack.PipelineFamilyName);
+            Assert.Equal(2, reloadedStack.PipelineMajorVersion);
+            Assert.Equal(3, reloadedStack.PipelineMinorVersion);
+            Assert.False(loaded.Environment.UsesUniversalPipeline);
+            Assert.Equal(2, reloadedStack.Volumes.Count);
+            Assert.Equal(Scene3DTonemapping.Custom, reloadedStack.Volumes[0].Tonemapping);
+            Assert.Equal(Scene3DTonemapping.External, reloadedStack.Volumes[1].Tonemapping);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
         }
     }
 }
