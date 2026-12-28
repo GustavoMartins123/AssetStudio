@@ -79,6 +79,7 @@ internal readonly record struct EvaluatedHdrpExposure(
     public Scene3DHdrpExposureCurvePoint[]? CurveMap { get; init; }
     public Scene3DHdrpExposureCurvePoint[]? LimitMinCurveMap { get; init; }
     public Scene3DHdrpExposureCurvePoint[]? LimitMaxCurveMap { get; init; }
+    public bool HasExplicitOverride { get; init; } = true;
 
     public float EvaluateCurveMappedEv100(float measuredEv100)
     {
@@ -976,6 +977,10 @@ internal static class HdrpVolumeSettings
 
         if (volume.Exposure is { } exp)
         {
+            if (exp.HasAnyOverride && w > 0f)
+            {
+                acc.HasExposureOverride = true;
+            }
             if (exp.Mode.HasValue) acc.ExposureMode = exp.Mode.Value;
             LerpOptional(ref acc.FixedExposure, exp.FixedExposure, w);
             LerpOptional(ref acc.Compensation, exp.Compensation, w);
@@ -1316,6 +1321,7 @@ internal static class HdrpVolumeSettings
         public float LimitMin;
         public float LimitMax;
         public bool HasLimitOverrides;
+        public bool HasExposureOverride;
         public int ExposureMeteringMode;
         public int ExposureAdaptationMode;
         public float ExposureSpeedDarkToLight;
@@ -1694,7 +1700,8 @@ internal static class HdrpVolumeSettings
                 {
                     CurveMap = ExposureCurveMap,
                     LimitMinCurveMap = ExposureLimitMinCurveMap,
-                    LimitMaxCurveMap = ExposureLimitMaxCurveMap
+                    LimitMaxCurveMap = ExposureLimitMaxCurveMap,
+                    HasExplicitOverride = HasExposureOverride
                 },
                 TonemappingMode,
                 new EvaluatedHdrpColorAdjustments(

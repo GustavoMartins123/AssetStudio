@@ -613,6 +613,7 @@ public sealed class RenderPipelineIdentificationTests
             w.Write(2);
             WriteStrippedQualityLevel2022(w, "Fallback", 0, 0L, 1, 1, 1, 1, 25f, 0, 0.5f, 1);
             WriteStrippedQualityLevel2022(w, "Override", 1, 500L, 4, 2, 3, 4, 120f, 4, 1.5f, 0);
+            w.Write(0);
             w.Write(1);
             WriteAlignedString(w, "Android");
             w.Write(0);

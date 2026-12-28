@@ -50,6 +50,8 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
     internal const string Hdrp13PipelineHash = "0ABB9CB736C08B77CA97FA55C3407CE0";
     internal const string Hdrp14PipelineHash = "E04B3D7EFB7B6B41B6C1FF110D89E84C";
     internal const string Hdrp17PipelineHash = "E98D183460D7C861AD1006792A079F16";
+    internal const string Hdrp17Point3PipelineHash = "382FA3B7EA833DC0D91DA310E16AB7D5";
+    internal const string Hdrp17Point5PipelineHash = "7609AB7EA20BD1779ED3683351E665A2";
     internal const string Hdrp12GlobalSettingsHash = "4688B12B380183ADDA1E70340CFE961C";
     internal const string Hdrp13GlobalSettingsHash = "101477DFC89C408ABAE6B04F0823E0ED";
     internal const string Hdrp14GlobalSettingsHash = "4AA3BCED95EE2A788E37E2BCD7D188F9";
@@ -60,23 +62,29 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
     {
         bool hasPipelineFields = TryReadFields(pipeline, script, fields, out var pipelineFields) && pipelineFields != null;
         bool hasGlobalFields = TryReadFields(globals, globalScript, fields, out var globalFields) && globalFields != null;
-        int generation = DetectGeneration(pipeline, globals, globalFields);
+        var (generation, minorGeneration) = DetectDetailedGeneration(pipeline, globals, globalFields);
 
         HdrpSubsurfaceLevels? levels = null;
         HdrpSubsurfaceSelection? selection = null;
         var capabilities = hasPipelineFields
             ? FromPipelineFields(EffectPreviewAssets.Fields(pipelineFields!, "m_RenderPipelineSettings"), generation, out levels)
             : HasLayout(pipeline, Hdrp14PipelineHash)
-                ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp14(reader, 14, out levels))
+                ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp14(reader, generation == 15 ? 15 : 14, out levels))
                 : HasLayout(pipeline, Hdrp13PipelineHash)
                     ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp13(reader, 13, out levels))
                     : HasLayout(pipeline, Hdrp12PipelineHash)
                         ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp12(reader, 12, out levels))
-                        : HasLayout(pipeline, Hdrp17PipelineHash)
-                            ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp17(reader, 17, out levels))
-                            : TryReadLegacyOrExtendedCapabilities(pipeline, out var decodedCaps, out levels)
-                                ? decodedCaps
-                                : FromPipelineFields(EffectPreviewAssets.Fields(fields.Read(pipeline, script), "m_RenderPipelineSettings"), generation, out levels);
+                        : HasLayout(pipeline, Hdrp17Point5PipelineHash)
+                            ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp17(reader, generation >= 18 ? generation : 17, 5, out levels))
+                            : HasLayout(pipeline, Hdrp17Point3PipelineHash)
+                                ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp17(reader, generation >= 18 ? generation : 17, 3, out levels))
+                                : HasLayout(pipeline, Hdrp17PipelineHash)
+                                    ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp17(reader, generation >= 18 ? generation : 17, 0, out levels))
+                                    : generation >= 17 && TryReadCapabilitiesHdrp17WithProbe(pipeline, generation, minorGeneration, out var probedCaps, out levels)
+                                        ? probedCaps
+                                        : TryReadLegacyOrExtendedCapabilities(pipeline, generation, out var decodedCaps, out levels)
+                                            ? decodedCaps
+                                            : FromPipelineFields(EffectPreviewAssets.Fields(fields.Read(pipeline, script), "m_RenderPipelineSettings"), generation, out levels);
 
         var (defaults1, defaults2) = hasGlobalFields
             ? ReadGlobalFrameBits(globalFields!, out selection)
@@ -107,8 +115,8 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         return new(capabilities, defaults1, defaults2, levels, selection);
     }
 
-    private static bool TryReadLegacyOrExtendedCapabilities(MonoBehaviour pipeline, out Scene3DHdrpFrameSettings capabilities,
-        out HdrpSubsurfaceLevels? levels)
+    private static bool TryReadLegacyOrExtendedCapabilities(MonoBehaviour pipeline, int detectedGeneration,
+        out Scene3DHdrpFrameSettings capabilities, out HdrpSubsurfaceLevels? levels)
     {
         capabilities = default;
         levels = null;
@@ -118,6 +126,10 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             return false;
         }
         capabilities = decoded.ToFrameSettings();
+        if (detectedGeneration >= 18 && capabilities.HdrpGeneration == 17)
+            capabilities = capabilities with { HdrpGeneration = detectedGeneration };
+        else if (detectedGeneration == 15 && capabilities.HdrpGeneration == 14)
+            capabilities = capabilities with { HdrpGeneration = 15 };
         if (decoded.SupportSubsurfaceScattering)
             levels = DefaultSubsurfaceLevels;
         return true;
@@ -227,30 +239,43 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
 
     private static int Align4(int length) => (length + 3) & ~3;
 
-    private static int DetectGeneration(MonoBehaviour pipeline, MonoBehaviour globals, IDictionary? globalFields)
+    private static (int Major, int Minor) DetectDetailedGeneration(MonoBehaviour pipeline, MonoBehaviour globals, IDictionary? globalFields)
     {
-        if (HasLayout(pipeline, Hdrp17PipelineHash) || HasLayout(globals, Hdrp17GlobalSettingsHash))
-            return 17;
-        if (HasLayout(pipeline, Hdrp14PipelineHash) || HasLayout(globals, Hdrp14GlobalSettingsHash))
-            return 14;
-        if (HasLayout(pipeline, Hdrp13PipelineHash) || HasLayout(globals, Hdrp13GlobalSettingsHash))
-            return 13;
-        if (HasLayout(pipeline, Hdrp12PipelineHash) || HasLayout(globals, Hdrp12GlobalSettingsHash))
-            return 12;
-        if (globalFields != null && (globalFields.Contains("references") || globalFields.Contains("m_Settings")))
-            return 17;
+        if (HasLayout(pipeline, Hdrp17Point5PipelineHash)) return (17, 5);
+        if (HasLayout(pipeline, Hdrp17Point3PipelineHash)) return (17, 3);
+        if (HasLayout(pipeline, Hdrp17PipelineHash)) return (17, 0);
+        if (HasLayout(pipeline, Hdrp14PipelineHash) || HasLayout(globals, Hdrp14GlobalSettingsHash)) return (14, 0);
+        if (HasLayout(pipeline, Hdrp13PipelineHash) || HasLayout(globals, Hdrp13GlobalSettingsHash)) return (13, 0);
+        if (HasLayout(pipeline, Hdrp12PipelineHash) || HasLayout(globals, Hdrp12GlobalSettingsHash)) return (12, 0);
+
         int major = pipeline.assetsFile.version is { Length: > 0 } pv && pv[0] > 0
             ? pv[0]
             : (globals.assetsFile.version is { Length: > 0 } gv ? gv[0] : 0);
         int minor = pipeline.assetsFile.version is { Length: > 1 } pv2 && pv2[0] > 0
             ? pv2[1]
             : (globals.assetsFile.version is { Length: > 1 } gv2 ? gv2[1] : 0);
-        if (major >= 6000) return 17;
-        if (major >= 2022) return major == 2022 && minor < 2 ? 13 : 14;
-        if (major == 2021) return 12;
-        if (major == 2020) return minor < 2 ? 8 : 10;
-        if (major > 0 && major < 2020) return 7;
-        return 14;
+
+        if (major >= 7000) return (18, 0);
+        if (major >= 6000)
+        {
+            if (minor >= 7) return (17, 7);
+            if (minor >= 5) return (17, 5);
+            if (minor >= 3) return (17, 3);
+            if (minor >= 2) return (17, 2);
+            if (minor >= 1) return (17, 1);
+            return (17, 0);
+        }
+        if (major >= 2023) return (15, 0);
+        if (major == 2022) return minor < 2 ? (13, 0) : (14, 0);
+        if (major == 2021) return minor >= 3 ? (12, 1) : (12, 0);
+        if (major == 2020) return minor < 2 ? (8, 0) : (10, 0);
+        if (major > 0 && major < 2020) return (7, 0);
+        if (HasLayout(globals, Hdrp17GlobalSettingsHash)
+            || (globalFields != null && (globalFields.Contains("references") || globalFields.Contains("m_Settings"))))
+        {
+            return (17, 0);
+        }
+        return (14, 0);
     }
 
     internal static (ulong Data1, ulong Data2) ReadGlobalFrameBits(IDictionary globalFields, out HdrpSubsurfaceSelection? selection)
@@ -619,9 +644,102 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             Provenance: hasLitShaderMode ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
     }
 
-    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp17(ObjectReader reader, int generation, out HdrpSubsurfaceLevels? levels)
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp17(
+        ObjectReader reader,
+        int generation,
+        int minorGeneration,
+        out HdrpSubsurfaceLevels? levels)
     {
-        // HDRP 17 serializes migration fields (m_Version, 3x ObsoleteFrameSettings, 2x PPtrs, 3x FrameSettings,
+        long startPos = reader.Position;
+        (int Minor, int ShadowLimitInts)[] candidates = (generation >= 18 || minorGeneration >= 5)
+            ? [(5, 7), (5, 6), (3, 6), (0, 6)]
+            : minorGeneration >= 3
+                ? [(3, 6), (5, 7), (0, 6)]
+                : [(0, 6), (3, 6), (5, 7)];
+
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            reader.Position = startPos;
+            if (TryReadCapabilitiesHdrp17Variant(reader, generation, candidates[i].Minor, candidates[i].ShadowLimitInts, out var caps, out levels))
+            {
+                return caps;
+            }
+        }
+
+        reader.Position = startPos;
+        return ReadCapabilitiesHdrp17Variant(reader, generation, minorGeneration, minorGeneration >= 5 ? 7 : 6, out levels);
+    }
+
+    private static bool TryReadCapabilitiesHdrp17WithProbe(
+        MonoBehaviour pipeline,
+        int generation,
+        int minorGeneration,
+        out Scene3DHdrpFrameSettings capabilities,
+        out HdrpSubsurfaceLevels? levels)
+    {
+        try
+        {
+            var result = ReadBody(pipeline, reader =>
+            {
+                long startPos = reader.Position;
+                (int Minor, int ShadowLimitInts)[] candidates = (generation >= 18 || minorGeneration >= 5)
+                    ? [(5, 7), (5, 6), (3, 6), (0, 6)]
+                    : minorGeneration >= 3
+                        ? [(3, 6), (5, 7), (0, 6)]
+                        : [(0, 6), (3, 6), (5, 7)];
+
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    reader.Position = startPos;
+                    if (TryReadCapabilitiesHdrp17Variant(reader, generation, candidates[i].Minor, candidates[i].ShadowLimitInts, out var caps, out var parsedLevels))
+                    {
+                        return (Ok: true, Caps: caps, Levels: parsedLevels);
+                    }
+                }
+                return (Ok: false, Caps: default(Scene3DHdrpFrameSettings), Levels: (HdrpSubsurfaceLevels?)null);
+            });
+            capabilities = result.Caps;
+            levels = result.Levels;
+            return result.Ok;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or OverflowException)
+        {
+            capabilities = default;
+            levels = null;
+            return false;
+        }
+    }
+
+    private static bool TryReadCapabilitiesHdrp17Variant(
+        ObjectReader reader,
+        int generation,
+        int minorGeneration,
+        int shadowLimitInts,
+        out Scene3DHdrpFrameSettings capabilities,
+        out HdrpSubsurfaceLevels? levels)
+    {
+        capabilities = default;
+        levels = null;
+        try
+        {
+            capabilities = ReadCapabilitiesHdrp17Variant(reader, generation, minorGeneration, shadowLimitInts, out levels);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or OverflowException)
+        {
+            levels = null;
+            return false;
+        }
+    }
+
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp17Variant(
+        ObjectReader reader,
+        int generation,
+        int minorGeneration,
+        int shadowLimitInts,
+        out HdrpSubsurfaceLevels? levels)
+    {
+        // HDRP 17+ serializes migration fields (m_Version, 3x ObsoleteFrameSettings, 2x PPtrs, 3x FrameSettings,
         // 4x string lists, 2 ints, diffusion profile PPtr list) before m_RenderPipelineSettings.
         Skip(reader, sizeof(int)); // m_Version
         Skip(reader, 3 * 172); // 3x ObsoleteFrameSettings
@@ -631,22 +749,29 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             SkipStringList(reader); // 4x m_Obsolete*CustomPostProcesses
         Skip(reader, 2 * sizeof(int)); // m_ObsoleteShaderVariantLogLevel, m_ObsoleteLensAttenuation
         SkipPPtrList(reader); // m_ObsoleteDiffusionProfileSettingsList
+        if (minorGeneration >= 3)
+            Skip(reader, sizeof(int)); // m_ShouldUseConservativeEnclosingSphere (6000.3+)
+        if (minorGeneration >= 5)
+            Skip(reader, sizeof(int)); // m_NumIterationsEnclosingSphere (6000.5+)
 
-        levels = ReadSubsurfaceLevels(reader, hasAttenuation: false);
+        levels = ReadSubsurfaceLevels(reader, hasAttenuation: minorGeneration >= 3);
         SkipScalableSetting(reader); // sssDownsampleSteps
         Skip(reader, 2 * sizeof(int)); // volumetrics and clouds
         bool layers = ReadFlag(reader);
         Skip(reader, sizeof(int)); // renderingLayerMaskBuffer
-        Skip(reader, 18 * sizeof(int)); // supportWater..computeThicknessLayerMask (11) + supportDistortion..supportCustomPass (7)
+        int waterToLitInts = minorGeneration >= 5 ? 22 : minorGeneration >= 3 ? 21 : 18;
+        Skip(reader, waterToLitInts * sizeof(int)); // water/caustics..customPass
         int rawLitShaderMode = reader.ReadInt32();
         bool hasLitShaderMode = rawLitShaderMode is >= 0 and <= 2;
+        if (!hasLitShaderMode)
+            throw new InvalidDataException("Invalid HDRP supportedLitShaderMode.");
         SkipScalableSetting(reader); // planarReflectionResolution
         SkipScalableSetting(reader); // cubeReflectionResolution
         bool decals = ReadFlag(reader);
         if (reader.Position >= reader.byteStart + reader.byteSize)
             return new(layers, decals, 0, HdrpGeneration: generation,
-                SupportedLitShaderMode: hasLitShaderMode ? rawLitShaderMode : 2,
-                Provenance: hasLitShaderMode ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
+                SupportedLitShaderMode: rawLitShaderMode,
+                Provenance: SettingProvenance.SerializedProven);
         bool rawDecalLayers = ReadFlag(reader);
         bool rawGradient = ReadFlag(reader);
         bool rawHighPrecision = ReadFlag(reader);
@@ -656,11 +781,16 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         var dirRes = ReadScalableIntSetting(reader);
         var punctualRes = ReadScalableIntSetting(reader);
         SkipScalableSetting(reader); // area resolution
-        Skip(reader, 6 * sizeof(int)); // shadow limits
+        Skip(reader, shadowLimitInts * sizeof(int)); // shadow limits (+ supportContactShadows on 6000.5+)
         Require(reader, 3 * sizeof(int));
         int rawDrawDistance = reader.ReadInt32();
+        if (rawDrawDistance < 0)
+            throw new InvalidDataException("Invalid HDRP decal draw distance.");
         float decalDrawDistance = rawDrawDistance > 0 ? rawDrawDistance : 1000f;
-        Skip(reader, 2 * sizeof(int)); // decalSettings.atlasWidth, atlasHeight
+        int atlasWidth = reader.ReadInt32();
+        int atlasHeight = reader.ReadInt32();
+        if (atlasWidth <= 0 || atlasHeight <= 0)
+            throw new InvalidDataException("Invalid HDRP decal atlas dimensions.");
         SkipScalableSetting(reader); // decalSettings.transparentTextureResolution
         bool perChannelMask = ReadFlag(reader);
         bool gradient = decals && rawGradient;
@@ -677,8 +807,8 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
             punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
             generation,
-            SupportedLitShaderMode: hasLitShaderMode ? rawLitShaderMode : 2,
-            Provenance: hasLitShaderMode ? SettingProvenance.SerializedProven : SettingProvenance.Inferred);
+            SupportedLitShaderMode: rawLitShaderMode,
+            Provenance: SettingProvenance.SerializedProven);
     }
 
     private static void SkipStringList(ObjectReader reader)

@@ -24,6 +24,7 @@ internal static class PlayerRenderPipelineSettings
     internal const string Urp14CameraDataTypeHashB = "7A0BDE3AC6D739F92105CFE5613DF2E0";
     internal const string UniversalCameraDataScriptHash = "7F127FED55657DC181275154E610AC08";
     internal const string LwrpPipelineAssetTypeHash = "1B78A74E82D9BB702AAF61FEDD85544E";
+    internal const string Lwrp4PipelineAssetTypeHash = "3E345838D555E3F0F0A651F8C577CD84";
     internal const string LwrpCameraDataTypeHash = "0D094F570B6FE056A725FFFE926BDD3C";
     internal const string Hdrp8PipelineHash = "151730E5936BA73E158096308F47B232";
     internal const string Hdrp10PipelineHash = "1EA064293DB102474898D653FB8A2933";
@@ -34,11 +35,14 @@ internal static class PlayerRenderPipelineSettings
     internal const string Hdrp17Point3PipelineHash = "382FA3B7EA833DC0D91DA310E16AB7D5";
     internal const string Hdrp17Point5PipelineHash = "7609AB7EA20BD1779ED3683351E665A2";
 
+    private const string Quality5_3Hash = "4D47EB52C44B5042B1D33F9885218658";
+    private const string Quality5_6To2018_1Hash = "581BD504AF272E053722C99937B4C64C";
     private const string Quality2018_2Hash = "8AC989E507458DE47A751D7E49CF8288";
     private const string Quality2018_4Hash = "D8933C976EEF2701287D157AD04D9AB3";
     private const string Quality2019_2Hash = "E8E1B87CFB3896BFD1E98217A084508C";
     private const string Quality2020Hash = "6AF9DB8F2E101CAC5AD39A8981D8FBC6";
     private const string Quality2021Hash = "8241E914E4354F2B3A08F23C4E6B7C9B";
+    private const string Quality2021_3VariantHash = "3F158A18F013BCD75BA629372B699B8C";
     private const string Quality2022Hash = "278DC3B90DDE2A3E54E7477B461107AA";
     private const string QualityAdaptiveVsyncHash = "5C2453EA881B32C0AE30DD8331C1009E";
     private const string QualityMeshLodThresholdHash = "0EC23EFA0E85E55443F83D05D29D5788";
@@ -50,11 +54,29 @@ internal static class PlayerRenderPipelineSettings
     private const string Graphics2020Hash = "C6012F70E1F99F05270B166223CC9230";
     private const string Graphics2020_3Hash = "F50A5068BE8DCA4282DC2A76F248E869";
     private const string Graphics2021Hash = "9B60E765E21D199E3EAEF5540018E8DA";
+    private const string Graphics2021_3VariantHash = "715868BC25806AFAA9E39FE60AF715EA";
     private const string Graphics2022_1Hash = "05CF5BC9B953BFF55F4DC77A2E600449";
-    private const string Graphics2022AltHash = "53B5F22312B4845018C5A7FA4251DE6B";
+    // Unity 6000.1-6000.3+ GraphicsSettings hash using m_CurrentRenderPipelineGlobalSettings (no m_SRPDefaultSettings map).
+    private const string Graphics6000_1Hash = "53B5F22312B4845018C5A7FA4251DE6B";
     private const string Graphics2022Hash = "3B625F7E2F02835439539045922904A4";
+    private const string Graphics2023_2Hash = "F94D64A4792ECB191EDE920388A143D8";
     private const string Graphics6000Hash = "B256A381CA4E71209D4957BC77A56694";
     private const string Graphics6000_5Hash = "5758447F0F469274D6F866AAF461133A";
+
+    private enum StrippedQualityLayout
+    {
+        Unsupported,
+        Legacy5_0To5_5,
+        Legacy5_6To2018_1,
+        Unity2018_2,
+        Unity2018_3To2019_2,
+        Unity2019_3To2022_1,
+        Unity2021_2To2021_3,
+        Unity2021_3Variant,
+        Unity2022_2To2023_1,
+        Unity2023_2To6000_2,
+        Unity6000_3Plus
+    }
 
     internal readonly record struct StrippedUniversalRendererDetails(
         int RenderingMode,
@@ -252,39 +274,55 @@ internal static class PlayerRenderPipelineSettings
         if (preferLegacyUrp7To9 && TryReadStrippedUrp7To9PipelineBody(reader, file, bodyStart, end, out data))
             return true;
 
-        // URP 10-17 common prefix:
-        // +0: k_AssetVersion (4), +4: k_AssetPreviousVersion (4), +8: m_RendererType (4),
-        // +12: obsolete m_RendererData PPtr (12), +24: m_RendererDataList count (4) + 12B * count,
+        // URP 10-17.7+ common prefix:
+        // +0: k_AssetVersion (4), +4: k_AssetPreviousVersion (4), [optional URP 17.7+ m_ShadowSettingsMigrationPending (4B bool)],
+        // m_RendererType (4), obsolete m_RendererData PPtr (12), m_RendererDataList count (4) + 12B * count,
         // followed by m_DefaultRendererIndex (4), m_RequireDepthTexture (4), m_RequireOpaqueTexture (4),
         // m_OpaqueDownsampling (4), m_SupportsTerrainHoles (4), m_SupportsHDR (4), ...
-        reader.Position = bodyStart;
-        const int headerBeforeRendererList = 3 * sizeof(int) + 12;
         const int urp14PostListFixedBytes = 284;
         const int urp14ColorGradingModeOffset = 212;
-        if (end - reader.Position >= headerBeforeRendererList + sizeof(int))
+        bool[] migrationFlagCandidates = matchedByUrp14Hash && !matchedByScript ? [false] : [false, true];
+        bool sawInvalidUrp14Layout = false;
+        bool sawInvalidDefaultIndex = false;
+
+        foreach (bool hasShadowMigrationPending in migrationFlagCandidates)
         {
+            reader.Position = bodyStart;
+            int headerBeforeRendererList = 3 * sizeof(int) + 12 + (hasShadowMigrationPending ? sizeof(int) : 0);
+            if (end - reader.Position < headerBeforeRendererList + sizeof(int))
+            {
+                if (matchedByUrp14Hash && !hasShadowMigrationPending)
+                    sawInvalidUrp14Layout = true;
+                continue;
+            }
+
             int assetVersion = reader.ReadInt32();
-            reader.Position += 2 * sizeof(int) + 12; // k_AssetPreviousVersion, m_RendererType, obsolete m_RendererData
+            reader.Position += sizeof(int); // k_AssetPreviousVersion
+            if (hasShadowMigrationPending)
+            {
+                if (assetVersion < 12 || !TryReadAlignedBool(reader, end, out _))
+                    continue;
+            }
+            reader.Position += sizeof(int) + 12; // m_RendererType, obsolete m_RendererData
             int rendererCount = reader.ReadInt32();
             long remainingAfterCount = end - reader.Position;
             bool validUrp10Count = rendererCount >= 0 && (long)rendererCount * 12 <= remainingAfterCount;
             if (!validUrp10Count)
             {
-                if (matchedByUrp14Hash)
-                    throw new InvalidDataException($"Invalid UniversalRenderPipelineAsset layout in '{file.fileName}'.");
-                if (!preferLegacyUrp7To9 && TryReadStrippedUrp7To9PipelineBody(reader, file, bodyStart, end, out data))
-                    return true;
-                return false;
+                if (matchedByUrp14Hash && !hasShadowMigrationPending)
+                    sawInvalidUrp14Layout = true;
+                continue;
             }
 
             long postListBytes = remainingAfterCount - (long)rendererCount * 12;
-            if (matchedByUrp14Hash && !matchedByScript && postListBytes != urp14PostListFixedBytes)
-                throw new InvalidDataException($"Invalid UniversalRenderPipelineAsset layout in '{file.fileName}'.");
+            if (matchedByUrp14Hash && !matchedByScript && postListBytes < urp14PostListFixedBytes)
+            {
+                sawInvalidUrp14Layout = true;
+                continue;
+            }
             if (postListBytes < 24)
             {
-                if (!preferLegacyUrp7To9 && TryReadStrippedUrp7To9PipelineBody(reader, file, bodyStart, end, out data))
-                    return true;
-                return false;
+                continue;
             }
 
             var renderers = new PPtr<MonoBehaviour>[rendererCount];
@@ -300,15 +338,21 @@ internal static class PlayerRenderPipelineSettings
             int defaultIndex = reader.ReadInt32();
             if (!allFileIdsValid || (uint)defaultIndex >= (uint)rendererCount)
             {
-                if (!matchedByUrp14Hash && !preferLegacyUrp7To9 && TryReadStrippedUrp7To9PipelineBody(reader, file, bodyStart, end, out data))
-                    return true;
-                throw new InvalidDataException($"Invalid renderer list or default renderer index on '{asset.m_Name}'.");
+                if (matchedByUrp14Hash && !hasShadowMigrationPending)
+                    sawInvalidDefaultIndex = true;
+                continue;
             }
 
-            bool requireDepthTexture = ReadAlignedBool(reader, end, "UniversalRenderPipelineAsset");
-            bool requireOpaqueTexture = ReadAlignedBool(reader, end, "UniversalRenderPipelineAsset");
+            if (!TryReadAlignedBool(reader, end, out bool requireDepthTexture)
+                || !TryReadAlignedBool(reader, end, out bool requireOpaqueTexture))
+            {
+                continue;
+            }
             reader.Position += 2 * sizeof(int); // m_OpaqueDownsampling, m_SupportsTerrainHoles
-            bool supportsHdr = ReadAlignedBool(reader, end, "UniversalRenderPipelineAsset");
+            if (!TryReadAlignedBool(reader, end, out bool supportsHdr))
+            {
+                continue;
+            }
 
             int colorGradingMode = 0;
             if (postListBytes == urp14PostListFixedBytes)
@@ -316,7 +360,11 @@ internal static class PlayerRenderPipelineSettings
                 reader.Position = postListStart + urp14ColorGradingModeOffset;
                 colorGradingMode = reader.ReadInt32();
                 if (colorGradingMode is not (0 or 1))
-                    throw new InvalidDataException($"Invalid m_ColorGradingMode on '{asset.m_Name}'.");
+                {
+                    if (matchedByUrp14Hash && !hasShadowMigrationPending)
+                        throw new InvalidDataException($"Invalid m_ColorGradingMode on '{asset.m_Name}'.");
+                    continue;
+                }
             }
             else if (TryScanColorGradingMode(reader, postListStart, end, out int scannedMode))
             {
@@ -353,9 +401,13 @@ internal static class PlayerRenderPipelineSettings
             return true;
         }
 
-        if (matchedByUrp14Hash)
+        if (sawInvalidDefaultIndex)
+            throw new InvalidDataException($"Invalid renderer list or default renderer index on '{asset.m_Name}'.");
+        if (sawInvalidUrp14Layout && !matchedByScript)
             throw new InvalidDataException($"Invalid UniversalRenderPipelineAsset layout in '{file.fileName}'.");
-        return !preferLegacyUrp7To9 && TryReadStrippedUrp7To9PipelineBody(reader, file, bodyStart, end, out data);
+        if (!preferLegacyUrp7To9 && TryReadStrippedUrp7To9PipelineBody(reader, file, bodyStart, end, out data))
+            return true;
+        return false;
     }
 
     private static bool TryReadStrippedUrp7To9PipelineBody(
@@ -430,7 +482,7 @@ internal static class PlayerRenderPipelineSettings
                     }
                 }
 
-                // 2. URP 7.0-7.1 (single m_RendererData PPtr, NO m_RendererDataList):
+                // URP 7.0-7.1 (single m_RendererData PPtr, NO m_RendererDataList):
                 // +20: m_RequireDepthTexture(4), +24: m_RequireOpaqueTexture(4), +28: m_OpaqueDownsampling(4),
                 // +32: m_SupportsTerrainHoles(4) or m_SupportsHDR(4), followed by m_MSAA (1/2/4/8) & m_RenderScale.
                 reader.Position = afterSingle;
@@ -502,7 +554,7 @@ internal static class PlayerRenderPipelineSettings
         var serializedType = asset.serializedType;
         string oldHash = Convert.ToHexString(serializedType?.m_OldTypeHash ?? []);
         bool matchedByScript = script is { m_ClassName: "LightweightRenderPipelineAsset" } && IsLwrpNamespace(script.m_Namespace);
-        bool matchedByHash = oldHash == LwrpPipelineAssetTypeHash;
+        bool matchedByHash = oldHash is LwrpPipelineAssetTypeHash or Lwrp4PipelineAssetTypeHash;
         if (!matchedByScript && !matchedByHash)
             return false;
 
@@ -527,12 +579,12 @@ internal static class PlayerRenderPipelineSettings
             return false;
 
         int assetVersion = reader.ReadInt32();
-        if (assetVersion is < 1 or > 8)
+        if (assetVersion < 1)
             return false;
 
-        // Layout A: LWRP 4.x/5.x (2018.4-2019.1, incl. hash 1B78A74E82D9BB702AAF61FEDD85544E):
+        // Layout A: LWRP 4.x/5.x (2018.4-2019.1, incl. hashes 1B78A74E... and 3E345838...):
         // +0: k_AssetVersion, +4: m_RequireDepthTexture, +8: m_RequireOpaqueTexture, +12: m_OpaqueDownsampling,
-        // +16: [optional m_SupportsTerrainHoles], m_SupportsHDR, m_RenderScale, m_MSAA (or m_MSAA, m_RenderScale).
+        // +16: [optional m_SupportsTerrainHoles], m_SupportsHDR, m_MSAA / m_RenderScale.
         reader.Position = bodyStart + 4;
         if (end - reader.Position >= 28)
         {
@@ -543,9 +595,9 @@ internal static class PlayerRenderPipelineSettings
             int w4 = reader.ReadInt32();
             int w5 = reader.ReadInt32();
             int w6 = reader.ReadInt32();
-            if ((reqDepth is 0 or 1) && (reqOpaque is 0 or 1) && (downsampling is >= 0 and <= 3))
+            if ((reqDepth is 0 or 1) && (reqOpaque is 0 or 1) && (downsampling is >= 0 and <= 4))
             {
-                // Variant A1 (with padding/terrainHoles at +16, HDR at +20, RenderScale at +24, MSAA at +28): matches 1B78A74E82D9BB702AAF61FEDD85544E.
+                // Variant A1 (with padding/terrainHoles at +16, HDR at +20, RenderScale at +24, MSAA at +28).
                 float rs5 = BitConverter.Int32BitsToSingle(w5);
                 if ((w3 is 0 or 1) && (w4 is 0 or 1) && float.IsFinite(rs5) && rs5 is >= 0.05f and <= 4f && (w6 is 1 or 2 or 4 or 8))
                 {
@@ -553,19 +605,19 @@ internal static class PlayerRenderPipelineSettings
                     data = new StrippedLightweightPipelineData([], 0, reqDepth != 0, reqOpaque != 0, w4 != 0, rs5, w6, assetVersion, addLightsMode);
                     return true;
                 }
-                // Variant A2 (HDR at +16, RenderScale at +20, MSAA at +24):
+                // Variant A2 (real LWRP 4.x / hash 3E345838...: HDR at +16, MSAA at +20, RenderScale at +24).
+                if ((w3 is 0 or 1) && (w4 is 1 or 2 or 4 or 8) && float.IsFinite(rs5) && rs5 is >= 0.05f and <= 4f)
+                {
+                    int addLightsMode = TryScanLegacyAdditionalLightsMode(reader, bodyStart + 28, end);
+                    data = new StrippedLightweightPipelineData([], 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs5, w4, assetVersion, addLightsMode);
+                    return true;
+                }
+                // Variant A3 (HDR at +16, RenderScale at +20, MSAA at +24).
                 float rs4 = BitConverter.Int32BitsToSingle(w4);
                 if ((w3 is 0 or 1) && float.IsFinite(rs4) && rs4 is >= 0.05f and <= 4f && (w5 is 1 or 2 or 4 or 8))
                 {
                     int addLightsMode = TryScanLegacyAdditionalLightsMode(reader, bodyStart + 28, end);
                     data = new StrippedLightweightPipelineData([], 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs4, w5, assetVersion, addLightsMode);
-                    return true;
-                }
-                // Variant A3 (HDR at +16, MSAA at +20, RenderScale at +24):
-                if ((w3 is 0 or 1) && (w4 is 1 or 2 or 4 or 8) && float.IsFinite(rs5) && rs5 is >= 0.05f and <= 4f)
-                {
-                    int addLightsMode = TryScanLegacyAdditionalLightsMode(reader, bodyStart + 28, end);
-                    data = new StrippedLightweightPipelineData([], 0, reqDepth != 0, reqOpaque != 0, w3 != 0, rs5, w4, assetVersion, addLightsMode);
                     return true;
                 }
             }
@@ -577,7 +629,7 @@ internal static class PlayerRenderPipelineSettings
         {
             int rendererType = reader.ReadInt32();
             var rendererPtr = new PPtr<MonoBehaviour>(reader);
-            if (rendererType is >= 0 and <= 2 && IsValidExternalFileId(file, rendererPtr.m_FileID))
+            if (rendererType is >= 0 and <= 4 && IsValidExternalFileId(file, rendererPtr.m_FileID))
             {
                 int reqDepth = reader.ReadInt32();
                 int reqOpaque = reader.ReadInt32();
@@ -585,7 +637,7 @@ internal static class PlayerRenderPipelineSettings
                 int w3 = reader.ReadInt32();
                 int w4 = reader.ReadInt32();
                 int w5 = reader.ReadInt32();
-                if ((reqDepth is 0 or 1) && (reqOpaque is 0 or 1) && (downsampling is >= 0 and <= 3))
+                if ((reqDepth is 0 or 1) && (reqOpaque is 0 or 1) && (downsampling is >= 0 and <= 4))
                 {
                     float rs4 = BitConverter.Int32BitsToSingle(w4);
                     float rs5 = BitConverter.Int32BitsToSingle(w5);
@@ -765,7 +817,7 @@ internal static class PlayerRenderPipelineSettings
         if (preferLegacyUrp7To9 && TryReadStrippedUrp7To9CameraDataBody(reader, file, bodyStart, end, out data))
             return true;
 
-        // URP 10-17 UniversalAdditionalCameraData layout:
+        // URP 10-17.7+ UniversalAdditionalCameraData layout:
         // +0: m_RenderShadows (4), +4: m_RequiresDepthTextureOption (4), +8: m_RequiresOpaqueTextureOption (4),
         // +12: m_CameraType (4), +16: m_Cameras count (4) + 12B * count,
         // immediately followed by:
@@ -773,11 +825,8 @@ internal static class PlayerRenderPipelineSettings
         // +20: m_VolumeFrameworkUpdateModeOption (4), +24: m_RenderPostProcessing (4B).
         reader.Position = bodyStart;
         const int minPostCamerasBytes = 28;
-        const int urp14PostCamerasBytes = 128;
         if (end - reader.Position < 5 * sizeof(int))
         {
-            if (matchedByLegacyHash)
-                throw new InvalidDataException($"Invalid UniversalAdditionalCameraData layout in '{file.fileName}' #{component.m_PathID}.");
             return !preferLegacyUrp7To9 && TryReadStrippedUrp7To9CameraDataBody(reader, file, bodyStart, end, out data);
         }
         int rawRenderShadows = reader.ReadInt32();
@@ -789,22 +838,14 @@ internal static class PlayerRenderPipelineSettings
         int cameraType = reader.ReadInt32();
         if (cameraType is not (0 or 1))
         {
-            if (matchedByLegacyHash)
-                throw new InvalidDataException($"Invalid m_CameraType in '{file.fileName}' #{component.m_PathID}.");
             return !preferLegacyUrp7To9 && TryReadStrippedUrp7To9CameraDataBody(reader, file, bodyStart, end, out data);
         }
         int cameraCount = reader.ReadInt32();
         long remaining = end - reader.Position;
         if (cameraCount < 0 || (long)cameraCount * 12 + minPostCamerasBytes > remaining)
         {
-            if (matchedByLegacyHash)
-                throw new InvalidDataException($"Invalid UniversalAdditionalCameraData layout in '{file.fileName}' #{component.m_PathID}.");
             return !preferLegacyUrp7To9 && TryReadStrippedUrp7To9CameraDataBody(reader, file, bodyStart, end, out data);
         }
-
-        long postCamerasBytes = remaining - (long)cameraCount * 12;
-        if (matchedByLegacyHash && !matchedByScript && postCamerasBytes != urp14PostCamerasBytes)
-            throw new InvalidDataException($"Invalid UniversalAdditionalCameraData layout in '{file.fileName}' #{component.m_PathID}.");
 
         PPtr<MonoBehaviour>[]? overlayCameras = null;
         if (cameraCount > 0)
@@ -813,15 +854,21 @@ internal static class PlayerRenderPipelineSettings
             for (int i = 0; i < cameraCount; i++)
             {
                 var camPtr = new PPtr<MonoBehaviour>(reader);
-                if (!camPtr.IsNull && IsValidExternalFileId(file, camPtr.m_FileID))
+                if (!IsValidExternalFileId(file, camPtr.m_FileID))
+                    return !preferLegacyUrp7To9 && TryReadStrippedUrp7To9CameraDataBody(reader, file, bodyStart, end, out data);
+                if (!camPtr.IsNull)
                     list.Add(camPtr);
             }
             if (list.Count > 0)
                 overlayCameras = list.ToArray();
         }
         int rendererIndex = reader.ReadInt32();
+        if (rendererIndex < -1)
+            return !preferLegacyUrp7To9 && TryReadStrippedUrp7To9CameraDataBody(reader, file, bodyStart, end, out data);
         uint volumeLayerMask = reader.ReadUInt32();
         var volumeTrigger = new PPtr<Transform>(reader);
+        if (!IsValidExternalFileId(file, volumeTrigger.m_FileID))
+            return !preferLegacyUrp7To9 && TryReadStrippedUrp7To9CameraDataBody(reader, file, bodyStart, end, out data);
         int volumeUpdateMode = reader.ReadInt32();
         if (volumeUpdateMode is < 0 or > 2)
             return !preferLegacyUrp7To9 && TryReadStrippedUrp7To9CameraDataBody(reader, file, bodyStart, end, out data);
@@ -1103,25 +1150,57 @@ internal static class PlayerRenderPipelineSettings
         int[] candidatePrefixes = isLwrpRenderer || is2D || script!.m_ClassName == "ForwardRendererData"
             ? [0, 12, 24]
             : majorVersion >= 6000
-                ? [24, 12, 0]
+                ? [108, 96, 120, 24, 12, 0]
                 : majorVersion >= 2022
-                    ? [12, 24, 0]
-                    : [0, 12, 24];
+                    ? [12, 24, 108, 96, 120, 0]
+                    : [0, 12, 24, 108, 96, 120];
 
         PPtr<MonoBehaviour>[]? features = null;
         long[]? featureMap = null;
         PPtr<MonoBehaviour>[]? emptyMappedFallback = null;
+        long[]? emptyMappedMap = null;
+        bool isUniversalRenderer = script!.m_ClassName == "UniversalRendererData";
+        int[] tailOffsets = majorVersion >= 6000 ? [28, 36, 20, 32, 24, 40] : [20, 28, 32, 36, 24, 40];
+        bool matchedTailForFeatures = false;
+        int renderingMode = 0;
+        bool accurateGbufferNormals = false;
+        bool intermediateTextureMode = false;
+
         foreach (int prefix in candidatePrefixes)
         {
             if (TryReadRendererFeaturesAt(reader, file, bodyStart + prefix, end, out var parsedFeatures, out var parsedMap))
             {
-                if (parsedFeatures.Length > 0)
+                int mode = 0;
+                bool agn = false;
+                bool itm = false;
+                bool tailOk = isUniversalRenderer && TryFindRenderingModeAtTail(reader, bodyStart, end, tailOffsets, majorVersion, out mode, out agn, out itm);
+                if (parsedFeatures.Length > 0 && (!isUniversalRenderer || tailOk || features == null))
                 {
                     features = parsedFeatures;
                     featureMap = parsedMap;
-                    break;
+                    if (tailOk)
+                    {
+                        renderingMode = mode;
+                        accurateGbufferNormals = agn;
+                        intermediateTextureMode = itm;
+                        matchedTailForFeatures = true;
+                        break;
+                    }
+                    if (!isUniversalRenderer)
+                        break;
                 }
-                emptyMappedFallback ??= parsedFeatures;
+                else if (emptyMappedFallback == null || (tailOk && !matchedTailForFeatures))
+                {
+                    emptyMappedFallback = parsedFeatures;
+                    emptyMappedMap = parsedMap;
+                    if (tailOk)
+                    {
+                        renderingMode = mode;
+                        accurateGbufferNormals = agn;
+                        intermediateTextureMode = itm;
+                        matchedTailForFeatures = true;
+                    }
+                }
             }
         }
         if (features == null && (isLwrpRenderer || is2D || script!.m_ClassName == "ForwardRendererData")
@@ -1130,24 +1209,15 @@ internal static class PlayerRenderPipelineSettings
         {
             features = unmappedFeatures;
         }
-        features ??= emptyMappedFallback ?? [];
-
-        int renderingMode = 0;
-        bool accurateGbufferNormals = false;
-        bool intermediateTextureMode = false;
-        if (script!.m_ClassName == "UniversalRendererData")
+        if (features == null)
         {
-            int[] tailOffsets = majorVersion >= 6000 ? [28, 32, 20] : [20, 28, 32];
-            foreach (int tailOffset in tailOffsets)
-            {
-                if (TryReadRenderingModeAtTail(reader, bodyStart, end, tailOffset, out int mode, out bool agn, out bool itm))
-                {
-                    renderingMode = mode;
-                    accurateGbufferNormals = agn;
-                    intermediateTextureMode = itm;
-                    break;
-                }
-            }
+            features = emptyMappedFallback ?? [];
+            featureMap = emptyMappedMap;
+        }
+
+        if (isUniversalRenderer && !matchedTailForFeatures)
+        {
+            TryFindRenderingModeAtTail(reader, bodyStart, end, tailOffsets, majorVersion, out renderingMode, out accurateGbufferNormals, out intermediateTextureMode);
         }
 
         data = new StrippedUniversalRendererDetails(renderingMode, features, accurateGbufferNormals, intermediateTextureMode, is2D, featureMap);
@@ -1211,25 +1281,52 @@ internal static class PlayerRenderPipelineSettings
         if (bodySize < 24)
             return false;
 
-        // First 24B are identical across URP 14 (48B) and URP 17 (24B):
-        // m_Active(4B), technique(4I), maxDrawDistance(4F), decalLayers(4B), dBuffer.surfaceData(4I), screenSpace.normalBlend(4I).
         byte activeByte = reader.ReadByte();
         if (activeByte > 1) return false;
         reader.AlignStream();
         int technique = reader.ReadInt32();
         float maxDrawDistance = reader.ReadSingle();
+        if (technique is < 0 or > 2 || !float.IsFinite(maxDrawDistance) || maxDrawDistance < 0f)
+            return false;
+
+        long afterDist = reader.Position;
+        // Real URP 12.x (48B): no decalLayers bool -> dBuffer.surfaceData(4), screenSpace.normalBlend(4), useGBuffer(4), m_CopyDepthPS(12), m_DBufferClear(12).
+        if (bodySize == 48)
+        {
+            int sd12 = reader.ReadInt32();
+            int nb12 = reader.ReadInt32();
+            byte useGBufferByte = reader.ReadByte();
+            reader.AlignStream();
+            var copyDepthPtr = new PPtr<MonoBehaviour>(reader);
+            var clearPtr = new PPtr<MonoBehaviour>(reader);
+            if (sd12 is >= 0 and <= 2
+                && nb12 is >= 0 and <= 2
+                && useGBufferByte <= 1
+                && (!copyDepthPtr.IsNull || !clearPtr.IsNull)
+                && IsValidExternalFileId(file, copyDepthPtr.m_FileID)
+                && IsValidExternalFileId(file, clearPtr.m_FileID)
+                && reader.Position == end)
+            {
+                data = new StrippedUrpDecalRendererFeatureData(
+                    activeByte != 0,
+                    technique,
+                    maxDrawDistance,
+                    DecalLayers: false,
+                    sd12,
+                    nb12);
+                return true;
+            }
+            reader.Position = afterDist;
+        }
+
+        // URP 14-17.x: decalLayers(4B aligned bool), dBuffer.surfaceData(4I), screenSpace.normalBlend(4I).
         byte decalLayersByte = reader.ReadByte();
         if (decalLayersByte > 1) return false;
         reader.AlignStream();
         int surfaceData = reader.ReadInt32();
         int normalBlend = reader.ReadInt32();
-        if (technique is < 0 or > 2
-            || !float.IsFinite(maxDrawDistance) || maxDrawDistance < 0f
-            || surfaceData is < 0 or > 2
-            || normalBlend is < 0 or > 2)
-        {
+        if (surfaceData is < 0 or > 2 || normalBlend is < 0 or > 2)
             return false;
-        }
 
         data = new StrippedUrpDecalRendererFeatureData(
             activeByte != 0,
@@ -1274,6 +1371,47 @@ internal static class PlayerRenderPipelineSettings
         if (activeByte > 1) return false;
         reader.AlignStream();
         bool active = activeByte != 0;
+
+        // Real URP 12.x (48B): m_Shader PPtr(12B) precedes m_Settings.
+        if (bodySize == 48)
+        {
+            reader.Position = bodyStart + 4;
+            var shaderPtr = new PPtr<MonoBehaviour>(reader);
+            if (IsValidExternalFileId(file, shaderPtr.m_FileID) && end - reader.Position >= 32)
+            {
+                int dsShader = reader.ReadInt32();
+                int aoShader = reader.ReadInt32();
+                int srcShader = reader.ReadInt32();
+                int nsShader = reader.ReadInt32();
+                float intShader = reader.ReadSingle();
+                float dirShader = reader.ReadSingle();
+                float radShader = reader.ReadSingle();
+                int scShader = reader.ReadInt32();
+                if ((dsShader is 0 or 1)
+                    && (aoShader is 0 or 1)
+                    && (srcShader is 0 or 1)
+                    && (nsShader is >= 0 and <= 2)
+                    && float.IsFinite(intShader) && intShader is >= 0f and <= 10f
+                    && float.IsFinite(dirShader) && dirShader is >= 0f and <= 1f
+                    && float.IsFinite(radShader) && radShader is >= 0f and <= 10f
+                    && scShader is >= 1 and <= 64
+                    && reader.Position == end)
+                {
+                    data = new StrippedUrpSsaoFeatureData(
+                        active,
+                        intShader,
+                        radShader,
+                        dirShader,
+                        dsShader != 0,
+                        aoShader != 0,
+                        srcShader,
+                        nsShader,
+                        scShader,
+                        AOMethod: 0);
+                    return true;
+                }
+            }
+        }
 
         // URP 14-17 layout (48B URP 17 / 60B URP 14):
         // +4: AOMethod(0..1), +8: Downsample(0..1), +12: AfterOpaque(0..1), +16: Source(0..1),
@@ -1683,11 +1821,39 @@ internal static class PlayerRenderPipelineSettings
         return true;
     }
 
+    private static bool TryFindRenderingModeAtTail(
+        ObjectReader reader,
+        long bodyStart,
+        long end,
+        int[] tailOffsets,
+        int majorVersion,
+        out int renderingMode,
+        out bool accurateGbufferNormals,
+        out bool intermediateTextureMode)
+    {
+        renderingMode = 0;
+        accurateGbufferNormals = false;
+        intermediateTextureMode = false;
+        ReadOnlySpan<int> prepassCandidates = majorVersion >= 6000 ? [4, 0] : [0];
+        foreach (int prepassExtra in prepassCandidates)
+        {
+            foreach (int tailOffset in tailOffsets)
+            {
+                if (TryReadRenderingModeAtTail(reader, bodyStart, end, tailOffset, prepassExtra, out renderingMode, out accurateGbufferNormals, out intermediateTextureMode))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static bool TryReadRenderingModeAtTail(
         ObjectReader reader,
         long bodyStart,
         long end,
         int bytesFromEnd,
+        int prepassExtra,
         out int renderingMode,
         out bool accurateGbufferNormals,
         out bool intermediateTextureMode)
@@ -1696,12 +1862,22 @@ internal static class PlayerRenderPipelineSettings
         accurateGbufferNormals = false;
         intermediateTextureMode = false;
         long modePos = end - bytesFromEnd;
-        // Require m_DefaultStencilState (24B) + m_ShadowTransparentReceive (4B) before m_RenderingMode,
-        // and m_RenderingMode + m_DepthPrimingMode + m_CopyDepthMode + m_AccurateGbufferNormals + m_IntermediateTextureMode (20B).
-        if (modePos < bodyStart + 28 || modePos + 20 > end)
+        // Require m_DefaultStencilState (24B) + m_ShadowTransparentReceive (4B), and for URP 17.7 (prepassExtra == 4)
+        // also validate m_AssetVersion + m_PrepassLayerMask + m_OpaqueLayerMask + m_TransparentLayerMask preceding stencil state.
+        long headerBytes = prepassExtra == 4 ? 44 : 28;
+        if (modePos < bodyStart + headerBytes || modePos + 16 > end)
             return false;
 
-        reader.Position = modePos - 28;
+        reader.Position = modePos - headerBytes;
+        if (prepassExtra == 4)
+        {
+            int assetVersion = reader.ReadInt32();
+            _ = reader.ReadUInt32(); // m_PrepassLayerMask
+            _ = reader.ReadUInt32(); // m_OpaqueLayerMask
+            _ = reader.ReadUInt32(); // m_TransparentLayerMask
+            if (assetVersion is < 1 or > 16)
+                return false;
+        }
         int overrideStencil = reader.ReadInt32();
         int stencilRef = reader.ReadInt32();
         int stencilComp = reader.ReadInt32();
@@ -1713,8 +1889,6 @@ internal static class PlayerRenderPipelineSettings
         int mode = reader.ReadInt32();
         int depthPriming = reader.ReadInt32();
         int copyDepth = reader.ReadInt32();
-        int accurateNormals = reader.ReadInt32();
-        int intermediateTexMode = reader.ReadInt32();
 
         if ((overrideStencil is not (0 or 1))
             || (stencilRef is < 0 or > 255)
@@ -1725,9 +1899,94 @@ internal static class PlayerRenderPipelineSettings
             || (shadowTransparentReceive is not (0 or 1))
             || (mode is < 0 or > 3)
             || (depthPriming is < 0 or > 2)
-            || (copyDepth is < 0 or > 2)
-            || (accurateNormals is not (0 or 1))
-            || (intermediateTexMode is not (0 or 1)))
+            || (copyDepth is < 0 or > 2))
+        {
+            return false;
+        }
+
+        // Validate explicit tail variants against exact remaining byte count so URP 17 depth format words are never misread as booleans.
+        long tailRemaining = end - reader.Position;
+        int accurateNormals = -1;
+        int intermediateTexMode = 0;
+
+        if (tailRemaining == 4 && prepassExtra == 0)
+        {
+            int accurate = reader.ReadInt32();
+            if (accurate is not (0 or 1)) return false;
+            accurateNormals = accurate;
+        }
+        else if (tailRemaining == 8 && prepassExtra == 0)
+        {
+            int accurate = reader.ReadInt32();
+            int intermediate = reader.ReadInt32();
+            if (accurate is not (0 or 1) || intermediate is not (0 or 1)) return false;
+            accurateNormals = accurate;
+            intermediateTexMode = intermediate;
+        }
+        else if (tailRemaining == 12 && prepassExtra == 0)
+        {
+            _ = reader.ReadInt32(); // m_DepthAttachmentFormat
+            _ = reader.ReadInt32(); // m_DepthTextureFormat
+            int accurate = reader.ReadInt32();
+            if (accurate is not (0 or 1)) return false;
+            accurateNormals = accurate;
+        }
+        else if (tailRemaining == 16)
+        {
+            int w0 = reader.ReadInt32();
+            int w1 = reader.ReadInt32();
+            int w2 = reader.ReadInt32();
+            int w3 = reader.ReadInt32();
+            if (prepassExtra == 4)
+            {
+                if (w2 is not (0 or 1) || w3 is not (0 or 1)) return false;
+                accurateNormals = w2;
+                intermediateTexMode = w3;
+            }
+            else if (w0 is 0 or 1 && w1 is 0 or 1 && w2 is 8 or 16 or 32 or 64 && w3 is 0 or 1)
+            {
+                accurateNormals = w0;
+                intermediateTexMode = w3;
+            }
+            else if (w2 is 0 or 1 && w3 is 0 or 1)
+            {
+                accurateNormals = w2;
+                intermediateTexMode = w3;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        else if (tailRemaining == 20 && prepassExtra == 4)
+        {
+            _ = reader.ReadInt32(); // m_DepthAttachmentFormat
+            _ = reader.ReadInt32(); // m_DepthTextureFormat
+            int shadowmapStencil = reader.ReadInt32();
+            int accurate = reader.ReadInt32();
+            int intermediate = reader.ReadInt32();
+            if (shadowmapStencil is not (0 or 1) || accurate is not (0 or 1) || intermediate is not (0 or 1))
+                return false;
+            accurateNormals = accurate;
+            intermediateTexMode = intermediate;
+        }
+        else if (tailRemaining == 24 && prepassExtra == 4)
+        {
+            _ = reader.ReadInt32(); // m_DepthAttachmentFormat
+            _ = reader.ReadInt32(); // m_DepthTextureFormat
+            int shadowmapStencil = reader.ReadInt32();
+            int accurate = reader.ReadInt32();
+            int intermediate = reader.ReadInt32();
+            int tileOnlyMode = reader.ReadInt32();
+            if (shadowmapStencil is not (0 or 1) || accurate is not (0 or 1)
+                || intermediate is not (0 or 1) || tileOnlyMode is not (0 or 1))
+            {
+                return false;
+            }
+            accurateNormals = accurate;
+            intermediateTexMode = intermediate;
+        }
+        else
         {
             return false;
         }
@@ -1788,16 +2047,19 @@ internal static class PlayerRenderPipelineSettings
             throw new InvalidDataException($"Invalid {typeName} layout in '{reader.assetsFile.fileName}'.");
     }
 
-    private static bool ReadAlignedBool(ObjectReader reader, long end, string typeName)
+    private static bool TryReadAlignedBool(ObjectReader reader, long end, out bool value)
     {
-        RequireBytes(reader, end, 1, typeName);
-        byte value = reader.ReadByte();
-        if (value > 1)
-            throw new InvalidDataException($"Invalid boolean value in {typeName} in '{reader.assetsFile.fileName}'.");
+        value = false;
+        if (end - reader.Position < 1)
+            return false;
+        byte raw = reader.ReadByte();
+        if (raw > 1)
+            return false;
         reader.AlignStream();
         if (reader.Position > end)
-            throw new InvalidDataException($"Invalid {typeName} layout in '{reader.assetsFile.fileName}'.");
-        return value != 0;
+            return false;
+        value = raw != 0;
+        return true;
     }
 
     private static void RequireBytes(ObjectReader reader, long end, long bytes, string typeName)
@@ -1824,18 +2086,12 @@ internal static class PlayerRenderPipelineSettings
             return ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees);
 
         var qualitySnapshot = ReadQualitySettingsSnapshot(file, typeTrees, targetOverride, qualityLevelOverride);
-        if (!qualitySnapshot.HasSerializedObject)
+        if (!qualitySnapshot.HasSerializedObject || qualitySnapshot.Provenance == SettingProvenance.Default)
             return ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees);
-        if (qualitySnapshot.Provenance == SettingProvenance.Default)
-            return null;
 
         if (qualitySnapshot.LevelPipelinePointers.Count == 0)
         {
-            var qInfo = file.m_Objects.SingleOrDefault(static i => i.classID == (int)ClassIDType.QualitySettings);
-            string qHash = Convert.ToHexString(qInfo?.serializedType?.m_OldTypeHash ?? []);
-            if (qHash is Quality2018_2Hash or Quality2018_4Hash or Quality2019_2Hash)
-                return ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees);
-            throw new InvalidDataException("Invalid current quality level in the player settings.");
+            return ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees);
         }
 
         BuildTarget effectiveTarget = targetOverride ?? file.m_TargetPlatform;
@@ -1895,87 +2151,120 @@ internal static class PlayerRenderPipelineSettings
         }
 
         // Release type hashes identify these stripped native layouts, including alignment.
-        // Reject other layouts before seeking to any field.
         string hash = Convert.ToHexString(info.serializedType?.m_OldTypeHash ?? []);
-        const string quality2018_2 = "8AC989E507458DE47A751D7E49CF8288";
-        const string quality2018_4 = "D8933C976EEF2701287D157AD04D9AB3";
-        const string quality2019_2 = "E8E1B87CFB3896BFD1E98217A084508C";
-        const string quality2020 = "6AF9DB8F2E101CAC5AD39A8981D8FBC6";
-        const string graphics2018 = "9CA22190B973098AAB17573E0886F7BE";
-        const string graphics2019_2 = "44A256B912203A46FAD0C8BCBC94F868";
-        const string graphics2019_3 = "2753497A53792ED77A7DE83342D4CF97";
-        const string graphics2020_1 = "FF5CB04E346B563985D70F7745301B2D";
-        const string graphics2020 = "C6012F70E1F99F05270B166223CC9230";
-        const string graphics2020_3 = "F50A5068BE8DCA4282DC2A76F248E869";
-        const string quality2021 = "8241E914E4354F2B3A08F23C4E6B7C9B";
-        const string graphics2021 = "9B60E765E21D199E3EAEF5540018E8DA";
-        // Unity 2018.2-2019.2 QualitySettings do not have per-quality customRenderPipeline (added in 2019.3).
-        if (kind == ClassIDType.QualitySettings && hash is quality2018_2 or quality2018_4 or quality2019_2)
-            return new PPtr<MonoBehaviour>(0, 0, file);
-        bool hasMeshLodThreshold = hash == "0EC23EFA0E85E55443F83D05D29D5788";
-        bool hasAdaptiveVsync = hasMeshLodThreshold || hash == "5C2453EA881B32C0AE30DD8331C1009E";
-        if (kind == ClassIDType.QualitySettings && (hasAdaptiveVsync || hash is quality2020 or quality2021 or "278DC3B90DDE2A3E54E7477B461107AA"))
+        if (kind == ClassIDType.QualitySettings)
         {
-            Require(2 * sizeof(int));
-            int selected = reader.ReadInt32();
-            int count = reader.ReadInt32();
-            if ((uint)selected >= (uint)count || count < 0)
-                throw new InvalidDataException("Invalid current quality level in the player settings.");
-            for (int i = 0; i <= selected; i++)
+            var qLayout = ResolveStrippedQualityLayout(hash, file.version);
+            if (qLayout is StrippedQualityLayout.Legacy5_0To5_5
+                or StrippedQualityLayout.Legacy5_6To2018_1
+                or StrippedQualityLayout.Unity2018_2
+                or StrippedQualityLayout.Unity2018_3To2019_2)
             {
-                SkipArray(1); // name
-                reader.AlignStream();
-                if (hash is quality2020 or quality2021)
+                return new PPtr<MonoBehaviour>(0, 0, file);
+            }
+            if (qLayout != StrippedQualityLayout.Unsupported)
+            {
+                bool hasMeshLodThreshold = qLayout == StrippedQualityLayout.Unity6000_3Plus;
+                bool hasAdaptiveVsync = qLayout is StrippedQualityLayout.Unity2023_2To6000_2 or StrippedQualityLayout.Unity6000_3Plus;
+                Require(2 * sizeof(int));
+                int selected = reader.ReadInt32();
+                int count = reader.ReadInt32();
+                if ((uint)selected >= (uint)count || count < 0)
+                    throw new InvalidDataException("Invalid current quality level in the player settings.");
+                for (int i = 0; i <= selected; i++)
                 {
-                    Skip(16 * sizeof(int) + 4); // pixelLightCount through billboardsFaceCameraPosition
-                    if (hash == quality2021) Skip(sizeof(int)); // realtimeGICPUUsage
-                    Skip(3 * sizeof(int) + 2); // vSyncCount through streamingMipmapsAddAllCameras
+                    SkipArray(1); // name
+                    reader.AlignStream();
+                    if (qLayout is StrippedQualityLayout.Unity2019_3To2022_1 or StrippedQualityLayout.Unity2021_2To2021_3)
+                    {
+                        Skip(16 * sizeof(int) + 4); // pixelLightCount through billboardsFaceCameraPosition
+                        if (qLayout == StrippedQualityLayout.Unity2021_2To2021_3) Skip(2 * sizeof(int)); // vSyncCount, realtimeGICPUUsage
+                        else Skip(sizeof(int)); // vSyncCount
+                        Skip(2 * sizeof(int) + 2); // lodBias, maximumLODLevel, streamingMipmapsActive, streamingMipmapsAddAllCameras
+                        reader.AlignStream();
+                        Skip(7 * sizeof(int) + 1); // streamingMipmapsMemoryBudget through asyncUploadPersistentBuffer
+                        reader.AlignStream();
+                        Skip(sizeof(float)); // resolutionScalingFixedDPIFactor
+                        var pointer = ReadPointer(); // last field of each quality level
+                        if (i == selected) return pointer;
+                        continue;
+                    }
+                    if (qLayout == StrippedQualityLayout.Unity2021_3Variant)
+                    {
+                        Skip(11 * sizeof(int)); // pixelLightCount through shadowCascade4Split
+                        Skip(sizeof(int) + 12 + sizeof(int)); // shadowmaskMode, skinWeights..anisotropicTextures, antiAliasing
+                        Skip(16); // flags, extra, vSyncCount, realtimeGICPUUsage
+                        Skip(2 * sizeof(int)); // lodBias, maximumLODLevel
+                        Skip(52); // extra, streamingMipmaps*, particleRaycastBudget, asyncUpload*, resolutionScalingFixedDPIFactor
+                        var pointer = ReadPointer();
+                        if (i == selected) return pointer;
+                        Skip(8);
+                        continue;
+                    }
+                    Skip(14 * sizeof(int)); // pixelLightCount through globalTextureMipmapLimit
+                    SkipArray(2 * sizeof(int)); // textureMipmapLimitSettings
+                    Skip(2 * sizeof(int) + 5); // anisotropicTextures through useLegacyDetailDistribution
+                    if (hasAdaptiveVsync)
+                        Skip(1); // adaptiveVsync
+                    reader.AlignStream();
+                    Skip(2 * sizeof(int)); // vSyncCount and realtimeGICPUUsage
+                    if (hasAdaptiveVsync)
+                        Skip(2 * sizeof(int)); // adaptiveVsyncExtraA and adaptiveVsyncExtraB
+                    Skip(sizeof(float)); // lodBias
+                    if (hasMeshLodThreshold)
+                        Skip(sizeof(float)); // meshLodThreshold
+                    Skip(sizeof(int) + 3); // maximumLODLevel through streamingMipmapsAddAllCameras
                     reader.AlignStream();
                     Skip(7 * sizeof(int) + 1); // streamingMipmapsMemoryBudget through asyncUploadPersistentBuffer
                     reader.AlignStream();
                     Skip(sizeof(float)); // resolutionScalingFixedDPIFactor
-                    var pointer = ReadPointer(); // last field of each quality level
-                    if (i == selected) return pointer;
-                    continue;
+                    if (i == selected)
+                        return ReadPointer();
+                    Skip(12 + 9 * sizeof(int)); // customRenderPipeline and terrain fields
                 }
-                Skip(14 * sizeof(int)); // pixelLightCount through globalTextureMipmapLimit
-                SkipArray(2 * sizeof(int)); // textureMipmapLimitSettings
-                Skip(2 * sizeof(int) + 5); // anisotropicTextures through useLegacyDetailDistribution
-                if (hasAdaptiveVsync)
-                    Skip(1); // adaptiveVsync
-                reader.AlignStream();
-                Skip(2 * sizeof(int)); // vSyncCount and realtimeGICPUUsage
-                if (hasAdaptiveVsync)
-                    Skip(2 * sizeof(int)); // adaptiveVsyncExtraA and adaptiveVsyncExtraB
-                Skip(sizeof(float)); // lodBias
-                if (hasMeshLodThreshold)
-                    Skip(sizeof(float)); // meshLodThreshold
-                Skip(sizeof(int) + 3); // maximumLODLevel through streamingMipmapsAddAllCameras
-                reader.AlignStream();
-                Skip(7 * sizeof(int) + 1); // streamingMipmapsMemoryBudget through asyncUploadPersistentBuffer
-                reader.AlignStream();
-                Skip(sizeof(float)); // resolutionScalingFixedDPIFactor
-                if (i == selected)
-                    return ReadPointer();
-                Skip(12 + 9 * sizeof(int)); // customRenderPipeline and terrain fields
             }
+            return null;
         }
-        const string graphics2022_1 = "05CF5BC9B953BFF55F4DC77A2E600449";
-        const string graphics2022 = "3B625F7E2F02835439539045922904A4";
-        const string graphics6000 = "B256A381CA4E71209D4957BC77A56694";
-        const string graphics6000_5 = "5758447F0F469274D6F866AAF461133A";
-        if (kind == ClassIDType.GraphicsSettings
-            && hash is graphics2018 or graphics2019_2 or graphics2019_3 or graphics2020_1 or graphics2020 or graphics2020_3
-                or graphics2021 or graphics2022_1 or graphics6000 or graphics6000_5 or graphics2022 or "53B5F22312B4845018C5A7FA4251DE6B")
+        if (kind == ClassIDType.GraphicsSettings)
         {
-            if (pipelineType != null && hash is not (graphics2021 or graphics2022_1 or graphics2022 or graphics6000 or graphics6000_5)) return null;
-            bool isPreVideoMode = hash is graphics2018 or graphics2019_2 or graphics2019_3;
-            int builtinShaderCount = isPreVideoMode || hash is graphics2020_1 or graphics2020 or graphics2020_3 or graphics2021 or graphics2022_1 ? 8 : 7;
+            bool isKnownGraphicsHash = hash is Graphics2018Hash or Graphics2019_2Hash or Graphics2019_3Hash
+                or Graphics2020_1Hash or Graphics2020Hash or Graphics2020_3Hash
+                or Graphics2021Hash or Graphics2021_3VariantHash or Graphics2022_1Hash
+                or Graphics2022Hash or Graphics2023_2Hash
+                or Graphics6000Hash or Graphics6000_1Hash or Graphics6000_5Hash;
+            if (!isKnownGraphicsHash)
+            {
+                return TryReadGraphicsSettingsStructural(
+                    reader,
+                    file,
+                    out var structCrp,
+                    out var structGlobal,
+                    out var structSrpMap,
+                    out _,
+                    out _)
+                    ? pipelineType == null
+                        ? structCrp
+                        : structGlobal is { IsNull: false }
+                            ? structGlobal
+                            : structSrpMap.TryGetValue(pipelineType, out var matchedStructGlobal)
+                                ? matchedStructGlobal
+                                : structGlobal
+                    : null;
+            }
+            if (pipelineType != null && hash is Graphics2018Hash or Graphics2019_2Hash or Graphics2019_3Hash
+                or Graphics2020_1Hash or Graphics2020Hash or Graphics2020_3Hash)
+                return null;
+            bool isPreVideoMode = hash is Graphics2018Hash or Graphics2019_2Hash or Graphics2019_3Hash;
+            int builtinShaderCount = isPreVideoMode || hash is Graphics2020_1Hash or Graphics2020Hash or Graphics2020_3Hash
+                or Graphics2021Hash or Graphics2021_3VariantHash or Graphics2022_1Hash ? 8 : 7;
             Skip(builtinShaderCount * 16 + (isPreVideoMode ? 0 : sizeof(int))); // built-in shader settings (+ m_VideoShadersIncludeMode in 2020.1+)
             SkipArray(12); // m_AlwaysIncludedShaders
             SkipArray(12); // m_PreloadedShaders
-            if (!isPreVideoMode && hash is not (graphics2020_1 or graphics2020 or graphics2020_3)) Skip(sizeof(int)); // preloading time limit
-            if (hash == graphics6000_5)
+            if (hash == Graphics2021_3VariantHash)
+                Skip(2 * sizeof(int)); // extra 4B + preloading time limit
+            else if (!isPreVideoMode && hash is not (Graphics2020_1Hash or Graphics2020Hash or Graphics2020_3Hash))
+                Skip(sizeof(int)); // preloading time limit
+            if (hash == Graphics6000_5Hash)
             {
                 // Unity 6000.5 added shader variant tracing settings + 2 collection name strings before m_SpritesDefaultMaterial.
                 Skip(16);
@@ -1995,13 +2284,33 @@ internal static class PlayerRenderPipelineSettings
                 Skip(sizeof(int));
                 for (int tier = 0; tier < 3; tier++) SkipArray(sizeof(uint));
             }
-            if (hash is graphics6000 or graphics6000_5)
+            if (hash is Graphics6000Hash or Graphics6000_1Hash or Graphics6000_5Hash)
             {
                 // Unity 6000.0+ replaced the m_SRPDefaultSettings map with a direct PPtr
                 // (m_CurrentRenderPipelineGlobalSettings) preceded by 8B of aligned flags;
                 // m_DefaultRenderingLayerMask moved immediately after the PPtr.
                 Skip(8);
                 return ReadPointer();
+            }
+            if (hash == Graphics2023_2Hash)
+            {
+                long afterTiers = reader.Position;
+                long gsEnd = reader.byteStart + reader.byteSize;
+                if (TryReadSrpDefaultSettingsMapAt(reader, gsEnd, file, afterTiers + 12, out var map2023))
+                {
+                    if (map2023.Count > 0 || gsEnd - reader.Position <= 4 || !HasValidNonNullDirectGlobalPtrAt(reader, gsEnd, file, afterTiers + 8))
+                    {
+                        return map2023.TryGetValue(pipelineType, out var mapped2023) ? mapped2023 : null;
+                    }
+                }
+                if (gsEnd - afterTiers >= 20)
+                {
+                    reader.Position = afterTiers + 8;
+                    var directPtr = new PPtr<MonoBehaviour>(reader);
+                    if (IsValidExternalFileId(file, directPtr.m_FileID) && (!directPtr.IsNull))
+                        return directPtr;
+                }
+                return null;
             }
             Skip(12); // aligned lighting flags, rendering layer mask and shader logging
             int count = ReadCount(sizeof(int) + 12);
@@ -2193,9 +2502,31 @@ internal static class PlayerRenderPipelineSettings
 
         string hash = Convert.ToHexString(info.serializedType?.m_OldTypeHash ?? []);
         if (hash is not (Graphics2018Hash or Graphics2019_2Hash or Graphics2019_3Hash or Graphics2020_1Hash or Graphics2020Hash
-            or Graphics2020_3Hash or Graphics2021Hash or Graphics2022_1Hash or Graphics2022Hash or Graphics2022AltHash
-            or Graphics6000Hash or Graphics6000_5Hash))
+            or Graphics2020_3Hash or Graphics2021Hash or Graphics2021_3VariantHash or Graphics2022_1Hash
+            or Graphics2022Hash or Graphics2023_2Hash
+            or Graphics6000Hash or Graphics6000_1Hash or Graphics6000_5Hash))
         {
+            if (TryReadGraphicsSettingsStructural(
+                reader,
+                player,
+                out var structCrp,
+                out var structGlobal,
+                out var structSrpMap,
+                out bool structHasDeferred,
+                out SettingProvenance structDeferredProv))
+            {
+                return new GraphicsSettingsSnapshot(
+                    CustomRenderPipeline: structCrp,
+                    CustomRenderPipelineProvenance: SettingProvenance.SerializedProven,
+                    CurrentGlobalSettings: structGlobal,
+                    SrpDefaultSettings: structSrpMap,
+                    GlobalSettingsProvenance: structGlobal != null || structSrpMap.Count > 0 ? SettingProvenance.SerializedProven : SettingProvenance.Default,
+                    Tiers: Array.Empty<ResolvedGraphicsTierInfo>(),
+                    HasBuiltInDeferredShader: structHasDeferred,
+                    BuiltInDeferredProvenance: structDeferredProv,
+                    HasSerializedObject: true);
+            }
+
             return new GraphicsSettingsSnapshot(
                 CustomRenderPipeline: null,
                 CustomRenderPipelineProvenance: SettingProvenance.Default,
@@ -2210,7 +2541,8 @@ internal static class PlayerRenderPipelineSettings
 
         long end = reader.byteStart + reader.byteSize;
         bool isPreVideoMode = hash is Graphics2018Hash or Graphics2019_2Hash or Graphics2019_3Hash;
-        int builtinShaderCount = isPreVideoMode || hash is Graphics2020_1Hash or Graphics2020Hash or Graphics2020_3Hash or Graphics2021Hash or Graphics2022_1Hash ? 8 : 7;
+        int builtinShaderCount = isPreVideoMode || hash is Graphics2020_1Hash or Graphics2020Hash or Graphics2020_3Hash
+            or Graphics2021Hash or Graphics2021_3VariantHash or Graphics2022_1Hash ? 8 : 7;
 
         bool hasBuiltInDeferred = false;
         SettingProvenance builtInDeferredProvenance = SettingProvenance.Default;
@@ -2236,7 +2568,9 @@ internal static class PlayerRenderPipelineSettings
 
         SkipGraphicsArray(reader, end, 12, player.fileName);
         SkipGraphicsArray(reader, end, 12, player.fileName);
-        if (!isPreVideoMode && hash is not (Graphics2020_1Hash or Graphics2020Hash or Graphics2020_3Hash))
+        if (hash == Graphics2021_3VariantHash)
+            SkipGraphicsBytes(reader, end, 2 * sizeof(int), player.fileName);
+        else if (!isPreVideoMode && hash is not (Graphics2020_1Hash or Graphics2020Hash or Graphics2020_3Hash))
             SkipGraphicsBytes(reader, end, sizeof(int), player.fileName);
         if (hash == Graphics6000_5Hash)
         {
@@ -2256,7 +2590,8 @@ internal static class PlayerRenderPipelineSettings
         var srpMap = new Dictionary<string, PPtr<MonoBehaviour>>(StringComparer.Ordinal);
         SettingProvenance globalProv = SettingProvenance.Default;
 
-        if (hash is Graphics2021Hash or Graphics2022_1Hash or Graphics2022Hash or Graphics6000Hash or Graphics6000_5Hash)
+        if (hash is Graphics2021Hash or Graphics2021_3VariantHash or Graphics2022_1Hash or Graphics2022Hash
+            or Graphics2023_2Hash or Graphics6000Hash or Graphics6000_1Hash or Graphics6000_5Hash)
         {
             SkipGraphicsBytes(reader, end, 16 + 3 * 16, player.fileName);
             int platforms = ReadGraphicsCount(reader, end, 4 * sizeof(int), player.fileName);
@@ -2267,7 +2602,7 @@ internal static class PlayerRenderPipelineSettings
                     SkipGraphicsArray(reader, end, sizeof(uint), player.fileName);
             }
 
-            if (hash is Graphics6000Hash or Graphics6000_5Hash)
+            if (hash is Graphics6000Hash or Graphics6000_1Hash or Graphics6000_5Hash)
             {
                 SkipGraphicsBytes(reader, end, 8, player.fileName);
                 var current = ReadGraphicsPointer(reader, end, player.fileName);
@@ -2275,6 +2610,26 @@ internal static class PlayerRenderPipelineSettings
                 {
                     globalPtr = current;
                     globalProv = SettingProvenance.SerializedProven;
+                }
+            }
+            else if (hash == Graphics2023_2Hash)
+            {
+                long afterTiers = reader.Position;
+                if (TryReadSrpDefaultSettingsMapAt(reader, end, player, afterTiers + 12, out var map2023)
+                    && (map2023.Count > 0 || end - reader.Position <= 4 || !HasValidNonNullDirectGlobalPtrAt(reader, end, player, afterTiers + 8)))
+                {
+                    srpMap = map2023;
+                    globalProv = SettingProvenance.SerializedProven;
+                }
+                else if (end - afterTiers >= 20)
+                {
+                    reader.Position = afterTiers + 8;
+                    var current = new PPtr<MonoBehaviour>(reader);
+                    if (IsValidExternalFileId(player, current.m_FileID) && !current.IsNull)
+                    {
+                        globalPtr = current;
+                        globalProv = SettingProvenance.SerializedProven;
+                    }
                 }
             }
             else
@@ -2391,23 +2746,8 @@ internal static class PlayerRenderPipelineSettings
         }
 
         string hash = Convert.ToHexString(info.serializedType?.m_OldTypeHash ?? []);
-        if (hash is Quality2018_2Hash or Quality2018_4Hash or Quality2019_2Hash)
-        {
-            return new QualitySettingsSnapshot(
-                Levels: Array.Empty<ResolvedQualityLevelInfo>(),
-                LevelPipelinePointers: Array.Empty<PPtr<MonoBehaviour>>(),
-                SerializedCurrentQuality: 0,
-                PerPlatformDefaultQuality: emptyPlatformMap,
-                ActiveQualityIndex: 0,
-                ActiveQualityName: string.Empty,
-                QualityOverrideActive: false,
-                HasSerializedObject: true,
-                Provenance: SettingProvenance.SerializedProven);
-        }
-
-        bool hasMeshLodThreshold = hash == QualityMeshLodThresholdHash;
-        bool hasAdaptiveVsync = hasMeshLodThreshold || hash == QualityAdaptiveVsyncHash;
-        if (!hasAdaptiveVsync && hash is not (Quality2020Hash or Quality2021Hash or Quality2022Hash))
+        var layout = ResolveStrippedQualityLayout(hash, player.version);
+        if (layout == StrippedQualityLayout.Unsupported)
         {
             return new QualitySettingsSnapshot(
                 Levels: Array.Empty<ResolvedQualityLevelInfo>(),
@@ -2421,8 +2761,14 @@ internal static class PlayerRenderPipelineSettings
                 Provenance: SettingProvenance.Default);
         }
 
+        bool hasMeshLodThreshold = layout == StrippedQualityLayout.Unity6000_3Plus;
+        bool hasAdaptiveVsync = layout is StrippedQualityLayout.Unity2023_2To6000_2 or StrippedQualityLayout.Unity6000_3Plus;
+        bool hasTextureMipmapLimitGroups = layout is StrippedQualityLayout.Unity2022_2To2023_1
+            or StrippedQualityLayout.Unity2023_2To6000_2
+            or StrippedQualityLayout.Unity6000_3Plus;
+        bool hasAsyncUpload = player.version is { Length: > 0 } pv && (pv[0] > 5 || (pv[0] == 5 && pv.Length > 1 && pv[1] >= 3));
+
         long qEnd = reader.byteStart + reader.byteSize;
-        SkipGraphicsBytes(reader, qEnd, 0, player.fileName);
         if (qEnd - reader.Position < 2 * sizeof(int))
             throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
 
@@ -2440,76 +2786,108 @@ internal static class PlayerRenderPipelineSettings
             string name = System.Text.Encoding.UTF8.GetString(reader.ReadBytes(nameLen));
             reader.AlignStream();
 
-            int pixelLightCount;
-            int shadows;
-            int shadowResolution;
-            int shadowCascades;
-            float shadowDistance;
+            if (qEnd - reader.Position < 11 * sizeof(int))
+                throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+
+            int pixelLightCount = reader.ReadInt32();
+            int shadows = reader.ReadInt32();
+            int shadowResolution = reader.ReadInt32();
+            _ = reader.ReadInt32(); // shadowProjection
+            int shadowCascades = reader.ReadInt32();
+            float shadowDistance = reader.ReadSingle();
+            SkipGraphicsBytes(reader, qEnd, 5 * sizeof(int), player.fileName); // nearPlaneOffset..cascade4Split
+
             int antiAliasing;
             float lodBias;
             int maxLodLevel;
-            PPtr<MonoBehaviour> ptr;
+            PPtr<MonoBehaviour> ptr = new(0, 0, player);
 
-            if (hash is Quality2020Hash or Quality2021Hash)
+            switch (layout)
             {
-                if (qEnd - reader.Position < 16 * sizeof(int) + 4)
-                    throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
-                pixelLightCount = reader.ReadInt32();
-                shadows = reader.ReadInt32();
-                shadowResolution = reader.ReadInt32();
-                _ = reader.ReadInt32(); // shadowProjection
-                shadowCascades = reader.ReadInt32();
-                shadowDistance = reader.ReadSingle();
-                SkipGraphicsBytes(reader, qEnd, 8 * sizeof(int), player.fileName); // nearPlane..textureQuality
-                _ = reader.ReadInt32(); // anisotropicTextures
-                antiAliasing = reader.ReadInt32();
-                SkipGraphicsBytes(reader, qEnd, 4, player.fileName);
-                if (hash == Quality2021Hash)
-                    SkipGraphicsBytes(reader, qEnd, sizeof(int), player.fileName);
-                if (qEnd - reader.Position < 3 * sizeof(int) + 2)
-                    throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
-                _ = reader.ReadInt32(); // vSyncCount
-                lodBias = reader.ReadSingle();
-                maxLodLevel = reader.ReadInt32();
-                SkipGraphicsBytes(reader, qEnd, 2, player.fileName);
-                reader.AlignStream();
-                SkipGraphicsBytes(reader, qEnd, 7 * sizeof(int) + 1, player.fileName);
-                reader.AlignStream();
-                SkipGraphicsBytes(reader, qEnd, sizeof(float), player.fileName);
-                ptr = ReadGraphicsPointer(reader, qEnd, player.fileName);
-            }
-            else
-            {
-                if (qEnd - reader.Position < 14 * sizeof(int))
-                    throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
-                pixelLightCount = reader.ReadInt32();
-                shadows = reader.ReadInt32();
-                shadowResolution = reader.ReadInt32();
-                _ = reader.ReadInt32(); // shadowProjection
-                shadowCascades = reader.ReadInt32();
-                shadowDistance = reader.ReadSingle();
-                SkipGraphicsBytes(reader, qEnd, 8 * sizeof(int), player.fileName); // nearPlane..globalTextureMipmapLimit
-                SkipGraphicsArray(reader, qEnd, 2 * sizeof(int), player.fileName); // textureMipmapLimitSettings
-                if (qEnd - reader.Position < 2 * sizeof(int) + 5 + (hasAdaptiveVsync ? 1 : 0))
-                    throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
-                _ = reader.ReadInt32(); // anisotropicTextures
-                antiAliasing = reader.ReadInt32();
-                SkipGraphicsBytes(reader, qEnd, 5 + (hasAdaptiveVsync ? 1 : 0), player.fileName);
-                reader.AlignStream();
-                SkipGraphicsBytes(reader, qEnd, (2 + (hasAdaptiveVsync ? 2 : 0)) * sizeof(int), player.fileName);
-                if (qEnd - reader.Position < sizeof(float) + (hasMeshLodThreshold ? sizeof(float) : 0) + sizeof(int) + 3)
-                    throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
-                lodBias = reader.ReadSingle();
-                if (hasMeshLodThreshold)
+                case StrippedQualityLayout.Legacy5_0To5_5:
+                    SkipGraphicsBytes(reader, qEnd, 3 * sizeof(int), player.fileName); // blendWeights, textureQuality, anisotropicTextures
+                    if (qEnd - reader.Position < 5 * sizeof(int))
+                        throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                    antiAliasing = reader.ReadInt32();
+                    SkipGraphicsBytes(reader, qEnd, 2 * sizeof(int), player.fileName); // softParticles..billboardsFaceCameraPosition, vSyncCount
+                    lodBias = reader.ReadSingle();
+                    maxLodLevel = reader.ReadInt32();
+                    SkipGraphicsBytes(reader, qEnd, sizeof(int) + (hasAsyncUpload ? 2 * sizeof(int) : 0), player.fileName);
+                    break;
+
+                case StrippedQualityLayout.Legacy5_6To2018_1:
+                case StrippedQualityLayout.Unity2018_2:
+                case StrippedQualityLayout.Unity2018_3To2019_2:
+                case StrippedQualityLayout.Unity2019_3To2022_1:
+                case StrippedQualityLayout.Unity2021_2To2021_3:
+                    SkipGraphicsBytes(reader, qEnd, 4 * sizeof(int), player.fileName); // shadowmaskMode, blendWeights/skinWeights, textureQuality, anisotropicTextures
+                    if (qEnd - reader.Position < (3 + (layout == StrippedQualityLayout.Unity2021_2To2021_3 ? 1 : 0)) * sizeof(int))
+                        throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                    antiAliasing = reader.ReadInt32();
+                    SkipGraphicsBytes(reader, qEnd, 2 * sizeof(int), player.fileName); // softParticles..billboardsFaceCameraPosition, vSyncCount
+                    if (layout == StrippedQualityLayout.Unity2021_2To2021_3)
+                        SkipGraphicsBytes(reader, qEnd, sizeof(int), player.fileName); // realtimeGICPUUsage
+                    if (qEnd - reader.Position < 2 * sizeof(int))
+                        throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                    lodBias = reader.ReadSingle();
+                    maxLodLevel = reader.ReadInt32();
+                    if (layout == StrippedQualityLayout.Legacy5_6To2018_1)
+                    {
+                        SkipGraphicsBytes(reader, qEnd, 4 * sizeof(int), player.fileName);
+                    }
+                    else
+                    {
+                        SkipGraphicsBytes(reader, qEnd, 2, player.fileName); // streamingMipmapsActive, streamingMipmapsAddAllCameras
+                        reader.AlignStream();
+                        SkipGraphicsBytes(reader, qEnd, 7 * sizeof(int), player.fileName);
+                        if (layout != StrippedQualityLayout.Unity2018_2)
+                        {
+                            SkipGraphicsBytes(reader, qEnd, 1, player.fileName); // asyncUploadPersistentBuffer
+                            reader.AlignStream();
+                        }
+                        SkipGraphicsBytes(reader, qEnd, sizeof(float), player.fileName); // resolutionScalingFixedDPIFactor
+                        if (layout is StrippedQualityLayout.Unity2019_3To2022_1 or StrippedQualityLayout.Unity2021_2To2021_3)
+                            ptr = ReadGraphicsPointer(reader, qEnd, player.fileName);
+                    }
+                    break;
+
+                case StrippedQualityLayout.Unity2021_3Variant:
+                    SkipGraphicsBytes(reader, qEnd, 4 * sizeof(int), player.fileName); // shadowmaskMode, skinWeights, textureQuality, anisotropicTextures
+                    if (qEnd - reader.Position < sizeof(int) + 16 + 2 * sizeof(int))
+                        throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                    antiAliasing = reader.ReadInt32();
+                    SkipGraphicsBytes(reader, qEnd, 16, player.fileName); // flags, extra, vSyncCount, realtimeGICPUUsage
+                    lodBias = reader.ReadSingle();
+                    maxLodLevel = reader.ReadInt32();
+                    SkipGraphicsBytes(reader, qEnd, 52, player.fileName);
+                    ptr = ReadGraphicsPointer(reader, qEnd, player.fileName);
+                    SkipGraphicsBytes(reader, qEnd, 8, player.fileName);
+                    break;
+
+                default:
+                    SkipGraphicsBytes(reader, qEnd, 3 * sizeof(int), player.fileName); // shadowmaskMode, skinWeights, globalTextureMipmapLimit
+                    SkipGraphicsArray(reader, qEnd, 2 * sizeof(int), player.fileName); // textureMipmapLimitSettings
+                    if (qEnd - reader.Position < 2 * sizeof(int) + 5 + (hasAdaptiveVsync ? 1 : 0))
+                        throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                    _ = reader.ReadInt32(); // anisotropicTextures
+                    antiAliasing = reader.ReadInt32();
+                    SkipGraphicsBytes(reader, qEnd, 5 + (hasAdaptiveVsync ? 1 : 0), player.fileName);
+                    reader.AlignStream();
+                    SkipGraphicsBytes(reader, qEnd, (2 + (hasAdaptiveVsync ? 2 : 0)) * sizeof(int), player.fileName);
+                    if (qEnd - reader.Position < sizeof(float) + (hasMeshLodThreshold ? sizeof(float) : 0) + sizeof(int) + 3)
+                        throw new InvalidDataException($"Invalid QualitySettings layout in '{player.fileName}'.");
+                    lodBias = reader.ReadSingle();
+                    if (hasMeshLodThreshold)
+                        SkipGraphicsBytes(reader, qEnd, sizeof(float), player.fileName);
+                    maxLodLevel = reader.ReadInt32();
+                    SkipGraphicsBytes(reader, qEnd, 3, player.fileName);
+                    reader.AlignStream();
+                    SkipGraphicsBytes(reader, qEnd, 7 * sizeof(int) + 1, player.fileName);
+                    reader.AlignStream();
                     SkipGraphicsBytes(reader, qEnd, sizeof(float), player.fileName);
-                maxLodLevel = reader.ReadInt32();
-                SkipGraphicsBytes(reader, qEnd, 3, player.fileName);
-                reader.AlignStream();
-                SkipGraphicsBytes(reader, qEnd, 7 * sizeof(int) + 1, player.fileName);
-                reader.AlignStream();
-                SkipGraphicsBytes(reader, qEnd, sizeof(float), player.fileName);
-                ptr = ReadGraphicsPointer(reader, qEnd, player.fileName);
-                SkipGraphicsBytes(reader, qEnd, 9 * sizeof(int), player.fileName); // terrain fields
+                    ptr = ReadGraphicsPointer(reader, qEnd, player.fileName);
+                    SkipGraphicsBytes(reader, qEnd, 9 * sizeof(int), player.fileName); // terrain fields
+                    break;
             }
 
             if (ptr.m_FileID < 0 || (player.m_Externals is { Count: > 0 } && ptr.m_FileID > player.m_Externals.Count))
@@ -2532,7 +2910,7 @@ internal static class PlayerRenderPipelineSettings
                 Provenance: SettingProvenance.SerializedProven));
         }
 
-        var strippedPlatformMap = TryReadStrippedPerPlatformDefaultQuality(reader, qEnd, strippedLevels.Count);
+        var strippedPlatformMap = TryReadStrippedPerPlatformDefaultQuality(reader, qEnd, strippedLevels.Count, hasTextureMipmapLimitGroups);
         int resolvedIndex = ResolveActiveQualityIndex(strippedLevels.Count, selected, strippedPlatformMap, effectiveTarget, qualityLevelOverride);
         string resolvedName = resolvedIndex >= 0 && resolvedIndex < strippedLevels.Count ? strippedLevels[resolvedIndex].Name : string.Empty;
         bool strippedOverrideActive = resolvedIndex >= 0 && resolvedIndex < strippedPointers.Count && !strippedPointers[resolvedIndex].IsNull;
@@ -2695,33 +3073,46 @@ internal static class PlayerRenderPipelineSettings
 
         if (major >= 6000)
         {
-            bool is17_5 = major > 6000 || minor >= 5;
-            if (major > 6000 || minor >= 3)
+            bool is7000 = major >= 7000;
+            bool is17_7 = !is7000 && (major > 6000 || minor >= 7);
+            bool is17_5 = is7000 || major > 6000 || minor >= 5;
+            if (is7000 || major > 6000 || minor >= 3)
             {
                 if (is17_5 && TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: true, is17Point5: true, out int mode175, out var vp175))
                 {
-                    summary = new StrippedHdrpAssetSummary(mode175, "17.5", vp175, SettingProvenance.SerializedProven);
+                    summary = new StrippedHdrpAssetSummary(mode175, is7000 ? "18" : is17_7 ? "17.7" : "17.5", vp175, SettingProvenance.SerializedProven);
                     return true;
                 }
                 if (TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: true, is17Point5: false, out int mode173, out var vp173))
                 {
-                    summary = new StrippedHdrpAssetSummary(mode173, "17.3", vp173, SettingProvenance.SerializedProven);
+                    summary = new StrippedHdrpAssetSummary(mode173, is7000 ? "18" : is17_7 ? "17.7" : is17_5 ? "17.5" : "17.3", vp173, SettingProvenance.SerializedProven);
                     return true;
                 }
             }
             if (TryReadHdrp17LitMode(reader, file, bodyStart, end, hasMigrationExtraInts: false, is17Point5: false, out int mode17, out var vp17))
             {
-                string gen17 = minor switch
-                {
-                    >= 5 => "17.5",
-                    >= 3 => "17.3",
-                    2 => "17.2",
-                    1 => "17.1",
-                    _ => "17"
-                };
+                string gen17 = is7000
+                    ? "18"
+                    : major > 6000
+                        ? "17.7"
+                        : minor switch
+                        {
+                            >= 7 => "17.7",
+                            >= 5 => "17.5",
+                            >= 3 => "17.3",
+                            2 => "17.2",
+                            1 => "17.1",
+                            _ => "17"
+                        };
                 summary = new StrippedHdrpAssetSummary(mode17, gen17, vp17, SettingProvenance.SerializedProven);
                 return true;
             }
+        }
+
+        if (major == 2023 && TryReadHdrp12To14LitMode(reader, bodyStart, end, intsBeforeLitMode: 10, out int mode15))
+        {
+            summary = new StrippedHdrpAssetSummary(mode15, "15", null, SettingProvenance.SerializedProven);
+            return true;
         }
 
         if (major == 2022 && minor >= 2 && TryReadHdrp12To14LitMode(reader, bodyStart, end, intsBeforeLitMode: 10, out int mode14))
@@ -2730,9 +3121,9 @@ internal static class PlayerRenderPipelineSettings
             return true;
         }
 
-        if (major is 2021 or 2022 && TryReadHdrp12To14LitMode(reader, bodyStart, end, intsBeforeLitMode: 7, out int mode12))
+        if (major is 2021 or 2022 or 2023 && TryReadHdrp12To14LitMode(reader, bodyStart, end, intsBeforeLitMode: 7, out int mode12))
         {
-            summary = new StrippedHdrpAssetSummary(mode12, major == 2021 ? "12" : "13", null, SettingProvenance.SerializedProven);
+            summary = new StrippedHdrpAssetSummary(mode12, major == 2021 ? "12" : major == 2022 ? "13" : "15", null, SettingProvenance.SerializedProven);
             return true;
         }
 
@@ -2945,11 +3336,15 @@ internal static class PlayerRenderPipelineSettings
         Hdrp8PipelineHash => "8",
         _ => version switch
         {
-            [>= 6000, >= 5, ..] => "17.5",
-            [>= 6000, >= 3, ..] => "17.3",
-            [>= 6000, 2, ..] => "17.2",
-            [>= 6000, 1, ..] => "17.1",
-            [>= 6000, ..] => "17",
+            [>= 7000, ..] => "18",
+            [> 6000, ..] => "17.7",
+            [6000, >= 7, ..] => "17.7",
+            [6000, >= 5, ..] => "17.5",
+            [6000, >= 3, ..] => "17.3",
+            [6000, 2, ..] => "17.2",
+            [6000, 1, ..] => "17.1",
+            [6000, ..] => "17",
+            [>= 2023, ..] => "15",
             [2022, >= 2, ..] => "14",
             [2022, ..] => "13",
             [2021, ..] => "12",
@@ -3375,45 +3770,354 @@ internal static class PlayerRenderPipelineSettings
         return map;
     }
 
-    private static Dictionary<string, int> TryReadStrippedPerPlatformDefaultQuality(ObjectReader reader, long end, int levelCount)
+    private static StrippedQualityLayout ResolveStrippedQualityLayout(string hash, int[]? version)
     {
-        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        if (levelCount <= 0 || end - reader.Position < sizeof(int))
-            return map;
+        switch (hash)
+        {
+            case Quality5_3Hash: return StrippedQualityLayout.Legacy5_0To5_5;
+            case Quality5_6To2018_1Hash: return StrippedQualityLayout.Legacy5_6To2018_1;
+            case Quality2018_2Hash: return StrippedQualityLayout.Unity2018_2;
+            case Quality2018_4Hash:
+            case Quality2019_2Hash: return StrippedQualityLayout.Unity2018_3To2019_2;
+            case Quality2020Hash: return StrippedQualityLayout.Unity2019_3To2022_1;
+            case Quality2021Hash: return StrippedQualityLayout.Unity2021_2To2021_3;
+            case Quality2021_3VariantHash: return StrippedQualityLayout.Unity2021_3Variant;
+            case Quality2022Hash: return StrippedQualityLayout.Unity2022_2To2023_1;
+            case QualityAdaptiveVsyncHash: return StrippedQualityLayout.Unity2023_2To6000_2;
+            case QualityMeshLodThresholdHash: return StrippedQualityLayout.Unity6000_3Plus;
+        }
 
-        long saved = reader.Position;
+        if (version is not { Length: > 0 } || version[0] <= 0)
+            return StrippedQualityLayout.Unsupported;
+        int major = version[0];
+        int minor = version.Length > 1 ? version[1] : 0;
+        if (major > 6000 || (major == 6000 && minor >= 3)) return StrippedQualityLayout.Unity6000_3Plus;
+        if (major > 2023 || (major == 2023 && minor >= 2)) return StrippedQualityLayout.Unity2023_2To6000_2;
+        if (major == 2023 || (major == 2022 && minor >= 2)) return StrippedQualityLayout.Unity2022_2To2023_1;
+        if (major == 2022) return StrippedQualityLayout.Unity2019_3To2022_1;
+        if (major == 2021 && minor >= 2) return StrippedQualityLayout.Unity2021_2To2021_3;
+        if (major > 2019 || (major == 2019 && minor >= 3)) return StrippedQualityLayout.Unity2019_3To2022_1;
+        if (major == 2019 || (major == 2018 && minor >= 3)) return StrippedQualityLayout.Unity2018_3To2019_2;
+        if (major == 2018 && minor == 2) return StrippedQualityLayout.Unity2018_2;
+        if (major > 5 || (major == 5 && minor >= 6)) return StrippedQualityLayout.Legacy5_6To2018_1;
+        if (major == 5) return StrippedQualityLayout.Legacy5_0To5_5;
+        return StrippedQualityLayout.Unsupported;
+    }
+
+    private static bool TryReadGraphicsSettingsStructural(
+        ObjectReader reader,
+        SerializedFile file,
+        out PPtr<MonoBehaviour>? customPipeline,
+        out PPtr<MonoBehaviour>? currentGlobal,
+        out Dictionary<string, PPtr<MonoBehaviour>> srpMap,
+        out bool hasBuiltInDeferred,
+        out SettingProvenance deferredProvenance)
+    {
+        customPipeline = null;
+        currentGlobal = null;
+        srpMap = new Dictionary<string, PPtr<MonoBehaviour>>(StringComparer.Ordinal);
+        hasBuiltInDeferred = false;
+        deferredProvenance = SettingProvenance.Default;
+
+        long start = reader.byteStart;
+        long end = reader.byteStart + reader.byteSize;
+        int major = file.version is { Length: > 0 } fv ? fv[0] : 0;
+        int[] builtinCounts = major >= 2022 ? [7, 8] : [8, 7];
+        bool[] videoModeFlags = major is > 0 and < 2020 ? [false, true] : [true, false];
+        int[] preTimeCandidates = major >= 2021 ? [4, 8, 0] : [0, 4, 8];
+        bool[] traceHeaderCandidates = major >= 6000 ? [false, true] : [false];
+
+        foreach (int builtinCount in builtinCounts)
+        {
+            foreach (bool hasVideoMode in videoModeFlags)
+            {
+                foreach (int preTimeBytes in preTimeCandidates)
+                {
+                    foreach (bool hasTracingHeader in traceHeaderCandidates)
+                    {
+                        reader.Position = start;
+                        if (end - reader.Position < (long)builtinCount * 16 + (hasVideoMode ? 4 : 0) + 2 * 4)
+                            continue;
+
+                        int defMode = reader.ReadInt32();
+                        var defPtr = new PPtr<MonoBehaviour>(reader);
+                        int defRefMode = reader.ReadInt32();
+                        var defRefPtr = new PPtr<MonoBehaviour>(reader);
+                        if ((defMode is < 0 or > 2) || (defRefMode is < 0 or > 2)
+                            || !IsValidExternalFileId(file, defPtr.m_FileID) || !IsValidExternalFileId(file, defRefPtr.m_FileID))
+                            continue;
+
+                        long skipBuiltinTail = (long)(builtinCount - 2) * 16 + (hasVideoMode ? sizeof(int) : 0);
+                        if (skipBuiltinTail > end - reader.Position)
+                            continue;
+                        reader.Position += skipBuiltinTail;
+
+                        if (!TrySkipCheckedPptrArray(reader, end, file) || !TrySkipCheckedPptrArray(reader, end, file))
+                            continue;
+                        if (preTimeBytes > end - reader.Position)
+                            continue;
+                        reader.Position += preTimeBytes;
+
+                        if (hasTracingHeader)
+                        {
+                            bool headerOk = true;
+                            for (int h = 0; h < 2; h++)
+                            {
+                                if (end - reader.Position < 16 + 4) { headerOk = false; break; }
+                                reader.Position += 16;
+                                int strLen = reader.ReadInt32();
+                                long aligned = ((long)strLen + 3L) & ~3L;
+                                if (strLen < 0 || aligned > end - reader.Position) { headerOk = false; break; }
+                                reader.Position += aligned;
+                            }
+                            if (!headerOk) continue;
+                        }
+
+                        if (end - reader.Position < 24)
+                            continue;
+                        var spriteMat = new PPtr<MonoBehaviour>(reader);
+                        var crp = new PPtr<MonoBehaviour>(reader);
+                        if (!IsValidExternalFileId(file, spriteMat.m_FileID) || !IsValidExternalFileId(file, crp.m_FileID))
+                            continue;
+                        if (end - reader.Position < 16 + 3 * 16 + 4)
+                            continue;
+
+                        reader.Position += 16 + 3 * 16;
+                        int platforms = reader.ReadInt32();
+                        if (platforms < 0 || (long)platforms * (4 * sizeof(int)) > end - reader.Position)
+                            continue;
+                        bool tiersOk = true;
+                        for (int p = 0; p < platforms && tiersOk; p++)
+                        {
+                            if (end - reader.Position < sizeof(int)) { tiersOk = false; break; }
+                            reader.Position += sizeof(int);
+                            for (int t = 0; t < 3; t++)
+                            {
+                                if (end - reader.Position < sizeof(int)) { tiersOk = false; break; }
+                                int tierCount = reader.ReadInt32();
+                                if (tierCount < 0 || (long)tierCount * sizeof(uint) > end - reader.Position) { tiersOk = false; break; }
+                                reader.Position += (long)tierCount * sizeof(uint);
+                            }
+                        }
+                        if (!tiersOk)
+                            continue;
+
+                        long afterTiers = reader.Position;
+                        long tailBytes = end - afterTiers;
+                        bool matchedTail = false;
+                        PPtr<MonoBehaviour>? candidateGlobal = null;
+                        var candidateMap = new Dictionary<string, PPtr<MonoBehaviour>>(StringComparer.Ordinal);
+
+                        if (major >= 6000 && tailBytes >= 20)
+                        {
+                            reader.Position = afterTiers + 8;
+                            var gPtr = new PPtr<MonoBehaviour>(reader);
+                            if (IsValidExternalFileId(file, gPtr.m_FileID)
+                                && (!gPtr.IsNull ? gPtr.m_PathID != 0 : (gPtr.m_FileID == 0 && gPtr.m_PathID == 0 && tailBytes <= 32)))
+                            {
+                                candidateGlobal = gPtr;
+                                matchedTail = true;
+                            }
+                        }
+                        if (!matchedTail && (TryReadSrpDefaultSettingsMapAt(reader, end, file, afterTiers + 12, out var map12)
+                            || TryReadSrpDefaultSettingsMapAt(reader, end, file, afterTiers + 16, out map12))
+                            && map12.Count > 0)
+                        {
+                            candidateMap = map12;
+                            matchedTail = true;
+                        }
+                        if (!matchedTail && tailBytes >= 20)
+                        {
+                            reader.Position = afterTiers + 8;
+                            var gPtr = new PPtr<MonoBehaviour>(reader);
+                            if (IsValidExternalFileId(file, gPtr.m_FileID) && !gPtr.IsNull && gPtr.m_PathID != 0)
+                            {
+                                candidateGlobal = gPtr;
+                                matchedTail = true;
+                            }
+                        }
+                        if (!matchedTail && tailBytes == 0)
+                        {
+                            matchedTail = true;
+                        }
+                        if (!matchedTail
+                            && TryReadSrpDefaultSettingsMapAt(reader, end, file, afterTiers + 12, out var emptyMap12)
+                            && emptyMap12.Count == 0
+                            && end - reader.Position <= 4)
+                        {
+                            candidateMap = emptyMap12;
+                            matchedTail = true;
+                        }
+
+                        if (!matchedTail)
+                            continue;
+
+                        customPipeline = crp;
+                        currentGlobal = candidateGlobal;
+                        srpMap = candidateMap;
+                        hasBuiltInDeferred = (defMode == 1 || (defMode == 2 && !defPtr.IsNull))
+                            || (defRefMode == 1 || (defRefMode == 2 && !defRefPtr.IsNull));
+                        deferredProvenance = SettingProvenance.SerializedProven;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TrySkipCheckedPptrArray(ObjectReader reader, long end, SerializedFile file)
+    {
+        if (end - reader.Position < sizeof(int))
+            return false;
         int count = reader.ReadInt32();
-        if (count < 0 || (long)count * (2 * sizeof(int)) > end - reader.Position)
+        if (count < 0 || (long)count * 12 > end - reader.Position)
+            return false;
+        for (int i = 0; i < count; i++)
+        {
+            var ptr = new PPtr<MonoBehaviour>(reader);
+            if (!IsValidExternalFileId(file, ptr.m_FileID))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool HasValidNonNullDirectGlobalPtrAt(ObjectReader reader, long end, SerializedFile file, long offset)
+    {
+        if (offset < reader.byteStart || offset + 12 > end)
+            return false;
+        long saved = reader.Position;
+        try
+        {
+            reader.Position = offset;
+            var ptr = new PPtr<MonoBehaviour>(reader);
+            return IsValidExternalFileId(file, ptr.m_FileID) && !ptr.IsNull && ptr.m_PathID != 0;
+        }
+        finally
         {
             reader.Position = saved;
-            return map;
         }
+    }
+
+    private static bool TryReadSrpDefaultSettingsMapAt(
+        ObjectReader reader,
+        long end,
+        SerializedFile file,
+        long offset,
+        out Dictionary<string, PPtr<MonoBehaviour>> map)
+    {
+        map = new Dictionary<string, PPtr<MonoBehaviour>>(StringComparer.Ordinal);
+        if (offset < reader.byteStart || offset + sizeof(int) > end)
+            return false;
+
+        reader.Position = offset;
+        int count = reader.ReadInt32();
+        if (count < 0 || (long)count * (sizeof(int) + 12) > end - reader.Position)
+            return false;
 
         for (int i = 0; i < count; i++)
         {
             if (end - reader.Position < sizeof(int))
+                return false;
+            int byteCount = reader.ReadInt32();
+            long aligned = ((long)byteCount + 3L) & ~3L;
+            if (byteCount <= 0 || aligned + 12 > end - reader.Position)
+                return false;
+            byte[] nameBytes = reader.ReadBytes(byteCount);
+            reader.Position += aligned - byteCount;
+            string name = System.Text.Encoding.UTF8.GetString(nameBytes);
+            if (string.IsNullOrWhiteSpace(name) || name.Any(static c => c < 0x20 || c > 0x7E))
+                return false;
+            var ptr = new PPtr<MonoBehaviour>(reader);
+            if (!IsValidExternalFileId(file, ptr.m_FileID))
+                return false;
+            map[name] = ptr;
+        }
+
+        return true;
+    }
+
+    private static Dictionary<string, int> TryReadStrippedPerPlatformDefaultQuality(
+        ObjectReader reader,
+        long end,
+        int levelCount,
+        bool hasTextureMipmapLimitGroups = false)
+    {
+        if (levelCount <= 0 || end - reader.Position < sizeof(int))
+            return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        long saved = reader.Position;
+        if (hasTextureMipmapLimitGroups)
+        {
+            if (TryReadStrippedQualityGroupsAndPlatformMap(reader, end, levelCount, skipMipmapGroups: true, out var mapWithGroups))
             {
-                reader.Position = saved;
-                return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                return mapWithGroups;
             }
+            reader.Position = saved;
+            if (TryReadStrippedQualityGroupsAndPlatformMap(reader, end, levelCount, skipMipmapGroups: false, out var legacyMap))
+            {
+                return legacyMap;
+            }
+            reader.Position = saved;
+            return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (TryReadStrippedQualityGroupsAndPlatformMap(reader, end, levelCount, skipMipmapGroups: false, out var directMap))
+            return directMap;
+        reader.Position = saved;
+        return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static bool TryReadStrippedQualityGroupsAndPlatformMap(
+        ObjectReader reader,
+        long end,
+        int levelCount,
+        bool skipMipmapGroups,
+        out Dictionary<string, int> map)
+    {
+        map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (skipMipmapGroups)
+        {
+            if (end - reader.Position < sizeof(int))
+                return false;
+            int groupCount = reader.ReadInt32();
+            if (groupCount < 0 || (long)groupCount * sizeof(int) > end - reader.Position)
+                return false;
+            for (int i = 0; i < groupCount; i++)
+            {
+                if (end - reader.Position < sizeof(int))
+                    return false;
+                int len = reader.ReadInt32();
+                long aligned = ((long)len + 3L) & ~3L;
+                if (len < 0 || aligned > end - reader.Position)
+                    return false;
+                reader.Position += aligned;
+            }
+        }
+
+        if (end - reader.Position < sizeof(int))
+            return false;
+        int count = reader.ReadInt32();
+        if (count < 0 || (long)count * (2 * sizeof(int)) > end - reader.Position)
+            return false;
+
+        for (int i = 0; i < count; i++)
+        {
+            if (end - reader.Position < sizeof(int))
+                return false;
             int len = reader.ReadInt32();
             long aligned = ((long)len + 3L) & ~3L;
             if (len < 0 || aligned + sizeof(int) > end - reader.Position)
-            {
-                reader.Position = saved;
-                return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            }
+                return false;
             string key = System.Text.Encoding.UTF8.GetString(reader.ReadBytes(len));
-            reader.AlignStream();
+            reader.Position += aligned - len;
             int value = reader.ReadInt32();
             if (value < 0 || value >= levelCount)
-            {
-                reader.Position = saved;
-                return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            }
+                return false;
             map[key] = value;
         }
-        return map;
+        return true;
     }
 
     private static int ResolveActiveQualityIndex(
@@ -3449,11 +4153,17 @@ internal static class PlayerRenderPipelineSettings
         string[] keys = target switch
         {
             BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64 => [target.ToString(), "Windows", "Win64", "Standalone"],
-            BuildTarget.StandaloneOSX => [target.ToString(), "OSX", "Standalone"],
-            BuildTarget.StandaloneLinux64 => [target.ToString(), "Linux", "Standalone"],
+            BuildTarget.StandaloneOSX or BuildTarget.StandaloneOSXIntel or BuildTarget.StandaloneOSXIntel64 => [target.ToString(), "StandaloneOSX", "OSX", "Standalone"],
+            BuildTarget.StandaloneLinux or BuildTarget.StandaloneLinux64 or BuildTarget.StandaloneLinuxUniversal => [target.ToString(), "StandaloneLinux64", "Linux", "Standalone"],
             BuildTarget.iOS => ["iPhone", "iOS"],
             BuildTarget.WSAPlayer => ["Windows Store Apps", "WSA", target.ToString()],
             BuildTarget.Switch => ["Nintendo Switch", "Switch"],
+            BuildTarget.Switch2 => ["Nintendo Switch 2", "Switch2", "Switch"],
+            BuildTarget.GameCoreXboxOne => ["GameCoreXboxOne", "XboxOne"],
+            BuildTarget.GameCoreXboxSeries => ["GameCoreScarlett", "GameCoreXboxSeries", "XboxSeries"],
+            BuildTarget.PS4 => ["PS4", "PlayStation 4"],
+            BuildTarget.PS5 => ["PS5", "PlayStation 5"],
+            BuildTarget.tvOS => ["tvOS", "Apple TV"],
             _ => [target.ToString()]
         };
 

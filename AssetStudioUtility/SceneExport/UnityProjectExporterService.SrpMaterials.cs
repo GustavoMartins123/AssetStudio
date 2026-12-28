@@ -168,6 +168,14 @@ public sealed partial class UnityProjectExporterService
             {
                 return "12.1.15";
             }
+            if (major == 2020)
+            {
+                return minor >= 2 ? "10.10.1" : "8.3.1";
+            }
+            if (major == 2019)
+            {
+                return minor >= 3 ? "7.7.1" : minor == 2 ? "6.9.2" : "5.16.1";
+            }
         }
 
         return "14.0.12";

@@ -35,13 +35,13 @@ public sealed class HdrpGenerationRealCorpusParityTests
     [InlineData(new[] { 2022, 1, 23, 1 }, 13, 13, 0)]
     [InlineData(new[] { 2022, 2, 21, 1 }, 14, 14, 0)]
     [InlineData(new[] { 2022, 3, 62, 3 }, 14, 14, 0)]
-    [InlineData(new[] { 2023, 2, 20, 1 }, 14, 15, 0)]
+    [InlineData(new[] { 2023, 2, 20, 1 }, 15, 15, 0)]
     [InlineData(new[] { 6000, 0, 85, 2 }, 17, 17, 0)]
     [InlineData(new[] { 6000, 1, 12, 1 }, 17, 17, 1)]
     [InlineData(new[] { 6000, 2, 5, 1 }, 17, 17, 2)]
     [InlineData(new[] { 6000, 3, 18, 1 }, 17, 17, 3)]
     [InlineData(new[] { 6000, 5, 10, 1 }, 17, 17, 5)]
-    [InlineData(new[] { 7000, 0, 0, 22 }, 17, 18, 0)]
+    [InlineData(new[] { 7000, 0, 0, 22 }, 18, 18, 0)]
     public void HdrpGenerationDetection_CoversAllGenerationsIncludingHdrp10_13_17_3_And_17_5(
         int[] unityVersion,
         int expectedProviderGen,

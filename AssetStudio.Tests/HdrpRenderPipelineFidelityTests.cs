@@ -66,7 +66,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
     [InlineData(2021, 3, 45, 12, 12, 1, "12.1")]
     [InlineData(2022, 1, 24, 13, 13, 0, "13")]
     [InlineData(2022, 3, 50, 14, 14, 0, "14")]
-    [InlineData(2023, 1, 20, 14, 15, 0, "15")]
+    [InlineData(2023, 1, 20, 15, 15, 0, "15")]
     [InlineData(6000, 0, 85, 17, 17, 0, "17")]
     [InlineData(6000, 1, 10, 17, 17, 1, "17.1")]
     [InlineData(6000, 2, 12, 17, 17, 2, "17.2")]

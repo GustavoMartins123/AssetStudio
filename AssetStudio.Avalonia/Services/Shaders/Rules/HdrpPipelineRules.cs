@@ -67,8 +67,10 @@ internal static class HdrpPipelineRules
         }
         int major = unityVersion[0];
         int minor = unityVersion.Length > 1 ? unityVersion[1] : 0;
+        if (major >= 7000) return 18;
         if (major >= 6000) return 17;
-        if (major >= 2022) return major == 2022 && minor < 2 ? 13 : 14;
+        if (major >= 2023) return 15;
+        if (major == 2022) return minor < 2 ? 13 : 14;
         if (major == 2021) return 12;
         if (major == 2020) return minor < 2 ? 8 : 10;
         return 7;
@@ -85,6 +87,7 @@ internal static class HdrpPipelineRules
         if (major >= 7000) return (18, 0);
         if (major >= 6000)
         {
+            if (minor >= 7) return (17, 7);
             if (minor >= 5) return (17, 5);
             if (minor >= 3) return (17, 3);
             if (minor >= 2) return (17, 2);

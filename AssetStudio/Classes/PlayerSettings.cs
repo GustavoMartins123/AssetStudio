@@ -178,13 +178,14 @@ namespace AssetStudio
 
         private void TryReadBinaryRenderingMetadata(ObjectReader reader)
         {
-            if (!IsVersionAtLeast(5, 5))
-            {
-                return;
-            }
-
             int pptrSize = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
             long savedPosition = reader.Position;
+
+            if (!IsVersionAtLeast(5, 5))
+            {
+                TryReadLegacyBinaryRenderingMetadata(reader, pptrSize, savedPosition);
+                return;
+            }
 
             try
             {
@@ -266,7 +267,7 @@ namespace AssetStudio
                 // Unity Release PlayerSettings serializes splash/VR/holographic PPtrs after m_SplashScreenLogos:
                 // - Unity 5.5 - 2017.1: m_VirtualRealitySplashScreen, m_HolographicTrackingLossScreen (2 PPtrs)
                 // - Unity 2017.2 - 2021.x: + m_SplashScreenBackgroundLandscape, m_SplashScreenBackgroundPortrait (4 PPtrs)
-                // - Unity 2022.1+: + m_UnitySplashLogo (5 PPtrs)
+                // - Unity 2022.1 - 6000.x: + m_UnitySplashLogo (5 PPtrs); probe further valid PPtrs for future versions.
                 long afterLogosPosition = reader.Position;
                 ReadOnlySpan<int> candidatePptrCounts = IsVersionAtLeast(2022, 1)
                     ? [5, 4, 3, 2]
@@ -294,12 +295,198 @@ namespace AssetStudio
                     }
                 }
 
+                long remainingAfterLogos = (long)reader.byteSize - (afterLogosPosition - reader.byteStart);
+                if (reader.BaseStream.CanSeek)
+                {
+                    remainingAfterLogos = Math.Min(remainingAfterLogos, reader.BaseStream.Length - afterLogosPosition);
+                }
+                int maxPptrs = (int)Math.Max(0, (remainingAfterLogos - 24) / pptrSize);
+                for (int pptrCount = 2; pptrCount <= maxPptrs; pptrCount++)
+                {
+                    bool alreadyChecked = false;
+                    for (int c = 0; c < candidatePptrCounts.Length; c++)
+                    {
+                        if (candidatePptrCounts[c] == pptrCount)
+                        {
+                            alreadyChecked = true;
+                            break;
+                        }
+                    }
+                    if (alreadyChecked)
+                    {
+                        continue;
+                    }
+                    if (!HasValidTrailingPptrPrefix(reader, afterLogosPosition, pptrSize, pptrCount))
+                    {
+                        break;
+                    }
+                    if (TryReadBinaryDisplayAndColorSpace(
+                            reader,
+                            afterLogosPosition,
+                            pptrSize,
+                            pptrCount,
+                            out int width,
+                            out int height,
+                            out int activeColorSpace,
+                            requireStrictAnchor: true))
+                    {
+                        defaultScreenWidth = width;
+                        defaultScreenHeight = height;
+                        HasSerializedScreenResolution = true;
+                        m_ActiveColorSpace = activeColorSpace;
+                        HasSerializedColorSpace = true;
+                        return;
+                    }
+                }
+
                 reader.Position = savedPosition;
             }
             catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)
             {
                 reader.Position = savedPosition;
             }
+        }
+
+        private void TryReadLegacyBinaryRenderingMetadata(ObjectReader reader, int pptrSize, long savedPosition)
+        {
+            try
+            {
+                // Unity 5.0-5.4 stores defaultCursor (PPtr) and cursorHotspot (Vec2), followed by optional splash PPtr/flags
+                // before defaultScreenWidth, defaultScreenHeight, defaultScreenWidthWeb, defaultScreenHeightWeb,
+                // optional stereo/rendering word, and m_ActiveColorSpace.
+                long cursorBytes = pptrSize + 8;
+                if (RemainingObjectBytes(reader) < cursorBytes + 20)
+                {
+                    return;
+                }
+
+                int cursorFileId = reader.ReadInt32();
+                if (!IsValidFileId(cursorFileId))
+                {
+                    reader.Position = savedPosition;
+                    return;
+                }
+                reader.Position += pptrSize - 4;
+                float hotspotX = reader.ReadSingle();
+                float hotspotY = reader.ReadSingle();
+                if (!float.IsFinite(hotspotX) || !float.IsFinite(hotspotY))
+                {
+                    reader.Position = savedPosition;
+                    return;
+                }
+
+                long afterCursor = reader.Position;
+                bool hasStereoWord = IsVersionAtLeast(5, 4);
+                ReadOnlySpan<int> prefixSkips = [0, 4, pptrSize, pptrSize + 4, 2 * pptrSize];
+                for (int i = 0; i < prefixSkips.Length; i++)
+                {
+                    int skip = prefixSkips[i];
+                    reader.Position = afterCursor;
+                    if (RemainingObjectBytes(reader) < skip + (hasStereoWord ? 24 : 20))
+                    {
+                        continue;
+                    }
+
+                    if (!HasValidLegacySkipPrefix(reader, afterCursor, pptrSize, skip))
+                    {
+                        continue;
+                    }
+
+                    reader.Position = afterCursor + skip;
+
+                    int width = reader.ReadInt32();
+                    int height = reader.ReadInt32();
+                    int webWidth = reader.ReadInt32();
+                    int webHeight = reader.ReadInt32();
+                    int nextWord = reader.ReadInt32();
+                    int colorSpace;
+                    bool stereoValid = true;
+                    if (hasStereoWord && RemainingObjectBytes(reader) >= 4)
+                    {
+                        stereoValid = nextWord is >= 0 and <= 2;
+                        colorSpace = reader.ReadInt32();
+                    }
+                    else
+                    {
+                        colorSpace = nextWord;
+                    }
+
+                    bool hasValidResolution = width > 0 && height > 0;
+                    bool trailingFlagValid = RemainingObjectBytes(reader) < 1 || reader.ReadByte() <= 1;
+                    if (stereoValid && hasValidResolution && webWidth >= 0 && webHeight >= 0 && colorSpace is 0 or 1 && trailingFlagValid)
+                    {
+                        defaultScreenWidth = width;
+                        defaultScreenHeight = height;
+                        HasSerializedScreenResolution = true;
+                        m_ActiveColorSpace = colorSpace;
+                        HasSerializedColorSpace = true;
+                        return;
+                    }
+                }
+
+                reader.Position = savedPosition;
+            }
+            catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)
+            {
+                reader.Position = savedPosition;
+            }
+        }
+
+        private bool HasValidLegacySkipPrefix(ObjectReader reader, long afterCursor, int pptrSize, int skip)
+        {
+            reader.Position = afterCursor;
+            int remainingSkip = skip;
+            while (remainingSkip >= pptrSize)
+            {
+                int fileId = reader.ReadInt32();
+                if (!IsValidFileId(fileId))
+                {
+                    return false;
+                }
+                long pathId = pptrSize >= 12 ? reader.ReadInt64() : reader.ReadInt32();
+                if (fileId > 0 && pathId == 0)
+                {
+                    return false;
+                }
+                remainingSkip -= pptrSize;
+            }
+            if (remainingSkip == 4)
+            {
+                byte b0 = reader.ReadByte();
+                byte b1 = reader.ReadByte();
+                byte b2 = reader.ReadByte();
+                byte b3 = reader.ReadByte();
+                return b0 <= 1 && b1 <= 1 && b2 == 0 && b3 == 0;
+            }
+            return remainingSkip == 0;
+        }
+
+        private bool HasValidTrailingPptrPrefix(ObjectReader reader, long afterLogosPosition, int pptrSize, int pptrCount)
+        {
+            if (pptrCount <= 0)
+            {
+                return true;
+            }
+            reader.Position = afterLogosPosition;
+            long bytes = (long)pptrSize * pptrCount;
+            if (RemainingObjectBytes(reader) < bytes)
+            {
+                return false;
+            }
+            for (int i = 0; i < pptrCount; i++)
+            {
+                int fileId = reader.ReadInt32();
+                if (!IsValidFileId(fileId))
+                {
+                    return false;
+                }
+                long pathId = pptrSize >= 12 ? reader.ReadInt64() : reader.ReadInt32();
+                if (fileId > 0 && pathId == 0)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private bool TryReadBinaryDisplayAndColorSpace(
@@ -309,7 +496,8 @@ namespace AssetStudio
             int trailingPptrCount,
             out int width,
             out int height,
-            out int activeColorSpace)
+            out int activeColorSpace,
+            bool requireStrictAnchor = false)
         {
             width = 0;
             height = 0;
@@ -343,10 +531,31 @@ namespace AssetStudio
             int stereoRenderingPath = reader.ReadInt32();
             activeColorSpace = reader.ReadInt32();
 
-            return width > 0 && height > 0
-                && webWidth >= 0 && webHeight >= 0
-                && stereoRenderingPath is >= 0 and <= 2
-                && activeColorSpace is 0 or 1;
+            bool hasValidResolution = requireStrictAnchor
+                ? width > 0 && height > 0 && webWidth >= 0 && webHeight >= 0
+                : (width > 0 && height > 0) || (width == 0 && height == 0 && webWidth > 0 && webHeight > 0);
+            if (!hasValidResolution
+                || webWidth < 0 || webHeight < 0
+                || stereoRenderingPath is < 0 or > 2
+                || activeColorSpace is not (0 or 1))
+            {
+                return false;
+            }
+
+            if (requireStrictAnchor)
+            {
+                long trailing = RemainingObjectBytes(reader);
+                if (trailing >= 1 && reader.ReadByte() > 1)
+                {
+                    return false;
+                }
+                if (trailing >= 2 && reader.ReadByte() > 1)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private bool IsValidFileId(int fileId)
