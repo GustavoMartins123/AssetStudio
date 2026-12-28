@@ -121,6 +121,8 @@ internal readonly record struct Scene3DShaderDraw(
     NumericsVector4 DynamicLightmapScaleOffset = default)
 {
     internal string? LightProbeVolumeOverrideSourceFileName { get; init; }
+    internal bool PlanarPassOnly { get; init; }
+    internal byte ReflectionProbeUsage { get; init; } = 1;
 }
 
 internal readonly record struct Scene3DHdrpDecalProjectorDraw(
@@ -145,8 +147,10 @@ internal readonly record struct Scene3DShaderRenderOptions(
     bool PreserveOutputAlpha = false)
 {
     internal bool PreserveColorTarget { get; init; }
+    internal bool EnableVolumetricFog { get; init; }
     internal bool SkipPostProcessing { get; init; }
     internal bool IsOverlayPass { get; init; }
+    internal bool HasFollowingOverlay { get; init; }
     internal bool OverlayClearDepth { get; init; }
     internal bool PreviewAllEffects { get; init; }
     internal IReadOnlyDictionary<int, Scene3DHighlightEffectInfo>? Highlights { get; init; }

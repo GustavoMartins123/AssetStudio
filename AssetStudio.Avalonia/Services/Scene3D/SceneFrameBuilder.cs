@@ -369,6 +369,8 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         hash.Add(draw.SecondaryReflectionProbeIndex);
         hash.Add(draw.ReflectionProbeBlendWeight);
         hash.Add(draw.ShadowPassOnly);
+        hash.Add(draw.PlanarPassOnly);
+        hash.Add(draw.ReflectionProbeUsage);
         hash.Add(draw.Layer);
         hash.Add(draw.StaticShadowCaster);
         hash.Add(draw.HasProbeAnchor);
@@ -570,12 +572,12 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             var worldCenterUnity = new Vector3(-centerRh.X, centerRh.Y, centerRh.Z);
             var worldBoundsExtentUnity = Vector3.Abs(maxRh - minRh) * 0.5f;
 
-            var probeSel = ResolveDrawReflectionProbes(
-                renderer, item, selectedMaterialKey, isFallbackPbr, hasProbes, hasEffectiveBounds, worldCenterUnity, probes, denseCache);
-
             var probeAnchorWorldUnity = item.HasProbeAnchor
                 ? new Vector3(-item.ProbeAnchorWorldPos.X, item.ProbeAnchorWorldPos.Y, item.ProbeAnchorWorldPos.Z)
                 : default;
+            var probeSel = ResolveDrawReflectionProbes(
+                renderer, item, selectedMaterialKey, isFallbackPbr, hasProbes, hasEffectiveBounds,
+                item.HasProbeAnchor ? probeAnchorWorldUnity : worldCenterUnity, probes, denseCache);
 
             draws.Add(new Scene3DShaderDraw(
                 ItemIndex: item.Index,
@@ -606,10 +608,12 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 DynamicLightmapIndex: item.DynamicLightmapIndex,
                 DynamicLightmapScaleOffset: item.DynamicLightmapScaleOffset)
             {
+                PlanarPassOnly = visible.IsPlanarOnlyCapture,
+                ReflectionProbeUsage = item.ReflectionProbeUsage,
                 LightProbeVolumeOverrideSourceFileName = item.LightProbeVolumeOverride.SourceFileName
             });
 
-            if (!isShadowOnly)
+            if (!isShadowOnly && !visible.IsPlanarOnlyCapture)
             {
                 if (isFallbackPbr)
                 {
@@ -752,7 +756,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             return new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
         }
 
-        bool useProbeRotation = !isFallbackPbr && renderer.UsesProbeRotation(selectedMaterialKey);
+        bool useProbeRotation = isFallbackPbr || renderer.UsesProbeRotation(selectedMaterialKey);
         if (!hasEffectiveBounds && item.Index >= 0)
         {
             var cachedProbe = denseCache.GetStaticDualProbe(item.Index, useProbeRotation);

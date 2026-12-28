@@ -63,6 +63,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public HdrpProbeVolume Volume;
             public long HdrpVisibleRender = -1;
             public uint LightLayerMask = uint.MaxValue;
+            public bool IsHdrpProbe;
+            public bool IsSphereInfluence;
+            public float SphereRadius;
+            public float SphereBlendDistance;
+            public NumericsVector3 BlendDistancePositive;
+            public NumericsVector3 BlendDistanceNegative;
+            public float ProbeWeight = 1f;
             public NumericsVector4 HdrpProjectionParams;
             public int MipCount { get; } = mipCount;
             public ShaderPreviewRenderer.GpuTexture Cubemap { get; } = cubemap;
@@ -800,6 +807,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ? probe.WorldToProbeRotationUnity
                         : NumericsVector4.UnitW;
 
+                    var sourceInfo = probe.SourceProbeInfo;
                     _reflectionProbes.Add(new CompiledReflectionProbe(
                         probe.WorldPositionUnity,
                         probe.BoxMinUnity,
@@ -817,7 +825,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         hdrGamma,
                         hdrFallback)
                     {
-                        LightLayerMask = probe.LightLayerMask
+                        LightLayerMask = probe.LightLayerMask,
+                        IsHdrpProbe = sourceInfo?.IsHdrpProbe ?? probe.IsHdrpProbe,
+                        IsSphereInfluence = sourceInfo?.IsSphereInfluence ?? probe.IsSphereInfluence,
+                        SphereRadius = sourceInfo?.SphereRadius ?? probe.SphereRadius,
+                        SphereBlendDistance = sourceInfo?.SphereBlendDistance ?? 0f,
+                        BlendDistancePositive = sourceInfo?.BlendDistancePositive ?? default,
+                        BlendDistanceNegative = sourceInfo?.BlendDistanceNegative ?? default,
+                        ProbeWeight = sourceInfo?.ProbeWeight ?? probe.ProbeWeight
                     });
 
                     hdrpProbeList.Add(BuildHdrpProbeInfoForEntry(probe, i));
@@ -1668,7 +1683,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool hdrpLit = frameCtx.HasHdrpLitDraws && draw.IsFallbackPbr && GetFallbackMaterialByKey(draw.MaterialKey).IsLit;
             bool filterHdrpLayers = frameCtx.IsHdrpScene && (frameCtx.ResolvedHdrpFrameSettings ?? frameCtx.SceneLighting?.Environment?.HdrpSettings) is { LightLayers: true };
             uint drawLayerMask = filterHdrpLayers ? draw.RenderingLayerMask : uint.MaxValue;
-            ResolveReflectionProbes(in draw, drawCtx.WorldCenterLH, hdrpLit, out var probe0, out var probe1, out var blendWeight0, drawLayerMask);
+            ResolveReflectionProbes(in draw, probeAnchorUnity, hdrpLit, out var probe0, out var probe1, out var blendWeight0, drawLayerMask);
 
             if (hdrpLit)
             {
@@ -1680,9 +1695,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     drawCtx.SpecCubeHdrFallback = probe0.HdrpProjectionParams;
                     // A negative first padding selects spatial weights, including the edge of a single volume.
                     bool spatial = draw.ReflectionProbeIndex < 0 || draw.UseHdrpProbeVolumes;
+                    drawCtx.HdrpFirstProbe = probe0;
                     if (spatial)
                     {
-                        drawCtx.HdrpFirstProbe = probe0;
                         drawCtx.SpecCubeHdrFallback.Z *= -1f;
                     }
                     else
@@ -1735,6 +1750,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     blendWeight0: blendWeight0);
 
                 drawCtx.SpecCube = probe0.Cubemap;
+                drawCtx.HdrpFirstProbe = probe0;
+                drawCtx.HdrpSecondProbe = hasSecond ? probe1 : null;
                 drawCtx.SpecCubeHdrLinear = packedLinear.SpecCube0Hdr;
                 drawCtx.SpecCubeHdrGamma = probe0.HdrGamma;
                 drawCtx.SpecCubeHdrFallback = probe0.HdrFallback;
@@ -1750,6 +1767,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 drawCtx.SpecCube1BoxMax = packedLinear.SpecCube1BoxMax;
                 drawCtx.SpecCube1ProbePos = packedLinear.SpecCube1ProbePosition;
                 drawCtx.SpecCube1Rotation = packedLinear.SpecCube1Rotation;
+                if (!hasSecond && draw.ReflectionProbeUsage == 2 && frameCtx.DefaultSpecCube.Image.IsValid)
+                {
+                    drawCtx.SpecCubeBoxMin.W = blendWeight0;
+                    drawCtx.SpecCube1 = frameCtx.DefaultSpecCube;
+                    drawCtx.SpecCube1HdrLinear = frameCtx.DefaultSpecCubeHdrLinear;
+                    drawCtx.SpecCube1HdrGamma = frameCtx.DefaultSpecCubeHdrGamma;
+                    drawCtx.SpecCube1ProbePos = NumericsVector4.Zero;
+                    drawCtx.SpecCube1Rotation = NumericsVector4.UnitW;
+                }
             }
             else
             {
@@ -1778,12 +1804,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             probe0 = probe1 = null;
             blendWeight0 = 1f;
+            if (draw.ReflectionProbeUsage == 0)
+                return;
             if (draw.ReflectionProbeIndex >= 0 && draw.ReflectionProbeIndex < _reflectionProbes.Count)
             {
                 var p0 = _reflectionProbes[draw.ReflectionProbeIndex];
                 if ((p0.LightLayerMask & renderingLayerMask) != 0u)
                 {
                     probe0 = p0;
+                    if (draw.ReflectionProbeUsage == 2 && float.IsFinite(draw.ReflectionProbeBlendWeight))
+                        blendWeight0 = Math.Clamp(draw.ReflectionProbeBlendWeight, 0f, 1f);
                 }
                 if (draw.SecondaryReflectionProbeIndex >= 0
                     && draw.SecondaryReflectionProbeIndex < _reflectionProbes.Count
@@ -1810,6 +1840,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (probe0 == null && _reflectionProbes.Count > 0)
             {
                 SelectDualReflectionProbesAtPoint(center, hdrpLit, out probe0, out probe1, out blendWeight0, renderingLayerMask);
+            }
+            if (draw.ReflectionProbeUsage == 3)
+            {
+                probe1 = null;
+                blendWeight0 = 1f;
             }
             if (!hdrpLit || probe1 == null)
                 return;
@@ -1855,44 +1890,76 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (renderingLayerMask != uint.MaxValue && (probe.LightLayerMask & renderingLayerMask) == 0u)
                     continue;
                 var boxCenter = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
-                var point = center;
+                var halfExt = NumericsVector3.Abs(probe.BoxMaxUnity - probe.BoxMinUnity) * 0.5f;
                 var r = probe.Rotation;
-                if (r.LengthSquared() > 1e-8f && r != NumericsVector4.UnitW)
-                {
-                    var q = new System.Numerics.Quaternion(r.X, r.Y, r.Z, r.W);
-                    point = NumericsVector3.Transform(center - boxCenter, q) + boxCenter;
-                }
-
-                float blendDist = float.IsFinite(probe.BlendDistance) && probe.BlendDistance > 1e-4f
-                    ? probe.BlendDistance
-                    : 0f;
-                var pad = new NumericsVector3(blendDist);
-                var expMin = probe.BoxMinUnity - pad;
-                var expMax = probe.BoxMaxUnity + pad;
-                if (point.X < expMin.X || point.X > expMax.X
-                    || point.Y < expMin.Y || point.Y > expMax.Y
-                    || point.Z < expMin.Z || point.Z > expMax.Z)
-                {
-                    continue;
-                }
+                var q = r.LengthSquared() > 1e-8f
+                    ? new System.Numerics.Quaternion(r.X, r.Y, r.Z, r.W)
+                    : System.Numerics.Quaternion.Identity;
 
                 float shellWeight;
-                if (blendDist <= 1e-4f)
+                float vol;
+                if (probe.IsHdrpProbe && hdrpLit)
                 {
-                    shellWeight = 1f;
+                    shellWeight = AssetStudio.Avalonia.Services.Scene3D.SceneReflectionProbes.EvaluateHdrpProbeInfluenceWeight(
+                        center,
+                        boxCenter,
+                        halfExt,
+                        q,
+                        probe.IsSphereInfluence,
+                        probe.SphereRadius,
+                        probe.IsHdrpProbe,
+                        probe.BlendDistance,
+                        probe.BlendDistancePositive,
+                        probe.BlendDistanceNegative,
+                        probe.SphereBlendDistance,
+                        probe.ProbeWeight,
+                        out bool inside);
+                    if (!inside || shellWeight <= 1e-4f)
+                    {
+                        continue;
+                    }
+                    vol = probe.IsSphereInfluence
+                        ? (4f / 3f) * MathF.PI * probe.SphereRadius * probe.SphereRadius * probe.SphereRadius
+                        : 8f * halfExt.X * halfExt.Y * halfExt.Z;
                 }
                 else
                 {
-                    var dLow = point - expMin;
-                    var dHigh = expMax - point;
-                    float minEdge = MathF.Min(
-                        MathF.Min(dLow.X, dHigh.X),
-                        MathF.Min(MathF.Min(dLow.Y, dHigh.Y), MathF.Min(dLow.Z, dHigh.Z)));
-                    shellWeight = Math.Clamp(minEdge / blendDist, 0f, 1f);
+                    var point = center;
+                    if (r.LengthSquared() > 1e-8f && r != NumericsVector4.UnitW)
+                    {
+                        point = NumericsVector3.Transform(center - boxCenter, q) + boxCenter;
+                    }
+
+                    float blendDist = float.IsFinite(probe.BlendDistance) && probe.BlendDistance > 1e-4f
+                        ? probe.BlendDistance
+                        : 0f;
+                    var pad = new NumericsVector3(blendDist);
+                    var expMin = probe.BoxMinUnity - pad;
+                    var expMax = probe.BoxMaxUnity + pad;
+                    if (point.X < expMin.X || point.X > expMax.X
+                        || point.Y < expMin.Y || point.Y > expMax.Y
+                        || point.Z < expMin.Z || point.Z > expMax.Z)
+                    {
+                        continue;
+                    }
+
+                    if (blendDist <= 1e-4f)
+                    {
+                        shellWeight = 1f;
+                    }
+                    else
+                    {
+                        var dLow = point - expMin;
+                        var dHigh = expMax - point;
+                        float minEdge = MathF.Min(
+                            MathF.Min(dLow.X, dHigh.X),
+                            MathF.Min(MathF.Min(dLow.Y, dHigh.Y), MathF.Min(dLow.Z, dHigh.Z)));
+                        float t = Math.Clamp(minEdge / blendDist, 0f, 1f);
+                        shellWeight = t * t * (3f - 2f * t);
+                    }
+                    vol = 8f * halfExt.X * halfExt.Y * halfExt.Z;
                 }
 
-                var size = probe.BoxMaxUnity - probe.BoxMinUnity;
-                float vol = MathF.Abs(size.X * size.Y * size.Z);
                 float distSq = NumericsVector3.DistanceSquared(center, boxCenter);
 
                 bool betterThan0 = IsBetterProbeCandidate(

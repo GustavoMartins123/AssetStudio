@@ -130,11 +130,40 @@ internal sealed class Scene3DEnvironmentCoordinator
         bool hasLightProbes = snapshot.Environment?.LightProbesAsset.IsValid == true;
         bool hasLppv = snapshot.Environment?.LightProbeProxyVolumes is { Count: > 0 };
         bool hasApv = snapshot.Environment?.AdaptiveProbeVolumeAsset.IsValid == true;
+        bool hasPlanarProbes = snapshot.Environment?.PlanarReflectionProbes is { Count: > 0 };
+        bool hasLocalVolumetricFogs = snapshot.Environment?.LocalVolumetricFogs is { Count: > 0 };
+        bool hasAdvancedPostFx = snapshot.Environment?.HdrpVolumes != null || snapshot.Environment?.CameraVolumes != null;
 
-        if (!hasEnv && !hasLightmaps && !hasProbes && !hasAnyCookies && !hasUrpDecals && !hasLightProbes && !hasLppv && !hasApv)
+        if (!hasEnv && !hasLightmaps && !hasProbes && !hasAnyCookies && !hasUrpDecals && !hasLightProbes && !hasLppv && !hasApv && !hasPlanarProbes && !hasLocalVolumetricFogs && !hasAdvancedPostFx)
         {
-            _state.EnvironmentLoadCompleted = true;
-            _tryReleaseIdleHeaders(generation);
+            var clearTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await worker.EnqueueUploadAsync(static r =>
+                    {
+                        r.SetAdvancedPostFxStack(null);
+                        r.SetPlanarReflectionProbes(Array.Empty<Scene3DPlanarReflectionProbe>());
+                        r.SetLocalVolumetricFogs(Array.Empty<Scene3DLocalVolumetricFogInfo>());
+                        r.ClearPostFxTextures();
+                    }, prepToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    _logWarningOnce("env:advanced-reset", ex.Message,
+                        $"Advanced post-fx / planar reflection reset skipped: {FormatEnvironmentException(ex)}");
+                }
+                _host.PostToUi(() =>
+                {
+                    if (generation != _state.Generation || _host.IsClosingOrClosed) return;
+                    _state.EnvironmentLoadCompleted = true;
+                    _tryReleaseIdleHeaders(generation);
+                }, Scene3DUiDispatchPriority.Normal);
+            }, prepToken);
+            TrackTask(clearTask);
             return;
         }
 
@@ -314,6 +343,12 @@ internal sealed class Scene3DEnvironmentCoordinator
             anyEnvUploaded |= await LoadAdaptiveProbeVolumeAsync(
                 worker, session, env, prepToken, err => fatalError = err).ConfigureAwait(false);
 
+            anyEnvUploaded |= await LoadAdvancedPostFxAndPlanarProbesAsync(
+                worker, env, prepToken, err => fatalError = err).ConfigureAwait(false);
+
+            anyEnvUploaded |= await LoadPostFxTexturesAsync(
+                worker, session, env, cache, prepToken, err => fatalError = err).ConfigureAwait(false);
+
             anyEnvUploaded |= await LoadEnvironmentReflectionCubemapAsync(
                 worker, session, env, cache, effectiveLinearColorSpace, prepToken, err => fatalError = err).ConfigureAwait(false);
 
@@ -439,6 +474,22 @@ internal sealed class Scene3DEnvironmentCoordinator
         return false;
     }
 
+    internal static IEnumerable<Scene3DAssetRef> EnumerateSkyCubemaps(Scene3DHdrpVolumeStack stack)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (stack.DefaultProfile?.HdriSky?.Cubemap is { IsValid: true } profile)
+        {
+            seen.Add(profile.EffectiveUniqueId);
+            yield return profile;
+        }
+        if (stack.Volumes == null) yield break;
+        foreach (var volume in stack.Volumes)
+        {
+            if (volume?.HdriSky?.Cubemap is { IsValid: true } cube && seen.Add(cube.EffectiveUniqueId))
+                yield return cube;
+        }
+    }
+
     private async Task<(bool HasSky, bool Uploaded)> LoadHdrpVolumeSkyCubemapsAsync(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
@@ -457,27 +508,16 @@ internal sealed class Scene3DEnvironmentCoordinator
         {
             var hdrpSkyCubemaps = new Dictionary<string, ShaderPreviewTexture>(StringComparer.OrdinalIgnoreCase);
 
-            void TryLoadCubemap(Scene3DAssetRef? maybeRef)
+            foreach (var cubeRef in EnumerateSkyCubemaps(hdrpVolumes))
             {
-                if (maybeRef is not { IsValid: true } cubeRef)
-                {
-                    return;
-                }
-
                 string key = cubeRef.EffectiveUniqueId;
-                if (string.IsNullOrWhiteSpace(key) || hdrpSkyCubemaps.ContainsKey(key))
-                {
-                    return;
-                }
-
                 prepToken.ThrowIfCancellationRequested();
                 try
                 {
                     var cubeTex = session.TryPrepareTexture(cubeRef, linearColorSpace: true, cache, prepToken, out _);
-                    if (cubeTex is { Dimension: ShaderPreviewTextureDimension.Cube })
-                    {
-                        hdrpSkyCubemaps[key] = cubeTex;
-                    }
+                    if (cubeTex is not { Dimension: ShaderPreviewTextureDimension.Cube })
+                        throw new InvalidDataException($"Cannot load HDRI sky cubemap '{key}'.");
+                    hdrpSkyCubemaps[key] = cubeTex;
                 }
                 catch (OperationCanceledException)
                 {
@@ -492,15 +532,6 @@ internal sealed class Scene3DEnvironmentCoordinator
                 {
                     _logWarningOnce($"env:hdrpsky:{key}", ex.Message,
                         $"HDRP sky cubemap skipped: {FormatEnvironmentException(ex)}");
-                }
-            }
-
-            TryLoadCubemap(hdrpVolumes.DefaultProfile?.HdriSky?.Cubemap);
-            if (hdrpVolumes.Volumes != null)
-            {
-                for (int i = 0; i < hdrpVolumes.Volumes.Count; i++)
-                {
-                    TryLoadCubemap(hdrpVolumes.Volumes[i]?.HdriSky?.Cubemap);
                 }
             }
 
@@ -784,6 +815,197 @@ internal sealed class Scene3DEnvironmentCoordinator
         return false;
     }
 
+    private async Task<bool> LoadAdvancedPostFxAndPlanarProbesAsync(
+        Scene3DShaderViewWorker worker,
+        Scene3DEnvironmentInfo? env,
+        CancellationToken prepToken,
+        Action<string> setFatalError)
+    {
+        prepToken.ThrowIfCancellationRequested();
+        try
+        {
+            var advancedStack = AdvancedPostFxEvaluator.BuildStackFromEnvironment(env);
+            var planarProbes = env != null
+                ? AdvancedPostFxEvaluator.ConvertPlanarProbes(env.PlanarReflectionProbes)
+                : Array.Empty<Scene3DPlanarReflectionProbe>();
+            var localVolumetricFogs = env?.LocalVolumetricFogs ?? Array.Empty<Scene3DLocalVolumetricFogInfo>();
+            await worker.EnqueueUploadAsync(r =>
+            {
+                r.SetAdvancedPostFxStack(advancedStack);
+                r.SetPlanarReflectionProbes(planarProbes);
+                r.SetLocalVolumetricFogs(localVolumetricFogs);
+            }, prepToken).ConfigureAwait(false);
+            return advancedStack != null || planarProbes.Length > 0 || localVolumetricFogs.Count > 0;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+        {
+            setFatalError(ex.Message);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logWarningOnce("env:advanced-postfx", ex.Message,
+                $"Advanced post-fx / planar reflection setup skipped: {FormatEnvironmentException(ex)}");
+            return false;
+        }
+    }
+
+    internal static List<(Scene3DAssetRef Ref, bool LinearColorSpace, string Label)> CollectPostFxTextures(
+        Scene3DEnvironmentInfo? env)
+    {
+        var requested = new List<(Scene3DAssetRef Ref, bool LinearColorSpace, string Label)>();
+        var seen = new HashSet<(string Key, bool LinearColorSpace)>();
+
+        void AddRef(Scene3DAssetRef? maybeRef, bool linearColorSpace, string label)
+        {
+            if (maybeRef is not { IsValid: true } assetRef)
+            {
+                return;
+            }
+            string key = assetRef.EffectiveUniqueId;
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                return;
+            }
+            if (seen.Add((key.ToLowerInvariant(), linearColorSpace)))
+            {
+                requested.Add((assetRef, linearColorSpace, label));
+            }
+        }
+
+        void CollectFromHdrpVolume(Scene3DHdrpVolume? volume)
+        {
+            if (volume == null)
+            {
+                return;
+            }
+            AddRef(volume.Bloom?.DirtTexture, linearColorSpace: true, "bloom dirt");
+            AddRef(volume.Exposure?.WeightTextureMask, linearColorSpace: false, "exposure weight mask");
+            AddRef(volume.ColorLookup?.Texture, linearColorSpace: false, "color lookup LUT");
+            AddRef(volume.Tonemapping?.CustomParams?.LutTexture, linearColorSpace: false, "tonemapping external LUT");
+            AddRef(volume.Vignette?.MaskTexture, linearColorSpace: false, "vignette mask");
+            AddRef(volume.ChromaticAberration?.SpectralLut, linearColorSpace: true, "chromatic aberration spectral LUT");
+            AddRef(volume.FilmGrain?.CustomTexture, linearColorSpace: false, "film grain custom texture");
+        }
+
+        void CollectFromColorVolume(Scene3DColorVolume? volume)
+        {
+            if (volume == null)
+            {
+                return;
+            }
+            AddRef(volume.Bloom?.DirtTexture, linearColorSpace: true, "bloom dirt");
+            AddRef(volume.Exposure?.WeightTextureMask, linearColorSpace: false, "exposure weight mask");
+            AddRef(volume.ColorLookup?.Texture, linearColorSpace: false, "color lookup LUT");
+            AddRef(volume.TonemappingCustom?.LutTexture, linearColorSpace: false, "tonemapping external LUT");
+            AddRef(volume.Vignette?.MaskTexture, linearColorSpace: false, "vignette mask");
+            AddRef(volume.ChromaticAberration?.SpectralLut, linearColorSpace: true, "chromatic aberration spectral LUT");
+            AddRef(volume.FilmGrain?.CustomTexture, linearColorSpace: false, "film grain custom texture");
+        }
+
+        if (env?.HdrpVolumes is { } hdrpStack)
+        {
+            CollectFromHdrpVolume(hdrpStack.DefaultProfile);
+            if (hdrpStack.Volumes != null)
+            {
+                for (int i = 0; i < hdrpStack.Volumes.Count; i++)
+                {
+                    CollectFromHdrpVolume(hdrpStack.Volumes[i]);
+                }
+            }
+        }
+
+        if (env?.CameraVolumes is { } camStack)
+        {
+            CollectFromColorVolume(camStack.DefaultProfile);
+            if (camStack.Volumes != null)
+            {
+                for (int i = 0; i < camStack.Volumes.Count; i++)
+                {
+                    CollectFromColorVolume(camStack.Volumes[i]);
+                }
+            }
+        }
+
+        if (env?.LocalVolumetricFogs is { } fogs)
+        {
+            for (int i = 0; i < fogs.Count; i++)
+                AddRef(fogs[i].TextureMask, linearColorSpace: false, "volumetric fog density");
+        }
+        return requested;
+    }
+
+    private async Task<bool> LoadPostFxTexturesAsync(
+        Scene3DShaderViewWorker worker,
+        Scene3DShaderAssetSession session,
+        Scene3DEnvironmentInfo? env,
+        ShaderPreviewSceneCache cache,
+        CancellationToken prepToken,
+        Action<string> setFatalError)
+    {
+        prepToken.ThrowIfCancellationRequested();
+        try
+        {
+            var requested = CollectPostFxTextures(env);
+            var uploads = new List<(Scene3DAssetRef Ref, ShaderPreviewTexture Texture, bool LinearColorSpace)>(requested.Count);
+            for (int i = 0; i < requested.Count; i++)
+            {
+                prepToken.ThrowIfCancellationRequested();
+                var (assetRef, linearColorSpace, label) = requested[i];
+                try
+                {
+                    var tex = session.TryPrepareTexture(assetRef, linearColorSpace: linearColorSpace, cache, prepToken, out _);
+                    if (tex == null)
+                        throw new InvalidDataException($"The {label} texture could not be decoded.");
+                    uploads.Add((assetRef, tex, linearColorSpace));
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                {
+                    setFatalError(ex.Message);
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logWarningOnce($"env:postfxtex:{assetRef.EffectiveUniqueId}", ex.Message,
+                        $"Post-FX {label} texture skipped: {FormatEnvironmentException(ex)}");
+                }
+            }
+
+            await worker.EnqueueUploadAsync(r =>
+            {
+                r.ClearPostFxTextures();
+                for (int i = 0; i < uploads.Count; i++)
+                {
+                    r.SetPostFxTexture(uploads[i].Ref, uploads[i].Texture, uploads[i].LinearColorSpace);
+                }
+            }, prepToken).ConfigureAwait(false);
+            return uploads.Count > 0;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+        {
+            setFatalError(ex.Message);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logWarningOnce("env:postfxtex:stage", ex.Message,
+                $"Post-FX texture stage skipped: {FormatEnvironmentException(ex)}");
+            return false;
+        }
+    }
+
     private async Task<bool> LoadEnvironmentReflectionCubemapAsync(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
@@ -815,7 +1037,7 @@ internal sealed class Scene3DEnvironmentCoordinator
             if (reflTex is { Dimension: ShaderPreviewTextureDimension.Cube })
             {
                 await worker.EnqueueUploadAsync(
-                    r => r.SetEnvironmentReflection(reflTex, reflFormat, intensity: 1f),
+                    r => r.SetEnvironmentReflection(reflTex, reflFormat, isHdr: SceneReflectionProbes.IsHdrCubemap(reflFormat, reflTex)),
                     prepToken).ConfigureAwait(false);
                 return true;
             }

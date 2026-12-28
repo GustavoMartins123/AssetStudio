@@ -134,6 +134,24 @@ internal sealed class Scene3DEnvironmentAssetLoader
         }, disposedValue: null);
     }
 
+    public AdvancedSceneEffectsReadResult? TryLoadAdvancedSceneEffects(
+        Scene3DAssetRef sceneAnchor,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_bundleStore.IsDisposed || !sceneAnchor.IsValid)
+        {
+            return null;
+        }
+
+        return _bundleStore.ExecuteUnderReadLock<AdvancedSceneEffectsReadResult?>(() =>
+        {
+            var file = ResolveProbeFile(sceneAnchor, ClassIDType.MonoBehaviour, cancellationToken);
+            return file == null ? null : AdvancedSceneEffectsReader.ReadFromFiles(
+                [file], _mainAssetsManager.TypeTreeStore, cancellationToken);
+        }, disposedValue: null);
+    }
+
     private SerializedFile? ResolveProbeFile(Scene3DAssetRef asset, ClassIDType type, CancellationToken cancellationToken)
     {
         if (!_diskPathResolver.TryGetAssetSource(asset, type, out var fileName, out var originalPath))
@@ -180,12 +198,29 @@ internal sealed class Scene3DEnvironmentAssetLoader
             }
             dimension = ShaderPreviewTextureDimension.Cube;
             sourceFormat = cubemap.Image.m_TextureFormat;
+            lightmapFormat = cubemap.Image.m_LightmapFormat;
         }
         else if (texture is Texture2D tex2d)
         {
             dimension = ShaderPreviewTextureDimension.Texture2D;
             sourceFormat = tex2d.m_TextureFormat;
             lightmapFormat = tex2d.m_LightmapFormat;
+        }
+        else if (texture is Texture3D tex3d)
+        {
+            dimension = ShaderPreviewTextureDimension.Texture3D;
+            sourceFormat = tex3d.m_TextureFormat;
+            if (sourceFormat == default && tex3d.m_Format != 0)
+            {
+                if (Texture2DArray.TryMapGraphicsFormatToTextureFormat(tex3d.m_Format, out var mappedFormat))
+                {
+                    sourceFormat = mappedFormat;
+                }
+                else if (Enum.IsDefined(typeof(TextureFormat), tex3d.m_Format))
+                {
+                    sourceFormat = (TextureFormat)tex3d.m_Format;
+                }
+            }
         }
         else
         {

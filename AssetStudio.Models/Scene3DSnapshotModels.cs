@@ -178,7 +178,731 @@ public readonly record struct Scene3DAssetRef(
         : (IsValid ? $"{SourceFileName}#{PathId}" : string.Empty);
 }
 
-public enum Scene3DTonemapping { None, Neutral, Aces }
+public enum Scene3DTonemapping { None = 0, Neutral = 1, Aces = 2, Custom = 3, External = 4 }
+
+[Flags]
+public enum PostFxEffectFlags : ulong
+{
+    None = 0UL,
+    StopNaN = 1UL << 0,
+    Ssao = 1UL << 1,
+    PlanarReflections = 1UL << 2,
+    ScreenSpaceReflections = 1UL << 3,
+    VolumetricFog = 1UL << 4,
+    Fog = 1UL << 5,
+    Refraction = 1UL << 6,
+    MotionBlur = 1UL << 7,
+    DepthOfField = 1UL << 8,
+    AutoExposure = 1UL << 9,
+    Bloom = 1UL << 10,
+    PaniniProjection = 1UL << 11,
+    LensDistortion = 1UL << 12,
+    ChromaticAberration = 1UL << 13,
+    WhiteBalance = 1UL << 14,
+    ColorAdjustments = 1UL << 15,
+    ChannelMixer = 1UL << 16,
+    LiftGammaGain = 1UL << 17,
+    ShadowsMidtonesHighlights = 1UL << 18,
+    SplitToning = 1UL << 19,
+    ColorCurves = 1UL << 20,
+    ColorLookup = 1UL << 21,
+    Tonemapping = 1UL << 22,
+    Vignette = 1UL << 23,
+    FilmGrain = 1UL << 24,
+    Dithering = 1UL << 25,
+    All = (1UL << 26) - 1UL
+}
+
+public enum PostFxStageKind
+{
+    ScreenSpaceLighting = 0,
+    PreTonemapHdr = 1,
+    Tonemap = 2,
+    PostTonemapLdr = 3
+}
+
+public readonly record struct PostFxIsolationMask(
+    PostFxEffectFlags EnabledFlags,
+    PostFxEffectFlags SoloEffect = PostFxEffectFlags.None)
+{
+    public static PostFxIsolationMask All => new(PostFxEffectFlags.All, PostFxEffectFlags.None);
+    public static PostFxIsolationMask None => new(PostFxEffectFlags.None, PostFxEffectFlags.None);
+    public static PostFxIsolationMask Solo(PostFxEffectFlags effect) => new(effect, effect);
+
+    public bool HasSolo => SoloEffect != PostFxEffectFlags.None;
+
+    public bool IsEnabled(PostFxEffectFlags effect) =>
+        SoloEffect != PostFxEffectFlags.None
+            ? (SoloEffect & effect) != 0
+            : (EnabledFlags & effect) == effect;
+
+    public bool IsStageActive(PostFxEffectFlags effect, bool isHdrStage) =>
+        IsEnabled(effect) && PostFxEffectMetadata.IsHdrStage(effect) == isHdrStage;
+}
+
+public static class PostFxEffectMetadata
+{
+    public static PostFxStageKind GetStage(PostFxEffectFlags effect) => effect switch
+    {
+        PostFxEffectFlags.Ssao or PostFxEffectFlags.PlanarReflections or PostFxEffectFlags.ScreenSpaceReflections
+            or PostFxEffectFlags.VolumetricFog or PostFxEffectFlags.Fog or PostFxEffectFlags.Refraction
+            => PostFxStageKind.ScreenSpaceLighting,
+        PostFxEffectFlags.Tonemapping => PostFxStageKind.Tonemap,
+        PostFxEffectFlags.FilmGrain or PostFxEffectFlags.Dithering
+            => PostFxStageKind.PostTonemapLdr,
+        PostFxEffectFlags.None => PostFxStageKind.PreTonemapHdr,
+        _ => PostFxStageKind.PreTonemapHdr
+    };
+
+    public static bool IsHdrStage(PostFxEffectFlags effect) =>
+        GetStage(effect) is PostFxStageKind.ScreenSpaceLighting or PostFxStageKind.PreTonemapHdr;
+}
+
+public readonly record struct Scene3DColorCurvePoint(
+    float Time,
+    float Value,
+    float InTangent = 0f,
+    float OutTangent = 0f);
+
+public sealed record Scene3DColorCurve(
+    Scene3DColorCurvePoint[] Points,
+    bool Loop = false,
+    float ZeroValue = 0f)
+{
+    public static Scene3DColorCurve IdentityLinear { get; } = new(
+        [new Scene3DColorCurvePoint(0f, 0f, 1f, 1f), new Scene3DColorCurvePoint(1f, 1f, 1f, 1f)],
+        Loop: false,
+        ZeroValue: 0f);
+
+    public static Scene3DColorCurve IdentityHueSat { get; } = new(
+        Array.Empty<Scene3DColorCurvePoint>(),
+        Loop: true,
+        ZeroValue: 0.5f);
+
+    public bool HasPoints => Points is { Length: > 0 };
+
+    public float Evaluate(float x)
+    {
+        if (Points is not { Length: > 0 } pts)
+        {
+            return ZeroValue;
+        }
+        float safeX = float.IsFinite(x) ? x : 0f;
+        if (Loop)
+        {
+            safeX -= MathF.Floor(safeX);
+        }
+        if (pts.Length == 1)
+        {
+            return float.IsFinite(pts[0].Value) ? pts[0].Value : ZeroValue;
+        }
+
+        if (!Loop)
+        {
+            if (safeX <= pts[0].Time) return pts[0].Value;
+            int last = pts.Length - 1;
+            if (safeX >= pts[last].Time) return pts[last].Value;
+            for (int i = 1; i < pts.Length; i++)
+            {
+                if (safeX <= pts[i].Time)
+                {
+                    return EvaluateSegment(pts[i - 1], pts[i], safeX);
+                }
+            }
+            return pts[last].Value;
+        }
+
+        int n = pts.Length;
+        for (int i = 0; i < n; i++)
+        {
+            var p0 = pts[i];
+            var p1 = i + 1 < n ? pts[i + 1] : new Scene3DColorCurvePoint(pts[0].Time + 1f, pts[0].Value, pts[0].InTangent, pts[0].OutTangent);
+            float q = safeX < pts[0].Time ? safeX + 1f : safeX;
+            if (q >= p0.Time && q <= p1.Time)
+            {
+                return EvaluateSegment(p0, p1, q);
+            }
+        }
+        return pts[0].Value;
+    }
+
+    public void BakeRow(Span<float> destination, float minX = 0f, float maxX = 1f)
+    {
+        if (destination.IsEmpty) return;
+        if (destination.Length == 1)
+        {
+            destination[0] = Evaluate(minX);
+            return;
+        }
+        float span = maxX - minX;
+        float inv = 1f / (destination.Length - 1);
+        for (int i = 0; i < destination.Length; i++)
+        {
+            destination[i] = Evaluate(minX + span * (i * inv));
+        }
+    }
+
+    public static Scene3DColorCurve Lerp(Scene3DColorCurve a, Scene3DColorCurve b, float w)
+    {
+        float t = float.IsFinite(w) ? Math.Clamp(w, 0f, 1f) : 0f;
+        if (t <= 0f) return a;
+        if (t >= 1f) return b;
+        if (!a.HasPoints && !b.HasPoints)
+        {
+            return new Scene3DColorCurve(Array.Empty<Scene3DColorCurvePoint>(), a.Loop || b.Loop, float.Lerp(a.ZeroValue, b.ZeroValue, t));
+        }
+        var times = new List<float>((a.Points?.Length ?? 0) + (b.Points?.Length ?? 0));
+        if (a.Points != null)
+        {
+            for (int i = 0; i < a.Points.Length; i++) times.Add(a.Points[i].Time);
+        }
+        if (b.Points != null)
+        {
+            for (int i = 0; i < b.Points.Length; i++) times.Add(b.Points[i].Time);
+        }
+        times.Sort();
+        var merged = new List<Scene3DColorCurvePoint>(times.Count);
+        for (int i = 0; i < times.Count; i++)
+        {
+            float tm = times[i];
+            if (merged.Count > 0 && MathF.Abs(tm - merged[^1].Time) <= 1e-5f) continue;
+            float va = a.Evaluate(tm);
+            float vb = b.Evaluate(tm);
+            merged.Add(new Scene3DColorCurvePoint(tm, float.Lerp(va, vb, t)));
+        }
+        return new Scene3DColorCurve(merged.ToArray(), a.Loop || b.Loop, float.Lerp(a.ZeroValue, b.ZeroValue, t));
+    }
+
+    private static float EvaluateSegment(Scene3DColorCurvePoint p0, Scene3DColorCurvePoint p1, float x)
+    {
+        float dt = p1.Time - p0.Time;
+        if (!float.IsFinite(dt) || dt <= 1e-6f)
+        {
+            return p1.Value;
+        }
+        float u = (x - p0.Time) / dt;
+        if (p0.OutTangent == 0f && p1.InTangent == 0f)
+        {
+            return p0.Value + (p1.Value - p0.Value) * u;
+        }
+        if (!float.IsFinite(p0.OutTangent) || !float.IsFinite(p1.InTangent))
+        {
+            return p0.Value;
+        }
+        float u2 = u * u;
+        float u3 = u2 * u;
+        float h00 = 2f * u3 - 3f * u2 + 1f;
+        float h10 = u3 - 2f * u2 + u;
+        float h01 = -2f * u3 + 3f * u2;
+        float h11 = u3 - u2;
+        float v = h00 * p0.Value + h10 * (p0.OutTangent * dt) + h01 * p1.Value + h11 * (p1.InTangent * dt);
+        return float.IsFinite(v) ? v : p0.Value + (p1.Value - p0.Value) * u;
+    }
+}
+
+public sealed record Scene3DColorCurvesState(
+    Scene3DColorCurve? Master = null,
+    Scene3DColorCurve? Red = null,
+    Scene3DColorCurve? Green = null,
+    Scene3DColorCurve? Blue = null,
+    Scene3DColorCurve? HueVsHue = null,
+    Scene3DColorCurve? HueVsSat = null,
+    Scene3DColorCurve? SatVsSat = null,
+    Scene3DColorCurve? LumVsSat = null)
+{
+    public static Scene3DColorCurvesState Default { get; } = new();
+
+    public bool HasAnyCurve =>
+        Master is { HasPoints: true }
+        || Red is { HasPoints: true }
+        || Green is { HasPoints: true }
+        || Blue is { HasPoints: true }
+        || HueVsHue is { HasPoints: true }
+        || HueVsSat is { HasPoints: true }
+        || SatVsSat is { HasPoints: true }
+        || LumVsSat is { HasPoints: true };
+
+    public void BakeLut(Span<NumericsVector4> rows, int width)
+    {
+        if (width <= 0 || rows.Length < width * 2) return;
+        var master = Master ?? Scene3DColorCurve.IdentityLinear;
+        var red = Red ?? Scene3DColorCurve.IdentityLinear;
+        var green = Green ?? Scene3DColorCurve.IdentityLinear;
+        var blue = Blue ?? Scene3DColorCurve.IdentityLinear;
+        var hvh = HueVsHue ?? Scene3DColorCurve.IdentityHueSat;
+        var hvs = HueVsSat ?? Scene3DColorCurve.IdentityHueSat;
+        var svs = SatVsSat ?? Scene3DColorCurve.IdentityHueSat;
+        var lvs = LumVsSat ?? Scene3DColorCurve.IdentityHueSat;
+        float inv = width > 1 ? 1f / (width - 1) : 0f;
+        for (int i = 0; i < width; i++)
+        {
+            float x = i * inv;
+            rows[i] = new NumericsVector4(red.Evaluate(x), green.Evaluate(x), blue.Evaluate(x), master.Evaluate(x));
+            rows[width + i] = new NumericsVector4(hvh.Evaluate(x), hvs.Evaluate(x), svs.Evaluate(x), lvs.Evaluate(x));
+        }
+    }
+}
+
+public sealed record Scene3DColorCurvesOverride(
+    Scene3DColorCurve? Master = null,
+    Scene3DColorCurve? Red = null,
+    Scene3DColorCurve? Green = null,
+    Scene3DColorCurve? Blue = null,
+    Scene3DColorCurve? HueVsHue = null,
+    Scene3DColorCurve? HueVsSat = null,
+    Scene3DColorCurve? SatVsSat = null,
+    Scene3DColorCurve? LumVsSat = null)
+{
+    public bool HasAnyOverride =>
+        Master != null || Red != null || Green != null || Blue != null
+        || HueVsHue != null || HueVsSat != null || SatVsSat != null || LumVsSat != null;
+}
+
+public readonly record struct Scene3DChannelMixerState(
+    NumericsVector3 RedOut,
+    NumericsVector3 GreenOut,
+    NumericsVector3 BlueOut)
+{
+    public static Scene3DChannelMixerState Default => new(
+        new NumericsVector3(1f, 0f, 0f),
+        new NumericsVector3(0f, 1f, 0f),
+        new NumericsVector3(0f, 0f, 1f));
+
+    public bool IsIdentity =>
+        (RedOut - new NumericsVector3(1f, 0f, 0f)).LengthSquared() <= 1e-8f
+        && (GreenOut - new NumericsVector3(0f, 1f, 0f)).LengthSquared() <= 1e-8f
+        && (BlueOut - new NumericsVector3(0f, 0f, 1f)).LengthSquared() <= 1e-8f;
+}
+
+public sealed record Scene3DChannelMixerOverride(
+    float? RedOutRedIn = null,
+    float? RedOutGreenIn = null,
+    float? RedOutBlueIn = null,
+    float? GreenOutRedIn = null,
+    float? GreenOutGreenIn = null,
+    float? GreenOutBlueIn = null,
+    float? BlueOutRedIn = null,
+    float? BlueOutGreenIn = null,
+    float? BlueOutBlueIn = null)
+{
+    public bool HasAnyOverride =>
+        RedOutRedIn.HasValue || RedOutGreenIn.HasValue || RedOutBlueIn.HasValue
+        || GreenOutRedIn.HasValue || GreenOutGreenIn.HasValue || GreenOutBlueIn.HasValue
+        || BlueOutRedIn.HasValue || BlueOutGreenIn.HasValue || BlueOutBlueIn.HasValue;
+}
+
+public readonly record struct Scene3DColorLookupState(
+    Scene3DAssetRef Texture,
+    float Contribution,
+    bool IsLogHdr = false,
+    bool Is3D = false)
+{
+    public static Scene3DColorLookupState Default => new(Scene3DAssetRef.Empty, 0f, false, false);
+    public bool IsActive => Texture.IsValid && float.IsFinite(Contribution) && Contribution > 0f;
+}
+
+public sealed record Scene3DColorLookupOverride(
+    Scene3DAssetRef? Texture = null,
+    float? Contribution = null,
+    bool? IsLogHdr = null,
+    bool? Is3D = null)
+{
+    public bool HasAnyOverride => Texture.HasValue || Contribution.HasValue || IsLogHdr.HasValue || Is3D.HasValue;
+}
+
+public readonly record struct Scene3DTonemappingCustomParams(
+    float ToeStrength = 0f,
+    float ToeLength = 0.5f,
+    float ShoulderStrength = 0f,
+    float ShoulderLength = 0.5f,
+    float ShoulderAngle = 0f,
+    float Gamma = 1f,
+    Scene3DAssetRef LutTexture = default,
+    float LutContribution = 1f)
+{
+    public Scene3DAssetRef? LutTextureOverride { get; init; }
+    public static Scene3DTonemappingCustomParams Default => new(0f, 0.5f, 0f, 0.5f, 0f, 1f, Scene3DAssetRef.Empty, 1f);
+}
+
+public readonly record struct Scene3DPaniniProjectionState(
+    float Distance,
+    float CropToFit)
+{
+    public static Scene3DPaniniProjectionState Default => new(0f, 1f);
+    public bool IsActive => float.IsFinite(Distance) && Distance > 0f;
+}
+
+public sealed record Scene3DPaniniProjectionOverride(
+    float? Distance = null,
+    float? CropToFit = null)
+{
+    public bool HasAnyOverride => Distance.HasValue || CropToFit.HasValue;
+}
+
+public readonly record struct Scene3DSplitToningState(
+    NumericsVector3 ShadowsColor,
+    NumericsVector3 HighlightsColor,
+    float Balance)
+{
+    public static readonly NumericsVector3 NeutralGray = new(0.5f, 0.5f, 0.5f);
+    public static Scene3DSplitToningState Default => new(NeutralGray, NeutralGray, 0f);
+    public bool IsActive =>
+        NumericsVector3.DistanceSquared(ShadowsColor, NeutralGray) > 1e-6f
+        || NumericsVector3.DistanceSquared(HighlightsColor, NeutralGray) > 1e-6f
+        || MathF.Abs(Balance) > 1e-4f;
+}
+
+public sealed record Scene3DSplitToningOverride(
+    NumericsVector3? ShadowsColor = null,
+    NumericsVector3? HighlightsColor = null,
+    float? Balance = null)
+{
+    public bool HasAnyOverride => ShadowsColor.HasValue || HighlightsColor.HasValue || Balance.HasValue;
+}
+
+public readonly record struct Scene3DDofState(
+    int Mode,
+    float GaussianStart,
+    float GaussianEnd,
+    float GaussianMaxRadius,
+    float FocusDistance,
+    float FocalLength,
+    float Aperture,
+    float NearFocusStart,
+    float NearFocusEnd,
+    float FarFocusStart,
+    float FarFocusEnd,
+    float NearMaxBlur,
+    float FarMaxBlur,
+    int BladeCount = 5,
+    float BladeCurvature = 1f,
+    float BladeRotation = 0f,
+    bool HighQualitySampling = false)
+{
+    public static Scene3DDofState Default => new(0, 10f, 30f, 1f, 10f, 50f, 5.6f, 0f, 4f, 10f, 20f, 4f, 8f);
+    public bool IsActive => Mode != 0;
+}
+
+public sealed record Scene3DDofOverride(
+    int? Mode = null,
+    float? GaussianStart = null,
+    float? GaussianEnd = null,
+    float? GaussianMaxRadius = null,
+    float? FocusDistance = null,
+    float? FocalLength = null,
+    float? Aperture = null,
+    float? NearFocusStart = null,
+    float? NearFocusEnd = null,
+    float? FarFocusStart = null,
+    float? FarFocusEnd = null,
+    float? NearMaxBlur = null,
+    float? FarMaxBlur = null,
+    int? BladeCount = null,
+    float? BladeCurvature = null,
+    float? BladeRotation = null,
+    bool? HighQualitySampling = null)
+{
+    public bool HasAnyOverride =>
+        Mode.HasValue || GaussianStart.HasValue || GaussianEnd.HasValue || GaussianMaxRadius.HasValue
+        || FocusDistance.HasValue || FocalLength.HasValue || Aperture.HasValue
+        || NearFocusStart.HasValue || NearFocusEnd.HasValue || FarFocusStart.HasValue || FarFocusEnd.HasValue
+        || NearMaxBlur.HasValue || FarMaxBlur.HasValue
+        || BladeCount.HasValue || BladeCurvature.HasValue || BladeRotation.HasValue || HighQualitySampling.HasValue;
+}
+
+public readonly record struct Scene3DMotionBlurState(
+    float Intensity,
+    float Clamp,
+    float MinimumVelocity,
+    float MaximumVelocity,
+    float ShutterAngle,
+    int Quality,
+    int SampleCount = 0)
+{
+    public static Scene3DMotionBlurState Default => new(0f, 0.05f, 0f, 0f, 180f, 1, 0);
+    public bool IsActive => (float.IsFinite(Intensity) && Intensity > 0f) || (float.IsFinite(ShutterAngle) && ShutterAngle > 0f && SampleCount > 0);
+}
+
+public sealed record Scene3DMotionBlurOverride(
+    float? Intensity = null,
+    float? Clamp = null,
+    float? MinimumVelocity = null,
+    float? MaximumVelocity = null,
+    float? ShutterAngle = null,
+    int? Quality = null,
+    int? SampleCount = null)
+{
+    public bool HasAnyOverride =>
+        Intensity.HasValue || Clamp.HasValue || MinimumVelocity.HasValue || MaximumVelocity.HasValue
+        || ShutterAngle.HasValue || Quality.HasValue || SampleCount.HasValue;
+}
+
+public readonly record struct Scene3DChromaticAberrationState(
+    float Intensity,
+    Scene3DAssetRef SpectralLut,
+    int MaxSamples)
+{
+    public static Scene3DChromaticAberrationState Default => new(0f, Scene3DAssetRef.Empty, 3);
+    public bool IsActive => float.IsFinite(Intensity) && Intensity > 0f;
+}
+
+public sealed record Scene3DChromaticAberrationOverride(
+    float? Intensity = null,
+    Scene3DAssetRef? SpectralLut = null,
+    int? MaxSamples = null)
+{
+    public bool HasAnyOverride => Intensity.HasValue || SpectralLut.HasValue || MaxSamples.HasValue;
+}
+
+public readonly record struct Scene3DLensDistortionState(
+    float Intensity,
+    float XMultiplier,
+    float YMultiplier,
+    NumericsVector2 Center,
+    float Scale)
+{
+    public static Scene3DLensDistortionState Default => new(0f, 1f, 1f, new NumericsVector2(0.5f, 0.5f), 1f);
+    public bool IsActive => float.IsFinite(Intensity) && MathF.Abs(Intensity) > 0f;
+}
+
+public sealed record Scene3DLensDistortionOverride(
+    float? Intensity = null,
+    float? XMultiplier = null,
+    float? YMultiplier = null,
+    NumericsVector2? Center = null,
+    float? Scale = null)
+{
+    public bool HasAnyOverride =>
+        Intensity.HasValue || XMultiplier.HasValue || YMultiplier.HasValue || Center.HasValue || Scale.HasValue;
+}
+
+public readonly record struct Scene3DFilmGrainState(
+    int LookupType,
+    float Intensity,
+    float Response,
+    Scene3DAssetRef CustomTexture,
+    float Size = 1f,
+    bool Colored = false)
+{
+    public static Scene3DFilmGrainState Default => new(0, 0f, 0.8f, Scene3DAssetRef.Empty, 1f, false);
+    public bool IsActive => float.IsFinite(Intensity) && Intensity > 0f;
+}
+
+public sealed record Scene3DFilmGrainOverride(
+    int? LookupType = null,
+    float? Intensity = null,
+    float? Response = null,
+    Scene3DAssetRef? CustomTexture = null,
+    float? Size = null,
+    bool? Colored = null)
+{
+    public bool HasAnyOverride =>
+        LookupType.HasValue || Intensity.HasValue || Response.HasValue
+        || CustomTexture.HasValue || Size.HasValue || Colored.HasValue;
+}
+
+public readonly record struct Scene3DExposureState(
+    bool IsAutoExposure,
+    float MinLuminance,
+    float MaxLuminance,
+    float KeyValue,
+    int AdaptationMode,
+    float SpeedUp,
+    float SpeedDown,
+    NumericsVector2 Filtering,
+    Scene3DAssetRef WeightTextureMask = default,
+    int LuminanceSource = 0,
+    bool HistogramUseCurveRemapping = false,
+    bool CenterAroundExposureTarget = false)
+{
+    public static Scene3DExposureState Default => new(false, -9f, 9f, 1f, 0, 2f, 1f, new NumericsVector2(50f, 95f));
+}
+
+public sealed record Scene3DExposureOverride(
+    bool? IsAutoExposure = null,
+    float? MinLuminance = null,
+    float? MaxLuminance = null,
+    float? KeyValue = null,
+    int? AdaptationMode = null,
+    float? SpeedUp = null,
+    float? SpeedDown = null,
+    NumericsVector2? Filtering = null,
+    Scene3DAssetRef? WeightTextureMask = null,
+    int? LuminanceSource = null,
+    bool? HistogramUseCurveRemapping = null,
+    bool? CenterAroundExposureTarget = null)
+{
+    public bool HasAnyOverride =>
+        IsAutoExposure.HasValue || MinLuminance.HasValue || MaxLuminance.HasValue || KeyValue.HasValue
+        || AdaptationMode.HasValue || SpeedUp.HasValue || SpeedDown.HasValue || Filtering.HasValue
+        || WeightTextureMask.HasValue || LuminanceSource.HasValue
+        || HistogramUseCurveRemapping.HasValue || CenterAroundExposureTarget.HasValue;
+}
+
+public readonly record struct Scene3DScreenSpaceReflectionState(
+    bool Enabled,
+    int Algorithm,
+    float MinSmoothness,
+    float SmoothnessFadeStart,
+    int MaxRaySteps,
+    float ScreenFadeDistance,
+    float ObjectThickness,
+    float MaxRayDistance,
+    float Intensity,
+    bool ReflectSky = true)
+{
+    public static Scene3DScreenSpaceReflectionState Default => new(false, 0, 0.5f, 0.6f, 32, 0.1f, 0.05f, 30f, 1f, true);
+    public bool IsActive => Enabled && float.IsFinite(Intensity) && Intensity > 0f && MaxRaySteps > 0;
+}
+
+public sealed record Scene3DScreenSpaceReflectionOverride(
+    bool? Enabled = null,
+    int? Algorithm = null,
+    float? MinSmoothness = null,
+    float? SmoothnessFadeStart = null,
+    int? MaxRaySteps = null,
+    float? ScreenFadeDistance = null,
+    float? ObjectThickness = null,
+    float? MaxRayDistance = null,
+    float? Intensity = null,
+    bool? ReflectSky = null)
+{
+    public bool HasAnyOverride =>
+        Enabled.HasValue || Algorithm.HasValue || MinSmoothness.HasValue || SmoothnessFadeStart.HasValue
+        || MaxRaySteps.HasValue || ScreenFadeDistance.HasValue || ObjectThickness.HasValue
+        || MaxRayDistance.HasValue || Intensity.HasValue || ReflectSky.HasValue;
+}
+
+public readonly record struct Scene3DAmbientOcclusionState(
+    bool Enabled,
+    int Mode,
+    float Intensity,
+    float DirectLightingStrength,
+    float Radius,
+    float SpecularOcclusion,
+    int StepCount,
+    int MaximumRadiusInPixels,
+    float ThicknessModifier,
+    NumericsVector3 ColorLinear,
+    int Quality = 1,
+    int Source = 0,
+    bool Downsample = true)
+{
+    public static Scene3DAmbientOcclusionState Default => new(false, 0, 0f, 0f, 0.5f, 0.5f, 6, 40, 1f, NumericsVector3.Zero);
+    public bool IsActive => Enabled && float.IsFinite(Intensity) && Intensity > 0f;
+}
+
+public sealed record Scene3DAmbientOcclusionOverride(
+    bool? Enabled = null,
+    int? Mode = null,
+    float? Intensity = null,
+    float? DirectLightingStrength = null,
+    float? Radius = null,
+    float? SpecularOcclusion = null,
+    int? StepCount = null,
+    int? MaximumRadiusInPixels = null,
+    float? ThicknessModifier = null,
+    NumericsVector3? ColorLinear = null,
+    int? Quality = null,
+    int? Source = null,
+    bool? Downsample = null)
+{
+    public bool HasAnyOverride =>
+        Enabled.HasValue || Mode.HasValue || Intensity.HasValue || DirectLightingStrength.HasValue
+        || Radius.HasValue || SpecularOcclusion.HasValue || StepCount.HasValue
+        || MaximumRadiusInPixels.HasValue || ThicknessModifier.HasValue || ColorLinear.HasValue
+        || Quality.HasValue || Source.HasValue || Downsample.HasValue;
+}
+
+public readonly record struct Scene3DFogState(
+    bool Enabled,
+    bool EnableVolumetricFog,
+    bool ExcludeSkybox,
+    int ColorMode,
+    NumericsVector3 ColorLinear,
+    NumericsVector3 TintLinear,
+    float MaxFogDistance,
+    float BaseHeight,
+    float MaximumHeight,
+    float MeanFreePath,
+    NumericsVector3 AlbedoLinear,
+    float Anisotropy,
+    float DepthExtent,
+    float SliceDistributionUniformity,
+    float GlobalLightProbeDimmer)
+{
+    public static Scene3DFogState Default => new(
+        false, false, false, 1, new NumericsVector3(0.5f), NumericsVector3.One,
+        5000f, 0f, 50f, 400f, NumericsVector3.One, 0f, 64f, 0.75f, 1f);
+}
+
+public sealed record Scene3DFogOverride(
+    bool? Enabled = null,
+    bool? EnableVolumetricFog = null,
+    bool? ExcludeSkybox = null,
+    int? ColorMode = null,
+    NumericsVector3? ColorLinear = null,
+    NumericsVector3? TintLinear = null,
+    float? MaxFogDistance = null,
+    float? BaseHeight = null,
+    float? MaximumHeight = null,
+    float? MeanFreePath = null,
+    NumericsVector3? AlbedoLinear = null,
+    float? Anisotropy = null,
+    float? DepthExtent = null,
+    float? SliceDistributionUniformity = null,
+    float? GlobalLightProbeDimmer = null)
+{
+    public bool HasAnyOverride =>
+        Enabled.HasValue || EnableVolumetricFog.HasValue || ExcludeSkybox.HasValue || ColorMode.HasValue
+        || ColorLinear.HasValue || TintLinear.HasValue || MaxFogDistance.HasValue || BaseHeight.HasValue
+        || MaximumHeight.HasValue || MeanFreePath.HasValue || AlbedoLinear.HasValue || Anisotropy.HasValue
+        || DepthExtent.HasValue || SliceDistributionUniformity.HasValue || GlobalLightProbeDimmer.HasValue;
+}
+
+public sealed record Scene3DPlanarProbeInfo(
+    string Name,
+    NumericsVector3 PlaneOriginUnity,
+    NumericsVector3 PlaneNormalUnity,
+    NumericsVector3 PlaneRightUnity,
+    NumericsVector3 PlaneForwardUnity,
+    NumericsVector2 HalfExtents,
+    float PlaneThickness = 0.25f,
+    float ClipPlaneOffset = 0.01f,
+    int Resolution = 256,
+    float Intensity = 1f,
+    float Weight = 1f,
+    float BlendDistance = 0.25f,
+    uint LightLayerMask = uint.MaxValue,
+    bool IsEnabled = true,
+    string SourceFileName = "",
+    long GameObjectPathId = 0);
+
+public sealed record Scene3DLocalVolumetricFogInfo(
+    string Name,
+    string SourceFileName,
+    long GameObjectPathId,
+    NumericsVector3 WorldPositionUnity,
+    System.Numerics.Quaternion WorldRotationUnity,
+    NumericsVector3 Size,
+    NumericsVector3 AlbedoLinear,
+    float MeanFreePath,
+    float Anisotropy,
+    Scene3DAssetRef TextureMask = default,
+    NumericsVector3 TextureScrollingSpeed = default,
+    NumericsVector3 TextureTiling = default,
+    float BlendDistance = 0f,
+    NumericsVector3 PositiveFade = default,
+    NumericsVector3 NegativeFade = default,
+    bool InvertFade = false,
+    float DistanceFadeStart = 10000f,
+    float DistanceFadeEnd = 10000f,
+    bool IsEnabled = true,
+    float Priority = 0f)
+{
+    public int BlendingMode { get; init; } = 1;
+    public int FalloffMode { get; init; }
+}
 
 public enum Scene3DRendererFeatureSupportKind
 {
@@ -399,6 +1123,14 @@ public readonly record struct Scene3DUrpBloomState(
     float Clamp,
     NumericsVector3 TintLinear)
 {
+    public float SoftKnee { get; init; } = 0.5f;
+    public float Diffusion { get; init; } = 7f;
+    public float AnamorphicRatio { get; init; }
+    public bool FastMode { get; init; }
+    public bool HighQualityFiltering { get; init; }
+    public Scene3DAssetRef DirtTexture { get; init; }
+    public float DirtIntensity { get; init; }
+
     public static Scene3DUrpBloomState Default => new(false, 0.9f, 0f, 0.7f, 65472f, NumericsVector3.One);
 }
 
@@ -410,6 +1142,13 @@ public readonly record struct Scene3DUrpVignetteState(
     float Smoothness,
     bool Rounded)
 {
+    public int Mode { get; init; }
+    public float Roundness { get; init; } = 1f;
+    public float Opacity { get; init; } = 1f;
+    public Scene3DAssetRef MaskTexture { get; init; }
+
+    internal bool IsActive => Enabled && (Mode == 1 ? Opacity > 0f && MaskTexture.IsValid : Intensity > 0f);
+
     public static Scene3DUrpVignetteState Default => new(false, NumericsVector3.Zero, new NumericsVector2(0.5f, 0.5f), 0f, 0.2f, false);
 }
 
@@ -450,13 +1189,28 @@ public sealed record Scene3DUrpBloomOverride(
     float? Clamp = null,
     NumericsVector3? TintLinear = null)
 {
+    public float? SoftKnee { get; init; }
+    public float? Diffusion { get; init; }
+    public float? AnamorphicRatio { get; init; }
+    public bool? FastMode { get; init; }
+    public bool? HighQualityFiltering { get; init; }
+    public Scene3DAssetRef? DirtTexture { get; init; }
+    public float? DirtIntensity { get; init; }
+
     public bool HasAnyOverride =>
         Enabled.HasValue
         || Threshold.HasValue
         || Intensity.HasValue
         || Scatter.HasValue
         || Clamp.HasValue
-        || TintLinear.HasValue;
+        || TintLinear.HasValue
+        || SoftKnee.HasValue
+        || Diffusion.HasValue
+        || AnamorphicRatio.HasValue
+        || FastMode.HasValue
+        || HighQualityFiltering.HasValue
+        || DirtTexture.HasValue
+        || DirtIntensity.HasValue;
 }
 
 public sealed record Scene3DUrpVignetteOverride(
@@ -467,13 +1221,22 @@ public sealed record Scene3DUrpVignetteOverride(
     float? Smoothness = null,
     bool? Rounded = null)
 {
+    public int? Mode { get; init; }
+    public float? Roundness { get; init; }
+    public float? Opacity { get; init; }
+    public Scene3DAssetRef? MaskTexture { get; init; }
+
     public bool HasAnyOverride =>
         Enabled.HasValue
         || ColorLinear.HasValue
         || Center.HasValue
         || Intensity.HasValue
         || Smoothness.HasValue
-        || Rounded.HasValue;
+        || Rounded.HasValue
+        || Mode.HasValue
+        || Roundness.HasValue
+        || Opacity.HasValue
+        || MaskTexture.HasValue;
 }
 
 public sealed record Scene3DUrpWhiteBalanceOverride(
@@ -527,25 +1290,91 @@ public readonly record struct Scene3DCameraColor(
     public Scene3DUrpShadowsMidtonesHighlightsState? ShadowsMidtonesHighlightsState { get; init; }
     public Scene3DUrpShadowsMidtonesHighlightsState ShadowsMidtonesHighlights =>
         ShadowsMidtonesHighlightsState ?? Scene3DUrpShadowsMidtonesHighlightsState.Default;
+    public Scene3DChannelMixerState? ChannelMixerState { get; init; }
+    public Scene3DColorCurvesState? ColorCurvesState { get; init; }
+    public Scene3DColorLookupState? ColorLookupState { get; init; }
+    public Scene3DSplitToningState? SplitToningState { get; init; }
+    public Scene3DPaniniProjectionState? PaniniProjectionState { get; init; }
+    public Scene3DTonemappingCustomParams? TonemappingCustom { get; init; }
+    public Scene3DExposureState? ExposureState { get; init; }
+    public Scene3DDofState? DepthOfFieldState { get; init; }
+    public Scene3DMotionBlurState? MotionBlurState { get; init; }
+    public Scene3DChromaticAberrationState? ChromaticAberrationState { get; init; }
+    public Scene3DLensDistortionState? LensDistortionState { get; init; }
+    public Scene3DFilmGrainState? FilmGrainState { get; init; }
+    public Scene3DScreenSpaceReflectionState? ScreenSpaceReflectionState { get; init; }
+    public Scene3DAmbientOcclusionState? AmbientOcclusionState { get; init; }
+    public Scene3DFogState? FogState { get; init; }
+    public bool StopNaN { get; init; }
+    public bool Dithering { get; init; }
 
     public bool HasExtendedPostFx =>
         ColorFilterOverride.HasValue
         || MathF.Abs(HueShift) > 1e-4f
         || (BloomState is { Enabled: true, Intensity: > 1e-5f })
-        || (VignetteState is { Enabled: true, Intensity: > 1e-5f })
+        || Vignette.IsActive
         || WhiteBalanceState.HasValue
         || LiftGammaGainState.HasValue
-        || ShadowsMidtonesHighlightsState.HasValue;
+        || ShadowsMidtonesHighlightsState.HasValue
+        || ChannelMixerState is { IsIdentity: false }
+        || ColorCurvesState is { HasAnyCurve: true }
+        || ColorLookupState is { IsActive: true }
+        || SplitToningState is { IsActive: true }
+        || PaniniProjectionState is { IsActive: true }
+        || Tonemapping is Scene3DTonemapping.Custom or Scene3DTonemapping.External
+        || ExposureState is { IsAutoExposure: true }
+        || DepthOfFieldState is { IsActive: true }
+        || MotionBlurState is { IsActive: true }
+        || ChromaticAberrationState is { IsActive: true }
+        || LensDistortionState is { IsActive: true }
+        || FilmGrainState is { IsActive: true }
+        || ScreenSpaceReflectionState is { IsActive: true }
+        || AmbientOcclusionState is { IsActive: true }
+        || FogState is { Enabled: true }
+        || StopNaN
+        || Dithering;
 
-    // Mode zero belongs to the inspection camera. The URP modes occupy 1..3 (LDR) and 4..6 (HDR).
-    public System.Numerics.Vector4 ShaderParameters => new(
-        MathF.Pow(2f, PostExposure), 1f + Contrast / 100f, 1f + Saturation / 100f,
-        1 + (int)Tonemapping + (HdrGrading ? 3 : 0));
+    // Mode zero belongs to the inspection camera. URP None/Neutral/Aces occupy 1..3 (LDR) and 4..6 (HDR); Custom/External occupy 7..8 (LDR) and 9..10 (HDR).
+    public System.Numerics.Vector4 ShaderParameters
+    {
+        get
+        {
+            float mode = Tonemapping switch
+            {
+                Scene3DTonemapping.Custom => HdrGrading ? 9f : 7f,
+                Scene3DTonemapping.External => HdrGrading ? 10f : 8f,
+                _ => 1 + (int)Tonemapping + (HdrGrading ? 3 : 0)
+            };
+            return new(MathF.Pow(2f, PostExposure), 1f + Contrast / 100f, 1f + Saturation / 100f, mode);
+        }
+    }
 }
 
 public readonly record struct Scene3DVolumeCollider(System.Numerics.Vector3 Center,
     System.Numerics.Quaternion Rotation, System.Numerics.Vector3 Extents, float Radius)
 {
+    internal static float VolumeWeight(bool global, float weight, float blendDistance,
+        IReadOnlyList<Scene3DVolumeCollider>? colliders, NumericsVector3 position)
+    {
+        if (!float.IsFinite(weight) || weight <= 0f) return 0f;
+        weight = Math.Min(weight, 1f);
+        if (global) return weight;
+        if (colliders is not { Count: > 0 }) return 0f;
+
+        float nearestSquared = float.PositiveInfinity;
+        for (int i = 0; i < colliders.Count; i++)
+        {
+            float squared = colliders[i].DistanceSquared(position);
+            if (squared <= 0f) return weight;
+            if (squared < nearestSquared) nearestSquared = squared;
+        }
+
+        // Unity's VolumeManager interpolates the squared closest-point distance.
+        if (!float.IsFinite(blendDistance) || blendDistance <= 0f) return 0f;
+        float blendSquared = blendDistance * blendDistance;
+        return nearestSquared < blendSquared ? weight * (1f - nearestSquared / blendSquared) : 0f;
+    }
+
     public float DistanceSquared(System.Numerics.Vector3 position)
     {
         var local = System.Numerics.Vector3.Transform(position - Center, System.Numerics.Quaternion.Conjugate(Rotation));
@@ -593,6 +1422,8 @@ public sealed record Scene3DColorVolume(float Weight, float BlendDistance, Scene
     float? PostExposure, float? Contrast, float? Saturation, Scene3DTonemapping? Tonemapping)
 {
     public int Layer { get; init; }
+    public float Priority { get; init; }
+    public bool IsGlobal { get; init; } = Colliders == null;
     public Scene3DGroupMembership[] Groups { get; init; } = [];
     public NumericsVector3? ColorFilter { get; init; }
     public float? HueShift { get; init; }
@@ -601,25 +1432,62 @@ public sealed record Scene3DColorVolume(float Weight, float BlendDistance, Scene
     public Scene3DUrpWhiteBalanceOverride? WhiteBalance { get; init; }
     public Scene3DUrpLiftGammaGainOverride? LiftGammaGain { get; init; }
     public Scene3DUrpShadowsMidtonesHighlightsOverride? ShadowsMidtonesHighlights { get; init; }
+    public Scene3DChannelMixerOverride? ChannelMixer { get; init; }
+    public Scene3DColorCurvesOverride? ColorCurves { get; init; }
+    public Scene3DColorLookupOverride? ColorLookup { get; init; }
+    public Scene3DSplitToningOverride? SplitToning { get; init; }
+    public Scene3DPaniniProjectionOverride? PaniniProjection { get; init; }
+    public Scene3DTonemappingCustomParams? TonemappingCustom { get; init; }
+    public Scene3DExposureOverride? Exposure { get; init; }
+    public Scene3DDofOverride? DepthOfField { get; init; }
+    public Scene3DMotionBlurOverride? MotionBlur { get; init; }
+    public Scene3DChromaticAberrationOverride? ChromaticAberration { get; init; }
+    public Scene3DLensDistortionOverride? LensDistortion { get; init; }
+    public Scene3DFilmGrainOverride? FilmGrain { get; init; }
+    public Scene3DScreenSpaceReflectionOverride? ScreenSpaceReflection { get; init; }
+    public Scene3DAmbientOcclusionOverride? AmbientOcclusion { get; init; }
+    public Scene3DFogOverride? Fog { get; init; }
+    public bool? StopNaN { get; init; }
+    public bool? Dithering { get; init; }
 
     public bool HasAnyOverride =>
         PostExposure.HasValue
         || Contrast.HasValue
         || Saturation.HasValue
         || Tonemapping.HasValue
+        || TonemappingCustom.HasValue
         || ColorFilter.HasValue
         || HueShift.HasValue
         || Bloom is { HasAnyOverride: true }
         || Vignette is { HasAnyOverride: true }
         || WhiteBalance is { HasAnyOverride: true }
         || LiftGammaGain is { HasAnyOverride: true }
-        || ShadowsMidtonesHighlights is { HasAnyOverride: true };
+        || ShadowsMidtonesHighlights is { HasAnyOverride: true }
+        || ChannelMixer is { HasAnyOverride: true }
+        || ColorCurves is { HasAnyOverride: true }
+        || ColorLookup is { HasAnyOverride: true }
+        || SplitToning is { HasAnyOverride: true }
+        || PaniniProjection is { HasAnyOverride: true }
+        || Exposure is { HasAnyOverride: true }
+        || DepthOfField is { HasAnyOverride: true }
+        || MotionBlur is { HasAnyOverride: true }
+        || ChromaticAberration is { HasAnyOverride: true }
+        || LensDistortion is { HasAnyOverride: true }
+        || FilmGrain is { HasAnyOverride: true }
+        || ScreenSpaceReflection is { HasAnyOverride: true }
+        || AmbientOcclusion is { HasAnyOverride: true }
+        || Fog is { HasAnyOverride: true }
+        || StopNaN.HasValue
+        || Dithering.HasValue;
 }
 
 public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrading? InspectionGrading,
     IReadOnlyList<Scene3DColorVolume> Volumes)
 {
     public Scene3DColorVolume? DefaultProfile { get; init; }
+    public string? PipelineFamilyName { get; init; }
+    public int PipelineMajorVersion { get; init; }
+    public int PipelineMinorVersion { get; init; }
 
     public Scene3DCameraColor Evaluate(System.Numerics.Vector3 cameraPositionUnity, ReadOnlySpan<int> selections = default,
         Scene3DCameraInfo? camera = null)
@@ -633,6 +1501,7 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
         float contrast = 0f;
         float saturation = 0f;
         var tonemapping = Scene3DTonemapping.None;
+        Scene3DTonemappingCustomParams? tonemappingCustom = null;
         var colorFilter = NumericsVector3.One;
         float hueShift = 0f;
 
@@ -641,6 +1510,22 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
         var whiteBalance = Scene3DUrpWhiteBalanceState.Default;
         var lgg = Scene3DUrpLiftGammaGainState.Default;
         var smh = Scene3DUrpShadowsMidtonesHighlightsState.Default;
+        var channelMixer = Scene3DChannelMixerState.Default;
+        var colorCurves = Scene3DColorCurvesState.Default;
+        var colorLookup = Scene3DColorLookupState.Default;
+        var splitToning = Scene3DSplitToningState.Default;
+        var panini = Scene3DPaniniProjectionState.Default;
+        var exposure = Scene3DExposureState.Default;
+        var dof = Scene3DDofState.Default;
+        var motionBlur = Scene3DMotionBlurState.Default;
+        var chromatic = Scene3DChromaticAberrationState.Default;
+        var lensDistortion = Scene3DLensDistortionState.Default;
+        var filmGrain = Scene3DFilmGrainState.Default;
+        var ssr = Scene3DScreenSpaceReflectionState.Default;
+        var ao = Scene3DAmbientOcclusionState.Default;
+        var fog = Scene3DFogState.Default;
+        bool stopNaN = camera?.StopNaN ?? false;
+        bool dithering = camera?.Hdrp?.Dithering ?? false;
 
         bool hasColorFilter = false;
         bool hasBloom = false;
@@ -648,35 +1533,64 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
         bool hasWhiteBalance = false;
         bool hasLgg = false;
         bool hasSmh = false;
+        bool hasChannelMixer = false;
+        bool hasColorCurves = false;
+        bool hasColorLookup = false;
+        bool hasSplitToning = false;
+        bool hasPanini = false;
+        bool hasExposure = false;
+        bool hasDof = false;
+        bool hasMotionBlur = false;
+        bool hasChromatic = false;
+        bool hasLensDistortion = false;
+        bool hasFilmGrain = false;
+        bool hasSsr = false;
+        bool hasAo = false;
+        bool hasFog = false;
 
         if (DefaultProfile is { } defaultVolume)
         {
-            float defaultWeight = float.IsFinite(defaultVolume.Weight) && defaultVolume.Weight > 0f
-                ? Math.Clamp(defaultVolume.Weight, 0f, 1f)
-                : 1f;
-            ApplyVolume(defaultVolume, defaultWeight);
+            ApplyVolume(defaultVolume, 1f);
         }
 
-        foreach (var volume in Volumes)
+        int volCount = Volumes.Count;
+        bool isSorted = true;
+        for (int i = 1; i < volCount; i++)
         {
-            if ((uint)volume.Layer >= 32u || (grading.Value.LayerMask & (1u << volume.Layer)) == 0) continue;
-            if (!Scene3DGroupMembership.IsActive(volume.Groups, selections)) continue;
-            float weight = float.IsFinite(volume.Weight) ? Math.Clamp(volume.Weight, 0f, 1f) : 0f;
-            if (volume.Colliders is { } colliders)
+            if (Volumes[i].Priority < Volumes[i - 1].Priority)
             {
-                float nearest = float.PositiveInfinity;
-                foreach (var collider in colliders)
-                    nearest = Math.Min(nearest, collider.DistanceSquared(position));
-                float safeBlend = float.IsFinite(volume.BlendDistance) ? MathF.Max(0f, volume.BlendDistance) : 0f;
-                float blendSquared = safeBlend * safeBlend;
-                if (nearest > blendSquared)
-                    continue;
-                if (blendSquared > 0f)
-                    weight *= 1f - nearest / blendSquared;
+                isSorted = false;
+                break;
             }
-            if (weight <= 0f)
-                continue;
-            ApplyVolume(volume, weight);
+        }
+
+        if (isSorted)
+        {
+            for (int i = 0; i < volCount; i++)
+            {
+                ApplyVolumeWithSpatialWeight(Volumes[i], position, grading.Value.LayerMask, selections);
+            }
+        }
+        else
+        {
+            Span<int> order = volCount <= 64 ? stackalloc int[volCount] : new int[volCount];
+            for (int i = 0; i < volCount; i++) order[i] = i;
+            for (int i = 1; i < volCount; i++)
+            {
+                int key = order[i];
+                float keyPriority = Volumes[key].Priority;
+                int j = i - 1;
+                while (j >= 0 && Volumes[order[j]].Priority > keyPriority)
+                {
+                    order[j + 1] = order[j];
+                    j--;
+                }
+                order[j + 1] = key;
+            }
+            for (int i = 0; i < volCount; i++)
+            {
+                ApplyVolumeWithSpatialWeight(Volumes[order[i]], position, grading.Value.LayerMask, selections);
+            }
         }
 
         return new Scene3DCameraColor(postExposure, contrast, saturation, tonemapping, HdrGrading)
@@ -687,8 +1601,35 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
             VignetteState = hasVignette ? vignette : null,
             WhiteBalanceState = hasWhiteBalance ? whiteBalance : null,
             LiftGammaGainState = hasLgg ? lgg : null,
-            ShadowsMidtonesHighlightsState = hasSmh ? smh : null
+            ShadowsMidtonesHighlightsState = hasSmh ? smh : null,
+            ChannelMixerState = hasChannelMixer ? channelMixer : null,
+            ColorCurvesState = hasColorCurves ? colorCurves : null,
+            ColorLookupState = hasColorLookup ? colorLookup : null,
+            SplitToningState = hasSplitToning ? splitToning : null,
+            PaniniProjectionState = hasPanini ? panini : null,
+            TonemappingCustom = tonemappingCustom,
+            ExposureState = hasExposure ? exposure : null,
+            DepthOfFieldState = hasDof ? dof : null,
+            MotionBlurState = hasMotionBlur ? motionBlur : null,
+            ChromaticAberrationState = hasChromatic ? chromatic : null,
+            LensDistortionState = hasLensDistortion ? lensDistortion : null,
+            FilmGrainState = hasFilmGrain ? filmGrain : null,
+            ScreenSpaceReflectionState = hasSsr ? ssr : null,
+            AmbientOcclusionState = hasAo ? ao : null,
+            FogState = hasFog ? fog : null,
+            StopNaN = stopNaN,
+            Dithering = dithering
         };
+
+        void ApplyVolumeWithSpatialWeight(Scene3DColorVolume volume, NumericsVector3 pos, uint layerMask, ReadOnlySpan<int> sel)
+        {
+            if ((uint)volume.Layer >= 32u || (layerMask & (1u << volume.Layer)) == 0) return;
+            if (!Scene3DGroupMembership.IsActive(volume.Groups, sel)) return;
+            float weight = Scene3DVolumeCollider.VolumeWeight(volume.IsGlobal, volume.Weight,
+                volume.BlendDistance, volume.Colliders, pos);
+            if (weight <= 0f) return;
+            ApplyVolume(volume, weight);
+        }
 
         void ApplyVolume(Scene3DColorVolume volume, float weight)
         {
@@ -700,6 +1641,27 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
                 saturation = float.Lerp(saturation, sat, weight);
             if (volume.Tonemapping is { } tm)
                 tonemapping = tm;
+            if (volume.TonemappingCustom is { } tmc)
+            {
+                var prev = tonemappingCustom ?? Scene3DTonemappingCustomParams.Default;
+                var nextLut = weight > 0f
+                    ? (tmc.LutTextureOverride.HasValue
+                        ? tmc.LutTextureOverride.Value
+                        : (tmc.LutTexture.IsValid ? tmc.LutTexture : prev.LutTexture))
+                    : prev.LutTexture;
+                tonemappingCustom = new Scene3DTonemappingCustomParams(
+                    LerpFinite(prev.ToeStrength, tmc.ToeStrength, weight),
+                    LerpFinite(prev.ToeLength, tmc.ToeLength, weight),
+                    LerpFinite(prev.ShoulderStrength, tmc.ShoulderStrength, weight),
+                    LerpFinite(prev.ShoulderLength, tmc.ShoulderLength, weight),
+                    LerpFinite(prev.ShoulderAngle, tmc.ShoulderAngle, weight),
+                    LerpFinite(prev.Gamma, tmc.Gamma, weight),
+                    nextLut,
+                    LerpFinite(prev.LutContribution, tmc.LutContribution, weight))
+                {
+                    LutTextureOverride = tmc.LutTextureOverride.HasValue ? tmc.LutTextureOverride : prev.LutTextureOverride
+                };
+            }
             if (volume.ColorFilter is { } cf)
             {
                 colorFilter = NumericsVector3.Lerp(colorFilter, SanitizeVec3(cf, colorFilter), weight);
@@ -710,25 +1672,51 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
 
             if (volume.Bloom is { HasAnyOverride: true } b)
             {
-                bool enabled = b.Enabled ?? (b.Intensity is > 0f ? true : bloom.Enabled);
+                bool enabled = b.Enabled ?? (b.Intensity is > 0f || bloom.Enabled);
                 float threshold = b.Threshold is { } bt && float.IsFinite(bt) ? float.Lerp(bloom.Threshold, bt, weight) : bloom.Threshold;
                 float intensity = b.Intensity is { } bi && float.IsFinite(bi) ? float.Lerp(bloom.Intensity, bi, weight) : bloom.Intensity;
                 float scatter = b.Scatter is { } bs && float.IsFinite(bs) ? float.Lerp(bloom.Scatter, bs, weight) : bloom.Scatter;
                 float clamp = b.Clamp is { } bc && float.IsFinite(bc) ? float.Lerp(bloom.Clamp, bc, weight) : bloom.Clamp;
                 var tint = b.TintLinear is { } btl ? NumericsVector3.Lerp(bloom.TintLinear, SanitizeVec3(btl, bloom.TintLinear), weight) : bloom.TintLinear;
-                bloom = new Scene3DUrpBloomState(enabled, threshold, intensity, scatter, clamp, tint);
+                float softKnee = b.SoftKnee is { } bsk && float.IsFinite(bsk) ? float.Lerp(bloom.SoftKnee, bsk, weight) : bloom.SoftKnee;
+                float diffusion = b.Diffusion is { } bd && float.IsFinite(bd) ? float.Lerp(bloom.Diffusion, bd, weight) : bloom.Diffusion;
+                float anamorphic = b.AnamorphicRatio is { } ba && float.IsFinite(ba) ? float.Lerp(bloom.AnamorphicRatio, ba, weight) : bloom.AnamorphicRatio;
+                bool fastMode = b.FastMode.HasValue ? b.FastMode.Value : bloom.FastMode;
+                bool hq = b.HighQualityFiltering.HasValue ? b.HighQualityFiltering.Value : bloom.HighQualityFiltering;
+                var dirtTex = b.DirtTexture.HasValue ? b.DirtTexture.Value : bloom.DirtTexture;
+                float dirtInt = b.DirtIntensity is { } bdi && float.IsFinite(bdi) ? float.Lerp(bloom.DirtIntensity, bdi, weight) : bloom.DirtIntensity;
+                bloom = new Scene3DUrpBloomState(enabled, threshold, intensity, scatter, clamp, tint)
+                {
+                    SoftKnee = softKnee,
+                    Diffusion = diffusion,
+                    AnamorphicRatio = anamorphic,
+                    FastMode = fastMode,
+                    HighQualityFiltering = hq,
+                    DirtTexture = dirtTex,
+                    DirtIntensity = dirtInt
+                };
                 hasBloom = true;
             }
 
             if (volume.Vignette is { HasAnyOverride: true } v)
             {
-                bool enabled = v.Enabled ?? (v.Intensity is > 0f ? true : vignette.Enabled);
                 var color = v.ColorLinear is { } vc ? NumericsVector3.Lerp(vignette.ColorLinear, SanitizeVec3(vc, vignette.ColorLinear), weight) : vignette.ColorLinear;
                 var center = v.Center is { } vctr ? NumericsVector2.Lerp(vignette.Center, SanitizeVec2(vctr, vignette.Center), weight) : vignette.Center;
                 float intensity = v.Intensity is { } vi && float.IsFinite(vi) ? float.Lerp(vignette.Intensity, vi, weight) : vignette.Intensity;
                 float smoothness = v.Smoothness is { } vs && float.IsFinite(vs) ? float.Lerp(vignette.Smoothness, vs, weight) : vignette.Smoothness;
-                bool rounded = v.Rounded ?? vignette.Rounded;
-                vignette = new Scene3DUrpVignetteState(enabled, color, center, intensity, smoothness, rounded);
+                bool rounded = v.Rounded.HasValue ? v.Rounded.Value : vignette.Rounded;
+                int mode = v.Mode.HasValue ? v.Mode.Value : vignette.Mode;
+                float roundness = v.Roundness is { } vr && float.IsFinite(vr) ? float.Lerp(vignette.Roundness, vr, weight) : vignette.Roundness;
+                float opacity = v.Opacity is { } vo && float.IsFinite(vo) ? float.Lerp(vignette.Opacity, vo, weight) : vignette.Opacity;
+                var maskTex = v.MaskTexture.HasValue ? v.MaskTexture.Value : vignette.MaskTexture;
+                bool enabled = v.Enabled ?? (mode == 1 ? opacity > 0f && maskTex.IsValid : intensity > 0f);
+                vignette = new Scene3DUrpVignetteState(enabled, color, center, intensity, smoothness, rounded)
+                {
+                    Mode = mode,
+                    Roundness = roundness,
+                    Opacity = opacity,
+                    MaskTexture = maskTex
+                };
                 hasVignette = true;
             }
 
@@ -761,7 +1749,219 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
                 smh = new Scene3DUrpShadowsMidtonesHighlightsState(shadows, midtones, highlights, sStart, sEnd, hStart, hEnd);
                 hasSmh = true;
             }
+
+            if (volume.ChannelMixer is { HasAnyOverride: true } cm)
+            {
+                var rOut = new NumericsVector3(
+                    LerpOptionalFinite(channelMixer.RedOut.X, cm.RedOutRedIn, weight),
+                    LerpOptionalFinite(channelMixer.RedOut.Y, cm.RedOutGreenIn, weight),
+                    LerpOptionalFinite(channelMixer.RedOut.Z, cm.RedOutBlueIn, weight));
+                var gOut = new NumericsVector3(
+                    LerpOptionalFinite(channelMixer.GreenOut.X, cm.GreenOutRedIn, weight),
+                    LerpOptionalFinite(channelMixer.GreenOut.Y, cm.GreenOutGreenIn, weight),
+                    LerpOptionalFinite(channelMixer.GreenOut.Z, cm.GreenOutBlueIn, weight));
+                var bOut = new NumericsVector3(
+                    LerpOptionalFinite(channelMixer.BlueOut.X, cm.BlueOutRedIn, weight),
+                    LerpOptionalFinite(channelMixer.BlueOut.Y, cm.BlueOutGreenIn, weight),
+                    LerpOptionalFinite(channelMixer.BlueOut.Z, cm.BlueOutBlueIn, weight));
+                channelMixer = new Scene3DChannelMixerState(rOut, gOut, bOut);
+                hasChannelMixer = true;
+            }
+
+            if (volume.ColorCurves is { HasAnyOverride: true } cc)
+            {
+                colorCurves = new Scene3DColorCurvesState(
+                    cc.Master != null ? Scene3DColorCurve.Lerp(colorCurves.Master ?? Scene3DColorCurve.IdentityLinear, cc.Master, weight) : colorCurves.Master,
+                    cc.Red != null ? Scene3DColorCurve.Lerp(colorCurves.Red ?? Scene3DColorCurve.IdentityLinear, cc.Red, weight) : colorCurves.Red,
+                    cc.Green != null ? Scene3DColorCurve.Lerp(colorCurves.Green ?? Scene3DColorCurve.IdentityLinear, cc.Green, weight) : colorCurves.Green,
+                    cc.Blue != null ? Scene3DColorCurve.Lerp(colorCurves.Blue ?? Scene3DColorCurve.IdentityLinear, cc.Blue, weight) : colorCurves.Blue,
+                    cc.HueVsHue != null ? Scene3DColorCurve.Lerp(colorCurves.HueVsHue ?? Scene3DColorCurve.IdentityHueSat, cc.HueVsHue, weight) : colorCurves.HueVsHue,
+                    cc.HueVsSat != null ? Scene3DColorCurve.Lerp(colorCurves.HueVsSat ?? Scene3DColorCurve.IdentityHueSat, cc.HueVsSat, weight) : colorCurves.HueVsSat,
+                    cc.SatVsSat != null ? Scene3DColorCurve.Lerp(colorCurves.SatVsSat ?? Scene3DColorCurve.IdentityHueSat, cc.SatVsSat, weight) : colorCurves.SatVsSat,
+                    cc.LumVsSat != null ? Scene3DColorCurve.Lerp(colorCurves.LumVsSat ?? Scene3DColorCurve.IdentityHueSat, cc.LumVsSat, weight) : colorCurves.LumVsSat);
+                hasColorCurves = true;
+            }
+
+            if (volume.ColorLookup is { HasAnyOverride: true } lut)
+            {
+                colorLookup = new Scene3DColorLookupState(
+                    lut.Texture.HasValue ? lut.Texture.Value : colorLookup.Texture,
+                    LerpOptionalFinite(colorLookup.Contribution, lut.Contribution, weight),
+                    lut.IsLogHdr.HasValue ? lut.IsLogHdr.Value : colorLookup.IsLogHdr,
+                    lut.Is3D.HasValue ? lut.Is3D.Value : colorLookup.Is3D);
+                hasColorLookup = true;
+            }
+
+            if (volume.SplitToning is { HasAnyOverride: true } st)
+            {
+                splitToning = new Scene3DSplitToningState(
+                    st.ShadowsColor is { } ss ? NumericsVector3.Lerp(splitToning.ShadowsColor, SanitizeVec3(ss, splitToning.ShadowsColor), weight) : splitToning.ShadowsColor,
+                    st.HighlightsColor is { } hh ? NumericsVector3.Lerp(splitToning.HighlightsColor, SanitizeVec3(hh, splitToning.HighlightsColor), weight) : splitToning.HighlightsColor,
+                    LerpOptionalFinite(splitToning.Balance, st.Balance, weight));
+                hasSplitToning = true;
+            }
+
+            if (volume.PaniniProjection is { HasAnyOverride: true } pp)
+            {
+                panini = new Scene3DPaniniProjectionState(
+                    LerpOptionalFinite(panini.Distance, pp.Distance, weight),
+                    LerpOptionalFinite(panini.CropToFit, pp.CropToFit, weight));
+                hasPanini = true;
+            }
+
+            if (volume.Exposure is { HasAnyOverride: true } ex)
+            {
+                exposure = new Scene3DExposureState(
+                    ex.IsAutoExposure.HasValue ? ex.IsAutoExposure.Value : exposure.IsAutoExposure,
+                    LerpOptionalFinite(exposure.MinLuminance, ex.MinLuminance, weight),
+                    LerpOptionalFinite(exposure.MaxLuminance, ex.MaxLuminance, weight),
+                    LerpOptionalFinite(exposure.KeyValue, ex.KeyValue, weight),
+                    ex.AdaptationMode.HasValue ? ex.AdaptationMode.Value : exposure.AdaptationMode,
+                    LerpOptionalFinite(exposure.SpeedUp, ex.SpeedUp, weight),
+                    LerpOptionalFinite(exposure.SpeedDown, ex.SpeedDown, weight),
+                    ex.Filtering is { } f ? NumericsVector2.Lerp(exposure.Filtering, SanitizeVec2(f, exposure.Filtering), weight) : exposure.Filtering,
+                    ex.WeightTextureMask.HasValue ? ex.WeightTextureMask.Value : exposure.WeightTextureMask,
+                    ex.LuminanceSource.HasValue ? ex.LuminanceSource.Value : exposure.LuminanceSource,
+                    ex.HistogramUseCurveRemapping.HasValue ? ex.HistogramUseCurveRemapping.Value : exposure.HistogramUseCurveRemapping,
+                    ex.CenterAroundExposureTarget.HasValue ? ex.CenterAroundExposureTarget.Value : exposure.CenterAroundExposureTarget);
+                hasExposure = true;
+            }
+
+            if (volume.DepthOfField is { HasAnyOverride: true } df)
+            {
+                dof = new Scene3DDofState(
+                    df.Mode.HasValue ? df.Mode.Value : dof.Mode,
+                    LerpOptionalFinite(dof.GaussianStart, df.GaussianStart, weight),
+                    LerpOptionalFinite(dof.GaussianEnd, df.GaussianEnd, weight),
+                    LerpOptionalFinite(dof.GaussianMaxRadius, df.GaussianMaxRadius, weight),
+                    LerpOptionalFinite(dof.FocusDistance, df.FocusDistance, weight),
+                    LerpOptionalFinite(dof.FocalLength, df.FocalLength, weight),
+                    LerpOptionalFinite(dof.Aperture, df.Aperture, weight),
+                    LerpOptionalFinite(dof.NearFocusStart, df.NearFocusStart, weight),
+                    LerpOptionalFinite(dof.NearFocusEnd, df.NearFocusEnd, weight),
+                    LerpOptionalFinite(dof.FarFocusStart, df.FarFocusStart, weight),
+                    LerpOptionalFinite(dof.FarFocusEnd, df.FarFocusEnd, weight),
+                    LerpOptionalFinite(dof.NearMaxBlur, df.NearMaxBlur, weight),
+                    LerpOptionalFinite(dof.FarMaxBlur, df.FarMaxBlur, weight),
+                    df.BladeCount.HasValue ? Math.Max(3, (int)float.Lerp(dof.BladeCount, df.BladeCount.Value, weight)) : dof.BladeCount,
+                    LerpOptionalFinite(dof.BladeCurvature, df.BladeCurvature, weight),
+                    LerpOptionalFinite(dof.BladeRotation, df.BladeRotation, weight),
+                    df.HighQualitySampling.HasValue ? df.HighQualitySampling.Value : dof.HighQualitySampling);
+                hasDof = true;
+            }
+
+            if (volume.MotionBlur is { HasAnyOverride: true } mb)
+            {
+                motionBlur = new Scene3DMotionBlurState(
+                    LerpOptionalFinite(motionBlur.Intensity, mb.Intensity, weight),
+                    LerpOptionalFinite(motionBlur.Clamp, mb.Clamp, weight),
+                    LerpOptionalFinite(motionBlur.MinimumVelocity, mb.MinimumVelocity, weight),
+                    LerpOptionalFinite(motionBlur.MaximumVelocity, mb.MaximumVelocity, weight),
+                    LerpOptionalFinite(motionBlur.ShutterAngle, mb.ShutterAngle, weight),
+                    mb.Quality.HasValue ? mb.Quality.Value : motionBlur.Quality,
+                    mb.SampleCount.HasValue ? Math.Max(1, (int)float.Lerp(motionBlur.SampleCount, mb.SampleCount.Value, weight)) : motionBlur.SampleCount);
+                hasMotionBlur = true;
+            }
+
+            if (volume.ChromaticAberration is { HasAnyOverride: true } ca)
+            {
+                chromatic = new Scene3DChromaticAberrationState(
+                    LerpOptionalFinite(chromatic.Intensity, ca.Intensity, weight),
+                    ca.SpectralLut.HasValue ? ca.SpectralLut.Value : chromatic.SpectralLut,
+                    ca.MaxSamples.HasValue ? Math.Max(1, (int)float.Lerp(chromatic.MaxSamples, ca.MaxSamples.Value, weight)) : chromatic.MaxSamples);
+                hasChromatic = true;
+            }
+
+            if (volume.LensDistortion is { HasAnyOverride: true } ld)
+            {
+                lensDistortion = new Scene3DLensDistortionState(
+                    LerpOptionalFinite(lensDistortion.Intensity, ld.Intensity, weight),
+                    LerpOptionalFinite(lensDistortion.XMultiplier, ld.XMultiplier, weight),
+                    LerpOptionalFinite(lensDistortion.YMultiplier, ld.YMultiplier, weight),
+                    ld.Center is { } lc ? NumericsVector2.Lerp(lensDistortion.Center, SanitizeVec2(lc, lensDistortion.Center), weight) : lensDistortion.Center,
+                    LerpOptionalFinite(lensDistortion.Scale, ld.Scale, weight));
+                hasLensDistortion = true;
+            }
+
+            if (volume.FilmGrain is { HasAnyOverride: true } fg)
+            {
+                filmGrain = new Scene3DFilmGrainState(
+                    fg.LookupType.HasValue ? fg.LookupType.Value : filmGrain.LookupType,
+                    LerpOptionalFinite(filmGrain.Intensity, fg.Intensity, weight),
+                    LerpOptionalFinite(filmGrain.Response, fg.Response, weight),
+                    fg.CustomTexture.HasValue ? fg.CustomTexture.Value : filmGrain.CustomTexture,
+                    LerpOptionalFinite(filmGrain.Size, fg.Size, weight),
+                    fg.Colored.HasValue ? fg.Colored.Value : filmGrain.Colored);
+                hasFilmGrain = true;
+            }
+
+            if (volume.ScreenSpaceReflection is { HasAnyOverride: true } sr)
+            {
+                ssr = new Scene3DScreenSpaceReflectionState(
+                    sr.Enabled.HasValue ? sr.Enabled.Value : ssr.Enabled,
+                    sr.Algorithm.HasValue ? sr.Algorithm.Value : ssr.Algorithm,
+                    LerpOptionalFinite(ssr.MinSmoothness, sr.MinSmoothness, weight),
+                    LerpOptionalFinite(ssr.SmoothnessFadeStart, sr.SmoothnessFadeStart, weight),
+                    sr.MaxRaySteps.HasValue ? Math.Max(1, (int)float.Lerp(ssr.MaxRaySteps, sr.MaxRaySteps.Value, weight)) : ssr.MaxRaySteps,
+                    LerpOptionalFinite(ssr.ScreenFadeDistance, sr.ScreenFadeDistance, weight),
+                    LerpOptionalFinite(ssr.ObjectThickness, sr.ObjectThickness, weight),
+                    LerpOptionalFinite(ssr.MaxRayDistance, sr.MaxRayDistance, weight),
+                    LerpOptionalFinite(ssr.Intensity, sr.Intensity, weight),
+                    sr.ReflectSky.HasValue ? sr.ReflectSky.Value : ssr.ReflectSky);
+                hasSsr = true;
+            }
+
+            if (volume.AmbientOcclusion is { HasAnyOverride: true } aoo)
+            {
+                ao = new Scene3DAmbientOcclusionState(
+                    aoo.Enabled.HasValue ? aoo.Enabled.Value : ao.Enabled,
+                    aoo.Mode.HasValue ? aoo.Mode.Value : ao.Mode,
+                    LerpOptionalFinite(ao.Intensity, aoo.Intensity, weight),
+                    LerpOptionalFinite(ao.DirectLightingStrength, aoo.DirectLightingStrength, weight),
+                    LerpOptionalFinite(ao.Radius, aoo.Radius, weight),
+                    LerpOptionalFinite(ao.SpecularOcclusion, aoo.SpecularOcclusion, weight),
+                    aoo.StepCount.HasValue ? Math.Max(1, (int)float.Lerp(ao.StepCount, aoo.StepCount.Value, weight)) : ao.StepCount,
+                    aoo.MaximumRadiusInPixels.HasValue ? Math.Max(1, (int)float.Lerp(ao.MaximumRadiusInPixels, aoo.MaximumRadiusInPixels.Value, weight)) : ao.MaximumRadiusInPixels,
+                    LerpOptionalFinite(ao.ThicknessModifier, aoo.ThicknessModifier, weight),
+                    aoo.ColorLinear is { } aoc ? NumericsVector3.Lerp(ao.ColorLinear, SanitizeVec3(aoc, ao.ColorLinear), weight) : ao.ColorLinear,
+                    aoo.Quality.HasValue ? aoo.Quality.Value : ao.Quality,
+                    aoo.Source.HasValue ? aoo.Source.Value : ao.Source,
+                    aoo.Downsample.HasValue ? aoo.Downsample.Value : ao.Downsample);
+                hasAo = true;
+            }
+
+            if (volume.Fog is { HasAnyOverride: true } fg2)
+            {
+                fog = new Scene3DFogState(
+                    fg2.Enabled.HasValue ? fg2.Enabled.Value : fog.Enabled,
+                    fg2.EnableVolumetricFog.HasValue ? fg2.EnableVolumetricFog.Value : fog.EnableVolumetricFog,
+                    fg2.ExcludeSkybox.HasValue ? fg2.ExcludeSkybox.Value : fog.ExcludeSkybox,
+                    fg2.ColorMode.HasValue ? fg2.ColorMode.Value : fog.ColorMode,
+                    fg2.ColorLinear is { } fc ? NumericsVector3.Lerp(fog.ColorLinear, SanitizeVec3(fc, fog.ColorLinear), weight) : fog.ColorLinear,
+                    fg2.TintLinear is { } ft ? NumericsVector3.Lerp(fog.TintLinear, SanitizeVec3(ft, fog.TintLinear), weight) : fog.TintLinear,
+                    LerpOptionalFinite(fog.MaxFogDistance, fg2.MaxFogDistance, weight),
+                    LerpOptionalFinite(fog.BaseHeight, fg2.BaseHeight, weight),
+                    LerpOptionalFinite(fog.MaximumHeight, fg2.MaximumHeight, weight),
+                    LerpOptionalFinite(fog.MeanFreePath, fg2.MeanFreePath, weight),
+                    fg2.AlbedoLinear is { } fa ? NumericsVector3.Lerp(fog.AlbedoLinear, SanitizeVec3(fa, fog.AlbedoLinear), weight) : fog.AlbedoLinear,
+                    LerpOptionalFinite(fog.Anisotropy, fg2.Anisotropy, weight),
+                    LerpOptionalFinite(fog.DepthExtent, fg2.DepthExtent, weight),
+                    LerpOptionalFinite(fog.SliceDistributionUniformity, fg2.SliceDistributionUniformity, weight),
+                    LerpOptionalFinite(fog.GlobalLightProbeDimmer, fg2.GlobalLightProbeDimmer, weight));
+                hasFog = true;
+            }
+
+            if (volume.StopNaN.HasValue)
+                stopNaN = volume.StopNaN.Value;
+            if (volume.Dithering.HasValue)
+                dithering = volume.Dithering.Value;
         }
+
+        static float LerpFinite(float current, float target, float w) =>
+            float.IsFinite(target) ? float.Lerp(current, target, w) : current;
+
+        static float LerpOptionalFinite(float current, float? target, float w) =>
+            target is { } v && float.IsFinite(v) ? float.Lerp(current, v, w) : current;
 
         static NumericsVector2 SanitizeVec2(NumericsVector2 v, NumericsVector2 fallback) => new(
             float.IsFinite(v.X) ? v.X : fallback.X,
@@ -1031,6 +2231,10 @@ public sealed record Scene3DHdrpExposureOverride(
     public IReadOnlyList<Scene3DHdrpExposureCurvePoint>? CurveMap { get; init; }
     public IReadOnlyList<Scene3DHdrpExposureCurvePoint>? LimitMinCurveMap { get; init; }
     public IReadOnlyList<Scene3DHdrpExposureCurvePoint>? LimitMaxCurveMap { get; init; }
+    public Scene3DAssetRef? WeightTextureMask { get; init; }
+    public int? LuminanceSource { get; init; }
+    public bool? HistogramUseCurveRemapping { get; init; }
+    public bool? CenterAroundExposureTarget { get; init; }
 
     public bool HasAnyOverride =>
         Mode.HasValue
@@ -1050,13 +2254,18 @@ public sealed record Scene3DHdrpExposureOverride(
         || ProceduralSoftness.HasValue
         || CurveMap is { Count: > 0 }
         || LimitMinCurveMap is { Count: > 0 }
-        || LimitMaxCurveMap is { Count: > 0 };
+        || LimitMaxCurveMap is { Count: > 0 }
+        || WeightTextureMask.HasValue
+        || LuminanceSource.HasValue
+        || HistogramUseCurveRemapping.HasValue
+        || CenterAroundExposureTarget.HasValue;
 }
 
 public sealed record Scene3DHdrpTonemappingOverride(
     Scene3DHdrpTonemappingMode? Mode = null)
 {
-    public bool HasAnyOverride => Mode.HasValue;
+    public Scene3DTonemappingCustomParams? CustomParams { get; init; }
+    public bool HasAnyOverride => Mode.HasValue || CustomParams.HasValue;
 }
 
 public sealed record Scene3DHdrpColorAdjustmentsOverride(
@@ -1115,6 +2324,19 @@ public sealed record Scene3DHdrpFogOverride(
     float? MeanFreePath = null,
     bool? EnableVolumetricFog = null)
 {
+    public System.Numerics.Vector3? AlbedoLinear { get; init; }
+    public float? Anisotropy { get; init; }
+    public float? DepthExtent { get; init; }
+    public float? SliceDistributionUniformity { get; init; }
+    public float? GlobalLightProbeDimmer { get; init; }
+
+    public int? FogControlMode { get; init; }
+    public float? ScreenResolutionPercentage { get; init; }
+    public int? VolumeSliceCount { get; init; }
+    public float? VolumetricFogBudget { get; init; }
+    public float? ResolutionDepthRatio { get; init; }
+    public bool? DirectionalLightsOnly { get; init; }
+
     public bool HasAnyOverride =>
         Enabled.HasValue
         || ColorMode.HasValue
@@ -1127,7 +2349,14 @@ public sealed record Scene3DHdrpFogOverride(
         || BaseHeight.HasValue
         || MaximumHeight.HasValue
         || MeanFreePath.HasValue
-        || EnableVolumetricFog.HasValue;
+        || EnableVolumetricFog.HasValue
+        || AlbedoLinear.HasValue
+        || Anisotropy.HasValue
+        || DepthExtent.HasValue
+        || SliceDistributionUniformity.HasValue
+        || GlobalLightProbeDimmer.HasValue
+        || FogControlMode.HasValue || ScreenResolutionPercentage.HasValue || VolumeSliceCount.HasValue
+        || VolumetricFogBudget.HasValue || ResolutionDepthRatio.HasValue || DirectionalLightsOnly.HasValue;
 }
 
 public sealed record Scene3DHdrpBloomOverride(
@@ -1137,12 +2366,23 @@ public sealed record Scene3DHdrpBloomOverride(
     System.Numerics.Vector3? TintLinear = null,
     float? DirtIntensity = null)
 {
+    public Scene3DAssetRef? DirtTexture { get; init; }
+    public bool? HighQualityFiltering { get; init; }
+    public float? SoftKnee { get; init; }
+    public float? Diffusion { get; init; }
+    public float? AnamorphicRatio { get; init; }
+
     public bool HasAnyOverride =>
         Threshold.HasValue
         || Intensity.HasValue
         || Scatter.HasValue
         || TintLinear.HasValue
-        || DirtIntensity.HasValue;
+        || DirtIntensity.HasValue
+        || DirtTexture.HasValue
+        || HighQualityFiltering.HasValue
+        || SoftKnee.HasValue
+        || Diffusion.HasValue
+        || AnamorphicRatio.HasValue;
 }
 
 public sealed record Scene3DHdrpVignetteOverride(
@@ -1155,6 +2395,8 @@ public sealed record Scene3DHdrpVignetteOverride(
     bool? Rounded = null,
     float? Opacity = null)
 {
+    public Scene3DAssetRef? MaskTexture { get; init; }
+
     public bool HasAnyOverride =>
         Mode.HasValue
         || ColorLinear.HasValue
@@ -1163,7 +2405,8 @@ public sealed record Scene3DHdrpVignetteOverride(
         || Smoothness.HasValue
         || Roundness.HasValue
         || Rounded.HasValue
-        || Opacity.HasValue;
+        || Opacity.HasValue
+        || MaskTexture.HasValue;
 }
 
 public sealed record Scene3DHdrpAoOverride(
@@ -1174,13 +2417,22 @@ public sealed record Scene3DHdrpAoOverride(
     int? StepCount = null,
     int? MaximumRadiusInPixels = null)
 {
+    public int? Source { get; init; }
+    public bool? Downsample { get; init; }
+    public int? Quality { get; init; }
+    public bool? UseGtao { get; init; }
+
     public bool HasAnyOverride =>
         Intensity.HasValue
         || DirectLightingStrength.HasValue
         || Radius.HasValue
         || SpecularOcclusion.HasValue
         || StepCount.HasValue
-        || MaximumRadiusInPixels.HasValue;
+        || MaximumRadiusInPixels.HasValue
+        || Source.HasValue
+        || Downsample.HasValue
+        || Quality.HasValue
+        || UseGtao.HasValue;
 }
 
 public sealed record Scene3DHdrpContactShadowsOverride(
@@ -1219,6 +2471,9 @@ public readonly record struct Scene3DHdrpSsrOverride(
     float? ScreenFadeDistance = null,
     float? ObjectThickness = null)
 {
+    internal float? MaxRayDistance { get; init; }
+    internal float? Intensity { get; init; }
+    internal bool? ReflectSky { get; init; }
     public bool HasAnyOverride =>
         Enabled.HasValue
         || Algorithm.HasValue
@@ -1226,7 +2481,10 @@ public readonly record struct Scene3DHdrpSsrOverride(
         || SmoothnessFadeStart.HasValue
         || MaxRaySteps.HasValue
         || ScreenFadeDistance.HasValue
-        || ObjectThickness.HasValue;
+        || ObjectThickness.HasValue
+        || MaxRayDistance.HasValue
+        || Intensity.HasValue
+        || ReflectSky.HasValue;
 }
 
 public readonly record struct Scene3DHdrpMicroShadowsOverride(
@@ -1291,15 +2549,28 @@ public sealed record Scene3DHdrpVolume(
     Scene3DHdrpAoOverride? AmbientOcclusion = null,
     Scene3DHdrpContactShadowsOverride? ContactShadows = null)
 {
+    internal bool? StopNaN { get; init; }
+    internal bool? Dithering { get; init; }
     public Scene3DUrpWhiteBalanceOverride? WhiteBalance { get; init; }
     public Scene3DUrpLiftGammaGainOverride? LiftGammaGain { get; init; }
     public Scene3DUrpShadowsMidtonesHighlightsOverride? ShadowsMidtonesHighlights { get; init; }
     public Scene3DHdrpSsrOverride? ScreenSpaceReflection { get; init; }
     public Scene3DHdrpMicroShadowsOverride? MicroShadows { get; init; }
     public Scene3DHdrpGlobalIlluminationOverride? GlobalIllumination { get; init; }
+    public Scene3DColorCurvesOverride? ColorCurves { get; init; }
+    public Scene3DChannelMixerOverride? ChannelMixer { get; init; }
+    public Scene3DColorLookupOverride? ColorLookup { get; init; }
+    public Scene3DSplitToningOverride? SplitToning { get; init; }
+    public Scene3DPaniniProjectionOverride? PaniniProjection { get; init; }
+    public Scene3DDofOverride? DepthOfField { get; init; }
+    public Scene3DMotionBlurOverride? MotionBlur { get; init; }
+    public Scene3DChromaticAberrationOverride? ChromaticAberration { get; init; }
+    public Scene3DLensDistortionOverride? LensDistortion { get; init; }
+    public Scene3DFilmGrainOverride? FilmGrain { get; init; }
 
     public bool HasAnyOverride =>
-        VisualEnvironment is { HasAnyOverride: true }
+        StopNaN.HasValue || Dithering.HasValue
+        || VisualEnvironment is { HasAnyOverride: true }
         || HdriSky is { HasAnyOverride: true }
         || PhysicallyBasedSky is { HasAnyOverride: true }
         || GradientSky is { HasAnyOverride: true }
@@ -1318,7 +2589,17 @@ public sealed record Scene3DHdrpVolume(
         || ShadowsMidtonesHighlights is { HasAnyOverride: true }
         || ScreenSpaceReflection is { HasAnyOverride: true }
         || MicroShadows is { HasAnyOverride: true }
-        || GlobalIllumination is { HasAnyOverride: true };
+        || GlobalIllumination is { HasAnyOverride: true }
+        || ColorCurves is { HasAnyOverride: true }
+        || ChannelMixer is { HasAnyOverride: true }
+        || ColorLookup is { HasAnyOverride: true }
+        || SplitToning is { HasAnyOverride: true }
+        || PaniniProjection is { HasAnyOverride: true }
+        || DepthOfField is { HasAnyOverride: true }
+        || MotionBlur is { HasAnyOverride: true }
+        || ChromaticAberration is { HasAnyOverride: true }
+        || LensDistortion is { HasAnyOverride: true }
+        || FilmGrain is { HasAnyOverride: true };
 }
 
 public sealed record Scene3DHdrpVolumeStack(
@@ -1432,19 +2713,30 @@ public sealed record Scene3DHeightFog(Scene3DAssetRef Owner, int RenderQueue, Ma
 
 public sealed class Scene3DEnvironmentInfo
 {
+    private Scene3DCameraVolumeStack? _cameraVolumes;
+    private Scene3DHdrpVolumeStack? _hdrpVolumes;
+
+    internal Scene3DEnvironmentInfo WithVolumeStacks(Scene3DCameraVolumeStack? cameraVolumes, Scene3DHdrpVolumeStack? hdrpVolumes)
+    {
+        var copy = (Scene3DEnvironmentInfo)MemberwiseClone();
+        copy._cameraVolumes = cameraVolumes;
+        copy._hdrpVolumes = hdrpVolumes;
+        return copy;
+    }
+
     // A URP camera with post-processing disabled has an empty stack.
     public bool UsesUniversalPipeline => CameraVolumes != null || UrpSettings.HasValue;
     public string? ActiveRenderPipeline { get; init; }
     public string DefaultRenderer { get; init; } = string.Empty;
     public Scene3DCameraInfo[] Cameras { get; init; } = [];
     public string? OriginalShaderError { get; init; }
-    public Scene3DCameraVolumeStack? CameraVolumes { get; init; }
+    public Scene3DCameraVolumeStack? CameraVolumes { get => _cameraVolumes; init => _cameraVolumes = value; }
     public Scene3DUrpRendererSettings? UrpSettings { get; init; }
     public IReadOnlyList<Scene3DHdrpDecalProjectorInfo>? UrpDecalProjectors { get; init; }
     public Scene3DNearestGroupSelector[] GroupSelectors { get; init; } = [];
     public IReadOnlyDictionary<string, System.Numerics.Vector4> ShaderVectors { get; init; } = new Dictionary<string, System.Numerics.Vector4>();
     public Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
-    public Scene3DHdrpVolumeStack? HdrpVolumes { get; init; }
+    public Scene3DHdrpVolumeStack? HdrpVolumes { get => _hdrpVolumes; init => _hdrpVolumes = value; }
     public IReadOnlyList<Scene3DHdrpDecalProjectorInfo> HdrpDecalProjectors { get; init; } = Array.Empty<Scene3DHdrpDecalProjectorInfo>();
     public IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? HdrpCustomPasses { get; init; }
     public Scene3DHeightFog? HeightFog { get; init; }
@@ -1453,6 +2745,8 @@ public sealed class Scene3DEnvironmentInfo
     public IReadOnlyDictionary<int, string>? RendererNamesByIndex { get; init; }
     public IReadOnlyList<Scene3DRendererFeatureDescriptor> RendererFeatures { get; init; } = Array.Empty<Scene3DRendererFeatureDescriptor>();
     public IReadOnlyList<Scene3DHighlightEffectInfo> HighlightEffects { get; init; } = [];
+    public IReadOnlyList<Scene3DPlanarProbeInfo> PlanarReflectionProbes { get; init; } = Array.Empty<Scene3DPlanarProbeInfo>();
+    public IReadOnlyList<Scene3DLocalVolumetricFogInfo> LocalVolumetricFogs { get; init; } = Array.Empty<Scene3DLocalVolumetricFogInfo>();
     public SettingProvenance EnvironmentProvenance { get; init; } = SettingProvenance.Default;
 
     public Scene3DHdrpFrameSettings? ResolveHdrpFrameSettingsForCamera(Scene3DCameraInfo? camera) =>

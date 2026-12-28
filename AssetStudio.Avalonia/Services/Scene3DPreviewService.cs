@@ -2324,8 +2324,33 @@ public static class Scene3DSceneBuilder
 
         string name = !string.IsNullOrWhiteSpace(gameObjectName) ? gameObjectName! : "Reflection Probe";
 
-        // Unity's transform.rotation composes local rotations independently of parent scale.
+        // For orthogonal world matrices (including pure negative/axis-reflected scales), compose Unity's parent-independent
+        // local rotation chain directly so odd negative scales never inject a bogus 180-degree flip that swaps asymmetric blend axes.
+        // Only orthonormalize the matrix basis when non-uniform scale under rotation introduces shear.
         var worldToProbeRotationUnity = System.Numerics.Quaternion.Identity;
+        var axisX = new System.Numerics.Vector3(rhWorld.M11, -rhWorld.M12, -rhWorld.M13);
+        var axisY = new System.Numerics.Vector3(-rhWorld.M21, rhWorld.M22, rhWorld.M23);
+        var axisZ = new System.Numerics.Vector3(-rhWorld.M31, rhWorld.M32, rhWorld.M33);
+        float lenX = axisX.Length();
+        float lenY = axisY.Length();
+        float lenZ = axisZ.Length();
+        bool validMatrixBasis = float.IsFinite(lenX) && lenX > 1e-6f
+            && float.IsFinite(lenY) && lenY > 1e-6f
+            && float.IsFinite(lenZ) && lenZ > 1e-6f;
+        bool hasShear = false;
+        if (validMatrixBasis)
+        {
+            var nx = axisX / lenX;
+            var ny = axisY / lenY;
+            var nz = axisZ / lenZ;
+            hasShear = MathF.Abs(System.Numerics.Vector3.Dot(nx, ny)) > 1e-4f
+                || MathF.Abs(System.Numerics.Vector3.Dot(nx, nz)) > 1e-4f
+                || MathF.Abs(System.Numerics.Vector3.Dot(ny, nz)) > 1e-4f;
+        }
+
+        bool usedTransformRotation = false;
+        var chainRotationUnity = System.Numerics.Quaternion.Identity;
+        var chainScaleSign = System.Numerics.Vector3.One;
         if (transform != null)
         {
             var worldRotation = System.Numerics.Quaternion.Identity;
@@ -2336,6 +2361,10 @@ public static class Scene3DSceneBuilder
             {
                 var q = cur.m_LocalRotation;
                 worldRotation = new System.Numerics.Quaternion(q.X, q.Y, q.Z, q.W) * worldRotation;
+                var ls = cur.m_LocalScale;
+                if (ls.X < 0f) chainScaleSign.X = -chainScaleSign.X;
+                if (ls.Y < 0f) chainScaleSign.Y = -chainScaleSign.Y;
+                if (ls.Z < 0f) chainScaleSign.Z = -chainScaleSign.Z;
                 if (!visited.Add(cur) || !float.IsFinite(worldRotation.LengthSquared()) || worldRotation.LengthSquared() < 1e-8f)
                 {
                     validRotation = false;
@@ -2351,11 +2380,49 @@ public static class Scene3DSceneBuilder
 
             if (validRotation)
             {
-                worldToProbeRotationUnity = System.Numerics.Quaternion.Conjugate(System.Numerics.Quaternion.Normalize(worldRotation));
+                chainRotationUnity = System.Numerics.Quaternion.Normalize(worldRotation);
+                if (!hasShear || !validMatrixBasis)
+                {
+                    worldToProbeRotationUnity = System.Numerics.Quaternion.Conjugate(chainRotationUnity);
+                    usedTransformRotation = true;
+                }
             }
-            else
+            else if (!validMatrixBasis)
             {
                 Logger.Warning($"Reflection probe '{name}' has an unresolved or invalid transform rotation; using identity rotation.");
+            }
+        }
+
+        if (!usedTransformRotation && validMatrixBasis)
+        {
+            var signedX = axisX * (chainScaleSign.X < 0f ? -1f : 1f);
+            var signedY = axisY * (chainScaleSign.Y < 0f ? -1f : 1f);
+            var signedZ = axisZ * (chainScaleSign.Z < 0f ? -1f : 1f);
+            var ux = signedX / lenX;
+            var uy = signedY - ux * System.Numerics.Vector3.Dot(signedY, ux);
+            float uyLen = uy.Length();
+            if (uyLen > 1e-6f)
+            {
+                uy /= uyLen;
+                var uz = System.Numerics.Vector3.Cross(ux, uy);
+                if (System.Numerics.Vector3.Dot(uz, signedZ) < 0f)
+                {
+                    uz = -uz;
+                    if (chainScaleSign.Z >= 0f && chainScaleSign.Y < 0f)
+                        uy = -uy;
+                    else
+                        ux = -ux;
+                }
+                var rotMat = new Matrix4x4(
+                    ux.X, ux.Y, ux.Z, 0f,
+                    uy.X, uy.Y, uy.Z, 0f,
+                    uz.X, uz.Y, uz.Z, 0f,
+                    0f, 0f, 0f, 1f);
+                var qUnity = System.Numerics.Quaternion.CreateFromRotationMatrix(rotMat);
+                if (float.IsFinite(qUnity.LengthSquared()) && qUnity.LengthSquared() > 1e-8f)
+                {
+                    worldToProbeRotationUnity = System.Numerics.Quaternion.Conjugate(System.Numerics.Quaternion.Normalize(qUnity));
+                }
             }
         }
 
@@ -2395,7 +2462,8 @@ public static class Scene3DSceneBuilder
         List<Scene3DReflectionProbeInfo>? reflectionProbes = null,
         Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null,
         Scene3DEphemeralBundleScope? alreadyOpenScope = null,
-        List<Scene3DLightProbeProxyVolumeInfo>? lightProbeProxyVolumes = null)
+        List<Scene3DLightProbeProxyVolumeInfo>? lightProbeProxyVolumes = null,
+        UrpVolumeContext? urpVolumeContext = null)
     {
         environment = null;
         lightmaps = new List<Scene3DLightmapEntry>();
@@ -2440,7 +2508,8 @@ public static class Scene3DSceneBuilder
         }
 
         var cameraData = SceneCameraReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken,
-            reflectionProbes, resolveRef, resolveMaterialMeta, alreadyOpenScope: alreadyOpenScope);
+            reflectionProbes, resolveRef, resolveMaterialMeta, alreadyOpenScope: alreadyOpenScope,
+            urpVolumeContext: urpVolumeContext);
         IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? hdrpCustomPasses =
             cameraData.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition
                 ? SceneCameraReader.ReadHdrpCustomPasses(visitedList.ToArray(), resolveDiskPath, projectTypeTrees, cancellationToken, resolveRef, alreadyOpenScope)
@@ -2469,6 +2538,8 @@ public static class Scene3DSceneBuilder
             && cameraData.UrpRenderersByIndex is not { Count: > 0 }
             && cameraData.UrpDecalProjectors is not { Length: > 0 }
             && cameraData.RendererFeatures is not { Count: > 0 }
+            && cameraData.PlanarReflectionProbes is not { Count: > 0 }
+            && cameraData.LocalVolumetricFogs is not { Count: > 0 }
             && cameraData.ShaderError == null
             && cameraData.PipelineDescriptor is not { Conflicts.Count: > 0 }
             && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition
@@ -2529,6 +2600,8 @@ public static class Scene3DSceneBuilder
             RendererNamesByIndex = cameraData.RendererNamesByIndex,
             RendererFeatures = cameraData.RendererFeatures ?? Array.Empty<Scene3DRendererFeatureDescriptor>(),
             HighlightEffects = cameraData.HighlightEffects,
+            PlanarReflectionProbes = cameraData.PlanarReflectionProbes ?? Array.Empty<Scene3DPlanarProbeInfo>(),
+            LocalVolumetricFogs = cameraData.LocalVolumetricFogs ?? Array.Empty<Scene3DLocalVolumetricFogInfo>(),
             EnvironmentProvenance = cameraData.EnvironmentProvenance,
             HasRenderSettings = rs != null,
             SkyboxMaterial = rs != null ? ResolveOptional(rs.assetsFile, rs.m_SkyboxMaterial) : Scene3DAssetRef.Empty,
@@ -2580,6 +2653,8 @@ public static class Scene3DSceneBuilder
             RendererNamesByIndex = environment.RendererNamesByIndex,
             RendererFeatures = environment.RendererFeatures,
             HighlightEffects = environment.HighlightEffects,
+            PlanarReflectionProbes = environment.PlanarReflectionProbes,
+            LocalVolumetricFogs = environment.LocalVolumetricFogs,
             EnvironmentProvenance = environment.EnvironmentProvenance,
             HasRenderSettings = environment.HasRenderSettings,
             SkyboxMaterial = environment.SkyboxMaterial,
@@ -3603,6 +3678,12 @@ public static class Scene3DSceneBuilder
     public static Scene3DPreviewSnapshot BuildFromSerializedFiles(
         IReadOnlyList<SerializedFile> files,
         string? sceneTitle = null)
+        => BuildFromSerializedFiles(files, sceneTitle, null);
+
+    internal static Scene3DPreviewSnapshot BuildFromSerializedFiles(
+        IReadOnlyList<SerializedFile> files,
+        string? sceneTitle,
+        UrpVolumeContext? urpVolumeContext)
     {
         ArgumentNullException.ThrowIfNull(files);
         var gameObjects = files
@@ -3622,7 +3703,8 @@ public static class Scene3DSceneBuilder
             cancellationToken: default,
             progressCallback: null,
             surfaceResolver: null,
-            explicitSceneFiles: files);
+            explicitSceneFiles: files,
+            urpVolumeContext: urpVolumeContext);
     }
 
     public static Scene3DPreviewSnapshot BuildFromRootGameObjects(
@@ -4547,7 +4629,8 @@ public static class Scene3DSceneBuilder
         CancellationToken cancellationToken,
         Action<int, int, string>? progressCallback,
         Func<Renderer, Mesh, int, Scene3DResolvedSurface?>? surfaceResolver,
-        IEnumerable<SerializedFile>? explicitSceneFiles = null)
+        IEnumerable<SerializedFile>? explicitSceneFiles = null,
+        UrpVolumeContext? urpVolumeContext = null)
     {
         ArgumentNullException.ThrowIfNull(gameObjects);
         var uniqueMeshes = new List<Scene3DUniqueMesh>(256);
@@ -5411,7 +5494,8 @@ public static class Scene3DSceneBuilder
             out var lightmaps,
             cancellationToken: cancellationToken,
             reflectionProbes: collectedProbes,
-            lightProbeProxyVolumes: collectedLppvs);
+            lightProbeProxyVolumes: collectedLppvs,
+            urpVolumeContext: urpVolumeContext);
 
         AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(cancellationToken);
 

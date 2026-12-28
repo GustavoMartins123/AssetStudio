@@ -79,6 +79,10 @@ internal readonly record struct EvaluatedHdrpExposure(
     public Scene3DHdrpExposureCurvePoint[]? CurveMap { get; init; }
     public Scene3DHdrpExposureCurvePoint[]? LimitMinCurveMap { get; init; }
     public Scene3DHdrpExposureCurvePoint[]? LimitMaxCurveMap { get; init; }
+    public Scene3DAssetRef WeightTextureMask { get; init; }
+    public int LuminanceSource { get; init; }
+    public bool HistogramUseCurveRemapping { get; init; }
+    public bool CenterAroundExposureTarget { get; init; }
     public bool HasExplicitOverride { get; init; } = true;
 
     public float EvaluateCurveMappedEv100(float measuredEv100)
@@ -188,14 +192,57 @@ internal readonly record struct EvaluatedHdrpFog(
     float BaseHeight,
     float MaximumHeight,
     float MeanFreePath,
-    bool EnableVolumetricFog);
+    bool EnableVolumetricFog)
+{
+    public Vec3 AlbedoLinear { get; init; } = Vec3.One;
+    public float Anisotropy { get; init; }
+    public float DepthExtent { get; init; } = 64f;
+    public float SliceDistributionUniformity { get; init; } = 0.75f;
+    public float GlobalLightProbeDimmer { get; init; } = 1f;
+    public int FogControlMode { get; init; }
+    public float ScreenResolutionPercentage { get; init; } = 12.5f;
+    public int VolumeSliceCount { get; init; } = 64;
+    public float VolumetricFogBudget { get; init; } = 0.25f;
+    public float ResolutionDepthRatio { get; init; } = 0.5f;
+    public bool DirectionalLightsOnly { get; init; }
+
+    internal (int Width, int Height, int Depth) GridSize(int width, int height)
+    {
+        // HDRP FogControl.Balance interpolates between Unity's minimum and maximum quality settings.
+        float fraction;
+        int depth;
+        if (FogControlMode == 0)
+        {
+            float ratio = Math.Clamp(ResolutionDepthRatio, 0f, 1f);
+            float budget = Math.Clamp(VolumetricFogBudget, 0f, 1f);
+            fraction = float.Lerp(1f / 16f, float.Lerp(0.5f, 1f / 16f, ratio), budget);
+            depth = (int)float.Lerp(1f, MathF.Max(1f, ratio * 512f), budget);
+        }
+        else
+        {
+            fraction = ScreenResolutionPercentage * 0.01f;
+            depth = VolumeSliceCount;
+        }
+        if (!(fraction > 0f) || !float.IsFinite(fraction) || depth <= 0)
+            throw new System.IO.InvalidDataException("Invalid volumetric fog resolution.");
+        return (Math.Max(1, checked((int)MathF.Round(width * fraction))),
+            Math.Max(1, checked((int)MathF.Round(height * fraction))), depth);
+    }
+}
 
 internal readonly record struct EvaluatedHdrpBloom(
     float Threshold,
     float Intensity,
     float Scatter,
     Vec3 TintLinear,
-    float DirtIntensity);
+    float DirtIntensity)
+{
+    public Scene3DAssetRef DirtTexture { get; init; }
+    public bool HighQualityFiltering { get; init; }
+    public float SoftKnee { get; init; } = 0.5f;
+    public float Diffusion { get; init; } = 7f;
+    public float AnamorphicRatio { get; init; }
+}
 
 internal readonly record struct EvaluatedHdrpVignette(
     int Mode,
@@ -205,7 +252,10 @@ internal readonly record struct EvaluatedHdrpVignette(
     float Smoothness,
     float Roundness,
     bool Rounded,
-    float Opacity);
+    float Opacity)
+{
+    public Scene3DAssetRef MaskTexture { get; init; }
+}
 
 internal readonly record struct EvaluatedHdrpAmbientOcclusion(
     float Intensity,
@@ -213,7 +263,13 @@ internal readonly record struct EvaluatedHdrpAmbientOcclusion(
     float Radius,
     float SpecularOcclusion,
     int StepCount,
-    int MaximumRadiusInPixels);
+    int MaximumRadiusInPixels)
+{
+    public int Source { get; init; }
+    public bool Downsample { get; init; } = true;
+    public int Quality { get; init; } = 1;
+    public bool UseGtao { get; init; }
+}
 
 internal readonly record struct EvaluatedHdrpContactShadows(
     bool Enable,
@@ -251,6 +307,17 @@ internal readonly record struct EvaluatedHdrpVolumeState(
     public Scene3DHdrpSsrOverride? ScreenSpaceReflection { get; init; }
     public Scene3DHdrpMicroShadowsOverride? MicroShadows { get; init; }
     public Scene3DHdrpGlobalIlluminationOverride? GlobalIllumination { get; init; }
+    public Scene3DTonemappingCustomParams? TonemappingCustom { get; init; }
+    public Scene3DColorCurvesState? ColorCurves { get; init; }
+    public Scene3DChannelMixerState? ChannelMixer { get; init; }
+    public Scene3DColorLookupState? ColorLookup { get; init; }
+    public Scene3DSplitToningState? SplitToning { get; init; }
+    public Scene3DPaniniProjectionState? PaniniProjection { get; init; }
+    public Scene3DDofState? DepthOfField { get; init; }
+    public Scene3DMotionBlurState? MotionBlur { get; init; }
+    public Scene3DChromaticAberrationState? ChromaticAberration { get; init; }
+    public Scene3DLensDistortionState? LensDistortion { get; init; }
+    public Scene3DFilmGrainState? FilmGrain { get; init; }
 
     public EvaluatedHdrpSkyBase ActiveSky => SkyType switch
     {
@@ -273,15 +340,56 @@ internal readonly record struct EvaluatedHdrpVolumeState(
         var tonemap = TonemappingMode switch
         {
             Scene3DHdrpTonemappingMode.None => Scene3DTonemapping.None,
+            Scene3DHdrpTonemappingMode.Neutral => Scene3DTonemapping.Neutral,
             Scene3DHdrpTonemappingMode.Aces => Scene3DTonemapping.Aces,
-            _ => Scene3DTonemapping.Neutral
+            Scene3DHdrpTonemappingMode.Custom => Scene3DTonemapping.Custom,
+            Scene3DHdrpTonemappingMode.External => Scene3DTonemapping.External,
+            _ => Scene3DTonemapping.None
         };
         return new Scene3DCameraColor(
             ColorAdjustments.PostExposure,
             ColorAdjustments.Contrast,
             ColorAdjustments.Saturation,
             tonemap,
-            hdrGrading);
+            hdrGrading)
+        {
+            ColorFilterOverride = ColorAdjustments.ColorFilter,
+            HueShift = ColorAdjustments.HueShift,
+            BloomState = Bloom.Intensity > 0f || Bloom.DirtIntensity > 0f
+                ? new Scene3DUrpBloomState(true, Bloom.Threshold, Bloom.Intensity, Bloom.Scatter, float.PositiveInfinity, Bloom.TintLinear)
+                {
+                    DirtTexture = Bloom.DirtTexture,
+                    DirtIntensity = Bloom.DirtIntensity,
+                    HighQualityFiltering = Bloom.HighQualityFiltering,
+                    SoftKnee = Bloom.SoftKnee,
+                    Diffusion = Bloom.Diffusion,
+                    AnamorphicRatio = Bloom.AnamorphicRatio
+                }
+                : null,
+            VignetteState = (Vignette.Mode == 1 ? Vignette.Opacity > 0f && Vignette.MaskTexture.IsValid : Vignette.Intensity > 0f)
+                ? new Scene3DUrpVignetteState(true, Vignette.ColorLinear, Vignette.Center, Vignette.Intensity, Vignette.Smoothness, Vignette.Rounded)
+                {
+                    Mode = Vignette.Mode,
+                    Roundness = Vignette.Roundness,
+                    Opacity = Vignette.Opacity,
+                    MaskTexture = Vignette.MaskTexture
+                }
+                : null,
+            WhiteBalanceState = WhiteBalance,
+            LiftGammaGainState = LiftGammaGain,
+            ShadowsMidtonesHighlightsState = ShadowsMidtonesHighlights,
+            TonemappingCustom = TonemappingCustom,
+            ColorCurvesState = ColorCurves,
+            ChannelMixerState = ChannelMixer,
+            ColorLookupState = ColorLookup,
+            SplitToningState = SplitToning,
+            PaniniProjectionState = PaniniProjection,
+            DepthOfFieldState = DepthOfField,
+            MotionBlurState = MotionBlur,
+            ChromaticAberrationState = ChromaticAberration,
+            LensDistortionState = LensDistortion,
+            FilmGrainState = FilmGrain
+        };
     }
 }
 
@@ -295,8 +403,8 @@ internal static class HdrpVolumeSettings
 {
     internal const float ImperfectLensAttenuation = 1.2f;
     internal const float PerfectLensAttenuation = 1.0f;
-    internal const float MinExposureMultiplier = 1e-5f;
-    internal const float MaxExposureMultiplier = 1e5f;
+    internal const float MinExposureMultiplier = 0f;
+    internal const float MaxExposureMultiplier = float.MaxValue;
 
     // Official HDRP 14 defaults for Sky, IndirectLightingController, Exposure, Tonemapping, and ColorAdjustments.
     private static readonly Vec3 DefaultGroundTint = new(0.15f, 0.15f, 0.15f);
@@ -393,49 +501,8 @@ internal static class HdrpVolumeSettings
 
     internal static float EvaluateVolumeWeight(Scene3DHdrpVolume volume, Vec3 eyeUnity)
     {
-        float baseWeight = float.IsFinite(volume.Weight) ? Math.Clamp(volume.Weight, 0f, 1f) : 0f;
-        if (baseWeight <= 0f)
-        {
-            return 0f;
-        }
-
-        if (volume.IsGlobal)
-        {
-            return baseWeight;
-        }
-
-        if (volume.Colliders is not { Length: > 0 } colliders)
-        {
-            return 0f;
-        }
-
-        float nearestDistSq = float.PositiveInfinity;
-        for (int i = 0; i < colliders.Length; i++)
-        {
-            float dSq = colliders[i].DistanceSquared(eyeUnity);
-            if (dSq < nearestDistSq)
-            {
-                nearestDistSq = dSq;
-                if (nearestDistSq <= 0f)
-                {
-                    return baseWeight;
-                }
-            }
-        }
-
-        float blendDist = float.IsFinite(volume.BlendDistance) ? MathF.Max(0f, volume.BlendDistance) : 0f;
-        if (blendDist <= 0f || !float.IsFinite(nearestDistSq))
-        {
-            return 0f;
-        }
-
-        float dist = MathF.Sqrt(nearestDistSq);
-        if (dist >= blendDist)
-        {
-            return 0f;
-        }
-
-        return baseWeight * Math.Clamp(1f - dist / blendDist, 0f, 1f);
+        return Scene3DVolumeCollider.VolumeWeight(volume.IsGlobal, volume.Weight,
+            volume.BlendDistance, volume.Colliders, eyeUnity);
     }
 
     internal static float ComputeSkyIntensityMultiplier(
@@ -457,10 +524,10 @@ internal static class HdrpVolumeSettings
                     (!float.IsFinite(upperHemisphereLuxValue) || upperHemisphereLuxValue <= 0f)
                         ? DefaultUpperHemisphereLuxValue
                         : upperHemisphereLuxValue,
-                    1e-5f),
+                    float.Epsilon),
             _ => 1f
         };
-        return float.IsFinite(raw) ? Math.Clamp(raw, 0f, 1e6f) : 1f;
+        return float.IsFinite(raw) && raw >= 0f ? raw : 1f;
     }
 
     internal static (float ExposureMultiplier, float InverseExposureMultiplier) ComputeExposureMultipliers(
@@ -469,9 +536,17 @@ internal static class HdrpVolumeSettings
     {
         float safeEv = float.IsFinite(ev100) ? ev100 : 0f;
         float safeLens = float.IsFinite(lensAttenuation) && lensAttenuation > 0f ? lensAttenuation : ImperfectLensAttenuation;
-        float raw = 1f / (safeLens * MathF.Pow(2f, safeEv));
-        float exposure = float.IsFinite(raw) ? Math.Clamp(raw, MinExposureMultiplier, MaxExposureMultiplier) : 1f;
-        return (exposure, 1f / exposure);
+        float denom = safeLens * MathF.Pow(2f, safeEv);
+        if (!float.IsFinite(denom) || denom <= 0f)
+        {
+            return (1f, 1f);
+        }
+        float exposure = 1f / denom;
+        if (!float.IsFinite(exposure) || exposure <= 0f)
+        {
+            return (1f, 1f);
+        }
+        return (exposure, denom);
     }
 
     internal static float ComputeExposureCalibrationK(int targetMidGray) => targetMidGray switch
@@ -497,10 +572,8 @@ internal static class HdrpVolumeSettings
             ? AdvancedPostFxEvaluator.Evaluate(stack, anchor, layerMask)
             : EvaluatedAdvancedPostFxState.Disabled;
 
-        if (!state.HasVolumetricFog && hasHdrpFog && hdrpFog.Enabled && hdrpFog.EnableVolumetricFog)
-        {
+        if (hasHdrpFog)
             state = state with { VolumetricFog = EvaluatedAdvancedVolumetricFog.FromHdrpFog(in hdrpFog) };
-        }
 
         return state;
     }
@@ -1004,17 +1077,45 @@ internal static class HdrpVolumeSettings
             LerpOptional(ref acc.ExposureProceduralCenter, exp.ProceduralCenter, w);
             LerpOptional(ref acc.ExposureProceduralRadii, exp.ProceduralRadii, w);
             LerpOptional(ref acc.ExposureProceduralSoftness, exp.ProceduralSoftness, w);
-            if (exp.CurveMap is { Count: > 0 } curveMap && (w >= 0.5f || acc.ExposureCurveMap == null))
-                acc.ExposureCurveMap = CloneSortedCurve(curveMap);
-            if (exp.LimitMinCurveMap is { Count: > 0 } minCurveMap && (w >= 0.5f || acc.ExposureLimitMinCurveMap == null))
-                acc.ExposureLimitMinCurveMap = CloneSortedCurve(minCurveMap);
-            if (exp.LimitMaxCurveMap is { Count: > 0 } maxCurveMap && (w >= 0.5f || acc.ExposureLimitMaxCurveMap == null))
-                acc.ExposureLimitMaxCurveMap = CloneSortedCurve(maxCurveMap);
+            if (exp.CurveMap is { Count: > 0 } curveMap)
+                acc.ExposureCurveMap = LerpExposureCurve(acc.ExposureCurveMap, curveMap, w);
+            if (exp.LimitMinCurveMap is { Count: > 0 } minCurveMap)
+                acc.ExposureLimitMinCurveMap = LerpExposureCurve(acc.ExposureLimitMinCurveMap, minCurveMap, w);
+            if (exp.LimitMaxCurveMap is { Count: > 0 } maxCurveMap)
+                acc.ExposureLimitMaxCurveMap = LerpExposureCurve(acc.ExposureLimitMaxCurveMap, maxCurveMap, w);
+            if (exp.WeightTextureMask.HasValue) acc.ExposureWeightTextureMask = exp.WeightTextureMask.Value;
+            if (exp.LuminanceSource.HasValue) acc.ExposureLuminanceSource = exp.LuminanceSource.Value;
+            if (exp.HistogramUseCurveRemapping.HasValue) acc.ExposureHistogramUseCurveRemapping = exp.HistogramUseCurveRemapping.Value;
+            if (exp.CenterAroundExposureTarget.HasValue) acc.ExposureCenterAroundTarget = exp.CenterAroundExposureTarget.Value;
         }
 
-        if (volume.Tonemapping is { Mode: { } tonemapMode })
+        if (volume.Tonemapping is { } tonemapOv)
         {
-            acc.TonemappingMode = tonemapMode;
+            if (tonemapOv.Mode is { } tonemapMode)
+            {
+                acc.TonemappingMode = tonemapMode;
+            }
+            if (tonemapOv.CustomParams is { } cp)
+            {
+                var prev = acc.TonemappingCustom ?? Scene3DTonemappingCustomParams.Default;
+                var nextLut = w > 0f
+                    ? (cp.LutTextureOverride.HasValue
+                        ? cp.LutTextureOverride.Value
+                        : (cp.LutTexture.IsValid ? cp.LutTexture : prev.LutTexture))
+                    : prev.LutTexture;
+                acc.TonemappingCustom = new Scene3DTonemappingCustomParams(
+                    float.IsFinite(cp.ToeStrength) ? float.Lerp(prev.ToeStrength, cp.ToeStrength, w) : prev.ToeStrength,
+                    float.IsFinite(cp.ToeLength) ? float.Lerp(prev.ToeLength, cp.ToeLength, w) : prev.ToeLength,
+                    float.IsFinite(cp.ShoulderStrength) ? float.Lerp(prev.ShoulderStrength, cp.ShoulderStrength, w) : prev.ShoulderStrength,
+                    float.IsFinite(cp.ShoulderLength) ? float.Lerp(prev.ShoulderLength, cp.ShoulderLength, w) : prev.ShoulderLength,
+                    float.IsFinite(cp.ShoulderAngle) ? float.Lerp(prev.ShoulderAngle, cp.ShoulderAngle, w) : prev.ShoulderAngle,
+                    float.IsFinite(cp.Gamma) ? float.Lerp(prev.Gamma, cp.Gamma, w) : prev.Gamma,
+                    nextLut,
+                    float.IsFinite(cp.LutContribution) ? float.Lerp(prev.LutContribution, cp.LutContribution, w) : prev.LutContribution)
+                {
+                    LutTextureOverride = cp.LutTextureOverride.HasValue ? cp.LutTextureOverride : prev.LutTextureOverride
+                };
+            }
         }
 
         if (volume.ColorAdjustments is { } colorAdj)
@@ -1034,7 +1135,7 @@ internal static class HdrpVolumeSettings
             if (sh.CascadeShadowSplitCount.HasValue)
             {
                 int targetCount = Math.Clamp(sh.CascadeShadowSplitCount.Value, 1, 4);
-                acc.ShadowCascadeSplitCount = Math.Clamp((int)MathF.Round(float.Lerp(acc.ShadowCascadeSplitCount, targetCount, w)), 1, 4);
+                acc.ShadowCascadeSplitCount = Math.Clamp((int)float.Lerp(acc.ShadowCascadeSplitCount, targetCount, w), 1, 4);
             }
             LerpOptional(ref acc.ShadowCascadeSplit0, sh.CascadeShadowSplit0, w);
             LerpOptional(ref acc.ShadowCascadeSplit1, sh.CascadeShadowSplit1, w);
@@ -1057,17 +1158,36 @@ internal static class HdrpVolumeSettings
             LerpOptional(ref acc.FogMipFar, fog.MipFogFar, w);
             LerpOptional(ref acc.FogBaseHeight, fog.BaseHeight, w);
             LerpOptional(ref acc.FogMaximumHeight, fog.MaximumHeight, w);
-            LerpOptional(ref acc.FogMeanFreePath, fog.MeanFreePath, w);
+            EvaluatedAdvancedVolumetricFog.BlendDistanceParameter(ref acc.FogMeanFreePath, fog.MeanFreePath, w);
             if (fog.EnableVolumetricFog.HasValue) acc.FogEnableVolumetric = fog.EnableVolumetricFog.Value;
+            LerpOptional(ref acc.FogAlbedoLinear, fog.AlbedoLinear, w);
+            LerpOptional(ref acc.FogAnisotropy, fog.Anisotropy, w);
+            EvaluatedAdvancedVolumetricFog.BlendDistanceParameter(ref acc.FogDepthExtent, fog.DepthExtent, w);
+            LerpOptional(ref acc.FogSliceDistributionUniformity, fog.SliceDistributionUniformity, w);
+            LerpOptional(ref acc.FogGlobalLightProbeDimmer, fog.GlobalLightProbeDimmer, w);
+            if (fog.FogControlMode.HasValue) acc.FogControlMode = fog.FogControlMode.Value;
+            LerpOptional(ref acc.FogScreenPercentage, fog.ScreenResolutionPercentage, w);
+            if (fog.VolumeSliceCount.HasValue)
+                acc.FogSliceCount = (int)float.Lerp(acc.FogSliceCount, fog.VolumeSliceCount.Value, w);
+            LerpOptional(ref acc.FogBudget, fog.VolumetricFogBudget, w);
+            LerpOptional(ref acc.FogResolutionDepthRatio, fog.ResolutionDepthRatio, w);
+            if (fog.DirectionalLightsOnly.HasValue) acc.FogDirectionalLightsOnly = fog.DirectionalLightsOnly.Value;
         }
 
         if (volume.Bloom is { } bloom)
         {
             LerpOptional(ref acc.BloomThreshold, bloom.Threshold, w);
-            LerpOptional(ref acc.BloomIntensity, bloom.Intensity, w);
+            // HDRP stores intensity as a ClampedFloatParameter. Blend its value before converting to radiance.
+            if (bloom.Intensity is { } intensity)
+                LerpOptional(ref acc.BloomIntensity, Math.Clamp(intensity, 0f, 1f), w);
             LerpOptional(ref acc.BloomScatter, bloom.Scatter, w);
             LerpOptional(ref acc.BloomTintLinear, bloom.TintLinear, w);
             LerpOptional(ref acc.BloomDirtIntensity, bloom.DirtIntensity, w);
+            if (bloom.DirtTexture.HasValue) acc.BloomDirtTexture = bloom.DirtTexture.Value;
+            if (bloom.HighQualityFiltering.HasValue) acc.BloomHighQualityFiltering = bloom.HighQualityFiltering.Value;
+            LerpOptional(ref acc.BloomSoftKnee, bloom.SoftKnee, w);
+            LerpOptional(ref acc.BloomDiffusion, bloom.Diffusion, w);
+            LerpOptional(ref acc.BloomAnamorphicRatio, bloom.AnamorphicRatio, w);
         }
 
         if (volume.Vignette is { } vig)
@@ -1080,6 +1200,7 @@ internal static class HdrpVolumeSettings
             LerpOptional(ref acc.VignetteRoundness, vig.Roundness, w);
             if (vig.Rounded.HasValue) acc.VignetteRounded = vig.Rounded.Value;
             LerpOptional(ref acc.VignetteOpacity, vig.Opacity, w);
+            if (vig.MaskTexture.HasValue) acc.VignetteMaskTexture = vig.MaskTexture.Value;
         }
 
         if (volume.AmbientOcclusion is { } ao)
@@ -1089,9 +1210,13 @@ internal static class HdrpVolumeSettings
             LerpOptional(ref acc.AoRadius, ao.Radius, w);
             LerpOptional(ref acc.AoSpecularOcclusion, ao.SpecularOcclusion, w);
             if (ao.StepCount.HasValue)
-                acc.AoStepCount = (int)MathF.Round(float.Lerp(acc.AoStepCount, ao.StepCount.Value, w));
+                acc.AoStepCount = Math.Max(1, (int)float.Lerp(acc.AoStepCount, ao.StepCount.Value, w));
             if (ao.MaximumRadiusInPixels.HasValue)
-                acc.AoMaxRadiusPx = (int)MathF.Round(float.Lerp(acc.AoMaxRadiusPx, ao.MaximumRadiusInPixels.Value, w));
+                acc.AoMaxRadiusPx = Math.Max(1, (int)float.Lerp(acc.AoMaxRadiusPx, ao.MaximumRadiusInPixels.Value, w));
+            if (ao.Source.HasValue) acc.AoSource = ao.Source.Value;
+            if (ao.Downsample.HasValue) acc.AoDownsample = ao.Downsample.Value;
+            if (ao.Quality.HasValue) acc.AoQuality = ao.Quality.Value;
+            if (ao.UseGtao.HasValue) acc.AoUseGtao = ao.UseGtao.Value;
         }
 
         if (volume.ContactShadows is { } cs)
@@ -1107,7 +1232,7 @@ internal static class HdrpVolumeSettings
             LerpOptional(ref acc.ContactShadowsRayBias, cs.RayBias, w);
             LerpOptional(ref acc.ContactShadowsThicknessScale, cs.ThicknessScale, w);
             if (cs.SampleCount.HasValue)
-                acc.ContactShadowsSampleCount = (int)MathF.Round(float.Lerp(acc.ContactShadowsSampleCount, cs.SampleCount.Value, w));
+                acc.ContactShadowsSampleCount = Math.Max(1, (int)float.Lerp(acc.ContactShadowsSampleCount, cs.SampleCount.Value, w));
         }
 
         if (volume.WhiteBalance is { HasAnyOverride: true } wb)
@@ -1140,12 +1265,12 @@ internal static class HdrpVolumeSettings
         if (volume.ScreenSpaceReflection is { HasAnyOverride: true } ssr)
         {
             acc.HasSsr = true;
-            if (ssr.Enabled.HasValue && w >= 0.5f) acc.SsrEnabled = ssr.Enabled.Value;
-            if (ssr.Algorithm.HasValue && w >= 0.5f) acc.SsrAlgorithm = ssr.Algorithm.Value;
+            if (ssr.Enabled.HasValue) acc.SsrEnabled = ssr.Enabled.Value;
+            if (ssr.Algorithm.HasValue) acc.SsrAlgorithm = ssr.Algorithm.Value;
             LerpOptional(ref acc.SsrMinSmoothness, ssr.MinSmoothness, w);
             LerpOptional(ref acc.SsrSmoothnessFadeStart, ssr.SmoothnessFadeStart, w);
             if (ssr.MaxRaySteps.HasValue)
-                acc.SsrMaxRaySteps = Math.Max(1, (int)MathF.Round(float.Lerp(acc.SsrMaxRaySteps, ssr.MaxRaySteps.Value, w)));
+                acc.SsrMaxRaySteps = Math.Max(1, (int)float.Lerp(acc.SsrMaxRaySteps, ssr.MaxRaySteps.Value, w));
             LerpOptional(ref acc.SsrScreenFadeDistance, ssr.ScreenFadeDistance, w);
             LerpOptional(ref acc.SsrObjectThickness, ssr.ObjectThickness, w);
         }
@@ -1153,20 +1278,175 @@ internal static class HdrpVolumeSettings
         if (volume.MicroShadows is { HasAnyOverride: true } ms)
         {
             acc.HasMicroShadows = true;
-            if (ms.Enable.HasValue && w >= 0.5f) acc.MicroShadowsEnable = ms.Enable.Value;
+            if (ms.Enable.HasValue) acc.MicroShadowsEnable = ms.Enable.Value;
             LerpOptional(ref acc.MicroShadowsOpacity, ms.Opacity, w);
         }
 
         if (volume.GlobalIllumination is { HasAnyOverride: true } gi)
         {
             acc.HasGlobalIllumination = true;
-            if (gi.Enable.HasValue && w >= 0.5f) acc.GiEnable = gi.Enable.Value;
+            if (gi.Enable.HasValue) acc.GiEnable = gi.Enable.Value;
             if (gi.RaySteps.HasValue)
-                acc.GiRaySteps = Math.Max(1, (int)MathF.Round(float.Lerp(acc.GiRaySteps, gi.RaySteps.Value, w)));
+                acc.GiRaySteps = Math.Max(1, (int)float.Lerp(acc.GiRaySteps, gi.RaySteps.Value, w));
             LerpOptional(ref acc.GiMaxRayDistance, gi.MaxRayDistance, w);
             LerpOptional(ref acc.GiDepthBufferThickness, gi.DepthBufferThickness, w);
-            if (gi.FullResolution.HasValue && w >= 0.5f) acc.GiFullResolution = gi.FullResolution.Value;
+            if (gi.FullResolution.HasValue) acc.GiFullResolution = gi.FullResolution.Value;
         }
+
+        if (volume.ColorCurves is { HasAnyOverride: true } cc)
+        {
+            var prev = acc.ColorCurves ?? Scene3DColorCurvesState.Default;
+            acc.ColorCurves = new Scene3DColorCurvesState(
+                cc.Master != null ? Scene3DColorCurve.Lerp(prev.Master ?? Scene3DColorCurve.IdentityLinear, cc.Master, w) : prev.Master,
+                cc.Red != null ? Scene3DColorCurve.Lerp(prev.Red ?? Scene3DColorCurve.IdentityLinear, cc.Red, w) : prev.Red,
+                cc.Green != null ? Scene3DColorCurve.Lerp(prev.Green ?? Scene3DColorCurve.IdentityLinear, cc.Green, w) : prev.Green,
+                cc.Blue != null ? Scene3DColorCurve.Lerp(prev.Blue ?? Scene3DColorCurve.IdentityLinear, cc.Blue, w) : prev.Blue,
+                cc.HueVsHue != null ? Scene3DColorCurve.Lerp(prev.HueVsHue ?? Scene3DColorCurve.IdentityHueSat, cc.HueVsHue, w) : prev.HueVsHue,
+                cc.HueVsSat != null ? Scene3DColorCurve.Lerp(prev.HueVsSat ?? Scene3DColorCurve.IdentityHueSat, cc.HueVsSat, w) : prev.HueVsSat,
+                cc.SatVsSat != null ? Scene3DColorCurve.Lerp(prev.SatVsSat ?? Scene3DColorCurve.IdentityHueSat, cc.SatVsSat, w) : prev.SatVsSat,
+                cc.LumVsSat != null ? Scene3DColorCurve.Lerp(prev.LumVsSat ?? Scene3DColorCurve.IdentityHueSat, cc.LumVsSat, w) : prev.LumVsSat);
+        }
+
+        if (volume.ChannelMixer is { HasAnyOverride: true } cm)
+        {
+            var prev = acc.ChannelMixer ?? Scene3DChannelMixerState.Default;
+            float LerpCh(float cur, float? tgt) => tgt is { } tv && float.IsFinite(tv) ? float.Lerp(cur, tv, w) : cur;
+            acc.ChannelMixer = new Scene3DChannelMixerState(
+                new Vec3(LerpCh(prev.RedOut.X, cm.RedOutRedIn), LerpCh(prev.RedOut.Y, cm.RedOutGreenIn), LerpCh(prev.RedOut.Z, cm.RedOutBlueIn)),
+                new Vec3(LerpCh(prev.GreenOut.X, cm.GreenOutRedIn), LerpCh(prev.GreenOut.Y, cm.GreenOutGreenIn), LerpCh(prev.GreenOut.Z, cm.GreenOutBlueIn)),
+                new Vec3(LerpCh(prev.BlueOut.X, cm.BlueOutRedIn), LerpCh(prev.BlueOut.Y, cm.BlueOutGreenIn), LerpCh(prev.BlueOut.Z, cm.BlueOutBlueIn)));
+        }
+
+        if (volume.ColorLookup is { HasAnyOverride: true } lut)
+        {
+            var prev = acc.ColorLookup ?? Scene3DColorLookupState.Default;
+            acc.ColorLookup = new Scene3DColorLookupState(
+                lut.Texture.HasValue ? lut.Texture.Value : prev.Texture,
+                lut.Contribution is { } lc && float.IsFinite(lc) ? float.Lerp(prev.Contribution, lc, w) : prev.Contribution,
+                lut.IsLogHdr.HasValue ? lut.IsLogHdr.Value : prev.IsLogHdr,
+                lut.Is3D.HasValue ? lut.Is3D.Value : prev.Is3D);
+        }
+
+        if (volume.SplitToning is { HasAnyOverride: true } st)
+        {
+            var prev = acc.SplitToning ?? Scene3DSplitToningState.Default;
+            acc.SplitToning = new Scene3DSplitToningState(
+                st.ShadowsColor is { } ss ? Vec3.Lerp(prev.ShadowsColor, ss, w) : prev.ShadowsColor,
+                st.HighlightsColor is { } hh ? Vec3.Lerp(prev.HighlightsColor, hh, w) : prev.HighlightsColor,
+                st.Balance is { } sb && float.IsFinite(sb) ? float.Lerp(prev.Balance, sb, w) : prev.Balance);
+        }
+
+        if (volume.PaniniProjection is { HasAnyOverride: true } pp)
+        {
+            var prev = acc.PaniniProjection ?? Scene3DPaniniProjectionState.Default;
+            acc.PaniniProjection = new Scene3DPaniniProjectionState(
+                pp.Distance is { } pd && float.IsFinite(pd) ? float.Lerp(prev.Distance, pd, w) : prev.Distance,
+                pp.CropToFit is { } pc && float.IsFinite(pc) ? float.Lerp(prev.CropToFit, pc, w) : prev.CropToFit);
+        }
+
+        if (volume.DepthOfField is { HasAnyOverride: true } df)
+        {
+            var prev = acc.DepthOfField ?? Scene3DDofState.Default;
+            float Lf(float cur, float? tgt) => tgt is { } tv && float.IsFinite(tv) ? float.Lerp(cur, tv, w) : cur;
+            acc.DepthOfField = new Scene3DDofState(
+                df.Mode.HasValue ? df.Mode.Value : prev.Mode,
+                Lf(prev.GaussianStart, df.GaussianStart),
+                Lf(prev.GaussianEnd, df.GaussianEnd),
+                Lf(prev.GaussianMaxRadius, df.GaussianMaxRadius),
+                Lf(prev.FocusDistance, df.FocusDistance),
+                Lf(prev.FocalLength, df.FocalLength),
+                Lf(prev.Aperture, df.Aperture),
+                Lf(prev.NearFocusStart, df.NearFocusStart),
+                Lf(prev.NearFocusEnd, df.NearFocusEnd),
+                Lf(prev.FarFocusStart, df.FarFocusStart),
+                Lf(prev.FarFocusEnd, df.FarFocusEnd),
+                Lf(prev.NearMaxBlur, df.NearMaxBlur),
+                Lf(prev.FarMaxBlur, df.FarMaxBlur),
+                df.BladeCount.HasValue ? Math.Max(3, (int)float.Lerp(prev.BladeCount, df.BladeCount.Value, w)) : prev.BladeCount,
+                Lf(prev.BladeCurvature, df.BladeCurvature),
+                Lf(prev.BladeRotation, df.BladeRotation),
+                df.HighQualitySampling.HasValue ? df.HighQualitySampling.Value : prev.HighQualitySampling);
+        }
+
+        if (volume.MotionBlur is { HasAnyOverride: true } mb)
+        {
+            var prev = acc.MotionBlur ?? Scene3DMotionBlurState.Default;
+            float Lf(float cur, float? tgt) => tgt is { } tv && float.IsFinite(tv) ? float.Lerp(cur, tv, w) : cur;
+            acc.MotionBlur = new Scene3DMotionBlurState(
+                Lf(prev.Intensity, mb.Intensity),
+                Lf(prev.Clamp, mb.Clamp),
+                Lf(prev.MinimumVelocity, mb.MinimumVelocity),
+                Lf(prev.MaximumVelocity, mb.MaximumVelocity),
+                Lf(prev.ShutterAngle, mb.ShutterAngle),
+                mb.Quality.HasValue ? mb.Quality.Value : prev.Quality,
+                mb.SampleCount.HasValue ? Math.Max(1, (int)float.Lerp(prev.SampleCount, mb.SampleCount.Value, w)) : prev.SampleCount);
+        }
+
+        if (volume.ChromaticAberration is { HasAnyOverride: true } ca)
+        {
+            var prev = acc.ChromaticAberration ?? Scene3DChromaticAberrationState.Default;
+            acc.ChromaticAberration = new Scene3DChromaticAberrationState(
+                ca.Intensity is { } ci && float.IsFinite(ci) ? float.Lerp(prev.Intensity, ci, w) : prev.Intensity,
+                ca.SpectralLut.HasValue ? ca.SpectralLut.Value : prev.SpectralLut,
+                ca.MaxSamples.HasValue ? Math.Max(1, (int)float.Lerp(prev.MaxSamples, ca.MaxSamples.Value, w)) : prev.MaxSamples);
+        }
+
+        if (volume.LensDistortion is { HasAnyOverride: true } ld)
+        {
+            var prev = acc.LensDistortion ?? Scene3DLensDistortionState.Default;
+            float Lf(float cur, float? tgt) => tgt is { } tv && float.IsFinite(tv) ? float.Lerp(cur, tv, w) : cur;
+            acc.LensDistortion = new Scene3DLensDistortionState(
+                Lf(prev.Intensity, ld.Intensity),
+                Lf(prev.XMultiplier, ld.XMultiplier),
+                Lf(prev.YMultiplier, ld.YMultiplier),
+                ld.Center is { } lc ? Vec2.Lerp(prev.Center, lc, w) : prev.Center,
+                Lf(prev.Scale, ld.Scale));
+        }
+
+        if (volume.FilmGrain is { HasAnyOverride: true } fg)
+        {
+            var prev = acc.FilmGrain ?? Scene3DFilmGrainState.Default;
+            float Lf(float cur, float? tgt) => tgt is { } tv && float.IsFinite(tv) ? float.Lerp(cur, tv, w) : cur;
+            acc.FilmGrain = new Scene3DFilmGrainState(
+                fg.LookupType.HasValue ? fg.LookupType.Value : prev.LookupType,
+                Lf(prev.Intensity, fg.Intensity),
+                Lf(prev.Response, fg.Response),
+                fg.CustomTexture.HasValue ? fg.CustomTexture.Value : prev.CustomTexture,
+                Lf(prev.Size, fg.Size),
+                fg.Colored.HasValue ? fg.Colored.Value : prev.Colored);
+        }
+    }
+
+    private static Scene3DHdrpExposureCurvePoint[] LerpExposureCurve(
+        Scene3DHdrpExposureCurvePoint[]? current,
+        IReadOnlyList<Scene3DHdrpExposureCurvePoint> target,
+        float w)
+    {
+        var sortedTarget = CloneSortedCurve(target);
+        if (current is not { Length: > 0 } || w >= 1f)
+        {
+            return sortedTarget;
+        }
+        if (w <= 0f)
+        {
+            return current;
+        }
+
+        var times = new List<float>(current.Length + sortedTarget.Length);
+        for (int i = 0; i < current.Length; i++) times.Add(current[i].Time);
+        for (int i = 0; i < sortedTarget.Length; i++) times.Add(sortedTarget[i].Time);
+        times.Sort();
+
+        var blended = new List<Scene3DHdrpExposureCurvePoint>(times.Count);
+        for (int i = 0; i < times.Count; i++)
+        {
+            float t = times[i];
+            if (blended.Count > 0 && MathF.Abs(t - blended[^1].Time) <= 1e-5f) continue;
+            float a = EvaluatedHdrpExposure.EvaluateExposureCurve(current, t);
+            float b = EvaluatedHdrpExposure.EvaluateExposureCurve(sortedTarget, t);
+            blended.Add(new Scene3DHdrpExposureCurvePoint(t, float.Lerp(a, b, w)));
+        }
+        return blended.ToArray();
     }
 
     private static Scene3DHdrpExposureCurvePoint[] CloneSortedCurve(IReadOnlyList<Scene3DHdrpExposureCurvePoint> source)
@@ -1335,8 +1615,13 @@ internal static class HdrpVolumeSettings
         public Scene3DHdrpExposureCurvePoint[]? ExposureCurveMap;
         public Scene3DHdrpExposureCurvePoint[]? ExposureLimitMinCurveMap;
         public Scene3DHdrpExposureCurvePoint[]? ExposureLimitMaxCurveMap;
+        public Scene3DAssetRef ExposureWeightTextureMask;
+        public int ExposureLuminanceSource;
+        public bool ExposureHistogramUseCurveRemapping;
+        public bool ExposureCenterAroundTarget;
 
         public Scene3DHdrpTonemappingMode TonemappingMode;
+        public Scene3DTonemappingCustomParams? TonemappingCustom;
 
         public float PostExposure;
         public float Contrast;
@@ -1368,12 +1653,28 @@ internal static class HdrpVolumeSettings
         public float FogMaximumHeight;
         public float FogMeanFreePath;
         public bool FogEnableVolumetric;
+        public Vec3 FogAlbedoLinear;
+        public float FogAnisotropy;
+        public float FogDepthExtent;
+        public float FogSliceDistributionUniformity;
+        public float FogGlobalLightProbeDimmer;
+        public int FogControlMode;
+        public float FogScreenPercentage;
+        public int FogSliceCount;
+        public float FogBudget;
+        public float FogResolutionDepthRatio;
+        public bool FogDirectionalLightsOnly;
 
         public float BloomThreshold;
         public float BloomIntensity;
         public float BloomScatter;
         public Vec3 BloomTintLinear;
         public float BloomDirtIntensity;
+        public Scene3DAssetRef BloomDirtTexture;
+        public bool BloomHighQualityFiltering;
+        public float BloomSoftKnee;
+        public float BloomDiffusion;
+        public float BloomAnamorphicRatio;
 
         public int VignetteMode;
         public Vec3 VignetteColorLinear;
@@ -1383,6 +1684,7 @@ internal static class HdrpVolumeSettings
         public float VignetteRoundness;
         public bool VignetteRounded;
         public float VignetteOpacity;
+        public Scene3DAssetRef VignetteMaskTexture;
 
         public float AoIntensity;
         public float AoDirectLightingStrength;
@@ -1390,6 +1692,10 @@ internal static class HdrpVolumeSettings
         public float AoSpecularOcclusion;
         public int AoStepCount;
         public int AoMaxRadiusPx;
+        public int AoSource;
+        public bool AoDownsample;
+        public int AoQuality;
+        public bool AoUseGtao;
 
         public bool ContactShadowsEnable;
         public float ContactShadowsLength;
@@ -1440,6 +1746,17 @@ internal static class HdrpVolumeSettings
         public float GiMaxRayDistance;
         public float GiDepthBufferThickness;
         public bool GiFullResolution;
+
+        public Scene3DColorCurvesState? ColorCurves;
+        public Scene3DChannelMixerState? ChannelMixer;
+        public Scene3DColorLookupState? ColorLookup;
+        public Scene3DSplitToningState? SplitToning;
+        public Scene3DPaniniProjectionState? PaniniProjection;
+        public Scene3DDofState? DepthOfField;
+        public Scene3DMotionBlurState? MotionBlur;
+        public Scene3DChromaticAberrationState? ChromaticAberration;
+        public Scene3DLensDistortionState? LensDistortion;
+        public Scene3DFilmGrainState? FilmGrain;
 
         public static VolumeAccumulator CreateDefaults() => new()
         {
@@ -1527,12 +1844,23 @@ internal static class HdrpVolumeSettings
             FogMaximumHeight = 50f,
             FogMeanFreePath = 400f,
             FogEnableVolumetric = false,
+            FogAlbedoLinear = Vec3.One,
+            FogAnisotropy = 0f,
+            FogDepthExtent = 64f,
+            FogSliceDistributionUniformity = 0.75f,
+            FogGlobalLightProbeDimmer = 1f,
+            FogScreenPercentage = 12.5f,
+            FogSliceCount = 64,
+            FogBudget = 0.25f,
+            FogResolutionDepthRatio = 0.5f,
 
             BloomThreshold = 0f,
             BloomIntensity = 0f,
             BloomScatter = 0.7f,
             BloomTintLinear = Vec3.One,
             BloomDirtIntensity = 0f,
+            BloomSoftKnee = 0.5f,
+            BloomDiffusion = 7f,
 
             VignetteMode = 0,
             VignetteColorLinear = Vec3.Zero,
@@ -1549,6 +1877,8 @@ internal static class HdrpVolumeSettings
             AoSpecularOcclusion = 0.5f,
             AoStepCount = 6,
             AoMaxRadiusPx = 40,
+            AoDownsample = true,
+            AoQuality = 1,
 
             ContactShadowsEnable = false,
             ContactShadowsLength = 0.15f,
@@ -1687,10 +2017,10 @@ internal static class HdrpVolumeSettings
                     lensAttenuation,
                     expMul,
                     invExpMul,
-                    Math.Clamp(ExposureMeteringMode, 0, 3),
+                    Math.Clamp(ExposureMeteringMode, 0, 4),
                     Math.Clamp(ExposureAdaptationMode, 0, 1),
-                    MathF.Max(0.001f, ExposureSpeedDarkToLight),
-                    MathF.Max(0.001f, ExposureSpeedLightToDark),
+                    float.IsFinite(ExposureSpeedDarkToLight) && ExposureSpeedDarkToLight > 0f ? ExposureSpeedDarkToLight : 0f,
+                    float.IsFinite(ExposureSpeedLightToDark) && ExposureSpeedLightToDark > 0f ? ExposureSpeedLightToDark : 0f,
                     Math.Clamp(ExposureHistogramLowPercent, 0f, 100f),
                     Math.Clamp(ExposureHistogramHighPercent, 0f, 100f),
                     Math.Clamp(ExposureTargetMidGray, 0, 2),
@@ -1701,6 +2031,10 @@ internal static class HdrpVolumeSettings
                     CurveMap = ExposureCurveMap,
                     LimitMinCurveMap = ExposureLimitMinCurveMap,
                     LimitMaxCurveMap = ExposureLimitMaxCurveMap,
+                    WeightTextureMask = ExposureWeightTextureMask,
+                    LuminanceSource = ExposureLuminanceSource,
+                    HistogramUseCurveRemapping = ExposureHistogramUseCurveRemapping,
+                    CenterAroundExposureTarget = ExposureCenterAroundTarget,
                     HasExplicitOverride = HasExposureOverride
                 },
                 TonemappingMode,
@@ -1713,7 +2047,7 @@ internal static class HdrpVolumeSettings
                 new EvaluatedHdrpShadowSettings(
                     ShadowInterCascadeBorders,
                     MathF.Max(0f, ShadowMaxDistance),
-                    Math.Clamp(ShadowDirectionalTransmissionMultiplier, 0f, 1f),
+                    MathF.Max(0f, ShadowDirectionalTransmissionMultiplier),
                     Math.Clamp(ShadowCascadeSplitCount, 1, 4),
                     Math.Clamp(ShadowCascadeSplit0, 0f, 1f),
                     Math.Clamp(ShadowCascadeSplit1, 0f, 1f),
@@ -1723,7 +2057,7 @@ internal static class HdrpVolumeSettings
                     Math.Clamp(ShadowCascadeBorder2, 0f, 1f),
                     Math.Clamp(ShadowCascadeBorder3, 0f, 1f)),
                 new EvaluatedHdrpFog(
-                    FogEnabled,
+                    FogEnabled && float.IsFinite(FogMeanFreePath) && FogMeanFreePath > 0f,
                     Math.Clamp(FogColorMode, 0, 1),
                     FogColorLinear,
                     FogTintLinear,
@@ -1733,47 +2067,76 @@ internal static class HdrpVolumeSettings
                     MathF.Max(0f, FogMipFar),
                     FogBaseHeight,
                     FogMaximumHeight,
-                    MathF.Max(0.05f, FogMeanFreePath),
-                    FogEnableVolumetric),
+                    FogMeanFreePath,
+                    FogEnableVolumetric)
+                {
+                    AlbedoLinear = Vec3.Max(FogAlbedoLinear, Vec3.Zero),
+                    Anisotropy = float.IsFinite(FogAnisotropy) ? Math.Clamp(FogAnisotropy, -0.9999f, 0.9999f) : 0f,
+                    DepthExtent = FogDepthExtent,
+                    SliceDistributionUniformity = float.IsFinite(FogSliceDistributionUniformity) ? Math.Clamp(FogSliceDistributionUniformity, 0f, 1f) : 0.75f,
+                    FogControlMode = FogControlMode,
+                    ScreenResolutionPercentage = FogScreenPercentage,
+                    VolumeSliceCount = FogSliceCount,
+                    VolumetricFogBudget = FogBudget,
+                    ResolutionDepthRatio = FogResolutionDepthRatio,
+                    DirectionalLightsOnly = FogDirectionalLightsOnly,
+                    GlobalLightProbeDimmer = float.IsFinite(FogGlobalLightProbeDimmer) ? MathF.Max(0f, FogGlobalLightProbeDimmer) : 1f
+                },
                 new EvaluatedHdrpBloom(
                     MathF.Max(0f, BloomThreshold),
-                    Math.Clamp(BloomIntensity, 0f, 1f),
+                    MathF.Max(0f, BloomIntensity),
                     Math.Clamp(BloomScatter, 0f, 1f),
                     BloomTintLinear,
-                    MathF.Max(0f, BloomDirtIntensity)),
+                    MathF.Max(0f, BloomDirtIntensity))
+                {
+                    DirtTexture = BloomDirtTexture,
+                    HighQualityFiltering = BloomHighQualityFiltering,
+                    SoftKnee = float.IsFinite(BloomSoftKnee) ? MathF.Max(0f, BloomSoftKnee) : 0.5f,
+                    Diffusion = float.IsFinite(BloomDiffusion) ? MathF.Max(0f, BloomDiffusion) : 7f,
+                    AnamorphicRatio = float.IsFinite(BloomAnamorphicRatio) ? BloomAnamorphicRatio : 0f
+                },
                 new EvaluatedHdrpVignette(
                     Math.Clamp(VignetteMode, 0, 1),
                     VignetteColorLinear,
                     VignetteCenter,
                     Math.Clamp(VignetteIntensity, 0f, 1f),
-                    Math.Clamp(VignetteSmoothness, 0.01f, 1f),
+                    float.IsFinite(VignetteSmoothness) && VignetteSmoothness > 0f ? Math.Clamp(VignetteSmoothness, 0f, 1f) : 0.2f,
                     Math.Clamp(VignetteRoundness, 0f, 1f),
                     VignetteRounded,
-                    Math.Clamp(VignetteOpacity, 0f, 1f)),
+                    Math.Clamp(VignetteOpacity, 0f, 1f))
+                {
+                    MaskTexture = VignetteMaskTexture
+                },
                 new EvaluatedHdrpAmbientOcclusion(
-                    Math.Clamp(AoIntensity, 0f, 4f),
+                    MathF.Max(0f, AoIntensity),
                     Math.Clamp(AoDirectLightingStrength, 0f, 1f),
-                    Math.Clamp(AoRadius, 0.25f, 5f),
+                    float.IsFinite(AoRadius) && AoRadius > 0f ? AoRadius : 2.0f,
                     Math.Clamp(AoSpecularOcclusion, 0f, 1f),
-                    Math.Clamp(AoStepCount, 2, 32),
-                    Math.Clamp(AoMaxRadiusPx, 16, 256)),
+                    Math.Max(1, AoStepCount),
+                    Math.Max(1, AoMaxRadiusPx))
+                {
+                    Source = AoSource,
+                    Downsample = AoDownsample,
+                    Quality = AoQuality,
+                    UseGtao = AoUseGtao
+                },
                 new EvaluatedHdrpContactShadows(
                     ContactShadowsEnable,
-                    Math.Clamp(ContactShadowsLength, 0f, 1f),
+                    MathF.Max(0f, ContactShadowsLength),
                     Math.Clamp(ContactShadowsOpacity, 0f, 1f),
                     Math.Clamp(ContactShadowsDistanceScaleFactor, 0f, 1f),
                     MathF.Max(0f, ContactShadowsMaxDistance),
                     MathF.Max(0f, ContactShadowsMinDistance),
                     MathF.Max(0f, ContactShadowsFadeDistance),
                     MathF.Max(0f, ContactShadowsFadeInDistance),
-                    Math.Clamp(ContactShadowsRayBias, 0f, 1f),
-                    Math.Clamp(ContactShadowsThicknessScale, 0.02f, 1f),
-                    Math.Clamp(ContactShadowsSampleCount, 4, 64)))
+                    MathF.Max(0f, ContactShadowsRayBias),
+                    MathF.Max(0f, ContactShadowsThicknessScale),
+                    Math.Max(1, ContactShadowsSampleCount)))
             {
                 WhiteBalance = HasWhiteBalance
                     ? new Scene3DUrpWhiteBalanceState(
-                        Math.Clamp(WbTemperature, -100f, 100f),
-                        Math.Clamp(WbTint, -100f, 100f))
+                        float.IsFinite(WbTemperature) ? WbTemperature : 0f,
+                        float.IsFinite(WbTint) ? WbTint : 0f)
                     : null,
                 LiftGammaGain = HasLiftGammaGain
                     ? new Scene3DUrpLiftGammaGainState(LggLift, LggGamma, LggGain)
@@ -1810,7 +2173,18 @@ internal static class HdrpVolumeSettings
                         MathF.Max(0f, GiMaxRayDistance),
                         MathF.Max(0f, GiDepthBufferThickness),
                         GiFullResolution)
-                    : null
+                    : null,
+                TonemappingCustom = TonemappingCustom,
+                ColorCurves = ColorCurves,
+                ChannelMixer = ChannelMixer,
+                ColorLookup = ColorLookup,
+                SplitToning = SplitToning,
+                PaniniProjection = PaniniProjection,
+                DepthOfField = DepthOfField,
+                MotionBlur = MotionBlur,
+                ChromaticAberration = ChromaticAberration,
+                LensDistortion = LensDistortion,
+                FilmGrain = FilmGrain
             };
         }
     }

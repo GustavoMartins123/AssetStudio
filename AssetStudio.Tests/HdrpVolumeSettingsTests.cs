@@ -137,11 +137,11 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Equal(2, outside.Shadows.CascadeShadowSplitCount);
         Assert.True(outside.Shadows.InterCascadeBorders);
 
-        // Halfway in blend range (x=16, dist=2, blend=4 -> w=0.5)
+        // Halfway in blend range (x=16, dist=2, blend=4 -> w=0.75)
         var half = HdrpVolumeSettings.Evaluate(stack, new Vec3(16f, 0f, 0f), volumeLayerMask: 1u);
-        Assert.Equal(67.5f, half.Shadows.MaxShadowDistance, precision: 4);
+        Assert.Equal(83.75f, half.Shadows.MaxShadowDistance, precision: 4);
         Assert.Equal(3, half.Shadows.CascadeShadowSplitCount);
-        Assert.Equal(0.75f, half.Shadows.DirectionalTransmissionMultiplier, precision: 4);
+        Assert.Equal(0.625f, half.Shadows.DirectionalTransmissionMultiplier, precision: 4);
 
         // Inside local volume (x=20 -> w=1)
         var inside = HdrpVolumeSettings.Evaluate(stack, new Vec3(20f, 0f, 0f), volumeLayerMask: 1u);
@@ -568,9 +568,9 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Equal(4f, outside.ColorAdjustments.Contrast, precision: 4);
         Assert.Equal(8f, outside.ColorAdjustments.Saturation, precision: 4);
 
-        // Halfway through blend distance (box face at x=8, eye at x=6 -> dist=2, blend=4 -> w=0.5)
+        // Halfway through blend distance (box face at x=8, eye at x=6 -> dist=2, blend=4 -> w=0.75)
         var half = HdrpVolumeSettings.Evaluate(stack, new Vec3(6f, 0f, 0f), volumeLayerMask: 1u);
-        Assert.Equal(12f, half.ColorAdjustments.Contrast, precision: 4); // lerp(4, 20, 0.5)
+        Assert.Equal(16f, half.ColorAdjustments.Contrast, precision: 4); // lerp(4, 20, 0.75)
         Assert.Equal(8f, half.ColorAdjustments.Saturation, precision: 4); // not overridden by local volume!
         Assert.Equal(Scene3DHdrpTonemappingMode.Neutral, half.TonemappingMode);
 
@@ -1395,7 +1395,7 @@ public sealed class HdrpVolumeSettingsTests
 
         var stack = new Scene3DHdrpVolumeStack(null, [globalVol, localVol]);
 
-        // Halfway in blend range (box face at x=8, eye at x=6 -> dist=2, blend=4 -> w=0.5)
+        // Halfway in blend range (box face at x=8, eye at x=6 -> dist=2, blend=4 -> w=0.75)
         var half = HdrpVolumeSettings.Evaluate(stack, new Vec3(6f, 0f, 0f), volumeLayerMask: 1u);
         Assert.Equal(2, half.Exposure.TargetMidGray);
         Assert.Equal(18.0f, HdrpVolumeSettings.ComputeExposureCalibrationK(half.Exposure.TargetMidGray));
@@ -1403,14 +1403,14 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Equal(40f, half.Exposure.HistogramLowPercent, precision: 4);
         Assert.Equal(90f, half.Exposure.HistogramHighPercent, precision: 4);
         Assert.True(half.Fog.Enabled);
-        Assert.Equal(150f, half.Fog.MeanFreePath, precision: 4);
-        Assert.Equal(0.4f, half.Bloom.Intensity, precision: 4);
-        Assert.Equal(0.6f, half.Vignette.Intensity, precision: 4);
-        Assert.Equal(0.8f, half.AmbientOcclusion.Intensity, precision: 4);
-        Assert.Equal(12, half.AmbientOcclusion.StepCount);
+        Assert.Equal(125f, half.Fog.MeanFreePath, precision: 4);
+        Assert.Equal(0.5f, half.Bloom.Intensity, precision: 4);
+        Assert.Equal(0.7f, half.Vignette.Intensity, precision: 4);
+        Assert.Equal(0.9f, half.AmbientOcclusion.Intensity, precision: 4);
+        Assert.Equal(14, half.AmbientOcclusion.StepCount);
         Assert.True(half.ContactShadows.Enable);
-        Assert.Equal(0.6f, half.ContactShadows.Opacity, precision: 4);
-        Assert.Equal(12, half.ContactShadows.SampleCount);
+        Assert.Equal(0.5f, half.ContactShadows.Opacity, precision: 4);
+        Assert.Equal(14, half.ContactShadows.SampleCount);
     }
 
     [Fact]

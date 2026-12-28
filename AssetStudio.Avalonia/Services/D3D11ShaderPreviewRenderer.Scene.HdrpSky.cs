@@ -263,64 +263,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private void ResolveHdrpFrameEnvironment(SceneFrameContext frameCtx, CancellationToken token)
         {
             var env = frameCtx.SceneLighting?.Environment;
-            var mainLight = frameCtx.SceneLighting is { UsingSceneLights: true } sl ? sl.MainLightInfo : null;
-            bool hasVolumeStack = env?.HdrpVolumes is not null;
-            EvaluatedHdrpVolumeState evaluated = HdrpVolumeSettings.Evaluate(
-                hasVolumeStack ? env!.HdrpVolumes : null,
-                frameCtx.Eye,
-                frameCtx.SceneLighting?.Camera);
+            bool enableExposure = _postFxIsolationMask.IsEnabled(PostFxEffectFlags.AutoExposure);
+            var sun = frameCtx.SceneLighting is { UsingSceneLights: true } lighting ? lighting.MainLightInfo : null;
+            bool physicalSun = enableExposure && sun is { Kind: LightType.Directional, IsRealtimeContributor: true };
+            var evaluated = env?.HdrpVolumes != null || physicalSun
+                ? HdrpVolumeSettings.Evaluate(env?.HdrpVolumes, frameCtx.Eye, frameCtx.SceneLighting?.Camera)
+                : default;
+            var exposure = evaluated.Exposure;
 
-            bool exceedsExposureCeiling = mainLight is { IsEnabled: true, IsRealtimeContributor: true }
-                && float.IsFinite(mainLight.Intensity)
-                && mainLight.Intensity > 0f
-                && MathF.Log2(mainLight.Intensity / MathF.Max(evaluated.Exposure.LensAttenuation, 1e-6f)) > evaluated.Exposure.LimitMax;
-            bool useAutomaticFallback = false;
-
-            if (hasVolumeStack)
+            // Match the HDRP preview's metering policy for physical sunlight outside the exposure range.
+            // An explicit camera or volume exposure always owns the EV and lens attenuation.
+            bool meterSun = physicalSun && !exposure.HasExplicitOverride
+                && MathF.Log2(sun!.Intensity / exposure.LensAttenuation) > exposure.LimitMax;
+            if (meterSun)
             {
-                useAutomaticFallback = !evaluated.Exposure.HasExplicitOverride && exceedsExposureCeiling;
-                frameCtx.HasHdrpVolumeState = true;
-            }
-            else if (exceedsExposureCeiling)
-            {
-                useAutomaticFallback = true;
-                frameCtx.HasHdrpVolumeState = true;
-            }
-            else
-            {
-                frameCtx.HasHdrpVolumeState = false;
-            }
-
-            if (frameCtx.HasHdrpVolumeState)
-            {
-                if (useAutomaticFallback)
+                float initialEv = float.Lerp(exposure.LimitMin, exposure.LimitMax, 0.5f);
+                var (multiplier, inverse) = HdrpVolumeSettings.ComputeExposureMultipliers(initialEv, exposure.LensAttenuation);
+                exposure = exposure with
                 {
-                    float lo = evaluated.Exposure.LimitMin;
-                    float hi = evaluated.Exposure.LimitMax;
-                    float midEv = 0.5f * (lo + hi);
-                    var (expMul, invExpMul) = HdrpVolumeSettings.ComputeExposureMultipliers(midEv, evaluated.Exposure.LensAttenuation);
-                    evaluated = evaluated with
-                    {
-                        Exposure = evaluated.Exposure with
-                        {
-                            Mode = Scene3DHdrpExposureMode.Automatic,
-                            EffectiveEv100 = midEv,
-                            ExposureMultiplier = expMul,
-                            InverseExposureMultiplier = invExpMul,
-                            HasExplicitOverride = false
-                        }
-                    };
-                }
-                frameCtx.HdrpVolumeState = evaluated;
-                frameCtx.HdrpExposureMultiplier = evaluated.Exposure.ExposureMultiplier;
-                frameCtx.HdrpInverseExposureMultiplier = evaluated.Exposure.InverseExposureMultiplier;
+                    Mode = Scene3DHdrpExposureMode.Automatic,
+                    EffectiveEv100 = initialEv,
+                    ExposureMultiplier = multiplier,
+                    InverseExposureMultiplier = inverse
+                };
+                evaluated = evaluated with { Exposure = exposure };
             }
-            else
-            {
-                frameCtx.HdrpVolumeState = default;
-                frameCtx.HdrpExposureMultiplier = 1f;
-                frameCtx.HdrpInverseExposureMultiplier = 1f;
-            }
+
+            frameCtx.HasHdrpVolumeState = env?.HdrpVolumes != null || meterSun;
+            frameCtx.HdrpVolumeState = frameCtx.HasHdrpVolumeState ? evaluated : default;
+            bool applyExposure = frameCtx.HasHdrpVolumeState && enableExposure;
+            frameCtx.HdrpExposureMultiplier = applyExposure ? exposure.ExposureMultiplier : 1f;
+            frameCtx.HdrpInverseExposureMultiplier = applyExposure ? exposure.InverseExposureMultiplier : 1f;
 
             frameCtx.HdrpSsaoReady = false;
             frameCtx.HdrpBloomTexture = default;
@@ -406,9 +379,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             else
             {
-                bool requestedUnbakedRealSky = frameCtx.HasHdrpVolumeState
-                    && frameCtx.HdrpVolumeState.SkyType is Scene3DHdrpSkyType.Hdri or Scene3DHdrpSkyType.PhysicallyBased or Scene3DHdrpSkyType.Gradient;
-
                 if (!frameCtx.ApvActive)
                 {
                     if (env is { HasRenderSettings: true })
@@ -484,27 +454,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     frameCtx.DefaultSpecCubeHdrLinear = new Vec4(reflectionMult, 1f, 0f, 0f);
                     frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
                     frameCtx.DefaultSpecCubeHdrFallback = new Vec4(reflectionMult, 0f, 0f, 0f);
-                }
-                else if (requestedUnbakedRealSky)
-                {
-                    var fallbackTop = hasAmbientEnergy ? ambTop : new Vec3(0.45f, 0.50f, 0.58f);
-                    var fallbackMid = hasAmbientEnergy ? ambMid : new Vec3(0.32f, 0.34f, 0.38f);
-                    var fallbackBot = hasAmbientEnergy ? ambBot : new Vec3(0.14f, 0.14f, 0.16f);
-                    EnsureHdrpAmbientFallbackIblBaked(fallbackTop, fallbackMid, fallbackBot, token);
-                    float invExp = float.IsFinite(frameCtx.HdrpInverseExposureMultiplier) && frameCtx.HdrpInverseExposureMultiplier > 0f
-                        ? frameCtx.HdrpInverseExposureMultiplier
-                        : 1f;
-                    float iblIntensity = hasAmbientEnergy ? reflectionMult : reflectionMult * invExp;
-                    frameCtx.HasHdrpLightingIbl = true;
-                    frameCtx.HdrpSkyCube = _hdrpAmbientFallbackCube;
-                    frameCtx.HdrpSkyCubeArray = _hdrpAmbientFallbackCubeArray;
-                    frameCtx.HdrpDeferredIblCube = _hdrpAmbientFallbackCube;
-                    frameCtx.HdrpDeferredIblMaxMip = SkyboxCubemapMips - 1;
-                    frameCtx.HdrpDeferredIblIntensity = iblIntensity;
-                    frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(_hdrpAmbientFallbackCube, _cubemapLinearClampSampler);
-                    frameCtx.DefaultSpecCubeHdrLinear = new Vec4(iblIntensity, 1f, 0f, 0f);
-                    frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
-                    frameCtx.DefaultSpecCubeHdrFallback = new Vec4(iblIntensity, 0f, 0f, 0f);
                 }
                 else
                 {
@@ -696,8 +645,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             var state = frameCtx.HdrpVolumeState;
             string hdriId = state.SkyType == Scene3DHdrpSkyType.Hdri ? state.HdriSky.Cubemap.EffectiveUniqueId : string.Empty;
-            var sunDir = state.SkyType == Scene3DHdrpSkyType.PhysicallyBased ? frameCtx.MainLightDirLH : default;
-            var sunColor = state.SkyType == Scene3DHdrpSkyType.PhysicallyBased ? frameCtx.MainLightColorLinear : default;
+            bool hasSun = state.SkyType == Scene3DHdrpSkyType.PhysicallyBased
+                && frameCtx.SceneLighting?.MainLightInfo is { Kind: LightType.Directional, InteractsWithSky: true, IsRealtimeContributor: true };
+            var sunDir = hasSun ? frameCtx.MainLightDirLH : default;
+            var sunColor = hasSun ? VolumetricDirectionalRadiance(frameCtx.SceneLighting) : default;
 
             var key = new HdrpSkyCacheKey(
                 state.SkyType,
@@ -805,19 +756,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private bool TryResolveHdrpSkyCubemap(Scene3DAssetRef cubemapRef, out ShaderPreviewRenderer.GpuTexture gpuTex)
         {
-            if (cubemapRef.IsValid)
-            {
-                if (_hdrpSkyCubemaps.TryGetValue(cubemapRef.EffectiveUniqueId, out gpuTex))
-                {
-                    return true;
-                }
-
-                string fallbackKey = $"{cubemapRef.SourceFileName}#{cubemapRef.PathId}";
-                if (_hdrpSkyCubemaps.TryGetValue(fallbackKey, out gpuTex))
-                {
-                    return true;
-                }
-            }
+            if (cubemapRef.IsValid && _hdrpSkyCubemaps.TryGetValue(cubemapRef.EffectiveUniqueId, out gpuTex))
+                return true;
 
             gpuTex = default;
             return false;
@@ -861,6 +801,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        internal static float GradientSkyBlend(float verticalDirection, float diffusion) =>
+            Math.Clamp(MathF.Abs(verticalDirection) * diffusion, 0f, 1f);
+
         private UnityShaderShVectors BuildProceduralHdrpSkyCubemapAndSh(
             in EvaluatedHdrpVolumeState state,
             Vec3 sunDirLH,
@@ -876,7 +819,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var gradTop = Vec3.Max(state.GradientSky.Top, Vec3.Zero);
             var gradMid = Vec3.Max(state.GradientSky.Middle, Vec3.Zero);
             var gradBot = Vec3.Max(state.GradientSky.Bottom, Vec3.Zero);
-            float gradDiff = MathF.Max(state.GradientSky.GradientDiffusion, 1e-4f);
+            float gradDiff = MathF.Max(state.GradientSky.GradientDiffusion, 0f);
 
             // PhysicallyBasedSky parameters (tints serialized sRGB -> convert to linear)
             var pbs = state.PhysicallyBasedSky;
@@ -894,17 +837,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float g = Math.Clamp(pbs.AerosolAnisotropy, -0.95f, 0.95f);
             float g2 = g * g;
             float horizonShiftPower = MathF.Pow(2f, Math.Clamp(pbs.HorizonZenithShift, -1f, 1f) * 2f);
-            float saturation = Math.Clamp(pbs.ColorSaturation, 0f, 2f);
+            float saturation = MathF.Max(pbs.ColorSaturation, 0f);
+            float spaceEmissionMul = float.IsFinite(pbs.SpaceEmissionMultiplier) ? MathF.Max(0f, pbs.SpaceEmissionMultiplier) : 1f;
+            float groundEmissionMul = float.IsFinite(pbs.GroundEmissionMultiplier) ? MathF.Max(0f, pbs.GroundEmissionMultiplier) : 1f;
+            var modelType = pbs.ModelType;
 
             Vec3 effSunDir;
             Vec3 effSunColor;
-            if (sunColorLinear.LengthSquared() > 1e-4f && sunDirLH.LengthSquared() > 1e-6f)
+            bool hasSunDir = sunDirLH.LengthSquared() > 1e-6f;
+            if (hasSunDir)
             {
                 effSunDir = Vec3.Normalize(sunDirLH);
-                if (effSunDir.Y < 0.04f)
-                {
-                    effSunDir = Vec3.Normalize(new Vec3(effSunDir.X, 0.04f, effSunDir.Z));
-                }
+            }
+            else
+            {
+                effSunDir = Vec3.Zero;
+            }
+
+            if (sunColorLinear.LengthSquared() > 1e-4f)
+            {
                 var clampedSun = Vec3.Max(sunColorLinear, Vec3.Zero);
                 if (state.ActiveSky.IntensityMode == Scene3DHdrpSkyIntensityMode.Multiplier)
                 {
@@ -918,18 +869,41 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             else
             {
-                effSunDir = Vec3.Normalize(new Vec3(0.3f, 0.35f, 0.88f));
-                effSunColor = new Vec3(0.45f, 0.52f, 0.65f);
+                effSunColor = Vec3.Zero;
             }
 
-            float sunAirmassR = SphericalAirmass(effSunDir.Y, 120f);
-            float sunAirmassM = SphericalAirmass(effSunDir.Y, 80f);
-            var sunTrans = ExpVec3(-(betaR * sunAirmassR + betaM * sunAirmassM));
+            // Physically smooth transition through sunset (y ~ 0), twilight (y in [-0.18, 0.02]), and night (y < -0.18).
+            float sunTwilight = SmoothStep(-0.18f, 0.02f, effSunDir.Y);
+            float rayleighScale = modelType switch
+            {
+                Scene3DHdrpPhysicallyBasedSkyModel.EarthAdvanced => 140f,
+                Scene3DHdrpPhysicallyBasedSkyModel.Custom => MathF.Max(16f, 80f * horizonShiftPower),
+                _ => 120f
+            };
+            float mieScale = modelType switch
+            {
+                Scene3DHdrpPhysicallyBasedSkyModel.EarthAdvanced => 95f,
+                Scene3DHdrpPhysicallyBasedSkyModel.Custom => MathF.Max(8f, 48f * horizonShiftPower),
+                _ => 80f
+            };
+            float multiScatterScale = modelType == Scene3DHdrpPhysicallyBasedSkyModel.Custom ? 0f : 1f;
+            var betaOzone = modelType == Scene3DHdrpPhysicallyBasedSkyModel.EarthAdvanced
+                ? new Vec3(0.065f, 0.1881f, 0.0085f) * 0.18f
+                : Vec3.Zero;
+
+            float sunAirmassR = SphericalAirmass(effSunDir.Y, rayleighScale);
+            float sunAirmassM = SphericalAirmass(effSunDir.Y, mieScale);
+            float sunAirmassO = SphericalAirmass(effSunDir.Y, 60f);
+            var sunTrans = ExpVec3(-(betaR * sunAirmassR + betaM * sunAirmassM + betaOzone * sunAirmassO)) * sunTwilight;
+            float groundIrradFactor = SmoothStep(-0.08f, 0.1f, effSunDir.Y) * MathF.Max(effSunDir.Y, 0f);
+            var spaceAirglow = new Vec3(0.0012f, 0.0018f, 0.0036f) * spaceEmissionMul * intensity;
+
             var horizonAvg = EvaluatePhysicallyBasedUpper(
                 dirY: 0.02f,
                 cosTheta: 0f,
-                betaR, betaM, g, g2, effSunColor, sunTrans, horizonTint, zenithTint, horizonShiftPower, intensity);
-            var groundColor = (effSunColor * MathF.Max(effSunDir.Y, 0.1f) * 0.35f + horizonAvg * 0.5f) * groundTint * intensity;
+                betaR, betaM, betaOzone, rayleighScale, mieScale, multiScatterScale, g, g2, effSunColor, sunTrans, sunTwilight,
+                horizonTint, zenithTint, horizonShiftPower, spaceAirglow, intensity);
+            var groundColor = (effSunColor * (groundIrradFactor * 0.35f * intensity) + horizonAvg * 0.5f) * groundTint * groundEmissionMul;
 
             Span<double> shR = stackalloc double[9];
             Span<double> shG = stackalloc double[9];
@@ -954,16 +928,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         Vec3 rgb;
                         if (isGradient)
                         {
-                            if (rotDir.Y >= 0f)
-                            {
-                                float t = MathF.Pow(Math.Clamp(rotDir.Y, 0f, 1f), gradDiff);
-                                rgb = Vec3.Lerp(gradMid, gradTop, t) * intensity;
-                            }
-                            else
-                            {
-                                float t = MathF.Pow(Math.Clamp(-rotDir.Y, 0f, 1f), gradDiff);
-                                rgb = Vec3.Lerp(gradMid, gradBot, t) * intensity;
-                            }
+                            float factor = GradientSkyBlend(rotDir.Y, gradDiff);
+                            rgb = Vec3.Lerp(gradMid, rotDir.Y >= 0f ? gradTop : gradBot, factor) * intensity;
                         }
                         else
                         {
@@ -971,7 +937,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             var upper = EvaluatePhysicallyBasedUpper(
                                 MathF.Max(rotDir.Y, 0f),
                                 cosTheta,
-                                betaR, betaM, g, g2, effSunColor, sunTrans, horizonTint, zenithTint, horizonShiftPower, intensity);
+                                betaR, betaM, betaOzone, rayleighScale, mieScale, multiScatterScale, g, g2, effSunColor, sunTrans, sunTwilight,
+                                horizonTint, zenithTint, horizonShiftPower, spaceAirglow, intensity);
                             if (rotDir.Y >= 0f)
                             {
                                 rgb = upper;
@@ -1012,6 +979,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             return SkyCubemapIrradiance.FinalizeSh(shR, shG, shB, weightSum);
 
+            static float SmoothStep(float edge0, float edge1, float x)
+            {
+                float t = Math.Clamp((x - edge0) / MathF.Max(edge1 - edge0, 1e-6f), 0f, 1f);
+                return t * t * (3f - 2f * t);
+            }
+
             static float SphericalAirmass(float y, float rOverH)
             {
                 float ry = rOverH * MathF.Max(y, 0f);
@@ -1025,33 +998,41 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 float cosTheta,
                 Vec3 betaR,
                 Vec3 betaM,
+                Vec3 betaOzone,
+                float rayleighScale,
+                float mieScale,
+                float multiScatterScale,
                 float g,
                 float g2,
                 Vec3 sunColor,
                 Vec3 sunTrans,
+                float sunTwilight,
                 Vec3 horizonTint,
                 Vec3 zenithTint,
                 float shiftPower,
+                Vec3 spaceAirglow,
                 float intensity)
             {
-                float airR = SphericalAirmass(dirY, 120f);
-                float airM = SphericalAirmass(dirY, 80f);
+                float airR = SphericalAirmass(dirY, rayleighScale);
+                float airM = SphericalAirmass(dirY, mieScale);
+                float airO = SphericalAirmass(dirY, 60f);
                 var tauR = betaR * airR;
                 var tauM = betaM * airM;
-                var transmittance = ExpVec3(-(tauR + tauM));
+                var tauO = betaOzone * airO;
+                var transmittance = ExpVec3(-(tauR + tauM + tauO));
 
                 float phaseR = (3f / (16f * MathF.PI)) * (1f + cosTheta * cosTheta);
                 float mieDenom = MathF.Max(1f + g2 - 2f * g * cosTheta, 1e-4f);
                 float phaseM = (1f - g2) / (4f * MathF.PI * mieDenom * MathF.Sqrt(mieDenom));
 
-                var sigmaT = Vec3.Max(tauR + tauM, new Vec3(1e-4f));
+                var sigmaT = Vec3.Max(tauR + tauM + tauO, new Vec3(1e-4f));
                 var singleScatter = sunColor * sunTrans * ((tauR * phaseR + tauM * phaseM) / sigmaT) * (Vec3.One - transmittance);
-                var multiScatter = sunColor * (sunTrans * 0.12f + new Vec3(0.04f)) * (Vec3.One - ExpVec3(-(tauR * 0.85f + tauM * 0.5f)));
+                var multiScatter = sunColor * (sunTrans * 0.12f + new Vec3(0.04f) * sunTwilight) * (Vec3.One - ExpVec3(-(tauR * 0.85f + tauM * 0.5f))) * multiScatterScale;
                 var sky = (singleScatter * 3.5f + multiScatter) * intensity;
 
                 float zenithT = MathF.Pow(Math.Clamp(dirY, 0f, 1f), shiftPower);
                 var tint = Vec3.Lerp(horizonTint, zenithTint, zenithT);
-                return sky * tint;
+                return sky * tint + spaceAirglow * transmittance;
             }
         }
 

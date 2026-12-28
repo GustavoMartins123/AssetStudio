@@ -454,7 +454,7 @@ public sealed class UrpParityMetadataTests
         };
 
         // Local unit box centered at origin [-1..1]^3 with BlendDistance = 4.
-        // At x = 3 (distance = 2 from box face x = 1): factor = 1 - (2^2 / 4^2) = 0.75.
+        // VolumeManager uses the ratio of squared distances to the collider and blend boundary.
         var localBox = new Scene3DVolumeCollider(
             Center: NVector3.Zero,
             Rotation: NQuaternion.Identity,
@@ -505,7 +505,7 @@ public sealed class UrpParityMetadataTests
         Assert.Equal(1.0f + 0.75f * (2.0f - 1.0f), mid.Bloom.Threshold, 4);
         Assert.Equal(0.2f + 0.75f * (0.6f - 0.2f), mid.Vignette.Intensity, 4);
         Assert.Equal(0.5f + 0.75f * (0.1f - 0.5f), mid.Vignette.Center.X, 4);
-        Assert.True(mid.Vignette.Rounded); // factor >= 0.5
+        Assert.True(mid.Vignette.Rounded);
         Assert.Equal(10f + 0.75f * (50f - 10f), mid.WhiteBalance.Temperature, 4);
         Assert.Equal(4f + 0.75f * (-16f - 4f), mid.WhiteBalance.Tint, 4);
         Assert.Equal(0.3f, mid.LiftGammaGain.Lift.X, 4);
@@ -513,8 +513,30 @@ public sealed class UrpParityMetadataTests
         Assert.Equal(1.75f, mid.LiftGammaGain.Gain.X, 4);
         Assert.Equal(0.15f, mid.ShadowsMidtonesHighlights.ShadowsStart, 4);
         Assert.Equal(0.45f, mid.ShadowsMidtonesHighlights.ShadowsEnd, 4);
-        Assert.Equal(Scene3DTonemapping.Neutral, mid.Tonemapping); // factor >= 0.5 switches discrete enum
+        Assert.Equal(Scene3DTonemapping.Neutral, mid.Tonemapping);
         Assert.True(mid.HasExtendedPostFx);
+
+        // Closer blend (x = 2 -> dist = 1, factor = 0.9375)
+        var near = stack.Evaluate(new NVector3(2f, 0f, 0f));
+        Assert.Equal(0.6f + 0.9375f * (1.4f - 0.6f), near.PostExposure, 4);
+        Assert.Equal(5f + 0.9375f * (25f - 5f), near.Contrast, 4);
+        Assert.Equal(0f + 0.9375f * 40f, near.Saturation, 4);
+        Assert.Equal(10f + 0.9375f * (50f - 10f), near.HueShift, 4);
+        Assert.Equal(0.8f + 0.9375f * (0.4f - 0.8f), near.ColorFilter.X, 4);
+        Assert.Equal(0.8f + 0.9375f * (1.6f - 0.8f), near.Bloom.Intensity, 4);
+        Assert.Equal(1.0f + 0.9375f * (2.0f - 1.0f), near.Bloom.Threshold, 4);
+        Assert.Equal(0.2f + 0.9375f * (0.6f - 0.2f), near.Vignette.Intensity, 4);
+        Assert.Equal(0.5f + 0.9375f * (0.1f - 0.5f), near.Vignette.Center.X, 4);
+        Assert.True(near.Vignette.Rounded);
+        Assert.Equal(10f + 0.9375f * (50f - 10f), near.WhiteBalance.Temperature, 4);
+        Assert.Equal(4f + 0.9375f * (-16f - 4f), near.WhiteBalance.Tint, 4);
+        Assert.Equal(0.375f, near.LiftGammaGain.Lift.X, 4);
+        Assert.Equal(0.75f, near.LiftGammaGain.Gamma.X, 4);
+        Assert.Equal(1.9375f, near.LiftGammaGain.Gain.X, 4);
+        Assert.Equal(0.1875f, near.ShadowsMidtonesHighlights.ShadowsStart, 4);
+        Assert.Equal(0.4875f, near.ShadowsMidtonesHighlights.ShadowsEnd, 4);
+        Assert.Equal(Scene3DTonemapping.Neutral, near.Tonemapping);
+        Assert.True(near.HasExtendedPostFx);
     }
 
     // =========================================================================
