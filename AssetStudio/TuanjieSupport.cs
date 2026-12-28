@@ -135,8 +135,8 @@ namespace AssetStudio
                     return false;
                 }
 
-                // Official Tuanjie 1.0.0..1.11.2+ lines derive from Unity 2022.3 LTS (2022.3.*t* / 2022.3.*t*b*).
-                bool supported = (major == 2022 && minor == 3) || (major == 6000 && minor <= 5);
+                // Official Tuanjie 1.0.0..1.11.2+ lines derive from Unity 2022.3 LTS or Unity 6000.x.
+                bool supported = (major == 2022 && minor == 3) || major == 6000;
                 info = new TuanjieVersionInfo(major, minor, patch, rev, trimmed, supported);
                 return true;
             }
@@ -157,7 +157,7 @@ namespace AssetStudio
                     && int.TryParse(innerMatch.Groups["patch"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int innerPatch)
                     && int.TryParse(innerMatch.Groups["rev"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int innerRev))
                 {
-                    bool innerSupported = (innerMajor == 2022 && innerMinor == 3) || (innerMajor == 6000 && innerMinor <= 5);
+                    bool innerSupported = (innerMajor == 2022 && innerMinor == 3) || innerMajor == 6000;
                     info = new TuanjieVersionInfo(innerMajor, innerMinor, innerPatch, innerRev, trimmed, innerSupported);
                     return true;
                 }
@@ -249,8 +249,7 @@ namespace AssetStudio
                 bool supportedUnity = (major == 3 && minor >= 4)
                     || major is 4 or 5
                     || major is >= 2017 and <= 2023
-                    || (major == 6000 && (minor <= 5 || minor == 7))
-                    || (major == 7000 && minor == 0 && patch == 0 && string.Equals(stage, "a", StringComparison.Ordinal));
+                    || major >= 6000;
                 return supportedUnity ? EngineVariant.Unity : EngineVariant.Unknown;
             }
 
@@ -435,7 +434,7 @@ namespace AssetStudio
                     classification = AssetReadClassification.VersionIncompatible;
                     overall = FeatureSupportStatus.Unsupported;
                     diagnostics.Add($"Unsupported or future Tuanjie version '{raw}'.");
-                    capabilities.Add(new FeatureCapabilityEntry("TuanjieVersion", FeatureSupportStatus.Unsupported, $"Tuanjie version '{raw}' is outside supported Tuanjie 1.x / 2022.3.*t* / 6000.0-6000.5*t* lines."));
+                    capabilities.Add(new FeatureCapabilityEntry("TuanjieVersion", FeatureSupportStatus.Unsupported, $"Tuanjie version '{raw}' is outside supported Tuanjie 1.x / 2022.3.*t* / 6000.*t* lines."));
                 }
             }
             else if (variant == EngineVariant.Unity)
@@ -444,7 +443,7 @@ namespace AssetStudio
                 int major = m.Success && int.TryParse(m.Groups["major"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int mj) ? mj : 0;
                 int minor = m.Success && int.TryParse(m.Groups["minor"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int mn) ? mn : 0;
 
-                if (major == 7000 || parsedFormat == SerializedFileFormatVersion.SharedTypeTrees)
+                if (major >= 7000 || parsedFormat == SerializedFileFormatVersion.SharedTypeTrees)
                 {
                     generation = EngineGeneration.Unity7000Alpha;
                     overall = FeatureSupportStatus.Partial;
@@ -465,7 +464,7 @@ namespace AssetStudio
                         diagnostics.Add("Unity 7000.0 alpha file without embedded TypeTrees: unverified 7000.0 class layouts outside core fixtures may degrade.");
                     }
                 }
-                else if ((major == 6000 && minor == 7) || parsedFormat == SerializedFileFormatVersion.SharedTypeTreesFormat26)
+                else if ((major == 6000 && minor >= 7) || parsedFormat == SerializedFileFormatVersion.SharedTypeTreesFormat26)
                 {
                     generation = EngineGeneration.Unity6000_7;
                     overall = unresolvedExternalTypeTreeCount > 0 ? FeatureSupportStatus.Partial : FeatureSupportStatus.Supported;
@@ -478,7 +477,7 @@ namespace AssetStudio
                         FeatureSupportStatus.Supported,
                         "Verified exact binary consumption for Mesh, Texture2D, AudioClip, Shader, ComputeShader (8-byte Binding), AnimationClip, TextAsset, Font, and MonoBehaviour."));
                 }
-                else if ((major == 6000 && minor == 5) || parsedFormat == SerializedFileFormatVersion.ExtractableTypeTree)
+                else if ((major == 6000 && minor >= 5) || parsedFormat == SerializedFileFormatVersion.ExtractableTypeTree)
                 {
                     generation = EngineGeneration.Unity6000_5;
                     overall = unresolvedExternalTypeTreeCount > 0 ? FeatureSupportStatus.Partial : FeatureSupportStatus.Supported;
@@ -491,7 +490,7 @@ namespace AssetStudio
                         FeatureSupportStatus.Supported,
                         "Verified exact binary consumption for Renderer (MeshLod + MaskInteraction), Mesh (MeshLodInfo), Texture2D, and AnimationClip (GenericBinding.metaData)."));
                 }
-                else if (major == 6000)
+                else if (major >= 6000)
                 {
                     generation = EngineGeneration.Unity6000;
                     overall = FeatureSupportStatus.Supported;
@@ -580,15 +579,12 @@ namespace AssetStudio
         {
             var m = StandardUnityVersionRegex().Match(trimmed);
             if (!m.Success
-                || !int.TryParse(m.Groups["major"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int major)
-                || !int.TryParse(m.Groups["minor"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int minor))
+                || !int.TryParse(m.Groups["major"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int major))
             {
                 return false;
             }
 
-            return (major == 6000 && minor > 5 && minor != 7)
-                || major >= 7000
-                || major is > 2023 and < 6000;
+            return major is > 2023 and < 6000;
         }
     }
 }

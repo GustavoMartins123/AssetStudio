@@ -54,10 +54,10 @@ internal static class EditFormatCapabilities
 
         return format switch
         {
-            SerializedFileFormatVersion.SharedTypeTreesFormat26 => major == 6000 && minor == 7,
-            SerializedFileFormatVersion.SharedTypeTrees => major == 7000 && minor == 0,
+            SerializedFileFormatVersion.SharedTypeTreesFormat26 => major == 6000 && minor >= 7,
+            SerializedFileFormatVersion.SharedTypeTrees => major >= 7000,
             SerializedFileFormatVersion.LargeFilesSupport or SerializedFileFormatVersion.ExtractableTypeTree =>
-                major is >= 2019 and <= 2023 || (major == 6000 && minor <= 9),
+                major is >= 2019 and <= 2023 || major is >= 6000 and < 7000,
             >= SerializedFileFormatVersion.Unknown_7 and <= SerializedFileFormatVersion.StoresTypeDependencies =>
                 major is 3 or 4 or 5 || (major is >= 2017 and <= 2020),
             _ => false

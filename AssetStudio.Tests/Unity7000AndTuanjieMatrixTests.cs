@@ -342,8 +342,8 @@ namespace AssetStudio.Tests
         [InlineData("Tuanjie-1.11.2_b9304aec7924", EngineVariant.Tuanjie, true, true)]
         // Unsupported / future / invalid versions
         [InlineData("Tuanjie 2.0.0", EngineVariant.Tuanjie, true, false)]
-        [InlineData("7000.0.1f1", EngineVariant.Unknown, false, false)]
-        [InlineData("7000.1.0a1", EngineVariant.Unknown, false, false)]
+        [InlineData("7000.0.1f1", EngineVariant.Unity, false, false)]
+        [InlineData("7000.1.0a1", EngineVariant.Unity, false, false)]
         [InlineData("0.0.0", EngineVariant.Unknown, false, false)]
         [InlineData("invalid", EngineVariant.Unknown, false, false)]
         public void TuanjieDetector_VersionMatrix_KeepsStandardUnityAndTuanjieStrictlyIsolated(

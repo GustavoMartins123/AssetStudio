@@ -25,7 +25,7 @@ namespace AssetStudio.Tests
         [InlineData("2022.3.42f1", EngineVariant.Unity)]
         [InlineData("2022.3.62f3c1", EngineVariant.Unity)]
         [InlineData("6000.5.10f1", EngineVariant.Unity)]
-        [InlineData("7000.0.1f1", EngineVariant.Unknown)]
+        [InlineData("7000.0.1f1", EngineVariant.Unity)]
         [InlineData("0.0.0", EngineVariant.Unknown)]
         [InlineData("invalid", EngineVariant.Unknown)]
         public void TuanjieDetector_DistinguishesTuanjieFromUnityAndUnknown(string version, EngineVariant expected)

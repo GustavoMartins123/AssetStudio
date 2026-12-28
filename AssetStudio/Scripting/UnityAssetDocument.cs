@@ -49,10 +49,11 @@ internal sealed class UnityAssetDocument : IAssetDocument
             var minor = file.version[1];
             bool supported = file.header.m_Version switch
             {
-                SerializedFileFormatVersion.SharedTypeTrees => major == 7000 && minor == 0,
-                SerializedFileFormatVersion.SharedTypeTreesFormat26 => major == 6000 && minor == 7,
+                SerializedFileFormatVersion.SharedTypeTrees => major >= 7000,
+                SerializedFileFormatVersion.SharedTypeTreesFormat26 => major == 6000 && minor >= 7,
+                // Unity 7000+ requires SharedTypeTrees (format 27+); formats 22/23 accept 2019..2023 and all 6000.x..6999.x versions.
                 SerializedFileFormatVersion.LargeFilesSupport or SerializedFileFormatVersion.ExtractableTypeTree =>
-                    major is >= 2019 and <= 2023 || (major == 6000 && minor <= 9),
+                    major is >= 2019 and <= 2023 or (>= 6000 and < 7000),
                 >= SerializedFileFormatVersion.Unknown_7 and <= SerializedFileFormatVersion.StoresTypeDependencies =>
                     major is 3 or 4 or 5 || major is >= 2017 and <= 2020,
                 SerializedFileFormatVersion.Unknown_2 or SerializedFileFormatVersion.Unknown_3
