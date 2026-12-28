@@ -9,7 +9,42 @@ namespace AssetStudio
 
     public sealed record TerrainPaintLayer(SerializedFile File, PPtr<Texture2D> Diffuse, PPtr<Texture2D>? Normal,
         PPtr<Texture2D>? Mask, Vector2 TileSize, Vector2 TileOffset, float Metallic, float Smoothness, float NormalScale,
-        Vector4 DiffuseMin, Vector4 DiffuseMax, Vector4 MaskMin, Vector4 MaskMax);
+        Vector4 DiffuseMin, Vector4 DiffuseMax, Vector4 MaskMin, Vector4 MaskMax)
+    {
+        public bool SmoothnessFromDiffuseAlpha { get; init; }
+        public Color Specular { get; init; } = new Color(0f, 0f, 0f, 1f);
+    }
+
+    public sealed class TerrainNeighborHeightmaps
+    {
+        public TerrainHeightmap? Left { get; init; }
+        public TerrainHeightmap? Right { get; init; }
+        public TerrainHeightmap? Bottom { get; init; }
+        public TerrainHeightmap? Top { get; init; }
+        public TerrainHeightmap? BottomLeft { get; init; }
+        public TerrainHeightmap? BottomRight { get; init; }
+        public TerrainHeightmap? TopLeft { get; init; }
+        public TerrainHeightmap? TopRight { get; init; }
+        public float LeftOffsetY { get; init; }
+        public float RightOffsetY { get; init; }
+        public float BottomOffsetY { get; init; }
+        public float TopOffsetY { get; init; }
+        public float BottomLeftOffsetY { get; init; }
+        public float BottomRightOffsetY { get; init; }
+        public float TopLeftOffsetY { get; init; }
+        public float TopRightOffsetY { get; init; }
+        public bool AlignBoundaryHeights { get; init; } = true;
+    }
+
+    public readonly record struct TerrainPatchLodSpec(
+        int LodLevel = 0,
+        int LeftNeighborLod = -1,
+        int RightNeighborLod = -1,
+        int BottomNeighborLod = -1,
+        int TopNeighborLod = -1,
+        bool EnableLod = false,
+        bool AddTransitionSkirts = false,
+        float SkirtDepth = 0f);
 
     public sealed class TerrainConversionOptions
     {
@@ -70,7 +105,6 @@ namespace AssetStudio
     {
         public const int DefaultMaxGridResolution = 257;
         public const int MinGridResolution = 2;
-        public const int MaxAllowedGridResolution = 513;
         public const int DefaultMaxBakedTextureSize = 1024;
 
         private static readonly System.Threading.AsyncLocal<List<ImportedTexture>?> ScopedAuxiliaryTextureSink = new();
@@ -129,7 +163,17 @@ namespace AssetStudio
             TerrainConversionOptions? options = null,
             Func<PPtr<Texture2D>, Texture2D?>? textureResolver = null,
             Func<PPtr<TerrainLayer>, TerrainLayer?>? layerResolver = null,
-            TerrainPatch? patch = null)
+            TerrainPatch? patch = null) =>
+            BuildTerrainMeshData(data, options, textureResolver, layerResolver, patch, neighbors: null, lodSpec: default);
+
+        public static TerrainMeshData? BuildTerrainMeshData(
+            TerrainData data,
+            TerrainConversionOptions? options,
+            Func<PPtr<Texture2D>, Texture2D?>? textureResolver,
+            Func<PPtr<TerrainLayer>, TerrainLayer?>? layerResolver,
+            TerrainPatch? patch,
+            TerrainNeighborHeightmaps? neighbors,
+            TerrainPatchLodSpec lodSpec = default)
         {
             if (data == null || !data.HasValidHeightmap)
             {
@@ -143,21 +187,51 @@ namespace AssetStudio
             var rawHeights = hm.m_Heights;
             var scale = hm.m_Scale;
 
-            int maxGridRes = Math.Clamp(opts.MaxGridResolution, MinGridResolution, MaxAllowedGridResolution);
             var region = patch ?? new TerrainPatch(0, 0, srcW, srcH);
             if (region.Width < 2 || region.Height < 2 || region.X < 0 || region.Z < 0 ||
                 region.X > srcW - region.Width || region.Z > srcH - region.Height)
                 throw new ArgumentOutOfRangeException(nameof(patch));
-            int gridW = Math.Min(region.Width, maxGridRes);
-            int gridH = Math.Min(region.Height, maxGridRes);
+
+            int regionCellsX = region.Width - 1;
+            int regionCellsZ = region.Height - 1;
+            bool useLod = lodSpec.EnableLod;
+            int effectiveLodLevel = 0;
+            int gridW;
+            int gridH;
+            int lodStep = 1;
+
+            if (useLod && lodSpec.LodLevel > 0)
+            {
+                int desiredStep = lodSpec.LodLevel >= 30 ? int.MaxValue : (1 << lodSpec.LodLevel);
+                int maxStep = Math.Max(1, Math.Min(regionCellsX, regionCellsZ));
+                lodStep = Math.Min(desiredStep, maxStep);
+                effectiveLodLevel = BitOperationsLog2Floor(lodStep);
+                gridW = Math.Max(MinGridResolution, (regionCellsX + lodStep - 1) / lodStep + 1);
+                gridH = Math.Max(MinGridResolution, (regionCellsZ + lodStep - 1) / lodStep + 1);
+            }
+            else
+            {
+                int maxGridRes = opts.MaxGridResolution <= 0
+                    ? Math.Max(region.Width, region.Height)
+                    : Math.Max(MinGridResolution, opts.MaxGridResolution);
+                gridW = Math.Min(region.Width, maxGridRes);
+                gridH = Math.Min(region.Height, maxGridRes);
+            }
 
             float terrainSizeX = (srcW - 1) * scale.X;
             float terrainSizeY = scale.Y;
             float terrainSizeZ = (srcH - 1) * scale.Z;
             var terrainSize = new Vector3(terrainSizeX, terrainSizeY, terrainSizeZ);
 
-            // Unity stores normalized heights in [0..32766] (0x7FFE); tolerate 32767 if present.
             float invDenomTimesScaleY = HeightUnit(hm);
+            float leftUnit = neighbors?.Left is { HasValidHeightmap: true } ln ? HeightUnit(ln) : 0f;
+            float rightUnit = neighbors?.Right is { HasValidHeightmap: true } rn ? HeightUnit(rn) : 0f;
+            float bottomUnit = neighbors?.Bottom is { HasValidHeightmap: true } bn ? HeightUnit(bn) : 0f;
+            float topUnit = neighbors?.Top is { HasValidHeightmap: true } tn ? HeightUnit(tn) : 0f;
+            float bottomLeftUnit = neighbors?.BottomLeft is { HasValidHeightmap: true } bln ? HeightUnit(bln) : 0f;
+            float bottomRightUnit = neighbors?.BottomRight is { HasValidHeightmap: true } brn ? HeightUnit(brn) : 0f;
+            float topLeftUnit = neighbors?.TopLeft is { HasValidHeightmap: true } tln ? HeightUnit(tln) : 0f;
+            float topRightUnit = neighbors?.TopRight is { HasValidHeightmap: true } trn ? HeightUnit(trn) : 0f;
 
             int vertCount = gridW * gridH;
             var gridHeights = new float[vertCount];
@@ -167,13 +241,31 @@ namespace AssetStudio
 
             float invGridWm1 = 1f / (gridW - 1);
             float invGridHm1 = 1f / (gridH - 1);
-            float cellSizeX = (region.Width - 1) * scale.X * invGridWm1;
-            float cellSizeZ = (region.Height - 1) * scale.Z * invGridHm1;
+            float cellSizeX = regionCellsX * scale.X * invGridWm1;
+            float cellSizeZ = regionCellsZ * scale.Z * invGridHm1;
             bool exactResolution = gridW == region.Width && gridH == region.Height;
+            bool steppedResolution = useLod && lodSpec.LodLevel > 0;
+            bool alignBorders = neighbors != null && neighbors.AlignBoundaryHeights;
+
+            int[]? srcXCoords = steppedResolution ? new int[gridW] : null;
+            int[]? srcZCoords = steppedResolution ? new int[gridH] : null;
+            if (steppedResolution)
+            {
+                for (int gx = 0; gx < gridW; gx++)
+                {
+                    srcXCoords![gx] = gx == gridW - 1 ? region.X + regionCellsX : Math.Min(region.X + regionCellsX, region.X + gx * lodStep);
+                }
+                for (int gz = 0; gz < gridH; gz++)
+                {
+                    srcZCoords![gz] = gz == gridH - 1 ? region.Z + regionCellsZ : Math.Min(region.Z + regionCellsZ, region.Z + gz * lodStep);
+                }
+            }
 
             for (int gz = 0; gz < gridH; gz++)
             {
-                float srcZf = region.Z + (exactResolution ? gz : gz * invGridHm1 * (region.Height - 1));
+                float srcZf = steppedResolution
+                    ? srcZCoords![gz]
+                    : (region.Z + (exactResolution ? gz : gz * invGridHm1 * regionCellsZ));
                 float v = srcZf / (srcH - 1);
                 float worldZ = srcZf * scale.Z;
                 int sz0 = (int)srcZf;
@@ -186,15 +278,24 @@ namespace AssetStudio
 
                 for (int gx = 0; gx < gridW; gx++)
                 {
-                    float srcXf = region.X + (exactResolution ? gx : gx * invGridWm1 * (region.Width - 1));
+                    float srcXf = steppedResolution
+                        ? srcXCoords![gx]
+                        : (region.X + (exactResolution ? gx : gx * invGridWm1 * regionCellsX));
                     float u = srcXf / (srcW - 1);
                     float worldX = srcXf * scale.X;
                     float y;
 
                     if (exactResolution)
                     {
-                        short raw = rawHeights[srcRow0 + region.X + gx];
-                        y = Math.Clamp((int)raw, 0, 32767) * invDenomTimesScaleY;
+                        int ix = region.X + gx;
+                        int iz = region.Z + gz;
+                        y = SampleAlignedBorderHeight(ix, iz);
+                    }
+                    else if (steppedResolution)
+                    {
+                        int ix = srcXCoords![gx];
+                        int iz = srcZCoords![gz];
+                        y = SampleAlignedBorderHeight(ix, iz);
                     }
                     else
                     {
@@ -202,14 +303,14 @@ namespace AssetStudio
                         int sx1 = Math.Min(srcW - 1, sx0 + 1);
                         float tx = srcXf - sx0;
 
-                        float h00 = Math.Clamp((int)rawHeights[srcRow0 + sx0], 0, 32767);
-                        float h10 = Math.Clamp((int)rawHeights[srcRow0 + sx1], 0, 32767);
-                        float h01 = Math.Clamp((int)rawHeights[srcRow1 + sx0], 0, 32767);
-                        float h11 = Math.Clamp((int)rawHeights[srcRow1 + sx1], 0, 32767);
+                        float h00 = SampleAlignedBorderHeight(sx0, sz0);
+                        float h10 = SampleAlignedBorderHeight(sx1, sz0);
+                        float h01 = SampleAlignedBorderHeight(sx0, sz1);
+                        float h11 = SampleAlignedBorderHeight(sx1, sz1);
 
                         float h0 = h00 + (h10 - h00) * tx;
                         float h1 = h01 + (h11 - h01) * tx;
-                        y = (h0 + (h1 - h0) * tz) * invDenomTimesScaleY;
+                        y = h0 + (h1 - h0) * tz;
                     }
 
                     int idx = rowOffset + gx;
@@ -219,7 +320,32 @@ namespace AssetStudio
                 }
             }
 
-            // Compute smooth analytical vertex normals from finite height differences (dh/dx, dh/dz).
+            int cellsX = gridW - 1;
+            int cellsZ = gridH - 1;
+
+            int maxPatchLod = BitOperationsLog2Floor(Math.Max(1, Math.Min(regionCellsX, regionCellsZ)));
+            int leftRatio = useLod ? ComputeEdgeRatio(effectiveLodLevel, Math.Min(lodSpec.LeftNeighborLod, maxPatchLod)) : 1;
+            int rightRatio = useLod ? ComputeEdgeRatio(effectiveLodLevel, Math.Min(lodSpec.RightNeighborLod, maxPatchLod)) : 1;
+            int bottomRatio = useLod ? ComputeEdgeRatio(effectiveLodLevel, Math.Min(lodSpec.BottomNeighborLod, maxPatchLod)) : 1;
+            int topRatio = useLod ? ComputeEdgeRatio(effectiveLodLevel, Math.Min(lodSpec.TopNeighborLod, maxPatchLod)) : 1;
+
+            if (bottomRatio > 1)
+            {
+                SnapBorderEdgeHeights(gridHeights, positions, gridW, cellsX, bottomRatio, isHorizontal: true, fixedCoord: 0);
+            }
+            if (topRatio > 1)
+            {
+                SnapBorderEdgeHeights(gridHeights, positions, gridW, cellsX, topRatio, isHorizontal: true, fixedCoord: cellsZ);
+            }
+            if (leftRatio > 1)
+            {
+                SnapBorderEdgeHeights(gridHeights, positions, gridW, cellsZ, leftRatio, isHorizontal: false, fixedCoord: 0);
+            }
+            if (rightRatio > 1)
+            {
+                SnapBorderEdgeHeights(gridHeights, positions, gridW, cellsZ, rightRatio, isHorizontal: false, fixedCoord: cellsX);
+            }
+
             for (int gz = 0; gz < gridH; gz++)
             {
                 int zPrev = Math.Max(0, gz - 1);
@@ -240,14 +366,20 @@ namespace AssetStudio
 
                     float dhdx = (gridHeights[rowOffset + xNext] - gridHeights[rowOffset + xPrev]) * invDx;
                     float dhdz = (gridHeights[rowNext + gx] - gridHeights[rowPrev + gx]) * invDz;
-                    if (patch.HasValue && exactResolution && (gx == 0 || gz == 0 || gx == gridW - 1 || gz == gridH - 1))
+
+                    bool onEdge = gx == 0 || gz == 0 || gx == gridW - 1 || gz == gridH - 1;
+                    if (onEdge && (patch.HasValue || neighbors != null) && (exactResolution || steppedResolution))
                     {
-                        // Use the adjacent patch's samples at shared edges.
-                        int x = region.X + gx, z = region.Z + gz;
-                        int left = Math.Max(0, x - 1), right = Math.Min(srcW - 1, x + 1);
-                        int back = Math.Max(0, z - 1), front = Math.Min(srcH - 1, z + 1);
-                        dhdx = (Sample(right, z) - Sample(left, z)) / ((right - left) * scale.X);
-                        dhdz = (Sample(x, front) - Sample(x, back)) / ((front - back) * scale.Z);
+                        int x = steppedResolution ? srcXCoords![gx] : region.X + gx;
+                        int z = steppedResolution ? srcZCoords![gz] : region.Z + gz;
+                        float hLeft = SampleCrossTileOrSelf(x - 1, z, isXAxis: true, out float distLeftX);
+                        float hRight = SampleCrossTileOrSelf(x + 1, z, isXAxis: true, out float distRightX);
+                        float hBack = SampleCrossTileOrSelf(x, z - 1, isXAxis: false, out float distBackZ);
+                        float hFront = SampleCrossTileOrSelf(x, z + 1, isXAxis: false, out float distFrontZ);
+                        float spanX = distLeftX + distRightX;
+                        float spanZ = distBackZ + distFrontZ;
+                        if (spanX > 1e-6f) dhdx = (hRight - hLeft) / spanX;
+                        if (spanZ > 1e-6f) dhdz = (hFront - hBack) / spanZ;
                     }
 
                     float nx = -dhdx;
@@ -266,36 +398,63 @@ namespace AssetStudio
                 }
             }
 
-            // Build Unity CW front-facing triangles (respecting TerrainData.m_Holes when present).
-            int cellsX = gridW - 1;
-            int cellsZ = gridH - 1;
             int holeW = srcW - 1;
             int holeH = srcH - 1;
             var holes = hm.m_Holes;
             bool hasHoles = holes != null && holeW > 0 && holeH > 0 && holes.Length >= holeW * holeH;
 
+            bool IsGridCellHole(int cx, int cz)
+            {
+                if (!hasHoles) return false;
+                if (steppedResolution)
+                {
+                    int hx0 = Math.Min(srcXCoords![cx], holeW - 1);
+                    int hx1 = Math.Clamp(srcXCoords[cx + 1], hx0 + 1, holeW);
+                    int hz0 = Math.Min(srcZCoords![cz], holeH - 1);
+                    int hz1 = Math.Clamp(srcZCoords[cz + 1], hz0 + 1, holeH);
+                    for (int hz = hz0; hz < hz1; hz++)
+                    {
+                        int hRow = hz * holeW;
+                        for (int hx = hx0; hx < hx1; hx++)
+                        {
+                            if (holes![hRow + hx] != 0)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                }
+
+                int sampleZ = region.Z + Math.Min((int)(((cz + 0.5f) / cellsZ) * regionCellsZ), regionCellsZ - 1);
+                int sampleX = region.X + Math.Min((int)(((cx + 0.5f) / cellsX) * regionCellsX), regionCellsX - 1);
+                return holes![sampleZ * holeW + sampleX] == 0;
+            }
+
             var indicesList = new List<int>(cellsX * cellsZ * 6);
             int skippedHoles = 0;
 
-            for (int cz = 0; cz < cellsZ; cz++)
-            {
-                int hz = hasHoles
-                    ? region.Z + Math.Min((int)(((cz + 0.5f) / cellsZ) * (region.Height - 1)), region.Height - 2)
-                    : 0;
+            bool stitchBottom = bottomRatio > 1 && cellsZ >= 2 && cellsX >= bottomRatio;
+            bool stitchTop = topRatio > 1 && cellsZ >= 2 && cellsX >= topRatio;
+            bool stitchLeft = leftRatio > 1 && cellsX >= 2 && cellsZ >= leftRatio;
+            bool stitchRight = rightRatio > 1 && cellsX >= 2 && cellsZ >= rightRatio;
 
+            int cxStart = stitchLeft ? 1 : 0;
+            int cxEnd = stitchRight ? cellsX - 1 : cellsX;
+            int czStart = stitchBottom ? 1 : 0;
+            int czEnd = stitchTop ? cellsZ - 1 : cellsZ;
+
+            for (int cz = czStart; cz < czEnd; cz++)
+            {
                 int row0 = cz * gridW;
                 int row1 = (cz + 1) * gridW;
 
-                for (int cx = 0; cx < cellsX; cx++)
+                for (int cx = cxStart; cx < cxEnd; cx++)
                 {
-                    if (hasHoles)
+                    if (IsGridCellHole(cx, cz))
                     {
-                        int hx = region.X + Math.Min((int)(((cx + 0.5f) / cellsX) * (region.Width - 1)), region.Width - 2);
-                        if (holes![hz * holeW + hx] == 0)
-                        {
-                            skippedHoles++;
-                            continue;
-                        }
+                        skippedHoles++;
+                        continue;
                     }
 
                     int i00 = row0 + cx;
@@ -303,7 +462,7 @@ namespace AssetStudio
                     int i01 = row1 + cx;
                     int i11 = row1 + cx + 1;
 
-                    // Unity left-handed CW winding facing +Y:
+                    // Unity left-handed CW winding facing +Y along diagonal 00-11.
                     indicesList.Add(i00);
                     indicesList.Add(i01);
                     indicesList.Add(i11);
@@ -311,6 +470,50 @@ namespace AssetStudio
                     indicesList.Add(i00);
                     indicesList.Add(i11);
                     indicesList.Add(i10);
+                }
+            }
+
+            if (stitchBottom)
+            {
+                EmitStitchedHorizontalEdge(indicesList, gridW, cellsX, borderRow: 0, innerRow: 1, ratio: bottomRatio, isBottom: true, skipLeftCorner: stitchLeft, skipRightCorner: stitchRight, IsGridCellHole, ref skippedHoles);
+            }
+            if (stitchTop)
+            {
+                EmitStitchedHorizontalEdge(indicesList, gridW, cellsX, borderRow: cellsZ, innerRow: cellsZ - 1, ratio: topRatio, isBottom: false, skipLeftCorner: stitchLeft, skipRightCorner: stitchRight, IsGridCellHole, ref skippedHoles);
+            }
+            if (stitchLeft)
+            {
+                EmitStitchedVerticalEdge(indicesList, gridW, cellsZ, borderCol: 0, innerCol: 1, ratio: leftRatio, isLeft: true, skipBottomCorner: stitchBottom, skipTopCorner: stitchTop, IsGridCellHole, ref skippedHoles);
+            }
+            if (stitchRight)
+            {
+                EmitStitchedVerticalEdge(indicesList, gridW, cellsZ, borderCol: cellsX, innerCol: cellsX - 1, ratio: rightRatio, isLeft: false, skipBottomCorner: stitchBottom, skipTopCorner: stitchTop, IsGridCellHole, ref skippedHoles);
+            }
+
+            List<Vector3>? skirtPosList = null;
+            List<Vector3>? skirtNormList = null;
+            List<Vector2>? skirtUvList = null;
+            if (useLod && lodSpec.AddTransitionSkirts && lodSpec.SkirtDepth > 0f && float.IsFinite(lodSpec.SkirtDepth))
+            {
+                float depth = lodSpec.SkirtDepth;
+                if (bottomRatio > 1 || (lodSpec.BottomNeighborLod >= 0 && lodSpec.BottomNeighborLod != effectiveLodLevel))
+                    AppendEdgeSkirt(ref skirtPosList, ref skirtNormList, ref skirtUvList, positions, normals, uvs, indicesList, gridW, cellsX, isHorizontal: true, fixedCoord: 0, cellPerp: 0, reverse: false, depth, IsGridCellHole);
+                if (topRatio > 1 || (lodSpec.TopNeighborLod >= 0 && lodSpec.TopNeighborLod != effectiveLodLevel))
+                    AppendEdgeSkirt(ref skirtPosList, ref skirtNormList, ref skirtUvList, positions, normals, uvs, indicesList, gridW, cellsX, isHorizontal: true, fixedCoord: cellsZ, cellPerp: cellsZ - 1, reverse: true, depth, IsGridCellHole);
+                if (leftRatio > 1 || (lodSpec.LeftNeighborLod >= 0 && lodSpec.LeftNeighborLod != effectiveLodLevel))
+                    AppendEdgeSkirt(ref skirtPosList, ref skirtNormList, ref skirtUvList, positions, normals, uvs, indicesList, gridW, cellsZ, isHorizontal: false, fixedCoord: 0, cellPerp: 0, reverse: true, depth, IsGridCellHole);
+                if (rightRatio > 1 || (lodSpec.RightNeighborLod >= 0 && lodSpec.RightNeighborLod != effectiveLodLevel))
+                    AppendEdgeSkirt(ref skirtPosList, ref skirtNormList, ref skirtUvList, positions, normals, uvs, indicesList, gridW, cellsZ, isHorizontal: false, fixedCoord: cellsX, cellPerp: cellsX - 1, reverse: false, depth, IsGridCellHole);
+
+                if (skirtPosList != null)
+                {
+                    int origLen = positions.Length;
+                    Array.Resize(ref positions, origLen + skirtPosList.Count);
+                    Array.Resize(ref normals, origLen + skirtNormList!.Count);
+                    Array.Resize(ref uvs, origLen + skirtUvList!.Count);
+                    skirtPosList.CopyTo(positions, origLen);
+                    skirtNormList.CopyTo(normals, origLen);
+                    skirtUvList.CopyTo(uvs, origLen);
                 }
             }
 
@@ -332,9 +535,10 @@ namespace AssetStudio
 
             if (opts.CompositeSplatmap)
             {
+                int maxBakedTexSize = opts.MaxBakedTextureSize <= 0 ? int.MaxValue : Math.Max(2, opts.MaxBakedTextureSize);
                 TryCompositeSplatmapChannels(
                     data,
-                    Math.Clamp(opts.MaxBakedTextureSize, 2, 4096),
+                    maxBakedTexSize,
                     opts.ImageFormat,
                     opts.CompositeNormalMap,
                     opts.CompositeMaskMap,
@@ -393,7 +597,511 @@ namespace AssetStudio
                 MaskLayerCount = maskLayerCount
             };
 
-            float Sample(int x, int z) => Math.Max((short)0, rawHeights[z * srcW + x]) * invDenomTimesScaleY;
+            float SampleSelf(int x, int z) => Math.Max((short)0, rawHeights[z * srcW + x]) * invDenomTimesScaleY;
+
+            float SampleAlignedBorderHeight(int x, int z)
+            {
+                float selfY = SampleSelf(x, z);
+                if (!alignBorders || neighbors == null) return selfY;
+
+                double sum = selfY;
+                int count = 1;
+                float uNorm = srcW > 1 ? x / (float)(srcW - 1) : 0f;
+                float vNorm = srcH > 1 ? z / (float)(srcH - 1) : 0f;
+                if (x == 0 && neighbors.Left is { HasValidHeightmap: true } leftHm)
+                {
+                    sum += SampleNeighborEdgeY(leftHm, leftUnit, neighbors.LeftOffsetY, 1f, vNorm);
+                    count++;
+                }
+                else if (x == srcW - 1 && neighbors.Right is { HasValidHeightmap: true } rightHm)
+                {
+                    sum += SampleNeighborEdgeY(rightHm, rightUnit, neighbors.RightOffsetY, 0f, vNorm);
+                    count++;
+                }
+                if (z == 0 && neighbors.Bottom is { HasValidHeightmap: true } bottomHm)
+                {
+                    sum += SampleNeighborEdgeY(bottomHm, bottomUnit, neighbors.BottomOffsetY, uNorm, 1f);
+                    count++;
+                }
+                else if (z == srcH - 1 && neighbors.Top is { HasValidHeightmap: true } topHm)
+                {
+                    sum += SampleNeighborEdgeY(topHm, topUnit, neighbors.TopOffsetY, uNorm, 0f);
+                    count++;
+                }
+                if (x == 0 && z == 0 && neighbors.BottomLeft is { HasValidHeightmap: true } blHm)
+                {
+                    sum += SampleNeighborEdgeY(blHm, bottomLeftUnit, neighbors.BottomLeftOffsetY, 1f, 1f);
+                    count++;
+                }
+                else if (x == srcW - 1 && z == 0 && neighbors.BottomRight is { HasValidHeightmap: true } brHm)
+                {
+                    sum += SampleNeighborEdgeY(brHm, bottomRightUnit, neighbors.BottomRightOffsetY, 0f, 1f);
+                    count++;
+                }
+                else if (x == 0 && z == srcH - 1 && neighbors.TopLeft is { HasValidHeightmap: true } tlHm)
+                {
+                    sum += SampleNeighborEdgeY(tlHm, topLeftUnit, neighbors.TopLeftOffsetY, 1f, 0f);
+                    count++;
+                }
+                else if (x == srcW - 1 && z == srcH - 1 && neighbors.TopRight is { HasValidHeightmap: true } trHm)
+                {
+                    sum += SampleNeighborEdgeY(trHm, topRightUnit, neighbors.TopRightOffsetY, 0f, 0f);
+                    count++;
+                }
+                return (float)(sum / count);
+            }
+
+            float SampleCrossTileOrSelf(int x, int z, bool isXAxis, out float distance)
+            {
+                if (x < 0)
+                {
+                    if (neighbors?.Left is { HasValidHeightmap: true } leftHm)
+                    {
+                        float vNorm = srcH > 1 ? Math.Clamp(z, 0, srcH - 1) / (float)(srcH - 1) : 0f;
+                        distance = leftHm.m_Scale.X;
+                        double sum = SampleNeighborInteriorY(leftHm, leftUnit, neighbors.LeftOffsetY, leftHm.EffectiveWidth - 2, vNorm, horizontalEdge: false);
+                        int count = 1;
+                        if (alignBorders && z == 0 && neighbors.BottomLeft is { HasValidHeightmap: true } blHm)
+                        {
+                            sum += SampleNeighborInteriorY(blHm, bottomLeftUnit, neighbors.BottomLeftOffsetY, blHm.EffectiveWidth - 2, 1f, horizontalEdge: false);
+                            count++;
+                        }
+                        else if (alignBorders && z == srcH - 1 && neighbors.TopLeft is { HasValidHeightmap: true } tlHm)
+                        {
+                            sum += SampleNeighborInteriorY(tlHm, topLeftUnit, neighbors.TopLeftOffsetY, tlHm.EffectiveWidth - 2, 0f, horizontalEdge: false);
+                            count++;
+                        }
+                        return (float)(sum / count);
+                    }
+                    distance = 0f;
+                    return SampleAlignedBorderHeight(0, Math.Clamp(z, 0, srcH - 1));
+                }
+                if (x >= srcW)
+                {
+                    if (neighbors?.Right is { HasValidHeightmap: true } rightHm)
+                    {
+                        float vNorm = srcH > 1 ? Math.Clamp(z, 0, srcH - 1) / (float)(srcH - 1) : 0f;
+                        distance = rightHm.m_Scale.X;
+                        double sum = SampleNeighborInteriorY(rightHm, rightUnit, neighbors.RightOffsetY, 1, vNorm, horizontalEdge: false);
+                        int count = 1;
+                        if (alignBorders && z == 0 && neighbors.BottomRight is { HasValidHeightmap: true } brHm)
+                        {
+                            sum += SampleNeighborInteriorY(brHm, bottomRightUnit, neighbors.BottomRightOffsetY, 1, 1f, horizontalEdge: false);
+                            count++;
+                        }
+                        else if (alignBorders && z == srcH - 1 && neighbors.TopRight is { HasValidHeightmap: true } trHm)
+                        {
+                            sum += SampleNeighborInteriorY(trHm, topRightUnit, neighbors.TopRightOffsetY, 1, 0f, horizontalEdge: false);
+                            count++;
+                        }
+                        return (float)(sum / count);
+                    }
+                    distance = 0f;
+                    return SampleAlignedBorderHeight(srcW - 1, Math.Clamp(z, 0, srcH - 1));
+                }
+                if (z < 0)
+                {
+                    if (neighbors?.Bottom is { HasValidHeightmap: true } bottomHm)
+                    {
+                        float uNorm = srcW > 1 ? Math.Clamp(x, 0, srcW - 1) / (float)(srcW - 1) : 0f;
+                        distance = bottomHm.m_Scale.Z;
+                        double sum = SampleNeighborInteriorY(bottomHm, bottomUnit, neighbors.BottomOffsetY, bottomHm.EffectiveHeight - 2, uNorm, horizontalEdge: true);
+                        int count = 1;
+                        if (alignBorders && x == 0 && neighbors.BottomLeft is { HasValidHeightmap: true } blHm)
+                        {
+                            sum += SampleNeighborInteriorY(blHm, bottomLeftUnit, neighbors.BottomLeftOffsetY, blHm.EffectiveHeight - 2, 1f, horizontalEdge: true);
+                            count++;
+                        }
+                        else if (alignBorders && x == srcW - 1 && neighbors.BottomRight is { HasValidHeightmap: true } brHm)
+                        {
+                            sum += SampleNeighborInteriorY(brHm, bottomRightUnit, neighbors.BottomRightOffsetY, brHm.EffectiveHeight - 2, 0f, horizontalEdge: true);
+                            count++;
+                        }
+                        return (float)(sum / count);
+                    }
+                    distance = 0f;
+                    return SampleAlignedBorderHeight(Math.Clamp(x, 0, srcW - 1), 0);
+                }
+                if (z >= srcH)
+                {
+                    if (neighbors?.Top is { HasValidHeightmap: true } topHm)
+                    {
+                        float uNorm = srcW > 1 ? Math.Clamp(x, 0, srcW - 1) / (float)(srcW - 1) : 0f;
+                        distance = topHm.m_Scale.Z;
+                        double sum = SampleNeighborInteriorY(topHm, topUnit, neighbors.TopOffsetY, 1, uNorm, horizontalEdge: true);
+                        int count = 1;
+                        if (alignBorders && x == 0 && neighbors.TopLeft is { HasValidHeightmap: true } tlHm)
+                        {
+                            sum += SampleNeighborInteriorY(tlHm, topLeftUnit, neighbors.TopLeftOffsetY, 1, 1f, horizontalEdge: true);
+                            count++;
+                        }
+                        else if (alignBorders && x == srcW - 1 && neighbors.TopRight is { HasValidHeightmap: true } trHm)
+                        {
+                            sum += SampleNeighborInteriorY(trHm, topRightUnit, neighbors.TopRightOffsetY, 1, 0f, horizontalEdge: true);
+                            count++;
+                        }
+                        return (float)(sum / count);
+                    }
+                    distance = 0f;
+                    return SampleAlignedBorderHeight(Math.Clamp(x, 0, srcW - 1), srcH - 1);
+                }
+
+                distance = isXAxis ? scale.X : scale.Z;
+                return SampleAlignedBorderHeight(x, z);
+            }
+        }
+
+        private static int BitOperationsLog2Floor(int value)
+        {
+            int level = 0;
+            while (value >= 2)
+            {
+                value >>= 1;
+                level++;
+            }
+            return level;
+        }
+
+        private static int ComputeEdgeRatio(int selfLod, int neighborLod)
+        {
+            if (neighborLod <= selfLod) return 1;
+            int diff = neighborLod - selfLod;
+            return diff >= 30 ? 1 << 30 : (1 << diff);
+        }
+
+        private static float SampleNeighborEdgeY(TerrainHeightmap neighbor, float unit, float offsetY, float uNorm, float vNorm)
+        {
+            int nw = neighbor.EffectiveWidth;
+            int nh = neighbor.EffectiveHeight;
+            float fx = Math.Clamp(uNorm, 0f, 1f) * (nw - 1);
+            float fz = Math.Clamp(vNorm, 0f, 1f) * (nh - 1);
+            int x0 = (int)fx;
+            int x1 = Math.Min(nw - 1, x0 + 1);
+            int z0 = (int)fz;
+            int z1 = Math.Min(nh - 1, z0 + 1);
+            float tx = fx - x0;
+            float tz = fz - z0;
+            var h = neighbor.m_Heights;
+            float h00 = Math.Max((short)0, h[z0 * nw + x0]) * unit;
+            float h10 = Math.Max((short)0, h[z0 * nw + x1]) * unit;
+            float h01 = Math.Max((short)0, h[z1 * nw + x0]) * unit;
+            float h11 = Math.Max((short)0, h[z1 * nw + x1]) * unit;
+            float a = h00 + (h10 - h00) * tx;
+            float b = h01 + (h11 - h01) * tx;
+            return a + (b - a) * tz + offsetY;
+        }
+
+        private static float SampleNeighborInteriorY(TerrainHeightmap neighbor, float unit, float offsetY, int fixedIndex, float alongNorm, bool horizontalEdge)
+        {
+            int nw = neighbor.EffectiveWidth;
+            int nh = neighbor.EffectiveHeight;
+            if (horizontalEdge)
+            {
+                int iz = Math.Clamp(fixedIndex, 0, nh - 1);
+                float fx = Math.Clamp(alongNorm, 0f, 1f) * (nw - 1);
+                int x0 = (int)fx;
+                int x1 = Math.Min(nw - 1, x0 + 1);
+                float tx = fx - x0;
+                var h = neighbor.m_Heights;
+                float h0 = Math.Max((short)0, h[iz * nw + x0]) * unit;
+                float h1 = Math.Max((short)0, h[iz * nw + x1]) * unit;
+                return h0 + (h1 - h0) * tx + offsetY;
+            }
+            else
+            {
+                int ix = Math.Clamp(fixedIndex, 0, nw - 1);
+                float fz = Math.Clamp(alongNorm, 0f, 1f) * (nh - 1);
+                int z0 = (int)fz;
+                int z1 = Math.Min(nh - 1, z0 + 1);
+                float tz = fz - z0;
+                var h = neighbor.m_Heights;
+                float h0 = Math.Max((short)0, h[z0 * nw + ix]) * unit;
+                float h1 = Math.Max((short)0, h[z1 * nw + ix]) * unit;
+                return h0 + (h1 - h0) * tz + offsetY;
+            }
+        }
+
+        private static void SnapBorderEdgeHeights(
+            float[] gridHeights,
+            Vector3[] positions,
+            int gridW,
+            int cellsAlongEdge,
+            int ratio,
+            bool isHorizontal,
+            int fixedCoord)
+        {
+            for (int start = 0; start < cellsAlongEdge; start += ratio)
+            {
+                int end = Math.Min(cellsAlongEdge, start + ratio);
+                if (end - start <= 1) continue;
+
+                int idx0 = isHorizontal ? fixedCoord * gridW + start : start * gridW + fixedCoord;
+                int idx1 = isHorizontal ? fixedCoord * gridW + end : end * gridW + fixedCoord;
+                float y0 = gridHeights[idx0];
+                float y1 = gridHeights[idx1];
+                float invSpan = 1f / (end - start);
+                for (int k = start + 1; k < end; k++)
+                {
+                    int idx = isHorizontal ? fixedCoord * gridW + k : k * gridW + fixedCoord;
+                    float y = y0 + (y1 - y0) * ((k - start) * invSpan);
+                    gridHeights[idx] = y;
+                    var p = positions[idx];
+                    positions[idx] = new Vector3(p.X, y, p.Z);
+                }
+            }
+        }
+
+        private static void EmitStitchedHorizontalEdge(
+            List<int> indices,
+            int gridW,
+            int cellsX,
+            int borderRow,
+            int innerRow,
+            int ratio,
+            bool isBottom,
+            bool skipLeftCorner,
+            bool skipRightCorner,
+            Func<int, int, bool> isHole,
+            ref int skippedHoles)
+        {
+            int cellZ = isBottom ? 0 : innerRow;
+            int borderBase = borderRow * gridW;
+            int innerBase = innerRow * gridW;
+
+            for (int a0 = 0; a0 < cellsX; a0 += ratio)
+            {
+                int a1 = Math.Min(cellsX, a0 + ratio);
+                bool hasHole = false;
+                for (int cx = a0; cx < a1; cx++)
+                {
+                    if (isHole(cx, cellZ)) { hasHole = true; break; }
+                }
+
+                if (hasHole || a1 - a0 <= 1)
+                {
+                    for (int cx = a0; cx < a1; cx++)
+                    {
+                        if (isHole(cx, cellZ)) { skippedHoles++; continue; }
+                        int i00 = isBottom ? borderBase + cx : innerBase + cx;
+                        int i10 = isBottom ? borderBase + cx + 1 : innerBase + cx + 1;
+                        int i01 = isBottom ? innerBase + cx : borderBase + cx;
+                        int i11 = isBottom ? innerBase + cx + 1 : borderBase + cx + 1;
+                        if (skipLeftCorner && cx == 0)
+                        {
+                            if (isBottom) { indices.Add(i00); indices.Add(i11); indices.Add(i10); }
+                            else { indices.Add(i01); indices.Add(i11); indices.Add(i10); }
+                            continue;
+                        }
+                        if (skipRightCorner && cx == cellsX - 1)
+                        {
+                            if (isBottom) { indices.Add(i00); indices.Add(i01); indices.Add(i10); }
+                            else { indices.Add(i00); indices.Add(i01); indices.Add(i11); }
+                            continue;
+                        }
+                        indices.Add(i00); indices.Add(i01); indices.Add(i11);
+                        indices.Add(i00); indices.Add(i11); indices.Add(i10);
+                    }
+                    continue;
+                }
+
+                int innerStart = skipLeftCorner && a0 == 0 ? 1 : a0;
+                int innerEnd = skipRightCorner && a1 == cellsX ? cellsX - 1 : a1;
+                if (innerStart > innerEnd) innerStart = innerEnd = (a0 + a1) / 2;
+                int mid = Math.Clamp((a0 + a1) / 2, innerStart, innerEnd);
+                int iA0 = borderBase + a0;
+                int iA1 = borderBase + a1;
+
+                if (isBottom)
+                {
+                    for (int x = innerStart; x < mid; x++)
+                    {
+                        indices.Add(iA0);
+                        indices.Add(innerBase + x);
+                        indices.Add(innerBase + x + 1);
+                    }
+                    indices.Add(iA0);
+                    indices.Add(innerBase + mid);
+                    indices.Add(iA1);
+                    for (int x = mid; x < innerEnd; x++)
+                    {
+                        indices.Add(iA1);
+                        indices.Add(innerBase + x);
+                        indices.Add(innerBase + x + 1);
+                    }
+                }
+                else
+                {
+                    for (int x = innerStart; x < mid; x++)
+                    {
+                        indices.Add(iA0);
+                        indices.Add(innerBase + x + 1);
+                        indices.Add(innerBase + x);
+                    }
+                    indices.Add(iA0);
+                    indices.Add(iA1);
+                    indices.Add(innerBase + mid);
+                    for (int x = mid; x < innerEnd; x++)
+                    {
+                        indices.Add(iA1);
+                        indices.Add(innerBase + x + 1);
+                        indices.Add(innerBase + x);
+                    }
+                }
+            }
+        }
+
+        private static void EmitStitchedVerticalEdge(
+            List<int> indices,
+            int gridW,
+            int cellsZ,
+            int borderCol,
+            int innerCol,
+            int ratio,
+            bool isLeft,
+            bool skipBottomCorner,
+            bool skipTopCorner,
+            Func<int, int, bool> isHole,
+            ref int skippedHoles)
+        {
+            int cellX = isLeft ? 0 : innerCol;
+            for (int a0 = 0; a0 < cellsZ; a0 += ratio)
+            {
+                int a1 = Math.Min(cellsZ, a0 + ratio);
+                bool hasHole = false;
+                for (int cz = a0; cz < a1; cz++)
+                {
+                    if (isHole(cellX, cz)) { hasHole = true; break; }
+                }
+
+                if (hasHole || a1 - a0 <= 1)
+                {
+                    for (int cz = a0; cz < a1; cz++)
+                    {
+                        if (isHole(cellX, cz)) { skippedHoles++; continue; }
+                        int row0 = cz * gridW;
+                        int row1 = (cz + 1) * gridW;
+                        int i00 = row0 + cellX;
+                        int i10 = row0 + cellX + 1;
+                        int i01 = row1 + cellX;
+                        int i11 = row1 + cellX + 1;
+                        if (skipBottomCorner && cz == 0)
+                        {
+                            if (isLeft) { indices.Add(i00); indices.Add(i01); indices.Add(i11); }
+                            else { indices.Add(i10); indices.Add(i01); indices.Add(i11); }
+                            continue;
+                        }
+                        if (skipTopCorner && cz == cellsZ - 1)
+                        {
+                            if (isLeft) { indices.Add(i00); indices.Add(i01); indices.Add(i10); }
+                            else { indices.Add(i00); indices.Add(i11); indices.Add(i10); }
+                            continue;
+                        }
+                        indices.Add(i00); indices.Add(i01); indices.Add(i11);
+                        indices.Add(i00); indices.Add(i11); indices.Add(i10);
+                    }
+                    continue;
+                }
+
+                int innerStart = skipBottomCorner && a0 == 0 ? 1 : a0;
+                int innerEnd = skipTopCorner && a1 == cellsZ ? cellsZ - 1 : a1;
+                if (innerStart > innerEnd) innerStart = innerEnd = (a0 + a1) / 2;
+                int mid = Math.Clamp((a0 + a1) / 2, innerStart, innerEnd);
+                int iA0 = a0 * gridW + borderCol;
+                int iA1 = a1 * gridW + borderCol;
+
+                if (isLeft)
+                {
+                    for (int z = innerStart; z < mid; z++)
+                    {
+                        indices.Add(iA0);
+                        indices.Add((z + 1) * gridW + innerCol);
+                        indices.Add(z * gridW + innerCol);
+                    }
+                    indices.Add(iA0);
+                    indices.Add(iA1);
+                    indices.Add(mid * gridW + innerCol);
+                    for (int z = mid; z < innerEnd; z++)
+                    {
+                        indices.Add(iA1);
+                        indices.Add((z + 1) * gridW + innerCol);
+                        indices.Add(z * gridW + innerCol);
+                    }
+                }
+                else
+                {
+                    for (int z = innerStart; z < mid; z++)
+                    {
+                        indices.Add(iA0);
+                        indices.Add(z * gridW + innerCol);
+                        indices.Add((z + 1) * gridW + innerCol);
+                    }
+                    indices.Add(iA0);
+                    indices.Add(mid * gridW + innerCol);
+                    indices.Add(iA1);
+                    for (int z = mid; z < innerEnd; z++)
+                    {
+                        indices.Add(iA1);
+                        indices.Add(z * gridW + innerCol);
+                        indices.Add((z + 1) * gridW + innerCol);
+                    }
+                }
+            }
+        }
+
+        private static void AppendEdgeSkirt(
+            ref List<Vector3>? skirtPositions,
+            ref List<Vector3>? skirtNormals,
+            ref List<Vector2>? skirtUvs,
+            Vector3[] positions,
+            Vector3[] normals,
+            Vector2[] uvs,
+            List<int> indices,
+            int gridW,
+            int cellsAlongEdge,
+            bool isHorizontal,
+            int fixedCoord,
+            int cellPerp,
+            bool reverse,
+            float depth,
+            Func<int, int, bool> isHole)
+        {
+            skirtPositions ??= new List<Vector3>(cellsAlongEdge + 1);
+            skirtNormals ??= new List<Vector3>(cellsAlongEdge + 1);
+            skirtUvs ??= new List<Vector2>(cellsAlongEdge + 1);
+
+            int baseIdx = positions.Length + skirtPositions.Count;
+            for (int k = 0; k <= cellsAlongEdge; k++)
+            {
+                int srcIdx = isHorizontal ? fixedCoord * gridW + k : k * gridW + fixedCoord;
+                var p = positions[srcIdx];
+                skirtPositions.Add(new Vector3(p.X, p.Y - depth, p.Z));
+                skirtNormals.Add(normals[srcIdx]);
+                skirtUvs.Add(uvs[srcIdx]);
+            }
+
+            for (int k = 0; k < cellsAlongEdge; k++)
+            {
+                int cx = isHorizontal ? k : cellPerp;
+                int cz = isHorizontal ? cellPerp : k;
+                if (isHole(cx, cz))
+                {
+                    continue;
+                }
+                int top0 = isHorizontal ? fixedCoord * gridW + k : k * gridW + fixedCoord;
+                int top1 = isHorizontal ? fixedCoord * gridW + k + 1 : (k + 1) * gridW + fixedCoord;
+                int bot0 = baseIdx + k;
+                int bot1 = baseIdx + k + 1;
+                if (!reverse)
+                {
+                    indices.Add(top0); indices.Add(top1); indices.Add(bot1);
+                    indices.Add(top0); indices.Add(bot1); indices.Add(bot0);
+                }
+                else
+                {
+                    indices.Add(top0); indices.Add(bot1); indices.Add(top1);
+                    indices.Add(top0); indices.Add(bot0); indices.Add(bot1);
+                }
+            }
         }
 
         public static float HeightUnit(TerrainHeightmap map) => map.m_Scale.Y /
@@ -679,14 +1387,22 @@ namespace AssetStudio
             if (db.m_TerrainLayers.Count == 0)
                 return db.m_Splats.ConvertAll<TerrainPaintLayer?>(s => s == null || s.texture == null || s.texture.IsNull ? null :
                     new(data.assetsFile, s.texture, s.normalMap, null, s.tileSize, s.tileOffset, s.specularMetallic.W,
-                        s.smoothness, 1, Vector4.Zero, new(1, 1, 1, 1), Vector4.Zero, new(1, 1, 1, 1))).ToArray();
+                        s.smoothness, 1, Vector4.Zero, new(1, 1, 1, 1), Vector4.Zero, new(1, 1, 1, 1))
+                    {
+                        SmoothnessFromDiffuseAlpha = false,
+                        Specular = new Color(s.specularMetallic.X, s.specularMetallic.Y, s.specularMetallic.Z, 1f)
+                    }).ToArray();
             return db.m_TerrainLayers.ConvertAll<TerrainPaintLayer?>(ptr =>
             {
                 if (ptr == null || ptr.IsNull) return null;
                 var layer = resolve(data.assetsFile, ptr) ?? throw new InvalidDataException($"Cannot read terrain layer {ptr.m_PathID} of '{data.m_Name}'.");
                 return new(layer.assetsFile, layer.m_DiffuseTexture, layer.m_NormalMapTexture, layer.m_MaskMapTexture,
                     layer.m_TileSize, layer.m_TileOffset, layer.m_Metallic, layer.m_Smoothness, layer.m_NormalScale,
-                    layer.m_DiffuseRemapMin, layer.m_DiffuseRemapMax, layer.m_MaskMapRemapMin, layer.m_MaskMapRemapMax);
+                    layer.m_DiffuseRemapMin, layer.m_DiffuseRemapMax, layer.m_MaskMapRemapMin, layer.m_MaskMapRemapMax)
+                {
+                    SmoothnessFromDiffuseAlpha = layer.m_SmoothnessFromDiffuseAlpha,
+                    Specular = layer.m_Specular
+                };
             }).ToArray();
         }
 
@@ -789,6 +1505,7 @@ namespace AssetStudio
             int activeLayerCount = 0;
             bool anyLayerNormal = false;
             bool anyLayerMask = false;
+            bool anySmoothnessFromAlpha = false;
             bool anyCustomPbr = false;
             float firstMetallic = -1f, firstSmoothness = -1f;
             bool hasVaryingScalarPbr = false;
@@ -801,9 +1518,10 @@ namespace AssetStudio
                 activeLayerCount++;
                 if (compositeNormalMap && layer.Normal != null && !layer.Normal.IsNull) anyLayerNormal = true;
                 if (compositeMaskMap && layer.Mask != null && !layer.Mask.IsNull) anyLayerMask = true;
+                if (compositeMaskMap && layer.SmoothnessFromDiffuseAlpha) anySmoothnessFromAlpha = true;
                 float m = SanitizeUnitFloat(layer.Metallic, 0f);
                 float s = SanitizeUnitFloat(layer.Smoothness, 0f);
-                if (m > 1e-4f || s > 1e-4f || (layer.Mask != null && !layer.Mask.IsNull))
+                if (m > 1e-4f || s > 1e-4f || layer.SmoothnessFromDiffuseAlpha || (layer.Mask != null && !layer.Mask.IsNull))
                 {
                     anyCustomPbr = true;
                 }
@@ -818,7 +1536,7 @@ namespace AssetStudio
                 }
             }
 
-            bool emitMaskMap = compositeMaskMap && (anyLayerMask || (activeLayerCount > 1 && hasVaryingScalarPbr));
+            bool emitMaskMap = compositeMaskMap && (anyLayerMask || anySmoothnessFromAlpha || (activeLayerCount > 1 && hasVaryingScalarPbr));
             var size = data.m_Heightmap.TerrainSize;
 
             if (implicitSingleLayer)
@@ -840,21 +1558,29 @@ namespace AssetStudio
                 var singleBgra = new byte[checked(pixelCount * 4)];
 
                 bool hasDiffuseRemap = HasNonIdentityRemap(layer0.DiffuseMin, layer0.DiffuseMax);
+                byte[]? singleAlphaSmoothness = layer0.SmoothnessFromDiffuseAlpha && emitMaskMap && !anyLayerMask
+                    ? new byte[pixelCount]
+                    : null;
                 for (int y = 0; y < outHeight; y++)
                 {
                     token.ThrowIfCancellationRequested();
                     float v = 1f - (y + 0.5f) / outHeight;
                     float worldZ = v * size.Z;
                     int rowOffset = y * outWidth * 4;
+                    int alphaRow = y * outWidth;
                     for (int x = 0; x < outWidth; x++)
                     {
                         float u = (x + 0.5f) / outWidth;
-                        SampleLayerPixel(diffuseLayer, u * size.X, worldZ, out byte lr, out byte lg, out byte lb);
+                        SampleLayerPixel(diffuseLayer, u * size.X, worldZ, out byte lr, out byte lg, out byte lb, out byte la);
                         if (hasDiffuseRemap)
                         {
                             lr = RemapChannel(lr, layer0.DiffuseMin.X, layer0.DiffuseMax.X);
                             lg = RemapChannel(lg, layer0.DiffuseMin.Y, layer0.DiffuseMax.Y);
                             lb = RemapChannel(lb, layer0.DiffuseMin.Z, layer0.DiffuseMax.Z);
+                        }
+                        if (singleAlphaSmoothness != null)
+                        {
+                            singleAlphaSmoothness[alphaRow + x] = la;
                         }
                         int dst = rowOffset + x * 4;
                         singleBgra[dst] = lb;
@@ -936,10 +1662,26 @@ namespace AssetStudio
                             }
                         }
                     }
+                    else if (singleAlphaSmoothness != null)
+                    {
+                        byte metalByte = ClampByte(SanitizeUnitFloat(layer0.Metallic, 0f) * 255f);
+                        singleMaskBgra = new byte[checked(pixelCount * 4)];
+                        for (int p = 0; p < pixelCount; p++)
+                        {
+                            byte sByte = singleAlphaSmoothness[p];
+                            metalSum += metalByte / 255f;
+                            smoothSum += sByte / 255f;
+                            int dst = p * 4;
+                            singleMaskBgra[dst] = 0;
+                            singleMaskBgra[dst + 1] = 255;
+                            singleMaskBgra[dst + 2] = metalByte;
+                            singleMaskBgra[dst + 3] = sByte;
+                        }
+                    }
                 }
 
-                float avgM = maskLayersDecoded > 0 ? (float)(metalSum / pixelCount) : SanitizeUnitFloat(layer0.Metallic, 0f);
-                float avgS = maskLayersDecoded > 0 ? (float)(smoothSum / pixelCount) : SanitizeUnitFloat(layer0.Smoothness, 0f);
+                float avgM = maskLayersDecoded > 0 || singleAlphaSmoothness != null ? (float)(metalSum / pixelCount) : SanitizeUnitFloat(layer0.Metallic, 0f);
+                float avgS = maskLayersDecoded > 0 || singleAlphaSmoothness != null ? (float)(smoothSum / pixelCount) : SanitizeUnitFloat(layer0.Smoothness, 0f);
 
                 return new CompositedPaintChannels
                 {
@@ -1071,7 +1813,7 @@ namespace AssetStudio
                         float worldX = u * size.X;
                         int pIdx = dstRow + x;
 
-                        SampleLayerPixel(diffLayer, worldX, worldZ, out byte lr, out byte lg, out byte lb);
+                        SampleLayerPixel(diffLayer, worldX, worldZ, out byte lr, out byte lg, out byte lb, out byte la);
                         if (hasDiffuseRemap)
                         {
                             lr = RemapChannel(lr, layer.DiffuseMin.X, layer.DiffuseMax.X);
@@ -1101,7 +1843,7 @@ namespace AssetStudio
 
                         float mVal = layerMetal;
                         float aoVal = 1f;
-                        float sVal = layerSmooth;
+                        float sVal = layer.SmoothnessFromDiffuseAlpha ? (la / 255f) : layerSmooth;
                         if (maskLayer != null)
                         {
                             SampleLayerMask(maskLayer, worldX, worldZ, hasMaskRemap, layer.MaskMin, layer.MaskMax, out mVal, out aoVal, out sVal);
@@ -1271,6 +2013,9 @@ namespace AssetStudio
         }
 
         private static void SampleLayerPixel(DecodedSplatLayer layer, float worldX, float worldZ, out byte r, out byte g, out byte b)
+            => SampleLayerPixel(layer, worldX, worldZ, out r, out g, out b, out _);
+
+        private static void SampleLayerPixel(DecodedSplatLayer layer, float worldX, float worldZ, out byte r, out byte g, out byte b, out byte a)
         {
             float tu = Wrap01((worldX + layer.TileOffset.X) / layer.TileSize.X);
             float tv = Wrap01((worldZ + layer.TileOffset.Y) / layer.TileSize.Y);
@@ -1278,10 +2023,10 @@ namespace AssetStudio
             int sy = Math.Clamp((int)(tv * layer.Height), 0, layer.Height - 1);
             int off = (sy * layer.Width + sx) * 4;
 
-            // Bgra8888: [0]=B, [1]=G, [2]=R, [3]=A
             b = layer.BgraPixels[off + 0];
             g = layer.BgraPixels[off + 1];
             r = layer.BgraPixels[off + 2];
+            a = layer.BgraPixels[off + 3];
         }
 
         private static float Wrap01(float value)

@@ -6,6 +6,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.Services.Viewport;
 using AssetStudio.Models;
 
@@ -508,17 +509,19 @@ public sealed class Scene3DTerrainColliderAsset : IDisposable
         // Exact triangle interpolation matching Unity's diagonal split (00-11)
         float dhdx;
         float dhdz;
-        if (tx + tz <= 1f)
+        if (tx <= tz)
         {
-            heightY = h00 + tx * (h10 - h00) + tz * (h01 - h00);
+            // Triangle (00, 01, 11): heightY = h00 + tz*(h01 - h00) + tx*(h11 - h01)
+            heightY = h00 + tz * (h01 - h00) + tx * (h11 - h01);
             // Since x_rh = -gx * ScaleX, d/dx_rh = -(1/ScaleX) * d/dgx
-            dhdx = -(h10 - h00) / ScaleX;
+            dhdx = -(h11 - h01) / ScaleX;
             dhdz = (h01 - h00) / ScaleZ;
         }
         else
         {
-            heightY = h11 + (1f - tx) * (h01 - h11) + (1f - tz) * (h10 - h11);
-            dhdx = -(h11 - h01) / ScaleX;
+            // Triangle (00, 11, 10): heightY = h00 + tx*(h10 - h00) + tz*(h11 - h10)
+            heightY = h00 + tx * (h10 - h00) + tz * (h11 - h10);
+            dhdx = -(h10 - h00) / ScaleX;
             dhdz = (h11 - h10) / ScaleZ;
         }
 
@@ -1887,7 +1890,28 @@ public sealed class Scene3DColliderIndex : IDisposable
         bool skipNativeColliders = false,
         Func<Scene3DUniqueMesh, Mesh?>? resolveMesh = null,
         IReadOnlyList<Scene3DLiveTransformOverride>? liveTransformOverrides = null,
-        Func<string, string?, long, TerrainData?>? resolveTerrainDataWithPath = null)
+        Func<string, string?, long, TerrainData?>? resolveTerrainDataWithPath = null) =>
+        BuildFromSnapshot(
+            snapshot,
+            includeVisualMeshFallbackWhenNoColliders,
+            occluderMeshes,
+            resolveTerrainData,
+            skipNativeColliders,
+            resolveMesh,
+            liveTransformOverrides,
+            resolveTerrainDataWithPath,
+            resolveTreePrototypeColliders: null);
+
+    public static Scene3DColliderIndex BuildFromSnapshot(
+        Scene3DPreviewSnapshot snapshot,
+        bool includeVisualMeshFallbackWhenNoColliders,
+        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshes,
+        Func<string, long, TerrainData?>? resolveTerrainData,
+        bool skipNativeColliders,
+        Func<Scene3DUniqueMesh, Mesh?>? resolveMesh,
+        IReadOnlyList<Scene3DLiveTransformOverride>? liveTransformOverrides,
+        Func<string, string?, long, TerrainData?>? resolveTerrainDataWithPath,
+        Func<TerrainData, int, TerrainTreePrototype, IReadOnlyList<TerrainTreePrototypeCollider>?>? resolveTreePrototypeColliders)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         using var builder = new Scene3DColliderIndexBuilder(
@@ -1901,8 +1925,11 @@ public sealed class Scene3DColliderIndex : IDisposable
         Dictionary<int, int>? meshBvhByUniqueIdx = null;
         Dictionary<ColliderMeshGeometry, int>? meshBvhByGeomRef = null;
         Dictionary<(string TerrainId, Matrix4x4 World), int>? seenTerrainInstances = null;
+        HashSet<(string TerrainId, Matrix4x4 World)>? disabledTerrainInstances = null;
         Dictionary<string, int>? terrainAssetById = null;
+        Dictionary<string, TerrainData>? decodedTerrainById = null;
         HashSet<string>? failedTerrainIdsInPass = null;
+        Dictionary<object, int>? treeColliderBvhCache = null;
         int failedTerrainCount = 0;
 
         int explicitColliderCount = 0;
@@ -1924,7 +1951,7 @@ public sealed class Scene3DColliderIndex : IDisposable
             for (int t = 0; t < terrainColliders.Count; t++)
             {
                 var tc = terrainColliders[t];
-                if (tc == null || !tc.IsEnabled || string.IsNullOrEmpty(tc.TerrainDataId))
+                if (tc == null || string.IsNullOrEmpty(tc.TerrainDataId))
                 {
                     continue;
                 }
@@ -1933,6 +1960,14 @@ public sealed class Scene3DColliderIndex : IDisposable
                 var worldMatrix = ov != null ? ov.WorldMatrix : tc.WorldMatrix;
                 bool isActive = ov != null ? ov.IsActive : tc.IsActive;
 
+                if (!tc.IsEnabled)
+                {
+                    disabledTerrainInstances ??= new HashSet<(string, Matrix4x4)>();
+                    disabledTerrainInstances.Add((tc.TerrainDataId, worldMatrix));
+                    disabledTerrainInstances.Add((tc.TerrainDataId, tc.WorldMatrix));
+                    continue;
+                }
+
                 seenTerrainInstances ??= new Dictionary<(string, Matrix4x4), int>();
                 var instKey = (tc.TerrainDataId, worldMatrix);
                 if (seenTerrainInstances.ContainsKey(instKey))
@@ -1940,6 +1975,8 @@ public sealed class Scene3DColliderIndex : IDisposable
                     continue;
                 }
 
+                TerrainData? td = null;
+                decodedTerrainById?.TryGetValue(tc.TerrainDataId, out td);
                 terrainAssetById ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 if (!terrainAssetById.TryGetValue(tc.TerrainDataId, out int terrainAssetIdx))
                 {
@@ -1948,7 +1985,6 @@ public sealed class Scene3DColliderIndex : IDisposable
                         continue;
                     }
 
-                    TerrainData? td = null;
                     sourceTerrainByDataId?.TryGetValue(tc.TerrainDataId, out td);
                     if (td == null && tc.TerrainDataPathId != 0)
                     {
@@ -1965,6 +2001,11 @@ public sealed class Scene3DColliderIndex : IDisposable
                     {
                         terrainAssetIdx = builder.RegisterTerrainAsset(asset, tc.TerrainDataId);
                         terrainAssetById[tc.TerrainDataId] = terrainAssetIdx;
+                        if (td != null)
+                        {
+                            decodedTerrainById ??= new Dictionary<string, TerrainData>(StringComparer.OrdinalIgnoreCase);
+                            decodedTerrainById[tc.TerrainDataId] = td;
+                        }
                     }
                     else
                     {
@@ -1985,6 +2026,22 @@ public sealed class Scene3DColliderIndex : IDisposable
                     sourceItemIndex: -1);
                 seenTerrainInstances[instKey] = terrainAssetIdx;
                 explicitColliderCount++;
+
+                if (tc.EnableTreeColliders && isActive && td != null)
+                {
+                    explicitColliderCount += RegisterTerrainTreeColliders(
+                        builder,
+                        td,
+                        in worldMatrix,
+                        tc.Layer,
+                        isActive,
+                        tc.IsTrigger,
+                        resolveTreePrototypeColliders,
+                        ref treeColliderBvhCache,
+                        cullMin: null,
+                        cullMax: null,
+                        isVisualFallback: false);
+                }
             }
         }
 
@@ -2009,6 +2066,10 @@ public sealed class Scene3DColliderIndex : IDisposable
                 var uMesh = (uint)item.MeshIndex < (uint)uniqueMeshes.Count ? uniqueMeshes[item.MeshIndex] : null;
                 seenTerrainInstances ??= new Dictionary<(string, Matrix4x4), int>();
                 var instKey = (item.TerrainDataId, effectiveWorldMatrix);
+                if (disabledTerrainInstances != null && disabledTerrainInstances.Contains(instKey))
+                {
+                    continue;
+                }
                 if (!seenTerrainInstances.ContainsKey(instKey))
                 {
                     terrainAssetById ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -2394,7 +2455,44 @@ public sealed class Scene3DColliderIndex : IDisposable
         float lookAheadSeconds = 0f,
         Scene3DCullingAccelerator? cullingAccelerator = null,
         IReadOnlyList<Scene3DLiveTransformOverride>? liveTransformOverrides = null,
-        Func<string, string?, long, TerrainData?>? resolveTerrainDataWithPath = null)
+        Func<string, string?, long, TerrainData?>? resolveTerrainDataWithPath = null) =>
+        PrepareVisualMeshProximityBubble(
+            snapshot,
+            centerPosition,
+            bubbleRadius,
+            occluderMeshes,
+            resolveMesh,
+            includeInactive,
+            layerMask,
+            resolveTerrainData,
+            cancellationToken,
+            envelopeBoundsMin,
+            envelopeBoundsMax,
+            lookAheadVelocity,
+            lookAheadSeconds,
+            cullingAccelerator,
+            liveTransformOverrides,
+            resolveTerrainDataWithPath,
+            resolveTreePrototypeColliders: null);
+
+    public PreparedVisualMeshProximityBubble? PrepareVisualMeshProximityBubble(
+        Scene3DPreviewSnapshot snapshot,
+        Vector3 centerPosition,
+        float bubbleRadius,
+        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshes,
+        Func<Scene3DUniqueMesh, Mesh?>? resolveMesh,
+        bool includeInactive,
+        uint layerMask,
+        Func<string, long, TerrainData?>? resolveTerrainData,
+        CancellationToken cancellationToken,
+        Vector3? envelopeBoundsMin,
+        Vector3? envelopeBoundsMax,
+        Vector3? lookAheadVelocity,
+        float lookAheadSeconds,
+        Scene3DCullingAccelerator? cullingAccelerator,
+        IReadOnlyList<Scene3DLiveTransformOverride>? liveTransformOverrides,
+        Func<string, string?, long, TerrainData?>? resolveTerrainDataWithPath,
+        Func<TerrainData, int, TerrainTreePrototype, IReadOnlyList<TerrainTreePrototypeCollider>?>? resolveTreePrototypeColliders)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         if (IsDisposed || cancellationToken.IsCancellationRequested)
@@ -2639,8 +2737,11 @@ public sealed class Scene3DColliderIndex : IDisposable
             int failedTerrainCount = 0;
 
             Dictionary<string, int>? terrainAssetById = null;
+            Dictionary<string, TerrainData>? decodedTerrainById = null;
             HashSet<string>? failedTerrainIdsInPass = null;
             Dictionary<(string TerrainId, Matrix4x4 World), int>? seenTerrainInstances = null;
+            HashSet<(string TerrainId, Matrix4x4 World)>? disabledTerrainInstances = null;
+            Dictionary<object, int>? treeColliderBvhCache = null;
             var terrainColliderEntries = new List<(Scene3DTerrainColliderInfo Info, Matrix4x4 EffectiveWorld, bool EffectiveActive)>();
 
             // Gather in-bounds standalone TerrainCollider components so hidden visual terrains still collide.
@@ -2661,9 +2762,7 @@ public sealed class Scene3DColliderIndex : IDisposable
             for (int t = 0; t < terrainColliders.Count; t++)
             {
                 var tc = terrainColliders[t];
-                if (tc == null || !tc.IsEnabled || string.IsNullOrEmpty(tc.TerrainDataId))
-                    continue;
-                if ((effectiveLayerMask & (1u << (tc.Layer & 31))) == 0)
+                if (tc == null || string.IsNullOrEmpty(tc.TerrainDataId))
                     continue;
 
                 Matrix4x4 tcWorld = tc.WorldMatrix;
@@ -2690,6 +2789,17 @@ public sealed class Scene3DColliderIndex : IDisposable
                         tcActive = ov.IsActive;
                     }
                 }
+
+                if (!tc.IsEnabled)
+                {
+                    disabledTerrainInstances ??= new HashSet<(string, Matrix4x4)>();
+                    disabledTerrainInstances.Add((tc.TerrainDataId, tcWorld));
+                    disabledTerrainInstances.Add((tc.TerrainDataId, tc.WorldMatrix));
+                    continue;
+                }
+
+                if ((effectiveLayerMask & (1u << (tc.Layer & 31))) == 0)
+                    continue;
 
                 if (!includeInactive && !tcActive)
                     continue;
@@ -2874,6 +2984,11 @@ public sealed class Scene3DColliderIndex : IDisposable
                     {
                         int terrainAssetIdx = builder.RegisterTerrainAsset(asset, tReq.TerrainId);
                         terrainAssetById[tReq.TerrainId] = terrainAssetIdx;
+                        if (td != null)
+                        {
+                            decodedTerrainById ??= new Dictionary<string, TerrainData>(StringComparer.OrdinalIgnoreCase);
+                            decodedTerrainById[tReq.TerrainId] = td;
+                        }
                         builtTerrainAssetCount++;
                     }
                     else
@@ -2912,6 +3027,51 @@ public sealed class Scene3DColliderIndex : IDisposable
                     sourceItemIndex: -1,
                     isVisualFallback: true);
                 seenTerrainInstances[instKey] = terrainAssetIdx;
+
+                if (tc.EnableTreeColliders && entry.EffectiveActive)
+                {
+                    TerrainData? treeTd = null;
+                    decodedTerrainById?.TryGetValue(tc.TerrainDataId, out treeTd);
+                    if (treeTd == null)
+                    {
+                        sourceTerrainByDataId?.TryGetValue(tc.TerrainDataId, out treeTd);
+                    }
+                    if (treeTd == null && tc.TerrainDataPathId != 0
+                        && (failedTerrainIdsInPass == null || !failedTerrainIdsInPass.Contains(tc.TerrainDataId)))
+                    {
+                        treeTd = ResolveTerrainData(
+                            tc.TerrainDataSourceFileName,
+                            tc.TerrainDataOriginalPath,
+                            tc.TerrainDataPathId,
+                            resolveTerrainData,
+                            resolveTerrainDataWithPath);
+                        if (treeTd != null)
+                        {
+                            decodedTerrainById ??= new Dictionary<string, TerrainData>(StringComparer.OrdinalIgnoreCase);
+                            decodedTerrainById[tc.TerrainDataId] = treeTd;
+                        }
+                        else
+                        {
+                            failedTerrainIdsInPass ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            failedTerrainIdsInPass.Add(tc.TerrainDataId);
+                        }
+                    }
+                    if (treeTd != null)
+                    {
+                        RegisterTerrainTreeColliders(
+                            builder,
+                            treeTd,
+                            in entry.EffectiveWorld,
+                            tc.Layer,
+                            entry.EffectiveActive,
+                            tc.IsTrigger,
+                            resolveTreePrototypeColliders,
+                            ref treeColliderBvhCache,
+                            cullMin: bMin,
+                            cullMax: bMax,
+                            isVisualFallback: true);
+                    }
+                }
             }
 
             // Build final LOD0 and FullQuality sets strictly from meshes that resolved to a valid BVH.
@@ -2963,6 +3123,10 @@ public sealed class Scene3DColliderIndex : IDisposable
                     {
                         seenTerrainInstances ??= new Dictionary<(string, Matrix4x4), int>();
                         var instKey = (item.TerrainDataId, entry.EffectiveWorld);
+                        if (disabledTerrainInstances != null && disabledTerrainInstances.Contains(instKey))
+                        {
+                            continue;
+                        }
                         if (!seenTerrainInstances.ContainsKey(instKey))
                         {
                             builder.AddTerrainColliderInstance(
@@ -4866,6 +5030,150 @@ public sealed class Scene3DColliderIndex : IDisposable
         return false;
     }
 
+    private static int RegisterTerrainTreeColliders(
+        Scene3DColliderIndexBuilder builder,
+        TerrainData terrainData,
+        in Matrix4x4 terrainWorldMatrix,
+        int layer,
+        bool isActive,
+        bool terrainIsTrigger,
+        Func<TerrainData, int, TerrainTreePrototype, IReadOnlyList<TerrainTreePrototypeCollider>?>? resolveTreePrototypeColliders,
+        ref Dictionary<object, int>? treeColliderBvhCache,
+        Vector3? cullMin,
+        Vector3? cullMax,
+        bool isVisualFallback)
+    {
+        var db = terrainData.m_DetailDatabase;
+        var hm = terrainData.m_Heightmap;
+        if (db == null || hm == null || !hm.HasValidHeightmap || db.m_TreeInstances.Count == 0 || db.m_TreePrototypes.Count == 0)
+        {
+            return 0;
+        }
+
+        int protoCount = db.m_TreePrototypes.Count;
+        var protoShapes = new IReadOnlyList<TerrainTreePrototypeCollider>?[protoCount];
+        var resolvedProto = new bool[protoCount];
+        var size = hm.TerrainSize;
+        var instances = db.m_TreeInstances;
+        int added = 0;
+        bool hasCull = cullMin.HasValue && cullMax.HasValue;
+        Vector3 cMin = cullMin ?? Vector3.Zero;
+        Vector3 cMax = cullMax ?? Vector3.Zero;
+
+        for (int i = 0; i < instances.Count; i++)
+        {
+            var inst = instances[i];
+            if ((uint)inst.index >= (uint)protoCount) continue;
+            if (Scene3DTerrainFoliageBuilder.IsNormalizedPointInHole(hm, inst.position.X, inst.position.Z, 0f)) continue;
+
+            if (!resolvedProto[inst.index])
+            {
+                resolvedProto[inst.index] = true;
+                var proto = db.m_TreePrototypes[inst.index];
+                if (resolveTreePrototypeColliders != null)
+                {
+                    protoShapes[inst.index] = resolveTreePrototypeColliders(terrainData, inst.index, proto);
+                }
+                else if (proto.prefab != null && !proto.prefab.IsNull && proto.prefab.TryGet(out var prefabGo) && prefabGo != null)
+                {
+                    protoShapes[inst.index] = Scene3DTerrainFoliageBuilder.ExtractPrototypeColliders(prefabGo);
+                }
+            }
+
+            var shapes = protoShapes[inst.index];
+            if (shapes == null || shapes.Count == 0) continue;
+
+            float widthScale = float.IsFinite(inst.widthScale) && inst.widthScale > 0f ? inst.widthScale : 1f;
+            float heightScale = float.IsFinite(inst.heightScale) && inst.heightScale > 0f ? inst.heightScale : 1f;
+            float rotation = float.IsFinite(inst.rotation) ? inst.rotation : 0f;
+
+            var localPos = new Vector3(-inst.position.X * size.X, inst.position.Y * size.Y, inst.position.Z * size.Z);
+            var instanceLocal = Matrix4x4.CreateScale(widthScale, heightScale, widthScale)
+                * Matrix4x4.CreateRotationY(-rotation)
+                * Matrix4x4.CreateTranslation(localPos);
+            var treeWorld = instanceLocal * terrainWorldMatrix;
+
+            for (int s = 0; s < shapes.Count; s++)
+            {
+                var shape = shapes[s];
+                var shapeWorld = shape.LocalTransform * treeWorld;
+                bool isTrigger = terrainIsTrigger || shape.IsTrigger;
+                switch (shape.Kind)
+                {
+                    case ColliderKind.Box:
+                    {
+                        var half = shape.LocalSize * 0.5f;
+                        if (hasCull && !ShapeIntersectsCull(shape.LocalCenter - half, shape.LocalCenter + half, in shapeWorld, cMin, cMax))
+                            continue;
+                        builder.AddBoxCollider(shape.LocalCenter, half, in shapeWorld, layer, isActive, isTrigger, -1, isVisualFallback);
+                        added++;
+                        break;
+                    }
+                    case ColliderKind.Sphere:
+                    {
+                        var r = new Vector3(MathF.Abs(shape.LocalRadius));
+                        if (hasCull && !ShapeIntersectsCull(shape.LocalCenter - r, shape.LocalCenter + r, in shapeWorld, cMin, cMax))
+                            continue;
+                        builder.AddSphereCollider(shape.LocalCenter, shape.LocalRadius, in shapeWorld, layer, isActive, isTrigger, -1, isVisualFallback);
+                        added++;
+                        break;
+                    }
+                    case ColliderKind.Capsule:
+                    {
+                        float halfCyl = MathF.Max(0f, shape.LocalHeight * 0.5f - shape.LocalRadius);
+                        var axis = shape.Direction switch
+                        {
+                            0 => Vector3.UnitX,
+                            2 => Vector3.UnitZ,
+                            _ => Vector3.UnitY
+                        };
+                        var p0 = shape.LocalCenter - axis * halfCyl;
+                        var p1 = shape.LocalCenter + axis * halfCyl;
+                        var pad = new Vector3(MathF.Abs(shape.LocalRadius));
+                        if (hasCull && !ShapeIntersectsCull(Vector3.Min(p0, p1) - pad, Vector3.Max(p0, p1) + pad, in shapeWorld, cMin, cMax))
+                            continue;
+                        builder.AddCapsuleCollider(shape.LocalCenter, shape.LocalRadius, shape.LocalHeight, shape.Direction, in shapeWorld, layer, isActive, isTrigger, -1, isVisualFallback);
+                        added++;
+                        break;
+                    }
+                    case ColliderKind.Mesh:
+                        if (shape.MeshGeometry != null)
+                        {
+                            treeColliderBvhCache ??= new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
+                            if (!treeColliderBvhCache.TryGetValue(shape.MeshGeometry, out int bvhIdx))
+                            {
+                                var bvh = CompactMeshColliderBvh.BuildFromUnityColliderMesh(shape.MeshGeometry);
+                                bvhIdx = bvh != null ? builder.RegisterMeshColliderBvh(bvh) : -1;
+                                treeColliderBvhCache[shape.MeshGeometry] = bvhIdx;
+                            }
+                            if (bvhIdx >= 0)
+                            {
+                                if (hasCull)
+                                {
+                                    var bvh = builder.GetMeshColliderBvh(bvhIdx);
+                                    if (!ShapeIntersectsCull(bvh.LocalMin, bvh.LocalMax, in shapeWorld, cMin, cMax))
+                                        continue;
+                                }
+                                builder.AddMeshColliderInstance(bvhIdx, in shapeWorld, layer, isActive, isTrigger, isVisualFallback, -1);
+                                added++;
+                            }
+                        }
+                        break;
+                }
+            }
+        }
+
+        return added;
+
+        static bool ShapeIntersectsCull(Vector3 localMin, Vector3 localMax, in Matrix4x4 world, Vector3 cullMin, Vector3 cullMax)
+        {
+            Scene3DSceneBuilder.TransformAabb(localMin, localMax, world, out var wMin, out var wMax);
+            return wMax.X >= cullMin.X && wMin.X <= cullMax.X
+                && wMax.Y >= cullMin.Y && wMin.Y <= cullMax.Y
+                && wMax.Z >= cullMin.Z && wMin.Z <= cullMax.Z;
+        }
+    }
+
     private static bool TestRayTerrainCell(
         Vector3 localOrigin,
         Vector3 localDir,
@@ -4890,18 +5198,19 @@ public sealed class Scene3DColliderIndex : IDisposable
         float bestT = maxT;
         Vector3 bestN = Vector3.UnitY;
 
-        if (Scene3DRayPicker.TryIntersectRayTriangle(localOrigin, localDir, v00, v10, v01, out float t0) && t0 >= 0f && t0 < bestT)
+        // Exact 00-11 diagonal split matching visual terrain meshes (CCW +Y in RH space).
+        if (Scene3DRayPicker.TryIntersectRayTriangle(localOrigin, localDir, v00, v11, v01, out float t0) && t0 >= 0f && t0 < bestT)
         {
             bestT = t0;
-            var n = Vector3.Cross(v10 - v00, v01 - v00);
+            var n = Vector3.Cross(v11 - v00, v01 - v00);
             if (n.Y < 0f) n = -n;
             bestN = n.LengthSquared() > 1e-12f ? Vector3.Normalize(n) : Vector3.UnitY;
             hit = true;
         }
-        if (Scene3DRayPicker.TryIntersectRayTriangle(localOrigin, localDir, v10, v11, v01, out float t1) && t1 >= 0f && t1 < bestT)
+        if (Scene3DRayPicker.TryIntersectRayTriangle(localOrigin, localDir, v00, v10, v11, out float t1) && t1 >= 0f && t1 < bestT)
         {
             bestT = t1;
-            var n = Vector3.Cross(v11 - v10, v01 - v10);
+            var n = Vector3.Cross(v10 - v00, v11 - v00);
             if (n.Y < 0f) n = -n;
             bestN = n.LengthSquared() > 1e-12f ? Vector3.Normalize(n) : Vector3.UnitY;
             hit = true;
@@ -5113,12 +5422,13 @@ public sealed class Scene3DColliderIndex : IDisposable
                 var v01 = Vector3.Transform(new Vector3(x0, asset.GetGridHeight(gx, gz + 1), z1), inst.WorldMatrix);
                 var v11 = Vector3.Transform(new Vector3(x1, asset.GetGridHeight(gx + 1, gz + 1), z1), inst.WorldMatrix);
 
-                if (TestCapsuleTriangleWorld(worldP0, worldP1, worldRadius, radiusSq, v00, v10, v01, out var pt0, out var n0, out var sn0, out float d0, forceUpwardTerrainNormal: true))
+                // Exact 00-11 diagonal split matching visual terrain meshes (CCW +Y in RH space).
+                if (TestCapsuleTriangleWorld(worldP0, worldP1, worldRadius, radiusSq, v00, v11, v01, out var pt0, out var n0, out var sn0, out float d0, forceUpwardTerrainNormal: true))
                 {
                     InsertContact(outContacts, ref contactCount, new ColliderContact(pt0, n0, sn0, d0, colliderIndex, Scene3DColliderShapeType.Terrain));
                     anyTriContact = true;
                 }
-                if (TestCapsuleTriangleWorld(worldP0, worldP1, worldRadius, radiusSq, v10, v11, v01, out var pt1, out var n1, out var sn1, out float d1, forceUpwardTerrainNormal: true))
+                if (TestCapsuleTriangleWorld(worldP0, worldP1, worldRadius, radiusSq, v00, v10, v11, out var pt1, out var n1, out var sn1, out float d1, forceUpwardTerrainNormal: true))
                 {
                     InsertContact(outContacts, ref contactCount, new ColliderContact(pt1, n1, sn1, d1, colliderIndex, Scene3DColliderShapeType.Terrain));
                     anyTriContact = true;
@@ -5955,6 +6265,8 @@ public sealed class Scene3DColliderIndexBuilder : IDisposable
         return idx;
     }
 
+    internal CompactMeshColliderBvh GetMeshColliderBvh(int bvhAssetIndex) => _meshBvhs[bvhAssetIndex];
+
     public int RegisterTerrainAsset(Scene3DTerrainColliderAsset asset)
         => RegisterTerrainAsset(asset, terrainDataId: null);
 
@@ -5997,7 +6309,18 @@ public sealed class Scene3DColliderIndexBuilder : IDisposable
         int layer = 0,
         bool isActive = true,
         bool isTrigger = false,
-        int sourceItemIndex = -1)
+        int sourceItemIndex = -1) =>
+        AddSphereCollider(localCenter, localRadius, in worldMatrix, layer, isActive, isTrigger, sourceItemIndex, isVisualFallback: false);
+
+    public void AddSphereCollider(
+        Vector3 localCenter,
+        float localRadius,
+        in Matrix4x4 worldMatrix,
+        int layer,
+        bool isActive,
+        bool isTrigger,
+        int sourceItemIndex,
+        bool isVisualFallback)
     {
         if (!float.IsFinite(localRadius) || localRadius <= 1e-5f || !Matrix4x4.Invert(worldMatrix, out var invWorld))
             return;
@@ -6012,7 +6335,7 @@ public sealed class Scene3DColliderIndexBuilder : IDisposable
         EnsureTypedCapacity(ref _spheres, _sphereCount + 1);
         int payloadIdx = _sphereCount++;
         _spheres![payloadIdx] = new Scene3DSphereColliderData(localCenter, localRadius, worldCenter, worldRadius, in worldMatrix, in invWorld);
-        AddBroadPhaseEntry(wMin, wMax, Scene3DColliderShapeType.Sphere, BuildFlags(isActive, isTrigger, false), layer, payloadIdx, sourceItemIndex);
+        AddBroadPhaseEntry(wMin, wMax, Scene3DColliderShapeType.Sphere, BuildFlags(isActive, isTrigger, isVisualFallback), layer, payloadIdx, sourceItemIndex);
     }
 
     public void AddCapsuleCollider(
@@ -6024,7 +6347,20 @@ public sealed class Scene3DColliderIndexBuilder : IDisposable
         int layer = 0,
         bool isActive = true,
         bool isTrigger = false,
-        int sourceItemIndex = -1)
+        int sourceItemIndex = -1) =>
+        AddCapsuleCollider(localCenter, localRadius, localHeight, direction, in worldMatrix, layer, isActive, isTrigger, sourceItemIndex, isVisualFallback: false);
+
+    public void AddCapsuleCollider(
+        Vector3 localCenter,
+        float localRadius,
+        float localHeight,
+        byte direction,
+        in Matrix4x4 worldMatrix,
+        int layer,
+        bool isActive,
+        bool isTrigger,
+        int sourceItemIndex,
+        bool isVisualFallback)
     {
         if (!float.IsFinite(localRadius) || localRadius <= 1e-5f || !float.IsFinite(localHeight) || !Matrix4x4.Invert(worldMatrix, out var invWorld))
             return;
@@ -6046,7 +6382,7 @@ public sealed class Scene3DColliderIndexBuilder : IDisposable
         EnsureTypedCapacity(ref _capsules, _capsuleCount + 1);
         int payloadIdx = _capsuleCount++;
         _capsules![payloadIdx] = new Scene3DCapsuleColliderData(p0, p1, localRadius, direction, in worldMatrix, in invWorld);
-        AddBroadPhaseEntry(wMin, wMax, Scene3DColliderShapeType.Capsule, BuildFlags(isActive, isTrigger, false), layer, payloadIdx, sourceItemIndex);
+        AddBroadPhaseEntry(wMin, wMax, Scene3DColliderShapeType.Capsule, BuildFlags(isActive, isTrigger, isVisualFallback), layer, payloadIdx, sourceItemIndex);
     }
 
     public void AddMeshColliderInstance(

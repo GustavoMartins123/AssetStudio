@@ -10,6 +10,9 @@ namespace AssetStudio.Avalonia.Services;
 internal sealed class Scene3DTerrainLayerBindings(int layerCount)
 {
     internal int LayerCount { get; } = layerCount;
+    internal int PassLayerCount { get; init; }
+    internal int EffectivePassLayerCount => PassLayerCount > 0 ? PassLayerCount : LayerCount;
+    internal int PassGroupIndex { get; init; }
     internal Dictionary<string, ShaderPreviewTexture> Textures { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, Vec4> Values { get; } = new(StringComparer.Ordinal);
     internal bool HasNormals { get; set; }

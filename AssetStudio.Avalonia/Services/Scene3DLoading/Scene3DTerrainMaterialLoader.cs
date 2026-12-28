@@ -229,13 +229,14 @@ internal sealed class Scene3DTerrainMaterialLoader
         bool implicitSingleLayer = TerrainMeshConverter.ValidateControlMapsAndUseImplicitSingleLayer(data, layers);
         int groupCount = implicitSingleLayer ? 1 : controls.Count;
 
-        if (hdrp && layers.Length > 8)
+        var holesTexture = CreateHolesTexture(data);
+        if (hdrp && layers.Length > HdrpTerrainLit.MaxLayersPerPass)
         {
-            throw new NotSupportedException($"HDRP Terrain Lit supports at most eight layers. Terrain '{data.m_Name}' declares {layers.Length}.");
+            return PrepareCompositedHdrpTerrain(shader, material, options, prepare, data, layers, holesTexture, token);
         }
 
-        var holesTexture = CreateHolesTexture(data);
-        var baseBindings = BindGroup(0);
+        int passControlLimit = hdrp ? groupCount : 1;
+        var baseBindings = BindGroup(0, passControlLimit);
         var scene = prepare(shader, material, options with { TerrainLayers = baseBindings });
         if (hdrp || groupCount == 1)
         {
@@ -263,7 +264,7 @@ internal sealed class Scene3DTerrainMaterialLoader
         var textures = new Dictionary<string, ShaderPreviewTexture>(scene.Textures, StringComparer.Ordinal);
         for (int group = 1; group < groupCount; group++)
         {
-            var bindings = BindGroup(group);
+            var bindings = BindGroup(group, passControlLimit);
             ShaderPreviewScene extra;
             try
             {
@@ -307,6 +308,136 @@ internal sealed class Scene3DTerrainMaterialLoader
         }
         return scene with { Operations = draws, Textures = textures };
 
+        ShaderPreviewScene PrepareCompositedHdrpTerrain(
+            Shader rootShader,
+            Material rootMaterial,
+            Scene3DShaderPrepareOptions rootOptions,
+            Func<Shader, Material?, Scene3DShaderPrepareOptions?, ShaderPreviewScene> prepareFn,
+            TerrainData terrainData,
+            TerrainPaintLayer?[] terrainLayers,
+            ShaderPreviewTexture? holes,
+            CancellationToken ct)
+        {
+            var channels = TerrainMeshConverter.CompositePaintChannels(
+                terrainData,
+                terrainLayers,
+                (file, ptr) => ReadTerrainReference(file, ptr, ClassIDType.Texture2D, ct),
+                maxSize: int.MaxValue,
+                compositeNormalMap: true,
+                compositeMaskMap: true,
+                token: ct);
+
+            string keyPrefix = $"{terrainData.assetsFile?.fileName ?? string.Empty}:{terrainData.m_PathID}:{terrainLayers.Length}";
+            var bindings = new Scene3DTerrainLayerBindings(1)
+            {
+                PassLayerCount = 1,
+                PassGroupIndex = 0
+            };
+            var values = bindings.Values;
+            if (holes != null)
+            {
+                bindings.Textures["_TerrainHolesTexture"] = holes;
+                values["_TerrainHolesTexture_TexelSize"] = new(1f / holes.Width, 1f / holes.Height, holes.Width, holes.Height);
+            }
+
+            bindings.Textures["_Control0"] = ImplicitSingleLayerControlMap;
+            values["_Control0_TexelSize"] = new(1f, 1f, 1f, 1f);
+
+            var albedoRgba = ConvertTopDownBgraToBottomUpRgba(channels.AlbedoBgra, channels.Width, channels.Height);
+            var albedoTexture = new ShaderPreviewTexture(
+                channels.Width, channels.Height, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, albedoRgba,
+                Filter: 1, Wrap: 1, Anisotropy: 1, MipBias: 0, Srgb: rootOptions.ProjectLinearColorSpace ?? true)
+            {
+                AssetCacheKey = $"__terrain_hdrp_composited_albedo:{keyPrefix}:{channels.Width}x{channels.Height}"
+            };
+            bindings.Textures["_Splat0"] = albedoTexture;
+
+            values["_Splat0_ST"] = new(1f, 1f, 0f, 0f);
+            values["_Metallic0"] = new(channels.AverageMetallic);
+            values["_Smoothness0"] = new(channels.AverageSmoothness);
+            values["_NormalScale0"] = new(1f);
+            values["_SmoothnessFromDiffuseAlpha0"] = Vec4.Zero;
+            values["_Specular0"] = Vec4.Zero;
+            values["_SpecColor0"] = Vec4.Zero;
+            values["_DiffuseRemapOffset0"] = Vec4.Zero;
+            values["_DiffuseRemapScale0"] = Vec4.One;
+            values["_MaskMapRemapOffset0"] = Vec4.Zero;
+            values["_MaskMapRemapScale0"] = Vec4.One;
+
+            ShaderPreviewTexture? normalTexture = null;
+            if (channels.NormalBgra is { Length: > 0 } normalBgra)
+            {
+                var normalRgba = ConvertTopDownBgraToBottomUpRgba(normalBgra, channels.Width, channels.Height);
+                normalTexture = new ShaderPreviewTexture(
+                    channels.Width, channels.Height, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, normalRgba,
+                    Filter: 1, Wrap: 1, Anisotropy: 1, MipBias: 0, Srgb: false)
+                {
+                    AssetCacheKey = $"__terrain_hdrp_composited_normal:{keyPrefix}:{channels.Width}x{channels.Height}"
+                };
+                bindings.Textures["_Normal0"] = normalTexture;
+                bindings.HasNormals = true;
+            }
+
+            ShaderPreviewTexture? maskTexture = null;
+            if (channels.MaskBgra is { Length: > 0 } maskBgra)
+            {
+                var maskRgba = ConvertTopDownBgraToBottomUpRgba(maskBgra, channels.Width, channels.Height);
+                maskTexture = new ShaderPreviewTexture(
+                    channels.Width, channels.Height, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, maskRgba,
+                    Filter: 1, Wrap: 1, Anisotropy: 1, MipBias: 0, Srgb: false)
+                {
+                    AssetCacheKey = $"__terrain_hdrp_composited_mask:{keyPrefix}:{channels.Width}x{channels.Height}"
+                };
+                bindings.Textures["_Mask0"] = maskTexture;
+                bindings.HasMasks = true;
+                values["_LayerHasMask0"] = Vec4.One;
+            }
+
+            for (int slot = 1; slot < 4; slot++)
+            {
+                bindings.Textures[$"_Splat{slot}"] = albedoTexture;
+                if (normalTexture != null) bindings.Textures[$"_Normal{slot}"] = normalTexture;
+                if (maskTexture != null) bindings.Textures[$"_Mask{slot}"] = maskTexture;
+            }
+
+            HdrpTerrainLit.BindUnusedChannels(bindings);
+
+            try
+            {
+                return prepareFn(rootShader, rootMaterial, rootOptions with { TerrainLayers = bindings });
+            }
+            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException or InvalidOperationException)
+            {
+                if (TryPrepareBaseMapShader(rootShader, rootMaterial, rootOptions, prepareFn, ct, bindings,
+                        $"Composited HDRP terrain shader '{shaderName}' failed for {terrainLayers.Length} layers: {ex.Message}")
+                    is { } fallbackScene)
+                {
+                    return fallbackScene;
+                }
+
+                throw;
+            }
+        }
+
+        static byte[] ConvertTopDownBgraToBottomUpRgba(byte[] bgra, int width, int height)
+        {
+            int rowBytes = checked(width * 4);
+            var rgba = new byte[checked(rowBytes * height)];
+            for (int y = 0; y < height; y++)
+            {
+                int srcRow = (height - 1 - y) * rowBytes;
+                int dstRow = y * rowBytes;
+                for (int x = 0; x < rowBytes; x += 4)
+                {
+                    rgba[dstRow + x] = bgra[srcRow + x + 2];
+                    rgba[dstRow + x + 1] = bgra[srcRow + x + 1];
+                    rgba[dstRow + x + 2] = bgra[srcRow + x];
+                    rgba[dstRow + x + 3] = bgra[srcRow + x + 3];
+                }
+            }
+            return rgba;
+        }
+
         static Material CloneMaterialForShader(Material source, Shader targetShader)
         {
             var clone = (Material)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Material));
@@ -349,13 +480,11 @@ internal sealed class Scene3DTerrainMaterialLoader
             }
         }
 
-        ShaderPreviewScene TryPrepareBaseMapFallback(
+        ShaderPreviewScene? TryPrepareBaseMapShader(
             Shader rootShader,
             Material rootMaterial,
             Scene3DShaderPrepareOptions rootOptions,
             Func<Shader, Material?, Scene3DShaderPrepareOptions?, ShaderPreviewScene> prepareFn,
-            ShaderPreviewScene primaryScene,
-            int totalGroups,
             CancellationToken ct,
             Scene3DTerrainLayerBindings baseBindings,
             string reason)
@@ -375,9 +504,28 @@ internal sealed class Scene3DTerrainMaterialLoader
                     }
                     catch (Exception ex) when (ex is NotSupportedException or InvalidDataException or InvalidOperationException)
                     {
-                        Logger.Warning($"Terrain BaseMapShader fallback '{baseMapName}' failed for '{primaryScene.ShaderName}': {ex.Message}");
+                        Logger.Warning($"Terrain BaseMapShader fallback '{baseMapName}' failed for '{TryReadShaderDependencyName(rootShader)}': {ex.Message}");
                     }
                 }
+            }
+
+            return null;
+        }
+
+        ShaderPreviewScene TryPrepareBaseMapFallback(
+            Shader rootShader,
+            Material rootMaterial,
+            Scene3DShaderPrepareOptions rootOptions,
+            Func<Shader, Material?, Scene3DShaderPrepareOptions?, ShaderPreviewScene> prepareFn,
+            ShaderPreviewScene primaryScene,
+            int totalGroups,
+            CancellationToken ct,
+            Scene3DTerrainLayerBindings baseBindings,
+            string reason)
+        {
+            if (TryPrepareBaseMapShader(rootShader, rootMaterial, rootOptions, prepareFn, ct, baseBindings, reason) is { } fallbackScene)
+            {
+                return fallbackScene;
             }
 
             Logger.Warning($"{reason}; rendering primary layer group only.");
@@ -415,22 +563,27 @@ internal sealed class Scene3DTerrainMaterialLoader
             };
         }
 
-        Scene3DTerrainLayerBindings BindGroup(int group)
+        Scene3DTerrainLayerBindings BindGroup(int group, int passControlCount)
         {
-            var bindings = new Scene3DTerrainLayerBindings(layers.Length);
+            int passSlots = passControlCount * 4;
+            int remainingLayers = Math.Max(0, layers.Length - group * 4);
+            var bindings = new Scene3DTerrainLayerBindings(layers.Length)
+            {
+                PassLayerCount = Math.Min(passSlots, remainingLayers),
+                PassGroupIndex = group
+            };
             var values = bindings.Values;
             if (holesTexture != null)
             {
                 bindings.Textures["_TerrainHolesTexture"] = holesTexture;
                 values["_TerrainHolesTexture_TexelSize"] = new(1f / holesTexture.Width, 1f / holesTexture.Height, holesTexture.Width, holesTexture.Height);
             }
-            int passControlCount = hdrp ? groupCount : 1;
             for (int i = 0; i < passControlCount; i++)
             {
                 string name = hdrp ? $"_Control{i}" : "_Control";
                 var map = implicitSingleLayer
                     ? ImplicitSingleLayerControlMap
-                    : ReadTexture(data.assetsFile, controls[group + i], false);
+                    : ReadTexture(data.assetsFile, controls[group + i], linearSpace: false);
                 bindings.Textures.Add(name, map);
                 values[name + "_TexelSize"] = new(1f / map.Width, 1f / map.Height, map.Width, map.Height);
             }
@@ -439,13 +592,13 @@ internal sealed class Scene3DTerrainMaterialLoader
                 values["_Control_ST"] = new(1, 1, 0, 0);
                 values["_NumLayersCount"] = new(layers.Length);
             }
-            var size = data.m_Heightmap.TerrainSize;
-            for (int slot = 0; slot < passControlCount * 4 && group * 4 + slot < layers.Length; slot++)
+            var size = data.m_Heightmap?.TerrainSize ?? new Vector3(1f, 1f, 1f);
+            for (int slot = 0; slot < passSlots && group * 4 + slot < layers.Length; slot++)
             {
                 int layerIndex = group * 4 + slot;
                 if (layers[layerIndex] is not { } layer)
                 {
-                    if (hdrp) throw new InvalidDataException($"Terrain '{data.m_Name}' has no TerrainLayer in slot {slot}.");
+                    if (hdrp) throw new InvalidDataException($"Terrain '{data.m_Name}' has no TerrainLayer at index {layerIndex} (slot {slot}).");
                     continue;
                 }
                 TerrainMeshConverter.ValidateLayerTiling(data, layer, layerIndex);
@@ -456,17 +609,22 @@ internal sealed class Scene3DTerrainMaterialLoader
                 values[$"_Metallic{slot}"] = new(layer.Metallic);
                 values[$"_Smoothness{slot}"] = new(layer.Smoothness);
                 values[$"_NormalScale{slot}"] = new(layer.NormalScale);
+                values[$"_SmoothnessFromDiffuseAlpha{slot}"] = new(layer.SmoothnessFromDiffuseAlpha ? 1f : 0f);
+                var spec = new Vec4(layer.Specular.R, layer.Specular.G, layer.Specular.B, layer.Specular.A);
+                values[$"_Specular{slot}"] = spec;
+                values[$"_SpecColor{slot}"] = spec;
+                values[$"_DiffuseRemapOffset{slot}"] = ToVector(layer.DiffuseMin);
                 values[$"_DiffuseRemapScale{slot}"] = ToVector(layer.DiffuseMax - layer.DiffuseMin);
                 values[$"_MaskMapRemapOffset{slot}"] = ToVector(layer.MaskMin);
                 values[$"_MaskMapRemapScale{slot}"] = ToVector(layer.MaskMax - layer.MaskMin);
                 if (layer.Normal is { IsNull: false } normal)
                 {
-                    bindings.Textures[$"_Normal{slot}"] = ReadTexture(layer.File, normal, false);
+                    bindings.Textures[$"_Normal{slot}"] = ReadTexture(layer.File, normal, linearSpace: false);
                     bindings.HasNormals = true;
                 }
                 if (layer.Mask is { IsNull: false } mask)
                 {
-                    bindings.Textures[$"_Mask{slot}"] = ReadTexture(layer.File, mask, false);
+                    bindings.Textures[$"_Mask{slot}"] = ReadTexture(layer.File, mask, linearSpace: false);
                     bindings.HasMasks = true;
                     values[$"_LayerHasMask{slot}"] = Vec4.One;
                 }
@@ -480,7 +638,7 @@ internal sealed class Scene3DTerrainMaterialLoader
                 ShaderPreviewTextureDimension.Texture2D, linearSpace, cache);
 
         static Vec4 ToVector(Vector4 value) => new(value.X, value.Y, value.Z, value.W);
-        static bool IsLayerTexture(string name) => name.Length > 1 && name[^1] is >= '0' and <= '3'
+        static bool IsLayerTexture(string name) => name.Length > 1 && name[^1] is >= '0' and <= '7'
             && name[..^1] is "_Splat" or "_Normal" or "_Mask";
     }
 

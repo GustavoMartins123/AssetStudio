@@ -98,12 +98,17 @@ internal static class TreeBillboardPreview
                 return null;
             }
             if (resolveTexture(material.assetsFile, slot.m_Texture) is not Texture2D texture ||
-                texture.m_Width <= 0 || texture.m_Height <= 0 || (long)texture.m_Width * texture.m_Height > 32 * 1024 * 1024)
+                texture.m_Width <= 0 || texture.m_Height <= 0)
             {
                 throw new InvalidDataException($"The leaf texture '{name}' does not have valid 2D dimensions.");
             }
+            long byteCountLong = checked((long)texture.m_Width * texture.m_Height * 4L);
+            if (byteCountLong > Array.MaxLength)
+            {
+                throw new InvalidDataException($"The leaf texture '{name}' exceeds addressable buffer length.");
+            }
             token.ThrowIfCancellationRequested();
-            var bytes = new byte[texture.m_Width * texture.m_Height * 4];
+            var bytes = new byte[(int)byteCountLong];
             if (!new Texture2DConverter(texture).DecodeTexture2D(bytes))
             {
                 throw new NotSupportedException($"The leaf texture '{texture.m_Name}' could not be decoded.");

@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -134,11 +136,6 @@ namespace AssetStudio
 
     public sealed class TerrainData : NamedObject
     {
-        private const int MaxReasonableHeightsCount = 17_000_000; // Up to 4097x4097
-        private const int MaxReasonableHolesCount = 17_000_000;
-        private const int MaxReasonableLayers = 1024;
-        private const int MaxReasonableAlphaTextures = 256;
-
         public TerrainSplatDatabase m_SplatDatabase = new TerrainSplatDatabase();
         public TerrainDetailDatabase m_DetailDatabase = new TerrainDetailDatabase();
         public TerrainHeightmap m_Heightmap = new TerrainHeightmap();
@@ -204,7 +201,7 @@ namespace AssetStudio
                 {
                     EnsureRemainingBytes(reader, 4);
                     int layerCount = reader.ReadInt32();
-                    if (layerCount < 0 || layerCount > MaxReasonableLayers)
+                    if (layerCount < 0 || (long)layerCount * pptrBytes > RemainingObjectBytes(reader))
                     {
                         throw new OverflowException($"Invalid TerrainData.m_TerrainLayers count: {layerCount}.");
                     }
@@ -220,12 +217,12 @@ namespace AssetStudio
                 {
                     EnsureRemainingBytes(reader, 4);
                     int splatCount = reader.ReadInt32();
-                    if (splatCount < 0 || splatCount > MaxReasonableLayers)
+                    int minSplatBytes = pptrBytes + 16;
+                    if (splatCount < 0 || (long)splatCount * minSplatBytes > RemainingObjectBytes(reader))
                     {
                         throw new OverflowException($"Invalid TerrainData.m_Splats count: {splatCount}.");
                     }
 
-                    int minSplatBytes = pptrBytes + 16;
                     reader.CheckArrayLength(splatCount, minSplatBytes);
                     for (int i = 0; i < splatCount; i++)
                     {
@@ -258,7 +255,7 @@ namespace AssetStudio
 
                 EnsureRemainingBytes(reader, 4);
                 int alphaCount = reader.ReadInt32();
-                if (alphaCount < 0 || alphaCount > MaxReasonableAlphaTextures)
+                if (alphaCount < 0 || (long)alphaCount * pptrBytes > RemainingObjectBytes(reader))
                 {
                     throw new OverflowException($"Invalid TerrainData.m_AlphaTextures count: {alphaCount}.");
                 }
@@ -330,7 +327,7 @@ namespace AssetStudio
         {
             EnsureRemainingBytes(reader, 4);
             int heightCount = reader.ReadInt32();
-            if (heightCount < 0 || heightCount > MaxReasonableHeightsCount)
+            if (heightCount < 0 || (long)heightCount * 2L > RemainingObjectBytes(reader))
             {
                 throw new OverflowException($"Invalid TerrainData.m_Heights count: {heightCount}.");
             }
@@ -348,7 +345,7 @@ namespace AssetStudio
             {
                 EnsureRemainingBytes(reader, 4);
                 int holesCount = reader.ReadInt32();
-                if (holesCount < 0 || holesCount > MaxReasonableHolesCount)
+                if (holesCount < 0 || holesCount > RemainingObjectBytes(reader))
                 {
                     throw new OverflowException($"Invalid TerrainData.m_Holes count: {holesCount}.");
                 }
@@ -359,7 +356,7 @@ namespace AssetStudio
 
                 EnsureRemainingBytes(reader, 4);
                 int holesLodCount = reader.ReadInt32();
-                if (holesLodCount < 0 || holesLodCount > MaxReasonableHolesCount)
+                if (holesLodCount < 0 || holesLodCount > RemainingObjectBytes(reader))
                 {
                     throw new OverflowException($"Invalid TerrainData.m_HolesLOD count: {holesLodCount}.");
                 }
@@ -372,26 +369,26 @@ namespace AssetStudio
                 m_Heightmap.m_EnableHolesTextureCompression = reader.ReadBoolean();
                 reader.AlignStream();
 
-                // Unity 2019.3–6000.x still serializes m_PrecomputedError + m_MinMaxPatchHeights
+                // Unity 2019.3+ still serializes m_PrecomputedError + m_MinMaxPatchHeights
                 // before m_Resolution / m_Levels / m_Scale.
                 long beforeErrorPos = reader.Position;
                 bool readErrorVectors = false;
                 if (RemainingObjectBytes(reader) >= 28)
                 {
                     int preErrCount = reader.ReadInt32();
-                    if (preErrCount >= 0 && preErrCount <= MaxReasonableHeightsCount
-                        && RemainingObjectBytes(reader) >= (long)preErrCount * 4L + 24)
+                    long remAfterPre = RemainingObjectBytes(reader);
+                    if (preErrCount >= 0 && (long)preErrCount * 4L + 24 <= remAfterPre)
                     {
                         reader.Position += (long)preErrCount * 4L;
                         int minMaxCount = reader.ReadInt32();
-                        if (minMaxCount >= 0 && minMaxCount <= MaxReasonableHeightsCount
-                            && RemainingObjectBytes(reader) >= (long)minMaxCount * 4L + 20)
+                        long remAfterMinMax = RemainingObjectBytes(reader);
+                        if (minMaxCount >= 0 && (long)minMaxCount * 4L + 20 <= remAfterMinMax)
                         {
                             reader.Position += (long)minMaxCount * 4L;
                             int candRes = reader.ReadInt32();
                             int candLevels = reader.ReadInt32();
                             var candScale = reader.ReadVector3();
-                            if (IsPlausibleResolution(candRes) && candLevels >= 0 && candLevels <= 14 && IsPlausibleScale(candScale))
+                            if (IsPlausibleResolution(candRes, heightCount) && candLevels >= 0 && candLevels <= 30 && IsPlausibleScale(candScale))
                             {
                                 m_Heightmap.m_Resolution = candRes;
                                 m_Heightmap.m_Levels = candLevels;
@@ -405,7 +402,7 @@ namespace AssetStudio
                 if (!readErrorVectors)
                 {
                     reader.Position = beforeErrorPos;
-                    EnsureRemainingBytes(reader, 20); // m_Resolution (4) + m_Levels (4) + m_Scale (12)
+                    EnsureRemainingBytes(reader, 20);
                     m_Heightmap.m_Resolution = reader.ReadInt32();
                     m_Heightmap.m_Levels = reader.ReadInt32();
                     m_Heightmap.m_Scale = reader.ReadVector3();
@@ -413,10 +410,9 @@ namespace AssetStudio
             }
             else
             {
-                // Legacy pre-2019.3 Heightmap layout
                 EnsureRemainingBytes(reader, 4);
                 int precomputedCount = reader.ReadInt32();
-                if (precomputedCount < 0 || precomputedCount > MaxReasonableHeightsCount)
+                if (precomputedCount < 0 || (long)precomputedCount * 4L > RemainingObjectBytes(reader))
                 {
                     throw new OverflowException($"Invalid Heightmap.m_PrecomputedError count: {precomputedCount}.");
                 }
@@ -425,7 +421,7 @@ namespace AssetStudio
 
                 EnsureRemainingBytes(reader, 4);
                 int minMaxCount = reader.ReadInt32();
-                if (minMaxCount < 0 || minMaxCount > MaxReasonableHeightsCount)
+                if (minMaxCount < 0 || (long)minMaxCount * 4L > RemainingObjectBytes(reader))
                 {
                     throw new OverflowException($"Invalid Heightmap.m_MinMaxPatchHeights count: {minMaxCount}.");
                 }
@@ -442,7 +438,7 @@ namespace AssetStudio
                     m_Heightmap.m_Thickness = reader.ReadSingle();
                 }
 
-                EnsureRemainingBytes(reader, 16); // m_Levels (4) + m_Scale (12)
+                EnsureRemainingBytes(reader, 16);
                 m_Heightmap.m_Levels = reader.ReadInt32();
                 m_Heightmap.m_Scale = reader.ReadVector3();
             }
@@ -462,38 +458,88 @@ namespace AssetStudio
                 return false;
             }
 
-            // 1. Collect candidate heightmap end offsets:
-            //    Unity 2018.4+ appends m_PreloadShaders (vector<PPtr<Shader>>) after m_Heightmap.
+            // Unity 2018.4+ appends m_PreloadShaders (vector<PPtr<Shader>>) after m_Heightmap.
             var endCandidates = new List<long>(4);
-            for (int shaderCount = 0; shaderCount <= 128; shaderCount++)
+            long minCandidateEnd = minOffset + 24L;
+            long maxCandidateEnd = objectEnd - 4L;
+            if (maxCandidateEnd >= minCandidateEnd)
             {
-                long candidateEnd = objectEnd - (4L + (long)shaderCount * pptrBytes);
-                if (candidateEnd < minOffset + 24)
+                const int ScanChunkBytes = 65_536;
+                bool isBigEndian = reader.Endian == EndianType.BigEndian;
+                byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(ScanChunkBytes);
+                try
                 {
-                    break;
-                }
-
-                reader.Position = candidateEnd;
-                if (reader.ReadInt32() != shaderCount)
-                {
-                    continue;
-                }
-
-                bool validShaders = true;
-                for (int s = 0; s < shaderCount; s++)
-                {
-                    int fileId = reader.ReadInt32();
-                    long pathId = pptrBytes >= 12 ? reader.ReadInt64() : reader.ReadInt32();
-                    if (fileId < 0 || fileId > 1024 || (fileId == 0 && pathId == 0 && shaderCount > 1))
+                    long chunkHigh = maxCandidateEnd + 4L;
+                    long highestAllowed = maxCandidateEnd;
+                    while (chunkHigh > minCandidateEnd)
                     {
-                        validShaders = false;
-                        break;
+                        long chunkLow = Math.Max(minCandidateEnd, chunkHigh - ScanChunkBytes);
+                        int toRead = (int)(chunkHigh - chunkLow);
+                        reader.Position = chunkLow;
+                        int bytesRead = 0;
+                        while (bytesRead < toRead)
+                        {
+                            int n = reader.BaseStream.Read(chunkBuf, bytesRead, toRead - bytesRead);
+                            if (n <= 0) break;
+                            bytesRead += n;
+                        }
+                        if (bytesRead < 4)
+                        {
+                            if (chunkLow <= minCandidateEnd) break;
+                            chunkHigh = chunkLow + 4L;
+                            continue;
+                        }
+
+                        long scanTop = Math.Min(highestAllowed, chunkLow + bytesRead - 4L);
+                        // Align start downward to (objectEnd - 4L) mod pptrBytes.
+                        long rem = (maxCandidateEnd - scanTop) % pptrBytes;
+                        long alignedStart = rem == 0 ? scanTop : scanTop - (pptrBytes - rem);
+                        for (long candidateEnd = alignedStart; candidateEnd >= chunkLow; candidateEnd -= pptrBytes)
+                        {
+                            long shaderCountLong = (maxCandidateEnd - candidateEnd) / pptrBytes;
+                            if (shaderCountLong > int.MaxValue) continue;
+                            int shaderCount = (int)shaderCountLong;
+                            int off = (int)(candidateEnd - chunkLow);
+                            if (off < 0 || off + 4 > bytesRead) continue;
+
+                            int storedCount = isBigEndian
+                                ? BinaryPrimitives.ReadInt32BigEndian(chunkBuf.AsSpan(off, 4))
+                                : BinaryPrimitives.ReadInt32LittleEndian(chunkBuf.AsSpan(off, 4));
+                            if (storedCount != shaderCount)
+                            {
+                                continue;
+                            }
+
+                            reader.Position = candidateEnd + 4L;
+                            bool validShaders = true;
+                            for (int s = 0; s < shaderCount; s++)
+                            {
+                                int fileId = reader.ReadInt32();
+                                long pathId = pptrBytes >= 12 ? reader.ReadInt64() : reader.ReadInt32();
+                                if (fileId < 0 || (fileId == 0 && pathId == 0 && shaderCount > 1))
+                                {
+                                    validShaders = false;
+                                    break;
+                                }
+                            }
+
+                            if (validShaders)
+                            {
+                                endCandidates.Add(candidateEnd);
+                            }
+                        }
+
+                        if (chunkLow <= minCandidateEnd)
+                        {
+                            break;
+                        }
+                        highestAllowed = chunkLow - 1L;
+                        chunkHigh = chunkLow + 4L;
                     }
                 }
-
-                if (validShaders)
+                finally
                 {
-                    endCandidates.Add(candidateEnd);
+                    ArrayPool<byte>.Shared.Return(chunkBuf, clearArray: false);
                 }
             }
 
@@ -569,15 +615,16 @@ namespace AssetStudio
 
             if (!IsPlausibleResolution(width)
                 || !IsPlausibleResolution(height)
-                || levels < 0 || levels > 14
-                || !float.IsFinite(thickness) || thickness < 0f || thickness > 1_000_000f
+                || levels < 0 || levels > 30
+                || !float.IsFinite(thickness) || thickness < 0f
                 || !IsPlausibleScale(scale))
             {
                 return false;
             }
 
             long expectedCountLong = (long)width * height;
-            if (expectedCountLong <= 0 || expectedCountLong > MaxReasonableHeightsCount)
+            long maxHeightsByBytes = (footerStart - minOffset) / 2L;
+            if (expectedCountLong <= 0 || expectedCountLong > maxHeightsByBytes || expectedCountLong > Array.MaxLength)
             {
                 return false;
             }
@@ -590,39 +637,86 @@ namespace AssetStudio
                 return false;
             }
 
-            // Align scan downwards on 4-byte boundaries from maxHeightsPos down to minOffset.
-            long scanStart = maxHeightsPos - ((maxHeightsPos - reader.byteStart) & 3L);
-            for (long pos = scanStart; pos >= minOffset; pos -= 4L)
+            // Scan backwards in buffered chunks aligned on 4-byte boundaries (zero per-entry stream seeks).
+            const int ScanChunkBytes = 65_536;
+            long scanEnd = maxHeightsPos - ((maxHeightsPos - reader.byteStart) & 3L);
+            if (scanEnd < minOffset)
             {
-                reader.Position = pos;
-                if (reader.ReadInt32() != expectedCount)
-                {
-                    continue;
-                }
+                return false;
+            }
 
-                long afterHeights = pos + 4L + heightsAlignedBytes;
-                if (!VerifyBetweenHeightsAndFooter(reader, afterHeights, footerStart, modernLayout, out var holes))
+            bool isBigEndian = reader.Endian == EndianType.BigEndian;
+            byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(ScanChunkBytes);
+            try
+            {
+                long chunkHigh = scanEnd + 4L;
+                while (chunkHigh > minOffset)
                 {
-                    continue;
-                }
+                    long chunkLow = Math.Max(minOffset, chunkHigh - ScanChunkBytes);
+                    int toRead = (int)(chunkHigh - chunkLow);
+                    reader.Position = chunkLow;
+                    int bytesRead = 0;
+                    while (bytesRead < toRead)
+                    {
+                        int n = reader.BaseStream.Read(chunkBuf, bytesRead, toRead - bytesRead);
+                        if (n <= 0) break;
+                        bytesRead += n;
+                    }
+                    if (bytesRead < 4)
+                    {
+                        if (chunkLow <= minOffset) break;
+                        chunkHigh = chunkLow + 4L;
+                        continue;
+                    }
 
-                // Exact byte-level match from m_Heights through footerStart! Read m_Heights now.
-                reader.Position = pos + 4L;
-                var heights = new short[expectedCount];
-                for (int i = 0; i < expectedCount; i++)
-                {
-                    heights[i] = reader.ReadInt16();
-                }
+                    long validHigh = chunkLow + bytesRead - 4L;
+                    long alignedPos = validHigh - ((validHigh - reader.byteStart) & 3L);
+                    for (long pos = alignedPos; pos >= chunkLow; pos -= 4L)
+                    {
+                        int off = (int)(pos - chunkLow);
+                        if (off < 0 || off + 4 > bytesRead) continue;
+                        int candidateCount = isBigEndian
+                            ? BinaryPrimitives.ReadInt32BigEndian(chunkBuf.AsSpan(off, 4))
+                            : BinaryPrimitives.ReadInt32LittleEndian(chunkBuf.AsSpan(off, 4));
+                        if (candidateCount != expectedCount)
+                        {
+                            continue;
+                        }
 
-                m_Heightmap.m_Heights = heights;
-                m_Heightmap.m_Holes = holes;
-                m_Heightmap.m_Width = width;
-                m_Heightmap.m_Height = height;
-                m_Heightmap.m_Resolution = Math.Max(width, height);
-                m_Heightmap.m_Thickness = thickness;
-                m_Heightmap.m_Levels = levels;
-                m_Heightmap.m_Scale = scale;
-                return true;
+                        long afterHeights = pos + 4L + heightsAlignedBytes;
+                        if (!VerifyBetweenHeightsAndFooter(reader, afterHeights, footerStart, modernLayout, out var holes))
+                        {
+                            continue;
+                        }
+
+                        reader.Position = pos + 4L;
+                        var heights = new short[expectedCount];
+                        for (int i = 0; i < expectedCount; i++)
+                        {
+                            heights[i] = reader.ReadInt16();
+                        }
+
+                        m_Heightmap.m_Heights = heights;
+                        m_Heightmap.m_Holes = holes;
+                        m_Heightmap.m_Width = width;
+                        m_Heightmap.m_Height = height;
+                        m_Heightmap.m_Resolution = Math.Max(width, height);
+                        m_Heightmap.m_Thickness = thickness;
+                        m_Heightmap.m_Levels = levels;
+                        m_Heightmap.m_Scale = scale;
+                        return true;
+                    }
+
+                    if (chunkLow <= minOffset)
+                    {
+                        break;
+                    }
+                    chunkHigh = chunkLow + 4L;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunkBuf, clearArray: false);
             }
 
             return false;
@@ -644,37 +738,34 @@ namespace AssetStudio
             reader.Position = afterHeights;
             if (modernLayout)
             {
-                // m_Holes (vector<UInt8>) + align
                 if (reader.Position + 4 > footerStart) return false;
                 int holesCount = reader.ReadInt32();
-                if (holesCount < 0 || holesCount > MaxReasonableHolesCount) return false;
+                long remainingForHoles = footerStart - reader.Position;
+                if (holesCount < 0 || holesCount > remainingForHoles) return false;
                 long holesAligned = ((long)holesCount + 3L) & ~3L;
-                if (reader.Position + holesAligned > footerStart) return false;
+                if (holesAligned > remainingForHoles) return false;
                 byte[] candidateHoles = holesCount == 0 ? Array.Empty<byte>() : reader.ReadBytes(holesCount);
                 reader.AlignStream();
 
-                // m_HolesLOD (vector<UInt8>) + align
                 if (reader.Position + 4 > footerStart) return false;
                 int holesLodCount = reader.ReadInt32();
-                if (holesLodCount < 0 || holesLodCount > MaxReasonableHolesCount) return false;
+                long remainingForHolesLod = footerStart - reader.Position;
+                if (holesLodCount < 0 || holesLodCount > remainingForHolesLod) return false;
                 long holesLodAligned = ((long)holesLodCount + 3L) & ~3L;
-                if (reader.Position + holesLodAligned > footerStart) return false;
+                if (holesLodAligned > remainingForHolesLod) return false;
                 reader.Position += holesLodAligned;
 
-                // m_EnableHolesTextureCompression (bool + align -> 4 bytes)
                 if (reader.Position + 4 > footerStart) return false;
                 byte compFlag = reader.ReadByte();
                 if (compFlag > 1) return false;
                 reader.AlignStream();
 
-                // Some synthetic or stripped payloads omit m_PrecomputedError/m_MinMaxPatchHeights
                 if (reader.Position == footerStart)
                 {
                     holes = candidateHoles;
                     return true;
                 }
 
-                // Real Unity 2019.3–6000.x: m_PrecomputedError (vector<float>) + m_MinMaxPatchHeights (vector<float>)
                 if (!VerifyTwoFloatVectorsExact(reader, footerStart))
                 {
                     return false;
@@ -691,26 +782,30 @@ namespace AssetStudio
         {
             if (reader.Position + 4 > footerStart) return false;
             int count1 = reader.ReadInt32();
-            if (count1 < 0 || count1 > MaxReasonableHeightsCount) return false;
+            long remaining1 = footerStart - reader.Position;
+            if (count1 < 0 || (long)count1 * 4L + 4L > remaining1) return false;
             long bytes1 = (long)count1 * 4L;
-            if (reader.Position + bytes1 + 4 > footerStart) return false;
             reader.Position += bytes1;
 
             int count2 = reader.ReadInt32();
-            if (count2 < 0 || count2 > MaxReasonableHeightsCount) return false;
+            long remaining2 = footerStart - reader.Position;
+            if (count2 < 0) return false;
             long bytes2 = (long)count2 * 4L;
-            return reader.Position + bytes2 == footerStart;
+            return bytes2 == remaining2;
         }
 
-        private static bool IsPlausibleResolution(int value)
+        private static bool IsPlausibleResolution(int value, long expectedSampleCount = -1)
         {
-            if (value < 2 || value > 4097)
+            if (value < 2)
             {
                 return false;
             }
 
-            // Standard Unity TerrainData resolutions are (2^k + 1): 33, 65, 129, 257, 513, 1025, 2049, 4097.
-            // Also allow small synthetic resolutions (2..32) when validated against exact vector boundaries.
+            if (expectedSampleCount >= 0 && (long)value * value != expectedSampleCount)
+            {
+                return false;
+            }
+
             if (value <= 32)
             {
                 return true;
@@ -722,9 +817,9 @@ namespace AssetStudio
 
         private static bool IsPlausibleScale(Vector3 scale)
         {
-            return float.IsFinite(scale.X) && scale.X > 0f && scale.X < 1_000_000f
-                && float.IsFinite(scale.Y) && scale.Y >= 0f && scale.Y < 1_000_000f
-                && float.IsFinite(scale.Z) && scale.Z > 0f && scale.Z < 1_000_000f;
+            return float.IsFinite(scale.X) && scale.X > 0f
+                && float.IsFinite(scale.Y) && scale.Y >= 0f
+                && float.IsFinite(scale.Z) && scale.Z > 0f;
         }
 
         private void ReadDetailDatabaseBinary(ObjectReader reader, int pptrBytes)
@@ -733,23 +828,21 @@ namespace AssetStudio
             bool is2022_2OrUp = IsVersionAtLeast(2022, 2);
             bool is5_0OrUp = IsVersionAtLeast(5, 0);
 
-            // m_Patches
             EnsureRemainingBytes(reader, 4);
             int patchCount = reader.ReadInt32();
-            if (patchCount < 0 || patchCount > 1_000_000)
+            long minPatchBytes = is2020_2OrUp ? 8L : 32L;
+            if (patchCount < 0 || (long)patchCount * minPatchBytes > RemainingObjectBytes(reader))
             {
                 throw new OverflowException($"Invalid DetailDatabase.m_Patches count: {patchCount}.");
             }
 
             if (patchCount > 0)
             {
-                m_DetailDatabase.m_Patches.Capacity = Math.Min(patchCount, 65_536);
+                m_DetailDatabase.m_Patches.Capacity = patchCount;
             }
 
             for (int i = 0; i < patchCount; i++)
             {
-                // Unity < 2020.2 serialized a 24-byte AABB bounds prefix before layerIndices & numberOfObjects.
-                // Unity 2020.2+ removed DetailPatch.bounds, leaving only layerIndices + numberOfObjects.
                 if (!is2020_2OrUp)
                 {
                     EnsureRemainingBytes(reader, 24);
@@ -758,7 +851,7 @@ namespace AssetStudio
 
                 EnsureRemainingBytes(reader, 4);
                 int layerIdxCount = reader.ReadInt32();
-                if (layerIdxCount < 0 || layerIdxCount > MaxReasonableHolesCount)
+                if (layerIdxCount < 0 || layerIdxCount > RemainingObjectBytes(reader))
                 {
                     throw new OverflowException($"Invalid DetailPatch.layerIndices count: {layerIdxCount}.");
                 }
@@ -768,7 +861,7 @@ namespace AssetStudio
 
                 EnsureRemainingBytes(reader, 4);
                 int numObjCount = reader.ReadInt32();
-                if (numObjCount < 0 || numObjCount > MaxReasonableHolesCount)
+                if (numObjCount < 0 || numObjCount > RemainingObjectBytes(reader))
                 {
                     throw new OverflowException($"Invalid DetailPatch.numberOfObjects count: {numObjCount}.");
                 }
@@ -782,65 +875,48 @@ namespace AssetStudio
                         : new TerrainDetailPatch { layerIndices = layerIndices, numberOfObjects = numberOfObjects });
             }
 
-            // m_DetailPrototypes
             EnsureRemainingBytes(reader, 4);
             int detailProtoCount = reader.ReadInt32();
-            if (detailProtoCount < 0 || detailProtoCount > 10_000)
+            if (detailProtoCount < 0 || (long)detailProtoCount * (2L * pptrBytes) > RemainingObjectBytes(reader))
             {
                 throw new OverflowException($"Invalid DetailDatabase.m_DetailPrototypes count: {detailProtoCount}.");
             }
 
             if (detailProtoCount > 0)
             {
-                if (is2022_2OrUp && !IsVersionAtLeast(6000, 0))
+                int matchedPayloadBytes = ResolveDetailPrototypePayloadBytes(
+                    reader,
+                    detailProtoCount,
+                    pptrBytes,
+                    is2020_2OrUp,
+                    is2022_2OrUp,
+                    is5_0OrUp,
+                    out DetailPrototypeBinaryLayout layout);
+                if (matchedPayloadBytes < 0)
                 {
-                    // Unity 2022.2–2022.3 DetailPrototype is fixed-size (2 PPtrs + 92 bytes = 116 bytes for 12-byte PPtrs).
-                    long stride = 2L * pptrBytes + 92L;
-                    long detailProtoBytes = (long)detailProtoCount * stride;
-                    EnsureRemainingBytes(reader, detailProtoBytes);
-                    for (int p = 0; p < detailProtoCount; p++)
-                    {
-                        long protoEnd = reader.Position + stride;
-                        var proto = new TerrainDetailPrototype
-                        {
-                            prototype = new PPtr<GameObject>(reader),
-                            prototypeTexture = new PPtr<Texture2D>(reader),
-                            minWidth = reader.ReadSingle(),
-                            maxWidth = reader.ReadSingle(),
-                            minHeight = reader.ReadSingle(),
-                            maxHeight = reader.ReadSingle(),
-                            noiseSeed = reader.ReadSingle(),
-                            noiseSpread = reader.ReadSingle(),
-                            holeEdgePadding = reader.ReadSingle(),
-                            healthyColor = reader.ReadColor4(),
-                            dryColor = reader.ReadColor4(),
-                            lightmapFactor = reader.ReadSingle(),
-                            renderMode = reader.ReadInt32(),
-                            usePrototypeMesh = reader.ReadInt32(),
-                            useInstancing = reader.ReadInt32()
-                        };
-                        reader.Position = protoEnd;
-                        m_DetailDatabase.m_DetailPrototypes.Add(proto);
-                    }
+                    throw new InvalidDataException($"DetailDatabase contains {detailProtoCount} detail prototype(s) whose binary layout could not be matched without TypeTree.");
                 }
-                else
+
+                long stride = 2L * pptrBytes + matchedPayloadBytes;
+                EnsureRemainingBytes(reader, (long)detailProtoCount * stride);
+                for (int p = 0; p < detailProtoCount; p++)
                 {
-                    // DetailPrototype layout varies significantly across other Unity versions when non-empty without TypeTree.
-                    throw new InvalidDataException($"DetailDatabase contains {detailProtoCount} detail prototype(s) without TypeTree.");
+                    long protoEnd = reader.Position + stride;
+                    var proto = ReadDetailPrototypeRecord(reader, layout, matchedPayloadBytes);
+                    reader.Position = protoEnd;
+                    m_DetailDatabase.m_DetailPrototypes.Add(proto);
                 }
             }
 
-            // m_PatchCount (4) + m_PatchSamples (4)
             EnsureRemainingBytes(reader, 8);
             m_DetailDatabase.m_PatchCount = reader.ReadInt32();
             m_DetailDatabase.m_PatchSamples = reader.ReadInt32();
 
-            // m_RandomRotations (vector<Vector3f>) existed on Unity < 2020.2 and was removed in Unity 2020.2+.
             if (!is2020_2OrUp)
             {
                 EnsureRemainingBytes(reader, 4);
                 int randRotCount = reader.ReadInt32();
-                if (randRotCount < 0 || randRotCount > 1_000_000)
+                if (randRotCount < 0 || (long)randRotCount * 12L > RemainingObjectBytes(reader))
                 {
                     throw new OverflowException($"Invalid DetailDatabase.m_RandomRotations count: {randRotCount}.");
                 }
@@ -848,28 +924,25 @@ namespace AssetStudio
                 reader.Position += (long)randRotCount * 12L;
             }
 
-            // WavingGrassTint (16) + Strength (4) + Amount (4) + Speed (4) = 28 bytes
             EnsureRemainingBytes(reader, 28);
             m_DetailDatabase.WavingGrassTint = reader.ReadColor4();
             m_DetailDatabase.m_WavingGrassStrength = reader.ReadSingle();
             m_DetailDatabase.m_WavingGrassAmount = reader.ReadSingle();
             m_DetailDatabase.m_WavingGrassSpeed = reader.ReadSingle();
 
-            // Unity 2022.2+: m_DetailScatterMode (int32) is serialized right after WavingGrass and before m_TreeInstances.
             if (is2022_2OrUp)
             {
                 EnsureRemainingBytes(reader, 4);
                 m_DetailDatabase.m_DetailScatterMode = reader.ReadInt32();
             }
 
-            // m_TreeInstances (compact value-type struct: zero per-tree heap allocations)
             EnsureRemainingBytes(reader, 4);
             int treeInstCount = reader.ReadInt32();
-            if (treeInstCount < 0 || treeInstCount > 5_000_000)
+            int treeInstSize = is5_0OrUp ? 36 : 32;
+            if (treeInstCount < 0 || (long)treeInstCount * treeInstSize > RemainingObjectBytes(reader))
             {
                 throw new OverflowException($"Invalid DetailDatabase.m_TreeInstances count: {treeInstCount}.");
             }
-            int treeInstSize = is5_0OrUp ? 36 : 32;
             EnsureRemainingBytes(reader, (long)treeInstCount * treeInstSize);
             if (treeInstCount > 0)
             {
@@ -890,14 +963,13 @@ namespace AssetStudio
                 }
             }
 
-            // m_TreePrototypes
             EnsureRemainingBytes(reader, 4);
             int treeProtoCount = reader.ReadInt32();
-            if (treeProtoCount < 0 || treeProtoCount > 100_000)
+            int treeProtoSize = pptrBytes + 4 + (is2020_2OrUp ? 4 : 0);
+            if (treeProtoCount < 0 || (long)treeProtoCount * treeProtoSize > RemainingObjectBytes(reader))
             {
                 throw new OverflowException($"Invalid DetailDatabase.m_TreePrototypes count: {treeProtoCount}.");
             }
-            int treeProtoSize = pptrBytes + 4 + (is2020_2OrUp ? 4 : 0);
             EnsureRemainingBytes(reader, (long)treeProtoCount * treeProtoSize);
             for (int t = 0; t < treeProtoCount; t++)
             {
@@ -910,18 +982,15 @@ namespace AssetStudio
                 m_DetailDatabase.m_TreePrototypes.Add(tp);
             }
 
-            // m_PreloadTextureAtlasData (vector<PPtr<Texture2D>>)
             EnsureRemainingBytes(reader, 4);
             int atlasCount = reader.ReadInt32();
-            if (atlasCount < 0 || atlasCount > 100_000)
+            if (atlasCount < 0 || (long)atlasCount * pptrBytes > RemainingObjectBytes(reader))
             {
                 throw new OverflowException($"Invalid DetailDatabase.m_PreloadTextureAtlasData count: {atlasCount}.");
             }
             EnsureRemainingBytes(reader, (long)atlasCount * pptrBytes);
             reader.Position += (long)atlasCount * pptrBytes;
 
-            // Unity 2020.2+: m_DetailBillboardShader, m_DetailMeshLitShader, m_DetailMeshGrassShader (3 PPtr<Shader>).
-            // Guard against minimal synthetic payloads that omit the 3 trailing shader PPtrs before m_Heightmap.m_Heights.
             long shaderTripletBytes = 3L * pptrBytes;
             if (is2020_2OrUp && RemainingObjectBytes(reader) >= shaderTripletBytes + 4)
             {
@@ -931,7 +1000,7 @@ namespace AssetStudio
                 {
                     int fileId = reader.ReadInt32();
                     _ = pptrBytes >= 12 ? reader.ReadInt64() : reader.ReadInt32();
-                    if (fileId < 0 || fileId > 1024)
+                    if (fileId < 0)
                     {
                         looksLikeThreeShaderPPtrs = false;
                         break;
@@ -941,22 +1010,287 @@ namespace AssetStudio
                 if (looksLikeThreeShaderPPtrs)
                 {
                     int nextHeightsCount = reader.ReadInt32();
-                    bool validAfterShaders = nextHeightsCount >= 4 && nextHeightsCount <= MaxReasonableHeightsCount
-                        && RemainingObjectBytes(reader) >= (long)nextHeightsCount * 2L;
-                    if (validAfterShaders)
-                    {
-                        reader.Position = beforeShaders + shaderTripletBytes;
-                    }
-                    else
-                    {
-                        reader.Position = beforeShaders;
-                    }
+                    bool validAfterShaders = nextHeightsCount >= 4
+                        && (long)nextHeightsCount * 2L <= RemainingObjectBytes(reader);
+                    reader.Position = validAfterShaders ? beforeShaders + shaderTripletBytes : beforeShaders;
                 }
                 else
                 {
                     reader.Position = beforeShaders;
                 }
             }
+        }
+
+        private enum DetailPrototypeBinaryLayout
+        {
+            Classic,
+            ClassicWithHolePadding,
+            WithNoiseSeedAndInstancing,
+            Modern2022
+        }
+
+        private int ResolveDetailPrototypePayloadBytes(
+            ObjectReader reader,
+            int detailProtoCount,
+            int pptrBytes,
+            bool is2020_2OrUp,
+            bool is2022_2OrUp,
+            bool is5_0OrUp,
+            out DetailPrototypeBinaryLayout matchedLayout)
+        {
+            long startPos = reader.Position;
+            matchedLayout = DetailPrototypeBinaryLayout.Modern2022;
+
+            (int PayloadBytes, DetailPrototypeBinaryLayout Layout)[] candidates;
+            if (IsVersionAtLeast(6000, 0))
+            {
+                candidates =
+                [
+                    (92, DetailPrototypeBinaryLayout.Modern2022),
+                    (96, DetailPrototypeBinaryLayout.Modern2022),
+                    (88, DetailPrototypeBinaryLayout.Modern2022),
+                    (100, DetailPrototypeBinaryLayout.Modern2022),
+                    (104, DetailPrototypeBinaryLayout.Modern2022),
+                    (76, DetailPrototypeBinaryLayout.WithNoiseSeedAndInstancing),
+                    (80, DetailPrototypeBinaryLayout.WithNoiseSeedAndInstancing),
+                    (72, DetailPrototypeBinaryLayout.ClassicWithHolePadding),
+                    (68, DetailPrototypeBinaryLayout.Classic)
+                ];
+            }
+            else if (is2022_2OrUp)
+            {
+                candidates =
+                [
+                    (92, DetailPrototypeBinaryLayout.Modern2022),
+                    (96, DetailPrototypeBinaryLayout.Modern2022),
+                    (88, DetailPrototypeBinaryLayout.Modern2022),
+                    (76, DetailPrototypeBinaryLayout.WithNoiseSeedAndInstancing),
+                    (80, DetailPrototypeBinaryLayout.WithNoiseSeedAndInstancing)
+                ];
+            }
+            else if (IsVersionAtLeast(2021, 2))
+            {
+                candidates =
+                [
+                    (76, DetailPrototypeBinaryLayout.WithNoiseSeedAndInstancing),
+                    (80, DetailPrototypeBinaryLayout.WithNoiseSeedAndInstancing),
+                    (72, DetailPrototypeBinaryLayout.ClassicWithHolePadding),
+                    (92, DetailPrototypeBinaryLayout.Modern2022),
+                    (68, DetailPrototypeBinaryLayout.Classic),
+                    (84, DetailPrototypeBinaryLayout.WithNoiseSeedAndInstancing)
+                ];
+            }
+            else if (IsVersionAtLeast(2019, 3))
+            {
+                candidates =
+                [
+                    (68, DetailPrototypeBinaryLayout.Classic),
+                    (72, DetailPrototypeBinaryLayout.ClassicWithHolePadding),
+                    (76, DetailPrototypeBinaryLayout.WithNoiseSeedAndInstancing),
+                    (64, DetailPrototypeBinaryLayout.Classic)
+                ];
+            }
+            else
+            {
+                candidates =
+                [
+                    (68, DetailPrototypeBinaryLayout.Classic),
+                    (64, DetailPrototypeBinaryLayout.Classic),
+                    (72, DetailPrototypeBinaryLayout.ClassicWithHolePadding),
+                    (76, DetailPrototypeBinaryLayout.WithNoiseSeedAndInstancing)
+                ];
+            }
+
+            try
+            {
+                for (int c = 0; c < candidates.Length; c++)
+                {
+                    var cand = candidates[c];
+                    long stride = 2L * pptrBytes + cand.PayloadBytes;
+                    long totalProtoBytes = (long)detailProtoCount * stride;
+                    reader.Position = startPos;
+                    if (totalProtoBytes + 48L > RemainingObjectBytes(reader))
+                    {
+                        continue;
+                    }
+
+                    reader.Position = startPos + totalProtoBytes;
+                    if (ValidateDetailDatabaseTail(reader, pptrBytes, is2020_2OrUp, is2022_2OrUp, is5_0OrUp))
+                    {
+                        matchedLayout = cand.Layout;
+                        return cand.PayloadBytes;
+                    }
+                }
+                return -1;
+            }
+            finally
+            {
+                reader.Position = startPos;
+            }
+        }
+
+        private bool ValidateDetailDatabaseTail(
+            ObjectReader reader,
+            int pptrBytes,
+            bool is2020_2OrUp,
+            bool is2022_2OrUp,
+            bool is5_0OrUp)
+        {
+            if (RemainingObjectBytes(reader) < 8) return false;
+            int patchCount = reader.ReadInt32();
+            int patchSamples = reader.ReadInt32();
+            if (patchCount < 0 || patchSamples < 0) return false;
+
+            if (!is2020_2OrUp)
+            {
+                if (RemainingObjectBytes(reader) < 4) return false;
+                int randRotCount = reader.ReadInt32();
+                if (randRotCount < 0 || (long)randRotCount * 12L > RemainingObjectBytes(reader)) return false;
+                reader.Position += (long)randRotCount * 12L;
+            }
+
+            if (RemainingObjectBytes(reader) < 28) return false;
+            var tint = reader.ReadColor4();
+            float strength = reader.ReadSingle();
+            float amount = reader.ReadSingle();
+            float speed = reader.ReadSingle();
+            if (!float.IsFinite(tint.R) || !float.IsFinite(tint.G) || !float.IsFinite(tint.B) || !float.IsFinite(tint.A)
+                || !float.IsFinite(strength) || !float.IsFinite(amount) || !float.IsFinite(speed))
+            {
+                return false;
+            }
+
+            if (is2022_2OrUp)
+            {
+                if (RemainingObjectBytes(reader) < 4) return false;
+                int scatterMode = reader.ReadInt32();
+                if (scatterMode < 0 || scatterMode > 1) return false;
+            }
+
+            int treeInstSize = is5_0OrUp ? 36 : 32;
+            if (RemainingObjectBytes(reader) < 4) return false;
+            int treeInstCount = reader.ReadInt32();
+            if (treeInstCount < 0 || (long)treeInstCount * treeInstSize > RemainingObjectBytes(reader)) return false;
+            reader.Position += (long)treeInstCount * treeInstSize;
+
+            int treeProtoSize = pptrBytes + 4 + (is2020_2OrUp ? 4 : 0);
+            if (RemainingObjectBytes(reader) < 4) return false;
+            int treeProtoCount = reader.ReadInt32();
+            if (treeProtoCount < 0 || (long)treeProtoCount * treeProtoSize > RemainingObjectBytes(reader)) return false;
+            reader.Position += (long)treeProtoCount * treeProtoSize;
+
+            if (RemainingObjectBytes(reader) < 4) return false;
+            int atlasCount = reader.ReadInt32();
+            if (atlasCount < 0 || (long)atlasCount * pptrBytes > RemainingObjectBytes(reader)) return false;
+            reader.Position += (long)atlasCount * pptrBytes;
+
+            if (is2020_2OrUp && RemainingObjectBytes(reader) >= 3L * pptrBytes + 4)
+            {
+                long beforeShaders = reader.Position;
+                bool validShaders = true;
+                for (int s = 0; s < 3; s++)
+                {
+                    int fid = reader.ReadInt32();
+                    _ = pptrBytes >= 12 ? reader.ReadInt64() : reader.ReadInt32();
+                    if (fid < 0) { validShaders = false; break; }
+                }
+                if (validShaders)
+                {
+                    int nextHeightsWithShaders = reader.ReadInt32();
+                    if (nextHeightsWithShaders >= 4 && (long)nextHeightsWithShaders * 2L <= RemainingObjectBytes(reader))
+                    {
+                        return true;
+                    }
+                }
+                reader.Position = beforeShaders;
+            }
+
+            if (RemainingObjectBytes(reader) < 4) return false;
+            int nextHeights = reader.ReadInt32();
+            return nextHeights > 0 && (long)nextHeights * 2L <= RemainingObjectBytes(reader);
+        }
+
+        private static float ReadNoiseSeedAsFloat(ObjectReader reader)
+        {
+            uint bits = reader.ReadUInt32();
+            if (bits == 0) return 0f;
+            if ((bits & 0x7F800000u) == 0u) return unchecked((int)bits);
+            float f = BitConverter.UInt32BitsToSingle(bits);
+            return float.IsFinite(f) ? f : unchecked((int)bits);
+        }
+
+        private static TerrainDetailPrototype ReadDetailPrototypeRecord(
+            ObjectReader reader,
+            DetailPrototypeBinaryLayout layout,
+            int payloadBytes)
+        {
+            var proto = new TerrainDetailPrototype
+            {
+                prototype = new PPtr<GameObject>(reader),
+                prototypeTexture = new PPtr<Texture2D>(reader),
+                minWidth = reader.ReadSingle(),
+                maxWidth = reader.ReadSingle(),
+                minHeight = reader.ReadSingle(),
+                maxHeight = reader.ReadSingle()
+            };
+
+            switch (layout)
+            {
+                case DetailPrototypeBinaryLayout.Modern2022:
+                    proto.noiseSeed = ReadNoiseSeedAsFloat(reader);
+                    proto.noiseSpread = reader.ReadSingle();
+                    proto.holeEdgePadding = reader.ReadSingle();
+                    proto.healthyColor = reader.ReadColor4();
+                    proto.dryColor = reader.ReadColor4();
+                    proto.lightmapFactor = reader.ReadSingle();
+                    proto.renderMode = reader.ReadInt32();
+                    proto.usePrototypeMesh = reader.ReadInt32();
+                    proto.useInstancing = reader.ReadInt32();
+                    if (payloadBytes >= 80) proto.useDensityScaling = reader.ReadInt32();
+                    if (payloadBytes >= 84) proto.alignToGround = reader.ReadSingle();
+                    if (payloadBytes >= 88) proto.positionJitter = reader.ReadSingle();
+                    if (payloadBytes >= 92) proto.density = reader.ReadSingle();
+                    break;
+
+                case DetailPrototypeBinaryLayout.WithNoiseSeedAndInstancing:
+                    proto.noiseSeed = ReadNoiseSeedAsFloat(reader);
+                    proto.noiseSpread = reader.ReadSingle();
+                    if (payloadBytes >= 80) proto.bendFactor = reader.ReadSingle();
+                    proto.holeEdgePadding = reader.ReadSingle();
+                    proto.healthyColor = reader.ReadColor4();
+                    proto.dryColor = reader.ReadColor4();
+                    proto.lightmapFactor = reader.ReadSingle();
+                    proto.renderMode = reader.ReadInt32();
+                    proto.usePrototypeMesh = reader.ReadInt32();
+                    proto.useInstancing = reader.ReadInt32();
+                    break;
+
+                case DetailPrototypeBinaryLayout.ClassicWithHolePadding:
+                    proto.noiseSpread = reader.ReadSingle();
+                    proto.bendFactor = reader.ReadSingle();
+                    proto.holeEdgePadding = reader.ReadSingle();
+                    proto.healthyColor = reader.ReadColor4();
+                    proto.dryColor = reader.ReadColor4();
+                    proto.lightmapFactor = reader.ReadSingle();
+                    proto.renderMode = reader.ReadInt32();
+                    proto.usePrototypeMesh = reader.ReadInt32();
+                    break;
+
+                default:
+                    proto.noiseSpread = reader.ReadSingle();
+                    proto.bendFactor = reader.ReadSingle();
+                    proto.healthyColor = reader.ReadColor4();
+                    proto.dryColor = reader.ReadColor4();
+                    if (payloadBytes >= 68)
+                    {
+                        proto.lightmapFactor = reader.ReadSingle();
+                    }
+                    proto.renderMode = reader.ReadInt32();
+                    proto.usePrototypeMesh = reader.ReadInt32();
+                    break;
+            }
+
+            return proto;
         }
 
         private bool TryReadFromTypeTreeStreaming(ObjectReader reader)
@@ -1036,10 +1370,10 @@ namespace AssetStudio
                 switch (nodes[j].m_Name)
                 {
                     case "m_TerrainLayers":
-                        ReadPPtrVectorStreaming<TerrainLayer>(nodes, nextSibling, reader, ref j, m_SplatDatabase.m_TerrainLayers, MaxReasonableLayers, depth: 2);
+                        ReadPPtrVectorStreaming<TerrainLayer>(nodes, nextSibling, reader, ref j, m_SplatDatabase.m_TerrainLayers, depth: 2);
                         break;
                     case "m_AlphaTextures":
-                        ReadPPtrVectorStreaming<Texture2D>(nodes, nextSibling, reader, ref j, m_SplatDatabase.m_AlphaTextures, MaxReasonableAlphaTextures, depth: 2);
+                        ReadPPtrVectorStreaming<Texture2D>(nodes, nextSibling, reader, ref j, m_SplatDatabase.m_AlphaTextures, depth: 2);
                         break;
                     case "m_Splats":
                         ReadSplatPrototypeVectorStreaming(nodes, nextSibling, reader, ref j);
@@ -1079,7 +1413,7 @@ namespace AssetStudio
 
         private void ReadSplatPrototypeVectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
         {
-            if (!TryBeginVector(nodes, nextSibling, reader, ref index, MaxReasonableLayers, out int count, out int elemIndex, out bool align))
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, minElementBytes: 16, out int count, out int elemIndex, out bool align))
             {
                 return;
             }
@@ -1208,14 +1542,14 @@ namespace AssetStudio
 
         private void ReadDetailPatchVectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
         {
-            if (!TryBeginVector(nodes, nextSibling, reader, ref index, 1_000_000, out int count, out int elemIndex, out bool align))
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, minElementBytes: 8, out int count, out int elemIndex, out bool align))
             {
                 return;
             }
 
             if (count > 0)
             {
-                m_DetailDatabase.m_Patches.Capacity = Math.Min(count, 65_536);
+                m_DetailDatabase.m_Patches.Capacity = count;
             }
 
             for (int k = 0; k < count; k++)
@@ -1267,7 +1601,7 @@ namespace AssetStudio
 
         private void ReadDetailPrototypeVectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
         {
-            if (!TryBeginVector(nodes, nextSibling, reader, ref index, 10_000, out int count, out int elemIndex, out bool align))
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, minElementBytes: 16, out int count, out int elemIndex, out bool align))
             {
                 return;
             }
@@ -1371,7 +1705,7 @@ namespace AssetStudio
 
         private void ReadTreePrototypeVectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
         {
-            if (!TryBeginVector(nodes, nextSibling, reader, ref index, 100_000, out int count, out int elemIndex, out bool align))
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, minElementBytes: 12, out int count, out int elemIndex, out bool align))
             {
                 return;
             }
@@ -1424,7 +1758,7 @@ namespace AssetStudio
 
         private void ReadTreeInstanceVectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
         {
-            if (!TryBeginVector(nodes, nextSibling, reader, ref index, 5_000_000, out int count, out int elemIndex, out bool align))
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, minElementBytes: 32, out int count, out int elemIndex, out bool align))
             {
                 return;
             }
@@ -1640,7 +1974,7 @@ namespace AssetStudio
             int[] nextSibling,
             ObjectReader reader,
             ref int index,
-            int maxCount,
+            long minElementBytes,
             out int count,
             out int elemIndex,
             out bool align)
@@ -1662,14 +1996,13 @@ namespace AssetStudio
                 align = true;
             }
 
-            // children of Array: [size, data]
             int sizeIdx = arrayIdx + 1;
             elemIndex = sizeIdx < vecEnd ? nextSibling[sizeIdx] : vecEnd;
             index = vecEnd - 1;
 
             EnsureRemainingBytes(reader, 4);
             count = reader.ReadInt32();
-            if (count < 0 || count > maxCount)
+            if (count < 0 || (minElementBytes > 0 && (long)count * minElementBytes > RemainingObjectBytes(reader)))
             {
                 throw new OverflowException($"Invalid TerrainData vector length: {count}.");
             }
@@ -1684,7 +2017,7 @@ namespace AssetStudio
 
         private static short[] ReadInt16VectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
         {
-            if (!TryBeginVector(nodes, nextSibling, reader, ref index, MaxReasonableHeightsCount, out int count, out int elemIndex, out bool align))
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, minElementBytes: 2, out int count, out int elemIndex, out bool align))
             {
                 return Array.Empty<short>();
             }
@@ -1724,7 +2057,7 @@ namespace AssetStudio
 
         private static byte[] ReadByteVectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
         {
-            if (!TryBeginVector(nodes, nextSibling, reader, ref index, MaxReasonableHolesCount, out int count, out int elemIndex, out bool align))
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, minElementBytes: 1, out int count, out int elemIndex, out bool align))
             {
                 return Array.Empty<byte>();
             }
@@ -1766,10 +2099,10 @@ namespace AssetStudio
             ObjectReader reader,
             ref int index,
             List<PPtr<T>> destination,
-            int maxCount,
             int depth) where T : Object
         {
-            if (!TryBeginVector(nodes, nextSibling, reader, ref index, maxCount, out int count, out int elemIndex, out bool align))
+            long minPptrBytes = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8L : 12L;
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, minPptrBytes, out int count, out int elemIndex, out bool align))
             {
                 return;
             }

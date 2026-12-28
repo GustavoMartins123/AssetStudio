@@ -8,6 +8,7 @@ namespace AssetStudio.Avalonia.Services.Pipelines;
 internal static class HdrpTerrainLit
 {
     internal const string ShaderName = "HDRP/TerrainLit";
+    internal const int MaxLayersPerPass = 8;
     private static readonly ShaderPreviewTexture Unpainted = SoftUniformDefaults.CreateSolid2D([0, 0, 0, 0]);
     private static readonly ShaderPreviewTexture FlatNormal = SoftUniformDefaults.CreateSolid2D([128, 128, 255, 255]);
 
@@ -98,7 +99,7 @@ internal static class HdrpTerrainLit
 
     internal static void ConfigureKeywords(Scene3DTerrainLayerBindings layers, HashSet<string> keywords)
     {
-        Set("_TERRAIN_8_LAYERS", layers.LayerCount > 4);
+        Set("_TERRAIN_8_LAYERS", layers.EffectivePassLayerCount > 4);
         Set("_NORMALMAP", layers.HasNormals);
         Set("_MASKMAP", layers.HasMasks);
 
@@ -111,22 +112,27 @@ internal static class HdrpTerrainLit
 
     internal static void BindUnusedChannels(Scene3DTerrainLayerBindings layers)
     {
-        // TerrainLit declares groups of four. Unpainted channels have zero weight in the control map.
-        int slots = layers.LayerCount > 4 ? 8 : 4;
+        int passCount = layers.EffectivePassLayerCount;
+        int slots = passCount > 4 ? 8 : 4;
+        int boundOffset = layers.PassGroupIndex * 4;
+        int activeSlotsInPass = Math.Clamp(layers.LayerCount - boundOffset, 0, slots);
         for (int slot = 0; slot < slots; slot++)
         {
-            if (slot >= layers.LayerCount)
+            if (slot >= activeSlotsInPass)
             {
-                layers.Textures.Add($"_Splat{slot}", Unpainted);
+                layers.Textures.TryAdd($"_Splat{slot}", Unpainted);
                 layers.Values[$"_Splat{slot}_ST"] = new(1, 1, 0, 0);
+                layers.Values[$"_DiffuseRemapOffset{slot}"] = Vec4.Zero;
                 layers.Values[$"_DiffuseRemapScale{slot}"] = Vec4.Zero;
                 layers.Values[$"_MaskMapRemapOffset{slot}"] = Vec4.Zero;
                 layers.Values[$"_MaskMapRemapScale{slot}"] = Vec4.Zero;
                 layers.Values[$"_Metallic{slot}"] = Vec4.Zero;
                 layers.Values[$"_Smoothness{slot}"] = Vec4.Zero;
                 layers.Values[$"_NormalScale{slot}"] = Vec4.Zero;
+                layers.Values[$"_SmoothnessFromDiffuseAlpha{slot}"] = Vec4.Zero;
+                layers.Values[$"_Specular{slot}"] = Vec4.Zero;
+                layers.Values[$"_SpecColor{slot}"] = Vec4.Zero;
             }
-            // The keyword is shared by every layer. The optional normal and mask textures are per layer.
             if (layers.HasNormals) layers.Textures.TryAdd($"_Normal{slot}", FlatNormal);
             if (layers.HasMasks)
             {

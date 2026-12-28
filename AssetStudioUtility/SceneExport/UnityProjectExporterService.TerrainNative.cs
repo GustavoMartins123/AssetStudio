@@ -1650,11 +1650,23 @@ public sealed partial class UnityProjectExporterService
         sw.Write("  m_DetailObjectDensity: "); WriteFloat(sw, terrain.m_DetailObjectDensity, 1f); sw.WriteLine();
         sw.Write("  m_HeightmapPixelError: "); WriteFloat(sw, terrain.m_HeightmapPixelError, 5f); sw.WriteLine();
         sw.Write("  m_SplatMapDistance: "); WriteFloat(sw, terrain.m_SplatMapDistance, 1000f); sw.WriteLine();
+        if (terrain.m_HeightmapMinimumLODSimplification != 0)
+        {
+            sw.Write("  m_HeightmapMinimumLODSimplification: "); WriteInvariant(sw, terrain.m_HeightmapMinimumLODSimplification); sw.WriteLine();
+        }
         sw.Write("  m_HeightmapMaximumLOD: "); WriteInvariant(sw, terrain.m_HeightmapMaximumLOD); sw.WriteLine();
         sw.Write("  m_ShadowCastingMode: "); WriteInvariant(sw, Math.Clamp(terrain.m_ShadowCastingMode, 0, 3)); sw.WriteLine();
         sw.Write("  m_DrawHeightmap: "); sw.WriteLine(terrain.m_DrawHeightmap ? "1" : "0");
         sw.Write("  m_DrawInstanced: "); sw.WriteLine(terrain.m_DrawInstanced ? "1" : "0");
         sw.Write("  m_DrawTreesAndFoliage: "); sw.WriteLine(terrain.m_DrawTreesAndFoliage ? "1" : "0");
+        if (terrain.m_StaticShadowCaster)
+        {
+            sw.WriteLine("  m_StaticShadowCaster: 1");
+        }
+        if (terrain.m_IgnoreQualitySettings)
+        {
+            sw.WriteLine("  m_IgnoreQualitySettings: 1");
+        }
         sw.Write("  m_ReflectionProbeUsage: "); WriteInvariant(sw, terrain.m_ReflectionProbeUsage); sw.WriteLine();
         sw.Write("  m_MaterialTemplate: ");
         if (nativeTerrain?.MaterialTemplate != null && nativeTerrain.MaterialTemplate.Exported)
@@ -1674,8 +1686,8 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  m_ExplicitProbeSetHash:");
         sw.WriteLine("    serializedVersion: 2");
         sw.WriteLine("    Hash: 00000000000000000000000000000000");
-        sw.WriteLine("  m_BakeLightProbesForTrees: 1");
-        sw.WriteLine("  m_PreserveTreePrototypeLayers: 0");
+        sw.Write("  m_BakeLightProbesForTrees: "); sw.WriteLine(terrain.m_BakeLightProbesForTrees ? "1" : "0");
+        sw.Write("  m_PreserveTreePrototypeLayers: "); sw.WriteLine(terrain.m_PreserveTreePrototypeLayers ? "1" : "0");
         sw.WriteLine("  m_DeringLightProbesForTrees: 1");
         sw.WriteLine("  m_ReceiveGI: 1");
         sw.WriteLine("  m_ScaleInLightmap: 0.0256");

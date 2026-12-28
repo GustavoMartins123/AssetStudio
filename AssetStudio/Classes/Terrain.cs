@@ -15,18 +15,23 @@ namespace AssetStudio
         public float m_DetailObjectDensity = 1f;
         public float m_HeightmapPixelError = 5f;
         public float m_SplatMapDistance = 1000f;
+        public int m_HeightmapMinimumLODSimplification;
         public int m_HeightmapMaximumLOD;
         public int m_ShadowCastingMode = 2;
         public bool m_CastShadows = true;
         public bool m_DrawHeightmap = true;
         public bool m_DrawInstanced;
         public bool m_DrawTreesAndFoliage = true;
+        public bool m_StaticShadowCaster;
+        public bool m_IgnoreQualitySettings;
         public int m_ReflectionProbeUsage = 1;
         public PPtr<Material> m_MaterialTemplate;
         public ushort m_LightmapIndex = ushort.MaxValue;
         public ushort m_LightmapIndexDynamic = ushort.MaxValue;
         public Vector4 m_LightmapTilingOffset = new(1, 1, 0, 0);
         public Vector4 m_LightmapTilingOffsetDynamic = new(1, 1, 0, 0);
+        public bool m_BakeLightProbesForTrees = true;
+        public bool m_PreserveTreePrototypeLayers;
         public int m_GroupingID;
         public uint m_RenderingLayerMask = 1;
         public bool m_AllowAutoConnect = true;
@@ -76,7 +81,9 @@ namespace AssetStudio
                 m_HeightmapPixelError = reader.ReadSingle();
                 m_SplatMapDistance = reader.ReadSingle();
                 if (IsVersionAtLeast(2022, 3, 31))
-                    _ = reader.ReadInt32(); // m_HeightmapMinimumLODSimplification
+                {
+                    m_HeightmapMinimumLODSimplification = reader.ReadInt32();
+                }
                 m_HeightmapMaximumLOD = reader.ReadInt32();
 
                 if (is2019_1OrUp)
@@ -104,13 +111,13 @@ namespace AssetStudio
 
                     if (is2021_1OrUp && RemainingObjectBytes(reader) >= 1)
                     {
-                        _ = reader.ReadBoolean(); // m_StaticShadowCaster
+                        m_StaticShadowCaster = reader.ReadBoolean();
                     }
 
                     reader.AlignStream();
-                    if (IsVersionAtLeast(2022, 2))
+                    if (IsVersionAtLeast(2022, 2) && RemainingObjectBytes(reader) >= 1)
                     {
-                        _ = reader.ReadBoolean(); // m_IgnoreQualitySettings
+                        m_IgnoreQualitySettings = reader.ReadBoolean();
                         reader.AlignStream();
                     }
 
@@ -191,11 +198,11 @@ namespace AssetStudio
                     reader.Position += 16;
                     if (RemainingObjectBytes(reader) >= 1)
                     {
-                        _ = reader.ReadBoolean(); // m_BakeLightProbesForTrees
+                        m_BakeLightProbesForTrees = reader.ReadBoolean();
                     }
                     if (IsVersionAtLeast(2018, 2) && RemainingObjectBytes(reader) >= 1)
                     {
-                        _ = reader.ReadBoolean(); // m_PreserveTreePrototypeLayers
+                        m_PreserveTreePrototypeLayers = reader.ReadBoolean();
                     }
                     reader.AlignStream();
                     if (RemainingObjectBytes(reader) >= 32)
@@ -322,6 +329,11 @@ namespace AssetStudio
                     m_SplatMapDistance = splatDist;
                 }
 
+                if (TryReadInt(dict, "m_HeightmapMinimumLODSimplification", out var minLodSimplification))
+                {
+                    m_HeightmapMinimumLODSimplification = minLodSimplification;
+                }
+
                 if (TryReadInt(dict, "m_HeightmapMaximumLOD", out var maxLod))
                 {
                     m_HeightmapMaximumLOD = maxLod;
@@ -353,6 +365,16 @@ namespace AssetStudio
                     m_DrawTreesAndFoliage = drawTrees;
                 }
 
+                if (TryReadBool(dict, "m_StaticShadowCaster", out var staticShadowCaster))
+                {
+                    m_StaticShadowCaster = staticShadowCaster;
+                }
+
+                if (TryReadBool(dict, "m_IgnoreQualitySettings", out var ignoreQualitySettings))
+                {
+                    m_IgnoreQualitySettings = ignoreQualitySettings;
+                }
+
                 if (TryReadInt(dict, "m_ReflectionProbeUsage", out var reflUsage))
                 {
                     m_ReflectionProbeUsage = reflUsage;
@@ -366,6 +388,14 @@ namespace AssetStudio
                 if (TryReadInt(dict, "m_LightmapIndexDynamic", out int dynamicMap)) m_LightmapIndexDynamic = (ushort)dynamicMap;
                 if (dict.Contains("m_LightmapTilingOffset") && dict["m_LightmapTilingOffset"] is IDictionary st) m_LightmapTilingOffset = ReadScaleOffset(st);
                 if (dict.Contains("m_LightmapTilingOffsetDynamic") && dict["m_LightmapTilingOffsetDynamic"] is IDictionary dst) m_LightmapTilingOffsetDynamic = ReadScaleOffset(dst);
+                if (TryReadBool(dict, "m_BakeLightProbesForTrees", out var bakeLightProbesForTrees))
+                {
+                    m_BakeLightProbesForTrees = bakeLightProbesForTrees;
+                }
+                if (TryReadBool(dict, "m_PreserveTreePrototypeLayers", out var preserveTreePrototypeLayers))
+                {
+                    m_PreserveTreePrototypeLayers = preserveTreePrototypeLayers;
+                }
                 if (TryReadInt(dict, "m_GroupingID", out int groupingId)) m_GroupingID = groupingId;
                 if (TryReadUInt(dict, "m_RenderingLayerMask", out uint renderingLayerMask)) m_RenderingLayerMask = renderingLayerMask;
                 if (TryReadBool(dict, "m_AllowAutoConnect", out bool allowAutoConnect)) m_AllowAutoConnect = allowAutoConnect;
