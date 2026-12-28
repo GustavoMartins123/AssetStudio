@@ -109,6 +109,7 @@ internal static class ShaderTextureFallbackDecoder
             BlockCompressed: false, decoded, filterMode, wrapU, aniso,
             mipBias, faces, Dimension: dimension, Srgb: srgb, WrapV: wrapV, WrapW: wrapW)
         {
+            UnityTextureUsage = texture.m_LightmapFormat,
             AssetCacheKey = assetCacheKey
         };
     }
@@ -804,6 +805,7 @@ internal static class ShaderTextureFallbackDecoder
             WrapV: wrapV,
             WrapW: wrapW)
         {
+            UnityTextureUsage = texture.m_LightmapFormat,
             AssetCacheKey = assetCacheKey
         };
         return true;

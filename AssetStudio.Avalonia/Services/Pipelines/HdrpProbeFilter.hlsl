@@ -9,6 +9,7 @@ cbuffer ProbeFace : register(b0)
     float DecodeScale;
     float DecodeExponent;
     float ProjectionScale;
+    float DecodeAlphaScale;
 };
 
 cbuffer ProbeKernel : register(b1)
@@ -30,8 +31,13 @@ float3 FaceDirection(float2 uv)
 float3 Radiance(float3 direction)
 {
     float4 s = Source.SampleLevel(LinearClamp, direction, 0);
-    if (DecodeExponent > 0.0)
-        s.rgb *= DecodeScale * pow(saturate(s.a), DecodeExponent);
+    if (DecodeExponent > 0.0 || DecodeScale > 0.0)
+    {
+        float alpha = max(DecodeAlphaScale * (s.a - 1.0) + 1.0, 0.0);
+        float scale = DecodeScale > 0.0 ? DecodeScale : 1.0;
+        float gain = DecodeExponent > 0.0 ? (alpha > 0.0 ? scale * pow(alpha, DecodeExponent) : 0.0) : scale;
+        s.rgb *= gain;
+    }
     return s.rgb;
 }
 

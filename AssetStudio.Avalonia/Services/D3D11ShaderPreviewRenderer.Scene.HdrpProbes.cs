@@ -17,9 +17,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     internal sealed partial class SceneRenderer
     {
         private readonly Dictionary<(GpuTextureHandle Source, bool Rgbm, bool Octahedral), GpuTextureHandle> _hdrpPrefilteredProbes = new();
+        private readonly Dictionary<int, int> _hdrpFilteredCubeMips = new();
 
-        // Spatial Box-Projected Multi-Probe Reflections (8-slot LRU TextureCubeArray + StructuredBuffer)
-        private const int HdrpMaxActiveProbes = 8;
         private const int HdrpProbeFaceSize = SkyboxCubemapSize;
         private const int HdrpProbeMipCount = 7;
         private const int HdrpProbePadding = 16; // One texel on either side at mip 3.
@@ -50,7 +49,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public float DecodeScale;
             public float DecodeExponent;
             public float ProjectionScale;
-            public Vec3 Padding;
+            public float DecodeAlphaScale;
+            public Vec2 Padding;
         }
 
         private readonly record struct HdrpProbeCandidate(
@@ -94,11 +94,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _hdrpBlackCubeArray;
         private GpuBufferHandle _hdrpActiveProbesBuffer;
         private int _hdrpActiveProbesBufferBytes;
-        private readonly GpuTextureHandle[] _hdrpProbeSlotSource = new GpuTextureHandle[HdrpMaxActiveProbes];
-        private readonly long[] _hdrpProbeSlotLastFrame = new long[HdrpMaxActiveProbes];
-        private readonly GpuTextureHandle[] _hdrpProbeSelectedCube = new GpuTextureHandle[HdrpMaxActiveProbes];
-        private readonly int[] _hdrpProbeSelectedSlot = new int[HdrpMaxActiveProbes];
-        private readonly HdrpGpuReflectionProbe[] _hdrpActiveProbesScratch = new HdrpGpuReflectionProbe[HdrpMaxActiveProbes];
+        private int _hdrpProbeSlotCapacity;
+        private GpuTextureHandle[] _hdrpProbeSlotSource = [];
+        private long[] _hdrpProbeSlotLastFrame = [];
+        private GpuTextureHandle[] _hdrpProbeSelectedCube = [];
+        private int[] _hdrpProbeSelectedSlot = [];
+        private HdrpGpuReflectionProbe[] _hdrpActiveProbesScratch = [];
         private readonly List<HdrpProbeCandidate> _hdrpProbeCandidatesScratch = new();
         private GpuGraphicsPipelineHandle _hdrpProbeFilterPipeline;
         private GpuBufferHandle _hdrpProbeFilterCb;
@@ -271,7 +272,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (frameCtx.HasHdrpLitDraws)
                 PrepareHdrpLitProbes(reflectionMult * probeMult,
-                    frameCtx.HdrpSceneReflectionParams.X * ResolveFallbackHdrpExposureScale(frameCtx), token);
+                    frameCtx.HdrpSceneReflectionParams.X * ResolveFallbackHdrpExposureScale(frameCtx),
+                    ResolveSpecCubeMaxMip(frameCtx.HdrpSceneReflection.Image), token);
             if (!frameCtx.HasHdrpMaterials && !frameCtx.HasHdrpLitDraws)
                 return;
 
@@ -280,7 +282,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpProbeCandidatesScratch.Sort(HdrpProbeRankComparison);
             }
 
-            int activeCount = Math.Min(_hdrpProbeCandidatesScratch.Count, HdrpMaxActiveProbes);
+            int activeCount = _hdrpProbeCandidatesScratch.Count;
 
             // Bind the highest-ranked visible probe to DefaultSpecCube for ForwardOnly shaders even outside eye volume.
             if (_hdrpProbeCandidatesScratch.Count > 0)
@@ -297,26 +299,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (_hdrpDeferredScratch.Count == 0 && !frameCtx.HasHdrpMaterials && !frameCtx.HasHdrpLitDraws)
                 return;
 
-            // Sort selected <= 8 probes into HDRP evaluation order (Importance desc, volume asc, dist asc).
+            // Sort selected probes into HDRP evaluation order (Importance desc, volume asc, dist asc).
             if (activeCount > 1)
             {
                 _hdrpProbeCandidatesScratch.Sort(0, activeCount, HdrpProbeEvalOrderComparer);
             }
 
             EnsureHdrpMultiProbeResources();
-            if (!_hdrpActiveProbeCubeArray.IsValid)
+            activeCount = EnsureHdrpActiveProbeArrayCapacity(activeCount);
+            if (activeCount <= 0)
             {
-                _hdrpActiveProbeCubeArray = _device.CreateTexture(new PreviewTextureDesc(
-                    Width: HdrpProbeFaceSize,
-                    Height: HdrpProbeFaceSize,
-                    Format: PreviewTextureFormat.Rgba16Float,
-                    Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
-                    Dimension: ShaderPreviewTextureDimension.TextureCubeArray,
-                    MipLevels: HdrpProbeMipCount,
-                    ArraySize: HdrpMaxActiveProbes * 6));
+                frameCtx.HdrpActiveProbeCount = 0;
+                return;
             }
 
-            // 2-pass LRU allocation so active probes this frame never evict one another.
+            // Two-pass LRU allocation so active probes this frame never evict one another.
             long frameId = frameCtx.FrameId;
             for (int i = 0; i < activeCount; i++)
             {
@@ -324,7 +321,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var cube128 = FilterHdrpProbe(cand.Compiled, octahedral: false, token);
                 _hdrpProbeSelectedCube[i] = cube128;
                 int hitSlot = -1;
-                for (int s = 0; s < HdrpMaxActiveProbes; s++)
+                for (int s = 0; s < _hdrpProbeSlotCapacity; s++)
                 {
                     if (_hdrpProbeSlotSource[s] == cube128)
                     {
@@ -342,7 +339,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 int evictSlot = 0;
                 long oldestFrame = long.MaxValue;
-                for (int s = 0; s < HdrpMaxActiveProbes; s++)
+                for (int s = 0; s < _hdrpProbeSlotCapacity; s++)
                 {
                     if (_hdrpProbeSlotLastFrame[s] == frameId) continue;
                     if (!_hdrpProbeSlotSource[s].IsValid)
@@ -442,65 +439,140 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             frameCtx.HdrpActiveProbeCount = (uint)activeCount;
         }
 
-        private static void GetHdrpBlendDistances(Scene3DReflectionProbeInfo info, out Vec3 blendPos, out Vec3 blendNeg)
+        private int EnsureHdrpActiveProbeArrayCapacity(int requestedCount)
         {
-            if (info.IsSphereInfluence)
+            if (requestedCount <= 0)
             {
-                float sb = float.IsFinite(info.SphereBlendDistance) && info.SphereBlendDistance > 0f
-                    ? info.SphereBlendDistance
-                    : (float.IsFinite(info.BlendDistance) ? MathF.Max(info.BlendDistance, 0f) : 0f);
-                float safeSb = MathF.Max(sb, 1e-4f);
-                blendPos = new Vec3(safeSb, safeSb, safeSb);
-                blendNeg = blendPos;
+                return 0;
             }
-            else if (info.IsHdrpProbe)
+            if (_hdrpActiveProbeCubeArray.IsValid && _hdrpProbeSlotCapacity >= requestedCount)
             {
-                var bp = info.BlendDistancePositive;
-                var bn = info.BlendDistanceNegative;
-                bool hasAsym = (float.IsFinite(bp.X) && bp.X > 1e-5f) || (float.IsFinite(bp.Y) && bp.Y > 1e-5f) || (float.IsFinite(bp.Z) && bp.Z > 1e-5f)
-                    || (float.IsFinite(bn.X) && bn.X > 1e-5f) || (float.IsFinite(bn.Y) && bn.Y > 1e-5f) || (float.IsFinite(bn.Z) && bn.Z > 1e-5f);
-                if (hasAsym)
+                return requestedCount;
+            }
+
+            int targetCapacity = requestedCount;
+            GpuTextureHandle newArray = default;
+            while (targetCapacity > 0)
+            {
+                if (_hdrpActiveProbeCubeArray.IsValid && targetCapacity <= _hdrpProbeSlotCapacity)
                 {
-                    blendPos = new Vec3(
-                        float.IsFinite(bp.X) ? MathF.Max(bp.X, 1e-4f) : 1e-4f,
-                        float.IsFinite(bp.Y) ? MathF.Max(bp.Y, 1e-4f) : 1e-4f,
-                        float.IsFinite(bp.Z) ? MathF.Max(bp.Z, 1e-4f) : 1e-4f);
-                    blendNeg = new Vec3(
-                        float.IsFinite(bn.X) ? MathF.Max(bn.X, 1e-4f) : 1e-4f,
-                        float.IsFinite(bn.Y) ? MathF.Max(bn.Y, 1e-4f) : 1e-4f,
-                        float.IsFinite(bn.Z) ? MathF.Max(bn.Z, 1e-4f) : 1e-4f);
+                    return _hdrpProbeSlotCapacity;
                 }
-                else
+                try
                 {
-                    float b = float.IsFinite(info.BlendDistance) ? MathF.Max(info.BlendDistance, 1e-4f) : 1e-4f;
-                    blendPos = new Vec3(b, b, b);
-                    blendNeg = blendPos;
+                    newArray = _device.CreateTexture(new PreviewTextureDesc(
+                        Width: HdrpProbeFaceSize,
+                        Height: HdrpProbeFaceSize,
+                        Format: PreviewTextureFormat.Rgba16Float,
+                        Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
+                        Dimension: ShaderPreviewTextureDimension.TextureCubeArray,
+                        MipLevels: HdrpProbeMipCount,
+                        ArraySize: checked(targetCapacity * 6)));
+                    break;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+                {
+                    Logger.Warning($"HDRP probe cube array resize to {targetCapacity} probes failed on {_device.BackendKind}: {ex.Message}");
+                    if (targetCapacity <= 1)
+                    {
+                        return _hdrpActiveProbeCubeArray.IsValid ? _hdrpProbeSlotCapacity : 0;
+                    }
+                    targetCapacity = Math.Max(1, targetCapacity / 2);
                 }
             }
-            else
+
+            if (!newArray.IsValid)
             {
-                float b = float.IsFinite(info.BlendDistance) ? MathF.Max(info.BlendDistance, 1e-4f) : 1e-4f;
-                blendPos = new Vec3(b, b, b);
-                blendNeg = blendPos;
+                return _hdrpActiveProbeCubeArray.IsValid ? _hdrpProbeSlotCapacity : 0;
             }
+
+            if (_hdrpActiveProbeCubeArray.IsValid)
+            {
+                ReleaseTexture(_hdrpActiveProbeCubeArray);
+            }
+            _hdrpActiveProbeCubeArray = newArray;
+            _hdrpProbeSlotCapacity = targetCapacity;
+            _hdrpProbeSlotSource = new GpuTextureHandle[targetCapacity];
+            _hdrpProbeSlotLastFrame = new long[targetCapacity];
+            _hdrpProbeSelectedCube = new GpuTextureHandle[targetCapacity];
+            _hdrpProbeSelectedSlot = new int[targetCapacity];
+            _hdrpActiveProbesScratch = new HdrpGpuReflectionProbe[targetCapacity];
+            return Math.Min(requestedCount, targetCapacity);
         }
+
+        private static void GetHdrpBlendDistances(Scene3DReflectionProbeInfo info, out Vec3 blendPos, out Vec3 blendNeg) =>
+            AssetStudio.Avalonia.Services.Scene3D.SceneReflectionProbes.GetHdrpInwardBlendDistances(
+                info.IsSphereInfluence, info.SphereBlendDistance, info.IsHdrpProbe,
+                info.BlendDistance, info.BlendDistancePositive, info.BlendDistanceNegative,
+                out blendPos, out blendNeg);
 
         [StructLayout(LayoutKind.Sequential)]
         private readonly record struct HdrpProbeVolume(
-            Vec4 CenterAndShape, Vec4 Right, Vec4 Up, Vec4 Forward, Vec4 InversePositiveBlend, Vec4 InverseNegativeBlend)
+            Vec4 CenterAndShape,
+            Vec4 Right,
+            Vec4 Up,
+            Vec4 Forward,
+            Vec4 InversePositiveBlend,
+            Vec4 InverseNegativeBlend,
+            Vec4 CapturePosAndProxy,
+            Vec4 ProxyExtAndMinDist,
+            Vec4 ProbeMipsAndFlags)
         {
-            public static HdrpProbeVolume FromCandidate(in HdrpProbeCandidate candidate, float skyIntensity)
+            public static HdrpProbeVolume FromCandidate(in HdrpProbeCandidate candidate, float skyIntensity, float skyMaxMip)
             {
-                GetHdrpBlendDistances(candidate.Info, out var positive, out var negative);
-                return new(new Vec4(candidate.InfCenterLH, candidate.Info.IsSphereInfluence ? 1f : 0f),
+                var info = candidate.Info;
+                GetHdrpBlendDistances(info, out var positive, out var negative);
+
+                uint infShape = info.IsSphereInfluence ? 1u : 0u;
+                uint proxyShape = info.IsHdrpProbe
+                    ? (!info.BoxProjection && !info.IsSphereInfluence && info.ProxyShape == 0
+                        ? 2u
+                        : (info.UseInfluenceVolumeAsProxyVolume ? infShape : (uint)Math.Clamp(info.ProxyShape, 0, 2)))
+                    : (info.BoxProjection ? 0u : 2u);
+
+                Vec3 proxyExt;
+                if (proxyShape == 0u)
+                {
+                    var pBox = info.IsHdrpProbe && !info.UseInfluenceVolumeAsProxyVolume && info.ProxyBoxSize.LengthSquared() > 1e-6f
+                        ? info.ProxyBoxSize
+                        : info.BoxSize;
+                    proxyExt = Vec3.Max(Vec3.Abs(pBox) * 0.5f, new Vec3(1e-3f));
+                }
+                else if (proxyShape == 1u)
+                {
+                    float pr = info.IsHdrpProbe && !info.UseInfluenceVolumeAsProxyVolume && info.ProxySphereRadius > 1e-4f
+                        ? info.ProxySphereRadius
+                        : candidate.InfExtents.X;
+                    proxyExt = new Vec3(MathF.Max(pr, 1e-3f));
+                }
+                else
+                {
+                    proxyExt = Vec3.One;
+                }
+
+                var capOff = info.CapturePositionProxySpace;
+                var capturePosLH = candidate.InfCenterLH
+                    + candidate.RightLH * (float.IsFinite(capOff.X) ? capOff.X : 0f)
+                    + candidate.UpLH * (float.IsFinite(capOff.Y) ? capOff.Y : 0f)
+                    + candidate.ForwardLH * (float.IsFinite(capOff.Z) ? capOff.Z : 0f);
+                float minProjDist = float.IsFinite(info.MinProjectionDistance) ? MathF.Max(info.MinProjectionDistance, 0f) : 0f;
+                float weight = Math.Clamp(float.IsFinite(info.ProbeWeight) ? info.ProbeWeight : 1f, 0f, 1f);
+                float useDbr = proxyShape != 2u ? 1f : 0f;
+
+                return new(
+                    new Vec4(candidate.InfCenterLH, info.IsSphereInfluence ? 1f : 0f),
                     new Vec4(candidate.RightLH, candidate.InfExtents.X),
                     new Vec4(candidate.UpLH, candidate.InfExtents.Y),
                     new Vec4(candidate.ForwardLH, candidate.InfExtents.Z),
-                    new Vec4(Vec3.One / positive, candidate.Info.Importance), new Vec4(Vec3.One / negative, skyIntensity));
+                    new Vec4(Vec3.One / positive, info.Importance),
+                    new Vec4(Vec3.One / negative, skyIntensity),
+                    new Vec4(capturePosLH, proxyShape),
+                    new Vec4(proxyExt, minProjDist),
+                    new Vec4(HdrpProbeMipCount - 1, MathF.Max(0f, skyMaxMip), useDbr, weight));
             }
         }
 
-        private void PrepareHdrpLitProbes(float multiplier, float skyIntensity, CancellationToken token)
+        private void PrepareHdrpLitProbes(float multiplier, float skyIntensity, float skyMaxMip, CancellationToken token)
         {
             int remaining = 0;
             foreach (var candidate in _hdrpProbeCandidatesScratch)
@@ -508,7 +580,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var probe = candidate.Compiled;
                 probe.HdrpVisibleRender = _renderCallSeq;
                 probe.LightLayerMask = candidate.Info.LightLayerMask;
-                probe.Volume = HdrpProbeVolume.FromCandidate(in candidate, skyIntensity);
+                probe.Volume = HdrpProbeVolume.FromCandidate(in candidate, skyIntensity, skyMaxMip);
                 float intensity = multiplier * candidate.Info.Intensity * Math.Clamp(candidate.Info.ProbeWeight, 0f, 1f);
                 probe.HdrpProjectionParams = new Vec4(intensity, 0f, (float)HdrpProbePadding / HdrpProjectionSize(probe.FaceSize), 0f);
                 if (!probe.HdrpProjection.IsValid)
@@ -527,8 +599,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (!draw.IsFallbackPbr || !GetFallbackMaterialByKey(draw.MaterialKey).IsLit)
                         continue;
 
-                    var center = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
-                        ? draw.WorldCenterUnity : draw.WorldUnity.Translation;
+                    var center = draw.HasProbeAnchor
+                        ? draw.ProbeAnchorWorldUnity
+                        : (draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
+                            ? draw.WorldCenterUnity : draw.WorldUnity.Translation);
                     ResolveReflectionProbes(in draw, center, true, out var first, out var second, out _);
                     Prepare(first);
                     Prepare(second);
@@ -580,6 +654,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     var decode = UrpRenderPipelineProvider.ComputeSpecCubeHdrParams(probe.SourceFormat, isHdrProbe: true);
                     cb.DecodeScale = decode.X;
                     cb.DecodeExponent = decode.Y;
+                    cb.DecodeAlphaScale = decode.W;
                 }
                 for (int mip = 0; mip < HdrpProbeMipCount; mip++)
                 {
@@ -615,6 +690,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 _device.ClearBindings();
                 _hdrpPrefilteredProbes.Add(key, target);
+                if (!octahedral)
+                {
+                    _hdrpFilteredCubeMips[target.Id] = HdrpProbeMipCount;
+                }
                 return target;
             }
             catch
@@ -663,6 +742,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ReleaseTexture(tex);
             }
             _hdrpPrefilteredProbes.Clear();
+            _hdrpFilteredCubeMips.Clear();
             Array.Clear(_hdrpProbeSlotSource);
             Array.Clear(_hdrpProbeSlotLastFrame);
         }

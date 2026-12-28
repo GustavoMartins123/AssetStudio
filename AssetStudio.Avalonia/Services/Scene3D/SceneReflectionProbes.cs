@@ -17,8 +17,20 @@ using Quaternion = System.Numerics.Quaternion;
 using Vector3 = System.Numerics.Vector3;
 using Vector4 = System.Numerics.Vector4;
 
+internal readonly record struct Scene3DDualReflectionProbeWeights(
+    int PrimaryIndex,
+    int SecondaryIndex,
+    float PrimaryWeight,
+    float SecondaryWeight,
+    float SkyWeight);
+
 internal static class SceneReflectionProbes
 {
+    // TextureUsageMode describes the stored pixels. ReflectionProbe.hdr only controls the camera
+    // used when baking, and a custom cubemap can have a different encoding entirely.
+    internal static bool IsHdrCubemap(TextureFormat format, ShaderPreviewTexture cubemap) =>
+        UrpRenderPipelineProvider.IsHdrTextureFormat(format) || cubemap.IsRgbmEncoded;
+
     public static Scene3DReflectionProbeGpuEntry ConvertReflectionProbeToGpuEntry(
         Scene3DReflectionProbeInfo probe,
         ShaderPreviewTexture cubemap,
@@ -49,7 +61,7 @@ internal static class SceneReflectionProbes
             BlendDistance: probe.BlendDistance,
             BoxProjection: probe.BoxProjection,
             Importance: probe.Importance,
-            IsHdr: probe.IsHdr,
+            IsHdr: IsHdrCubemap(sourceFormat, cubemap),
             Cubemap: cubemap,
             SourceFormat: sourceFormat)
         {
@@ -111,44 +123,9 @@ internal static class SceneReflectionProbes
         IReadOnlyList<Scene3DReflectionProbeBounds>? probes,
         bool useProbeRotation = false)
     {
-        if (probes == null || probes.Count == 0)
-        {
-            return new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
-        }
-
-        var best0 = ProbeRank.Empty;
-        var best1 = ProbeRank.Empty;
-
-        for (int i = 0; i < probes.Count; i++)
-        {
-            if (!TryEvaluateDualProbeCandidate(i, probes[i], worldCenterUnity, useProbeRotation, out var candidate))
-            {
-                continue;
-            }
-
-            if (candidate.IsBetterThan(best0))
-            {
-                best1 = best0;
-                best0 = candidate;
-            }
-            else if (candidate.IsBetterThan(best1))
-            {
-                best1 = candidate;
-            }
-        }
-
-        if (best0.Index < 0)
-        {
-            return new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
-        }
-
-        if (best1.Index < 0)
-        {
-            return new Scene3DDualReflectionProbeSelection(best0.Index, -1, 1f);
-        }
-
-        float blendWeight = ComputeDualProbeBlendWeight(best0, best1);
-        return new Scene3DDualReflectionProbeSelection(best0.Index, best1.Index, blendWeight);
+        var weights = SelectDualReflectionProbesWithSkyFallback(worldCenterUnity, probes, useProbeRotation);
+        return new Scene3DDualReflectionProbeSelection(weights.PrimaryIndex, weights.SecondaryIndex,
+            weights.PrimaryIndex < 0 ? 1f : weights.PrimaryWeight);
     }
 
     private readonly record struct ProbeRank(int Index, int Importance, float Shell, float Volume, float DistSq)
@@ -204,7 +181,8 @@ internal static class SceneReflectionProbes
             float minEdge = MathF.Min(
                 MathF.Min(dLow.X, dHigh.X),
                 MathF.Min(MathF.Min(dLow.Y, dHigh.Y), MathF.Min(dLow.Z, dHigh.Z)));
-            shellWeight = Math.Clamp(minEdge / blendDist, 0f, 1f);
+            float t = Math.Clamp(minEdge / blendDist, 0f, 1f);
+            shellWeight = t * t * (3f - 2f * t);
         }
 
         var size = probe.BoxMaxUnity - probe.BoxMinUnity;
@@ -214,15 +192,281 @@ internal static class SceneReflectionProbes
         return true;
     }
 
-    private static float ComputeDualProbeBlendWeight(in ProbeRank best0, in ProbeRank best1)
+    public static Scene3DDualReflectionProbeWeights SelectDualReflectionProbesWithSkyFallback(
+        Vector3 worldCenterUnity,
+        IReadOnlyList<Scene3DReflectionProbeBounds>? probes,
+        bool useProbeRotation = false)
     {
-        if (best0.Importance > best1.Importance)
+        if (probes == null || probes.Count == 0)
         {
-            return Math.Clamp(best0.Shell, 0f, 1f);
+            return new Scene3DDualReflectionProbeWeights(-1, -1, 0f, 0f, 1f);
         }
 
-        float s0 = MathF.Max(best0.Shell, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, best0.DistSq)) + 0.05f);
-        float s1 = MathF.Max(best1.Shell, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, best1.DistSq)) + 0.05f);
-        return Math.Clamp(s0 / MathF.Max(s0 + s1, 1e-5f), 0f, 1f);
+        var best0 = ProbeRank.Empty;
+        var best1 = ProbeRank.Empty;
+
+        for (int i = 0; i < probes.Count; i++)
+        {
+            if (!TryEvaluateDualProbeCandidate(i, probes[i], worldCenterUnity, useProbeRotation, out var candidate))
+            {
+                continue;
+            }
+
+            if (candidate.IsBetterThan(best0))
+            {
+                best1 = best0;
+                best0 = candidate;
+            }
+            else if (candidate.IsBetterThan(best1))
+            {
+                best1 = candidate;
+            }
+        }
+
+        if (best0.Index < 0)
+        {
+            return new Scene3DDualReflectionProbeWeights(-1, -1, 0f, 0f, 1f);
+        }
+
+        if (best1.Index < 0)
+        {
+            float w0 = Math.Clamp(best0.Shell, 0f, 1f);
+            return new Scene3DDualReflectionProbeWeights(best0.Index, -1, w0, 0f, Math.Clamp(1f - w0, 0f, 1f));
+        }
+
+        ComputeDualProbeWeightsWithSky(best0, best1, out float p0, out float p1, out float sky);
+        return new Scene3DDualReflectionProbeWeights(best0.Index, best1.Index, p0, p1, sky);
     }
+
+    public static Scene3DDualReflectionProbeWeights SelectDualReflectionProbesWithSkyFallback(
+        Vector3 worldCenterUnity,
+        IReadOnlyList<Scene3DReflectionProbeInfo>? probes,
+        uint renderingLayerMask = uint.MaxValue)
+    {
+        if (probes == null || probes.Count == 0)
+        {
+            return new Scene3DDualReflectionProbeWeights(-1, -1, 0f, 0f, 1f);
+        }
+
+        var best0 = ProbeRank.Empty;
+        var best1 = ProbeRank.Empty;
+
+        for (int i = 0; i < probes.Count; i++)
+        {
+            var info = probes[i];
+            if (info == null || !info.IsEnabled || info.ProbeType != 0 || (info.LightLayerMask & renderingLayerMask) == 0u)
+            {
+                continue;
+            }
+            if (!TryEvaluateProbeInfoCandidate(i, info, worldCenterUnity, out var candidate))
+            {
+                continue;
+            }
+            if (candidate.IsBetterThan(best0))
+            {
+                best1 = best0;
+                best0 = candidate;
+            }
+            else if (candidate.IsBetterThan(best1))
+            {
+                best1 = candidate;
+            }
+        }
+
+        if (best0.Index < 0)
+        {
+            return new Scene3DDualReflectionProbeWeights(-1, -1, 0f, 0f, 1f);
+        }
+
+        if (best1.Index < 0)
+        {
+            float w0 = Math.Clamp(best0.Shell, 0f, 1f);
+            return new Scene3DDualReflectionProbeWeights(best0.Index, -1, w0, 0f, Math.Clamp(1f - w0, 0f, 1f));
+        }
+
+        ComputeDualProbeWeightsWithSky(best0, best1, out float p0, out float p1, out float sky);
+        return new Scene3DDualReflectionProbeWeights(best0.Index, best1.Index, p0, p1, sky);
+    }
+
+    internal static void GetHdrpInwardBlendDistances(
+        bool isSphereInfluence,
+        float sphereBlendDistance,
+        bool isHdrpProbe,
+        float blendDistance,
+        Vector3 blendDistancePositive,
+        Vector3 blendDistanceNegative,
+        out Vector3 blendPos,
+        out Vector3 blendNeg)
+    {
+        if (isSphereInfluence)
+        {
+            float sb = float.IsFinite(sphereBlendDistance) && sphereBlendDistance > 0f
+                ? sphereBlendDistance
+                : (float.IsFinite(blendDistance) ? MathF.Max(blendDistance, 0f) : 0f);
+            float safeSb = MathF.Max(sb, 1e-4f);
+            blendPos = new Vector3(safeSb, safeSb, safeSb);
+            blendNeg = blendPos;
+        }
+        else if (isHdrpProbe)
+        {
+            bool hasAsym = (float.IsFinite(blendDistancePositive.X) && blendDistancePositive.X > 1e-5f)
+                || (float.IsFinite(blendDistancePositive.Y) && blendDistancePositive.Y > 1e-5f)
+                || (float.IsFinite(blendDistancePositive.Z) && blendDistancePositive.Z > 1e-5f)
+                || (float.IsFinite(blendDistanceNegative.X) && blendDistanceNegative.X > 1e-5f)
+                || (float.IsFinite(blendDistanceNegative.Y) && blendDistanceNegative.Y > 1e-5f)
+                || (float.IsFinite(blendDistanceNegative.Z) && blendDistanceNegative.Z > 1e-5f);
+            if (hasAsym)
+            {
+                blendPos = new Vector3(
+                    float.IsFinite(blendDistancePositive.X) ? MathF.Max(blendDistancePositive.X, 1e-4f) : 1e-4f,
+                    float.IsFinite(blendDistancePositive.Y) ? MathF.Max(blendDistancePositive.Y, 1e-4f) : 1e-4f,
+                    float.IsFinite(blendDistancePositive.Z) ? MathF.Max(blendDistancePositive.Z, 1e-4f) : 1e-4f);
+                blendNeg = new Vector3(
+                    float.IsFinite(blendDistanceNegative.X) ? MathF.Max(blendDistanceNegative.X, 1e-4f) : 1e-4f,
+                    float.IsFinite(blendDistanceNegative.Y) ? MathF.Max(blendDistanceNegative.Y, 1e-4f) : 1e-4f,
+                    float.IsFinite(blendDistanceNegative.Z) ? MathF.Max(blendDistanceNegative.Z, 1e-4f) : 1e-4f);
+            }
+            else
+            {
+                float b = float.IsFinite(blendDistance) ? MathF.Max(blendDistance, 1e-4f) : 1e-4f;
+                blendPos = new Vector3(b, b, b);
+                blendNeg = blendPos;
+            }
+        }
+        else
+        {
+            float b = float.IsFinite(blendDistance) ? MathF.Max(blendDistance, 1e-4f) : 1e-4f;
+            blendPos = new Vector3(b, b, b);
+            blendNeg = blendPos;
+        }
+    }
+
+    internal static float EvaluateHdrpProbeInfluenceWeight(
+        Vector3 worldPointUnity,
+        Vector3 boxCenterUnity,
+        Vector3 halfExtents,
+        Quaternion worldToProbeRotationUnity,
+        bool isSphereInfluence,
+        float sphereRadius,
+        bool isHdrpProbe,
+        float blendDistance,
+        Vector3 blendDistancePositive,
+        Vector3 blendDistanceNegative,
+        float sphereBlendDistance,
+        float probeWeight,
+        out bool inside)
+    {
+        var delta = worldPointUnity - boxCenterUnity;
+        var q = worldToProbeRotationUnity.LengthSquared() > 1e-8f
+            ? Quaternion.Normalize(worldToProbeRotationUnity)
+            : Quaternion.Identity;
+        float w;
+        if (isSphereInfluence)
+        {
+            float r = float.IsFinite(sphereRadius) ? MathF.Max(sphereRadius, 0f) : 0f;
+            float dist = delta.Length();
+            if (r <= 1e-4f || dist >= r)
+            {
+                inside = false;
+                return 0f;
+            }
+            GetHdrpInwardBlendDistances(true, sphereBlendDistance, isHdrpProbe, blendDistance,
+                blendDistancePositive, blendDistanceNegative, out var bp, out _);
+            w = Math.Clamp((r - dist) / bp.X, 0f, 1f);
+        }
+        else
+        {
+            var local = Vector3.Transform(delta, q);
+            if (halfExtents.X <= 1e-4f || halfExtents.Y <= 1e-4f || halfExtents.Z <= 1e-4f
+                || MathF.Abs(local.X) >= halfExtents.X
+                || MathF.Abs(local.Y) >= halfExtents.Y
+                || MathF.Abs(local.Z) >= halfExtents.Z)
+            {
+                inside = false;
+                return 0f;
+            }
+            GetHdrpInwardBlendDistances(false, sphereBlendDistance, isHdrpProbe, blendDistance,
+                blendDistancePositive, blendDistanceNegative, out var bp, out var bn);
+            float dpx = (halfExtents.X - local.X) / bp.X;
+            float dpy = (halfExtents.Y - local.Y) / bp.Y;
+            float dpz = (halfExtents.Z - local.Z) / bp.Z;
+            float dnx = (halfExtents.X + local.X) / bn.X;
+            float dny = (halfExtents.Y + local.Y) / bn.Y;
+            float dnz = (halfExtents.Z + local.Z) / bn.Z;
+            w = Math.Clamp(MathF.Min(MathF.Min(dpx, MathF.Min(dpy, dpz)), MathF.Min(dnx, MathF.Min(dny, dnz))), 0f, 1f);
+        }
+
+        inside = true;
+        float clampedWeight = float.IsFinite(probeWeight) ? Math.Clamp(probeWeight, 0f, 1f) : 1f;
+        return w * w * (3f - 2f * w) * clampedWeight;
+    }
+
+    private static bool TryEvaluateProbeInfoCandidate(
+        int index,
+        Scene3DReflectionProbeInfo info,
+        Vector3 worldCenterUnity,
+        out ProbeRank rank)
+    {
+        var centerRh = info.WorldPositionRH + info.BoxOffsetRH;
+        var boxCenterUnity = new Vector3(-centerRh.X, centerRh.Y, centerRh.Z);
+        var halfExt = Vector3.Abs(info.BoxSize) * 0.5f;
+        float weight;
+        float vol;
+        if (info.IsHdrpProbe)
+        {
+            weight = EvaluateHdrpProbeInfluenceWeight(
+                worldCenterUnity, boxCenterUnity, halfExt, info.WorldToProbeRotationUnity,
+                info.IsSphereInfluence, info.SphereRadius, info.IsHdrpProbe,
+                info.BlendDistance, info.BlendDistancePositive, info.BlendDistanceNegative,
+                info.SphereBlendDistance, info.ProbeWeight, out bool inside);
+            if (!inside || weight <= 1e-4f)
+            {
+                rank = default;
+                return false;
+            }
+            vol = info.IsSphereInfluence
+                ? (4f / 3f) * MathF.PI * info.SphereRadius * info.SphereRadius * info.SphereRadius
+                : 8f * halfExt.X * halfExt.Y * halfExt.Z;
+        }
+        else
+        {
+            var boxMin = boxCenterUnity - halfExt;
+            var boxMax = boxCenterUnity + halfExt;
+            var bounds = new Scene3DReflectionProbeBounds(
+                boxMin, boxMax, new Vector3(-info.WorldPositionRH.X, info.WorldPositionRH.Y, info.WorldPositionRH.Z),
+                info.Importance, info.WorldToProbeRotationUnity, info.BlendDistance);
+            return TryEvaluateDualProbeCandidate(index, bounds, worldCenterUnity, useProbeRotation: true, out rank);
+        }
+
+        float distSq = Vector3.DistanceSquared(worldCenterUnity, boxCenterUnity);
+        rank = new ProbeRank(index, info.Importance, weight, vol, distSq);
+        return true;
+    }
+
+    private static void ComputeDualProbeWeightsWithSky(
+        in ProbeRank best0,
+        in ProbeRank best1,
+        out float primaryWeight,
+        out float secondaryWeight,
+        out float skyWeight)
+    {
+        float w0 = Math.Clamp(best0.Shell, 0f, 1f);
+        float w1 = Math.Clamp(best1.Shell, 0f, 1f);
+        if (best0.Importance > best1.Importance)
+        {
+            primaryWeight = w0;
+            secondaryWeight = MathF.Min(w1, MathF.Max(0f, 1f - primaryWeight));
+        }
+        else
+        {
+            float s0 = MathF.Max(w0, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, best0.DistSq)) + 0.05f);
+            float s1 = MathF.Max(w1, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, best1.DistSq)) + 0.05f);
+            float ratio = Math.Clamp(s0 / MathF.Max(s0 + s1, 1e-5f), 0f, 1f);
+            float coverage = MathF.Min(1f, w0 + w1);
+            primaryWeight = coverage * ratio;
+            secondaryWeight = coverage - primaryWeight;
+        }
+        skyWeight = Math.Clamp(1f - primaryWeight - secondaryWeight, 0f, 1f);
+    }
+
 }

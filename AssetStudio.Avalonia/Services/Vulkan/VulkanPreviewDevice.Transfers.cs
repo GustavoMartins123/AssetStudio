@@ -388,13 +388,23 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 return;
             }
 
-            if (format is PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.Rgba32Float
-                && readSource.Desc.Format == format)
+            if (format is PreviewTextureFormat.Rgba16Float
+                    or PreviewTextureFormat.Rgba32Float
+                    or PreviewTextureFormat.Rg16Float
+                    or PreviewTextureFormat.R16Float
+                    or PreviewTextureFormat.R11G11B10Float
+                    or PreviewTextureFormat.R16Unorm
+                    or PreviewTextureFormat.Rg8Unorm
+                    or PreviewTextureFormat.R8Unorm
+                    or PreviewTextureFormat.A8Unorm
+                    or PreviewTextureFormat.Bgra8Unorm
+                && readSource.Desc.Format == format
+                && readSource.Format.UploadTransform == CpuUploadTransform.None)
             {
                 int bytesPerPixel = PreviewTextureFormatInfo.GetBytesPerBlock(format);
-                CopyImageToStagingBuffer(readSource, width, height, bytesPerPixel, VK_IMAGE_ASPECT_COLOR_BIT, out int floatBytes);
-                readbackBytesUsed = floatBytes;
-                new ReadOnlySpan<byte>(_readback.Mapped, floatBytes).CopyTo(destination);
+                CopyImageToStagingBuffer(readSource, width, height, bytesPerPixel, VK_IMAGE_ASPECT_COLOR_BIT, out int directBytes);
+                readbackBytesUsed = directBytes;
+                new ReadOnlySpan<byte>(_readback.Mapped, directBytes).CopyTo(destination);
                 return;
             }
 
@@ -412,7 +422,13 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 return;
             }
 
-            if (format is PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.Rgba32Float)
+            if (format is PreviewTextureFormat.Rgba16Float
+                or PreviewTextureFormat.Rgba32Float
+                or PreviewTextureFormat.Rg16Float
+                or PreviewTextureFormat.R16Float
+                or PreviewTextureFormat.R32Float
+                or PreviewTextureFormat.R11G11B10Float
+                or PreviewTextureFormat.R16Unorm)
             {
                 throw new NotSupportedException($"Vulkan cannot read {readSource.Desc.Format} as {format} without an explicit conversion path.");
             }

@@ -796,6 +796,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         // --- 5C. Screen-Space Reflections (SSR) ---
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SceneSsrCb
+        {
+            public const int Slot = 0;
+            public Mat4 InvViewProj;
+            public Mat4 ViewProj;
+            public Mat4 PrevViewProj;
+            public Vec4 CameraPosAndOrtho;
+            public Vec4 ScreenSize;
+            public Vec4 TraceParams;
+            public Vec4 LimitParams;
+            public Vec4 SkyAndDefault;
+            public Vec4 Flags;
+            public Vec4 EnvParams;
+            public Vec4 ClipPlanes;
+            public Vec4 HdrpParams;
+        }
+
         private void EnsureAdvancedSsrResources()
         {
             EnsureFullscreenPostPipelines();
@@ -803,9 +821,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 return;
             }
-            _advSsrPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdvancedSsrPsBytecode);
-            _advSsrCb = _device.CreateBuffer<AdvancedSsrCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _advSsrPipeline = CreateFullscreenEffectPipeline(ReadSceneShaderBytecode("SceneSsr.dxbc"));
+            _advSsrCb = _device.CreateBuffer<SceneSsrCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _device.TagBufferCategory(_advSsrCb, GpuMemoryCategory.ConstantBuffers);
             _advSsrInitialized = true;
+        }
+
+        internal void DisposeAdvancedSsrResources()
+        {
+            ReleaseBuffer(_advSsrCb);
+            ReleaseGraphicsPipeline(_advSsrPipeline);
+            ReleaseSsrColorPyramid();
+            _advSsrCb = default;
+            _advSsrPipeline = default;
+            _advSsrInitialized = false;
         }
 
         private void RenderAdvancedSsrPass(SceneFrameContext frameCtx)
@@ -819,29 +848,70 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             EnsureAdvancedSsrResources();
             var ssrInputs = ResolveSsrSceneInputs(frameCtx, ssr.MinSmoothness);
             _device.ClearBindings();
-            CopyTargetToOpaqueCopy();
 
+            GpuTextureHandle colorPyramid;
+            int colorMipCount;
+            if (frameCtx.HdrpColorPyramidReady && _hdrpColorPyramid.IsValid)
+            {
+                colorPyramid = _hdrpColorPyramid;
+                colorMipCount = Math.Max(1, _hdrpColorPyramidMipCount);
+            }
+            else
+            {
+                colorPyramid = EnsureSsrColorPyramid(_target, frameCtx.Width, frameCtx.Height, out colorMipCount);
+            }
+
+            bool reversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
             bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
             float defaultSmoothness = ssrInputs.ResolvedDefaultSmoothness;
-            var cb = new AdvancedSsrCb
+            float maxSteps = float.IsFinite(ssr.MaxRaySteps) ? MathF.Max(0f, ssr.MaxRaySteps) : 0f;
+            float thickness = float.IsFinite(ssr.ObjectThickness) ? MathF.Max(0f, ssr.ObjectThickness) : 0f;
+            float minSmooth = float.IsFinite(ssr.MinSmoothness) ? Math.Clamp(ssr.MinSmoothness, 0f, 1f) : 0f;
+            float fadeStart = float.IsFinite(ssr.SmoothnessFadeStart) ? Math.Clamp(ssr.SmoothnessFadeStart, minSmooth, 1f) : minSmooth;
+            float edgeFade = float.IsFinite(ssr.ScreenFadeDistance) ? MathF.Max(0f, ssr.ScreenFadeDistance) : 0f;
+            float maxDist = float.IsFinite(ssr.MaxRayDistance) ? MathF.Max(0f, ssr.MaxRayDistance) : 0f;
+            float intensity = float.IsFinite(ssr.Intensity) ? MathF.Max(0f, ssr.Intensity) : 0f;
+
+            bool isHdrpGBuffer = ssrInputs.HasSceneNormalRoughness && frameCtx.IsHdrpScene && _gbuffer1.IsValid;
+            bool isBuiltInUnormGBuffer = ssrInputs.HasSceneNormalRoughness && !isHdrpGBuffer
+                && !(frameCtx.UrpDepthNormalsReady && _urpCameraNormalsTexture.IsValid)
+                && frameCtx.UseBuiltInStandard;
+            float gbufferLayout = !ssrInputs.HasSceneNormalRoughness ? 0f : (isHdrpGBuffer ? 1f : (isBuiltInUnormGBuffer ? 3f : 2f));
+            bool hasAlbedoOrG0 = _hasOpaqueReflectionSurface || (frameCtx.IsHdrpScene && _gbuffer0.IsValid);
+            var albedoOrG0Tex = _hasOpaqueReflectionSurface ? _refractionTintTex : hasAlbedoOrG0 ? _gbuffer0 : EnsureHdrpBlack2D();
+            if (_hasOpaqueReflectionSurface) gbufferLayout = 2f;
+            bool hasSpecularOrG2 = isHdrpGBuffer && _gbuffer2.IsValid;
+            var specularOrG2Tex = hasSpecularOrG2 ? _gbuffer2 : EnsureHdrpBlack2D();
+            bool hasBakedIbl = frameCtx.HasHdrpLightingIbl || frameCtx.DefaultSpecCube.Image.IsValid;
+            int hdrpGen = frameCtx.IsHdrpScene ? ResolveHdrpGeneration(frameCtx) : 14;
+            bool hasSkyCube = frameCtx.HdrpSkyCube.IsValid || frameCtx.DefaultSpecCube.Image.IsValid;
+            var skyCube = frameCtx.HdrpSkyCube.IsValid
+                ? frameCtx.HdrpSkyCube
+                : (frameCtx.DefaultSpecCube.Image.IsValid ? frameCtx.DefaultSpecCube.Image : EnsureHdrpBlackCube());
+            float maxSkyMip = frameCtx.HdrpSkyCube.IsValid
+                ? MathF.Max(0f, SkyboxCubemapMips - 1)
+                : MathF.Max(0f, frameCtx.HdrpDeferredIblMaxMip);
+            float skyExposure = frameCtx.IsHdrpScene ? MathF.Max(0f, frameCtx.HdrpExposureMultiplier) : 1f;
+            var historyTex = ssrInputs.HasTemporalHistory && ssrInputs.TemporalHistoryTexture.IsValid
+                ? ssrInputs.TemporalHistoryTexture
+                : EnsureHdrpBlack2D();
+
+            var cb = new SceneSsrCb
             {
                 InvViewProj = frameCtx.InvViewProj,
                 ViewProj = frameCtx.ViewProj,
-                CameraPos = new Vec4(frameCtx.Eye, isOrtho ? 1f : 0f),
+                PrevViewProj = ssrInputs.PreviousViewProj,
+                CameraPosAndOrtho = new Vec4(frameCtx.Eye, isOrtho ? 1f : 0f),
                 ScreenSize = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, 1f / frameCtx.Height),
-                Params0 = new Vec4(
-                    Math.Clamp(ssr.MaxRaySteps, 8, 64),
-                    Math.Clamp(ssr.ObjectThickness, 0.02f, 2f),
-                    Math.Clamp(ssr.MinSmoothness, 0f, 1f),
-                    Math.Clamp(MathF.Max(ssr.SmoothnessFadeStart, ssr.MinSmoothness + 1e-3f), 0.001f, 1f)),
-                Params1 = new Vec4(
-                    Math.Clamp(ssr.ScreenFadeDistance, 0.02f, 0.5f),
-                    Math.Clamp(ssr.MaxRayDistance, 1f, 250f),
-                    ssrInputs.TemporalStabilityWeight,
-                    Math.Clamp(ssr.Intensity, 0f, 2f)),
-                SkyAndDefault = new Vec4(frameCtx.AmbientSkyLinear, defaultSmoothness)
+                TraceParams = new Vec4(maxSteps, thickness, minSmooth, fadeStart),
+                LimitParams = new Vec4(edgeFade, maxDist, ssrInputs.TemporalStabilityWeight, intensity),
+                SkyAndDefault = new Vec4(frameCtx.AmbientSkyLinear, defaultSmoothness),
+                Flags = new Vec4(reversedZ ? 1f : 0f, ssrInputs.HasSceneNormalRoughness ? 1f : 0f, hasSkyCube ? 1f : 0f, colorMipCount),
+                EnvParams = new Vec4(maxSkyMip, skyExposure, ssr.ReflectSky ? 1f : 0f, ssrInputs.HasTemporalHistory ? 1f : 0f),
+                ClipPlanes = new Vec4(frameCtx.Near, frameCtx.Far, gbufferLayout, hasBakedIbl ? 1f : 0f),
+                HdrpParams = new Vec4(hdrpGen, hasAlbedoOrG0 ? 1f : 0f, hasSpecularOrG2 ? 1f : 0f, 0f)
             };
-            _device.UpdateBuffer<AdvancedSsrCb>(_advSsrCb, [cb]);
+            _device.UpdateBuffer<SceneSsrCb>(_advSsrCb, [cb]);
 
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _target,
@@ -852,12 +922,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ViewportWidth: frameCtx.Width,
                 ViewportHeight: frameCtx.Height));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
-            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, AdvancedSsrCb.Slot, _advSsrCb);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, SceneSsrCb.Slot, _advSsrCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, colorPyramid);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, ssrInputs.HiZDepthTexture);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, ssrInputs.NormalRoughnessTexture);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, albedoOrG0Tex);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, skyCube);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 5, historyTex);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 6, specularOrG2Tex);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
-            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Sampler);
             _device.DrawVertices(3);
             _device.ClearBindings();
             if (ssrInputs.TemporalHistoryTexture.IsValid)

@@ -75,6 +75,13 @@ internal sealed class ScenePlanarCamera
 
     public void Zoom(float wheelDelta) => HalfHeight = Math.Clamp(HalfHeight * MathF.Pow(0.86f, wheelDelta), 0.001f, 1e7f);
 
+    internal static Matrix ReflectViewProjection(in Matrix viewProjectionRh, Vec3 originUnity, Vec3 normalUnity)
+    {
+        var origin = new Vec3(-originUnity.X, originUnity.Y, originUnity.Z);
+        var normal = new Vec3(-normalUnity.X, normalUnity.Y, normalUnity.Z);
+        return Pipelines.Scene3DPlanarReflectionProbe.ComputeReflectionMatrix(origin, normal) * viewProjectionRh;
+    }
+
     public static ScenePlanarReflectionCamera BuildMirroredReflectionCamera(
         in Matrix mainView,
         in Matrix mainProjection,
@@ -105,7 +112,7 @@ internal sealed class ScenePlanarCamera
         var reflectedView = reflectionMatrix * mainView;
         // Mirror-X in clip space preserves front-face winding without modifying every material pipeline state.
         var reflectedProjection = mainProjection * Matrix.CreateScale(-1f, 1f, 1f);
-        float bias = MathF.Max(0.005f, float.IsFinite(clipPlaneOffset) ? clipPlaneOffset : 0.01f);
+        float bias = float.IsFinite(clipPlaneOffset) ? MathF.Max(0f, clipPlaneOffset) : 0f;
         var clipPlaneWorld = new Vec4(n, d);
         if (float.IsFinite(lenSq) && lenSq > 1e-8f)
         {

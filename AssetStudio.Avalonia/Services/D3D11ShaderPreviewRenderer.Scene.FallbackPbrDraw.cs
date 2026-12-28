@@ -81,6 +81,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastFallbackMaterialKey = int.MinValue;
                 bindState.LastLightmapIndex = int.MinValue;
                 bindState.LastSpecCubeImage = default;
+                bindState.LastSpecCube1Image = default;
             }
             else if (bindState.LastFallbackSampler != matSampler)
             {
@@ -206,6 +207,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastFallbackMaterialKey = int.MinValue;
                 bindState.LastLightmapIndex = int.MinValue;
                 bindState.LastSpecCubeImage = default;
+                bindState.LastSpecCube1Image = default;
             }
             else if (bindState.LastFallbackSampler != matSampler)
             {
@@ -430,6 +432,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastFallbackMaterialKey = int.MinValue;
                 bindState.LastLightmapIndex = int.MinValue;
                 bindState.LastSpecCubeImage = default;
+                bindState.LastSpecCube1Image = default;
             }
             else if (bindState.LastFallbackSampler != matSampler)
             {

@@ -77,6 +77,7 @@ internal sealed class ShaderPreviewSceneCache
             bool srgb,
             int wrapV,
             int wrapW,
+            int unityTextureUsage,
             string? assetCacheKey)
         {
             Key = key;
@@ -101,6 +102,7 @@ internal sealed class ShaderPreviewSceneCache
             Srgb = srgb;
             WrapV = wrapV;
             WrapW = wrapW;
+            UnityTextureUsage = unityTextureUsage;
             AssetCacheKey = assetCacheKey;
         }
 
@@ -128,6 +130,7 @@ internal sealed class ShaderPreviewSceneCache
         public bool Srgb { get; }
         public int WrapV { get; }
         public int WrapW { get; }
+        public int UnityTextureUsage { get; }
         public string? AssetCacheKey { get; }
 
         public static TextureEntry CreateRaw(TextureCacheKey key, ShaderPreviewTexture texture, int rawLength) =>
@@ -154,6 +157,7 @@ internal sealed class ShaderPreviewSceneCache
                 texture.Srgb,
                 texture.WrapV,
                 texture.WrapW,
+                texture.UnityTextureUsage,
                 texture.AssetCacheKey);
 
         public static TextureEntry CreateCompressed(TextureCacheKey key, ShaderPreviewTexture texture, byte[] compressedPixels, int rawLength) =>
@@ -180,6 +184,7 @@ internal sealed class ShaderPreviewSceneCache
                 texture.Srgb,
                 texture.WrapV,
                 texture.WrapW,
+                texture.UnityTextureUsage,
                 texture.AssetCacheKey);
 
         public ShaderPreviewTexture Materialize()
@@ -219,6 +224,7 @@ internal sealed class ShaderPreviewSceneCache
                 WrapV,
                 WrapW)
             {
+                UnityTextureUsage = UnityTextureUsage,
                 AssetCacheKey = AssetCacheKey
             };
         }

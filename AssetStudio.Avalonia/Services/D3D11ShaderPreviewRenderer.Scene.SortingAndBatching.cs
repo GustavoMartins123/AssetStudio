@@ -1058,7 +1058,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             if (instPass.UsesPerDrawSpecCube)
             {
-                if (candidate.ReflectionProbeIndex != first.ReflectionProbeIndex
+                if (candidate.ReflectionProbeUsage != first.ReflectionProbeUsage
+                    || candidate.ReflectionProbeIndex != first.ReflectionProbeIndex
                     || candidate.SecondaryReflectionProbeIndex != first.SecondaryReflectionProbeIndex
                     || MathF.Abs(candidate.ReflectionProbeBlendWeight - first.ReflectionProbeBlendWeight) > 1e-3f)
                 {
@@ -1209,6 +1210,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 || candidate.ReceiveShadows != first.ReceiveShadows
                 || (_frameContext.HasHdrpLitLightTiles && candidate.RenderingLayerMask != first.RenderingLayerMask)
                 || candidate.LightmapIndex != first.LightmapIndex
+                || candidate.ReflectionProbeUsage != first.ReflectionProbeUsage
+                || candidate.HasProbeAnchor != first.HasProbeAnchor
+                || (first.HasProbeAnchor && candidate.ProbeAnchorWorldUnity != first.ProbeAnchorWorldUnity)
                 || candidate.ReflectionProbeIndex != first.ReflectionProbeIndex
                 || candidate.SecondaryReflectionProbeIndex != first.SecondaryReflectionProbeIndex
                 || candidate.UseHdrpProbeVolumes != first.UseHdrpProbeVolumes

@@ -3453,7 +3453,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 
         return linearColorSpace
             ? new NumericsVector4(34.493242f * intensity, 2.2f, 0f, 1f)
-            : new NumericsVector4(5f * intensity, 1f, 0f, 0f);
+            : new NumericsVector4(5f * intensity, 1f, 0f, 1f);
     }
 
     /// <summary>

@@ -89,19 +89,25 @@ internal sealed unsafe partial class D3D11PreviewDevice
             return CreateCpuDecodedTexture(desc, effectiveFormat, initialData, subresources);
         }
         int dxgiFormat = depth32Stencil8 ? DxgiR32G8X24Typeless : ToDxgiFormat(effectiveFormat, desc.Srgb);
+        bool supportedMipDim = desc.Dimension is ShaderPreviewTextureDimension.Texture2D
+            or ShaderPreviewTextureDimension.Cube
+            or ShaderPreviewTextureDimension.TextureCubeArray
+            or ShaderPreviewTextureDimension.Texture2DArray
+            or ShaderPreviewTextureDimension.Texture3D;
         bool generateMips = desc.GenerateMips
-            && desc.Dimension == ShaderPreviewTextureDimension.Texture2D
+            && supportedMipDim
             && desc.SampleCount <= 1
-            && desc.ArraySize == 1
             && !desc.SharedKeyedMutex
             && desc.MipLevels <= 1
-            && (desc.Width > 1 || desc.Height > 1)
+            && (desc.Width > 1 || desc.Height > 1 || (desc.Dimension == ShaderPreviewTextureDimension.Texture3D && desc.Depth > 1))
             && (desc.Usage & PreviewTextureUsage.ShaderResource) != 0
             && (desc.Usage & (PreviewTextureUsage.DepthStencil | PreviewTextureUsage.UnorderedAccess)) == 0
             && effectiveFormat is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm
                 or PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.Rgba32Float;
         int effectiveMipLevels = generateMips
-            ? PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height)
+            ? (desc.Dimension == ShaderPreviewTextureDimension.Texture3D
+                ? PreviewTextureFormatInfo.ComputeFullMipCount(Math.Max(desc.Width, desc.Depth), desc.Height)
+                : PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height))
             : desc.MipLevels;
         PreviewTextureDesc effectiveDesc = generateMips
             ? desc with { MipLevels = effectiveMipLevels }
@@ -113,7 +119,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
         if ((desc.Usage & PreviewTextureUsage.DepthStencil) != 0) bindFlags |= BindDepthStencil;
         if ((desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0) bindFlags |= BindUnorderedAccess;
 
-        bool canBeImmutable = !generateMips && !desc.Mutable && !desc.SharedKeyedMutex && !initialData.IsEmpty &&
+        bool canBeImmutable = !generateMips && !desc.Mutable && !desc.SharedKeyedMutex
+            && !initialData.IsEmpty && !subresources.IsEmpty &&
             (desc.Usage & (PreviewTextureUsage.RenderTarget | PreviewTextureUsage.DepthStencil |
                 PreviewTextureUsage.UnorderedAccess | PreviewTextureUsage.CopyDestination)) == 0;
         uint usage = canBeImmutable ? 1u : 0u;
@@ -243,22 +250,45 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
             if (generateMips && !initialData.IsEmpty)
             {
-                ReadOnlySpan<byte> mip0Data;
-                uint mip0RowPitch;
-                if (!subresources.IsEmpty)
+                int sliceCount = desc.Dimension == ShaderPreviewTextureDimension.Texture3D
+                    ? 1
+                    : (isCubeResource ? Math.Max(6, desc.ArraySize) : Math.Max(1, desc.ArraySize));
+                uint fallbackRowPitch = checked((uint)(desc.Width * PreviewTextureFormatInfo.GetBytesPerBlock(effectiveFormat)));
+                uint fallbackDepthPitch = desc.Dimension == ShaderPreviewTextureDimension.Texture3D
+                    ? checked(fallbackRowPitch * (uint)desc.Height)
+                    : 0u;
+                for (int slice = 0; slice < sliceCount; slice++)
                 {
-                    var sub0 = subresources[0];
-                    mip0Data = initialData.Slice(sub0.Offset, sub0.Length);
-                    mip0RowPitch = checked((uint)sub0.RowPitch);
-                }
-                else
-                {
-                    mip0Data = initialData;
-                    mip0RowPitch = checked((uint)(desc.Width * PreviewTextureFormatInfo.GetBytesPerBlock(effectiveFormat)));
-                }
-                fixed (byte* mip0Ptr = mip0Data)
-                {
-                    UpdateResource(image, mip0Ptr, mip0RowPitch, subresource: 0);
+                    int srcSubIdx = slice * Math.Max(1, desc.MipLevels);
+                    ReadOnlySpan<byte> mip0Data;
+                    uint mip0RowPitch;
+                    uint mip0DepthPitch;
+                    if (!subresources.IsEmpty)
+                    {
+                        if (srcSubIdx >= subresources.Length)
+                            break;
+                        var sub0 = subresources[srcSubIdx];
+                        mip0Data = initialData.Slice(sub0.Offset, sub0.Length);
+                        mip0RowPitch = checked((uint)sub0.RowPitch);
+                        mip0DepthPitch = desc.Dimension == ShaderPreviewTextureDimension.Texture3D
+                            ? checked((uint)sub0.SlicePitch)
+                            : 0u;
+                    }
+                    else if (slice == 0)
+                    {
+                        mip0Data = initialData;
+                        mip0RowPitch = fallbackRowPitch;
+                        mip0DepthPitch = fallbackDepthPitch;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                    uint dstSubresource = checked((uint)(slice * effectiveDesc.MipLevels));
+                    fixed (byte* mip0Ptr = mip0Data)
+                    {
+                        UpdateResource(image, mip0Ptr, mip0RowPitch, dstSubresource, mip0DepthPitch);
+                    }
                 }
                 GenerateMipsRaw(shaderView);
             }
@@ -481,7 +511,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 MipLevels = checked((uint)desc.MipLevels),
                 Format = dxgiFormat,
                 Usage = usage,
-                BindFlags = bindFlags
+                BindFlags = bindFlags,
+                MiscFlags = generateMips ? MiscGenerateMips : 0u
             }, initialData);
         }
 
@@ -530,10 +561,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
         return false;
     }
 
-    private void UpdateResource(nint resource, void* data, uint rowPitch, uint subresource = 0)
+    private void UpdateResource(nint resource, void* data, uint rowPitch, uint subresource = 0, uint depthPitch = 0)
     {
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, void*, void*, uint, uint, void>)Slot(_context, 48))(
-            _context, resource, subresource, null, data, rowPitch, 0);
+            _context, resource, subresource, null, data, rowPitch, depthPitch);
         _hasUnflushedCommands = true;
     }
 

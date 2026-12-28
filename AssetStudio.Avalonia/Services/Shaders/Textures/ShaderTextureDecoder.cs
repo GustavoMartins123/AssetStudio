@@ -283,6 +283,7 @@ internal static class ShaderTextureDecoder
                 return new ShaderPreviewTexture(width, height, effectiveMips, format, bytesPerBlock, blockCompressed, data,
                     filterMode, wrapU, aniso, mipBias, faces, Dimension: dimension, Srgb: srgb, WrapV: wrapV, WrapW: wrapW)
                 {
+                    UnityTextureUsage = texture.m_LightmapFormat,
                     AssetCacheKey = assetCacheKey
                 };
             }

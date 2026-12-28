@@ -2907,11 +2907,6 @@ internal static class DxbcToGlslTranslator
                     bool useExplicitLod = inst.Opcode == DxbcOpcode.SampleCLz || forceExplicitLod;
                     if (binding.Dimension == DxbcResourceDimension.TextureCubeArray)
                     {
-                        if (_program.Stage != DxbcShaderStage.Pixel)
-                        {
-                            throw new NotSupportedException(
-                                $"Core GLSL does not support comparison sampling ({inst.Opcode}) on TextureCubeArray in {_program.Stage} stage.");
-                        }
                         call = $"vec4(texture({binding.GlslUniformName}, {coord}, {cmp}))";
                     }
                     else

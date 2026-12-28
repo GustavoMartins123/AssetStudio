@@ -50,6 +50,7 @@ public sealed class ShaderPreviewSceneCacheTests
                 Filter: 1, Wrap: 0, Anisotropy: 2, MipBias: 0f,
                 Dimension: ShaderPreviewTextureDimension.Texture2D, Srgb: true)
             {
+                UnityTextureUsage = 5,
                 AssetCacheKey = cacheKey
             };
 
@@ -84,6 +85,8 @@ public sealed class ShaderPreviewSceneCacheTests
         Assert.True(rematerialized1!.Pixels.AsSpan().SequenceEqual(expectedPixels));
         Assert.Equal(assetKey, rematerialized1.AssetCacheKey);
         Assert.True(rematerialized1.Srgb);
+        Assert.True(rematerialized1.IsRgbmEncoded);
+        Assert.Equal(5, rematerialized1.UnityTextureUsage);
 
         Assert.True(cache.TryGetTexture(key, out var rematerialized2));
         Assert.Same(rematerialized1, rematerialized2);

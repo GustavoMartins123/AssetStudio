@@ -1012,7 +1012,7 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
             new(1, MaterialKey: 2, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(0.45f, 0.45f, 1f) * NumericsMatrix4x4.CreateTranslation(0f, 0f, 0.1f), ViewDepth: 3.9f)
         ];
 
-        Scene3DShaderFrame Render(D3D11ShaderPreviewRenderer.SceneRenderer r, bool hdrGrading)
+        Scene3DShaderFrame Render(D3D11ShaderPreviewRenderer.SceneRenderer r, bool hdrGrading, bool? cameraHdr = null)
         {
             var volume = new Scene3DColorVolume(
                 Weight: 1f, BlendDistance: 0f, Colliders: null,
@@ -1027,6 +1027,15 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
                 CameraVolumes = new Scene3DCameraVolumeStack(HdrGrading: hdrGrading, AllLayersGrading, [volume])
             };
             var lighting = CreateBasicLighting(env, eye);
+            if (cameraHdr.HasValue)
+            {
+                var camera = new Scene3DCameraInfo(default, "Bloom", eye, -NumericsVector3.UnitZ, NumericsVector3.UnitY,
+                    near, far, 60f, null, uint.MaxValue, true, true, false, null, AllLayersGrading)
+                {
+                    AllowHdr = cameraHdr.Value
+                };
+                lighting = lighting with { Camera = camera };
+            }
             return r.Render(draws, view, projection, eye, size, size, 0f, CancellationToken.None, options, lighting, near, far);
         }
 
@@ -1047,6 +1056,9 @@ public sealed class CustomShaderSceneParityTests(ITestOutputHelper output)
             $"Expected LDR URP bloom to clamp HDR spike to [0,1] and stay well below HDR bloom halo: hdr={hdrHalo}, ldr={ldrHalo}.");
         Assert.True(ldrHalo.R < 140,
             $"Expected LDR URP bloom halo around dark background not to blow out white: ldr={ldrHalo}.");
+        var hdrCamera = Render(d3dRenderer, hdrGrading: false, cameraHdr: true);
+        var ldrCamera = Render(d3dRenderer, hdrGrading: true, cameraHdr: false);
+        Assert.True(ReadPixel(hdrCamera.RgbaPixels, size, 86, 64).R > ReadPixel(ldrCamera.RgbaPixels, size, 86, 64).R + 40);
 
         if (IsVulkanAvailable())
         {

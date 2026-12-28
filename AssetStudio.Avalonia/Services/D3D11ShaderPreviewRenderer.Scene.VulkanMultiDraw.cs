@@ -535,8 +535,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             ResolvePerDrawEnvironment(in candidate, frameCtx, ref candDrawCtx);
             var candSpecImg = candDrawCtx.SpecCube.Image.IsValid ? candDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
-            if (candSpecImg != firstSpecImg || candDrawCtx.SpecCubeHdrFallback != firstDrawCtx.SpecCubeHdrFallback
-                || candDrawCtx.HdrpFirstProbe != firstDrawCtx.HdrpFirstProbe || candDrawCtx.HdrpSecondProbe != firstDrawCtx.HdrpSecondProbe)
+            if (candSpecImg != firstSpecImg
+                || candDrawCtx.SpecCube1.Image != firstDrawCtx.SpecCube1.Image
+                || candDrawCtx.SpecCubeBoxMin != firstDrawCtx.SpecCubeBoxMin
+                || candDrawCtx.SpecCubeBoxMax != firstDrawCtx.SpecCubeBoxMax
+                || candDrawCtx.SpecCubeProbePos != firstDrawCtx.SpecCubeProbePos
+                || candDrawCtx.SpecCubeRotation != firstDrawCtx.SpecCubeRotation
+                || candDrawCtx.SpecCube1BoxMin != firstDrawCtx.SpecCube1BoxMin
+                || candDrawCtx.SpecCube1BoxMax != firstDrawCtx.SpecCube1BoxMax
+                || candDrawCtx.SpecCube1ProbePos != firstDrawCtx.SpecCube1ProbePos
+                || candDrawCtx.SpecCube1Rotation != firstDrawCtx.SpecCube1Rotation
+                || candDrawCtx.Draw.HasProbeAnchor != firstDrawCtx.Draw.HasProbeAnchor
+                || candDrawCtx.SpecCubeHdrLinear != firstDrawCtx.SpecCubeHdrLinear
+                || candDrawCtx.SpecCube1HdrLinear != firstDrawCtx.SpecCube1HdrLinear
+                || candDrawCtx.SpecCubeHdrFallback != firstDrawCtx.SpecCubeHdrFallback
+                || candDrawCtx.HdrpFirstProbe != firstDrawCtx.HdrpFirstProbe
+                || candDrawCtx.HdrpSecondProbe != firstDrawCtx.HdrpSecondProbe)
             {
                 return false;
             }
@@ -619,12 +633,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastFallbackMaterialKey = int.MinValue;
                 bindState.LastLightmapIndex = int.MinValue;
                 bindState.LastSpecCubeImage = default;
+                bindState.LastSpecCube1Image = default;
             }
             else
             {
                 if (bindState.LastFallbackSampler != matSampler)
                 {
                     _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackNormalSamplerSlot, matSampler);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackMaskSamplerSlot, matSampler);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionSamplerSlot, matSampler);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackDetailAlbedoSamplerSlot, matSampler);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackDetailNormalSamplerSlot, matSampler);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackHeightSamplerSlot, matSampler);
                     bindState.LastFallbackSampler = matSampler;
                 }
                 if (_fallbackFrameRingValidSeq != _renderCallSeq && EnsureCbRingBuffer())

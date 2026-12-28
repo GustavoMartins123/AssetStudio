@@ -126,14 +126,20 @@ internal sealed unsafe class OpenGlTextureUploader(
         GlTextureFormatInfo fmt = ResolveTextureFormat(desc.Format, desc.Srgb, out bool needsCpuDecode, desc.Dimension, desc.IncludeStencil);
         uint target = ResolveTextureTarget(desc);
         bool generateMips = desc.GenerateMips
-            && target == GlDispatchTable.GL_TEXTURE_2D
+            && target is GlDispatchTable.GL_TEXTURE_2D
+                or GlDispatchTable.GL_TEXTURE_CUBE_MAP
+                or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY
+                or GlDispatchTable.GL_TEXTURE_2D_ARRAY
+                or GlDispatchTable.GL_TEXTURE_3D
             && !fmt.IsCompressed
             && !PreviewTextureFormatInfo.IsDepthFormat(desc.Format)
             && desc.SampleCount <= 1
             && desc.MipLevels <= 1
-            && (desc.Width > 1 || desc.Height > 1);
+            && (desc.Width > 1 || desc.Height > 1 || (target == GlDispatchTable.GL_TEXTURE_3D && desc.Depth > 1));
         int effectiveMipLevels = generateMips
-            ? PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height)
+            ? (target == GlDispatchTable.GL_TEXTURE_3D
+                ? PreviewTextureFormatInfo.ComputeFullMipCount(Math.Max(desc.Width, desc.Depth), desc.Height)
+                : PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height))
             : desc.MipLevels;
         PreviewTextureDesc effectiveDesc = generateMips
             ? desc with { MipLevels = effectiveMipLevels }
@@ -215,7 +221,7 @@ internal sealed unsafe class OpenGlTextureUploader(
                     UploadTextureData(desc, target, fmt, needsCpuDecode, immutable, dataSpan, subSpan);
                     if (generateMips && !dataSpan.IsEmpty)
                     {
-                        _gl.GenerateMipmap(GlDispatchTable.GL_TEXTURE_2D);
+                        _gl.GenerateMipmap(target);
                     }
                 }
 
@@ -548,8 +554,14 @@ internal sealed unsafe class OpenGlTextureUploader(
     public void GenerateTextureMips(GpuTextureHandle texture)
     {
         var tex = resources.GetTexture(texture);
-        if (!tex.Desc.GenerateMips || tex.Desc.MipLevels <= 1 || tex.Target != GlDispatchTable.GL_TEXTURE_2D ||
-            (tex.Desc.Usage & PreviewTextureUsage.RenderTarget) == 0)
+        bool supportedTarget = tex.Target is GlDispatchTable.GL_TEXTURE_2D
+            or GlDispatchTable.GL_TEXTURE_CUBE_MAP
+            or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY
+            or GlDispatchTable.GL_TEXTURE_2D_ARRAY
+            or GlDispatchTable.GL_TEXTURE_3D;
+        if (!tex.Desc.GenerateMips || tex.Desc.MipLevels <= 1 || !supportedTarget ||
+            tex.Format.IsCompressed || PreviewTextureFormatInfo.IsDepthFormat(tex.Desc.Format) ||
+            tex.Desc.SampleCount > 1 || (tex.Desc.Usage & PreviewTextureUsage.RenderTarget) == 0)
             throw new InvalidOperationException("The OpenGL render target has no mip chain.");
         _gl.BindTexture(tex.Target, tex.GlTexture);
         _gl.GenerateMipmap(tex.Target);
@@ -592,10 +604,10 @@ internal sealed unsafe class OpenGlTextureUploader(
                 {
                     _gl.TexSubImage2D(GlDispatchTable.GL_TEXTURE_2D, mipLevel, 0, 0, w, h,
                         tex.Format.PixelFormat, tex.Format.PixelType, ptr);
-                    if (mipLevel == 0 && tex.Desc.GenerateMips && !tex.Format.IsCompressed && tex.Desc.MipLevels > 1)
-                    {
-                        _gl.GenerateMipmap(GlDispatchTable.GL_TEXTURE_2D);
-                    }
+                }
+                if (mipLevel == 0 && tex.Desc.GenerateMips && !tex.Format.IsCompressed && tex.Desc.MipLevels > 1)
+                {
+                    _gl.GenerateMipmap(tex.Target);
                 }
             }
         }

@@ -2938,19 +2938,35 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var src = _resources.GetTexture(source);
         var dst = _resources.GetTexture(destination);
 
-        if (!resolveMultisample && src.Desc.SampleCount == 1 && dst.Desc.SampleCount == 1 &&
+        bool useCopyImage = !resolveMultisample && src.Desc.SampleCount == 1 && dst.Desc.SampleCount == 1 &&
             src.Desc.Format == dst.Desc.Format && IsDepthStencilTexture(src) == IsDepthStencilTexture(dst) &&
             src.Desc.Width == dst.Desc.Width && src.Desc.Height == dst.Desc.Height &&
-            _caps.SupportsCopyImage && _gl.CopyImageSubData != null)
+            _caps.SupportsCopyImage && _gl.CopyImageSubData != null &&
+            (src.Format.IsCompressed || dst.Format.IsCompressed ||
+                src.Target != GlDispatchTable.GL_TEXTURE_2D || dst.Target != GlDispatchTable.GL_TEXTURE_2D ||
+                src.Desc.ArraySize > 1 || dst.Desc.ArraySize > 1);
+        if (useCopyImage)
         {
+            BindReadFramebuffer(0);
+            BindDrawFramebuffer(0);
+            int copyDepth = Math.Min(
+                src.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP ? 6 : src.Desc.ArraySize,
+                dst.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP ? 6 : dst.Desc.ArraySize);
             _gl.CopyImageSubData(src.GlTexture, src.Target, 0, 0, 0, 0,
                 dst.GlTexture, dst.Target, 0, 0, 0, 0,
-                src.Desc.Width, src.Desc.Height, Math.Min(src.Desc.ArraySize, dst.Desc.ArraySize));
+                src.Desc.Width, src.Desc.Height, copyDepth);
+            if (_gl.MemoryBarrier != null)
+            {
+                _gl.MemoryBarrier(GlDispatchTable.GL_TEXTURE_FETCH_BARRIER_BIT
+                    | GlDispatchTable.GL_TEXTURE_UPDATE_BARRIER_BIT
+                    | GlDispatchTable.GL_FRAMEBUFFER_BARRIER_BIT);
+            }
             MarkShadowDepthMirrorDirty(dst);
             return;
         }
 
         ResetWriteMasksForClear();
+        SetFramebufferSrgb(false);
         bool srcDepth = IsDepthTexture(src);
         bool dstDepth = IsDepthTexture(dst);
         if (srcDepth != dstDepth)
@@ -3003,18 +3019,31 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         int w = Math.Max(1, src.Desc.Width >> sourceMip);
         int h = Math.Max(1, src.Desc.Height >> sourceMip);
 
-        if (_caps.SupportsCopyImage && _gl.CopyImageSubData != null
+        bool useCopyImage = _caps.SupportsCopyImage && _gl.CopyImageSubData != null
             && src.Desc.Format == dst.Desc.Format
-            && IsDepthStencilTexture(src) == IsDepthStencilTexture(dst))
+            && IsDepthStencilTexture(src) == IsDepthStencilTexture(dst)
+            && (src.Format.IsCompressed || dst.Format.IsCompressed
+                || src.Target != GlDispatchTable.GL_TEXTURE_2D
+                || dst.Target != GlDispatchTable.GL_TEXTURE_2D);
+        if (useCopyImage)
         {
+            BindReadFramebuffer(0);
+            BindDrawFramebuffer(0);
             _gl.CopyImageSubData(src.GlTexture, src.Target, sourceMip, 0, 0, sourceSlice,
                 dst.GlTexture, dst.Target, destinationMip, 0, 0, destinationSlice,
                 w, h, 1);
+            if (_gl.MemoryBarrier != null)
+            {
+                _gl.MemoryBarrier(GlDispatchTable.GL_TEXTURE_FETCH_BARRIER_BIT
+                    | GlDispatchTable.GL_TEXTURE_UPDATE_BARRIER_BIT
+                    | GlDispatchTable.GL_FRAMEBUFFER_BARRIER_BIT);
+            }
             MarkShadowDepthMirrorDirty(dst);
             return;
         }
 
         ResetWriteMasksForClear();
+        SetFramebufferSrgb(false);
         bool srcDepth = IsDepthTexture(src);
         bool dstDepth = IsDepthTexture(dst);
         if (srcDepth != dstDepth)

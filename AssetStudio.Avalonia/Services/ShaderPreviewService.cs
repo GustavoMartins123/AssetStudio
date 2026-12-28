@@ -424,6 +424,8 @@ internal sealed record ShaderPreviewTexture(
     int WrapV = -1, int WrapW = -1)
 {
     internal string? AssetCacheKey { get; init; }
+    internal int UnityTextureUsage { get; init; }
+    internal bool IsRgbmEncoded => UnityTextureUsage is 2 or 5 or 9;
     internal int LogicalPixelByteLength { get; init; }
     internal int EffectivePixelByteLength => LogicalPixelByteLength > 0 ? LogicalPixelByteLength : Pixels.Length;
     internal bool IsGpuResidentStub => Pixels.Length == 0 && LogicalPixelByteLength > 0 && !string.IsNullOrEmpty(AssetCacheKey);

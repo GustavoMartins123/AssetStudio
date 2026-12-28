@@ -889,9 +889,9 @@ void EvalReflectionProbesAndSky(
         if (proxyShape == 0u) // Box proxy
         {
             float3 safeR = float3(
-                abs(localR.x) < 1e-6 ? 1e-6 : localR.x,
-                abs(localR.y) < 1e-6 ? 1e-6 : localR.y,
-                abs(localR.z) < 1e-6 ? 1e-6 : localR.z);
+                abs(localR.x) < 1e-6 ? (localR.x < 0.0 ? -1e-6 : 1e-6) : localR.x,
+                abs(localR.y) < 1e-6 ? (localR.y < 0.0 ? -1e-6 : 1e-6) : localR.y,
+                abs(localR.z) < 1e-6 ? (localR.z < 0.0 ? -1e-6 : 1e-6) : localR.z);
             float3 tMax = (proxyExt - localPos) / safeR;
             float3 tMin = (-proxyExt - localPos) / safeR;
             float3 tPos = max(tMax, tMin);
@@ -906,8 +906,13 @@ void EvalReflectionProbesAndSky(
             if (disc < 0.0) validHit = false;
             else
             {
-                projDist = max(minProjDist, abs(-b + sqrt(disc)));
-                sampleDir = (positionRWS + projDist * specR) - prb.capturePosRWS_Multiplier.xyz;
+                float tSphere = -b + sqrt(disc);
+                if (tSphere <= 0.0) validHit = false;
+                else
+                {
+                    projDist = max(minProjDist, tSphere);
+                    sampleDir = (positionRWS + projDist * specR) - prb.capturePosRWS_Multiplier.xyz;
+                }
             }
         }
         if (!validHit) continue;
@@ -931,9 +936,9 @@ void EvalReflectionProbesAndSky(
             {
                 float3 localCR = float3(dot(coatR, right), dot(coatR, up), dot(coatR, fwd));
                 float3 safeCR = float3(
-                    abs(localCR.x) < 1e-6 ? 1e-6 : localCR.x,
-                    abs(localCR.y) < 1e-6 ? 1e-6 : localCR.y,
-                    abs(localCR.z) < 1e-6 ? 1e-6 : localCR.z);
+                    abs(localCR.x) < 1e-6 ? (localCR.x < 0.0 ? -1e-6 : 1e-6) : localCR.x,
+                    abs(localCR.y) < 1e-6 ? (localCR.y < 0.0 ? -1e-6 : 1e-6) : localCR.y,
+                    abs(localCR.z) < 1e-6 ? (localCR.z < 0.0 ? -1e-6 : 1e-6) : localCR.z);
                 float3 tPosC = max((proxyExt - localPos) / safeCR, (-proxyExt - localPos) / safeCR);
                 float distC = max(minProjDist, min(tPosC.x, min(tPosC.y, tPosC.z)));
                 coatSampleDir = (positionRWS + distC * coatR) - prb.capturePosRWS_Multiplier.xyz;
@@ -946,8 +951,12 @@ void EvalReflectionProbesAndSky(
                 float discC = bC * bC - cC;
                 if (discC >= 0.0)
                 {
-                    float distC = max(minProjDist, abs(-bC + sqrt(discC)));
-                    coatSampleDir = (positionRWS + distC * coatR) - prb.capturePosRWS_Multiplier.xyz;
+                    float tSphereC = -bC + sqrt(discC);
+                    if (tSphereC > 0.0)
+                    {
+                        float distC = max(minProjDist, tSphereC);
+                        coatSampleDir = (positionRWS + distC * coatR) - prb.capturePosRWS_Multiplier.xyz;
+                    }
                 }
             }
             float3 coatRad = max(_ActiveProbeCubes.SampleLevel(_EnvironmentSampler, float4(coatSampleDir, sliceIdx), 0.0).rgb, 0.0)

@@ -53,6 +53,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuBufferHandle _fallbackCascadeCb;
         private FallbackCascadeCb _cachedFallbackCascadeCb;
         private bool _fallbackCascadeCbOpenGlRebindNeeded;
+        private GpuBufferHandle _fallbackProbeCb;
+        private FallbackProbeCb _cachedFallbackProbeCb;
+        private bool _fallbackProbeCbInitialized;
+        private GpuTextureHandle _fallbackBoundSkyCube;
         private bool _currentFallbackBindExtraLights = true;
         private GpuBufferHandle _urpAdditionalShadowDatasSb;
         private int _urpAdditionalShadowDatasSbBytes;
@@ -62,11 +66,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             ReleaseBuffer(_fallbackAdditionalLightsSb);
             ReleaseBuffer(_fallbackCascadeCb);
+            ReleaseBuffer(_fallbackProbeCb);
             ReleaseBuffer(_urpAdditionalShadowDatasSb);
             _fallbackAdditionalLightsSb = default;
             _fallbackAdditionalLightsSbBytes = 0;
             _fallbackCascadeCb = default;
             _fallbackCascadeCbOpenGlRebindNeeded = false;
+            _fallbackProbeCb = default;
+            _fallbackProbeCbInitialized = false;
+            _fallbackBoundSkyCube = default;
             _urpAdditionalShadowDatasSb = default;
             _urpAdditionalShadowDatasSbBytes = 0;
         }
@@ -147,13 +155,49 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb, forceRebind: forceRebind);
         }
 
+        private static bool ResolveUseRadialFog(SceneFrameContext frameCtx, bool isBuiltIn)
+        {
+            if (frameCtx.SceneLighting?.Environment?.ShaderVectors is { } vectors
+                && vectors.TryGetValue("_FogDistanceMode", out var mode)
+                && float.IsFinite(mode.X))
+            {
+                return mode.X > 0.5f;
+            }
+            return !isBuiltIn;
+        }
+
+        private static NumericsVector4 ComputeFogForwardAndMode(SceneFrameContext frameCtx, bool isBuiltIn)
+        {
+            var camFwd = new NumericsVector3(-frameCtx.View.M13, -frameCtx.View.M23, -frameCtx.View.M33);
+            float lenSq = camFwd.LengthSquared();
+            camFwd = lenSq > 1e-8f ? camFwd / MathF.Sqrt(lenSq) : NumericsVector3.UnitZ;
+            return new NumericsVector4(camFwd, ResolveUseRadialFog(frameCtx, isBuiltIn) ? 1f : 0f);
+        }
+
         private void BindPbrReflection(SceneFrameContext frameCtx, FallbackSceneMaterial material,
             in DrawContext drawCtx, GpuTextureHandle image, ref PassBindState bindState)
         {
-            if (!image.IsValid || (image == bindState.LastSpecCubeImage
-                && drawCtx.HdrpFirstProbe == bindState.HdrpFirstProbe && drawCtx.HdrpSecondProbe == bindState.HdrpSecondProbe))
-                return;
             bool hdrpLit = UsesHdrpLit(frameCtx, material);
+            var skyImg = !hdrpLit && frameCtx.DefaultSpecCube.Image.IsValid ? frameCtx.DefaultSpecCube.Image : image;
+            var spec1Img = !hdrpLit && drawCtx.SpecCube1.Image.IsValid ? drawCtx.SpecCube1.Image : image;
+            if (!image.IsValid)
+            {
+                return;
+            }
+
+            bool specUnchanged = image == bindState.LastSpecCubeImage
+                && drawCtx.HdrpFirstProbe == bindState.HdrpFirstProbe
+                && drawCtx.HdrpSecondProbe == bindState.HdrpSecondProbe
+                && (hdrpLit || (spec1Img == bindState.LastSpecCube1Image && skyImg == _fallbackBoundSkyCube));
+            if (!hdrpLit)
+            {
+                BindFallbackProbeCbAndTextures(frameCtx, in drawCtx, image, spec1Img, skyImg, bindTextures: !specUnchanged, ref bindState);
+            }
+            if (specUnchanged)
+            {
+                return;
+            }
+
             bool projected = hdrpLit && drawCtx.SpecCubeHdrFallback.Z != 0f;
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackSpecCubeSlot,
                 projected ? frameCtx.HdrpSceneReflection.Image : image);
@@ -178,13 +222,202 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 else
                 {
-                    SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
+                    float skyMaxMip = ResolveSpecCubeMaxMip(frameCtx.HdrpSceneReflection.Image);
+                    var skyOnlyVol = new HdrpProbeVolume(
+                        default, default, default, default, default, default,
+                        new NumericsVector4(0f, 0f, 0f, 2f),
+                        NumericsVector4.One,
+                        new NumericsVector4(0f, skyMaxMip, 0f, 1f));
+                    Span<HdrpProbeVolume> volumes = [skyOnlyVol, default];
+                    _device.UpdateBuffer<HdrpProbeVolume>(_hdrpProbeBlendCb, volumes);
+                    SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb,
+                        forceRebind: _device.BackendKind == ShaderPreviewBackendKind.OpenGL);
                 }
             }
             bindState.LastSpecCubeImage = image;
+            bindState.LastSpecCube1Image = spec1Img;
+            if (!hdrpLit)
+            {
+                _fallbackBoundSkyCube = skyImg;
+            }
             bindState.HdrpFirstProbe = drawCtx.HdrpFirstProbe;
             bindState.HdrpSecondProbe = drawCtx.HdrpSecondProbe;
         }
+
+        private static float EvaluateFallbackProbeShellWeight(
+            in NumericsVector3 worldPos,
+            CompiledReflectionProbe probe,
+            out float distSq)
+        {
+            var boxCenter = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
+            var point = worldPos;
+            var r = probe.Rotation;
+            if (r.LengthSquared() > 1e-8f && r != NumericsVector4.UnitW)
+            {
+                var q = new System.Numerics.Quaternion(r.X, r.Y, r.Z, r.W);
+                point = NumericsVector3.Transform(worldPos - boxCenter, q) + boxCenter;
+            }
+            float blendDist = float.IsFinite(probe.BlendDistance) && probe.BlendDistance > 1e-4f
+                ? probe.BlendDistance
+                : 0f;
+            distSq = NumericsVector3.DistanceSquared(worldPos, boxCenter);
+            var pad = new NumericsVector3(blendDist);
+            var expMin = probe.BoxMinUnity - pad;
+            var expMax = probe.BoxMaxUnity + pad;
+            if (point.X < expMin.X || point.X > expMax.X
+                || point.Y < expMin.Y || point.Y > expMax.Y
+                || point.Z < expMin.Z || point.Z > expMax.Z)
+            {
+                return 0f;
+            }
+            if (blendDist <= 1e-4f)
+            {
+                return 1f;
+            }
+            var dLow = point - expMin;
+            var dHigh = expMax - point;
+            float minEdge = MathF.Min(
+                MathF.Min(dLow.X, dHigh.X),
+                MathF.Min(MathF.Min(dLow.Y, dHigh.Y), MathF.Min(dLow.Z, dHigh.Z)));
+            float t = Math.Clamp(minEdge / blendDist, 0f, 1f);
+            return t * t * (3f - 2f * t);
+        }
+
+        private void BindFallbackProbeCbAndTextures(
+            SceneFrameContext frameCtx,
+            in DrawContext drawCtx,
+            GpuTextureHandle spec0Img,
+            GpuTextureHandle spec1Img,
+            GpuTextureHandle skyImg,
+            bool bindTextures,
+            ref PassBindState bindState)
+        {
+            bool hasSky = frameCtx.DefaultSpecCube.Image.IsValid;
+            bool hasFirstProbe = drawCtx.HdrpFirstProbe != null;
+            bool hasSecondProbe = drawCtx.HdrpSecondProbe != null;
+            bool perPixelW = !drawCtx.Draw.HasProbeAnchor && hasFirstProbe && drawCtx.Draw.ReflectionProbeUsage != 3;
+            float spec0MaxMip = ResolveSpecCubeMaxMip(spec0Img);
+            float spec1MaxMip = ResolveSpecCubeMaxMip(spec1Img);
+            float skyMaxMip = ResolveSpecCubeMaxMip(skyImg);
+
+            float paramX;
+            float paramY;
+            float modeW;
+            if (perPixelW)
+            {
+                paramX = drawCtx.SpecCubeBoxMin.W;
+                paramY = hasSecondProbe ? drawCtx.SpecCube1BoxMin.W : 0f;
+                modeW = paramY > 0.5f ? 2f : paramY < -0.5f ? 3f : 1f;
+            }
+            else if (hasFirstProbe)
+            {
+                var p0 = drawCtx.HdrpFirstProbe!;
+                if (drawCtx.Draw.ReflectionProbeUsage == 3
+                    || (drawCtx.Draw.ReflectionProbeIndex >= 0 && drawCtx.Draw.ReflectionProbeUsage != 2))
+                {
+                    paramX = hasSecondProbe ? Math.Clamp(drawCtx.SpecCubeBoxMin.W, 0f, 1f) : 1f;
+                    paramY = hasSecondProbe ? Math.Clamp(1f - paramX, 0f, 1f) : 0f;
+                }
+                else
+                {
+                    var anchor = drawCtx.Draw.ProbeAnchorWorldUnity;
+                    float w0 = EvaluateFallbackProbeShellWeight(in anchor, p0, out float d0Sq);
+                    if (hasSecondProbe)
+                    {
+                        var p1 = drawCtx.HdrpSecondProbe!;
+                        float w1 = EvaluateFallbackProbeShellWeight(in anchor, p1, out float d1Sq);
+                        if (p0.Importance > p1.Importance)
+                        {
+                            paramX = w0;
+                            paramY = MathF.Min(w1, MathF.Max(0f, 1f - w0));
+                        }
+                        else if (p1.Importance > p0.Importance)
+                        {
+                            paramY = w1;
+                            paramX = MathF.Min(w0, MathF.Max(0f, 1f - w1));
+                        }
+                        else
+                        {
+                            float s0 = MathF.Max(w0, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, d0Sq)) + 0.05f);
+                            float s1 = MathF.Max(w1, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, d1Sq)) + 0.05f);
+                            float ratio = Math.Clamp(s0 / MathF.Max(s0 + s1, 1e-5f), 0f, 1f);
+                            float coverage = MathF.Min(1f, w0 + w1);
+                            paramX = coverage * ratio;
+                            paramY = coverage - paramX;
+                        }
+                    }
+                    else
+                    {
+                        paramX = w0;
+                        paramY = 0f;
+                    }
+                }
+                modeW = 0f;
+            }
+            else
+            {
+                paramX = 0f;
+                paramY = 0f;
+                modeW = 0f;
+            }
+
+            var cb = new FallbackProbeCb
+            {
+                SpecCube0BoxMin = new NumericsVector4(drawCtx.SpecCubeBoxMin.X, drawCtx.SpecCubeBoxMin.Y, drawCtx.SpecCubeBoxMin.Z, hasFirstProbe ? 1f : 0f),
+                SpecCube0BoxMax = drawCtx.SpecCubeBoxMax,
+                SpecCube0ProbePos = drawCtx.SpecCubeProbePos,
+                SpecCube0Rotation = drawCtx.SpecCubeRotation.LengthSquared() > 1e-8f ? drawCtx.SpecCubeRotation : NumericsVector4.UnitW,
+                SpecCube0Hdr = new NumericsVector4(drawCtx.SpecCubeHdrLinear.X, drawCtx.SpecCubeHdrLinear.Y, spec0MaxMip, drawCtx.SpecCubeHdrLinear.W),
+                SpecCube1BoxMin = new NumericsVector4(drawCtx.SpecCube1BoxMin.X, drawCtx.SpecCube1BoxMin.Y, drawCtx.SpecCube1BoxMin.Z, hasSecondProbe ? 1f : 0f),
+                SpecCube1BoxMax = drawCtx.SpecCube1BoxMax,
+                SpecCube1ProbePos = drawCtx.SpecCube1ProbePos,
+                SpecCube1Rotation = drawCtx.SpecCube1Rotation.LengthSquared() > 1e-8f ? drawCtx.SpecCube1Rotation : NumericsVector4.UnitW,
+                SpecCube1Hdr = new NumericsVector4(drawCtx.SpecCube1HdrLinear.X, drawCtx.SpecCube1HdrLinear.Y, spec1MaxMip, drawCtx.SpecCube1HdrLinear.W),
+                SkySpecCubeHdr = new NumericsVector4(frameCtx.DefaultSpecCubeHdrLinear.X, frameCtx.DefaultSpecCubeHdrLinear.Y, skyMaxMip, frameCtx.DefaultSpecCubeHdrLinear.W),
+                ProbeBlendParams = new NumericsVector4(paramX, paramY, hasSky ? 1f : 0f, modeW),
+                FogForwardAndMode = ComputeFogForwardAndMode(frameCtx, frameCtx.UseBuiltInStandard)
+            };
+
+            bool uploaded = false;
+            if (!_fallbackProbeCb.IsValid)
+            {
+                _fallbackProbeCb = _device.CreateBuffer<FallbackProbeCb>([cb], PreviewBufferKind.Constant, mutable: true);
+                _cachedFallbackProbeCb = cb;
+                _fallbackProbeCbInitialized = true;
+                uploaded = true;
+            }
+            else if (!_fallbackProbeCbInitialized || !FallbackProbeCbEquals(in _cachedFallbackProbeCb, in cb))
+            {
+                _device.UpdateBuffer(_fallbackProbeCb, MemoryMarshal.CreateReadOnlySpan(ref cb, 1));
+                _cachedFallbackProbeCb = cb;
+                _fallbackProbeCbInitialized = true;
+                uploaded = true;
+            }
+
+            SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel,
+                FallbackProbeCb.Slot, _fallbackProbeCb,
+                forceRebind: uploaded && _device.BackendKind == ShaderPreviewBackendKind.OpenGL);
+            if (bindTextures)
+            {
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackSpecCube1Slot, spec1Img);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackSkySpecCubeSlot, skyImg);
+            }
+        }
+
+        private static bool FallbackProbeCbEquals(in FallbackProbeCb a, in FallbackProbeCb b) =>
+            a.SpecCube0BoxMin == b.SpecCube0BoxMin
+            && a.SpecCube0BoxMax == b.SpecCube0BoxMax
+            && a.SpecCube0ProbePos == b.SpecCube0ProbePos
+            && a.SpecCube0Rotation == b.SpecCube0Rotation
+            && a.SpecCube0Hdr == b.SpecCube0Hdr
+            && a.SpecCube1BoxMin == b.SpecCube1BoxMin
+            && a.SpecCube1BoxMax == b.SpecCube1BoxMax
+            && a.SpecCube1ProbePos == b.SpecCube1ProbePos
+            && a.SpecCube1Rotation == b.SpecCube1Rotation
+            && a.SpecCube1Hdr == b.SpecCube1Hdr
+            && a.SkySpecCubeHdr == b.SkySpecCubeHdr
+            && a.ProbeBlendParams == b.ProbeBlendParams
+            && a.FogForwardAndMode == b.FogForwardAndMode;
 
         private void PrepareFallbackSceneFrameCb(SceneFrameContext frameCtx)
         {

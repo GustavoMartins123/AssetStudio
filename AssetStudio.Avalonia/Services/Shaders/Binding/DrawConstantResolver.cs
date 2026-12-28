@@ -481,8 +481,7 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
             }
             if (_scene.Textures.TryGetValue(baseName, out var hdrTex))
             {
-                bool isBuiltIn = (_provider?.Kind ?? (_scene.UniversalPipeline ? RenderPipelineKind.Urp : RenderPipelineKind.BuiltIn)) == RenderPipelineKind.BuiltIn;
-                value = ComputeTextureHdrDecodeParams(hdrTex, _isLinear, isBuiltIn);
+                value = ComputeTextureHdrDecodeParams(hdrTex, _isLinear);
                 return true;
             }
         }
@@ -621,30 +620,23 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
         {
             return explicitHdr;
         }
-        bool isBuiltIn = (_provider?.Kind ?? (_scene.UniversalPipeline ? RenderPipelineKind.Urp : RenderPipelineKind.BuiltIn)) == RenderPipelineKind.BuiltIn;
         string texName = name.StartsWith("unity_SpecCube1", StringComparison.Ordinal) ? "unity_SpecCube1" : "unity_SpecCube0";
-        if (_scene.Textures.TryGetValue(texName, out var tex))
-        {
-            return ComputeTextureHdrDecodeParams(tex, _isLinear, isBuiltIn);
-        }
-        if (isBuiltIn)
-        {
-            return BuiltInRenderPipelineProvider.ComputeLightmapDecodeInstructions(isRgbM: true, _isLinear);
-        }
-        return _isLinear ? new NumericsVector4(1f, 1f, 0f, 0f) : new NumericsVector4(5f, 1f, 0f, 0f);
+        return _scene.Textures.TryGetValue(texName, out var tex)
+            ? ComputeTextureHdrDecodeParams(tex, _isLinear)
+            : NumericsVector4.Zero;
     }
 
-    private static NumericsVector4 ComputeTextureHdrDecodeParams(ShaderPreviewTexture texture, bool isLinear, bool isBuiltIn)
+    internal static NumericsVector4 ComputeTextureHdrDecodeParams(ShaderPreviewTexture texture, bool isLinear)
     {
-        if (texture.Format is PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.R32Float or PreviewTextureFormat.Rg16Float)
-        {
+        if (texture.Format is PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.Rgba32Float
+            or PreviewTextureFormat.R32Float or PreviewTextureFormat.Rg16Float or PreviewTextureFormat.R16Float
+            or PreviewTextureFormat.Bc6hUf16 or PreviewTextureFormat.R11G11B10Float)
             return new NumericsVector4(1f, 1f, 0f, 0f);
-        }
-        if (isBuiltIn)
-        {
+        if (texture.IsRgbmEncoded)
             return BuiltInRenderPipelineProvider.ComputeLightmapDecodeInstructions(isRgbM: true, isLinear);
-        }
-        return isLinear ? new NumericsVector4(1f, 1f, 0f, 0f) : new NumericsVector4(5f, 1f, 0f, 0f);
+        if (texture.UnityTextureUsage is 1 or 7)
+            return BuiltInRenderPipelineProvider.ComputeLightmapDecodeInstructions(isRgbM: false, isLinear);
+        return new NumericsVector4(1f, 1f, 0f, 0f);
     }
 
     private NumericsVector4 BoneTexelSize()

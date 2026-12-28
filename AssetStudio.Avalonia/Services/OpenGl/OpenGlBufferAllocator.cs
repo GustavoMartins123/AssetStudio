@@ -364,6 +364,7 @@ internal sealed unsafe class OpenGlBufferAllocator(
         resource.ByteSize = requested;
         resource.ConsecutiveUndersizedUpdates = 0;
         resource.PeakRecentUsedBytes = requested;
+        resources.GlBufferInvalidatedCallback?.Invoke(resource.GlBuffer);
     }
 
     public nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false)
@@ -386,6 +387,7 @@ internal sealed unsafe class OpenGlBufferAllocator(
                 // Queued draws can finish reading the previous store when the ring wraps.
                 _gl.BufferData(target, (nint)orphanBytes, null, GlDispatchTable.GL_DYNAMIC_DRAW);
                 _gl.CheckError("MapDynamicBuffer orphan", orphanBytes);
+                resources.GlBufferInvalidatedCallback?.Invoke(resource.GlBuffer);
             }
             const uint flags = GlDispatchTable.GL_MAP_WRITE_BIT | GlDispatchTable.GL_MAP_UNSYNCHRONIZED_BIT;
             mapped = _gl.MapBufferRange(target, 0, (nint)mapBytes, flags);

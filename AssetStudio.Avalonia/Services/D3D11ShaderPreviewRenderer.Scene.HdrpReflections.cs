@@ -1,5 +1,8 @@
 using System;
+using System.IO;
+using System.Runtime.InteropServices;
 using AssetStudio.Avalonia.Services.Pipelines;
+using Mat4 = System.Numerics.Matrix4x4;
 using Vec3 = System.Numerics.Vector3;
 using Vec4 = System.Numerics.Vector4;
 
@@ -9,20 +12,97 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LitSsrPassCb
+        {
+            public const int Slot = 0;
+            public Mat4 InvViewProj;
+            public Mat4 ViewProj;
+            public Vec4 Camera;
+            public Vec4 Screen;
+            public Vec4 Trace;
+            public Vec4 Limits;
+            public Vec4 Clip;
+            public Vec4 Flags;
+            public Vec4 AmbientFallback;
+        }
+
         private GpuTextureHandle[]? _litSsrTargets;
         private GpuTextureHandle[]? _subsurfaceSsrTargets;
         private GpuTextureHandle[]? _ssrDepthLevels;
+        private GpuTextureHandle _ssrColorPyramid;
+        private int _ssrColorPyramidWidth;
+        private int _ssrColorPyramidHeight;
+        private int _ssrColorPyramidMipCount;
         private int _ssrWidth;
         private int _ssrHeight;
         private GpuGraphicsPipelineHandle _litSsrPipeline;
         private GpuGraphicsPipelineHandle _ssrDepthPipeline;
         private GpuBufferHandle _litSsrCb;
 
+        private static byte[] ReadSceneShaderBytecode(string resourceName)
+        {
+            using var stream = typeof(SceneRenderer).Assembly.GetManifestResourceStream(resourceName)
+                ?? throw new InvalidDataException($"Missing embedded scene shader resource '{resourceName}'.");
+            byte[] bytes = new byte[checked((int)stream.Length)];
+            stream.ReadExactly(bytes);
+            return bytes;
+        }
+
+        private GpuTextureHandle EnsureSsrColorPyramid(GpuTextureHandle source, int width, int height, out int mipCount)
+        {
+            int w = Math.Max(1, width);
+            int h = Math.Max(1, height);
+            if (!_ssrColorPyramid.IsValid || _ssrColorPyramidWidth != w || _ssrColorPyramidHeight != h)
+            {
+                ReleaseTexture(_ssrColorPyramid);
+                _ssrColorPyramid = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: w,
+                    Height: h,
+                    Format: PreviewTextureFormat.Rgba16Float,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination | PreviewTextureUsage.CopySource,
+                    GenerateMips: true));
+                _device.TagTextureCategory(_ssrColorPyramid, GpuMemoryCategory.ReflectionResources);
+                _ssrColorPyramidWidth = w;
+                _ssrColorPyramidHeight = h;
+                _ssrColorPyramidMipCount = PreviewTextureFormatInfo.ComputeFullMipCount(w, h);
+            }
+            _device.CopySubresource(source, 0, 0, _ssrColorPyramid, 0, 0);
+            _device.GenerateTextureMips(_ssrColorPyramid);
+            mipCount = _ssrColorPyramidMipCount;
+            return _ssrColorPyramid;
+        }
+
+        private void ReleaseSsrColorPyramid()
+        {
+            ReleaseTexture(_ssrColorPyramid);
+            _ssrColorPyramid = default;
+            _ssrColorPyramidWidth = 0;
+            _ssrColorPyramidHeight = 0;
+            _ssrColorPyramidMipCount = 0;
+        }
+
         private bool IsRoughPlanarReceiver(in Scene3DShaderDraw draw, Vec3 low, Vec3 high, Scene3DPlanarReflectionProbe probe)
         {
-            if (!draw.IsFallbackPbr || !TryGetFallbackMaterial(draw.MaterialKey, out var material) || !material.IsLit ||
-                (material.Data.Smoothness >= 1f && !material.MaskMap.Image.IsValid && material.HdrpLit == null))
+            bool potentiallyRough;
+            if (draw.IsFallbackPbr)
+            {
+                if (!TryGetFallbackMaterial(draw.MaterialKey, out var material))
+                    return false;
+                potentiallyRough = material.Data.Smoothness < 0.999f || material.MaskMap.Image.IsValid || material.HdrpLit != null;
+            }
+            else if (TryGetMaterial(draw.MaterialKey, out var sceneMat))
+            {
+                potentiallyRough = float.IsNaN(sceneMat.SmoothnessEstimate) || sceneMat.SmoothnessEstimate < 0.999f;
+            }
+            else
+            {
                 return false;
+            }
+
+            if (!potentiallyRough)
+                return false;
+
             Vec3 center = (low + high) * 0.5f - probe.PlaneOriginUnity;
             Vec3 half = (high - low) * 0.5f;
             bool Intersects(Vec3 axis, float extent) =>
@@ -32,7 +112,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Intersects(probe.PlaneForwardUnity, probe.HalfExtents.Y);
         }
 
-        private void FilterPlanarReflection()
+        private void FilterPlanarReflection() =>
+            FilterPlanarReflection(_planarReflColor, _planarReflDepth, _planarReflSize);
+
+        private void FilterPlanarReflection(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size)
         {
             if (!_planarDepthPipeline.IsValid)
                 _planarDepthPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
@@ -42,12 +125,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                     VertexStride: 0));
             // Store reflected depth in the existing alpha channel so filtering needs no second texture.
-            _device.SetRenderPass(new PreviewRenderPassDesc(_planarReflColor, default, _planarDepthPipeline, 0, 0, _planarReflSize, _planarReflSize));
+            _device.SetRenderPass(new PreviewRenderPassDesc(colorTarget, default, _planarDepthPipeline, 0, 0, size, size));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _planarReflDepth);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, depthTarget);
             _device.DrawVertices(3);
             _device.ClearBindings();
-            _device.GenerateTextureMips(_planarReflColor);
+            _device.GenerateTextureMips(colorTarget);
             LastFrameAdvancedPostFxPassCount++;
         }
 
@@ -63,7 +146,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                     VertexStride: 0,
                     ColorTargetFormats: [PreviewTextureFormat.R32Float]));
-                _litSsrCb = _device.CreateBuffer<AdvancedSsrCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _litSsrCb = _device.CreateBuffer<LitSsrPassCb>([default], PreviewBufferKind.Constant, mutable: true);
                 _device.TagBufferCategory(_litSsrCb, GpuMemoryCategory.ConstantBuffers);
             }
             if (_litSsrTargets == null || _ssrWidth != frame.Width || _ssrHeight != frame.Height)
@@ -100,6 +183,49 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var ssr = frame.AdvancedPostFx.ScreenSpaceReflection;
             var targets = _litSsrTargets!;
             var levels = _ssrDepthLevels!;
+
+            GpuTextureHandle colorPyramid;
+            int colorMipCount;
+            if (frame.HdrpColorPyramidReady && _hdrpColorPyramid.IsValid)
+            {
+                colorPyramid = _hdrpColorPyramid;
+                colorMipCount = Math.Max(1, _hdrpColorPyramidMipCount);
+            }
+            else
+            {
+                colorPyramid = EnsureSsrColorPyramid(_target, frame.Width, frame.Height, out colorMipCount);
+            }
+
+            bool hasSkyCube = frame.HdrpSkyCube.IsValid;
+            var skyCube = hasSkyCube ? frame.HdrpSkyCube : EnsureHdrpBlackCube();
+            bool reversedZ = IsReversedZProjection(in frame.RenderProjection);
+            bool ortho = PipelineUniformContext.IsOrthographic(frame.RenderProjection);
+            float depthRange = MathF.Max(frame.Far - frame.Near, 1e-4f);
+            float thickness = float.IsFinite(ssr.ObjectThickness) ? MathF.Max(0f, ssr.ObjectThickness) : 0f;
+            float scale = ortho ? 1f : 1f / (1f + thickness);
+            float bias = ortho
+                ? -thickness / depthRange
+                : -frame.Near / depthRange * (1f - scale);
+            float skyIntensity = hasSkyCube ? MathF.Max(0f, frame.HdrpExposureMultiplier) : 0f;
+            float maxSteps = float.IsFinite(ssr.MaxRaySteps) ? MathF.Max(0f, ssr.MaxRaySteps) : 0f;
+            float maxDist = float.IsFinite(ssr.MaxRayDistance) ? MathF.Max(0f, ssr.MaxRayDistance) : 0f;
+            float edgeFade = float.IsFinite(ssr.ScreenFadeDistance) ? MathF.Max(0f, ssr.ScreenFadeDistance) : 0f;
+            float intensity = float.IsFinite(ssr.Intensity) ? MathF.Max(0f, ssr.Intensity) : 0f;
+
+            var cb = new LitSsrPassCb
+            {
+                InvViewProj = frame.InvViewProj,
+                ViewProj = frame.ViewProj,
+                Camera = new Vec4(frame.Eye, ortho ? 1f : 0f),
+                Screen = new Vec4(frame.Width, frame.Height, 1f / frame.Width, 1f / frame.Height),
+                Trace = new Vec4(maxSteps, scale, ssr.MinSmoothness, ssr.SmoothnessFadeStart),
+                Limits = new Vec4(edgeFade, maxDist, bias, intensity),
+                Clip = new Vec4(ssr.ReflectSky ? 1f : 0f, frame.Near, frame.Far, colorMipCount),
+                Flags = new Vec4(reversedZ ? 1f : -1f, hasSkyCube ? 1f : 0f, MathF.Max(0f, SkyboxCubemapMips - 1), skyIntensity),
+                AmbientFallback = new Vec4(frame.AmbientSkyLinear, 0f)
+            };
+            _device.UpdateBuffer<LitSsrPassCb>(_litSsrCb, [cb]);
+
             int width = frame.Width, height = frame.Height;
             var depth = _depthTexture;
             _device.ClearBindings();
@@ -109,36 +235,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 height = (height + 1) / 2;
                 _device.SetRenderPass(new PreviewRenderPassDesc(levels[level], default, _ssrDepthPipeline, 0, 0, width, height));
                 _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, LitSsrPassCb.Slot, _litSsrCb);
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, depth);
                 _device.DrawVertices(3);
                 _device.ClearBindings();
                 depth = levels[level];
             }
 
-            bool ortho = PipelineUniformContext.IsOrthographic(frame.RenderProjection);
-            float depthRange = MathF.Max(frame.Far - frame.Near, 1e-4f);
-            float scale = ortho ? 1f : 1f / (1f + ssr.ObjectThickness);
-            float bias = ortho
-                ? -ssr.ObjectThickness / depthRange
-                : -frame.Near / depthRange * (1f - scale);
-            var cb = new AdvancedSsrCb
-            {
-                InvViewProj = frame.InvViewProj,
-                ViewProj = frame.ViewProj,
-                CameraPos = new Vec4(frame.Eye, ortho ? 1f : 0f),
-                ScreenSize = new Vec4(frame.Width, frame.Height, 1f / frame.Width, 1f / frame.Height),
-                Params0 = new Vec4(ssr.MaxRaySteps, scale, ssr.MinSmoothness, ssr.SmoothnessFadeStart),
-                Params1 = new Vec4(ssr.ScreenFadeDistance, ssr.MaxRayDistance, bias, ssr.Intensity),
-                SkyAndDefault = new Vec4(ssr.ReflectSky ? 1f : 0f, frame.Near, frame.Far, 0f)
-            };
-            _device.UpdateBuffer<AdvancedSsrCb>(_litSsrCb, [cb]);
             _device.SetRenderPass(new PreviewRenderPassDesc(_opaqueCopy.Image, default, _litSsrPipeline, 0, 0, frame.Width, frame.Height));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
-            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, AdvancedSsrCb.Slot, _litSsrCb);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _target);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, LitSsrPassCb.Slot, _litSsrCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, colorPyramid);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _depthTexture);
             _device.SetTextures(ShaderPreviewProgramKind.Pixel, 2, targets);
             _device.SetTextures(ShaderPreviewProgramKind.Pixel, 5, levels);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 9, skyCube);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
             _device.DrawVertices(3);
             _device.ClearBindings();
@@ -149,8 +260,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _opaqueCopy = _opaqueCopy with { Image = source };
             _opaqueCopyVersion++;
             LastSsrSceneInputs = new ScreenSpaceReflectionSceneInputs(
-                targets[0], true, 0f, true, _depthTexture, new(frame.Width, frame.Height, levels.Length + 1, true),
-                default, false, 0f, default);
+                targets[0], true, 0f, true, _depthTexture, new(frame.Width, frame.Height, levels.Length + 1, reversedZ),
+                default, false, 0f, _motionTracker.ActiveCamera.PreviousViewProj);
             LastFrameSsrActive = true;
             LastFrameAdvancedPostFxPassCount += levels.Length + 1;
         }
@@ -164,6 +275,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (_ssrDepthLevels != null)
                 foreach (var target in _ssrDepthLevels)
                     ReleaseTexture(target);
+            ReleaseSsrColorPyramid();
             _litSsrTargets = null;
             _subsurfaceSsrTargets = null;
             _ssrDepthLevels = null;

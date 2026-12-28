@@ -39,16 +39,20 @@ internal sealed unsafe partial class VulkanPreviewDevice
             ? PreviewTextureFormat.Bgra8Unorm
             : desc.Format;
         ResolvedVkFormat fmt = _formats.ResolveTextureFormat(effectiveFormat, desc.Srgb, desc.Dimension, desc.IncludeStencil);
+        bool isRenderTargetMipTarget = desc.Usage.HasFlag(PreviewTextureUsage.RenderTarget)
+            && desc.Dimension is ShaderPreviewTextureDimension.Texture2D
+                or ShaderPreviewTextureDimension.Cube
+                or ShaderPreviewTextureDimension.TextureCubeArray
+                or ShaderPreviewTextureDimension.Texture2DArray;
         bool generateMips = desc.GenerateMips
-            && desc.Dimension == ShaderPreviewTextureDimension.Texture2D
             && desc.SampleCount <= 1
             && desc.MipLevels <= 1
             && (desc.Width > 1 || desc.Height > 1)
             && !fmt.IsCompressed
             && !fmt.IsDepth
-            && (effectiveFormat is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm
-                || (effectiveFormat == PreviewTextureFormat.Rgba16Float && initialData.IsEmpty &&
-                    (desc.Usage & PreviewTextureUsage.RenderTarget) != 0));
+            && ((desc.Dimension == ShaderPreviewTextureDimension.Texture2D
+                    && effectiveFormat is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm)
+                || isRenderTargetMipTarget);
         int effectiveMipLevels = generateMips
             ? PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height)
             : desc.MipLevels;
@@ -306,6 +310,26 @@ internal sealed unsafe partial class VulkanPreviewDevice
             && mips > 1
             && (subresources.IsEmpty || subresources.Length == 1)
             && (desc.Format is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm);
+        bool useBlitGeneratedMips = !use3d
+            && !useGeneratedMips
+            && desc.GenerateMips
+            && mips > 1
+            && desc.Usage.HasFlag(PreviewTextureUsage.RenderTarget)
+            && desc.Dimension is ShaderPreviewTextureDimension.Texture2D
+                or ShaderPreviewTextureDimension.Cube
+                or ShaderPreviewTextureDimension.TextureCubeArray
+                or ShaderPreviewTextureDimension.Texture2DArray;
+        if (useBlitGeneratedMips)
+        {
+            _context.QueryFormatFeatures(fmt.VkFormat, out var formatProps);
+            const uint linearBlit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            if ((formatProps.OptimalTilingFeatures & linearBlit) != linearBlit)
+                throw new NotSupportedException($"Vulkan cannot filter render target mipmaps for {desc.Format}.");
+        }
+        int blitSubStride = subresources.IsEmpty
+            ? 0
+            : (subresources.Length == layers ? 1 : (subresources.Length % layers == 0 ? subresources.Length / layers : 1));
 
         if (use3d)
         {
@@ -333,6 +357,20 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     totalStagingBytes = AlignUp(totalStagingBytes, 16UL) + (ulong)checked(w * h * 4);
                 }
                 uploadCount = mips;
+            }
+        }
+        else if (useBlitGeneratedMips)
+        {
+            for (int layer = 0; layer < layers; layer++)
+            {
+                if (subresources.IsEmpty && layer > 0) continue;
+                int subIndex = subresources.IsEmpty ? 0 : layer * blitSubStride;
+                if (!subresources.IsEmpty && (uint)subIndex >= (uint)subresources.Length) continue;
+                ReadOnlySpan<byte> slice = GetSubresourceSlice(initialData, subresources, subIndex);
+                if (slice.IsEmpty) continue;
+                int byteCount = GetPreparedByteCount2D(fmt, slice, desc.Width, desc.Height);
+                totalStagingBytes = AlignUp(totalStagingBytes, 16UL) + (ulong)byteCount;
+                uploadCount++;
             }
         }
         else
@@ -431,6 +469,37 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     }
                 }
             }
+            else if (useBlitGeneratedMips)
+            {
+                for (int layer = 0; layer < layers; layer++)
+                {
+                    if (subresources.IsEmpty && layer > 0) continue;
+                    int subIndex = subresources.IsEmpty ? 0 : layer * blitSubStride;
+                    if (!subresources.IsEmpty && (uint)subIndex >= (uint)subresources.Length) continue;
+                    ReadOnlySpan<byte> slice = GetSubresourceSlice(initialData, subresources, subIndex);
+                    if (slice.IsEmpty) continue;
+
+                    int byteCount = GetPreparedByteCount2D(fmt, slice, desc.Width, desc.Height);
+                    ulong alignedOffset = AlignUp(cursor, 16UL);
+                    PrepareUploadBytes2DInto(desc.Format, fmt, slice, desc.Width, desc.Height,
+                        new Span<byte>((byte*)stage.MappedPtr + alignedOffset, byteCount));
+                    regions[regionIndex++] = new VkBufferImageCopy
+                    {
+                        BufferOffset = stage.Offset + alignedOffset,
+                        BufferRowLength = 0,
+                        BufferImageHeight = 0,
+                        ImageSubresource = new VkImageSubresourceLayers
+                        {
+                            AspectMask = fmt.AspectMask,
+                            MipLevel = 0,
+                            BaseArrayLayer = (uint)layer,
+                            LayerCount = 1
+                        },
+                        ImageExtent = new VkExtent3D { Width = (uint)desc.Width, Height = (uint)desc.Height, Depth = 1 }
+                    };
+                    cursor = alignedOffset + (ulong)byteCount;
+                }
+            }
             else
             {
                 for (int layer = 0; layer < layers; layer++)
@@ -481,8 +550,18 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 _dev.CmdCopyBufferToImage(cmd, stage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     (uint)regionIndex, pRegions);
             }
-            _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                finalLayout, (uint)mips, tex.ArrayLayers);
+            if (useBlitGeneratedMips)
+            {
+                RecordBlitMipChain(cmd, tex.Image, desc.Width, desc.Height, (uint)mips, tex.ArrayLayers,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    finalLayout, (uint)mips, tex.ArrayLayers);
+            }
+            else
+            {
+                _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    finalLayout, (uint)mips, tex.ArrayLayers);
+            }
             tex.CurrentLayout = finalLayout;
             tex.LastUsedInBatchSeq = _batch.Sequence;
         }
@@ -587,12 +666,63 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
     }
 
+    private void RecordBlitMipChain(
+        nint cmd,
+        ulong image,
+        int baseWidth,
+        int baseHeight,
+        uint mipCount,
+        uint layers,
+        uint mip0Layout,
+        uint restLayout)
+    {
+        const uint aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        if (mip0Layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        {
+            _context.TransitionImageLayout(cmd, image, aspect, mip0Layout,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, layers);
+        }
+        if (mipCount > 1 && restLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+        {
+            _context.TransitionImageLayout(cmd, image, aspect, restLayout,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mipCount - 1, layers, baseMipLevel: 1);
+        }
+        int width = baseWidth, height = baseHeight;
+        for (uint level = 1; level < mipCount; level++)
+        {
+            int w = Math.Max(1, width / 2), h = Math.Max(1, height / 2);
+            var blit = new VkImageBlit
+            {
+                SrcSubresource = new VkImageSubresourceLayers { AspectMask = aspect, MipLevel = level - 1, BaseArrayLayer = 0, LayerCount = layers },
+                SrcOffsets1 = new VkOffset3D { X = width, Y = height, Z = 1 },
+                DstSubresource = new VkImageSubresourceLayers { AspectMask = aspect, MipLevel = level, BaseArrayLayer = 0, LayerCount = layers },
+                DstOffsets1 = new VkOffset3D { X = w, Y = h, Z = 1 }
+            };
+            _dev.CmdBlitImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+            _context.TransitionImageLayout(cmd, image, aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, layers, baseMipLevel: level);
+            width = w;
+            height = h;
+        }
+    }
+
     public void GenerateTextureMips(GpuTextureHandle texture)
     {
         var tex = _resources.GetTexture(texture);
-        if (!tex.Desc.GenerateMips || tex.Desc.MipLevels <= 1 || tex.ArrayLayers != 1 ||
+        if (!tex.Desc.GenerateMips || tex.Desc.MipLevels <= 1 ||
+            tex.Desc.Dimension is not (ShaderPreviewTextureDimension.Texture2D
+                or ShaderPreviewTextureDimension.Cube
+                or ShaderPreviewTextureDimension.TextureCubeArray
+                or ShaderPreviewTextureDimension.Texture2DArray) ||
+            tex.Format.IsCompressed || tex.Format.IsDepth || tex.SampleCountBits != VK_SAMPLE_COUNT_1_BIT ||
             (tex.Desc.Usage & PreviewTextureUsage.RenderTarget) == 0)
             throw new InvalidOperationException("The Vulkan render target has no mip chain.");
+        _context.QueryFormatFeatures(tex.Format.VkFormat, out var formatProps);
+        const uint linearBlit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((formatProps.OptimalTilingFeatures & linearBlit) != linearBlit)
+            throw new NotSupportedException($"Vulkan cannot filter render target mipmaps for {tex.Desc.Format}.");
         if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
         {
             WaitForCompute();
@@ -601,30 +731,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
         MaterializePendingClear(tex);
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
-        const uint aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-        uint count = (uint)tex.Desc.MipLevels;
-        _context.TransitionImageLayout(cmd, tex.Image, aspect, tex.CurrentLayout,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, 1);
-        _context.TransitionImageLayout(cmd, tex.Image, aspect, tex.CurrentLayout,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count - 1, 1, baseMipLevel: 1);
-        int width = tex.Desc.Width, height = tex.Desc.Height;
-        for (uint level = 1; level < count; level++)
-        {
-            int w = Math.Max(1, width / 2), h = Math.Max(1, height / 2);
-            var blit = new VkImageBlit
-            {
-                SrcSubresource = new VkImageSubresourceLayers { AspectMask = aspect, MipLevel = level - 1, LayerCount = 1 },
-                SrcOffsets1 = new VkOffset3D { X = width, Y = height, Z = 1 },
-                DstSubresource = new VkImageSubresourceLayers { AspectMask = aspect, MipLevel = level, LayerCount = 1 },
-                DstOffsets1 = new VkOffset3D { X = w, Y = h, Z = 1 }
-            };
-            _dev.CmdBlitImage(cmd, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-            _context.TransitionImageLayout(cmd, tex.Image, aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, 1, baseMipLevel: level);
-            width = w;
-            height = h;
-        }
+        RecordBlitMipChain(cmd, tex.Image, tex.Desc.Width, tex.Desc.Height, (uint)tex.Desc.MipLevels, tex.ArrayLayers,
+            tex.CurrentLayout, tex.CurrentLayout);
         tex.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         tex.LastUsedInBatchSeq = _batch.Sequence;
     }
