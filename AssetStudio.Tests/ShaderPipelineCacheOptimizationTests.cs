@@ -800,7 +800,7 @@ public sealed class ShaderPipelineCacheOptimizationTests
     }
 
     [Fact]
-    public void PreparationPlanner_PrioritizesVisibleActiveItemsAndScalesConcurrencyWithoutCap()
+    public void PreparationPlanner_PreservesActiveSceneOrderAndScalesConcurrencyWithoutCap()
     {
         Assert.Equal(16, Scene3DShaderWavePlanner.ResolvePrepConcurrency(isAssetStreamingActive: false, processorCount: 16));
         Assert.Equal(32, Scene3DShaderWavePlanner.ResolvePrepConcurrency(isAssetStreamingActive: false, processorCount: 32));
@@ -819,18 +819,11 @@ public sealed class ShaderPipelineCacheOptimizationTests
             Items = [offscreenActive, visibleInactive, visibleActiveFar, visibleActiveNear, offscreenInactive]
         };
 
-        var initialView = new Scene3DShaderViewItem[]
-        {
-            new(visibleInactive, System.Numerics.Matrix4x4.Identity, ViewDepth: 1.0f),
-            new(visibleActiveFar, System.Numerics.Matrix4x4.Identity, ViewDepth: 50.0f),
-            new(visibleActiveNear, System.Numerics.Matrix4x4.Identity, ViewDepth: 5.0f)
-        };
+        var orderedWithInactive = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, includeInactive: true);
+        Assert.Equal([0, 2, 3, 1, 4], orderedWithInactive.Select(static i => i.Index).ToArray());
 
-        var orderedWithInactive = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, initialView, includeInactive: true);
-        Assert.Equal([3, 2, 0, 1, 4], orderedWithInactive.Select(static i => i.Index).ToArray());
-
-        var orderedActiveOnly = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, initialView, includeInactive: false);
-        Assert.Equal([3, 2, 0], orderedActiveOnly.Select(static i => i.Index).ToArray());
+        var orderedActiveOnly = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, includeInactive: false);
+        Assert.Equal([0, 2, 3], orderedActiveOnly.Select(static i => i.Index).ToArray());
 
         var directionalOnly = new Scene3DLightInfo[]
         {

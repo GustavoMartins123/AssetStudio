@@ -318,12 +318,11 @@ public sealed class Scene3DShaderCompositeTests
         vm.EnableShadows = false;
         var culled = control.CaptureScene3DShaderViewRequest()!;
         Assert.Equal(33, culled.Items.Count);
-        var preparationOrder = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, culled.Items);
+        var preparationOrder = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot);
         Assert.Equal(snapshot.Items.Count, preparationOrder.Count);
-        Assert.Equal(culled.Items.Select(entry => entry.Item.Index).Order(),
-            preparationOrder.Take(33).Select(item => item.Index).Order());
-        Assert.Equal(snapshot.Items.Select(item => item.Index).Order(), preparationOrder.Select(item => item.Index).Order());
-        Assert.Equal(snapshot.Items, Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, []));
+        Assert.Equal(snapshot.Items, preparationOrder);
+        Assert.Equal(33, preparationOrder.Intersect(culled.Items.Select(entry => entry.Item)).Count());
+        Assert.Equal(31, preparationOrder.Except(culled.Items.Select(entry => entry.Item)).Count());
         vm.EnableShadows = true;
         Assert.Equal(0, culler.RasterizedTriangleCount);
 

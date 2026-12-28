@@ -308,12 +308,11 @@ internal sealed class Scene3DEnvironmentCoordinator
 
             if (initialLightmapQueue is { Count: > 0 })
             {
-                var orderedLightmaps = SceneLightmapPlanner.OrderLightmapsByViewDepth(initialLightmapQueue, request.Items);
                 await LoadLightmapEntriesAsync(
                     worker,
                     session,
                     cache,
-                    orderedLightmaps,
+                    initialLightmapQueue,
                     effectiveLinearColorSpace,
                     generation,
                     reclaimLohPerLightmap: true,

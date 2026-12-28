@@ -20,69 +20,8 @@ internal sealed class SceneStreamState
 
     private Activity _current = new(0, null);
     private volatile bool _isSuspendedForHiddenTab;
-    private Func<Scene3DPreviewSnapshot, Scene3DUniqueMesh, GpuResidencySignals>? _meshResidencySignalSelector;
-    private Func<Scene3DPreviewSnapshot, Scene3DTextureRef, GpuResidencySignals>? _textureResidencySignalSelector;
-    private Func<CancellationToken, CancellationTokenSource>? _linkedBatchCtsFactory;
-    private Func<long>? _priorityEpochProvider;
-    private Func<Scene3DPreviewSnapshot, Scene3DTextureRef, bool>? _shouldUpgradeTextureToFullRes;
     internal Activity Current => Volatile.Read(ref _current);
     public long Generation => Current.Generation;
-    public bool HasStreamingPriority => Volatile.Read(ref _meshResidencySignalSelector) != null;
-    public long PriorityEpoch => Volatile.Read(ref _priorityEpochProvider)?.Invoke() ?? 0L;
-
-    public void BindStreamingPriority(SceneStreamingPriorityController? controller)
-    {
-        if (controller == null)
-        {
-            ClearStreamingPriority();
-            return;
-        }
-
-        Volatile.Write(ref _meshResidencySignalSelector, controller.BuildMeshResidencySignals);
-        Volatile.Write(ref _textureResidencySignalSelector, controller.BuildTextureResidencySignals);
-        Volatile.Write(ref _linkedBatchCtsFactory, controller.CreateLinkedBatchCts);
-        Volatile.Write(ref _priorityEpochProvider, () => controller.PriorityEpoch);
-        Volatile.Write(ref _shouldUpgradeTextureToFullRes, (snap, tex) =>
-        {
-            var key = controller.EvaluateTexturePriority(snap, tex);
-            return key.IsWalkProtected || key.IsVisibleInFrustum || key.IsSelected || key.IsNearOrLookAhead || key.IsActiveRegionResource;
-        });
-    }
-
-    public void ClearStreamingPriority()
-    {
-        Volatile.Write(ref _meshResidencySignalSelector, null);
-        Volatile.Write(ref _textureResidencySignalSelector, null);
-        Volatile.Write(ref _linkedBatchCtsFactory, null);
-        Volatile.Write(ref _priorityEpochProvider, null);
-        Volatile.Write(ref _shouldUpgradeTextureToFullRes, null);
-    }
-
-    public Func<Scene3DUniqueMesh, GpuResidencySignals>? CreateMeshResidencySelector(Scene3DPreviewSnapshot snapshot)
-    {
-        var selector = Volatile.Read(ref _meshResidencySignalSelector);
-        return selector != null ? mesh => selector(snapshot, mesh) : null;
-    }
-
-    public Func<Scene3DTextureRef, GpuResidencySignals>? CreateTextureResidencySelector(Scene3DPreviewSnapshot snapshot)
-    {
-        var selector = Volatile.Read(ref _textureResidencySignalSelector);
-        return selector != null ? tex => selector(snapshot, tex) : null;
-    }
-
-    public Func<Scene3DTextureRef, bool>? CreateFullResTextureUpgradeFilter(Scene3DPreviewSnapshot snapshot)
-    {
-        var filter = Volatile.Read(ref _shouldUpgradeTextureToFullRes);
-        return filter != null ? tex => filter(snapshot, tex) : null;
-    }
-
-    public CancellationTokenSource CreateLinkedBatchCts(CancellationToken sessionToken)
-    {
-        var factory = Volatile.Read(ref _linkedBatchCtsFactory);
-        return factory != null
-            ? factory(sessionToken)
-            : CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
-    }
     public bool IsAssetStreamingActive => Volatile.Read(ref Current.Assets) > 0;
     public bool IsMeshStreamingActive => Volatile.Read(ref Current.Meshes) > 0;
     public bool IsSuspendedForHiddenTab

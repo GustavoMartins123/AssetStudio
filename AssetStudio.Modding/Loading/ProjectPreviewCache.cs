@@ -1046,7 +1046,7 @@ namespace AssetStudio.Modding
             => format is TextureFormat.DXT5 or TextureFormat.DXT5Crunched
                 || NormalMapReconstruction.IsAstcFormat(format);
 
-        private static SkiaSharp.SKBitmap? DecodeTexturePreviewBitmap(Texture2D texture, bool forceNormalMapUnpack)
+        internal static SkiaSharp.SKBitmap? DecodeTexturePreviewBitmap(Texture2D texture, bool forceNormalMapUnpack)
         {
             if (forceNormalMapUnpack && IsPixelHeuristicNormalFormat(texture.m_TextureFormat))
             {

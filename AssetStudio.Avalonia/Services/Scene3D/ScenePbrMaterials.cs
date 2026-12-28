@@ -1,11 +1,13 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
@@ -81,6 +83,9 @@ internal static class ScenePbrMaterials
         int normVer = item.NormalTextureIndex >= 0 && textureMeta.TryGetValue(item.NormalTextureIndex, out var nm) ? nm.Version : 0;
         int maskVer = item.MaskTextureIndex >= 0 && textureMeta.TryGetValue(item.MaskTextureIndex, out var mm) ? mm.Version : 0;
         int emisVer = item.EmissionTextureIndex >= 0 && textureMeta.TryGetValue(item.EmissionTextureIndex, out var em) ? em.Version : 0;
+        int detailAlbedoVer = item.DetailAlbedoTextureIndex >= 0 && textureMeta.TryGetValue(item.DetailAlbedoTextureIndex, out var da) ? da.Version : 0;
+        int detailNormalVer = item.DetailNormalTextureIndex >= 0 && textureMeta.TryGetValue(item.DetailNormalTextureIndex, out var dn) ? dn.Version : 0;
+        int heightVer = item.HeightTextureIndex >= 0 && textureMeta.TryGetValue(item.HeightTextureIndex, out var ht) ? ht.Version : 0;
         int hdrpVer = 0;
         if (item.HdrpLit is { } lit)
         {
@@ -92,7 +97,8 @@ internal static class ScenePbrMaterials
                 }
             }
         }
-        return new Scene3DFallbackMaterialTextureSignature(baseVer, normVer, maskVer, emisVer, hdrpVer);
+        return new Scene3DFallbackMaterialTextureSignature(
+            baseVer, normVer, maskVer, emisVer, hdrpVer, detailAlbedoVer, detailNormalVer, heightVer);
     }
 
     public static FallbackPbrMaterialData BuildFallbackPbrMaterialData(
@@ -1201,6 +1207,50 @@ internal static class ScenePbrMaterials
             Buffer.BlockCopy(src, y * rowBytes, flipped, (height - 1 - y) * rowBytes, rowBytes);
         }
         return flipped;
+    }
+
+    internal static void FlipOwnedRgbaRowsVertically(byte[] pixels, int width, int height)
+    {
+        int rowBytes = checked(width * 4);
+        if (width <= 0 || height <= 0 || pixels.Length != checked(rowBytes * height))
+            throw new InvalidDataException("Invalid RGBA texture dimensions.");
+        if (height == 1) return;
+        byte[] row = ArrayPool<byte>.Shared.Rent(rowBytes);
+        try
+        {
+            for (int y = 0; y < height / 2; y++)
+            {
+                var top = pixels.AsSpan(y * rowBytes, rowBytes);
+                var bottom = pixels.AsSpan((height - 1 - y) * rowBytes, rowBytes);
+                top.CopyTo(row);
+                bottom.CopyTo(top);
+                row.AsSpan(0, rowBytes).CopyTo(bottom);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(row);
+        }
+    }
+
+    internal static bool HasTransparentHighPrecisionPixels(ShaderPreviewTexture texture)
+    {
+        if (texture.Format is not (PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.Rgba32Float))
+            return false;
+        int components = checked(texture.Width * texture.Height * 4);
+        if (texture.Format == PreviewTextureFormat.Rgba16Float)
+        {
+            var pixels = MemoryMarshal.Cast<byte, Half>(texture.Pixels.AsSpan())[..components];
+            for (int i = 3; i < pixels.Length; i += 4)
+                if (pixels[i] < (Half)1) return true;
+        }
+        else
+        {
+            var pixels = MemoryMarshal.Cast<byte, float>(texture.Pixels.AsSpan())[..components];
+            for (int i = 3; i < pixels.Length; i += 4)
+                if (pixels[i] < 1f) return true;
+        }
+        return false;
     }
 
     public static bool HasTransparentPixels(byte[]? rgbaBytes)

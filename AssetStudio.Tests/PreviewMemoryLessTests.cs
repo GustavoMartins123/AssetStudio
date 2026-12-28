@@ -415,7 +415,6 @@ public sealed class PreviewMemoryLessTests
                 var sel = Scene3DShaderWavePlanner.SelectPrepWave(
                     snapshot,
                     items,
-                    currentVisibleItems: null,
                     startIndex,
                     includeInactive: false,
                     meshStreamingActive: false,

@@ -45,7 +45,10 @@ namespace AssetStudio.Avalonia
         bool Uses2DRenderer = false,
         bool EnableGpuOcclusionCulling = false,
         Scene3DWalkAvatarGpuPayload? WalkAvatar = null,
-        Scene3DDiagnosticBufferMode DiagnosticBufferMode = Scene3DDiagnosticBufferMode.None);
+        Scene3DDiagnosticBufferMode DiagnosticBufferMode = Scene3DDiagnosticBufferMode.None)
+    {
+        internal IReadOnlyList<Scene3DRenderItem>? ActivatedItems { get; init; }
+    }
 
     public partial class MeshPreviewControl
     {
@@ -1110,6 +1113,7 @@ void main()
             int culledOcclusion = 0;
             var visible = AcquireSceneShaderViewItemBuffer(snapshot, Math.Min(Math.Max(scanCount, 64), 2048));
             HashSet<int>? liveEditedItems = null;
+            List<Scene3DRenderItem>? activatedItems = null;
             float activeShadowDistance = ResolveActiveShadowDistance(snapshot.Environment, effectiveLighting.MainLightInfo, camera.NearPlane, camera.FarPlane);
             float shadowOnlyMaxDistSq = activeShadowDistance * activeShadowDistance;
 
@@ -1487,6 +1491,11 @@ void main()
                         continue;
                     }
 
+                    if (!item.IsActive && transformOverride.IsActive)
+                    {
+                        (activatedItems ??= []).Add(item);
+                    }
+
                     if (hasLodMasks && !accelerator.PassesLodMask(slot, activeLodMasks))
                     {
                         continue;
@@ -1756,7 +1765,10 @@ void main()
                 Uses2DRenderer: vm.Uses2DRenderer,
                 EnableGpuOcclusionCulling: filters.EnableOcclusionCulling,
                 WalkAvatar: walkAvatar,
-                DiagnosticBufferMode: _scene3DDiagnosticBufferMode);
+                DiagnosticBufferMode: _scene3DDiagnosticBufferMode)
+            {
+                ActivatedItems = activatedItems,
+            };
         }
 
         private static float ResolveActiveShadowDistance(

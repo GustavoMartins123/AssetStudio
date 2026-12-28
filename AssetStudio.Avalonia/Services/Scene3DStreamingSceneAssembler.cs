@@ -1096,7 +1096,7 @@ public static class Scene3DStreamingSceneAssembler
             onProgress?.Invoke(streamedCount, totalToStream);
         }
 
-        var orderedBundles = BuildPrioritizedMeshBundleOrder(snapshot, byDiskPath, residencySignalSelector);
+        var orderedBundles = BuildMeshBundleOrder(byDiskPath, residencySignalSelector);
         for (int bIdx = 0; bIdx < orderedBundles.Count; bIdx++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1322,8 +1322,7 @@ public static class Scene3DStreamingSceneAssembler
         }
     }
 
-    private static List<(string DiskPath, List<Scene3DUniqueMesh> Entries)> BuildPrioritizedMeshBundleOrder(
-        Scene3DPreviewSnapshot snapshot,
+    private static List<(string DiskPath, List<Scene3DUniqueMesh> Entries)> BuildMeshBundleOrder(
         Dictionary<string, List<Scene3DUniqueMesh>> byDiskPath,
         Func<Scene3DUniqueMesh, GpuResidencySignals>? residencySignalSelector)
     {
@@ -1333,61 +1332,13 @@ public static class Scene3DStreamingSceneAssembler
             return result;
         }
 
-        if (byDiskPath.Count == 1)
+        if (byDiskPath.Count == 1 || residencySignalSelector == null)
         {
             foreach (var kv in byDiskPath)
             {
                 result.Add((kv.Key, kv.Value));
             }
             return result;
-        }
-
-        Dictionary<int, GpuResidencySignals>? derivedByMeshIndex = null;
-        if (residencySignalSelector == null && snapshot.Items.Count > 0)
-        {
-            derivedByMeshIndex = new Dictionary<int, GpuResidencySignals>();
-            var min = snapshot.FocusBoundsMin;
-            var max = snapshot.FocusBoundsMax;
-            if (min == max)
-            {
-                min = snapshot.BoundsMin;
-                max = snapshot.BoundsMax;
-            }
-            var focusCenter = (min + max) * 0.5f;
-            for (int i = 0; i < snapshot.Items.Count; i++)
-            {
-                var item = snapshot.Items[i];
-                if (item == null || item.MeshIndex < 0)
-                {
-                    continue;
-                }
-                bool isVisible = item.IsActive && !item.IsCollider;
-                var center = (item.WorldMin + item.WorldMax) * 0.5f;
-                float distSq = System.Numerics.Vector3.DistanceSquared(focusCenter, center);
-                if (!float.IsFinite(distSq))
-                {
-                    distSq = float.PositiveInfinity;
-                }
-
-                if (!derivedByMeshIndex.TryGetValue(item.MeshIndex, out var existing))
-                {
-                    derivedByMeshIndex[item.MeshIndex] = new GpuResidencySignals(
-                        IsCurrentlyVisible: isVisible,
-                        IsUsedBySelectedObject: false,
-                        IsNeededForNextFrame: isVisible,
-                        ActiveOperationCount: 0,
-                        CameraDistanceSq: distSq);
-                }
-                else
-                {
-                    derivedByMeshIndex[item.MeshIndex] = existing with
-                    {
-                        IsCurrentlyVisible = existing.IsCurrentlyVisible || isVisible,
-                        IsNeededForNextFrame = existing.IsNeededForNextFrame || isVisible,
-                        CameraDistanceSq = MathF.Min(existing.CameraDistanceSq, distSq)
-                    };
-                }
-            }
         }
 
         var scored = new (string DiskPath, List<Scene3DUniqueMesh> Entries, GpuResidencySignals Signals)[byDiskPath.Count];
@@ -1399,21 +1350,7 @@ public static class Scene3DStreamingSceneAssembler
             bool hasBest = false;
             for (int i = 0; i < entries.Count; i++)
             {
-                var mesh = entries[i];
-                GpuResidencySignals candidate;
-                if (residencySignalSelector != null)
-                {
-                    candidate = residencySignalSelector(mesh);
-                }
-                else if (derivedByMeshIndex != null && derivedByMeshIndex.TryGetValue(mesh.MeshIndex, out var derived))
-                {
-                    candidate = derived;
-                }
-                else
-                {
-                    candidate = default;
-                }
-
+                var candidate = residencySignalSelector(entries[i]);
                 if (!hasBest || GpuResidencyManager.ComparePriority(in candidate, in best) > 0)
                 {
                     best = candidate;

@@ -92,7 +92,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
 
     public Scene3DShaderTransitionGate TransitionGate { get; } = new();
     public Scene3DShaderResizeDebouncer ResizeDebouncer { get; } = new();
-    public SceneStreamingPriorityController StreamingPriority { get; } = new();
+    public long EvictionRevision { get; set; }
     public Stopwatch Clock { get; } = new();
 
     public bool DeferShaderViewStartDuringSceneLoad { get; set; }
@@ -383,6 +383,12 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
             {
                 (UseSrgbSlot(item.EmissionTextureIndex, slotRequestsSrgb: true) ? srgb : linear).Add(item.EmissionTextureIndex);
             }
+            if (item.DetailAlbedoTextureIndex >= 0)
+            {
+                (UseSrgbSlot(item.DetailAlbedoTextureIndex, slotRequestsSrgb: true) ? srgb : linear).Add(item.DetailAlbedoTextureIndex);
+            }
+            if (item.DetailNormalTextureIndex >= 0) linear.Add(item.DetailNormalTextureIndex);
+            if (item.HeightTextureIndex >= 0) linear.Add(item.HeightTextureIndex);
             if (item.NormalTextureIndex >= 0)
             {
                 linear.Add(item.NormalTextureIndex);
@@ -403,7 +409,10 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
             }
         }
 
-        return new Scene3DStreamTextureUsageMap(snapshot, srgb, linear, baseMaps);
+        var preserveAlpha = new HashSet<int>();
+        foreach (var texture in snapshot.UniqueTextures)
+            if (texture.PreserveAlpha) preserveAlpha.Add(texture.TextureIndex);
+        return new Scene3DStreamTextureUsageMap(snapshot, srgb, linear, baseMaps, preserveAlpha);
     }
 
     public Scene3DStreamTextureUsageMap EnsureStreamCacheBoundToSnapshot(Scene3DPreviewSnapshot snapshot)
@@ -650,7 +659,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
                 DeferredPendingFastMeshIndices.Clear();
                 PendingFastMeshBytes = 0;
             }
-            StreamingPriority.BindSnapshot(null);
+            EvictionRevision = 0;
         }
 
         DrawStateSnapshot = Scene3DShaderDrawStateSnapshot.Empty;
@@ -716,7 +725,6 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         try { session?.Dispose(); } catch { }
 
         ClearSceneState(clearStreamCaches: true);
-        StreamingPriority.Dispose();
         Clock.Reset();
         FastMeshConvertGate.Dispose();
     }

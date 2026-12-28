@@ -1852,7 +1852,7 @@ public sealed class ProjectAndTabIsolationTests
         public Task ResetGpuSurfaceAsync() => Task.CompletedTask;
         public Task PresentD3D11FrameAsync(Scene3DShaderFrame frame, long? rendererAdapterLuid, int generation, long presentSeq) => Task.CompletedTask;
         public Task PresentVulkanFrameAsync(AssetStudio.Avalonia.Services.Vulkan.VulkanZeroCopyFramePacket packet, Scene3DShaderViewWorker worker, int generation, long presentSeq) => Task.CompletedTask;
-        public void StreamTexturesForFallbackEdits(Scene3DPreviewSnapshot snapshot, Func<bool> shouldCancel, Func<int, bool> textureIndexFilter, Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>> onTextureBatch, CancellationToken cancellationToken) { }
+        public void StreamTexturesForFallbackEdits(Scene3DPreviewSnapshot snapshot, Func<bool> shouldCancel, Func<int, bool> textureIndexFilter, Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>> onTextureBatch, Action<IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)>> onHighPrecisionTextureBatch, CancellationToken cancellationToken) { }
     }
 
     private sealed class MinimalScene3DHostFake : IScene3DHost
@@ -1908,7 +1908,7 @@ public sealed class ProjectAndTabIsolationTests
         public (bool Meshes, bool Textures) DeferScene3DInspectionAssets(Scene3DPreviewSnapshot snapshot, bool streamMeshes) => (false, false);
         public void ApplyScene3DMeshBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch, bool forceGlUpload = false) { }
         public long GetPendingScene3DMeshUploadBytes() => 0;
-        public int GetPendingScene3DTextureUploadCount() => 0;
+        public long GetPendingScene3DTextureUploadBytes() => 0;
         public void ApplyScene3DTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch, bool forceGlUpload = false) { }
         public void NotifyDeferredGlFallbackSyncCompleted(Scene3DPreviewSnapshot snapshot, bool syncedMeshes, bool syncedTextures, bool completedSuccessfully) { }
         public void OnScene3DMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot) { }

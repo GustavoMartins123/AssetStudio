@@ -70,42 +70,41 @@ internal sealed class SceneIncrementalUploads(
     private ExecutionContextToken CaptureToken() => captureExecutionToken?.Invoke() ?? ExecutionContextToken.Empty;
     private bool IsTokenCurrent(ExecutionContextToken token) => isExecutionTokenCurrent?.Invoke(token) ?? true;
 
-    private void DispatchFallbackTextureGpuUploads(
+    private readonly record struct EditTextureUpload(
+        int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha,
+        ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex);
+
+    private void DispatchFallbackTextureGpuUploads<T>(
         Scene3DShaderViewWorker worker,
-        Scene3DPreviewSnapshot snapshot,
-        Scene3DStreamTextureUsageMap usageMap,
-        IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch,
+        Scene3DStreamTextureUsageMap usage,
+        IReadOnlyList<T> batch,
+        Func<Scene3DStreamTextureUsageMap, int, T, EditTextureUpload> prepare,
         int generation,
         CancellationToken prepToken,
         ExecutionContextToken executionToken)
     {
-        if (batch == null || batch.Count == 0 || _state.IsSuspendedForHiddenTab || !IsTokenCurrent(executionToken))
-        {
-            return;
-        }
-
+        var snapshot = usage.Snapshot;
         int snapshotHash = RuntimeHelpers.GetHashCode(snapshot);
-        var uploadTask = Task.Run(async () =>
+        for (int i = 0; i < batch.Count; i++)
         {
-            List<(int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha, ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex)> prepared;
+            if (!_state.AcceptsWave(generation, snapshot, prepToken) || !IsTokenCurrent(executionToken)) return;
             try
             {
-                prepared = PrepareFallbackTextureUploads(snapshot, batch, usageMap, snapshotHash, prepToken);
-                if (prepared.Count == 0)
+                var item = prepare(usage, snapshotHash, batch[i]);
+                // The synchronous decoder runs on a background producer. Keep ownership of the
+                // source pixels here until the render worker consumes them before decoding more.
+                worker.EnqueueUploadAsync(renderer =>
                 {
-                    return;
-                }
+                    if (!_state.AcceptsWave(generation, snapshot, prepToken) || !IsTokenCurrent(executionToken))
+                        throw new OperationCanceledException(prepToken);
+                    if (item.SrgbTex != null) renderer.UploadFallbackSceneTexture(item.TextureIndex, item.SrgbTex, srgb: true);
+                    if (item.LinearTex != null) renderer.UploadFallbackSceneTexture(item.TextureIndex, item.LinearTex, srgb: false);
+                }, prepToken).GetAwaiter().GetResult();
 
-                await worker.EnqueueUploadAsync(renderer =>
-                {
-                    for (int i = 0; i < prepared.Count; i++)
-                    {
-                        if (!_state.AcceptsWave(generation, snapshot, prepToken) || !IsTokenCurrent(executionToken)) throw new OperationCanceledException(prepToken);
-                        var item = prepared[i];
-                        if (item.SrgbTex != null) renderer.UploadFallbackSceneTexture(item.TextureIndex, item.SrgbTex, srgb: true);
-                        if (item.LinearTex != null) renderer.UploadFallbackSceneTexture(item.TextureIndex, item.LinearTex, srgb: false);
-                    }
-                }, prepToken).ConfigureAwait(false);
+                var meta = new Scene3DFallbackTextureMetadata(item.Width, item.Height, item.HasTransparentPixels,
+                    item.PreserveAlpha, item.SrgbTex != null, item.LinearTex != null,
+                    Interlocked.Increment(ref _state.FallbackTextureSeq));
+                PublishEditTextureMetadata(snapshot, item.TextureIndex, meta, generation, prepToken, executionToken);
             }
             catch (OperationCanceledException)
             {
@@ -122,113 +121,60 @@ internal sealed class SceneIncrementalUploads(
             }
             catch (Exception ex)
             {
-                logWarning("fallback-tex-upload", ex.Message, $"Fallback PBR texture upload skipped: {ex.Message}");
-                return;
+                logWarning("fallback-tex-upload", ex.Message, $"Scene texture upload failed: {ex.Message}");
             }
-
-            var uploadedMeta = BuildUploadedFallbackTextureMetadata(prepared);
-            _host.PostToUi(() =>
-            {
-                if (!_state.AcceptsWave(generation, snapshot, prepToken) || _host.IsClosingOrClosed || !IsTokenCurrent(executionToken)) return;
-                for (int i = 0; i < uploadedMeta.Length; i++)
-                {
-                    _state.FallbackTextureMeta[uploadedMeta[i].TextureIndex] = uploadedMeta[i].Meta;
-                }
-                _state.AssetsChanged = true;
-                tick();
-            }, Scene3DUiDispatchPriority.Normal);
-        }, prepToken);
-        TrackTask(uploadTask);
-        AsyncTaskObserver.Observe(uploadTask, "DispatchFallbackTextureGpuUploads");
+        }
     }
 
-    private List<(int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha, ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex)>
-        PrepareFallbackTextureUploads(
-            Scene3DPreviewSnapshot snapshot,
-            IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch,
-            Scene3DStreamTextureUsageMap usageMap,
-            int snapshotHash,
-            CancellationToken prepToken)
+    private void PublishEditTextureMetadata(Scene3DPreviewSnapshot snapshot, int index,
+        Scene3DFallbackTextureMetadata meta, int generation, CancellationToken prepToken, ExecutionContextToken executionToken)
     {
-        var directTextures = snapshot.DirectTexturesByIndex;
-        var prepared = new List<(int, int, int, bool, bool, ShaderPreviewTexture?, ShaderPreviewTexture?)>(batch.Count);
-        for (int i = 0; i < batch.Count; i++)
+        _host.PostToUi(() =>
         {
-            if (prepToken.IsCancellationRequested)
-            {
-                prepared.Clear();
-                return prepared;
-            }
-
-            var entry = batch[i];
-            bool isBaseMap = usageMap.BaseMapIndices.Contains(entry.TextureIndex);
-            bool needSrgb = usageMap.SrgbIndices.Contains(entry.TextureIndex);
-            bool needLinear = usageMap.LinearIndices.Contains(entry.TextureIndex);
-
-            Texture2D? directTex = null;
-            if (directTextures != null)
-            {
-                directTextures.TryGetValue(entry.TextureIndex, out directTex);
-            }
-            bool isLinearAuthored = directTex != null && directTex.m_ColorSpace == 0;
-            if (needSrgb && isLinearAuthored)
-            {
-                needSrgb = false;
-                needLinear = true;
-            }
-            if (!needSrgb && !needLinear)
-            {
-                needLinear = true;
-            }
-
-            bool hasTransparent = (entry.PreserveAlpha || isBaseMap)
-                && ScenePbrMaterials.HasTransparentPixels(entry.Rgba);
-
-            string baseKey = $"scene-fb-tex:{snapshotHash}:{entry.TextureIndex}";
-            if (directTex != null && SceneTextureStreamer.RequiresHighPrecisionDecode(directTex.m_TextureFormat))
-            {
-                try
-                {
-                    var hpTex = Shaders.Textures.ShaderTextureDecoder.ReadTexture(
-                        directTex, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: false);
-                    var keyedHp = hpTex with { AssetCacheKey = $"{baseKey}:hp" };
-                    prepared.Add((entry.TextureIndex, keyedHp.Width, keyedHp.Height, hasTransparent, entry.PreserveAlpha, null, keyedHp));
-                    continue;
-                }
-                catch
-                {
-                    // Fall back to standard RGBA8 upload if high-precision decode is unsupported for this asset.
-                }
-            }
-
-            byte[] bottomUp = ScenePbrMaterials.FlipRgbaRowsVertically(entry.Rgba, entry.Width, entry.Height);
-            var srgbTex = needSrgb
-                ? ScenePbrMaterials.CreateShaderPreviewTextureFromBottomUpRgba(bottomUp, entry.Width, entry.Height, srgb: true, $"{baseKey}:srgb")
-                : null;
-            var linTex = needLinear
-                ? ScenePbrMaterials.CreateShaderPreviewTextureFromBottomUpRgba(bottomUp, entry.Width, entry.Height, srgb: false, $"{baseKey}:lin")
-                : null;
-            prepared.Add((entry.TextureIndex, entry.Width, entry.Height, hasTransparent, entry.PreserveAlpha, srgbTex, linTex));
-        }
-
-        return prepared;
+            if (!_state.AcceptsWave(generation, snapshot, prepToken) || _host.IsClosingOrClosed || !IsTokenCurrent(executionToken)) return;
+            _state.FallbackTextureMeta[index] = meta;
+            _state.AssetsChanged = true;
+            tick();
+        }, Scene3DUiDispatchPriority.Normal);
     }
 
-    private (int TextureIndex, Scene3DFallbackTextureMetadata Meta)[] BuildUploadedFallbackTextureMetadata(
-        List<(int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha, ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex)> prepared)
+    private static EditTextureUpload PrepareHighPrecisionEditTexture(Scene3DStreamTextureUsageMap usage, int snapshotHash,
+        (int TextureIndex, ShaderPreviewTexture Texture) entry)
     {
-        var uploadedMeta = new (int TextureIndex, Scene3DFallbackTextureMetadata Meta)[prepared.Count];
-        for (int i = 0; i < prepared.Count; i++)
-        {
-            var item = prepared[i];
-            int version = Interlocked.Increment(ref _state.FallbackTextureSeq);
-            uploadedMeta[i] = (
-                item.TextureIndex,
-                new Scene3DFallbackTextureMetadata(
-                    item.Width, item.Height, item.HasTransparentPixels, item.PreserveAlpha,
-                    item.SrgbTex != null, item.LinearTex != null, version));
-        }
-        return uploadedMeta;
+        var (index, texture) = entry;
+        if (!PreviewTextureFormatInfo.IsUncompressedHighPrecisionFormat(texture.Format))
+            throw new InvalidOperationException($"Texture {index} did not retain its source precision.");
+        bool preserveAlpha = usage.PreserveAlphaIndices.Contains(index);
+        bool transparent = (preserveAlpha || usage.BaseMapIndices.Contains(index))
+            && ScenePbrMaterials.HasTransparentHighPrecisionPixels(texture);
+        var linear = texture with { AssetCacheKey = $"scene-fb-tex:{snapshotHash}:{index}:hp" };
+        return new EditTextureUpload(index, linear.Width, linear.Height, transparent, preserveAlpha, null, linear);
+    }
+
+    private static EditTextureUpload PrepareRgbaEditTexture(Scene3DStreamTextureUsageMap usage, int snapshotHash,
+        (int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha) entry)
+    {
+        var (index, rgba, width, height, preserveAlpha) = entry;
+        if (usage.Snapshot.DirectTexturesByIndex is { } direct && direct.TryGetValue(index, out var source)
+            && SceneTextureStreamer.RequiresHighPrecisionDecode(source.m_TextureFormat))
+            throw new InvalidOperationException($"Texture {index} requires a high-precision upload.");
+
+        bool needSrgb = usage.SrgbIndices.Contains(index);
+        bool needLinear = usage.LinearIndices.Contains(index);
+        if (!needLinear && !needSrgb)
+            throw new InvalidOperationException($"Texture {index} has no material binding.");
+
+        bool transparent = (preserveAlpha || usage.BaseMapIndices.Contains(index))
+            && ScenePbrMaterials.HasTransparentPixels(rgba);
+        string baseKey = $"scene-fb-tex:{snapshotHash}:{index}";
+        ScenePbrMaterials.FlipOwnedRgbaRowsVertically(rgba, width, height);
+        var srgb = needSrgb
+            ? ScenePbrMaterials.CreateShaderPreviewTextureFromBottomUpRgba(rgba, width, height, srgb: true, $"{baseKey}:srgb")
+            : null;
+        var linear = needLinear
+            ? ScenePbrMaterials.CreateShaderPreviewTextureFromBottomUpRgba(rgba, width, height, srgb: false, $"{baseKey}:lin")
+            : null;
+        return new EditTextureUpload(index, width, height, transparent, preserveAlpha, srgb, linear);
     }
 
     public void DispatchFastFallbackMeshUploads(
@@ -444,9 +390,11 @@ internal sealed class SceneIncrementalUploads(
             snapshot,
             () => !_state.AcceptsWave(generation, snapshot, prepToken) || !IsTokenCurrent(executionToken),
             neededTextures.Contains,
-            batch => DispatchFallbackTextureGpuUploads(worker, snapshot, usage, batch, generation, prepToken, executionToken),
+            batch => DispatchFallbackTextureGpuUploads(worker, usage, batch, PrepareRgbaEditTexture, generation, prepToken, executionToken),
+            batch => DispatchFallbackTextureGpuUploads(worker, usage, batch, PrepareHighPrecisionEditTexture, generation, prepToken, executionToken),
             prepToken), prepToken);
         TrackTask(task);
+        AsyncTaskObserver.Observe(task, nameof(StreamNeededTextures));
     }
 
     private static bool HasAnyFallbackMaterialTarget(
@@ -511,6 +459,9 @@ internal sealed class SceneIncrementalUploads(
             RequestTexture(item.NormalTextureIndex);
             RequestTexture(item.MaskTextureIndex);
             RequestTexture(item.EmissionTextureIndex);
+            RequestTexture(item.DetailAlbedoTextureIndex);
+            RequestTexture(item.DetailNormalTextureIndex);
+            RequestTexture(item.HeightTextureIndex);
             if (item.HdrpLit is { } lit)
             {
                 foreach (var map in lit.Maps) RequestTexture(map.TextureIndex);
@@ -548,6 +499,9 @@ internal sealed class SceneIncrementalUploads(
         Include(item.NormalTextureIndex);
         Include(item.MaskTextureIndex);
         Include(item.EmissionTextureIndex);
+        Include(item.DetailAlbedoTextureIndex);
+        Include(item.DetailNormalTextureIndex);
+        Include(item.HeightTextureIndex);
         if (item.HdrpLit is { } lit)
             foreach (var map in lit.Maps) Include(map.TextureIndex);
         return signature;

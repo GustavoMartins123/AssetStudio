@@ -46,7 +46,6 @@ public partial class MainWindow : ISceneRenderingHost
     private DispatcherTimer? _deferredPresentRetryTimer;
     private Scene3DRafCallbackSlot? _activeScene3DRafSlot;
     private Scene3DShaderAssetSession? _lastWalkProtectedAssetSession;
-    private long _lastObservedEvictionRevision;
     private int _deferredPresentRetryGeneration;
     private bool _scene3DShaderHooksAttached;
     private bool _scene3DShaderGlHooksAttached;
@@ -130,8 +129,8 @@ public partial class MainWindow : ISceneRenderingHost
         StopAndDetachScene3DShaderTimer();
     }
 
-    private void ClearStreamingContext() { _scene3DCoordinator?.State.Streams.ClearStreamingPriority(); _lastWalkProtectedAssetSession = null; }
-    private void BindStreamingContext(SceneRenderingCoordinator coordinator) { Scene3D.State.Streams.BindStreamingPriority(coordinator.State.StreamingPriority); SyncSelectedSceneItemToCoordinator(coordinator); }
+    private void ClearStreamingContext() => _lastWalkProtectedAssetSession = null;
+    private void BindStreamingContext(SceneRenderingCoordinator coordinator) => SyncSelectedSceneItemToCoordinator(coordinator);
     private void SyncSelectedSceneItemToCoordinator(SceneRenderingCoordinator coordinator) =>
         coordinator.UpdateSelectedItems(ViewModel.Scene3DPreview.SelectedItem is { Index: >= 0 } selected ? new HashSet<int> { selected.Index } : null);
 
@@ -322,25 +321,14 @@ public partial class MainWindow : ISceneRenderingHost
         finally { coordinator.Dispose(); }
     }
 
-    private void SyncEvictionRevisionAndWalkProtection()
+    private void SyncWalkProtectionIfNeeded()
     {
-        if (_sceneRenderingCoordinator == null)
-        {
-            return;
-        }
-
-        long rev = _sceneRenderingCoordinator.State.StreamingPriority.EvictionRevision;
-        if (rev != _lastObservedEvictionRevision)
-        {
-            _lastObservedEvictionRevision = rev;
-            _scene3DCoordinator?.Streaming.InvalidateCompletedTextures();
-        }
-        if (!ReferenceEquals(_lastWalkProtectedAssetSession, _scene3DShaderAssetSession)) SyncWalkCollisionProtection();
+        if (_sceneRenderingCoordinator != null && !ReferenceEquals(_lastWalkProtectedAssetSession, _scene3DShaderAssetSession)) SyncWalkCollisionProtection();
     }
 
     private void TickScene3DShaderView()
     {
-        SyncEvictionRevisionAndWalkProtection();
+        SyncWalkProtectionIfNeeded();
         _sceneRenderingCoordinator?.Tick();
     }
     private void OnScene3DMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot) => _sceneRenderingCoordinator?.OnMeshStreamingCompleted(snapshot);
@@ -512,7 +500,7 @@ public partial class MainWindow : ISceneRenderingHost
         }
 
         GLPreviewControl?.StepActiveNavigationFrameFromHost();
-        SyncEvictionRevisionAndWalkProtection();
+        SyncWalkProtectionIfNeeded();
         _sceneRenderingCoordinator.Tick();
 
         if (state.RafActive && !state.IsSuspendedForHiddenTab && generation == state.RafGeneration)
@@ -883,12 +871,12 @@ public partial class MainWindow : ISceneRenderingHost
     Task ISceneRenderingHost.PresentVulkanFrameAsync(VulkanZeroCopyFramePacket packet, Scene3DShaderViewWorker worker, int generation, long presentSeq) =>
         PresentSceneVulkanFrameAsync(packet, worker, generation, presentSeq);
     void ISceneRenderingHost.StreamTexturesForFallbackEdits(
-        Scene3DPreviewSnapshot snapshot,
-        Func<bool> shouldCancel,
-        Func<int, bool> textureIndexFilter,
+        Scene3DPreviewSnapshot snapshot, Func<bool> shouldCancel, Func<int, bool> textureIndexFilter,
         Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>> onTextureBatch,
+        Action<IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)>> onHighPrecisionTextureBatch,
         CancellationToken cancellationToken) =>
-        StreamSnapshotTexturesToGpu(snapshot, shouldCancel, textureIndexFilter: textureIndexFilter, onTextureBatch: onTextureBatch, cancellationToken: cancellationToken);
+        Scene3D.Textures.StreamSnapshotTexturesToGpu(snapshot, shouldCancel, textureIndexFilter: textureIndexFilter, onTextureBatch: onTextureBatch,
+            cancellationToken: cancellationToken, onHighPrecisionTextureBatch: onHighPrecisionTextureBatch, sourceResolutionOnly: true);
 
     internal static bool ShouldDeferLiveUpdateToArmedRaf(bool rafActive, bool rafScheduled, bool workerRenderBusy) =>
         SceneRenderingCoordinator.ShouldDeferLiveUpdateToArmedRaf(rafActive, rafScheduled, workerRenderBusy);

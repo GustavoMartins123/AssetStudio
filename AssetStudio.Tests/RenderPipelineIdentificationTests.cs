@@ -2274,6 +2274,7 @@ public sealed class RenderPipelineIdentificationTests
             Func<bool> shouldCancel,
             Func<int, bool> textureIndexFilter,
             Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>> onTextureBatch,
+            Action<IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)>> onHighPrecisionTextureBatch,
             CancellationToken cancellationToken) { }
     }
 

@@ -63,7 +63,7 @@ internal interface ISceneStreamHost : ISceneViewLifetime, ISceneAssetSource
     (bool Meshes, bool Textures) DeferScene3DInspectionAssets(Scene3DPreviewSnapshot snapshot, bool streamMeshes);
     void ApplyScene3DMeshBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch, bool forceGlUpload = false);
     long GetPendingScene3DMeshUploadBytes();
-    int GetPendingScene3DTextureUploadCount();
+    long GetPendingScene3DTextureUploadBytes();
     void ApplyScene3DTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch, bool forceGlUpload = false);
     bool SupportsHighPrecisionTextureBatch => false;
     void ApplyScene3DHighPrecisionTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)> batch, bool forceGlUpload = false) { }

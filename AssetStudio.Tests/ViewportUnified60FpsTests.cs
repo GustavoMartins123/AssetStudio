@@ -1615,7 +1615,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
 
         Assert.Empty(state.PendingFastMeshes);
         Assert.Equal(0L, state.PendingFastMeshBytes);
-        Assert.Equal(snapshot.Items, Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, []));
+        Assert.Equal(snapshot.Items, Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot));
     }
 
     private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateQuadMesh()

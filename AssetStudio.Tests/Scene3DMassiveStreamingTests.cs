@@ -10,6 +10,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia;
@@ -637,7 +638,7 @@ public sealed class Scene3DMassiveStreamingTests
     }
 
     [Fact]
-    public void StreamingPriorityController_OrdersByWalkVisibleSelectedNearActiveAndCoarseFirst()
+    public void ScenePreparation_PreservesSourceOrderAcrossDistanceAndMeshQuality()
     {
         Scene3DShaderViewItem[] items =
         [
@@ -661,191 +662,61 @@ public sealed class Scene3DMassiveStreamingTests
                 .ToArray()
         };
 
-        using var controller = new SceneStreamingPriorityController();
-        controller.BindSnapshot(snapshot);
-        var walkEnv = new WalkCollisionEnvelope(
-            NumericsVector3.Zero, NumericsVector3.Zero, 10f, 1f,
-            new NumericsVector3(-10f, -10f, -10f), new NumericsVector3(10f, 10f, 10f), IsActive: true);
-        controller.UpdateCameraState(new SceneStreamingCameraState(
-            Position: NumericsVector3.Zero,
-            Forward: NumericsVector3.UnitZ,
-            Velocity: NumericsVector3.Zero,
-            SelectedItemIndices: new HashSet<int> { 3 },
-            WalkEnvelope: walkEnv,
-            LoadRadius: 64f,
-            UnloadRadius: 128f));
-
-        var ordered = controller.OrderVisibleShaderItems(items);
-        Assert.Equal(new[] { 5, 4, 3, 2, 1, 0 }, ordered.Select(static v => v.Item.Index).ToArray());
-
-        var meshOrder = new List<int> { 0, 1, 2, 3, 4, 5 };
-        controller.SortMeshIndicesByPriority(meshOrder, snapshot);
-        Assert.Equal(new[] { 5, 4, 3, 2, 1, 0 }, meshOrder);
-
-        var activeOnly = new SceneStreamingPriorityKey(false, false, false, false, true, false, 100f);
-        var coarseBackground = new SceneStreamingPriorityKey(false, false, false, false, false, true, 100f);
-        var fullBackground = new SceneStreamingPriorityKey(false, false, false, false, false, false, 10f);
-        Assert.True(SceneStreamingPriorityKey.CompareDescending(in activeOnly, in coarseBackground) < 0);
-        Assert.True(SceneStreamingPriorityKey.CompareDescending(in coarseBackground, in fullBackground) < 0);
+        var order = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot);
+        Assert.Equal(new[] { 4, 0, 1, 2, 3 }, order.Select(static item => item.Index));
+        Assert.Equal(new[] { 4 }, Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, includeInactive: false)
+            .Select(static item => item.Index));
+        Assert.Equal(Scene3DRepresentationKind.FullQuality, order[1].RepresentationKind);
+        Assert.Equal(Scene3DRepresentationKind.CoarseLod, order[2].RepresentationKind);
     }
 
     [Fact]
-    public void StreamingPriorityController_TeleportCancelsImmediately_WhileVelocityReversalRespectsCooldown()
+    public void ScenePreparation_SelectionAndWalkChangesPreserveTheSessionUntilItIsCancelled()
     {
-        using var controller = new SceneStreamingPriorityController();
+        using var host = new LiveSceneRenderingHost();
         var snapshot = new Scene3DPreviewSnapshot();
-        controller.BindSnapshot(snapshot);
-
-        var initial = controller.UpdateCameraState(new SceneStreamingCameraState(
-            Position: NumericsVector3.Zero,
-            Forward: NumericsVector3.UnitX,
-            Velocity: new NumericsVector3(10f, 0f, 0f),
-            TeleportDistanceThreshold: 96f));
-        Assert.True(initial.RegionOrSelectionChanged);
-        Assert.False(initial.Reprioritized);
-
-        using var teleportBatchCts = controller.CreateLinkedBatchCts(CancellationToken.None);
-        long epochBeforeTeleport = controller.PriorityEpoch;
-        var orbitAnchor = new NumericsVector3(160f, 0f, 32f);
-        var teleport = controller.UpdateCameraState(new SceneStreamingCameraState(
-            Position: orbitAnchor,
-            Forward: NumericsVector3.UnitX,
-            Velocity: new NumericsVector3(10f, 0f, 0f),
-            TeleportDistanceThreshold: 96f));
-        Assert.True(teleport.IsTeleport);
-        Assert.True(teleport.Reprioritized);
-        Assert.True(teleport.PriorityEpoch > epochBeforeTeleport);
-        Assert.True(teleportBatchCts.IsCancellationRequested);
-
-        using var orbitBatchCts = controller.CreateLinkedBatchCts(CancellationToken.None);
-        long epochBeforeOrbit = controller.PriorityEpoch;
-        (NumericsVector3 Pos, NumericsVector3 Forward, NumericsVector3 Velocity)[] orbitSteps =
-        [
-            (new NumericsVector3(162f, 0f, 34f), -NumericsVector3.UnitX, new NumericsVector3(-10f, 0f, 0f)),
-            (new NumericsVector3(158f, 0f, 34f), NumericsVector3.UnitX, new NumericsVector3(10f, 0f, 0f)),
-            (new NumericsVector3(163f, 0f, 30f), -NumericsVector3.UnitX, new NumericsVector3(-10f, 0f, 0f)),
-            (orbitAnchor, NumericsVector3.UnitX, new NumericsVector3(10f, 0f, 0f))
-        ];
-        foreach (var step in orbitSteps)
+        var state = new Scene3DShaderViewSessionState { Snapshot = snapshot, NextPrepItem = 73 };
+        using var coordinator = new SceneRenderingCoordinator(state, host);
+        var token = state.GetOrCreatePrepToken();
+        var generation = state.Generation;
+        foreach (float displacement in new[] { 0f, 10000f, -10000f, 0f })
         {
-            Assert.True(NumericsVector3.Distance(orbitAnchor, step.Pos) <= 4f);
-            var orbitUpdate = controller.UpdateCameraState(new SceneStreamingCameraState(
-                Position: step.Pos,
-                Forward: step.Forward,
-                Velocity: step.Velocity,
-                TeleportDistanceThreshold: 96f));
-            Assert.False(orbitUpdate.IsVelocityReversal);
-            Assert.False(orbitUpdate.Reprioritized);
-            Assert.Equal(epochBeforeOrbit, orbitUpdate.PriorityEpoch);
-            Assert.False(orbitBatchCts.IsCancellationRequested);
+            var position = new NumericsVector3(displacement, 0f, 0f);
+            coordinator.UpdateSelectedItems(new HashSet<int> { (int)Math.Abs(displacement) });
+            coordinator.UpdateWalkCollisionEnvelope(new WalkCollisionEnvelope(
+                position, -position, 10f, 1f, position - NumericsVector3.One, position + NumericsVector3.One, IsActive: true));
+            Assert.Equal(73, state.NextPrepItem);
+            Assert.Equal(token, state.GetOrCreatePrepToken());
+            Assert.True(state.AcceptsWave(generation, snapshot, token));
+            Assert.Equal(0L, state.EvictionRevision);
         }
 
-        using var reversalBatchCts = controller.CreateLinkedBatchCts(CancellationToken.None);
-        long epochBeforeReversal = controller.PriorityEpoch;
-        var firstReversal = controller.UpdateCameraState(new SceneStreamingCameraState(
-            Position: new NumericsVector3(172f, 0f, 32f),
-            Forward: -NumericsVector3.UnitX,
-            Velocity: new NumericsVector3(-10f, 0f, 0f),
-            TeleportDistanceThreshold: 96f));
-        Assert.True(firstReversal.IsVelocityReversal);
-        Assert.True(firstReversal.Reprioritized);
-        Assert.True(firstReversal.PriorityEpoch > epochBeforeReversal);
-        Assert.True(reversalBatchCts.IsCancellationRequested);
-
-        using var cooldownBatchCts = controller.CreateLinkedBatchCts(CancellationToken.None);
-        var rapidStrafe = controller.UpdateCameraState(new SceneStreamingCameraState(
-            Position: new NumericsVector3(184f, 0f, 32f),
-            Forward: NumericsVector3.UnitX,
-            Velocity: new NumericsVector3(10f, 0f, 0f),
-            TeleportDistanceThreshold: 96f));
-        Assert.False(rapidStrafe.IsVelocityReversal);
-        Assert.False(rapidStrafe.Reprioritized);
-        Assert.False(cooldownBatchCts.IsCancellationRequested);
-
-        Thread.Sleep(400);
-        var postCooldownReversal = controller.UpdateCameraState(new SceneStreamingCameraState(
-            Position: new NumericsVector3(185f, 0f, 32f),
-            Forward: -NumericsVector3.UnitX,
-            Velocity: new NumericsVector3(-10f, 0f, 0f),
-            TeleportDistanceThreshold: 96f));
-        Assert.True(postCooldownReversal.IsVelocityReversal);
-        Assert.True(postCooldownReversal.Reprioritized);
-        Assert.True(cooldownBatchCts.IsCancellationRequested);
+        state.ResetPrepToken();
+        Assert.True(token.IsCancellationRequested);
+        Assert.False(state.AcceptsWave(generation, snapshot, token));
     }
 
     [Fact]
-    public void StreamingPriorityController_DoesNotTriggerZeroPressureEvictionDuringRoutineRotationOrMovement()
+    public void PressureProtection_IncludesShadowOnlyDrawsAndAllDetailMapsWithoutProximityRules()
     {
-        using var controller = new SceneStreamingPriorityController();
-        controller.BindSnapshot(new Scene3DPreviewSnapshot());
-
-        var cellCenter = new NumericsVector3(32f, 0f, 32f);
-        var initial = controller.UpdateCameraState(new SceneStreamingCameraState(
-            Position: cellCenter,
-            Forward: NumericsVector3.UnitZ,
-            Velocity: NumericsVector3.Zero,
-            RegionCellSize: 64f,
-            LoadRadius: 192f,
-            UnloadRadius: 256f));
-        Assert.True(initial.RegionOrSelectionChanged);
-        Assert.True(controller.ShouldEvaluateDistantEviction(forceMemoryPressure: false));
-
-        for (int i = 1; i <= 8; i++)
+        var caster = new Scene3DRenderItem
         {
-            float angle = i * (MathF.PI * 0.25f);
-            var pos = cellCenter + new NumericsVector3(MathF.Cos(angle) * 3f, 0f, MathF.Sin(angle) * 3f);
-            var forward = new NumericsVector3(-MathF.Sin(angle), 0f, MathF.Cos(angle));
-            var velocity = forward * 6f;
-            var update = controller.UpdateCameraState(new SceneStreamingCameraState(
-                Position: pos,
-                Forward: forward,
-                Velocity: velocity,
-                RegionCellSize: 64f,
-                LoadRadius: 192f,
-                UnloadRadius: 256f));
-            Assert.False(update.IsVelocityReversal);
-            Assert.False(update.Reprioritized);
-            Assert.False(update.RegionOrSelectionChanged);
-            Assert.False(controller.ShouldEvaluateDistantEviction(forceMemoryPressure: false));
-        }
-
-        float[] walkPositions = [38f, 44f, 50f, 56f, 60f];
-        foreach (float x in walkPositions)
-        {
-            var update = controller.UpdateCameraState(new SceneStreamingCameraState(
-                Position: new NumericsVector3(x, 0f, 32f),
-                Forward: NumericsVector3.UnitX,
-                Velocity: new NumericsVector3(6f, 0f, 0f),
-                RegionCellSize: 64f,
-                LoadRadius: 192f,
-                UnloadRadius: 256f));
-            Assert.False(update.IsVelocityReversal);
-            Assert.False(update.Reprioritized);
-            Assert.False(update.RegionOrSelectionChanged);
-            Assert.False(controller.ShouldEvaluateDistantEviction(forceMemoryPressure: false));
-        }
-
-        float[] groundOscillations = [0.001f, -0.001f, 0.0001f, -0.0001f];
-        foreach (float y in groundOscillations)
-        {
-            var update = controller.UpdateCameraState(new SceneStreamingCameraState(
-                Position: new NumericsVector3(60f, y, 32f),
-                Forward: NumericsVector3.UnitX,
-                Velocity: new NumericsVector3(6f, 0f, 0f),
-                RegionCellSize: 64f,
-                LoadRadius: 192f,
-                UnloadRadius: 256f));
-            Assert.False(update.IsVelocityReversal);
-            Assert.False(update.Reprioritized);
-            Assert.False(update.RegionOrSelectionChanged);
-            Assert.False(controller.ShouldEvaluateDistantEviction(forceMemoryPressure: false));
-        }
-
-        Assert.True(controller.ShouldEvaluateDistantEviction(forceMemoryPressure: true));
+            Index = 0, MeshIndex = 3, DetailAlbedoTextureIndex = 4, DetailNormalTextureIndex = 5,
+            HeightTextureIndex = 6, WorldMin = new(9999f), WorldMax = new(10000f)
+        };
+        var unseen = new Scene3DRenderItem { Index = 1, MeshIndex = 7, TextureIndex = 8 };
+        var snapshot = new Scene3DPreviewSnapshot { Items = [caster, unseen] };
+        var keep = SceneStreamingKeepSets.Compute(snapshot, [caster], null, default);
+        Assert.Contains(3, keep.KeepMeshKeys);
+        Assert.Contains(4, keep.KeepTextureKeys);
+        Assert.Contains(5, keep.KeepTextureKeys);
+        Assert.Contains(6, keep.KeepTextureKeys);
+        Assert.DoesNotContain(7, keep.KeepMeshKeys);
+        Assert.DoesNotContain(8, keep.KeepTextureKeys);
     }
 
     [Fact]
-    public void StreamingPriorityController_ComputeKeepSets_PreservesRelevantAndExcludesDistantUnseen()
+    public void PressureProtection_PreservesDrawsSelectionAndWalkResources()
     {
         using var temp = new ScopedTempDir("keep-sets");
         string terrainBundlePath = Path.Combine(temp.Root, "terrain.bundle");
@@ -903,23 +774,12 @@ public sealed class Scene3DMassiveStreamingTests
             ]
         };
 
-        using var controller = new SceneStreamingPriorityController();
-        controller.BindSnapshot(snapshot);
         var walkEnv = new WalkCollisionEnvelope(
             NumericsVector3.Zero, new NumericsVector3(-90f, 0f, 0f), 10f, 2f,
             new NumericsVector3(-10f, -5f, -10f), new NumericsVector3(10f, 5f, 10f), IsActive: true);
-        controller.UpdateCameraState(new SceneStreamingCameraState(
-            Position: NumericsVector3.Zero,
-            Forward: NumericsVector3.UnitZ,
-            Velocity: new NumericsVector3(-90f, 0f, 0f),
-            Frustum: frustum,
-            SelectedItemIndices: new HashSet<int> { 1 },
-            WalkEnvelope: walkEnv,
-            LoadRadius: 32f,
-            UnloadRadius: 48f,
-            LookAheadSeconds: 2f));
-
-        var keep = controller.ComputeKeepSets(snapshot);
+        var drawn = snapshot.Items.Where(item => !item.IsCollider && frustum.IntersectsAabb(item.WorldMin, item.WorldMax))
+            .ToArray();
+        var keep = SceneStreamingKeepSets.Compute(snapshot, drawn, new HashSet<int> { 1 }, walkEnv);
         Assert.Contains(0, keep.KeepMeshKeys);
         Assert.Contains(1, keep.KeepMeshKeys);
         Assert.Contains(2, keep.KeepMeshKeys);
@@ -1700,6 +1560,113 @@ public sealed class Scene3DMassiveStreamingTests
     }
 
     [Fact]
+    public async Task SceneRenderingCoordinator_PreparesAndDrawsEachNewSnapshotWithAStationaryCamera()
+    {
+        string bundle = UnityFixtureCorpus.File("7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture");
+        using var host = new LiveSceneRenderingHost();
+        using var glContext = ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL
+            ? OpenGlOffscreenContext.Create()
+            : null;
+        if (glContext != null)
+        {
+            using var current = glContext.EnterScope();
+            host.SharedOpenGlViewport = OpenGlOffscreenContext.Viewport.Capture(glContext.GetProcAddress);
+        }
+        using var viewport = host.SharedOpenGlViewport;
+        host.AssetsManager.LazyLoading = true;
+        host.AssetsManager.LoadFiles(bundle);
+        var handles = host.AssetsManager.ProjectIndex.GetHandles();
+        var material = Assert.Single(handles, h => h.Type == ClassIDType.Material && h.Name == "fixture_mat");
+        var mesh = Assert.Single(handles, h => h.Type == ClassIDType.Mesh && h.Name == "fixture_grid");
+        host.BundlePaths[material.SerializedFileName] = bundle;
+        host.BundlePaths[mesh.SerializedFileName] = bundle;
+
+        var camera = new FreeFlyCameraState
+        {
+            Position = new NumericsVector3(0f, 3f, 6f),
+            YawRadians = MathF.PI,
+            PitchRadians = -MathF.PI / 6f,
+            NearPlane = 0.1f,
+            FarPlane = 50f
+        };
+        var state = new Scene3DShaderViewSessionState();
+        using var coordinator = new SceneRenderingCoordinator(state, host, new ShaderPreviewSceneCache());
+        try
+        {
+            for (int instanceCount = 1; instanceCount <= 2; instanceCount++)
+            {
+                var items = Enumerable.Range(0, instanceCount).Select(index => new Scene3DRenderItem
+                {
+                    Index = index,
+                    MeshIndex = 0,
+                    IsActive = true,
+                    MaterialPathId = material.PathID,
+                    MaterialSourceFileName = material.SerializedFileName,
+                    MaterialName = material.Name,
+                    WorldMatrix = NumericsMatrix4x4.CreateTranslation(index * 2f, 0f, -1f),
+                    WorldMin = new NumericsVector3(index * 2f - 2f, -0.25f, -1f),
+                    WorldMax = new NumericsVector3(index * 2f, 0.25f, 1f)
+                }).ToArray();
+                var snapshot = new Scene3DPreviewSnapshot
+                {
+                    SceneTitle = $"StationaryCamera{instanceCount}",
+                    Items = items,
+                    UniqueMeshes = [new Scene3DUniqueMesh
+                    {
+                        MeshIndex = 0,
+                        MeshSourceFileName = mesh.SerializedFileName,
+                        MeshOriginalPath = bundle,
+                        MeshPathId = mesh.PathID,
+                        Name = mesh.Name
+                    }]
+                };
+                var request = new Scene3DShaderViewRequest(
+                    camera.ComputeViewMatrix(), camera.ComputeProjectionMatrix(1f), camera.Position,
+                    128, 128, snapshot, items.Select(item => new Scene3DShaderViewItem(
+                        item, item.WorldMatrix, 5f, item.WorldMin, item.WorldMax)).ToArray(),
+                    NearPlane: camera.NearPlane, FarPlane: camera.FarPlane);
+                host.CurrentSnapshot = snapshot;
+                host.ViewRequestFactory = () => request;
+                host.DirtyVersion++;
+                if (instanceCount == 1)
+                {
+                    host.RunOnUi(coordinator.Start);
+                }
+                else
+                {
+                    host.RunOnUi(coordinator.Tick);
+                    while (state.PendingTransitionSnapshot != null)
+                    {
+                        await host.DispatchNextUiActionAsync();
+                    }
+                }
+
+                Assert.Same(snapshot, state.Snapshot);
+                Assert.True(state.Preparing);
+                while (state.Preparing || state.HasMoreToPrepare || state.LastAppliedRenderSequence < state.RenderSequence)
+                {
+                    await host.DispatchNextUiActionAsync();
+                    Assert.False(state.DeviceFailed);
+                    Assert.DoesNotContain(state.LoggedWarnings.Keys, entry => entry.Key.StartsWith("render-", StringComparison.Ordinal));
+                }
+
+                Assert.True(state.PreparationOrder?.IsValueCreated);
+                Assert.Equal(Scene3DShaderAssetState.Ready, Assert.Single(state.MaterialStates).Value);
+                Assert.Equal(Scene3DShaderMeshTier.FullReady, state.MeshTiers[0]);
+                Assert.True(state.HasRenderedUnifiedFrame);
+                Assert.Equal(instanceCount, state.LastRealDrawCount);
+                Assert.Equal(instanceCount, state.LastRenderedCount);
+                Assert.Equal(0, state.LastFallbackDrawCount);
+            }
+        }
+        finally
+        {
+            coordinator.Stop(synchronousDispose: true);
+            await state.TransitionGate.CurrentTeardownTask;
+        }
+    }
+
+    [Fact]
     public async Task SceneRenderingCoordinator_ThirdPersonWalk360Look_AndPressureEviction_NeverCancelsPrepOrSkipsShaders()
     {
         const int itemCount = 12_000;
@@ -1855,7 +1822,6 @@ public sealed class Scene3DMassiveStreamingTests
                 HasRenderedUnifiedFrame = false,
                 HasMoreToPrepare = false
             };
-            state.StreamingPriority.BindSnapshot(snapshot);
 
             var visibleScratch = new List<int>(512);
             var viewItemsScratch = new List<Scene3DShaderViewItem>(512);
@@ -1906,11 +1872,10 @@ public sealed class Scene3DMassiveStreamingTests
             host.DrainUiQueue();
 
             Assert.Same(worker, state.Worker);
-            Assert.True(state.StreamingPriority.ShouldEvaluateDistantEviction(forceMemoryPressure: false));
-
-            long baselineEpoch = state.StreamingPriority.PriorityEpoch;
-            int falseReversals = 0;
-            using var orbitBatchCts = state.StreamingPriority.CreateLinkedBatchCts(CancellationToken.None);
+            var prepToken = state.GetOrCreatePrepToken();
+            var order = state.PreparationOrder = new(() => Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot));
+            state.NextPrepItem = itemCount / 2;
+            state.Preparing = true;
 
             for (int tick = 0; tick < 180; tick++)
             {
@@ -1925,20 +1890,36 @@ public sealed class Scene3DMassiveStreamingTests
                 coordinator.Tick();
                 host.DrainUiQueue();
 
-                if (state.StreamingPriority.PriorityEpoch != baselineEpoch || orbitBatchCts.IsCancellationRequested)
-                {
-                    falseReversals++;
-                }
-
-                Assert.False(state.StreamingPriority.ShouldEvaluateDistantEviction(forceMemoryPressure: false));
-                Assert.Equal(0L, state.StreamingPriority.EvictionRevision);
+                Assert.False(prepToken.IsCancellationRequested);
+                Assert.Equal(prepToken, state.GetOrCreatePrepToken());
+                Assert.Same(order, state.PreparationOrder);
+                Assert.Equal(itemCount / 2, state.NextPrepItem);
+                Assert.Equal(0L, state.EvictionRevision);
                 Assert.True(walk.FeetPosition.Y >= -0.2f, $"Avatar fell through floor at tick {tick}: y={walk.FeetPosition.Y}.");
             }
 
             Assert.Same(worker, state.Worker);
-            Assert.Equal(0, falseReversals);
-            Assert.False(orbitBatchCts.IsCancellationRequested);
-            Assert.Equal(baselineEpoch, state.StreamingPriority.PriorityEpoch);
+            coordinator.UpdateWalkCollisionEnvelope(default);
+            foreach (float x in new[] { 5000f, -5000f, 0f })
+            {
+                var eye = new NumericsVector3(x, 2f, 0f);
+                host.ViewRequestFactory = () => BuildLiveRequest() with
+                {
+                    EyeRightHanded = eye,
+                    ViewRightHanded = NumericsMatrix4x4.CreateLookAt(eye, eye + NumericsVector3.UnitZ, NumericsVector3.UnitY)
+                };
+                host.DirtyVersion++;
+                coordinator.Tick();
+                host.DrainUiQueue();
+                Assert.Same(order, state.PreparationOrder);
+                Assert.Equal(itemCount / 2, state.NextPrepItem);
+                Assert.Equal(prepToken, state.GetOrCreatePrepToken());
+                Assert.False(prepToken.IsCancellationRequested);
+                Assert.Equal(0L, state.EvictionRevision);
+            }
+            state.Preparing = false;
+            host.ViewRequestFactory = BuildLiveRequest;
+            coordinator.UpdateWalkCollisionEnvelope(walk.ComputeCollisionEnvelope(isActive: true));
 
             Assert.True(SpinWait.SpinUntil(() =>
             {
@@ -2020,11 +2001,11 @@ public sealed class Scene3DMassiveStreamingTests
             state.AssetsChanged = false;
             state.LastCapturedDirtyVersion = host.DirtyVersion;
 
-            long evictionRevBefore = state.StreamingPriority.EvictionRevision;
+            long evictionRevBefore = state.EvictionRevision;
             int ensureLoopCountBefore = Volatile.Read(ref host.EnsureFrameLoopRunningCount);
 
             state.HasRenderedUnifiedFrame = true;
-            coordinator.TriggerDistantResourceEviction(targetBytesToFree: 0L, forceMemoryPressure: true);
+            coordinator.TriggerDistantResourceEviction(BuildLiveRequest(), targetBytesToFree: 0L);
 
             var evictionSw = Stopwatch.StartNew();
             while (evictionSw.Elapsed < TimeSpan.FromSeconds(5))
@@ -2035,7 +2016,7 @@ public sealed class Scene3DMassiveStreamingTests
                     && !state.MeshTiers.ContainsKey(distantMeshIndex)
                     && state.HasMoreToPrepare
                     && state.NeedsFrameRefresh
-                    && state.StreamingPriority.EvictionRevision > evictionRevBefore;
+                    && state.EvictionRevision > evictionRevBefore;
                 if (completed)
                 {
                     break;
@@ -2052,8 +2033,8 @@ public sealed class Scene3DMassiveStreamingTests
             Assert.DoesNotContain(distantMaterialKey, state.MaterialsRequiringFullMesh);
             Assert.True(state.HasMoreToPrepare);
             Assert.True(state.NeedsFrameRefresh);
-            Assert.True(state.StreamingPriority.EvictionRevision > 0L);
-            Assert.True(state.StreamingPriority.EvictionRevision > evictionRevBefore);
+            Assert.True(state.EvictionRevision > 0L);
+            Assert.True(state.EvictionRevision > evictionRevBefore);
             Assert.True(Volatile.Read(ref host.EnsureFrameLoopRunningCount) > 0);
             Assert.True(Volatile.Read(ref host.EnsureFrameLoopRunningCount) > ensureLoopCountBefore);
 
@@ -2390,9 +2371,10 @@ public sealed class Scene3DMassiveStreamingTests
         }
     }
 
-    private sealed class LiveSceneRenderingHost : ISceneRenderingHost, IDisposable
+    private sealed class LiveSceneRenderingHost : SynchronizationContext, ISceneRenderingHost, IDisposable
     {
-        private readonly ConcurrentQueue<Action> _uiQueue = new();
+        private readonly Channel<Action> _uiQueue = Channel.CreateUnbounded<Action>();
+        public Dictionary<string, string> BundlePaths { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public object UiSync { get; } = new();
         public bool IsClosingOrClosed { get; set; }
@@ -2415,7 +2397,7 @@ public sealed class Scene3DMassiveStreamingTests
         public bool IsGpuPreviewHostVisible { get; set; }
         public Scene3DPreviewSnapshot? CurrentSnapshot { get; set; }
         public AssetsManager AssetsManager { get; } = new();
-        public OpenGlOffscreenContext.Viewport? SharedOpenGlViewport => null;
+        public OpenGlOffscreenContext.Viewport? SharedOpenGlViewport { get; set; }
         public bool SupportsZeroCopyD3D11Interop => false;
         public long? PreferredD3D11AdapterLuid => null;
         public long DirtyVersion { get; set; }
@@ -2430,17 +2412,29 @@ public sealed class Scene3DMassiveStreamingTests
         public bool ShouldRetainCpuOccluderMeshes() => false;
         public bool IsRequestedVulkanSize(VulkanZeroCopyFramePacket packet) => false;
         public bool IsProjectScanComplete() => true;
-        public string? ResolveDiskPath(string serializedFileName) => null;
+        public string? ResolveDiskPath(string serializedFileName) => BundlePaths.GetValueOrDefault(serializedFileName);
         public void PostToUi(Action action, Scene3DUiDispatchPriority priority = Scene3DUiDispatchPriority.Normal)
         {
             ArgumentNullException.ThrowIfNull(action);
-            _uiQueue.Enqueue(action);
+            _uiQueue.Writer.TryWrite(action);
         }
+
+        public override void Post(SendOrPostCallback callback, object? state) => PostToUi(() => callback(state));
+
+        public void RunOnUi(Action action)
+        {
+            var previous = Current;
+            SetSynchronizationContext(this);
+            try { action(); }
+            finally { SetSynchronizationContext(previous); }
+        }
+
+        public async Task DispatchNextUiActionAsync() => RunOnUi(await _uiQueue.Reader.ReadAsync());
 
         public int DrainUiQueue()
         {
             int executed = 0;
-            while (_uiQueue.TryDequeue(out var action))
+            while (_uiQueue.Reader.TryRead(out var action))
             {
                 action();
                 executed++;
@@ -2450,7 +2444,8 @@ public sealed class Scene3DMassiveStreamingTests
         public void StartFrameLoop() { }
         public void EnsureFrameLoopRunning() => Interlocked.Increment(ref EnsureFrameLoopRunningCount);
         public void StopFrameLoop() { }
-        public void SetShaderFrame(Scene3DShaderFrame? frame, NumericsMatrix4x4? renderedViewProj = null) { }
+        public void SetShaderFrame(Scene3DShaderFrame? frame, NumericsMatrix4x4? renderedViewProj = null)
+            => frame?.OpenGlPresentPacket?.Release();
         public void SetOverlayHostVisible(bool visible) { }
         public void SyncOverlayHostVisibility(bool allowOverlay, bool invalidate = true) { }
         public void ClearVulkanZeroCopyCallbacks() { }
@@ -2469,8 +2464,9 @@ public sealed class Scene3DMassiveStreamingTests
         public Task ResetGpuSurfaceImportsAsync() => Task.CompletedTask;
         public Task ResetGpuSurfaceAsync() => Task.CompletedTask;
         public Task PresentD3D11FrameAsync(Scene3DShaderFrame frame, long? rendererAdapterLuid, int generation, long presentSeq) => Task.CompletedTask;
-        public Task PresentVulkanFrameAsync(VulkanZeroCopyFramePacket packet, Scene3DShaderViewWorker worker, int generation, long presentSeq) => Task.CompletedTask;
-        public void StreamTexturesForFallbackEdits(Scene3DPreviewSnapshot snapshot, Func<bool> shouldCancel, Func<int, bool> textureIndexFilter, Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>> onTextureBatch, CancellationToken cancellationToken) { }
+        public Task PresentVulkanFrameAsync(VulkanZeroCopyFramePacket packet, Scene3DShaderViewWorker worker, int generation, long presentSeq)
+            => worker.DiscardVulkanPresentFrameAsync(packet);
+        public void StreamTexturesForFallbackEdits(Scene3DPreviewSnapshot snapshot, Func<bool> shouldCancel, Func<int, bool> textureIndexFilter, Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>> onTextureBatch, Action<IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)>> onHighPrecisionTextureBatch, CancellationToken cancellationToken) { }
         public void Dispose() => AssetsManager.Dispose();
     }
 

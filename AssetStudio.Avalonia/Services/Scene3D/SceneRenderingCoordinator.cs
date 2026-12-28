@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -15,11 +16,9 @@ using AssetStudio.Avalonia.Services.Vulkan;
 namespace AssetStudio.Avalonia.Services.Scene3D;
 
 using Matrix4x4 = System.Numerics.Matrix4x4;
-using Vector3 = System.Numerics.Vector3;
 
 internal sealed class SceneRenderingCoordinator : IDisposable
 {
-    private const double MinPressureEvictionCooldownMs = 2000.0;
     private const double ActivePresentWatchdogTimeoutMs = 2000.0;
     private const int ActivePresentCheckIntervalMs = 16;
 
@@ -35,45 +34,18 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     private ExecutionContextToken _environmentLoadToken = ExecutionContextToken.Empty;
     private WalkCollisionEnvelope _walkEnvelope;
     private IReadOnlySet<int>? _selectedItemIndices;
-    private Vector3 _lastStreamingCameraPos;
-    private Vector3 _lastStreamingVelocity;
-    private long _lastStreamingCameraTimestamp;
-    private bool _hasLastStreamingCameraPos;
-    private long _lastPressureEvictionTimestamp;
     private int _evictionKeepSetsInFlight;
     private long _activePresentStartedTimestamp;
 
-    public void UpdateWalkCollisionEnvelope(WalkCollisionEnvelope envelope)
-    {
-        _walkEnvelope = envelope;
-        var snapshot = _state.Snapshot;
-        if (snapshot == null)
-        {
-            return;
-        }
+    public void UpdateWalkCollisionEnvelope(WalkCollisionEnvelope envelope) => _walkEnvelope = envelope;
 
-        var current = _state.StreamingPriority.CurrentState;
-        if (_state.StreamingPriority.HasCameraState)
-        {
-            _state.StreamingPriority.UpdateCameraState(current with { WalkEnvelope = envelope });
-        }
-    }
+    public void UpdateSelectedItems(IReadOnlySet<int>? selectedItemIndices) => _selectedItemIndices = selectedItemIndices;
 
-    public void UpdateSelectedItems(IReadOnlySet<int>? selectedItemIndices)
-    {
-        _selectedItemIndices = selectedItemIndices;
-        if (_state.StreamingPriority.HasCameraState)
-        {
-            var current = _state.StreamingPriority.CurrentState;
-            _state.StreamingPriority.UpdateCameraState(current with { SelectedItemIndices = selectedItemIndices });
-        }
-    }
-
-    public void TriggerDistantResourceEviction(long targetBytesToFree = 0, bool forceMemoryPressure = false)
+    internal void TriggerDistantResourceEviction(Scene3DShaderViewRequest request, long targetBytesToFree)
     {
         var worker = _state.Worker;
-        var snapshot = _state.Snapshot;
-        if (worker == null || snapshot == null || !_state.HasRenderedUnifiedFrame)
+        var snapshot = request.Snapshot;
+        if (worker == null || !ReferenceEquals(_state.Snapshot, snapshot) || !_state.HasRenderedUnifiedFrame)
         {
             return;
         }
@@ -84,25 +56,18 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         bool started = false;
+        Scene3DRenderItem[]? draws = null;
         try
         {
-            if (!_state.StreamingPriority.ShouldEvaluateDistantEviction(forceMemoryPressure))
-            {
-                return;
-            }
-
-            if (forceMemoryPressure)
-            {
-                Volatile.Write(ref _lastPressureEvictionTimestamp, Stopwatch.GetTimestamp());
-            }
-
             int generation = _state.Generation;
-            var priority = _state.StreamingPriority;
-            var resolveDiskPath = _host.ResolveDiskPath;
+            var selected = _selectedItemIndices;
+            var walk = _walkEnvelope;
+            int count = request.Items.Count;
+            draws = ArrayPool<Scene3DRenderItem>.Shared.Rent(count);
+            for (int i = 0; i < count; i++) draws[i] = request.Items[i].Item;
             int[]? sessionKeys = _state.UploadedSessionMeshKeys.Count > 0 ? _state.UploadedSessionMeshKeys.ToArray() : null;
             int[]? animKeys = _state.UploadedAnimatedMeshKeys.Count > 0 ? _state.UploadedAnimatedMeshKeys.ToArray() : null;
 
-            started = true;
             _ = Task.Run(() =>
             {
                 try
@@ -115,7 +80,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                         return;
                     }
 
-                    var keepSets = priority.ComputeKeepSets(snapshot, resolveDiskPath);
+                    var keepSets = SceneStreamingKeepSets.Compute(snapshot, draws.AsSpan(0, count), selected, walk);
                     if (sessionKeys != null)
                     {
                         for (int i = 0; i < sessionKeys.Length; i++)
@@ -155,14 +120,17 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 }
                 finally
                 {
+                    ArrayPool<Scene3DRenderItem>.Shared.Return(draws, clearArray: true);
                     Interlocked.Exchange(ref _evictionKeepSetsInFlight, 0);
                 }
             });
+            started = true;
         }
         finally
         {
             if (!started)
             {
+                if (draws != null) ArrayPool<Scene3DRenderItem>.Shared.Return(draws, clearArray: true);
                 Interlocked.Exchange(ref _evictionKeepSetsInFlight, 0);
             }
         }
@@ -211,7 +179,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             {
                 _state.DrawStateDirty = true;
                 _state.HasMoreToPrepare = true;
-                _state.StreamingPriority.NotifyResourcesEvicted();
+                _state.NeedsFrameRefresh = true;
+                _state.EvictionRevision++;
+                _host.EnsureFrameLoopRunning();
             }
         }, Scene3DUiDispatchPriority.Normal);
     }
@@ -255,30 +225,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 _ = GetOrBuildDrawStateSnapshot();
                 _state.HasMoreToPrepare = true;
                 _state.NeedsFrameRefresh = true;
-                _state.StreamingPriority.NotifyResourcesEvicted();
+                _state.EvictionRevision++;
                 _host.EnsureFrameLoopRunning();
             }
         }, Scene3DUiDispatchPriority.Normal);
-    }
-
-    private static bool IsSystemMemoryUnderPressure(out long targetBytesToFree)
-    {
-        try
-        {
-            var memInfo = GC.GetGCMemoryInfo();
-            if (memInfo.HighMemoryLoadThresholdBytes > 0 && memInfo.MemoryLoadBytes >= memInfo.HighMemoryLoadThresholdBytes)
-            {
-                long over = Math.Max(0L, memInfo.MemoryLoadBytes - memInfo.HighMemoryLoadThresholdBytes);
-                targetBytesToFree = Math.Max(64L * 1024 * 1024, over + 64L * 1024 * 1024);
-                return true;
-            }
-        }
-        catch
-        {
-        }
-
-        targetBytesToFree = 0L;
-        return false;
     }
 
     private bool TryRecoverStalledActivePresent()
@@ -315,9 +265,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         return false;
     }
-
-    private static bool IsFiniteVector(in Vector3 v) =>
-        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 
     public SceneRenderingCoordinator(Scene3DShaderViewSessionState state, ISceneRenderingHost host)
         : this(state, host, shaderSceneCache: null, executionTokenProvider: null)
@@ -1702,13 +1649,12 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.LastCapturedHeight = request.PixelHeight;
         _state.LastCapturedGpuOcclusion = request.EnableGpuOcclusionCulling;
 
-        if (overrideVersionChanged && !_state.HasMoreToPrepare && HasUnpreparedVisibleItem(request))
+        if (overrideVersionChanged && !_state.HasMoreToPrepare && HasUnpreparedActivatedItem(request))
         {
             _state.HasMoreToPrepare = true;
         }
 
         RequeueDeferredFastMeshes(request.Snapshot);
-        UpdateStreamingPriorityAndEviction(request, isNewSnapshot, cameraOrViewportChanged);
 
         return isImmediateInput;
     }
@@ -1738,96 +1684,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.HasMoreToPrepare = true;
     }
 
-    private void UpdateStreamingPriorityAndEviction(
-        Scene3DShaderViewRequest request,
-        bool isNewSnapshot,
-        bool cameraOrViewportChanged)
-    {
-        if (!isNewSnapshot && !cameraOrViewportChanged && _state.StreamingPriority.HasCameraState)
-        {
-            return;
-        }
-
-        long nowTs = Stopwatch.GetTimestamp();
-        bool useWalkAnchor = _walkEnvelope.IsActive && IsFiniteVector(_walkEnvelope.Origin);
-        Vector3 anchorPos = useWalkAnchor ? _walkEnvelope.Origin : request.EyeRightHanded;
-        Vector3 velocity = Vector3.Zero;
-        if (useWalkAnchor)
-        {
-            velocity = IsFiniteVector(_walkEnvelope.Velocity) ? _walkEnvelope.Velocity : Vector3.Zero;
-        }
-        else if (!isNewSnapshot && _hasLastStreamingCameraPos)
-        {
-            double dt = (nowTs - _lastStreamingCameraTimestamp) / (double)Stopwatch.Frequency;
-            if (dt > 1e-4 && dt < 5.0)
-            {
-                velocity = (anchorPos - _lastStreamingCameraPos) / (float)dt;
-            }
-            else
-            {
-                velocity = _lastStreamingVelocity;
-            }
-        }
-        _lastStreamingCameraPos = anchorPos;
-        _lastStreamingCameraTimestamp = nowTs;
-        _lastStreamingVelocity = velocity;
-        _hasLastStreamingCameraPos = true;
-
-        var v = request.ViewRightHanded;
-        var forward = new Vector3(-v.M13, -v.M23, -v.M33);
-        if (forward.LengthSquared() > 1e-8f)
-        {
-            forward = Vector3.Normalize(forward);
-        }
-        else
-        {
-            forward = -Vector3.UnitZ;
-        }
-
-        var frustum = ViewFrustum.FromViewProjection(request.ViewRightHanded * request.ProjectionOpenGl);
-        var cameraState = new SceneStreamingCameraState(
-            Position: anchorPos,
-            Forward: forward,
-            Velocity: velocity,
-            Frustum: frustum,
-            SelectedItemIndices: _selectedItemIndices,
-            WalkEnvelope: _walkEnvelope);
-
-        var priorityUpdate = _state.StreamingPriority.UpdateCameraState(cameraState);
-        if (priorityUpdate.Reprioritized)
-        {
-            var snapshot = request.Snapshot;
-            var visibleCopy = request.Items.Count > 0 ? request.Items.ToArray() : Array.Empty<Scene3DShaderViewItem>();
-            _state.PreparationOrder = new(() => Scene3DShaderWavePlanner.BuildPreparationOrder(
-                snapshot,
-                _state.StreamingPriority.OrderVisibleShaderItems(visibleCopy)));
-            _state.NextPrepItem = 0;
-            _state.HasMoreToPrepare = true;
-            _state.NeedsFrameRefresh = true;
-        }
-        else if ((cameraOrViewportChanged || priorityUpdate.RegionOrSelectionChanged)
-            && !_state.HasMoreToPrepare
-            && HasUnpreparedVisibleItem(request))
-        {
-            _state.HasMoreToPrepare = true;
-        }
-
-        if (_state.HasRenderedUnifiedFrame)
-        {
-            bool fastMeshPressure = _state.IsPendingFastMeshUnderPressure;
-            long ramTargetBytes = 0L;
-            bool systemPressure = !fastMeshPressure && IsSystemMemoryUnderPressure(out ramTargetBytes);
-            if ((fastMeshPressure || systemPressure)
-                && ElapsedMillisecondsSince(Volatile.Read(ref _lastPressureEvictionTimestamp)) >= MinPressureEvictionCooldownMs)
-            {
-                long targetBytes = fastMeshPressure
-                    ? Math.Max(1L, _state.PendingFastMeshSoftBudgetBytes / 2L)
-                    : Math.Max(1L, ramTargetBytes);
-                TriggerDistantResourceEviction(targetBytesToFree: targetBytes, forceMemoryPressure: true);
-            }
-        }
-    }
-
     private void TriggerNextPrepWaveIfNeeded(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
@@ -1838,6 +1694,18 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     {
         string effectiveSignature = ResolveEffectivePipelineSignature(request.Snapshot, request);
         bool pipelineChanged = ApplyEffectivePipelineSignatureIfChanged(effectiveSignature, request.Uses2DRenderer);
+        if (!_state.DeferredLightmapLoading && _state.DeferredInactiveLightmaps is { Count: > 0 } deferred)
+        {
+            if (showInactiveObjects)
+            {
+                _environment.StartDeferredLightmapsAsync(worker, session, deferred, generation, prepToken);
+            }
+            else if (request.ActivatedItems is { Count: > 0 } activated)
+            {
+                var needed = SceneLightmapPlanner.TakeActivatedLightmaps(deferred, activated);
+                if (needed != null) _environment.StartDeferredLightmapsAsync(worker, session, needed, generation, prepToken);
+            }
+        }
         bool shouldStartPrepWave = !_state.Preparing
             && (_state.HasMoreToPrepare
                 || _state.UrgentFullMeshUpgrades.Count > 0
@@ -2514,13 +2382,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             Scene3DShaderAssetSession.DefaultMaxOpenBundles,
             isProjectScanComplete: _host.IsProjectScanComplete);
         _state.Snapshot = snapshot;
-        _state.StreamingPriority.BindSnapshot(snapshot);
-        _hasLastStreamingCameraPos = false;
-        _lastStreamingVelocity = Vector3.Zero;
-        var initialViewCopy = request.Items.Count > 0 ? request.Items.ToArray() : Array.Empty<Scene3DShaderViewItem>();
-        _state.PreparationOrder = new(() => Scene3DShaderWavePlanner.BuildPreparationOrder(
-            snapshot,
-            _state.StreamingPriority.OrderVisibleShaderItems(initialViewCopy)));
+        _state.PreparationOrder = new(() => Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot));
+        _state.HasMoreToPrepare = snapshot.Items.Count > 0;
+        _state.NeedsFrameRefresh = true;
 
         var allReferencedLightmaps = SceneLightmapPlanner.CollectReferencedLightmapIndices(snapshot, includeInactive: true);
         _state.Lightmaps = snapshot.Lightmaps
@@ -2604,9 +2468,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
     }
 
-    private bool HasUnpreparedVisibleItem(Scene3DShaderViewRequest request)
+    private bool HasUnpreparedActivatedItem(Scene3DShaderViewRequest request)
     {
-        var items = request.Items;
+        if (request.ActivatedItems is not { Count: > 0 } items) return false;
         int uniqueMeshCount = request.Snapshot.UniqueMeshes.Count;
         bool meshStreamingActive = _host.IsMeshStreamingActive;
         var (variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind) =
@@ -2618,7 +2482,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             ResolveActiveCamera(request));
         for (int i = 0; i < items.Count; i++)
         {
-            var item = items[i].Item;
+            var item = items[i];
             if (item == null || item.IsCollider) continue;
 
             bool hasKey = _state.Variants.TryGetRealMaterialKey(
@@ -2665,10 +2529,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             if (enabledInactive)
             {
                 _state.NextPrepItem = 0;
-                if (_state.DeferredInactiveLightmaps is { Count: > 0 } deferredLms)
-                {
-                    _environment.StartDeferredLightmapsAsync(worker, session, deferredLms, generation, prepToken);
-                }
             }
         }
         _state.HasMoreToPrepare = false;
@@ -2705,7 +2565,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         return new SceneShaderWaveInput(
             Snapshot: request.Snapshot,
             PreparationOrder: _state.PreparationOrder!,
-            CurrentVisibleItems: request.Items.Count > 0 ? request.Items.ToArray() : Array.Empty<Scene3DShaderViewItem>(),
+            ActivatedItems: request.ActivatedItems,
             ExistingMaterialMeshIndex: _state.MaterialMeshIndex,
             StartIndex: _state.NextPrepItem,
             ShowInactiveObjects: showInactiveObjects,
@@ -2736,11 +2596,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         ExecutionContextToken executionToken)
     {
         var acc = new SceneShaderWaveResults(input.ExistingMaterialMeshIndex, input.StartIndex);
-        using var batchCts = _state.StreamingPriority.CreateLinkedBatchCts(prepToken);
-        var waveToken = batchCts.Token;
 
         await Scene3DShaderWavePlanner.RunPrepWaveWithGuaranteedCompletionAsync(
-            waveWork: () => _waves.ExecuteAsync(worker, session, input, acc, waveToken),
+            waveWork: () => _waves.ExecuteAsync(worker, session, input, acc, prepToken),
             postCompletion: (wasCanceled, unhandledError) =>
             {
                 if (unhandledError != null)

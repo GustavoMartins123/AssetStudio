@@ -601,7 +601,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
     (bool Meshes, bool Textures) ISceneStreamHost.DeferScene3DInspectionAssets(Scene3DPreviewSnapshot snapshot, bool streamMeshes) => GLPreviewControl.DeferScene3DInspectionAssets(snapshot, streamMeshes);
     void ISceneStreamHost.ApplyScene3DMeshBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch, bool forceGlUpload) => GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch, forceGlUpload);
     long ISceneStreamHost.GetPendingScene3DMeshUploadBytes() => GLPreviewControl.GetPendingScene3DMeshUploadBytes();
-    int ISceneStreamHost.GetPendingScene3DTextureUploadCount() => GLPreviewControl.GetPendingScene3DTextureUploadCount();
+    long ISceneStreamHost.GetPendingScene3DTextureUploadBytes() => GLPreviewControl.PendingScene3DTextureUploadBytes;
     void ISceneStreamHost.ApplyScene3DTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch, bool forceGlUpload) =>
         GLPreviewControl.ApplyScene3DTextureBatch(snapshot, batch, forceGlUpload);
     bool ISceneStreamHost.SupportsHighPrecisionTextureBatch => true;

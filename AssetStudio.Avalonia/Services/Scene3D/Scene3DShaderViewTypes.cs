@@ -132,18 +132,23 @@ internal readonly record struct Scene3DFallbackMaterialTextureSignature(
     int NormalTexVersion,
     int MaskTexVersion,
     int EmissionTexVersion,
-    int HdrpTexVersion = 0);
+    int HdrpTexVersion,
+    int DetailAlbedoTexVersion,
+    int DetailNormalTexVersion,
+    int HeightTexVersion);
 
 internal sealed class Scene3DStreamTextureUsageMap(
     Scene3DPreviewSnapshot snapshot,
     HashSet<int> srgbIndices,
     HashSet<int> linearIndices,
-    HashSet<int> baseMapIndices)
+    HashSet<int> baseMapIndices,
+    HashSet<int> preserveAlphaIndices)
 {
     public Scene3DPreviewSnapshot Snapshot { get; } = snapshot;
     public HashSet<int> SrgbIndices { get; } = srgbIndices;
     public HashSet<int> LinearIndices { get; } = linearIndices;
     public HashSet<int> BaseMapIndices { get; } = baseMapIndices;
+    public HashSet<int> PreserveAlphaIndices { get; } = preserveAlphaIndices;
 }
 
 internal readonly record struct Scene3DRealMaterialVariantKey(
@@ -1329,5 +1334,6 @@ internal interface ISceneRenderingHost
         Func<bool> shouldCancel,
         Func<int, bool> textureIndexFilter,
         Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>> onTextureBatch,
+        Action<IReadOnlyList<(int TextureIndex, ShaderPreviewTexture Texture)>> onHighPrecisionTextureBatch,
         CancellationToken cancellationToken);
 }

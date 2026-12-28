@@ -1973,6 +1973,8 @@ namespace AssetStudio.Avalonia
         public long GetPendingScene3DMeshUploadBytes()
             => _uploads.PendingMeshBytes;
 
+        internal long PendingScene3DTextureUploadBytes => _uploads.PendingTextureBytes;
+
         public int GetPendingScene3DTextureUploadCount()
         {
             lock (scene3DUploadLock)

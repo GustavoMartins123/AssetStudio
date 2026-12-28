@@ -21,69 +21,6 @@ internal sealed class SceneAssetStreamer(SceneStreamState _state, ISceneStreamHo
 {
     private readonly object _activeSyncTasksLock = new();
     private readonly HashSet<Task> _activeSyncTasks = new();
-    private readonly object _evictionLock = new();
-    private readonly HashSet<int> _pendingEvictedTextures = new();
-    private bool _pendingInvalidateAllTextures;
-
-    internal void InvalidateCompletedTextures(IReadOnlyCollection<int>? textureIndices = null)
-    {
-        lock (_evictionLock)
-        {
-            if (textureIndices == null || textureIndices.Count == 0)
-            {
-                _pendingInvalidateAllTextures = true;
-                _pendingEvictedTextures.Clear();
-                return;
-            }
-
-            if (_pendingInvalidateAllTextures)
-            {
-                return;
-            }
-
-            foreach (int idx in textureIndices)
-            {
-                if (idx >= 0)
-                {
-                    _pendingEvictedTextures.Add(idx);
-                }
-            }
-        }
-    }
-
-    private bool DrainPendingEvictions(
-        HashSet<int> completedPreview,
-        HashSet<int> completedFullRes,
-        HashSet<int> deferredPreviewOnly)
-    {
-        lock (_evictionLock)
-        {
-            if (_pendingInvalidateAllTextures)
-            {
-                _pendingInvalidateAllTextures = false;
-                _pendingEvictedTextures.Clear();
-                completedPreview.Clear();
-                completedFullRes.Clear();
-                deferredPreviewOnly.Clear();
-                return true;
-            }
-
-            if (_pendingEvictedTextures.Count == 0)
-            {
-                return false;
-            }
-
-            foreach (int idx in _pendingEvictedTextures)
-            {
-                completedPreview.Remove(idx);
-                completedFullRes.Remove(idx);
-                deferredPreviewOnly.Remove(idx);
-            }
-            _pendingEvictedTextures.Clear();
-            return true;
-        }
-    }
-
     internal Task DrainAsync()
     {
         Task[] pending;
@@ -180,13 +117,25 @@ internal sealed class SceneAssetStreamer(SceneStreamState _state, ISceneStreamHo
                     return;
                 }
 
-                loadedTexCount = StreamSnapshotTexturesWithReprioritization(
+                loadedTexCount = textures.StreamSnapshotTexturesToGpu(
                     snapshot,
-                    title,
-                    cacheSuffix,
-                    generation,
-                    token,
-                    capturedToken);
+                    shouldCancel: () => !_state.IsCurrent(generation, token) || !IsExecutionTokenCurrent(capturedToken),
+                    cancellationToken: token,
+                    enableProgressiveFullResUpgrade: true,
+                    onProgress: (cumulative, _) =>
+                    {
+                        _host.PostToUi(() =>
+                        {
+                            if (_state.IsCurrent(generation, token)
+                                && !_host.IsClosingOrClosed
+                                && IsExecutionTokenCurrent(capturedToken)
+                                && _host.IsSceneModeActive
+                                && ReferenceEquals(snapshot, _host.Scene3DPreview.CurrentSnapshot))
+                            {
+                                _host.StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), {snapshot.UniqueMeshCount:N0} mesh(es), textures {cumulative:N0}/{totalTextures:N0}...");
+                            }
+                        }, Scene3DUiDispatchPriority.Background);
+                    });
             }, token);
 
             if (_state.IsCurrent(generation, token)
@@ -223,107 +172,6 @@ internal sealed class SceneAssetStreamer(SceneStreamState _state, ISceneStreamHo
         }
     }
 
-    private int StreamSnapshotTexturesWithReprioritization(
-        Scene3DPreviewSnapshot snapshot,
-        string title,
-        string cacheSuffix,
-        long generation,
-        CancellationToken sessionToken,
-        ExecutionContextToken capturedToken)
-    {
-        int totalTextures = snapshot.UniqueTextures.Count;
-        var completedPreview = new HashSet<int>();
-        var completedFullRes = new HashSet<int>();
-        var deferredPreviewOnly = new HashSet<int>();
-        var terminalFailed = new HashSet<int>();
-        int lastLoaded = 0;
-
-        while (!sessionToken.IsCancellationRequested
-            && _state.IsCurrent(generation, sessionToken)
-            && !_state.IsSuspendedForHiddenTab
-            && IsExecutionTokenCurrent(capturedToken))
-        {
-            DrainPendingEvictions(completedPreview, completedFullRes, deferredPreviewOnly);
-            using var batchCts = _state.CreateLinkedBatchCts(sessionToken);
-            var batchToken = batchCts.Token;
-            var residencySelector = _state.CreateTextureResidencySelector(snapshot);
-            var upgradeFilter = _state.CreateFullResTextureUpgradeFilter(snapshot);
-            int beforeProgress = completedPreview.Count + completedFullRes.Count + deferredPreviewOnly.Count + terminalFailed.Count;
-
-            try
-            {
-                int count = textures.StreamSnapshotTexturesToGpu(
-                    snapshot,
-                    shouldCancel: () => !_state.IsCurrent(generation, sessionToken)
-                        || _state.IsSuspendedForHiddenTab
-                        || sessionToken.IsCancellationRequested
-                        || !IsExecutionTokenCurrent(capturedToken),
-                    shouldReprioritize: () => batchToken.IsCancellationRequested && !sessionToken.IsCancellationRequested,
-                    cancellationToken: sessionToken,
-                    textureIndexFilter: (completedFullRes.Count > 0 || deferredPreviewOnly.Count > 0 || terminalFailed.Count > 0)
-                        ? idx => !completedFullRes.Contains(idx) && !deferredPreviewOnly.Contains(idx) && !terminalFailed.Contains(idx)
-                        : null,
-                    residencySignalSelector: residencySelector,
-                    enableProgressiveFullResUpgrade: true,
-                    fullResUpgradeFilter: upgradeFilter,
-                    onTextureCompleted: idx => completedPreview.Add(idx),
-                    onTextureFullResCompleted: idx => completedFullRes.Add(idx),
-                    onTextureTerminalFailed: idx => terminalFailed.Add(idx),
-                    onTextureFullResDeferred: idx => deferredPreviewOnly.Add(idx),
-                    onProgress: (_, _) =>
-                    {
-                        int cumulative = completedPreview.Count;
-                        lastLoaded = cumulative;
-                        _host.PostToUi(() =>
-                        {
-                            if (_state.IsCurrent(generation, sessionToken)
-                                && !_host.IsClosingOrClosed
-                                && IsExecutionTokenCurrent(capturedToken)
-                                && _host.IsSceneModeActive
-                                && ReferenceEquals(snapshot, _host.Scene3DPreview.CurrentSnapshot))
-                            {
-                                _host.StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), {snapshot.UniqueMeshCount:N0} mesh(es), textures {cumulative:N0}/{totalTextures:N0}...");
-                            }
-                        }, Scene3DUiDispatchPriority.Background);
-                    });
-
-                lastLoaded = Math.Max(completedPreview.Count, count);
-                bool hadNewEvictions = DrainPendingEvictions(completedPreview, completedFullRes, deferredPreviewOnly);
-                int doneOrFailed = completedFullRes.Count + deferredPreviewOnly.Count + terminalFailed.Count;
-                int afterProgress = completedPreview.Count + doneOrFailed;
-                if ((!hadNewEvictions && !batchToken.IsCancellationRequested)
-                    || sessionToken.IsCancellationRequested
-                    || _state.IsSuspendedForHiddenTab
-                    || doneOrFailed >= totalTextures)
-                {
-                    break;
-                }
-                if (!hadNewEvictions && afterProgress == beforeProgress)
-                {
-                    sessionToken.WaitHandle.WaitOne(16);
-                    continue;
-                }
-            }
-            catch (OperationCanceledException) when (!sessionToken.IsCancellationRequested && !_state.IsSuspendedForHiddenTab && _state.IsCurrent(generation, sessionToken))
-            {
-                bool hadNewEvictions = DrainPendingEvictions(completedPreview, completedFullRes, deferredPreviewOnly);
-                int doneOrFailed = completedFullRes.Count + deferredPreviewOnly.Count + terminalFailed.Count;
-                int afterProgress = completedPreview.Count + doneOrFailed;
-                if (doneOrFailed >= totalTextures)
-                {
-                    break;
-                }
-                if (!hadNewEvictions && afterProgress == beforeProgress)
-                {
-                    sessionToken.WaitHandle.WaitOne(16);
-                    continue;
-                }
-            }
-        }
-
-        return lastLoaded;
-    }
-
     private void StreamSceneUniqueMeshesStage(
         Scene3DPreviewSnapshot snapshot,
         string title,
@@ -337,87 +185,34 @@ internal sealed class SceneAssetStreamer(SceneStreamState _state, ISceneStreamHo
         Interlocked.Increment(ref activity.Meshes);
         try
         {
-            var streamedMeshIndices = new HashSet<int>();
-            var attemptedOrFailedMeshIndices = new HashSet<int>();
-            int totalMeshes = snapshot.UniqueMeshCount;
-
-            while (!token.IsCancellationRequested
-                && _state.IsCurrent(generation, token)
-                && !_state.IsSuspendedForHiddenTab
-                && IsExecutionTokenCurrent(capturedToken))
-            {
-                using var batchCts = _state.CreateLinkedBatchCts(token);
-                var batchToken = batchCts.Token;
-                var residencySelector = _state.CreateMeshResidencySelector(snapshot);
-                int beforeCount = streamedMeshIndices.Count + attemptedOrFailedMeshIndices.Count;
-                try
+            Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
+                mainAssetsManager: _host.AssetsManager,
+                snapshot: snapshot,
+                resolveDiskPathByFileName: _host.ResolveDiskPath,
+                onMeshBatch: batch =>
                 {
-                    Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
-                        mainAssetsManager: _host.AssetsManager,
-                        snapshot: snapshot,
-                        resolveDiskPathByFileName: _host.ResolveDiskPath,
-                        onMeshBatch: batch =>
-                        {
-                            for (int i = 0; i < batch.Count; i++)
-                            {
-                                streamedMeshIndices.Add(batch[i].MeshIndex);
-                            }
-                            if (_state.IsCurrent(generation, token) && IsExecutionTokenCurrent(capturedToken))
-                            {
-                                _host.ApplyScene3DMeshBatch(snapshot, batch);
-                            }
-                        },
-                        getPendingUploadBytes: _host.GetPendingScene3DMeshUploadBytes,
-                        onProgress: (_, total) =>
-                        {
-                            int done = streamedMeshIndices.Count;
-                            int effectiveTotal = Math.Max(total, done);
-                            _host.PostToUi(() =>
-                            {
-                                if (_state.IsCurrent(generation, token)
-                                    && !_host.IsClosingOrClosed
-                                    && IsExecutionTokenCurrent(capturedToken)
-                                    && _host.IsSceneModeActive
-                                    && ReferenceEquals(snapshot, _host.Scene3DPreview.CurrentSnapshot))
-                                {
-                                    _host.StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), meshes {done:N0}/{effectiveTotal:N0}...");
-                                }
-                            }, Scene3DUiDispatchPriority.Background);
-                        },
-                        cancellationToken: token,
-                        meshIndexFilter: (streamedMeshIndices.Count > 0 || attemptedOrFailedMeshIndices.Count > 0)
-                            ? idx => !streamedMeshIndices.Contains(idx) && !attemptedOrFailedMeshIndices.Contains(idx)
-                            : null,
-                        residencySignalSelector: residencySelector,
-                        shouldCancel: () => !_state.IsCurrent(generation, token)
-                            || _state.IsSuspendedForHiddenTab
-                            || !IsExecutionTokenCurrent(capturedToken),
-                        shouldReprioritize: () => batchToken.IsCancellationRequested && !token.IsCancellationRequested,
-                        onMeshAttempted: idx => attemptedOrFailedMeshIndices.Add(idx));
-
-                    int afterCount = streamedMeshIndices.Count + attemptedOrFailedMeshIndices.Count;
-                    if (!batchToken.IsCancellationRequested
-                        || token.IsCancellationRequested
-                        || _state.IsSuspendedForHiddenTab
-                        || afterCount >= totalMeshes)
+                    if (_state.IsCurrent(generation, token) && IsExecutionTokenCurrent(capturedToken))
                     {
-                        break;
+                        _host.ApplyScene3DMeshBatch(snapshot, batch);
                     }
-                    if (afterCount == beforeCount)
-                    {
-                        token.WaitHandle.WaitOne(16);
-                        continue;
-                    }
-                }
-                catch (OperationCanceledException) when (!token.IsCancellationRequested && !_state.IsSuspendedForHiddenTab && _state.IsCurrent(generation, token))
+                },
+                getPendingUploadBytes: _host.GetPendingScene3DMeshUploadBytes,
+                onProgress: (done, total) =>
                 {
-                    int afterCount = streamedMeshIndices.Count + attemptedOrFailedMeshIndices.Count;
-                    if (afterCount >= totalMeshes)
+                    _host.PostToUi(() =>
                     {
-                        break;
-                    }
-                }
-            }
+                        if (_state.IsCurrent(generation, token)
+                            && !_host.IsClosingOrClosed
+                            && IsExecutionTokenCurrent(capturedToken)
+                            && _host.IsSceneModeActive
+                            && ReferenceEquals(snapshot, _host.Scene3DPreview.CurrentSnapshot))
+                        {
+                            _host.StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), meshes {done:N0}/{total:N0}...");
+                        }
+                    }, Scene3DUiDispatchPriority.Background);
+                },
+                cancellationToken: token,
+                shouldCancel: () => !_state.IsCurrent(generation, token) || !IsExecutionTokenCurrent(capturedToken));
         }
         finally
         {
@@ -479,7 +274,7 @@ internal sealed class SceneAssetStreamer(SceneStreamState _state, ISceneStreamHo
                         },
                         getPendingUploadBytes: _host.GetPendingScene3DMeshUploadBytes,
                         cancellationToken: token,
-                        residencySignalSelector: _state.CreateMeshResidencySelector(snapshot));
+                        shouldCancel: () => _state.IsSuspendedForHiddenTab || !IsExecutionTokenCurrent(capturedToken));
                 }
                 else if (!meshes && snapshot.UniqueTextureCount > 0 && !_state.IsSuspendedForHiddenTab && IsExecutionTokenCurrent(capturedToken))
                 {
@@ -488,7 +283,7 @@ internal sealed class SceneAssetStreamer(SceneStreamState _state, ISceneStreamHo
                         () => token.IsCancellationRequested || _state.IsSuspendedForHiddenTab || !IsExecutionTokenCurrent(capturedToken),
                         forceGlUpload: true,
                         cancellationToken: token,
-                        residencySignalSelector: _state.CreateTextureResidencySelector(snapshot));
+                        enableProgressiveFullResUpgrade: true);
                 }
                 completed = !token.IsCancellationRequested && !_state.IsSuspendedForHiddenTab && IsExecutionTokenCurrent(capturedToken);
             }

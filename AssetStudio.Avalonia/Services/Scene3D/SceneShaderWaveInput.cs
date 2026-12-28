@@ -21,7 +21,7 @@ using Vector3 = System.Numerics.Vector3;
 internal sealed record SceneShaderWaveInput(
     Scene3DPreviewSnapshot Snapshot,
     Lazy<IReadOnlyList<Scene3DRenderItem>> PreparationOrder,
-    IReadOnlyList<Scene3DShaderViewItem> CurrentVisibleItems,
+    IReadOnlyList<Scene3DRenderItem>? ActivatedItems,
     Scene3DShaderMaterialMeshIndex? ExistingMaterialMeshIndex,
     int StartIndex,
     bool ShowInactiveObjects,

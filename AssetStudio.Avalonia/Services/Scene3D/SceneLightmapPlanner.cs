@@ -70,22 +70,24 @@ internal static class SceneLightmapPlanner
         }
     }
 
-    public static List<Scene3DLightmapEntry> OrderLightmapsByViewDepth(
-        List<Scene3DLightmapEntry> queue,
-        IReadOnlyList<Scene3DShaderViewItem> visibleItems)
+    public static List<Scene3DLightmapEntry>? TakeActivatedLightmaps(
+        List<Scene3DLightmapEntry> deferred, IReadOnlyList<Scene3DRenderItem> activated)
     {
-        var depths = new Dictionary<int, float>();
-        for (int i = 0; i < visibleItems.Count; i++)
+        HashSet<int>? indices = null;
+        for (int i = 0; i < activated.Count; i++)
         {
-            var visible = visibleItems[i];
-            int index = visible.Item.LightmapIndex;
-            if (index >= 0 && (!depths.TryGetValue(index, out float depth) || visible.ViewDepth < depth))
-            {
-                depths[index] = visible.ViewDepth;
-            }
+            int index = activated[i].LightmapIndex;
+            if (index >= 0) (indices ??= []).Add(index);
         }
-
-        return queue.OrderBy(lm => depths.GetValueOrDefault(lm.Index, float.PositiveInfinity)).ToList();
+        if (indices == null) return null;
+        List<Scene3DLightmapEntry>? result = null;
+        deferred.RemoveAll(entry =>
+        {
+            if (!indices.Contains(entry.Index)) return false;
+            (result ??= []).Add(entry);
+            return true;
+        });
+        return result;
     }
 
     public static HashSet<int> CollectReferencedLightmapIndices(Scene3DPreviewSnapshot snapshot, bool includeInactive)

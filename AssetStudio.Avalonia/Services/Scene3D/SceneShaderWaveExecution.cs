@@ -122,7 +122,6 @@ internal sealed class SceneShaderWaveExecution(
         var selection = Scene3DShaderWavePlanner.SelectPrepWave(
             input.Snapshot,
             items,
-            input.CurrentVisibleItems,
             input.StartIndex,
             includeInactive: input.ShowInactiveObjects,
             input.MeshStreamingActive,
@@ -145,7 +144,7 @@ internal sealed class SceneShaderWaveExecution(
             input.Uses2DRenderer,
             prepToken: prepToken,
             materialMeshIndex: acc.BuiltMaterialMeshIndex,
-            priorityController: _state.StreamingPriority);
+            activatedItems: input.ActivatedItems);
 
         acc.NextIndex = selection.NextIndex;
         acc.ConsumedUrgentUpgrades = selection.ConsumedUrgentMeshUpgrades;

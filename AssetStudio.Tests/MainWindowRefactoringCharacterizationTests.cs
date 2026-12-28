@@ -15,6 +15,7 @@ using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Lifecycle;
+using AssetStudio.Avalonia.Services.MeshPreview;
 using AssetStudio.Avalonia.Services.Preview;
 using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.ViewModels;
@@ -1330,6 +1331,64 @@ public sealed class MainWindowRefactoringCharacterizationTests
         Assert.DoesNotContain((0, 32), progressReports);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void SceneTextures_OffscreenOriginalReplacesDirectAndCachedThumbnails(bool cached, bool originalsOnly)
+    {
+        using var temp = new TempTestDir("scene-original-texture-");
+        using var cache = new SQLiteProjectIndexCache(temp.Root);
+        using var manager = new AssetsManager { LazyLoading = cached };
+        var texture = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));
+        texture.m_Name = "Original";
+        texture.m_Width = 1024;
+        texture.m_Height = 4;
+        texture.m_MipCount = texture.m_ImageCount = 1;
+        texture.m_TextureDimension = 2;
+        texture.m_TextureFormat = TextureFormat.RGBA32;
+        texture.m_TextureSettings = new GLTextureSettings();
+        texture.version = [2022, 3, 20, 1];
+        texture.platform = BuildTarget.StandaloneWindows64;
+        var pixels = new byte[texture.m_Width * texture.m_Height * 4];
+        Array.Fill(pixels, (byte)255);
+        texture.image_data = new ResourceReader(pixels);
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            Items = [new Scene3DRenderItem { Index = 0, IsActive = true, TextureIndex = 7, WorldMin = new(9000f), WorldMax = new(9001f) }],
+            UniqueTextures = [new Scene3DTextureRef(7, "scene.assets#42", true)],
+            DirectTexturesByIndex = new Dictionary<int, Texture2D> { [7] = texture }
+        };
+        int cacheReads = 0, thumbnailReads = 0;
+        var host = new FakeScene3DTextureProgressHost(manager, cache)
+        {
+            ReadThumbnail = fromCache =>
+            {
+                if (fromCache) cacheReads++;
+                else thumbnailReads++;
+                var image = new SKBitmap(512, 2, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                image.Erase(SKColors.Black);
+                return new TexturePreviewImageResult(image, fromCache, true, texture.m_Width, texture.m_Height);
+            }
+        };
+        var deliveries = new List<(int Index, int Width, int Height, Scene3DRepresentationKind Kind, byte Pixel)>();
+        int loaded = new SceneTextureStreamer(host).StreamSnapshotTexturesToGpu(snapshot, static () => false,
+            enableProgressiveFullResUpgrade: !originalsOnly,
+            sourceResolutionOnly: originalsOnly,
+            onTextureBatchWithKind: batch =>
+            {
+                foreach (var entry in batch)
+                    deliveries.Add((entry.TextureIndex, entry.Width, entry.Height, entry.RepresentationKind, entry.Rgba[0]));
+            });
+        Assert.Equal(1, loaded);
+        Assert.Equal(originalsOnly ? 1 : 2, deliveries.Count);
+        Assert.Equal(cached && !originalsOnly ? 1 : 0, cacheReads);
+        Assert.Equal(!cached && !originalsOnly ? 1 : 0, thumbnailReads);
+        if (!originalsOnly)
+            Assert.Equal((7, 512, 2, Scene3DRepresentationKind.ReducedMipTexture, (byte)0), deliveries[0]);
+        Assert.Equal((7, 1024, 4, Scene3DRepresentationKind.FullQuality, (byte)255), deliveries[^1]);
+    }
+
     private static ApplicationCompositionRoot CreateIsolatedCompositionRoot(string tempRoot)
     {
         var storeDir = Path.Combine(tempRoot, "ProjectStore");
@@ -1646,6 +1705,7 @@ public sealed class MainWindowRefactoringCharacterizationTests
 
         public Func<string?, List<ResolvedMeshSubMeshMaterial>>? ReadSlots { get; init; }
         public Action? OnConvert { get; init; }
+        public Func<bool, TexturePreviewImageResult>? ReadThumbnail { get; init; }
         public Action<string>? OnResolveDiskPath { get; init; }
         public Action<Scene3DPreviewSnapshot>? OnMeshComplete { get; init; }
         public Action<Scene3DPreviewSnapshot, bool, bool, bool>? OnGlCompleted { get; init; }
@@ -1690,12 +1750,14 @@ public sealed class MainWindowRefactoringCharacterizationTests
         public string GetPreviewHandleName(string assetId, string fallback) => fallback;
         public float ClampPreviewColor(float channel) => Math.Clamp(channel, 0f, 1f);
         public string? ResolveLazyHandleSourcePath(AssetHandle handle) => null;
-        public TexturePreviewImageResult? TryLoadCachedTexturePreviewThumbnailByAssetId(string assetId, int maxDimension, bool isNormalMap) => null;
-        public TexturePreviewImageResult? LoadTexturePreviewThumbnail(Texture2D texture, int maxDimension, bool isNormalMap) => null;
+        public TexturePreviewImageResult? TryLoadCachedTexturePreviewThumbnailByAssetId(string assetId, int maxDimension, bool isNormalMap) => ReadThumbnail?.Invoke(true);
+        public TexturePreviewImageResult? LoadTexturePreviewThumbnail(Texture2D texture, int maxDimension, bool isNormalMap) => ReadThumbnail?.Invoke(false);
 
         public byte[]? ConvertPreviewImageToRgbaBytes(TexturePreviewImageResult? image, out int width, out int height, bool preserveAlpha, bool preserveRawAlpha)
         {
             OnConvert?.Invoke();
+            if (image != null)
+                return MeshPreviewMaterialResolver.ConvertScene3DPreviewImageToRgbaBytes(image, out width, out height, preserveAlpha, preserveRawAlpha);
             width = 1;
             height = 1;
             return new byte[] { 255, 128, 64, 255 };
@@ -1705,7 +1767,7 @@ public sealed class MainWindowRefactoringCharacterizationTests
         public (bool Meshes, bool Textures) DeferScene3DInspectionAssets(Scene3DPreviewSnapshot snapshot, bool streamMeshes) => (false, false);
         public void ApplyScene3DMeshBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch, bool forceGlUpload = false) { }
         public long GetPendingScene3DMeshUploadBytes() => 0;
-        public int GetPendingScene3DTextureUploadCount() => 0;
+        public long GetPendingScene3DTextureUploadBytes() => 0;
         public void ApplyScene3DTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch, bool forceGlUpload = false) { }
         public void NotifyDeferredGlFallbackSyncCompleted(Scene3DPreviewSnapshot snapshot, bool syncedMeshes, bool syncedTextures, bool completedSuccessfully) =>
             OnGlCompleted?.Invoke(snapshot, syncedMeshes, syncedTextures, completedSuccessfully);

@@ -67,24 +67,21 @@ public sealed class Scene3DStreamingSchedulerTests
     }
 
     [Fact]
-    public void RapidCameraAndShaderChanges_ResolveDepthTiesAndUrgentWavesDeterministically()
+    public void ShaderChanges_KeepSceneOrderAndScheduleUrgentUpgradesDeterministically()
     {
         var scene = CreateMixedActiveSnapshot(0, 16, 0);
-        var order = Scene3DShaderWavePlanner.BuildPreparationOrder(scene, []);
+        var order = Scene3DShaderWavePlanner.BuildPreparationOrder(scene);
         for (int step = 0; step < 32; step++)
         {
-            var first = new Scene3DShaderViewItem(scene.Items[5], NMatrix.Identity, ViewDepth: 2f);
-            var second = new Scene3DShaderViewItem(scene.Items[3], NMatrix.Identity, ViewDepth: 2f);
-            Scene3DShaderViewItem[] visible = step % 2 == 0 ? [first, second] : [second, first];
             var urgent = step % 2 == 0 ? new HashSet<int> { 7, 2, 8 } : new HashSet<int> { 8, 7, 2 };
             var wave = Scene3DShaderWavePlanner.SelectPrepWave(
-                scene, order, visible, 0, false, false, [100], [], [],
+                scene, order, 0, false, false, [100], [], [],
                 new Dictionary<int, Scene3DShaderMeshTier>(), urgent,
                 static item => (true, item.Index + 1000, false, false, false),
                 static _ => null, 0, uses2DRenderer: step % 2 == 0,
                 materialWaveLimit: 4, meshWaveLimit: 8);
             Assert.Equal(new[] { 2, 7, 8 }, wave.WaveMeshes.Take(3).Select(mesh => mesh.MeshIndex));
-            Assert.Equal(new[] { 3, 5 }, wave.WaveMaterials.Take(2).Select(material => material.Item.Index));
+            Assert.Equal(new[] { 0, 1, 2, 3 }, wave.WaveMaterials.Select(material => material.Item.Index));
         }
     }
 
@@ -123,7 +120,7 @@ public sealed class Scene3DStreamingSchedulerTests
         state.UrgentFullMeshUpgrades.Remove(0);
         Assert.Contains(0, frozen);
         Scene3DShaderWaveSelectionResult Select(CancellationToken token) => Scene3DShaderWavePlanner.SelectPrepWave(
-            scene, [], [], 0, false, false, [1], [], [], new Dictionary<int, Scene3DShaderMeshTier>(),
+            scene, [], 0, false, false, [1], [], [], new Dictionary<int, Scene3DShaderMeshTier>(),
             frozen, static _ => (false, 0, false, false, false), static _ => null, 0, false,
             meshWaveLimit: 3, prepToken: token);
         var wave = Select(default);
@@ -205,55 +202,26 @@ public sealed class Scene3DStreamingSchedulerTests
     }
 
     [Fact]
-    public void BuildSceneShaderPreparationOrder_PlacesVisibleAndActiveItemsStrictlyBeforeInactiveItems()
+    public void SceneShaderPreparation_PreservesSourceOrderInsideEachActivityGroup()
     {
         var snapshot = CreateMixedActiveSnapshot(inactivePrefixCount: 40, activeCount: 15, inactiveSuffixCount: 25);
-
-        // Two currently visible active items (one near, one far) plus one shadow-only caster and one visible inactive item.
-        var visibleItems = new[]
-        {
-            new Scene3DShaderViewItem(snapshot.Items[50], NMatrix.Identity, ViewDepth: 12f),
-            new Scene3DShaderViewItem(snapshot.Items[42], NMatrix.Identity, ViewDepth: 3f),
-            new Scene3DShaderViewItem(snapshot.Items[48], NMatrix.Identity, ViewDepth: 1_000_005f, IsShadowOnlyCapture: true),
-            new Scene3DShaderViewItem(snapshot.Items[5], NMatrix.Identity, ViewDepth: 2f)
-        };
-
-        var fullOrder = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, visibleItems, includeInactive: true);
+        var fullOrder = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, includeInactive: true);
         Assert.Equal(snapshot.Items.Count, fullOrder.Count);
-
-        // 1. Visible active on-screen items come first (nearest first), then visible active shadow-only caster.
-        Assert.Equal(42, fullOrder[0].Index);
-        Assert.Equal(50, fullOrder[1].Index);
-        Assert.Equal(48, fullOrder[2].Index);
-
-        // 2. ALL 15 active items precede ALL 65 inactive items.
+        Assert.Equal(snapshot.Items.OrderByDescending(item => item.IsActive), fullOrder);
         Assert.All(fullOrder.Take(15), static item => Assert.True(item.IsActive));
         Assert.All(fullOrder.Skip(15), static item => Assert.False(item.IsActive));
 
-        // 3. Visible inactive item comes first among inactive items once all active items are ordered.
-        Assert.Equal(5, fullOrder[15].Index);
-
-        // 4. Excluding inactive items returns ONLY the 15 active items in active-priority order.
-        var activeOnlyOrder = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, visibleItems, includeInactive: false);
+        var activeOnlyOrder = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, includeInactive: false);
         Assert.Equal(15, activeOnlyOrder.Count);
+        Assert.Equal(snapshot.Items.Where(item => item.IsActive), activeOnlyOrder);
         Assert.All(activeOnlyOrder, static item => Assert.True(item.IsActive));
-        Assert.Equal(42, activeOnlyOrder[0].Index);
-        Assert.Equal(50, activeOnlyOrder[1].Index);
-        Assert.Equal(48, activeOnlyOrder[2].Index);
     }
 
     [Fact]
-    public void SelectScene3DShaderPrepWave_DynamicallyPrioritizesCameraVisibleItemsAndSkipsHiddenInactiveItems()
+    public void SceneShaderPreparation_ContinuesAtCursorAndSkipsHiddenInactiveItems()
     {
         var snapshot = CreateMixedActiveSnapshot(inactivePrefixCount: 20, activeCount: 12, inactiveSuffixCount: 20);
-        var orderedItems = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, [], includeInactive: true);
-
-        // Simulate camera moving to look at active items 29 and 31 while wave cursor is already at index 4.
-        var cameraVisible = new[]
-        {
-            new Scene3DShaderViewItem(snapshot.Items[31], NMatrix.Identity, ViewDepth: 8f),
-            new Scene3DShaderViewItem(snapshot.Items[29], NMatrix.Identity, ViewDepth: 2f)
-        };
+        var orderedItems = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, includeInactive: true);
 
         var knownMats = new HashSet<int> { 101 }; // Not firstPair.
         var readyMats = new HashSet<int> { 101 };
@@ -267,7 +235,6 @@ public sealed class Scene3DStreamingSchedulerTests
         var wave = Scene3DShaderWavePlanner.SelectPrepWave(
             snapshot,
             orderedItems,
-            cameraVisible,
             startIndex: 4,
             includeInactive: false,
             meshStreamingActive: false,
@@ -283,12 +250,10 @@ public sealed class Scene3DStreamingSchedulerTests
             materialWaveLimit: 4,
             meshWaveLimit: 4);
 
-        // Newly visible items 29 (closer) and 31 MUST be selected FIRST in this wave!
-        Assert.Equal(4, wave.WaveMaterials.Count);
-        Assert.Equal(29, wave.WaveMaterials[0].Item.Index);
-        Assert.Equal(31, wave.WaveMaterials[1].Item.Index);
-        Assert.Equal(29, wave.WaveMeshes[0].MeshIndex);
-        Assert.Equal(31, wave.WaveMeshes[1].MeshIndex);
+        Assert.Equal(new[] { 24, 25, 26, 27 }, wave.WaveMaterials.Select(m => m.Item.Index));
+        Assert.Equal(new[] { 24, 25, 26, 27 }, wave.WaveMeshes.Select(m => m.MeshIndex));
+        Assert.Equal(8, wave.NextIndex);
+        Assert.True(wave.HasMore);
 
         // None of the selected materials or meshes may belong to hidden inactive items when includeInactive=false.
         Assert.All(wave.WaveMaterials, static m => Assert.True(m.Item.IsActive));
@@ -305,7 +270,6 @@ public sealed class Scene3DStreamingSchedulerTests
         var doneWave = Scene3DShaderWavePlanner.SelectPrepWave(
             snapshot,
             orderedItems,
-            cameraVisible,
             startIndex: 0,
             includeInactive: false,
             meshStreamingActive: false,
@@ -327,7 +291,6 @@ public sealed class Scene3DStreamingSchedulerTests
         var inactiveWave = Scene3DShaderWavePlanner.SelectPrepWave(
             snapshot,
             orderedItems,
-            [],
             startIndex: 0,
             includeInactive: true,
             meshStreamingActive: false,
@@ -353,7 +316,7 @@ public sealed class Scene3DStreamingSchedulerTests
     {
         var snapshot = CreateMixedActiveSnapshot(inactivePrefixCount: 0, activeCount: 100, inactiveSuffixCount: 0);
         // Items 0, 1, and 2 share material key 500; item 2 is already FullReady while items 0 and 1 are FastUploaded.
-        var orderedItems = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, [], includeInactive: true);
+        var orderedItems = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, includeInactive: true);
         static (bool HasKey, int MaterialKey) ResolveShortKey(Scene3DRenderItem item) =>
             (true, item.Index < 3 ? 500 : 1000 + item.Index);
         static (bool HasKey, int MaterialKey, bool IsLightmapped, bool HasDirLightmap, bool HasShadowMask) ResolveFullKey(Scene3DRenderItem item) =>
@@ -392,7 +355,6 @@ public sealed class Scene3DStreamingSchedulerTests
         var nextWave = Scene3DShaderWavePlanner.SelectPrepWave(
             snapshot,
             orderedItems,
-            [new Scene3DShaderViewItem(snapshot.Items[1], NMatrix.Identity, ViewDepth: 4f)],
             startIndex: 50,
             includeInactive: false,
             meshStreamingActive: true,
@@ -409,13 +371,38 @@ public sealed class Scene3DStreamingSchedulerTests
             meshWaveLimit: 4);
 
         Assert.True(nextWave.WaveMeshes.Count >= 2);
-        // Visible urgent mesh 1 is upgraded first, followed immediately by urgent mesh 0!
-        Assert.Equal(1, nextWave.WaveMeshes[0].MeshIndex);
+        Assert.Equal(0, nextWave.WaveMeshes[0].MeshIndex);
         Assert.True(nextWave.WaveMeshes[0].RequiresFullAttributes);
-        Assert.Equal(0, nextWave.WaveMeshes[1].MeshIndex);
+        Assert.Equal(1, nextWave.WaveMeshes[1].MeshIndex);
         Assert.True(nextWave.WaveMeshes[1].RequiresFullAttributes);
         Assert.Contains(0, nextWave.ConsumedUrgentMeshUpgrades);
         Assert.Contains(1, nextWave.ConsumedUrgentMeshUpgrades);
+    }
+
+    [Fact]
+    public void ActivatedRenderer_PreparesItsFullMeshMaterialAndLightmapWithoutOtherInactiveItems()
+    {
+        var activated = new Scene3DRenderItem { Index = 0, MeshIndex = 0, IsActive = false, LightmapIndex = 1 };
+        var hidden = new Scene3DRenderItem { Index = 1, MeshIndex = 1, IsActive = false, LightmapIndex = 2 };
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            Items = [activated, hidden],
+            UniqueMeshes = [new Scene3DUniqueMesh { MeshIndex = 0 }, new Scene3DUniqueMesh { MeshIndex = 1 }],
+            Lightmaps = [
+                new(1, new Scene3DAssetRef("lm.assets", 101), Scene3DAssetRef.Empty, Scene3DAssetRef.Empty),
+                new(2, new Scene3DAssetRef("lm.assets", 102), Scene3DAssetRef.Empty, Scene3DAssetRef.Empty)]
+        };
+        var result = Scene3DShaderWavePlanner.SelectPrepWave(snapshot, snapshot.Items, 0, false, true,
+            [], [], [], new Dictionary<int, Scene3DShaderMeshTier>(), new HashSet<int>(),
+            static item => (true, item.Index + 100, true, false, false), static _ => null, 0, false, activatedItems: [activated]);
+        Assert.Same(activated, Assert.Single(result.WaveMaterials).Item);
+        Assert.True(Assert.Single(result.WaveMeshes).RequiresFullAttributes);
+        Assert.Equal(0, result.WaveMeshes[0].MeshIndex);
+        SceneLightmapPlanner.BuildLightmapQueues(snapshot, false, out var initial, out var deferred, out _);
+        Assert.Empty(initial);
+        var needed = SceneLightmapPlanner.TakeActivatedLightmaps(deferred!, [activated]);
+        Assert.Equal(1, Assert.Single(needed!).Index);
+        Assert.Equal(2, Assert.Single(deferred!).Index);
     }
 
     [Fact]

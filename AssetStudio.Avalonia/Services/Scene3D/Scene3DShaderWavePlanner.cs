@@ -245,96 +245,38 @@ internal static class Scene3DShaderWavePlanner
         return flattened;
     }
 
-    public static IReadOnlyList<Scene3DShaderViewItem> OrderVisibleShaderItems(
-        IReadOnlyList<Scene3DShaderViewItem>? visibleItems)
-    {
-        if (visibleItems == null || visibleItems.Count == 0)
-        {
-            return Array.Empty<Scene3DShaderViewItem>();
-        }
-
-        if (visibleItems.Count == 1)
-        {
-            return visibleItems;
-        }
-
-        var ordered = new Scene3DShaderViewItem[visibleItems.Count];
-        for (int i = 0; i < visibleItems.Count; i++)
-        {
-            ordered[i] = visibleItems[i];
-        }
-
-        Array.Sort(ordered, static (a, b) =>
-        {
-            int shadowCmp = a.IsShadowOnlyCapture.CompareTo(b.IsShadowOnlyCapture);
-            if (shadowCmp != 0)
-            {
-                return shadowCmp;
-            }
-
-            bool aActive = a.Item?.IsActive == true;
-            bool bActive = b.Item?.IsActive == true;
-            int activeCmp = bActive.CompareTo(aActive);
-            if (activeCmp != 0)
-            {
-                return activeCmp;
-            }
-
-            int depth = a.ViewDepth.CompareTo(b.ViewDepth);
-            return depth != 0 ? depth : (a.Item?.Index ?? -1).CompareTo(b.Item?.Index ?? -1);
-        });
-        return ordered;
-    }
-
     public static IReadOnlyList<Scene3DRenderItem> BuildPreparationOrder(
         Scene3DPreviewSnapshot snapshot,
-        IReadOnlyList<Scene3DShaderViewItem> initialView,
         bool includeInactive = true)
     {
-        var order = new List<Scene3DRenderItem>(snapshot.Items.Count);
-        var prioritized = new HashSet<int>();
-        var orderedInitialView = OrderVisibleShaderItems(initialView);
-
-        for (int i = 0; i < orderedInitialView.Count; i++)
+        var items = snapshot.Items;
+        int activeCount = 0;
+        int inactiveCount = 0;
+        bool ordered = true;
+        for (int i = 0; i < items.Count; i++)
         {
-            var item = orderedInitialView[i].Item;
-            if (item != null && !item.IsCollider && item.IsActive && prioritized.Add(item.Index))
+            if (items[i] is not { IsCollider: false } item) continue;
+            if (item.IsActive)
             {
-                order.Add(item);
+                ordered &= inactiveCount == 0;
+                activeCount++;
+            }
+            else if (includeInactive)
+            {
+                inactiveCount++;
             }
         }
 
-        for (int i = 0; i < snapshot.Items.Count; i++)
+        if (ordered && activeCount + inactiveCount == items.Count) return items;
+        var result = new Scene3DRenderItem[activeCount + inactiveCount];
+        int active = 0, inactive = activeCount;
+        for (int i = 0; i < items.Count; i++)
         {
-            var item = snapshot.Items[i];
-            if (item != null && !item.IsCollider && item.IsActive && prioritized.Add(item.Index))
-            {
-                order.Add(item);
-            }
+            if (items[i] is not { IsCollider: false } item) continue;
+            if (item.IsActive) result[active++] = item;
+            else if (includeInactive) result[inactive++] = item;
         }
-
-        if (includeInactive)
-        {
-            for (int i = 0; i < orderedInitialView.Count; i++)
-            {
-                var item = orderedInitialView[i].Item;
-                if (item != null && !item.IsCollider && !item.IsActive && prioritized.Add(item.Index))
-                {
-                    order.Add(item);
-                }
-            }
-
-            for (int i = 0; i < snapshot.Items.Count; i++)
-            {
-                var item = snapshot.Items[i];
-                if (item != null && !item.IsCollider && !item.IsActive && prioritized.Add(item.Index))
-                {
-                    order.Add(item);
-                }
-            }
-        }
-
-        return order;
+        return result;
     }
 
     public static Scene3DSourceMeshGroupKey CreateSourceMeshGroupKey(Scene3DUniqueMesh uniqueMesh)
@@ -481,7 +423,6 @@ internal static class Scene3DShaderWavePlanner
     public static Scene3DShaderWaveSelectionResult SelectPrepWave(
         Scene3DPreviewSnapshot snapshot,
         IReadOnlyList<Scene3DRenderItem> orderedItems,
-        IReadOnlyList<Scene3DShaderViewItem>? currentVisibleItems,
         int startIndex,
         bool includeInactive,
         bool meshStreamingActive,
@@ -498,7 +439,7 @@ internal static class Scene3DShaderWavePlanner
         int meshWaveLimit = Scene3DShaderViewSessionState.MeshWaveLimit,
         CancellationToken prepToken = default,
         Scene3DShaderMaterialMeshIndex? materialMeshIndex = null,
-        SceneStreamingPriorityController? priorityController = null)
+        IReadOnlyList<Scene3DRenderItem>? activatedItems = null)
     {
         var context = new WaveSelectionContext(
             snapshot,
@@ -518,14 +459,11 @@ internal static class Scene3DShaderWavePlanner
             meshWaveLimit,
             startIndex,
             prepToken,
-            materialMeshIndex,
-            priorityController);
+            materialMeshIndex);
 
-        var orderedVisible = priorityController != null
-            ? priorityController.OrderVisibleShaderItems(currentVisibleItems)
-            : OrderVisibleShaderItems(currentVisibleItems);
-        context.SelectUrgentUpgrades(orderedVisible);
-        context.SelectVisibleItems(orderedVisible);
+        context.SelectUrgentUpgrades();
+        if (!includeInactive && activatedItems is { Count: > 0 })
+            context.SelectActivatedItems(activatedItems);
         int nextIndex = context.SelectOrderedItems(startIndex);
 
         return new Scene3DShaderWaveSelectionResult(
@@ -671,7 +609,6 @@ internal static class Scene3DShaderWavePlanner
         private readonly bool _uses2DRenderer;
         private readonly CancellationToken _prepToken;
         private readonly Scene3DShaderMaterialMeshIndex? _materialMeshIndex;
-        private readonly Action<List<int>, Scene3DPreviewSnapshot>? _sortUrgentMeshIndices;
         private readonly bool _firstPair;
         private readonly int _materialLimit;
         private readonly int _meshLimit;
@@ -710,8 +647,7 @@ internal static class Scene3DShaderWavePlanner
             int meshWaveLimit,
             int startIndex,
             CancellationToken prepToken,
-            Scene3DShaderMaterialMeshIndex? materialMeshIndex,
-            SceneStreamingPriorityController? priorityController)
+            Scene3DShaderMaterialMeshIndex? materialMeshIndex)
         {
             _snapshot = snapshot;
             _orderedItems = orderedItems;
@@ -728,7 +664,6 @@ internal static class Scene3DShaderWavePlanner
             _uses2DRenderer = uses2DRenderer;
             _prepToken = prepToken;
             _materialMeshIndex = materialMeshIndex;
-            _sortUrgentMeshIndices = priorityController != null ? priorityController.SortMeshIndicesByPriority : null;
             _slicesBySourceMesh = materialMeshIndex?.SlicesBySourceMesh;
             _activeMeshSet = materialMeshIndex?.ActiveMeshIndices;
 
@@ -750,59 +685,16 @@ internal static class Scene3DShaderWavePlanner
             || WaveMeshes.Count >= _meshLimit
             || _multiSliceSourceGroupsAdded >= _maxMultiSliceGroupsPerWave;
 
-        public void SelectUrgentUpgrades(IReadOnlyList<Scene3DShaderViewItem> orderedVisible)
+        public void SelectUrgentUpgrades()
         {
-            if (_firstPair || _urgentFullMeshUpgrades.Count == 0)
-            {
-                return;
-            }
-
-            for (int i = 0; i < orderedVisible.Count; i++)
-            {
-                _prepToken.ThrowIfCancellationRequested();
-                var item = orderedVisible[i].Item;
-                if (item == null || item.IsCollider || !_urgentFullMeshUpgrades.Contains(item.MeshIndex))
-                {
-                    continue;
-                }
-
-                if (!TryScheduleUrgentMesh(item.MeshIndex, item.Name))
-                {
-                    break;
-                }
-            }
-
-            _prepToken.ThrowIfCancellationRequested();
-            if (IsMeshWaveSaturated)
-            {
-                HasMore |= ConsumedUrgent.Count < _urgentFullMeshUpgrades.Count;
-                return;
-            }
-
-            // Order urgent mesh upgrades using live priority signals (Walk-protected, visible, selected, near/look-ahead, coarse-first).
-            var urgentCandidates = new List<int>(_urgentFullMeshUpgrades.Count);
-            foreach (int meshIdx in _urgentFullMeshUpgrades)
-            {
-                if (!_waveMeshIndices.Contains(meshIdx))
-                {
-                    urgentCandidates.Add(meshIdx);
-                }
-            }
-            if (urgentCandidates.Count > 1)
-            {
-                if (_sortUrgentMeshIndices != null)
-                {
-                    _sortUrgentMeshIndices(urgentCandidates, _snapshot);
-                }
-                else
-                {
-                    urgentCandidates.Sort();
-                }
-            }
-            for (int i = 0; i < urgentCandidates.Count; i++)
+            if (_urgentFullMeshUpgrades.Count == 0) return;
+            IEnumerable<int> indices = _urgentFullMeshUpgrades is ImmutableSortedSet<int> sorted
+                ? sorted
+                : _urgentFullMeshUpgrades.Order();
+            foreach (int meshIndex in indices)
             {
                 _prepToken.ThrowIfCancellationRequested();
-                if (!TryScheduleUrgentMesh(urgentCandidates[i], $"Mesh#{urgentCandidates[i]}"))
+                if (!_waveMeshIndices.Contains(meshIndex) && !TryScheduleUrgentMesh(meshIndex, $"Mesh#{meshIndex}"))
                 {
                     break;
                 }
@@ -833,35 +725,19 @@ internal static class Scene3DShaderWavePlanner
             return true;
         }
 
-        public void SelectVisibleItems(IReadOnlyList<Scene3DShaderViewItem> orderedVisible)
+        public void SelectActivatedItems(IReadOnlyList<Scene3DRenderItem> items)
         {
-            for (int i = 0; i < orderedVisible.Count; i++)
+            for (int i = 0; i < items.Count; i++)
             {
                 _prepToken.ThrowIfCancellationRequested();
-                var item = orderedVisible[i].Item;
-                if (item == null || item.IsCollider)
-                {
-                    continue;
-                }
-
-                var (hasKey, matKey, isLm, hasDirLm, hasMask) = _resolveMaterialKey(item);
-                if (TryAddMaterial(item, hasKey, matKey, isLm, hasDirLm, hasMask) < 0)
-                {
-                    HasMore = true;
-                }
-
-                bool initialMesh = _firstPair && WaveMaterials.Count > 0 && ReferenceEquals(WaveMaterials[0].Item, item);
-                if (TryAddMesh(item, hasKey, matKey, forceFullUpgrade: initialMesh) < 0)
-                {
-                    HasMore = true;
-                }
-
+                var item = items[i];
+                if (item.IsActive || item.IsCollider) continue;
+                var (hasKey, key, isLm, hasDir, hasMask) = _resolveMaterialKey(item);
+                if (TryAddMaterial(item, hasKey, key, isLm, hasDir, hasMask) < 0) HasMore = true;
+                if (TryAddMesh(item, hasKey, key, forceFullUpgrade: true) < 0) HasMore = true;
                 if (WaveMaterials.Count >= _materialLimit && IsMeshWaveSaturated)
                 {
-                    if (i + 1 < orderedVisible.Count || _orderedItems.Count > 0)
-                    {
-                        HasMore = true;
-                    }
+                    HasMore |= i + 1 < items.Count;
                     break;
                 }
             }
