@@ -590,6 +590,17 @@ internal sealed class AdaptiveProbeVolumeData
     public Vec3[]? L2_C { get; }
     public bool HasL2Bands => L2_0 != null && L2_1 != null && L2_2 != null && L2_3 != null && L2_C != null;
     public bool HasSpatialVariation { get; }
+    public bool IsOriginallySerialized { get; init; }
+    public string SourceAssetKind { get; init; } = string.Empty;
+    public int CellCount { get; init; }
+    public int L0ChunkSize { get; init; }
+    public int L1ChunkSize { get; init; }
+    public int L2ChunkSize { get; init; }
+    public float[]? Validity { get; init; }
+    public Vec4[]? SkyOcclusionL0L1 { get; init; }
+    public byte[]? SkyShadingDirectionIndices { get; init; }
+    public bool HasValidity => Validity != null && Validity.Length == L0.Length;
+    public bool HasSkyOcclusion => SkyOcclusionL0L1 != null && SkyOcclusionL0L1.Length == L0.Length;
     public int BrickCount { get; }
     public float MinBrickSizeMeters { get; }
     public float CellSizeMeters { get; }
@@ -720,7 +731,16 @@ internal sealed class AdaptiveProbeVolumeData
         Vec3[]? l2_1 = null,
         Vec3[]? l2_2 = null,
         Vec3[]? l2_3 = null,
-        Vec3[]? l2_c = null)
+        Vec3[]? l2_c = null,
+        bool isOriginallySerialized = false,
+        string sourceAssetKind = "SyntheticBrickGrid",
+        float[]? validity = null,
+        Vec4[]? skyOcclusionL0L1 = null,
+        byte[]? skyShadingDirectionIndices = null,
+        int cellCount = 0,
+        int l0ChunkSize = 0,
+        int l1ChunkSize = 0,
+        int l2ChunkSize = 0)
     {
         if (gridX <= 0 || gridY <= 0 || gridZ <= 0)
         {
@@ -758,10 +778,51 @@ internal sealed class AdaptiveProbeVolumeData
             }
         }
 
+        float[]? copyValidity = null;
+        if (validity is { Length: > 0 })
+        {
+            copyValidity = new float[total];
+            for (int i = 0; i < total; i++)
+            {
+                float v = i < validity.Length ? validity[i] : 1f;
+                copyValidity[i] = float.IsFinite(v) ? Math.Clamp(v, 0f, 1f) : 1f;
+            }
+        }
+
+        Vec4[]? copySkyOcc = null;
+        if (skyOcclusionL0L1 is { Length: > 0 })
+        {
+            copySkyOcc = new Vec4[total];
+            for (int i = 0; i < total; i++)
+            {
+                var v = i < skyOcclusionL0L1.Length ? skyOcclusionL0L1[i] : Vec4.One;
+                copySkyOcc[i] = new Vec4(
+                    float.IsFinite(v.X) ? v.X : 0f,
+                    float.IsFinite(v.Y) ? v.Y : 0f,
+                    float.IsFinite(v.Z) ? v.Z : 0f,
+                    float.IsFinite(v.W) ? Math.Clamp(v.W, 0f, 1f) : 1f);
+            }
+        }
+
+        byte[]? copySkyDirs = skyShadingDirectionIndices is { Length: > 0 }
+            ? (byte[])skyShadingDirectionIndices.Clone()
+            : null;
+
         return new AdaptiveProbeVolumeData(
             worldMinUnity, worldMaxUnity, gridX, gridY, gridZ, intensity,
             copyL0, copyL1X, copyL1Y, copyL1Z, brickCount,
-            copyL2_0, copyL2_1, copyL2_2, copyL2_3, copyL2_C);
+            copyL2_0, copyL2_1, copyL2_2, copyL2_3, copyL2_C)
+        {
+            IsOriginallySerialized = isOriginallySerialized,
+            SourceAssetKind = sourceAssetKind,
+            CellCount = Math.Max(0, cellCount),
+            L0ChunkSize = Math.Max(0, l0ChunkSize),
+            L1ChunkSize = Math.Max(0, l1ChunkSize),
+            L2ChunkSize = Math.Max(0, l2ChunkSize),
+            Validity = copyValidity,
+            SkyOcclusionL0L1 = copySkyOcc,
+            SkyShadingDirectionIndices = copySkyDirs
+        };
     }
 
     public static AdaptiveProbeVolumeData FromProbes(
@@ -776,9 +837,9 @@ internal sealed class AdaptiveProbeVolumeData
             throw new ArgumentException("At least one APV probe sample is required.", nameof(samples));
         }
 
-        gridX = Math.Clamp(gridX, 2, 32);
-        gridY = Math.Clamp(gridY, 2, 32);
-        gridZ = Math.Clamp(gridZ, 2, 32);
+        gridX = Math.Max(1, gridX);
+        gridY = Math.Max(1, gridY);
+        gridZ = Math.Max(1, gridZ);
 
         var min = new Vec3(float.PositiveInfinity);
         var max = new Vec3(float.NegativeInfinity);
@@ -835,7 +896,78 @@ internal sealed class AdaptiveProbeVolumeData
             }
         }
 
-        return new AdaptiveProbeVolumeData(min, max, gridX, gridY, gridZ, intensity, l0, l1x, l1y, l1z, samples.Count);
+        return new AdaptiveProbeVolumeData(min, max, gridX, gridY, gridZ, intensity, l0, l1x, l1y, l1z, samples.Count)
+        {
+            IsOriginallySerialized = false,
+            SourceAssetKind = "ScatteredSamples"
+        };
+    }
+
+    public bool TrySampleValidity(Vec3 worldPosUnity, out float validity)
+    {
+        validity = 1f;
+        if (!IsValid || Validity == null || Validity.Length != L0.Length)
+        {
+            return false;
+        }
+
+        var size = WorldMaxUnity - WorldMinUnity;
+        var uvw = Vec3.Clamp(new Vec3(
+            (worldPosUnity.X - WorldMinUnity.X) / MathF.Max(size.X, 1e-4f),
+            (worldPosUnity.Y - WorldMinUnity.Y) / MathF.Max(size.Y, 1e-4f),
+            (worldPosUnity.Z - WorldMinUnity.Z) / MathF.Max(size.Z, 1e-4f)), Vec3.Zero, Vec3.One);
+
+        float fx = uvw.X * (GridX - 1);
+        float fy = uvw.Y * (GridY - 1);
+        float fz = uvw.Z * (GridZ - 1);
+        int x0 = Math.Clamp((int)MathF.Floor(fx), 0, GridX - 1);
+        int y0 = Math.Clamp((int)MathF.Floor(fy), 0, GridY - 1);
+        int z0 = Math.Clamp((int)MathF.Floor(fz), 0, GridZ - 1);
+        int x1 = Math.Min(x0 + 1, GridX - 1);
+        int y1 = Math.Min(y0 + 1, GridY - 1);
+        int z1 = Math.Min(z0 + 1, GridZ - 1);
+        float tx = fx - x0, ty = fy - y0, tz = fz - z0;
+        int Idx(int x, int y, int z) => (z * GridY + y) * GridX + x;
+        float c00 = float.Lerp(Validity[Idx(x0, y0, z0)], Validity[Idx(x1, y0, z0)], tx);
+        float c10 = float.Lerp(Validity[Idx(x0, y1, z0)], Validity[Idx(x1, y1, z0)], tx);
+        float c01 = float.Lerp(Validity[Idx(x0, y0, z1)], Validity[Idx(x1, y0, z1)], tx);
+        float c11 = float.Lerp(Validity[Idx(x0, y1, z1)], Validity[Idx(x1, y1, z1)], tx);
+        validity = Math.Clamp(float.Lerp(float.Lerp(c00, c10, ty), float.Lerp(c01, c11, ty), tz), 0f, 1f);
+        return true;
+    }
+
+    public byte[] PackValidityAsRgba8()
+    {
+        int count = L0.Length;
+        var bytes = new byte[checked(count * 4)];
+        for (int i = 0; i < count; i++)
+        {
+            byte v = Validity != null && i < Validity.Length
+                ? (byte)Math.Clamp((int)MathF.Round(Validity[i] * 255f), 0, 255)
+                : (byte)255;
+            int o = i * 4;
+            bytes[o] = v;
+            bytes[o + 1] = v;
+            bytes[o + 2] = v;
+            bytes[o + 3] = v;
+        }
+        return bytes;
+    }
+
+    public Half[] PackSkyOcclusionAsRgba16F()
+    {
+        int count = L0.Length;
+        var data = new Half[checked(count * 4)];
+        for (int i = 0; i < count; i++)
+        {
+            var s = SkyOcclusionL0L1 != null && i < SkyOcclusionL0L1.Length ? SkyOcclusionL0L1[i] : Vec4.One;
+            int o = i * 4;
+            data[o + 0] = (Half)Math.Clamp(float.IsFinite(s.X) ? s.X : 0f, (float)Half.MinValue, (float)Half.MaxValue);
+            data[o + 1] = (Half)Math.Clamp(float.IsFinite(s.Y) ? s.Y : 0f, (float)Half.MinValue, (float)Half.MaxValue);
+            data[o + 2] = (Half)Math.Clamp(float.IsFinite(s.Z) ? s.Z : 0f, (float)Half.MinValue, (float)Half.MaxValue);
+            data[o + 3] = (Half)Math.Clamp(float.IsFinite(s.W) ? s.W : 1f, 0f, 1f);
+        }
+        return data;
     }
 
     public bool TryEvaluateSh(Vec3 worldPosUnity, out UnityShaderShVectors sh, out float blendWeight)
@@ -945,9 +1077,9 @@ internal sealed class AdaptiveProbeVolumeData
         for (int i = 0; i < band.Length; i++)
         {
             int o = i * 4;
-            data[o + 0] = (Half)Math.Clamp(band[i].X, -65000f, 65000f);
-            data[o + 1] = (Half)Math.Clamp(band[i].Y, -65000f, 65000f);
-            data[o + 2] = (Half)Math.Clamp(band[i].Z, -65000f, 65000f);
+            data[o + 0] = (Half)Math.Clamp(band[i].X, (float)Half.MinValue, (float)Half.MaxValue);
+            data[o + 1] = (Half)Math.Clamp(band[i].Y, (float)Half.MinValue, (float)Half.MaxValue);
+            data[o + 2] = (Half)Math.Clamp(band[i].Z, (float)Half.MinValue, (float)Half.MaxValue);
             data[o + 3] = (Half)1f;
         }
         return data;
@@ -1526,7 +1658,8 @@ internal static class AdvancedSceneEffectsReader
                         }
                     }
                     else if (script.m_Namespace == CoreRenderingNamespace &&
-                             script.m_ClassName is "ProbeVolume" or "ProbeVolumePerSceneData" or "ProbeVolumeBakingSet" or "ProbeVolumeAsset")
+                             script.m_ClassName is "ProbeVolume" or "ProbeVolumePerSceneData" or "ProbeVolumeBakingSet" or "ProbeVolumeAsset"
+                                 or "ProbeReferenceVolume" or "ProbeBrickPool" or "ProbeBrickIndex")
                     {
                         if (TryReadAdaptiveProbeVolumeComponent(comp, script, typeTrees, behaviourFields, clonedReaders, out var apvData, out var sample))
                         {
@@ -1562,6 +1695,65 @@ internal static class AdvancedSceneEffectsReader
             : null;
 
         return new AdvancedSceneEffectsReadResult(stack, planarProbes.ToArray(), apv);
+    }
+
+    internal static AdaptiveProbeVolumeData? ReadAdaptiveProbeVolumeByPathId(
+        SerializedFile file,
+        long pathId,
+        TypeTreeStore? typeTrees = null,
+        CancellationToken token = default)
+    {
+        if (file == null || pathId == 0)
+        {
+            return null;
+        }
+
+        token.ThrowIfCancellationRequested();
+        if (!file.ObjectInfoDic.TryGetValue(pathId, out var info) || info.classID != (int)ClassIDType.MonoBehaviour)
+        {
+            return null;
+        }
+
+        using var behaviourFields = typeTrees != null ? new PlayerBehaviourFields(typeTrees) : null;
+        var clonedReaders = new Dictionary<SerializedFile, FileReader>(ReferenceEqualityComparer.Instance);
+        try
+        {
+            var comp = ReadObject<MonoBehaviour>(file, pathId, clonedReaders);
+            if (comp == null || comp.m_Enabled == 0 || comp.m_Script.IsNull)
+            {
+                return null;
+            }
+
+            var scriptCache = new Dictionary<SerializedType, MonoScript?>();
+            var script = ResolveScript(file, info, comp, scriptCache, clonedReaders);
+            if (script == null
+                || script.m_Namespace != CoreRenderingNamespace
+                || script.m_ClassName is not ("ProbeVolume" or "ProbeVolumePerSceneData" or "ProbeVolumeBakingSet"
+                    or "ProbeVolumeAsset" or "ProbeReferenceVolume" or "ProbeBrickPool" or "ProbeBrickIndex"))
+            {
+                return null;
+            }
+
+            if (TryReadAdaptiveProbeVolumeComponent(comp, script, typeTrees, behaviourFields, clonedReaders, out var apvData, out var sample))
+            {
+                if (apvData != null)
+                {
+                    return apvData;
+                }
+                if (sample.HasValue)
+                {
+                    return AdaptiveProbeVolumeData.FromProbes([sample.Value]);
+                }
+            }
+            return null;
+        }
+        finally
+        {
+            foreach (var reader in clonedReaders.Values)
+            {
+                reader.Dispose();
+            }
+        }
     }
 
     internal static bool TryReadVolumeComponentFromFields(
@@ -2216,48 +2408,84 @@ internal static class AdvancedSceneEffectsReader
         Vec3 worldPosUnity,
         IDictionary fields,
         out AdaptiveProbeVolumeData? apvData,
+        out AdaptiveProbeVolumeSample? sample) =>
+        TryReadAdaptiveProbeVolumeFromFields(worldPosUnity, fields, sourceAssetKind: null, out apvData, out sample);
+
+    internal static bool TryReadAdaptiveProbeVolumeFromFields(
+        Vec3 worldPosUnity,
+        IDictionary fields,
+        string? sourceAssetKind,
+        out AdaptiveProbeVolumeData? apvData,
         out AdaptiveProbeVolumeSample? sample)
     {
         apvData = null;
         sample = null;
 
-        // ProbeVolumeBakingSet / ProbeVolumeAsset with explicit cell/brick SH arrays
-        if (fields.Contains("globalBounds") && fields["globalBounds"] is IDictionary boundsDict)
+        if (TryReadUnityApvAssetFromFields(worldPosUnity, fields, sourceAssetKind, out apvData))
         {
-            var center = ReadDirectVec3(boundsDict, "m_Center", Vec3.Zero);
-            var extent = Vec3.Abs(ReadDirectVec3(boundsDict, "m_Extent", new Vec3(5f, 5f, 5f)));
-            var min = center - extent;
-            var max = center + extent;
+            return true;
+        }
 
-            int gx = Math.Clamp(ReadInt(fields, "gridX", 2), 1, 32);
-            int gy = Math.Clamp(ReadInt(fields, "gridY", 2), 1, 32);
-            int gz = Math.Clamp(ReadInt(fields, "gridZ", 2), 1, 32);
-            if (fields.Contains("m_L0") && fields["m_L0"] is IList l0List && l0List.Count >= gx * gy * gz)
+        // Serialized brick grid payload with explicit bounds and SH arrays (no artificial grid dimension cap).
+        if (TryReadBounds(fields, "globalBounds", out var min, out var max)
+            || TryReadBounds(fields, "bounds", out min, out max))
+        {
+            int gx = ReadInt(fields, "gridX", 0);
+            int gy = ReadInt(fields, "gridY", 0);
+            int gz = ReadInt(fields, "gridZ", 0);
+            if (gx > 0 && gy > 0 && gz > 0
+                && fields.Contains("m_L0") && fields["m_L0"] is IList l0List)
             {
-                int total = gx * gy * gz;
-                var l0 = new Vec3[total];
-                var l1x = new Vec3[total];
-                var l1y = new Vec3[total];
-                var l1z = new Vec3[total];
-                var l1xList = fields.Contains("m_L1X") ? fields["m_L1X"] as IList : null;
-                var l1yList = fields.Contains("m_L1Y") ? fields["m_L1Y"] as IList : null;
-                var l1zList = fields.Contains("m_L1Z") ? fields["m_L1Z"] as IList : null;
-
-                for (int i = 0; i < total; i++)
+                long expectedTotal = (long)gx * gy * gz;
+                if (expectedTotal > 0 && expectedTotal <= int.MaxValue && l0List.Count >= expectedTotal)
                 {
-                    l0[i] = ExtractVec3(l0List[i], Vec3.Zero);
-                    if (l1xList != null && i < l1xList.Count) l1x[i] = ExtractVec3(l1xList[i], Vec3.Zero);
-                    if (l1yList != null && i < l1yList.Count) l1y[i] = ExtractVec3(l1yList[i], Vec3.Zero);
-                    if (l1zList != null && i < l1zList.Count) l1z[i] = ExtractVec3(l1zList[i], Vec3.Zero);
-                }
+                    int total = (int)expectedTotal;
+                    var l0 = new Vec3[total];
+                    var l1x = new Vec3[total];
+                    var l1y = new Vec3[total];
+                    var l1z = new Vec3[total];
+                    var l1xList = fields.Contains("m_L1X") ? fields["m_L1X"] as IList : null;
+                    var l1yList = fields.Contains("m_L1Y") ? fields["m_L1Y"] as IList : null;
+                    var l1zList = fields.Contains("m_L1Z") ? fields["m_L1Z"] as IList : null;
+                    var l2_0 = TryReadVec3List(fields, "m_L2_0", total);
+                    var l2_1 = TryReadVec3List(fields, "m_L2_1", total);
+                    var l2_2 = TryReadVec3List(fields, "m_L2_2", total);
+                    var l2_3 = TryReadVec3List(fields, "m_L2_3", total);
+                    var l2_c = TryReadVec3List(fields, "m_L2_C", total);
+                    var validity = TryReadFloatScalarBuffer(fields, ["m_Validity", "validityData", "m_ValidityData"], total);
+                    var skyOcc = TryReadVec4Buffer(fields, ["m_SkyOcclusionDataL0L1", "skyOcclusionDataL0L1", "m_SkyOcclusion"], total);
+                    var skyDirs = TryReadByteBuffer(fields, ["m_SkyShadingDirectionIndices", "skyShadingDirectionIndices"]);
+                    int l0Chunk = ReadFirstInt(fields, ["m_L0ChunkSize", "L0ChunkSize"], 0);
+                    int l1Chunk = ReadFirstInt(fields, ["m_L1ChunkSize", "L1ChunkSize"], 0);
+                    int l2Chunk = ReadFirstInt(fields, ["m_L2ChunkSize", "m_L2TextureChunkSize", "L2ChunkSize"], 0);
 
-                float intensity = ReadFloat(fields, "intensity", 1f);
-                apvData = AdaptiveProbeVolumeData.FromBrickGrid(min, max, gx, gy, gz, l0, l1x, l1y, l1z, intensity, total);
-                return true;
+                    for (int i = 0; i < total; i++)
+                    {
+                        l0[i] = ExtractVec3(l0List[i], Vec3.Zero);
+                        if (l1xList != null && i < l1xList.Count) l1x[i] = ExtractVec3(l1xList[i], Vec3.Zero);
+                        if (l1yList != null && i < l1yList.Count) l1y[i] = ExtractVec3(l1yList[i], Vec3.Zero);
+                        if (l1zList != null && i < l1zList.Count) l1z[i] = ExtractVec3(l1zList[i], Vec3.Zero);
+                    }
+
+                    float intensity = ReadFloat(fields, "intensity", 1f);
+                    apvData = AdaptiveProbeVolumeData.FromBrickGrid(
+                        min, max, gx, gy, gz, l0, l1x, l1y, l1z, intensity, total,
+                        l2_0, l2_1, l2_2, l2_3, l2_c,
+                        isOriginallySerialized: true,
+                        sourceAssetKind: string.IsNullOrWhiteSpace(sourceAssetKind) ? "SerializedBrickGrid" : sourceAssetKind!,
+                        validity: validity,
+                        skyOcclusionL0L1: skyOcc,
+                        skyShadingDirectionIndices: skyDirs,
+                        cellCount: 0,
+                        l0ChunkSize: l0Chunk,
+                        l1ChunkSize: l1Chunk,
+                        l2ChunkSize: l2Chunk);
+                    return true;
+                }
             }
         }
 
-        // ProbeVolume component with explicit SH irradiance payload (fail closed when only bounds/size exist)
+        // ProbeVolume component with explicit SH irradiance payload (fail closed when only bounds/size exist).
         if (fields.Contains("size") && fields["size"] is IDictionary
             && fields.Contains("shL0") && fields["shL0"] is IDictionary shL0Dict)
         {
@@ -2270,6 +2498,671 @@ internal static class AdvancedSceneEffectsReader
         }
 
         return false;
+    }
+
+    internal static bool TryReadUnityApvAssetFromFields(
+        Vec3 worldPosUnity,
+        IDictionary fields,
+        string? sourceAssetKind,
+        out AdaptiveProbeVolumeData? apvData)
+    {
+        apvData = null;
+
+        bool hasApvStructure = fields.Contains("m_Cells") || fields.Contains("cells")
+            || fields.Contains("m_SharedData") || fields.Contains("sharedData")
+            || fields.Contains("m_BrickPool") || fields.Contains("m_BrickIndex")
+            || fields.Contains("m_L0ChunkSize") || fields.Contains("m_L1ChunkSize") || fields.Contains("m_L2ChunkSize")
+            || fields.Contains("m_L0_L1Rx") || fields.Contains("m_L1G_L1Ry") || fields.Contains("m_L1B_L1Rz");
+        if (!hasApvStructure)
+        {
+            return false;
+        }
+
+        int l0ChunkSize = ReadFirstInt(fields, ["m_L0ChunkSize", "L0ChunkSize"], 0);
+        int l1ChunkSize = ReadFirstInt(fields, ["m_L1ChunkSize", "L1ChunkSize"], 0);
+        int l2ChunkSize = ReadFirstInt(fields, ["m_L2ChunkSize", "m_L2TextureChunkSize", "L2ChunkSize"], 0);
+
+        IDictionary? sharedDict = GetSubDictionary(fields, ["m_SharedData", "sharedData", "m_CellSharedDataAsset"]);
+        IDictionary? poolDict = GetSubDictionary(fields, ["m_BrickPool", "brickPool", "m_Pool"]) ?? fields;
+        IDictionary? indexDict = GetSubDictionary(fields, ["m_BrickIndex", "brickIndex"]);
+        IList? cellsList = GetSubList(fields, ["m_Cells", "cells", "cellDescs"]);
+        int cellCount = cellsList?.Count ?? 0;
+
+        float minBrickSize = MathF.Max(0.05f, ReadFirstFloat(fields, ["m_MinBrickSize", "minBrickSize", "m_MinDistanceBetweenProbes", "minDistanceBetweenProbes"], 1f));
+        float cellSizeInBricks = MathF.Max(1f, ReadFirstFloat(fields, ["m_CellSizeInBricks", "cellSizeInBricks"], 3f));
+        float cellSizeMeters = minBrickSize * cellSizeInBricks;
+        float intensity = ReadFirstFloat(fields, ["m_Intensity", "intensity"], 1f);
+
+        Vec4[]? l0L1Rx = TryReadVec4Buffer(poolDict, ["m_L0_L1Rx", "L0_L1Rx", "m_L0Data", "L0_L1RxBuffer"])
+            ?? (sharedDict != null ? TryReadVec4Buffer(sharedDict, ["m_L0_L1Rx", "L0_L1Rx", "m_L0Data"]) : null);
+        Vec4[]? l1GL1Ry = TryReadVec4Buffer(poolDict, ["m_L1G_L1Ry", "L1G_L1Ry", "m_L1GData"])
+            ?? (sharedDict != null ? TryReadVec4Buffer(sharedDict, ["m_L1G_L1Ry", "L1G_L1Ry", "m_L1GData"]) : null);
+        Vec4[]? l1BL1Rz = TryReadVec4Buffer(poolDict, ["m_L1B_L1Rz", "L1B_L1Rz", "m_L1BData"])
+            ?? (sharedDict != null ? TryReadVec4Buffer(sharedDict, ["m_L1B_L1Rz", "L1B_L1Rz", "m_L1BData"]) : null);
+
+        Vec3[]? l0 = null;
+        Vec3[]? l1x = null;
+        Vec3[]? l1y = null;
+        Vec3[]? l1z = null;
+        Vec3[]? l2_0 = null;
+        Vec3[]? l2_1 = null;
+        Vec3[]? l2_2 = null;
+        Vec3[]? l2_3 = null;
+        Vec3[]? l2_c = null;
+        float[]? validity = null;
+        Vec4[]? skyOcc = null;
+        byte[]? skyDirs = null;
+        int brickCount = 0;
+
+        if (l0L1Rx is { Length: > 0 })
+        {
+            int count = l0L1Rx.Length;
+            l0 = new Vec3[count];
+            l1x = new Vec3[count];
+            l1y = new Vec3[count];
+            l1z = new Vec3[count];
+            for (int i = 0; i < count; i++)
+            {
+                var p0 = l0L1Rx[i];
+                var pG = l1GL1Ry != null && i < l1GL1Ry.Length ? l1GL1Ry[i] : Vec4.Zero;
+                var pB = l1BL1Rz != null && i < l1BL1Rz.Length ? l1BL1Rz[i] : Vec4.Zero;
+                l0[i] = new Vec3(p0.X, p0.Y, p0.Z);
+                l1x[i] = new Vec3(p0.W, pG.X, pB.X);
+                l1y[i] = new Vec3(pG.W, pG.Y, pB.Y);
+                l1z[i] = new Vec3(pB.W, pG.Z, pB.Z);
+            }
+
+            var rawL2_0 = TryReadVec4Buffer(poolDict, ["m_L2_0", "L2_0"], count)
+                ?? (sharedDict != null ? TryReadVec4Buffer(sharedDict, ["m_L2_0", "L2_0"], count) : null);
+            var rawL2_1 = TryReadVec4Buffer(poolDict, ["m_L2_1", "L2_1"], count)
+                ?? (sharedDict != null ? TryReadVec4Buffer(sharedDict, ["m_L2_1", "L2_1"], count) : null);
+            var rawL2_2 = TryReadVec4Buffer(poolDict, ["m_L2_2", "L2_2"], count)
+                ?? (sharedDict != null ? TryReadVec4Buffer(sharedDict, ["m_L2_2", "L2_2"], count) : null);
+            var rawL2_3 = TryReadVec4Buffer(poolDict, ["m_L2_3", "L2_3"], count)
+                ?? (sharedDict != null ? TryReadVec4Buffer(sharedDict, ["m_L2_3", "L2_3"], count) : null);
+            if (rawL2_0 != null && rawL2_1 != null && rawL2_2 != null && rawL2_3 != null)
+            {
+                l2_0 = new Vec3[count];
+                l2_1 = new Vec3[count];
+                l2_2 = new Vec3[count];
+                l2_3 = new Vec3[count];
+                l2_c = new Vec3[count];
+                for (int i = 0; i < count; i++)
+                {
+                    l2_0[i] = new Vec3(rawL2_0[i].X, rawL2_0[i].Y, rawL2_0[i].Z);
+                    l2_1[i] = new Vec3(rawL2_1[i].X, rawL2_1[i].Y, rawL2_1[i].Z);
+                    l2_2[i] = new Vec3(rawL2_2[i].X, rawL2_2[i].Y, rawL2_2[i].Z);
+                    l2_3[i] = new Vec3(rawL2_3[i].X, rawL2_3[i].Y, rawL2_3[i].Z);
+                    l2_c[i] = new Vec3(rawL2_0[i].W, rawL2_1[i].W, rawL2_2[i].W);
+                }
+            }
+        }
+        else if (cellsList is { Count: > 0 })
+        {
+            var aggL0 = new List<Vec3>();
+            var aggL1X = new List<Vec3>();
+            var aggL1Y = new List<Vec3>();
+            var aggL1Z = new List<Vec3>();
+            var aggVal = new List<float>();
+            var aggSky = new List<Vec4>();
+            var cellMin = new Vec3(float.PositiveInfinity);
+            var cellMax = new Vec3(float.NegativeInfinity);
+            bool anyCellVal = false;
+            bool anyCellSky = false;
+
+            for (int c = 0; c < cellsList.Count; c++)
+            {
+                if (cellsList[c] is not IDictionary cell)
+                {
+                    continue;
+                }
+
+                brickCount += Math.Max(0, ReadFirstInt(cell, ["bricksCount", "brickCount", "m_BrickCount"], 0));
+                if (cell.Contains("position") || cell.Contains("m_Position"))
+                {
+                    var cp = ReadFirstVec3(cell, ["position", "m_Position"], worldPosUnity);
+                    var cWorldMin = cp * cellSizeMeters;
+                    cellMin = Vec3.Min(cellMin, cWorldMin);
+                    cellMax = Vec3.Max(cellMax, cWorldMin + new Vec3(cellSizeMeters));
+                }
+
+                var cellData = GetSubDictionary(cell, ["data", "m_Data"]) ?? cell;
+                var cellShared = GetSubDictionary(cell, ["sharedData", "m_SharedData"]) ?? cell;
+                var cellL0 = TryReadVec3Buffer(cellData, ["m_L0", "L0", "shL0"]);
+                if (cellL0 is { Length: > 0 })
+                {
+                    var cellL1X = TryReadVec3Buffer(cellData, ["m_L1X", "L1X", "shL1X"]);
+                    var cellL1Y = TryReadVec3Buffer(cellData, ["m_L1Y", "L1Y", "shL1Y"]);
+                    var cellL1Z = TryReadVec3Buffer(cellData, ["m_L1Z", "L1Z", "shL1Z"]);
+                    var cellV = TryReadFloatScalarBuffer(cellShared, ["m_Validity", "validity", "validityData"], cellL0.Length);
+                    var cellSky = TryReadVec4Buffer(cellShared, ["m_SkyOcclusionDataL0L1", "skyOcclusionDataL0L1", "m_SkyOcclusion"], cellL0.Length);
+                    if (cellV != null) anyCellVal = true;
+                    if (cellSky != null) anyCellSky = true;
+                    for (int i = 0; i < cellL0.Length; i++)
+                    {
+                        aggL0.Add(cellL0[i]);
+                        aggL1X.Add(cellL1X != null && i < cellL1X.Length ? cellL1X[i] : Vec3.Zero);
+                        aggL1Y.Add(cellL1Y != null && i < cellL1Y.Length ? cellL1Y[i] : Vec3.Zero);
+                        aggL1Z.Add(cellL1Z != null && i < cellL1Z.Length ? cellL1Z[i] : Vec3.Zero);
+                        aggVal.Add(cellV != null && i < cellV.Length ? cellV[i] : 1f);
+                        aggSky.Add(cellSky != null && i < cellSky.Length ? cellSky[i] : Vec4.One);
+                    }
+                }
+                else
+                {
+                    var cellL0L1 = TryReadVec4Buffer(cellData, ["m_L0_L1Rx", "L0_L1Rx"]);
+                    if (cellL0L1 is { Length: > 0 })
+                    {
+                        var cellL1G = TryReadVec4Buffer(cellData, ["m_L1G_L1Ry", "L1G_L1Ry"]);
+                        var cellL1B = TryReadVec4Buffer(cellData, ["m_L1B_L1Rz", "L1B_L1Rz"]);
+                        var cellV = TryReadFloatScalarBuffer(cellShared, ["m_Validity", "validity", "validityData"], cellL0L1.Length);
+                        var cellSky = TryReadVec4Buffer(cellShared, ["m_SkyOcclusionDataL0L1", "skyOcclusionDataL0L1", "m_SkyOcclusion"], cellL0L1.Length);
+                        if (cellV != null) anyCellVal = true;
+                        if (cellSky != null) anyCellSky = true;
+                        for (int i = 0; i < cellL0L1.Length; i++)
+                        {
+                            var p0 = cellL0L1[i];
+                            var pG = cellL1G != null && i < cellL1G.Length ? cellL1G[i] : Vec4.Zero;
+                            var pB = cellL1B != null && i < cellL1B.Length ? cellL1B[i] : Vec4.Zero;
+                            aggL0.Add(new Vec3(p0.X, p0.Y, p0.Z));
+                            aggL1X.Add(new Vec3(p0.W, pG.X, pB.X));
+                            aggL1Y.Add(new Vec3(pG.W, pG.Y, pB.Y));
+                            aggL1Z.Add(new Vec3(pB.W, pG.Z, pB.Z));
+                            aggVal.Add(cellV != null && i < cellV.Length ? cellV[i] : 1f);
+                            aggSky.Add(cellSky != null && i < cellSky.Length ? cellSky[i] : Vec4.One);
+                        }
+                    }
+                }
+            }
+
+            if (aggL0.Count > 0)
+            {
+                l0 = aggL0.ToArray();
+                l1x = aggL1X.ToArray();
+                l1y = aggL1Y.ToArray();
+                l1z = aggL1Z.ToArray();
+                if (anyCellVal) validity = aggVal.ToArray();
+                if (anyCellSky) skyOcc = aggSky.ToArray();
+            }
+        }
+
+        if (l0 is not { Length: > 0 })
+        {
+            return false;
+        }
+
+        validity ??= TryReadFloatScalarBuffer(poolDict, ["m_Validity", "validityData", "m_ValidityData"], l0.Length)
+            ?? (sharedDict != null ? TryReadFloatScalarBuffer(sharedDict, ["m_Validity", "validityData", "m_ValidityData"], l0.Length) : null);
+        skyOcc ??= TryReadVec4Buffer(poolDict, ["m_SkyOcclusionDataL0L1", "skyOcclusionDataL0L1", "m_SkyOcclusion"], l0.Length)
+            ?? (sharedDict != null ? TryReadVec4Buffer(sharedDict, ["m_SkyOcclusionDataL0L1", "skyOcclusionDataL0L1", "m_SkyOcclusion"], l0.Length) : null);
+        skyDirs ??= TryReadByteBuffer(poolDict, ["m_SkyShadingDirectionIndices", "skyShadingDirectionIndices"])
+            ?? (sharedDict != null ? TryReadByteBuffer(sharedDict, ["m_SkyShadingDirectionIndices", "skyShadingDirectionIndices"]) : null);
+
+        if (brickCount <= 0 && indexDict != null)
+        {
+            var chunkList = GetSubList(indexDict, ["m_ChunkList", "m_Index", "m_CellIndices"]);
+            brickCount = chunkList?.Count ?? 0;
+        }
+        if (brickCount <= 0)
+        {
+            brickCount = Math.Max(1, l0.Length);
+        }
+
+        int gx = 0, gy = 0, gz = 0;
+        if (poolDict.Contains("m_PoolDim") && poolDict["m_PoolDim"] is IDictionary poolDimDict)
+        {
+            gx = ReadInt(poolDimDict, "x", 0);
+            gy = ReadInt(poolDimDict, "y", 0);
+            gz = ReadInt(poolDimDict, "z", 0);
+        }
+        else if (fields.Contains("m_GridSize") && fields["m_GridSize"] is IDictionary gridDict)
+        {
+            gx = ReadInt(gridDict, "x", 0);
+            gy = ReadInt(gridDict, "y", 0);
+            gz = ReadInt(gridDict, "z", 0);
+        }
+        else
+        {
+            gx = ReadFirstInt(fields, ["gridX", "m_GridX"], 0);
+            gy = ReadFirstInt(fields, ["gridY", "m_GridY"], 0);
+            gz = ReadFirstInt(fields, ["gridZ", "m_GridZ"], 0);
+        }
+
+        if (gx <= 0 || gy <= 0 || gz <= 0 || (long)gx * gy * gz != l0.Length)
+        {
+            int cbrt = Math.Max(1, (int)MathF.Floor(MathF.Cbrt(l0.Length)));
+            if ((long)cbrt * cbrt * cbrt == l0.Length)
+            {
+                gx = gy = gz = cbrt;
+            }
+            else
+            {
+                gx = l0.Length;
+                gy = 1;
+                gz = 1;
+            }
+        }
+
+        if (!TryReadBounds(fields, "globalBounds", out var min, out var max)
+            && !TryReadBounds(fields, "bounds", out min, out max))
+        {
+            if (fields.Contains("minCellPosition") && fields.Contains("maxCellPosition"))
+            {
+                var minCell = ReadDirectVec3(fields, "minCellPosition", Vec3.Zero);
+                var maxCell = ReadDirectVec3(fields, "maxCellPosition", minCell + Vec3.One);
+                min = minCell * cellSizeMeters;
+                max = (maxCell + Vec3.One) * cellSizeMeters;
+            }
+            else
+            {
+                var half = new Vec3(gx * minBrickSize * 0.5f, gy * minBrickSize * 0.5f, gz * minBrickSize * 0.5f);
+                min = worldPosUnity - half;
+                max = worldPosUnity + half;
+            }
+        }
+
+        string kind = !string.IsNullOrWhiteSpace(sourceAssetKind)
+            ? sourceAssetKind!
+            : fields.Contains("m_BrickPool")
+                ? "ProbeBrickPool"
+                : fields.Contains("m_BrickIndex")
+                    ? "ProbeBrickIndex"
+                    : fields.Contains("m_Cells") || fields.Contains("cells")
+                        ? "ProbeVolumeAsset"
+                        : "ProbeVolumeBakingSet";
+
+        apvData = AdaptiveProbeVolumeData.FromBrickGrid(
+            min,
+            max,
+            gx,
+            gy,
+            gz,
+            l0,
+            l1x,
+            l1y,
+            l1z,
+            intensity,
+            brickCount,
+            l2_0,
+            l2_1,
+            l2_2,
+            l2_3,
+            l2_c,
+            isOriginallySerialized: true,
+            sourceAssetKind: kind,
+            validity: validity,
+            skyOcclusionL0L1: skyOcc,
+            skyShadingDirectionIndices: skyDirs,
+            cellCount: cellCount,
+            l0ChunkSize: l0ChunkSize,
+            l1ChunkSize: l1ChunkSize,
+            l2ChunkSize: l2ChunkSize);
+        return true;
+    }
+
+    private static bool TryReadBounds(IDictionary fields, string key, out Vec3 min, out Vec3 max)
+    {
+        min = Vec3.Zero;
+        max = Vec3.Zero;
+        if (!fields.Contains(key) || fields[key] is not IDictionary boundsDict)
+        {
+            return false;
+        }
+        var center = ReadDirectVec3(boundsDict, "m_Center", Vec3.Zero);
+        var extent = Vec3.Abs(ReadDirectVec3(boundsDict, "m_Extent", new Vec3(5f, 5f, 5f)));
+        min = center - extent;
+        max = center + extent;
+        return true;
+    }
+
+    private static IDictionary? GetSubDictionary(IDictionary dict, ReadOnlySpan<string> keys)
+    {
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (dict.Contains(keys[i]) && dict[keys[i]] is IDictionary sub)
+            {
+                return sub;
+            }
+        }
+        return null;
+    }
+
+    private static IList? GetSubList(IDictionary dict, ReadOnlySpan<string> keys)
+    {
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (dict.Contains(keys[i]) && dict[keys[i]] is IList list)
+            {
+                return list;
+            }
+        }
+        return null;
+    }
+
+    private static int ReadFirstInt(IDictionary dict, ReadOnlySpan<string> keys, int fallback)
+    {
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (dict.Contains(keys[i]))
+            {
+                return ReadInt(dict, keys[i], fallback);
+            }
+        }
+        return fallback;
+    }
+
+    private static float ReadFirstFloat(IDictionary dict, ReadOnlySpan<string> keys, float fallback)
+    {
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (dict.Contains(keys[i]))
+            {
+                return ReadFloat(dict, keys[i], fallback);
+            }
+        }
+        return fallback;
+    }
+
+    private static Vec3 ReadFirstVec3(IDictionary dict, ReadOnlySpan<string> keys, Vec3 fallback)
+    {
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (dict.Contains(keys[i]))
+            {
+                return ReadDirectVec3(dict, keys[i], fallback);
+            }
+        }
+        return fallback;
+    }
+
+    private static byte[]? TryReadByteBuffer(IDictionary dict, ReadOnlySpan<string> keys)
+    {
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (!dict.Contains(keys[i])) continue;
+            var raw = dict[keys[i]];
+            if (raw is byte[] bytes && bytes.Length > 0)
+            {
+                return (byte[])bytes.Clone();
+            }
+            if (raw is IList list && list.Count > 0)
+            {
+                var outBytes = new byte[list.Count];
+                for (int j = 0; j < list.Count; j++)
+                {
+                    if (list[j] is IConvertible conv)
+                    {
+                        outBytes[j] = (byte)Math.Clamp(conv.ToInt32(System.Globalization.CultureInfo.InvariantCulture), 0, 255);
+                    }
+                }
+                return outBytes;
+            }
+        }
+        return null;
+    }
+
+    private static Vec3[]? TryReadVec3List(IDictionary dict, string key, int count)
+    {
+        if (!dict.Contains(key) || dict[key] is not IList list || list.Count < count)
+        {
+            return null;
+        }
+        var result = new Vec3[count];
+        for (int i = 0; i < count; i++)
+        {
+            result[i] = ExtractVec3(list[i], Vec3.Zero);
+        }
+        return result;
+    }
+
+    private static Vec3[]? TryReadVec3Buffer(IDictionary dict, ReadOnlySpan<string> keys)
+    {
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (!dict.Contains(keys[i])) continue;
+            var raw = dict[keys[i]];
+            if (raw is Vec3[] v3Arr && v3Arr.Length > 0)
+            {
+                return (Vec3[])v3Arr.Clone();
+            }
+            if (raw is byte[] bytes && bytes.Length >= 8)
+            {
+                if (bytes.Length % 12 == 0)
+                {
+                    int n = bytes.Length / 12;
+                    var outArr = new Vec3[n];
+                    var floats = MemoryMarshal.Cast<byte, float>(bytes.AsSpan());
+                    for (int j = 0; j < n; j++) outArr[j] = new Vec3(floats[j * 3], floats[j * 3 + 1], floats[j * 3 + 2]);
+                    return outArr;
+                }
+                if (bytes.Length % 8 == 0)
+                {
+                    int n = bytes.Length / 8;
+                    var outArr = new Vec3[n];
+                    var halfs = MemoryMarshal.Cast<byte, Half>(bytes.AsSpan());
+                    for (int j = 0; j < n; j++) outArr[j] = new Vec3((float)halfs[j * 4], (float)halfs[j * 4 + 1], (float)halfs[j * 4 + 2]);
+                    return outArr;
+                }
+            }
+            if (raw is IList list && list.Count > 0)
+            {
+                if (list[0] is IDictionary || list[0] is Vec3)
+                {
+                    var outArr = new Vec3[list.Count];
+                    for (int j = 0; j < list.Count; j++) outArr[j] = ExtractVec3(list[j], Vec3.Zero);
+                    return outArr;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Vec4[]? TryReadVec4Buffer(IDictionary dict, ReadOnlySpan<string> keys, int expectedCount = -1)
+    {
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (!dict.Contains(keys[i])) continue;
+            var raw = dict[keys[i]];
+            if (raw is Vec4[] v4Arr && v4Arr.Length > 0)
+            {
+                return (Vec4[])v4Arr.Clone();
+            }
+            if (raw is byte[] bytes && bytes.Length >= 4)
+            {
+                if (expectedCount > 0)
+                {
+                    if ((long)bytes.Length == (long)expectedCount * 16)
+                    {
+                        var floats = MemoryMarshal.Cast<byte, float>(bytes.AsSpan());
+                        var outArr = new Vec4[expectedCount];
+                        for (int j = 0; j < expectedCount; j++)
+                            outArr[j] = new Vec4(floats[j * 4], floats[j * 4 + 1], floats[j * 4 + 2], floats[j * 4 + 3]);
+                        return outArr;
+                    }
+                    if ((long)bytes.Length == (long)expectedCount * 8)
+                    {
+                        var halfs = MemoryMarshal.Cast<byte, Half>(bytes.AsSpan());
+                        var outArr = new Vec4[expectedCount];
+                        for (int j = 0; j < expectedCount; j++)
+                            outArr[j] = new Vec4((float)halfs[j * 4], (float)halfs[j * 4 + 1], (float)halfs[j * 4 + 2], (float)halfs[j * 4 + 3]);
+                        return outArr;
+                    }
+                    if ((long)bytes.Length == (long)expectedCount * 4)
+                    {
+                        var outArr = new Vec4[expectedCount];
+                        for (int j = 0; j < expectedCount; j++)
+                            outArr[j] = new Vec4(bytes[j * 4] / 255f, bytes[j * 4 + 1] / 255f, bytes[j * 4 + 2] / 255f, bytes[j * 4 + 3] / 255f);
+                        return outArr;
+                    }
+                }
+                else
+                {
+                    if (bytes.Length % 8 == 0 && bytes.Length % 16 != 0)
+                    {
+                        return ReadHalf4Bytes(bytes);
+                    }
+                    if (bytes.Length % 16 == 0)
+                    {
+                        return ShouldInterpretAsHalf4(bytes)
+                            ? ReadHalf4Bytes(bytes)
+                            : ReadFloat4Bytes(bytes);
+                    }
+                    if (bytes.Length % 4 == 0)
+                    {
+                        int n = bytes.Length / 4;
+                        var outArr = new Vec4[n];
+                        for (int j = 0; j < n; j++)
+                            outArr[j] = new Vec4(bytes[j * 4] / 255f, bytes[j * 4 + 1] / 255f, bytes[j * 4 + 2] / 255f, bytes[j * 4 + 3] / 255f);
+                        return outArr;
+                    }
+                }
+            }
+            if (raw is float[] floatArr && floatArr.Length >= 4)
+            {
+                int n = floatArr.Length / 4;
+                var outArr = new Vec4[n];
+                for (int j = 0; j < n; j++)
+                    outArr[j] = new Vec4(floatArr[j * 4], floatArr[j * 4 + 1], floatArr[j * 4 + 2], floatArr[j * 4 + 3]);
+                return outArr;
+            }
+            if (raw is IList list && list.Count > 0)
+            {
+                if (list[0] is IDictionary)
+                {
+                    var outArr = new Vec4[list.Count];
+                    for (int j = 0; j < list.Count; j++)
+                    {
+                        if (list[j] is IDictionary item)
+                        {
+                            outArr[j] = new Vec4(
+                                ReadFloat(item, "x", ReadFloat(item, "r", 0f)),
+                                ReadFloat(item, "y", ReadFloat(item, "g", 0f)),
+                                ReadFloat(item, "z", ReadFloat(item, "b", 0f)),
+                                ReadFloat(item, "w", ReadFloat(item, "a", 1f)));
+                        }
+                    }
+                    return outArr;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Vec4[] ReadFloat4Bytes(byte[] data)
+    {
+        int n = data.Length / 16;
+        var floats = MemoryMarshal.Cast<byte, float>(data.AsSpan());
+        var outArr = new Vec4[n];
+        for (int j = 0; j < n; j++)
+            outArr[j] = new Vec4(floats[j * 4], floats[j * 4 + 1], floats[j * 4 + 2], floats[j * 4 + 3]);
+        return outArr;
+    }
+
+    private static Vec4[] ReadHalf4Bytes(byte[] data)
+    {
+        int n = data.Length / 8;
+        var halfs = MemoryMarshal.Cast<byte, Half>(data.AsSpan());
+        var outArr = new Vec4[n];
+        for (int j = 0; j < n; j++)
+            outArr[j] = new Vec4((float)halfs[j * 4], (float)halfs[j * 4 + 1], (float)halfs[j * 4 + 2], (float)halfs[j * 4 + 3]);
+        return outArr;
+    }
+
+    private static bool ShouldInterpretAsHalf4(byte[] data)
+    {
+        var floatBits = MemoryMarshal.Cast<byte, uint>(data.AsSpan());
+        var halfBits = MemoryMarshal.Cast<byte, ushort>(data.AsSpan());
+
+        int floatInvalid = 0;
+        int floatNonZero = 0;
+        int floatLowZero = 0;
+        double floatExpDev = 0;
+        for (int j = 0; j < floatBits.Length; j++)
+        {
+            uint bits = floatBits[j];
+            uint exp = (bits >> 23) & 0xFFu;
+            uint frac = bits & 0x007FFFFFu;
+            if (exp == 0xFFu || (exp == 0u && frac != 0u))
+            {
+                floatInvalid++;
+            }
+            else if (exp != 0u)
+            {
+                floatNonZero++;
+                if ((bits & 0xFFFFu) == 0u) floatLowZero++;
+                floatExpDev += Math.Abs((int)exp - 127);
+            }
+        }
+
+        int halfInvalid = 0;
+        int halfNonZero = 0;
+        double halfExpDev = 0;
+        for (int j = 0; j < halfBits.Length; j++)
+        {
+            ushort bits = halfBits[j];
+            int exp = (bits >> 10) & 0x1F;
+            int frac = bits & 0x03FF;
+            if (exp == 0x1F || (exp == 0 && frac != 0))
+            {
+                halfInvalid++;
+            }
+            else if (exp != 0)
+            {
+                halfNonZero++;
+                halfExpDev += Math.Abs(exp - 15);
+            }
+        }
+
+        if (floatInvalid > 0 && halfInvalid == 0) return true;
+        if (halfInvalid > 0 && floatInvalid == 0) return false;
+        if (floatInvalid != halfInvalid) return halfInvalid < floatInvalid;
+
+        // Dyadic IEEE-754 float32 values leave low 16 bits zero across non-zero lanes.
+        if (floatNonZero > 0 && floatLowZero == floatNonZero) return false;
+
+        double avgFloatExpDev = floatNonZero > 0 ? floatExpDev / floatNonZero : 0;
+        double avgHalfExpDev = halfNonZero > 0 ? halfExpDev / halfNonZero : 0;
+        return avgHalfExpDev < avgFloatExpDev;
+    }
+
+    private static float[]? TryReadFloatScalarBuffer(IDictionary dict, ReadOnlySpan<string> keys, int expectedCount)
+    {
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (!dict.Contains(keys[i])) continue;
+            var raw = dict[keys[i]];
+            if (raw is float[] fArr && fArr.Length >= expectedCount)
+            {
+                var outArr = new float[expectedCount];
+                Array.Copy(fArr, outArr, expectedCount);
+                return outArr;
+            }
+            if (raw is byte[] bytes && bytes.Length >= expectedCount)
+            {
+                var outArr = new float[expectedCount];
+                if ((long)bytes.Length == (long)expectedCount * 4)
+                {
+                    var floats = MemoryMarshal.Cast<byte, float>(bytes.AsSpan());
+                    for (int j = 0; j < expectedCount; j++) outArr[j] = floats[j];
+                    return outArr;
+                }
+                for (int j = 0; j < expectedCount; j++) outArr[j] = bytes[j] / 255f;
+                return outArr;
+            }
+            if (raw is IList list && list.Count >= expectedCount)
+            {
+                var outArr = new float[expectedCount];
+                for (int j = 0; j < expectedCount; j++)
+                {
+                    if (list[j] is IConvertible conv)
+                    {
+                        outArr[j] = conv.ToSingle(System.Globalization.CultureInfo.InvariantCulture);
+                    }
+                }
+                return outArr;
+            }
+        }
+        return null;
     }
 
     private static bool TryReadAdaptiveProbeVolumeComponent(
@@ -2296,7 +3189,7 @@ internal static class AdvancedSceneEffectsReader
             ReadTransformWorld(owner, clonedReaders, out worldPos, out _);
         }
 
-        return TryReadAdaptiveProbeVolumeFromFields(worldPos, fields, out apvData, out sample);
+        return TryReadAdaptiveProbeVolumeFromFields(worldPos, fields, script.m_ClassName, out apvData, out sample);
     }
 
     // --- Low-level asset/field/binary helpers ---

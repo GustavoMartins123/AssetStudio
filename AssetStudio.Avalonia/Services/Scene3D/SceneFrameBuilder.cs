@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
@@ -87,7 +88,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         hash.Add(lighting.FillLightDirection);
         hash.Add(lighting.FillLightColor);
         hash.Add(lighting.AmbientColor);
-        if (lighting.MainLightInfo is { } mainLight)
+        if (lighting.MainLightInfo is { IsEnabled: true } mainLight)
         {
             hash.Add(1);
             HashLightInfo(ref hash, mainLight);
@@ -98,11 +99,19 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         }
 
         var additionalLights = lighting.AdditionalLights;
-        hash.Add(additionalLights.Count);
+        int enabledAdditionalCount = 0;
         for (int i = 0; i < additionalLights.Count; i++)
         {
-            HashLightInfo(ref hash, additionalLights[i]);
+            var light = additionalLights[i];
+            if (light == null || !light.IsEnabled)
+            {
+                continue;
+            }
+            hash.Add(i);
+            HashLightInfo(ref hash, light);
+            enabledAdditionalCount++;
         }
+        hash.Add(enabledAdditionalCount);
 
         if (lighting.Camera is { } cam)
         {
@@ -203,10 +212,24 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         hash.Add(light.ShadowNormalBias);
         hash.Add(light.ShadowNearPlane);
         hash.Add(light.ShadowResolution);
+        hash.Add(light.ShadowCustomResolution);
+        hash.Add(light.LightUnit);
+        hash.Add(light.LuxAtDistance);
+        hash.Add(light.EnableSpotReflector);
+        hash.Add(light.InteractsWithSky);
+        hash.Add(light.CookieRef.SourceFileName);
+        hash.Add(light.CookieRef.PathId);
+        hash.Add(light.CookieRef.AssetUniqueId);
+        hash.Add(light.CookieSize2D);
+        hash.Add(light.CullingMask);
+        hash.Add(light.AreaSize);
+        hash.Add(light.Shape);
+        hash.Add(light.ShapeRadius);
         hash.Add(light.Lightmapping);
         hash.Add(light.BakingOutputLightmapType);
         hash.Add(light.MixedLightingMode);
         hash.Add(light.OcclusionMaskChannel);
+        hash.Add(light.ProbeOcclusionLightIndex);
         hash.Add(light.RenderingLayerMask);
         if (light.Hdrp is { } hd)
         {
@@ -296,25 +319,71 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         }
     }
 
-    private static void HashDraws(ref HashCode hash, IReadOnlyList<Scene3DShaderDraw> draws)
+    private static void HashDraws(
+        ref HashCode hash,
+        IReadOnlyList<Scene3DShaderDraw> draws)
     {
+        if (draws is List<Scene3DShaderDraw> drawList)
+        {
+            HashDrawsSpan(ref hash, CollectionsMarshal.AsSpan(drawList));
+            return;
+        }
+        if (draws is Scene3DShaderDraw[] drawArray)
+        {
+            HashDrawsSpan(ref hash, drawArray);
+            return;
+        }
+
         for (int i = 0; i < draws.Count; i++)
         {
             var draw = draws[i];
-            hash.Add(draw.ItemIndex);
-            hash.Add(draw.MaterialKey);
-            hash.Add(draw.MeshKey);
-            hash.Add(draw.IsFallbackPbr);
-            hash.Add(draw.CastShadows);
-            hash.Add(draw.ReceiveShadows);
-            hash.Add(draw.LightmapIndex);
-            hash.Add(draw.ReflectionProbeIndex);
-            hash.Add(draw.SecondaryReflectionProbeIndex);
-            hash.Add(draw.ReflectionProbeBlendWeight);
-            hash.Add(draw.ShadowPassOnly);
-            hash.Add(draw.RenderingLayerMask);
-            hash.Add(draw.WorldUnity);
+            HashDraw(ref hash, in draw);
         }
+    }
+
+    private static void HashDrawsSpan(
+        ref HashCode hash,
+        ReadOnlySpan<Scene3DShaderDraw> draws)
+    {
+        for (int i = 0; i < draws.Length; i++)
+        {
+            HashDraw(ref hash, in draws[i]);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void HashDraw(
+        ref HashCode hash,
+        in Scene3DShaderDraw draw)
+    {
+        hash.Add(draw.ItemIndex);
+        hash.Add(draw.MaterialKey);
+        hash.Add(draw.MeshKey);
+        hash.Add(draw.IsFallbackPbr);
+        hash.Add(draw.CastShadows);
+        hash.Add(draw.ReceiveShadows);
+        hash.Add(draw.LightmapIndex);
+        hash.Add(draw.ReflectionProbeIndex);
+        hash.Add(draw.SecondaryReflectionProbeIndex);
+        hash.Add(draw.ReflectionProbeBlendWeight);
+        hash.Add(draw.ShadowPassOnly);
+        hash.Add(draw.Layer);
+        hash.Add(draw.StaticShadowCaster);
+        hash.Add(draw.HasProbeAnchor);
+        if (draw.HasProbeAnchor)
+        {
+            hash.Add(draw.ProbeAnchorWorldUnity);
+        }
+        hash.Add(draw.LightProbeVolumeOverridePathId);
+        if (draw.LightProbeVolumeOverridePathId != 0)
+        {
+            hash.Add(draw.LightProbeVolumeOverrideSourceFileName ?? string.Empty, StringComparer.OrdinalIgnoreCase);
+        }
+        hash.Add(draw.LightProbeUsage);
+        hash.Add(draw.DynamicLightmapIndex);
+        hash.Add(draw.DynamicLightmapScaleOffset);
+        hash.Add(draw.RenderingLayerMask);
+        hash.Add(draw.WorldUnity);
     }
 
     internal Scene3DShaderRenderOutcome BuildAndRenderFrame(
@@ -496,6 +565,10 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             var probeSel = ResolveDrawReflectionProbes(
                 renderer, item, selectedMaterialKey, isFallbackPbr, hasProbes, hasEffectiveBounds, worldCenterUnity, probes, denseCache);
 
+            var probeAnchorWorldUnity = item.HasProbeAnchor
+                ? new Vector3(-item.ProbeAnchorWorldPos.X, item.ProbeAnchorWorldPos.Y, item.ProbeAnchorWorldPos.Z)
+                : default;
+
             draws.Add(new Scene3DShaderDraw(
                 ItemIndex: item.Index,
                 MaterialKey: selectedMaterialKey,
@@ -515,7 +588,18 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 HeightFog: itemHeightFog,
                 SecondaryReflectionProbeIndex: probeSel.SecondaryIndex,
                 ReflectionProbeBlendWeight: probeSel.BlendWeight,
-                UseHdrpProbeVolumes: isFallbackPbr && environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition));
+                UseHdrpProbeVolumes: isFallbackPbr && environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition,
+                Layer: item.Layer,
+                StaticShadowCaster: item.StaticShadowCaster,
+                HasProbeAnchor: item.HasProbeAnchor,
+                ProbeAnchorWorldUnity: probeAnchorWorldUnity,
+                LightProbeVolumeOverridePathId: item.LightProbeVolumeOverride.PathId,
+                LightProbeUsage: item.LightProbeUsage,
+                DynamicLightmapIndex: item.DynamicLightmapIndex,
+                DynamicLightmapScaleOffset: item.DynamicLightmapScaleOffset)
+            {
+                LightProbeVolumeOverrideSourceFileName = item.LightProbeVolumeOverride.SourceFileName
+            });
 
             if (!isShadowOnly)
             {

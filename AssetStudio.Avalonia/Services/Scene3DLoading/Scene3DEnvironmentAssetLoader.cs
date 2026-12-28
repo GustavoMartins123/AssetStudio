@@ -3,6 +3,7 @@ using System;
 using System.IO;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Avalonia.Services.Pipelines;
 
 namespace AssetStudio.Avalonia.Services.Scene3DLoading;
 
@@ -110,29 +111,52 @@ internal sealed class Scene3DEnvironmentAssetLoader
 
         return _bundleStore.ExecuteUnderReadLock<LightProbes?>(() =>
         {
-            if (!_diskPathResolver.TryGetAssetSource(probesRef, ClassIDType.LightProbes, out var effectiveFileName, out var indexedOriginalPath))
-            {
-                return null;
-            }
-
-            var mainProbes = EphemeralObjectMaterializer.TryGetObjectReadOnly<LightProbes>(
-                _mainAssetsManager,
-                effectiveFileName,
-                probesRef.PathId,
-                ClassIDType.LightProbes,
-                indexedOriginalPath);
-            if (mainProbes != null)
-            {
-                return mainProbes;
-            }
-
-            return _materializer.TryLoadObjectEphemerally<LightProbes>(
-                effectiveFileName,
-                probesRef.PathId,
-                ClassIDType.LightProbes,
-                cancellationToken,
-                preferredDiskPath: indexedOriginalPath);
+            var file = ResolveProbeFile(probesRef, ClassIDType.LightProbes, cancellationToken);
+            return file == null ? null : EphemeralObjectMaterializer.TryMaterializeFromSerializedFileReadOnly<LightProbes>(file, probesRef.PathId);
         }, disposedValue: null);
+    }
+
+    public AdaptiveProbeVolumeData? TryLoadAdaptiveProbeVolume(
+        Scene3DAssetRef apvRef,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_bundleStore.IsDisposed || !apvRef.IsValid)
+        {
+            return null;
+        }
+
+        return _bundleStore.ExecuteUnderReadLock<AdaptiveProbeVolumeData?>(() =>
+        {
+            var file = ResolveProbeFile(apvRef, ClassIDType.MonoBehaviour, cancellationToken);
+            return file == null ? null : AdvancedSceneEffectsReader.ReadAdaptiveProbeVolumeByPathId(
+                file, apvRef.PathId, _mainAssetsManager.TypeTreeStore, cancellationToken);
+        }, disposedValue: null);
+    }
+
+    private SerializedFile? ResolveProbeFile(Scene3DAssetRef asset, ClassIDType type, CancellationToken cancellationToken)
+    {
+        if (!_diskPathResolver.TryGetAssetSource(asset, type, out var fileName, out var originalPath))
+        {
+            return null;
+        }
+
+        string leaf = AssetDiskPathResolver.ExtractLeafFileName(fileName);
+        if (_mainAssetsManager.TryFindSerializedFile(leaf, originalPath, out var loaded)
+            && (loaded.reader != null || loaded.TryGetObject(asset.PathId, out _)))
+        {
+            return EphemeralBundleStore.MatchesObjectInfo(loaded, asset.PathId, type) ? loaded : null;
+        }
+
+        string? diskPath = originalPath ?? _diskPathResolver.ResolveDiskPathForSerializedFileName(fileName);
+        if (string.IsNullOrWhiteSpace(diskPath))
+        {
+            return null;
+        }
+
+        var entry = _bundleStore.EnsureDiskFileLoaded(diskPath, cancellationToken);
+        return entry == null ? null : EphemeralBundleStore.TryFindSerializedFileInEntry(
+            entry, leaf, asset.PathId, type, requireFileName: true);
     }
 
     private bool TryDecodeSceneTexture(

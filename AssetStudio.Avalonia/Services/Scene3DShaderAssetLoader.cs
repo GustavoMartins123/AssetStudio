@@ -342,6 +342,11 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         CancellationToken cancellationToken) =>
         _environmentLoader.TryLoadLightProbes(probesRef, cancellationToken);
 
+    public Pipelines.AdaptiveProbeVolumeData? TryLoadAdaptiveProbeVolume(
+        Scene3DAssetRef apvRef,
+        CancellationToken cancellationToken) =>
+        _environmentLoader.TryLoadAdaptiveProbeVolume(apvRef, cancellationToken);
+
     public PreparedScene3DShaderMesh? TryPrepareMesh(
         Scene3DPreviewSnapshot snapshot,
         int meshIndex,

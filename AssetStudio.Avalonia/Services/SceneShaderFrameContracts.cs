@@ -111,7 +111,17 @@ internal readonly record struct Scene3DShaderDraw(
     int SecondaryReflectionProbeIndex = -1,
     float ReflectionProbeBlendWeight = 1f,
     bool UseHdrpProbeVolumes = false,
-    int Layer = 0);
+    int Layer = 0,
+    bool StaticShadowCaster = false,
+    bool HasProbeAnchor = false,
+    NumericsVector3 ProbeAnchorWorldUnity = default,
+    long LightProbeVolumeOverridePathId = 0,
+    byte LightProbeUsage = 1,
+    int DynamicLightmapIndex = -1,
+    NumericsVector4 DynamicLightmapScaleOffset = default)
+{
+    internal string? LightProbeVolumeOverrideSourceFileName { get; init; }
+}
 
 internal readonly record struct Scene3DHdrpDecalProjectorDraw(
     int MaterialKey,
