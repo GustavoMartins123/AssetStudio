@@ -29,6 +29,8 @@ struct HDDirectionalShadowData
     float3 cascadeDirection;
     float cascadeCount;
     float4 cascadeBorders;
+    float fadeScale;
+    float fadeBias;
 };
 struct HDShadowData
 {
@@ -75,6 +77,8 @@ StructuredBuffer<HdrpGpuReflectionProbe> _ActiveProbes : register(t16);
 TextureCubeArray<float4> _ActiveProbeCubes : register(t17);
 Texture2DArray<float4> _AmbientOcclusionTexture : register(t18);
 Texture2D<float4> _ExposureTexture : register(t19);
+Texture2D<float4> _ShadowMaskTexture : register(t20);
+Texture2D<float> _LightmapMaskTexture : register(t21);
 
 SamplerState _EnvironmentSampler : register(s0);
 SamplerComparisonState _ShadowComparisonSampler : register(s1);
@@ -116,6 +120,15 @@ cbuffer DeferredLighting : register(b0)
     float4 _ContactShadowParams0;        // x = length, y = opacity, z = distScaleFactor, w = rayBias * 0.01
     float4 _ContactShadowParams1;        // x = minDist, y = maxDist, z = oneOverFadeRange, w = oneOverFadeInRange
     float4 _ContactShadowParams2;        // x = thicknessScale * 10, y = sampleCount, z = enableContactShadows, w = ssaoDirectLightingStrength (<0 = disabled)
+    float4 _DirectionalCookieScaleOffset;// xy = scale, zw = offset in _CookieAtlas
+    uint _DirectionalCookieMode;         // 0 = none, 1 = clamp, 2 = repeat
+    uint _ShadowFilterParams;            // bits 0..3 = tier (0=default 9-tap tent, 1=hard, 2=9-tap tent, 3=PCSS), bits 4..11 = blockerSamples, bits 12..19 = filterSamples
+    uint _ShadowMaskFlags;               // bit0=shadowMaskTex, bit1=distanceShadowMask, bit2=subtractiveDiffuseDedup, bit3=dirNonLightMappedOnly, bits4..6=dirMaskCh+1, bit7=lightmapMaskTex, bit8=dirContactShadowDisabled
+    uint _DirectionalShadowPad;
+    float4 _DirectionalPcssParams;       // x = tanHalfAngularDiameter, y = maxPenumbraTexels (0=unbounded), z = softBiasScale, w = minPenumbraTexels
+    float4 _DirectionalCookieBasisRight; // xyz = rightLH, w = invCookieSizeX
+    float4 _DirectionalCookieBasisUp;    // xyz = upLH, w = invCookieSizeY
+    float4 _DirectionalCookieOriginRWS;  // xyz = cookie world anchor relative to camera, w = reserved
 #else
     uint _DirectionalLightLayerMask;
     uint _HdrpGeneration;
@@ -164,46 +177,27 @@ float3 DecodeNormal(float3 packed)
     return normalize(n);
 }
 
-float3x3 GetLocalFrame(float3 localZ)
-{
-    float x = localZ.x;
-    float y = localZ.y;
-    float z = localZ.z;
-    float sz = (z >= 0.0) ? 1.0 : -1.0;
-    float a = 1.0 / (sz + z);
-    float ya = y * a;
-    float b = x * ya;
-    float c = x * sz;
-    float3 localX = float3(c * x * a - 1.0, sz * b, c);
-    float3 localY = float3(b, y * ya - sz, y);
-    return float3x3(localX, localY, localZ);
-}
-
-float3x3 GetOrthoBasisViewNormal(float3 V, float3 N, float unclampedNdotV)
-{
-    float3 orthoX = V - N * unclampedNdotV;
-    float lenSq = dot(orthoX, orthoX);
-    float3x3 basis;
-    if (lenSq <= 1e-8)
-    {
-        basis = GetLocalFrame(N);
-    }
-    else
-    {
-        float3 bx = orthoX * rsqrt(lenSq);
-        float3 by = cross(N, bx);
-        basis = float3x3(bx, by, N);
-    }
-    return basis;
-}
-
 #ifdef SCENE_LIGHTING
+static const float GOLDEN_ANGLE = 2.399963229728653;
+
 float3 ApplyHdrpShadowTint(float rawShadow, float dimmer, float3 tint, float penumbraTint)
 {
     float s = lerp(1.0, rawShadow, dimmer);
     float3 lin = lerp(tint, 1.0, s);
     float3 pen = s * tint + (s * s * s) * (1.0 - tint);
     return lerp(lin, pen, penumbraTint);
+}
+
+float InterleavedGradientNoise(float2 screenXY)
+{
+    return frac(52.9829189 * frac(dot(floor(screenXY), float2(0.06711056, 0.00583715))));
+}
+
+float SampleShadowHard(Texture2D<float> atlas, float2 uv, float depth, float2 tileMin, float2 tileMax, float2 invAtlasSize)
+{
+    float2 uvMin = tileMin + 0.5 * invAtlasSize;
+    float2 uvMax = tileMax - 0.5 * invAtlasSize;
+    return atlas.SampleCmpLevelZero(_ShadowComparisonSampler, clamp(uv, uvMin, uvMax), depth);
 }
 
 float SampleShadowPcf9(Texture2D<float> atlas, float2 uv, float depth, float2 tileMin, float2 tileMax, float2 invAtlasSize)
@@ -223,7 +217,105 @@ float SampleShadowPcf9(Texture2D<float> atlas, float2 uv, float depth, float2 ti
     return sum * (1.0 / 16.0);
 }
 
-float EvalCascadeShadow(int shadowIndex, float3 positionRWS, float3 N)
+float SampleShadowPcss(
+    Texture2D<float> atlas,
+    float2 uv,
+    float depth,
+    float2 tileMin,
+    float2 tileMax,
+    float2 atlasSize,
+    float2 invAtlasSize,
+    float2 tileSizeTexels,
+    float searchRadiusTexels,
+    float lightWidthMetric,
+    float invOrthoProjZ,
+    float2 perspProjZW,
+    float worldTexelSize,
+    bool isDirectional,
+    float2 screenXY,
+    uint blockerSamples,
+    uint filterSamples)
+{
+    float2 uvMin = tileMin + 0.5 * invAtlasSize;
+    float2 uvMax = tileMax - 0.5 * invAtlasSize;
+    int2 pxMin = (int2)round(tileMin * atlasSize);
+    int2 pxMax = max(pxMin, (int2)round(tileMax * atlasSize) - 1);
+
+    float rotAngle = 6.28318530718 * InterleavedGradientNoise(screenXY);
+    float sinRot, cosRot;
+    sincos(rotAngle, sinRot, cosRot);
+
+    float searchRadius = max(searchRadiusTexels, 1.0);
+    float invBlockerCount = 1.0 / (float)blockerSamples;
+    float blockerDepthSum = 0.0;
+    uint blockerCount = 0u;
+
+    [loop] for (uint b = 0u; b < blockerSamples; ++b)
+    {
+        float r = sqrt(((float)b + 0.5) * invBlockerCount);
+        float theta = (float)b * GOLDEN_ANGLE;
+        float st, ct;
+        sincos(theta, st, ct);
+        float2 offset = float2(ct * cosRot - st * sinRot, ct * sinRot + st * cosRot) * (r * searchRadius);
+        float2 sampleUv = clamp(uv + offset * invAtlasSize, uvMin, uvMax);
+        int2 px = clamp((int2)(sampleUv * atlasSize), pxMin, pxMax);
+        float sampleDepth = atlas.Load(int3(px, 0));
+        if (sampleDepth > depth)
+        {
+            blockerDepthSum += sampleDepth;
+            blockerCount++;
+        }
+    }
+
+    if (blockerCount == 0u)
+        return 1.0;
+
+    float avgBlockerDepth = blockerDepthSum / (float)blockerCount;
+    if (avgBlockerDepth <= depth)
+        return 1.0;
+
+    float penumbraTexels;
+    if (isDirectional)
+    {
+        float worldDistToBlocker = (avgBlockerDepth - depth) * invOrthoProjZ;
+        penumbraTexels = (worldDistToBlocker * lightWidthMetric) / max(worldTexelSize, 1e-6);
+    }
+    else
+    {
+        float receiverDist = perspProjZW.y / max(depth + perspProjZW.x, 1e-6);
+        float blockerDist = perspProjZW.y / max(avgBlockerDepth + perspProjZW.x, 1e-6);
+        float penumbraWorld = lightWidthMetric * max(receiverDist - blockerDist, 0.0) / max(blockerDist, 1e-4);
+        penumbraTexels = penumbraWorld / max(worldTexelSize * receiverDist, 1e-6);
+    }
+
+    float minPenumbra = _DirectionalPcssParams.w > 0.0 ? _DirectionalPcssParams.w : 0.5;
+    penumbraTexels = max(minPenumbra, penumbraTexels);
+    if (_DirectionalPcssParams.y > 0.0)
+        penumbraTexels = min(penumbraTexels, _DirectionalPcssParams.y);
+
+    float invFilterCount = 1.0 / (float)filterSamples;
+    float sum = 0.0;
+    [loop] for (uint f = 0u; f < filterSamples; ++f)
+    {
+        float r = sqrt(((float)f + 0.5) * invFilterCount);
+        float theta = (float)f * GOLDEN_ANGLE;
+        float st, ct;
+        sincos(theta, st, ct);
+        float2 offset = float2(ct * cosRot - st * sinRot, ct * sinRot + st * cosRot) * (r * penumbraTexels);
+        float2 sampleUv = clamp(uv + offset * invAtlasSize, uvMin, uvMax);
+        sum += atlas.SampleCmpLevelZero(_ShadowComparisonSampler, sampleUv, depth);
+    }
+    return sum * invFilterCount;
+}
+
+float EvalCascadeShadow(
+    int shadowIndex,
+    float3 positionRWS,
+    float3 N,
+    float2 screenXY,
+    uint filterTier,
+    uint blockerSamples,
+    uint filterSamples)
 {
     HDShadowData sd = _HDShadowDatas[shadowIndex];
     float3 biasedPos = positionRWS + N * (sd.normalBias * sd.worldTexelSize);
@@ -232,16 +324,45 @@ float EvalCascadeShadow(int shadowIndex, float3 positionRWS, float3 N)
         dot(sd.rotRow1, biasedPos),
         dot(sd.rotRow2, biasedPos)) + sd.pos;
     float2 ndcXY = vp.xy * sd.proj.xy;
-    float depth = vp.z * sd.proj.z + sd.proj.w + 0.000015;
+    float biasScale = _DirectionalPcssParams.z > 0.0 ? _DirectionalPcssParams.z : 1.0;
+    float depth = vp.z * sd.proj.z + sd.proj.w + 0.000015 * biasScale;
     if (depth <= 0.0 || depth >= 1.0 || abs(ndcXY.x) > 1.0 || abs(ndcXY.y) > 1.0)
         return 1.0;
     float2 tileScale = sd.shadowMapSize * _CascadeShadowAtlasSize.zw;
     float2 uv = (ndcXY * 0.5 + 0.5) * tileScale + sd.atlasOffset;
-    return SampleShadowPcf9(_ShadowmapCascadeAtlas, uv, depth, sd.atlasOffset, sd.atlasOffset + tileScale, _CascadeShadowAtlasSize.zw);
+    float2 tileMax = sd.atlasOffset + tileScale;
+    if (filterTier == 1u)
+        return SampleShadowHard(_ShadowmapCascadeAtlas, uv, depth, sd.atlasOffset, tileMax, _CascadeShadowAtlasSize.zw);
+    if (filterTier == 3u)
+    {
+        float invOrthoProjZ = 1.0 / max(abs(sd.proj.z), 1e-6);
+        float tanHalfAngle = _DirectionalPcssParams.x > 0.0 ? _DirectionalPcssParams.x : 0.00465;
+        float searchTexels = sd.filterParams0.x > 0.0
+            ? sd.filterParams0.x
+            : max(1.0, (tanHalfAngle * 0.5 * invOrthoProjZ) / max(sd.worldTexelSize, 1e-6));
+        if (_DirectionalPcssParams.y > 0.0 && sd.filterParams0.x <= 0.0)
+            searchTexels = min(searchTexels, _DirectionalPcssParams.y);
+        return SampleShadowPcss(
+            _ShadowmapCascadeAtlas, uv, depth, sd.atlasOffset, tileMax,
+            _CascadeShadowAtlasSize.xy, _CascadeShadowAtlasSize.zw, sd.shadowMapSize,
+            searchTexels, tanHalfAngle, invOrthoProjZ, float2(0.0, 0.0), sd.worldTexelSize,
+            true, screenXY, blockerSamples, filterSamples);
+    }
+    return SampleShadowPcf9(_ShadowmapCascadeAtlas, uv, depth, sd.atlasOffset, tileMax, _CascadeShadowAtlasSize.zw);
 }
 
-float EvalDirectionalShadow(int dirShadowIndex, uint cascadeCount, float3 positionRWS, float3 N)
+float EvalDirectionalShadow(
+    int dirShadowIndex,
+    uint cascadeCount,
+    float3 positionRWS,
+    float3 N,
+    float2 screenXY,
+    uint filterTier,
+    uint blockerSamples,
+    uint filterSamples,
+    out float distFade)
 {
+    distFade = 0.0;
     HDDirectionalShadowData dirData = _HDDirectionalShadowData[0];
     uint count = min(cascadeCount, 4u);
     int selected = -1;
@@ -260,20 +381,35 @@ float EvalDirectionalShadow(int dirShadowIndex, uint cascadeCount, float3 positi
             }
         }
     }
-    if (selected < 0) return 1.0;
+    if (selected < 0)
+    {
+        distFade = 1.0;
+        return 1.0;
+    }
 
-    float shadow = EvalCascadeShadow(dirShadowIndex + selected, positionRWS, N);
+    float shadow = EvalCascadeShadow(dirShadowIndex + selected, positionRWS, N, screenXY, filterTier, blockerSamples, filterSamples);
     float border = dirData.cascadeBorders[selected];
+    bool hasNextCascade = (uint)(selected + 1) < count;
     if (border > 1e-4)
     {
         float t = saturate((ratioSq - (1.0 - border)) / border);
         if (t > 0.0)
         {
-            float nextShadow = ((uint)(selected + 1) < count)
-                ? EvalCascadeShadow(dirShadowIndex + selected + 1, positionRWS, N)
-                : 1.0;
-            shadow = lerp(shadow, nextShadow, t);
+            if (hasNextCascade)
+            {
+                float nextShadow = EvalCascadeShadow(dirShadowIndex + selected + 1, positionRWS, N, screenXY, filterTier, blockerSamples, filterSamples);
+                shadow = lerp(shadow, nextShadow, t);
+            }
+            else if (dirData.fadeScale <= 0.0)
+            {
+                distFade = t;
+            }
         }
+    }
+
+    if (dirData.fadeScale > 0.0)
+    {
+        distFade = saturate(dot(positionRWS, positionRWS) * dirData.fadeScale + dirData.fadeBias);
     }
     return shadow;
 }
@@ -286,7 +422,16 @@ uint CubeMapFaceID(float3 dir)
     return dir.z >= 0.0 ? 4u : 5u;
 }
 
-float EvalPunctualShadow(int shadowIndex, uint lightType, float3 positionRWS, float3 N)
+float EvalPunctualShadow(
+    int shadowIndex,
+    uint lightType,
+    float radiusSq,
+    float3 positionRWS,
+    float3 N,
+    float2 screenXY,
+    uint filterTier,
+    uint blockerSamples,
+    uint filterSamples)
 {
     int idx = shadowIndex;
     if (lightType == 1u)
@@ -307,17 +452,38 @@ float EvalPunctualShadow(int shadowIndex, uint lightType, float3 positionRWS, fl
     if (negZ <= 1e-5) return 1.0;
     float invNegZ = 1.0 / negZ;
     float2 ndcXY = vp.xy * sd.proj.xy * invNegZ;
-    float depth = (vp.z * sd.proj.z + sd.proj.w) * invNegZ + 0.000015;
+    float biasScale = _DirectionalPcssParams.z > 0.0 ? _DirectionalPcssParams.z : 1.0;
+    float depth = (vp.z * sd.proj.z + sd.proj.w) * invNegZ + 0.000015 * biasScale;
     if (depth <= 0.0 || depth >= 1.0 || abs(ndcXY.x) > 1.0 || abs(ndcXY.y) > 1.0)
         return 1.0;
     float2 tileScale = sd.shadowMapSize * _ShadowAtlasSize.zw;
     float2 uv = (ndcXY * 0.5 + 0.5) * tileScale + sd.atlasOffset;
-    return SampleShadowPcf9(_ShadowmapAtlas, uv, depth, sd.atlasOffset, sd.atlasOffset + tileScale, _ShadowAtlasSize.zw);
+    float2 tileMax = sd.atlasOffset + tileScale;
+    if (filterTier == 1u)
+        return SampleShadowHard(_ShadowmapAtlas, uv, depth, sd.atlasOffset, tileMax, _ShadowAtlasSize.zw);
+    if (filterTier == 3u)
+    {
+        float lightRadiusWS = sd.filterParams0.x > 0.0 ? sd.filterParams0.x : sqrt(max(radiusSq, 0.0));
+        if (lightRadiusWS > 1e-5)
+        {
+            float searchTexels = sd.filterParams0.y > 0.0
+                ? sd.filterParams0.y
+                : max(1.0, lightRadiusWS / max(sd.worldTexelSize * max(negZ, 1e-3), 1e-6));
+            if (_DirectionalPcssParams.y > 0.0 && sd.filterParams0.y <= 0.0)
+                searchTexels = min(searchTexels, _DirectionalPcssParams.y);
+            return SampleShadowPcss(
+                _ShadowmapAtlas, uv, depth, sd.atlasOffset, tileMax,
+                _ShadowAtlasSize.xy, _ShadowAtlasSize.zw, sd.shadowMapSize,
+                searchTexels, lightRadiusWS, 1.0, sd.proj.zw, sd.worldTexelSize,
+                false, screenXY, blockerSamples, filterSamples);
+        }
+    }
+    return SampleShadowPcf9(_ShadowmapAtlas, uv, depth, sd.atlasOffset, tileMax, _ShadowAtlasSize.zw);
 }
 
-// --- Contact Shadows (HDRP screen-space depth raymarch along directional light) ---
+// Contact Shadows (HDRP screen-space depth raymarch along directional or punctual light)
 
-float EvalContactShadow(float3 positionRWS, float3 sunDir, float2 screenXY)
+float EvalContactShadow(float3 positionRWS, float3 lightDir, float maxLightDist, float2 screenXY)
 {
     float linearDepth = dot(positionRWS, -_ViewForward.xyz);
     float minDist = _ContactShadowParams1.x;
@@ -327,12 +493,19 @@ float EvalContactShadow(float3 positionRWS, float3 sunDir, float2 screenXY)
 
     float csLen = _ContactShadowParams0.x;
     float rayLength = csLen * max(0.5, linearDepth * _ContactShadowParams0.z);
+    if (maxLightDist > 0.0)
+        rayLength = min(rayLength, maxLightDist);
     if (rayLength <= 1e-5)
         return 1.0;
 
-    float dither = frac(52.9829189 * frac(dot(screenXY, float2(0.06711056, 0.00583715)))) - 0.5;
+    float rawSampleCount = _ContactShadowParams2.y;
+    if (!(rawSampleCount > 0.0 && rawSampleCount < 3.4e38))
+        return 1.0;
+    int sampleCount = max(1, (int)rawSampleCount);
+
+    float dither = InterleavedGradientNoise(screenXY);
     float3 rayStartWS = positionRWS - positionRWS * _ContactShadowParams0.w;
-    float3 rayEndWS = rayStartWS + sunDir * rayLength;
+    float3 rayEndWS = rayStartWS + lightDir * rayLength;
 
     float4 rayStartCS = mul(_ViewProjMatrix, float4(rayStartWS, 1.0));
     float4 rayEndCS = mul(_ViewProjMatrix, float4(rayEndWS, 1.0));
@@ -345,14 +518,13 @@ float EvalContactShadow(float3 positionRWS, float3 sunDir, float2 screenXY)
     rayEndCS.xyz /= rayEndCS.w;
     float3 rayDirCS = rayEndCS.xyz - rayStartCS.xyz;
 
-    int sampleCount = clamp((int)_ContactShadowParams2.y, 4, 10);
     float stepSize = 1.0 / (float)sampleCount;
     float compareThreshold = abs(orthoZ - rayStartCS.z) * _ContactShadowParams2.x * max(0.07, stepSize);
 
     float2 startUV = float2(rayStartCS.x * 0.5 + 0.5, 0.5 - rayStartCS.y * 0.5);
     float3 rayStart = float3(startUV, rayStartCS.z);
     float3 rayDir = float3(rayDirCS.x * 0.5, -rayDirCS.y * 0.5, rayDirCS.z);
-    float t = stepSize * dither + stepSize;
+    float t = (0.5 + dither) * stepSize;
     float occluded = 0.0;
 
     [loop] for (int i = 0; i < sampleCount; ++i)
@@ -363,7 +535,7 @@ float EvalContactShadow(float3 positionRWS, float3 sunDir, float2 screenXY)
         int2 px = clamp((int2)(samplePos.xy * _ScreenSize.xy), int2(0, 0), (int2)_ScreenSize.xy - 1);
         float sampleDepth = _SceneDepth.Load(int3(px, 0));
         float depthDiff = sampleDepth - samplePos.z;
-        if (depthDiff > 0.0 && abs(compareThreshold - depthDiff) < compareThreshold)
+        if (depthDiff > 0.0 && depthDiff < 2.0 * compareThreshold)
         {
             occluded = 1.0;
             break;
@@ -381,7 +553,7 @@ float EvalContactShadow(float3 positionRWS, float3 sunDir, float2 screenXY)
     return 1.0 - _ContactShadowParams0.y * fade;
 }
 
-// --- Light Cookie Sampling ---
+// Light Cookie Sampling
 
 float3 SampleCookie2D(float2 uv, float4 scaleOffset, float lod)
 {
@@ -390,19 +562,6 @@ float3 SampleCookie2D(float2 uv, float4 scaleOffset, float lod)
     float2 safeUv = clamp(uv, pad, 1.0 - pad);
     float2 atlasUv = safeUv * scaleOffset.xy + scaleOffset.zw;
     return _CookieAtlas.SampleLevel(_EnvironmentSampler, atlasUv, lod).rgb;
-}
-
-float2 PackNormalOctQuadEncode(float3 n)
-{
-    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
-    float3 p = n / max(l1, 1e-6);
-    float2 oct = p.xy;
-    if (p.z < 0.0)
-    {
-        float2 signs = float2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);
-        oct = (1.0 - abs(oct.yx)) * signs;
-    }
-    return oct;
 }
 
 float3 SamplePointCookie(float3 lightToSampleLS, float4 scaleOffset)
@@ -442,136 +601,7 @@ float3 SampleAreaLightCookie(float4 cookieScaleOffset, float4x3 L, float3 F, flo
     return SampleCookie2D(hitUV, cookieScaleOffset, mipLevel);
 }
 
-// --- Heitz 2016 / Unity HDRP LTC Area Light (Rectangle & Tube) ---
-
-float3 ComputeEdgeFactor(float3 V1, float3 V2)
-{
-    float V1oV2 = dot(V1, V2);
-    float3 V1xV2 = cross(V1, V2);
-    float x = abs(V1oV2);
-    float y = 1.5707921083647782 + x * (-0.9995697178013095 + x * (0.778026455830408 + x * (-0.6173111361273548 + x * (0.4202724111150622 + x * (-0.19452783598217288 + x * 0.04232040013661036)))));
-    if (V1oV2 < 0.0)
-        y = PI * rsqrt(max(1e-5, saturate(1.0 - V1oV2 * V1oV2))) - y;
-    return V1xV2 * y;
-}
-
-float3 SafeNormalize3(float3 v)
-{
-    float lenSq = dot(v, v);
-    return lenSq > 1e-12 ? v * rsqrt(lenSq) : float3(0.0, 0.0, 1.0);
-}
-
-float3 PolygonFormFactor(float4x3 L)
-{
-    L[0] = SafeNormalize3(L[0]);
-    L[1] = SafeNormalize3(L[1]);
-    L[2] = SafeNormalize3(L[2]);
-    L[3] = SafeNormalize3(L[3]);
-    float3 F = ComputeEdgeFactor(L[0], L[1]);
-    F += ComputeEdgeFactor(L[1], L[2]);
-    F += ComputeEdgeFactor(L[2], L[3]);
-    F += ComputeEdgeFactor(L[3], L[0]);
-    return INV_TWO_PI * F;
-}
-
-float PolygonIrradianceFromVectorFormFactor(float3 F)
-{
-    float l = length(F);
-    return max(0.0, (l * l + F.z) / (l + 1.0));
-}
-
-float LineIrradiance(float l1, float l2, float3 normal, float3 tangent)
-{
-    float d = max(length(normal), 1e-5);
-    float rcpD = 1.0 / d;
-    float l1rcpD = l1 * rcpD;
-    float l2rcpD = l2 * rcpD;
-    float tLDDL1 = l1rcpD / (d * d + l1 * l1);
-    float tLDDL2 = l2rcpD / (d * d + l2 * l2);
-    float intWt = l2 * tLDDL2 - l1 * tLDDL1;
-    float intP0 = (tLDDL2 + rcpD * rcpD * atan(l2rcpD)) - (tLDDL1 + rcpD * rcpD * atan(l1rcpD));
-    return intP0 * normal.z + intWt * tangent.z;
-}
-
-float ComputeLineWidthFactor(float3x3 invM, float3 ortho)
-{
-    float det = invM._11 * invM._22 - invM._22 * invM._31 * invM._13;
-    float3x3 cof = float3x3(
-        invM._22, 0.0, -invM._22 * invM._31,
-        0.0, invM._11 - invM._13 * invM._31, 0.0,
-        -invM._13 * invM._22, 0.0, invM._11 * invM._22);
-    float denom = max(length(mul(ortho, cof)), 1e-6);
-    return abs(det) / denom;
-}
-
-float LTCEvaluateLine(float3 P1, float3 P2, float3 B, float3x3 invM)
-{
-    P1 = mul(P1, invM);
-    P2 = mul(P2, invM);
-    if (P1.z <= 0.0 && P2.z <= 0.0)
-        return 0.0;
-
-    float width = ComputeLineWidthFactor(invM, B);
-    if (P1.z > P2.z)
-    {
-        float3 tmp = P1;
-        P1 = P2;
-        P2 = tmp;
-    }
-
-    float3 seg = P2 - P1;
-    float len = length(seg);
-    if (len <= 1e-6)
-        return 0.0;
-    float3 T = seg / len;
-
-    if (P1.z <= 0.0)
-    {
-        float t = -P1.z / max(T.z, 1e-6);
-        P1 = float3(P1.xy + t * T.xy, 0.0);
-        len = max(0.0, len - t);
-    }
-
-    float proj = dot(P1, T);
-    float3 P0 = P1 - proj * T;
-    float l1 = proj;
-    float l2 = l1 + len;
-    float irradiance = LineIrradiance(l1, l2, P0, T);
-    return max(INV_PI * width * irradiance, 0.0);
-}
-
-void ApplyBarnDoor(inout float3 lightPosRWS, inout float2 lightSize, float cosBarnDoor, float barnDoorLen, float3 right, float3 up, float3 forward, float3 posRWS)
-{
-    if (cosBarnDoor <= 0.017 || barnDoorLen <= 0.05)
-        return;
-
-    float halfW = lightSize.x * 0.5;
-    float halfH = lightSize.y * 0.5;
-    float3 rel = posRWS - lightPosRWS;
-    float3 pLS = float3(dot(rel, right), dot(rel, up), dot(rel, forward));
-    float maxDepth = cosBarnDoor * barnDoorLen;
-    float pointDepth = min(pLS.z, maxDepth);
-    float depthRatio = pointDepth / max(maxDepth, 1e-5);
-    float sinTheta = sqrt(max(0.0, 1.0 - cosBarnDoor * cosBarnDoor));
-    float bdProj = sinTheta * barnDoorLen * depthRatio;
-
-    float2 pSign = float2(pLS.x >= 0.0 ? 1.0 : -1.0, pLS.y >= 0.0 ? 1.0 : -1.0);
-    pLS.xy = pSign * max(abs(pLS.xy), float2(halfW, halfH) + bdProj.xx);
-    float3 corner = float3(pSign.x * (halfW + bdProj), pSign.y * (halfH + bdProj), pointDepth);
-    float3 proj = pLS - corner;
-    float cosPhi = max(0.0, proj.z);
-    float2 tanPhi = cosPhi > 0.001 ? abs(proj.xy) / cosPhi : 99999.0;
-    float2 projDist = pointDepth * tanPhi;
-
-    float2 xRange = float2(-halfW, halfW) + (projDist.x - bdProj) * float2(max(0.0, -pSign.x), -max(0.0, pSign.x));
-    float2 yRange = float2(-halfH, halfH) + (projDist.y - bdProj) * float2(max(0.0, -pSign.y), -max(0.0, pSign.y));
-    xRange = clamp(xRange, -halfW, halfW);
-    yRange = clamp(yRange, -halfH, halfH);
-
-    float2 offset = 0.5 * float2(xRange.x + xRange.y, yRange.x + yRange.y);
-    lightSize = max(float2(xRange.y - xRange.x, yRange.y - yRange.x), 0.0);
-    lightPosRWS += right * offset.x + up * offset.y;
-}
+// Heitz 2016 / Unity HDRP LTC Area Light (Rectangle, Disc & Tube)
 
 float3x3 LoadLtcMatrix(float2 uv, float slice)
 {
@@ -586,11 +616,10 @@ float3x3 LoadLtcMatrix(float2 uv, float slice)
 }
 
 float3 EvalAreaLight(
-    SceneLight light, uint lightType, float3 positionRWS,
+    SceneLight light, uint lightType, uint lobes, uint attenFlags, float3 positionRWS,
     MaterialBSDF m, float3x3 orthoBasis, float3x3 ltcDiff, float3x3 ltcSpec, float3x3 ltcCoat,
     float diffuseFGD, float3 specularFGD, float coatIblF)
 {
-    uint lobes = asuint(light.attenuation.w);
     float3 lightPos = light.positionRange.xyz;
     float3 right = light.rightIesCut.xyz;
     float3 up = light.upCookieMode.xyz;
@@ -598,10 +627,10 @@ float3 EvalAreaLight(
     float range = max(light.shadowMeta.w, 1e-4);
     float scale = light.positionRange.w;
     float bias = light.attenuation.y;
+    bool noRangeAtten = ((attenFlags & 128u) != 0u) || (bias > 1.5);
     float2 areaSize = light.size.xy;
     if (lightType == 7u)
     {
-        // Disc area light: equivalent square area (w = h = sqrt(pi/4) * diameter)
         float eqSide = areaSize.x * 0.8862269;
         areaSize = float2(eqSide, eqSide);
     }
@@ -609,17 +638,21 @@ float3 EvalAreaLight(
     float3 diffLit = 0.0;
     float3 specLit = 0.0;
 
-    if (lightType == 5u) // Tube
+    if (lightType == 5u)
     {
         float len = max(areaSize.x, 1e-4);
         float3 unL = lightPos - positionRWS;
-        float invAR = saturate(range / max(range + 0.5 * len, 1e-4));
-        float projL = dot(unL, right);
-        float3 dEll = unL - (projL - projL * invAR) * right;
-        float sqDist = dot(dEll, dEll);
-        float win = saturate(bias - (scale * sqDist) * (scale * sqDist));
-        win *= win;
-        if (win <= 0.0) return 0.0;
+        float win = 1.0;
+        if (!noRangeAtten)
+        {
+            float invAR = saturate(range / max(range + 0.5 * len, 1e-4));
+            float projL = dot(unL, right);
+            float3 dEll = unL - (projL - projL * invAR) * right;
+            float sqDist = dot(dEll, dEll);
+            win = saturate(bias - (scale * sqDist) * (scale * sqDist));
+            win *= win;
+            if (win <= 0.0) return 0.0;
+        }
 
         float3 P1 = mul((unL - right * (0.5 * len)), transpose(orthoBasis));
         float3 P2 = mul((unL + right * (0.5 * len)), transpose(orthoBasis));
@@ -651,7 +684,7 @@ float3 EvalAreaLight(
             }
         }
     }
-    else // Rectangle (6) or Disc (7)
+    else
     {
         if (lightType == 6u)
             ApplyBarnDoor(lightPos, areaSize, light.size.z, light.size.w, right, up, forward, positionRWS);
@@ -664,15 +697,19 @@ float3 EvalAreaLight(
 
         float halfW = areaSize.x * 0.5;
         float halfH = areaSize.y * 0.5;
-        float3 localL = float3(dot(unL, right), dot(unL, up), dot(unL, -forward));
-        float3 u = localL / float3(range + halfW, range + halfH, range);
-        if (max(abs(u.x), max(abs(u.y), abs(u.z))) > 1.0)
-            return 0.0;
-        float3 u2 = u * u;
-        float sqDist = dot(u, u) - u2.x * u2.y - u2.y * u2.z - u2.z * u2.x + u2.x * u2.y * u2.z;
-        float win = saturate(bias - (scale * sqDist) * (scale * sqDist));
-        win *= win;
-        if (win <= 0.0) return 0.0;
+        float win = 1.0;
+        if (!noRangeAtten)
+        {
+            float3 localL = float3(dot(unL, right), dot(unL, up), dot(unL, -forward));
+            float3 u = localL / float3(range + halfW, range + halfH, range);
+            if (max(abs(u.x), max(abs(u.y), abs(u.z))) > 1.0)
+                return 0.0;
+            float3 u2 = u * u;
+            float sqDist = dot(u, u) - u2.x * u2.y - u2.y * u2.z - u2.z * u2.x + u2.x * u2.y * u2.z;
+            win = saturate(bias - (scale * sqDist) * (scale * sqDist));
+            win *= win;
+            if (win <= 0.0) return 0.0;
+        }
 
         float4x3 verts;
         verts[0] = unL - right * halfW - up * halfH;
@@ -729,7 +766,7 @@ float3 EvalAreaLight(
     return (diffLit * m.diffuse + specLit) * light.colorLayers.rgb;
 }
 
-// --- Native HDRP Height Fog & Mip Sky Fog ---
+// Native HDRP Height Fog & Mip Sky Fog
 
 float OpticalDepthHeightFog(float ext, float baseH, float invH, float H, float cosZ, float dist)
 {
@@ -781,7 +818,7 @@ float3 ApplyHdrpFog(float3 preExposedScene, float3 V, float dist, float expMul)
     return preExposedScene * tr + fogCol * (1.0 - tr);
 }
 
-// --- Spatial Box-Projected Multi-Probe IBL ---
+// Spatial Box-Projected Multi-Probe IBL
 
 float PerceptualRoughnessToMip(float pr, float maxMip)
 {
@@ -1156,41 +1193,114 @@ float4 main(float4 screen : SV_Position) : SV_Target
     }
 
     float3 direct = 0.0;
+#ifdef SCENE_LIGHTING
+    bool hasShadowMaskTex = (_ShadowMaskFlags & 1u) != 0u;
+    bool isDistanceShadowMask = (_ShadowMaskFlags & 2u) != 0u;
+    bool isSubtractiveDedup = (_ShadowMaskFlags & 4u) != 0u;
+    bool dirNonLightMappedOnly = (_ShadowMaskFlags & 8u) != 0u;
+    int dirMaskCh = (int)((_ShadowMaskFlags >> 4) & 7u) - 1;
+    bool hasLightmapMaskTex = (_ShadowMaskFlags & 128u) != 0u;
+    bool dirContactShadowDisabled = (_ShadowMaskFlags & 256u) != 0u;
+    bool isPixelLightmapped = hasLightmapMaskTex && (_LightmapMaskTexture.Load(pixel) > 0.5);
+    float4 pixelShadowMask = hasShadowMaskTex ? _ShadowMaskTexture.Load(pixel) : 1.0;
+
+    uint globalFilterTier = _ShadowFilterParams & 15u;
+    if (globalFilterTier == 0u) globalFilterTier = 2u;
+    uint blockerSamples = (_ShadowFilterParams >> 4) & 255u;
+    if (blockerSamples == 0u) blockerSamples = 16u;
+    uint filterSamples = (_ShadowFilterParams >> 12) & 255u;
+    if (filterSamples == 0u) filterSamples = 16u;
+#endif
     if ((layers & sunLayers) && any(_LightColor0.rgb))
     {
-        MaterialBSDF sunMat = mat;
+        uint effectiveSunLobes = sunLobes;
 #ifdef SCENE_LIGHTING
-        if (dpDiffusePower > 0.0 && abs(dpDiffusePower - 1.0) > 1e-4)
-        {
-            sunMat.diffuse *= pow(max(saturate(dot(N, _WorldSpaceLightPos0.xyz)), 1e-4), dpDiffusePower - 1.0);
-        }
+        if (isPixelLightmapped && dirNonLightMappedOnly)
+            effectiveSunLobes = 0u;
+        else if (isPixelLightmapped && isSubtractiveDedup)
+            effectiveSunLobes &= ~1u;
 #endif
-        float3 sunLit = DirectLightingBSDF(sunMat, V, _WorldSpaceLightPos0.xyz, sunLobes, _WorldSpaceLightPos0.w);
-        if (any(sunLit))
+        if (effectiveSunLobes != 0u)
         {
-            float3 sunShadow = 1.0;
+            MaterialBSDF sunMat = mat;
 #ifdef SCENE_LIGHTING
-            float rawShadow = 1.0;
-            bool hasShadow = false;
-            int dirShadowIdx = asint(_DirectionalShadowParams.x);
-            uint cascadeCount = asuint(_DirectionalShadowParams.y);
-            if (dirShadowIdx >= 0 && cascadeCount > 0u && _DirectionalShadowTintDimmer.a > 0.0)
+            if (dpDiffusePower > 0.0 && abs(dpDiffusePower - 1.0) > 1e-4)
             {
-                rawShadow = EvalDirectionalShadow(dirShadowIdx, cascadeCount, positionRWS, N);
-                hasShadow = true;
+                sunMat.diffuse *= pow(max(saturate(dot(N, _WorldSpaceLightPos0.xyz)), 1e-4), dpDiffusePower - 1.0);
             }
-            if (_ContactShadowParams2.z > 0.5 && dot(N, _WorldSpaceLightPos0.xyz) > 0.0)
-            {
-                float cs = EvalContactShadow(positionRWS, _WorldSpaceLightPos0.xyz, screen.xy);
-                if (hasShadow)
-                    rawShadow = min(rawShadow, cs);
-                else
-                    sunShadow = cs.xxx;
-            }
-            if (hasShadow)
-                sunShadow = ApplyHdrpShadowTint(rawShadow, _DirectionalShadowTintDimmer.a, _DirectionalShadowTintDimmer.rgb, _DirectionalShadowParams.z);
 #endif
-            direct += _LightColor0.rgb * sunShadow * sunLit;
+            float3 sunLit = DirectLightingBSDF(sunMat, V, _WorldSpaceLightPos0.xyz, effectiveSunLobes, _WorldSpaceLightPos0.w);
+            if (any(sunLit))
+            {
+                float3 dirCookieColor = 1.0;
+                float3 sunShadow = 1.0;
+#ifdef SCENE_LIGHTING
+                if (_DirectionalCookieMode != 0u && _DirectionalCookieScaleOffset.x > 0.0)
+                {
+                    float3 dirRight = _DirectionalCookieBasisRight.xyz;
+                    float3 dirUp = _DirectionalCookieBasisUp.xyz;
+                    if (dot(dirRight, dirRight) <= 1e-6 || dot(dirUp, dirUp) <= 1e-6)
+                    {
+                        float3x3 dirFrame = GetLocalFrame(SafeNormalize3(-_WorldSpaceLightPos0.xyz));
+                        dirRight = dirFrame[0];
+                        dirUp = dirFrame[1];
+                    }
+                    float invSizeX = _DirectionalCookieBasisRight.w > 0.0 ? _DirectionalCookieBasisRight.w : 1.0;
+                    float invSizeY = _DirectionalCookieBasisUp.w > 0.0 ? _DirectionalCookieBasisUp.w : 1.0;
+                    float3 relCookiePos = positionRWS - _DirectionalCookieOriginRWS.xyz;
+                    float2 dirCookieUv = float2(dot(relCookiePos, dirRight) * invSizeX, dot(relCookiePos, dirUp) * invSizeY) + 0.5;
+                    dirCookieUv = (_DirectionalCookieMode == 2u) ? frac(dirCookieUv) : saturate(dirCookieUv);
+                    dirCookieColor = SampleCookie2D(dirCookieUv, _DirectionalCookieScaleOffset, 0.0);
+                }
+
+                if (any(dirCookieColor))
+                {
+                    float rawShadow = 1.0;
+                    float distFade = 0.0;
+                    bool hasShadow = false;
+                    int dirShadowIdx = asint(_DirectionalShadowParams.x);
+                    uint cascadeCount = asuint(_DirectionalShadowParams.y);
+                    if (dirShadowIdx >= 0 && cascadeCount > 0u && _DirectionalShadowTintDimmer.a > 0.0)
+                    {
+                        rawShadow = EvalDirectionalShadow(
+                            dirShadowIdx, cascadeCount, positionRWS, N, screen.xy,
+                            globalFilterTier, blockerSamples, filterSamples, distFade);
+                        hasShadow = true;
+                    }
+                    if (!dirContactShadowDisabled && _ContactShadowParams2.z > 0.5 && dot(N, _WorldSpaceLightPos0.xyz) > 0.0)
+                    {
+                        float cs = EvalContactShadow(positionRWS, _WorldSpaceLightPos0.xyz, -1.0, screen.xy);
+                        rawShadow = hasShadow ? min(rawShadow, cs) : cs;
+                        hasShadow = true;
+                    }
+                    if (hasShadowMaskTex && dirMaskCh >= 0 && dirMaskCh < 4)
+                    {
+                        float bakedShadow = pixelShadowMask[dirMaskCh];
+                        if (hasShadow)
+                        {
+                            rawShadow = isDistanceShadowMask
+                                ? lerp(rawShadow, bakedShadow, distFade)
+                                : min(lerp(rawShadow, 1.0, distFade), bakedShadow);
+                        }
+                        else
+                        {
+                            rawShadow = bakedShadow;
+                            hasShadow = true;
+                        }
+                    }
+                    else if (hasShadow)
+                    {
+                        rawShadow = lerp(rawShadow, 1.0, distFade);
+                    }
+                    if (hasShadow)
+                    {
+                        float dimmer = _DirectionalShadowTintDimmer.a > 0.0 ? _DirectionalShadowTintDimmer.a : 1.0;
+                        sunShadow = ApplyHdrpShadowTint(rawShadow, dimmer, _DirectionalShadowTintDimmer.rgb, _DirectionalShadowParams.z);
+                    }
+                }
+#endif
+                direct += _LightColor0.rgb * dirCookieColor * sunShadow * sunLit;
+            }
         }
     }
 
@@ -1222,6 +1332,14 @@ float4 main(float4 screen : SV_Position) : SV_Target
             SceneLight light = _Lights[i];
             if (_UseLightLayers && !(layers & asuint(light.colorLayers.w))) continue;
 
+            uint attenFlags = asuint(light.attenuation.w);
+            uint lobes = attenFlags & 3u;
+            if (lobes == 0u) continue;
+            if (isPixelLightmapped && ((attenFlags & 4u) != 0u)) continue;
+            if (isPixelLightmapped && isSubtractiveDedup) lobes &= ~1u;
+            if (lobes == 0u) continue;
+
+            int punctualMaskCh = (int)((attenFlags >> 4) & 7u) - 1;
             uint lightType = asuint(light.shadowMeta.y);
             if (lightType == 5u || lightType == 6u || lightType == 7u)
             {
@@ -1239,65 +1357,57 @@ float4 main(float4 screen : SV_Position) : SV_Target
                     }
                     ltcReady = true;
                 }
-                direct += EvalAreaLight(light, lightType, positionRWS, mat, orthoBasis, ltcDiff, ltcSpec, ltcCoat, diffuseFGD, specularFGD, coatIblF);
+                float3 areaShadow = 1.0;
+                if (hasShadowMaskTex && punctualMaskCh >= 0 && punctualMaskCh < 4)
+                {
+                    float areaDimmer = light.shadowTintDimmer.a > 0.0 ? light.shadowTintDimmer.a : 1.0;
+                    areaShadow = ApplyHdrpShadowTint(pixelShadowMask[punctualMaskCh], areaDimmer, light.shadowTintDimmer.rgb, light.shadowMeta.z);
+                }
+                direct += areaShadow * EvalAreaLight(light, lightType, lobes, attenFlags, positionRWS, mat, orthoBasis, ltcDiff, ltcSpec, ltcCoat, diffuseFGD, specularFGD, coatIblF);
                 continue;
             }
 
-            float3 L = light.positionRange.xyz;
-            float attenuation = 1.0;
+            uint cookieMode = asuint(light.upCookieMode.w);
+            float3 L;
+            float attenuation;
+            float2 posCS;
+            float lightDist;
+            if (!EvalHdrpPunctualAttenAndDir(
+                lightType, positionRWS, light.positionRange, light.forwardAngleScale.xyz,
+                light.forwardAngleScale.w, light.attenuation.x, light.attenuation.y, light.attenuation.z,
+                light.rightIesCut.xyz, light.rightIesCut.w, light.upCookieMode.xyz, cookieMode,
+                light.shadowMeta.w, attenFlags, L, attenuation, posCS, lightDist))
+                continue;
+
             float3 cookieColor = 1.0;
-
-            if (light.positionRange.w >= 0.0)
+            if (cookieMode != 0u && light.cookieScaleOffset.x > 0.0)
             {
-                float3 lightToSample = positionRWS - light.positionRange.xyz;
-                float z = dot(lightToSample, light.forwardAngleScale.xyz);
-                float range = light.shadowMeta.w;
-
-                if (lightType == 4u) // ProjectorBox (orthographic, no 1/d^2 falloff)
+                if (light.positionRange.w < 0.0)
                 {
-                    if (z <= 0.0 || z >= range) continue;
-                    float win = saturate(light.attenuation.y - Sq(z * z * light.positionRange.w));
-                    if (win <= 0.0) continue;
-                    attenuation = win * win;
-                    L = -light.forwardAngleScale.xyz;
-                }
-                else
-                {
-                    float3 toLight = -lightToSample;
-                    float distSq = dot(toLight, toLight);
-                    float win = saturate(light.attenuation.y - Sq(distSq * light.positionRange.w));
-                    if (win <= 0.0) continue;
-                    float invFalloff = rsqrt(max(1e-12, distSq + light.attenuation.z));
-                    float angle = 1.0;
-                    if (lightType == 2u)
+                    float3 dirRight = light.rightIesCut.xyz;
+                    float3 dirUp = light.upCookieMode.xyz;
+                    if (dot(dirRight, dirRight) <= 1e-6 || dot(dirUp, dirUp) <= 1e-6)
                     {
-                        float cosFwd = z * invFalloff;
-                        angle = saturate(cosFwd * light.forwardAngleScale.w + light.attenuation.x);
-                        if (angle <= 0.0) continue;
+                        float3x3 dirFrame = GetLocalFrame(SafeNormalize3(-light.forwardAngleScale.xyz));
+                        dirRight = dirFrame[0];
+                        dirUp = dirFrame[1];
                     }
-                    L = toLight * rsqrt(max(1e-12, distSq));
-                    float a = min(invFalloff, 100.0) * win * angle;
-                    attenuation = a * a;
+                    float invSizeX = light.rightIesCut.w > 0.0 ? light.rightIesCut.w : 1.0;
+                    float invSizeY = light.size.x > 0.0 ? light.size.x : 1.0;
+                    float3 relCookiePos = positionRWS - _DirectionalCookieOriginRWS.xyz;
+                    float2 dirCookieUv = float2(dot(relCookiePos, dirRight) * invSizeX, dot(relCookiePos, dirUp) * invSizeY) + 0.5;
+                    dirCookieUv = (cookieMode == 2u) ? frac(dirCookieUv) : saturate(dirCookieUv);
+                    cookieColor = SampleCookie2D(dirCookieUv, light.cookieScaleOffset, 0.0);
                 }
-
-                uint cookieMode = asuint(light.upCookieMode.w);
-                if (lightType == 3u || lightType == 4u || (lightType == 2u && cookieMode != 0u))
+                else if (lightType == 3u || lightType == 4u || lightType == 2u)
                 {
-                    float perspZ = (lightType != 4u) ? z : 1.0;
-                    if (lightType != 4u && perspZ <= 1e-5) continue;
-                    float2 posCS = float2(dot(lightToSample, light.rightIesCut.xyz), dot(lightToSample, light.upCookieMode.xyz)) / perspZ;
-                    float boxBound = max(max(abs(posCS.x), abs(posCS.y)), abs(z - 0.5 * range) - 0.5 * range + 1.0);
-                    if (boxBound > 1.0) continue;
-                    if (lightType == 2u && dot(posCS, posCS) > light.rightIesCut.w * light.rightIesCut.w) continue;
-                    if (cookieMode != 0u && light.cookieScaleOffset.x > 0.0)
-                    {
-                        float2 uv = posCS * 0.5 + 0.5;
-                        uv = (cookieMode == 2u) ? frac(uv) : saturate(uv);
-                        cookieColor = SampleCookie2D(uv, light.cookieScaleOffset, 0.0);
-                    }
+                    float2 uv = posCS * 0.5 + 0.5;
+                    uv = (cookieMode == 2u) ? frac(uv) : saturate(uv);
+                    cookieColor = SampleCookie2D(uv, light.cookieScaleOffset, 0.0);
                 }
-                else if (lightType == 1u && cookieMode != 0u && light.cookieScaleOffset.x > 0.0)
+                else if (lightType == 1u)
                 {
+                    float3 lightToSample = positionRWS - light.positionRange.xyz;
                     float3 dirLS = float3(
                         dot(lightToSample, light.rightIesCut.xyz),
                         dot(lightToSample, light.upCookieMode.xyz),
@@ -1305,21 +1415,46 @@ float4 main(float4 screen : SV_Position) : SV_Target
                     cookieColor = SamplePointCookie(dirLS, light.cookieScaleOffset);
                 }
             }
+            if (!any(cookieColor)) continue;
 
             MaterialBSDF punctualMat = mat;
             if (dpDiffusePower > 0.0 && abs(dpDiffusePower - 1.0) > 1e-4)
             {
                 punctualMat.diffuse *= pow(max(saturate(dot(N, L)), 1e-4), dpDiffusePower - 1.0);
             }
-            float3 lit = DirectLightingBSDF(punctualMat, V, L, asuint(light.attenuation.w), 0.002);
+            float3 lit = DirectLightingBSDF(punctualMat, V, L, lobes, 0.002);
             if (any(lit))
             {
                 float3 punctualShadow = 1.0;
+                float rawShadow = 1.0;
+                bool hasShadow = false;
+                uint punctualFilterTier = (attenFlags >> 8) & 255u;
+                if (punctualFilterTier == 0u) punctualFilterTier = globalFilterTier;
+
                 int shadowIndex = asint(light.shadowMeta.x);
                 if (shadowIndex >= 0 && light.shadowTintDimmer.a > 0.0 && light.positionRange.w >= 0.0)
                 {
-                    float rawShadow = EvalPunctualShadow(shadowIndex, lightType, positionRWS, N);
-                    punctualShadow = ApplyHdrpShadowTint(rawShadow, light.shadowTintDimmer.a, light.shadowTintDimmer.rgb, light.shadowMeta.z);
+                    rawShadow = EvalPunctualShadow(
+                        shadowIndex, lightType, light.attenuation.z, positionRWS, N, screen.xy,
+                        punctualFilterTier, blockerSamples, filterSamples);
+                    hasShadow = true;
+                }
+                if ((attenFlags & 8u) != 0u && _ContactShadowParams2.z > 0.5 && dot(N, L) > 0.0)
+                {
+                    float cs = EvalContactShadow(positionRWS, L, lightDist, screen.xy);
+                    rawShadow = hasShadow ? min(rawShadow, cs) : cs;
+                    hasShadow = true;
+                }
+                if (hasShadowMaskTex && punctualMaskCh >= 0 && punctualMaskCh < 4)
+                {
+                    float bakedShadow = pixelShadowMask[punctualMaskCh];
+                    rawShadow = hasShadow ? min(rawShadow, bakedShadow) : bakedShadow;
+                    hasShadow = true;
+                }
+                if (hasShadow)
+                {
+                    float dimmer = light.shadowTintDimmer.a > 0.0 ? light.shadowTintDimmer.a : 1.0;
+                    punctualShadow = ApplyHdrpShadowTint(rawShadow, dimmer, light.shadowTintDimmer.rgb, light.shadowMeta.z);
                 }
                 direct += light.colorLayers.rgb * cookieColor * attenuation * punctualShadow * lit;
             }

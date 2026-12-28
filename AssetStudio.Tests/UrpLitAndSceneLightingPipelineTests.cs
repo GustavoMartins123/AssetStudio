@@ -586,22 +586,24 @@ public sealed class UrpLitAndSceneLightingPipelineTests
         Assert.Equal(0xFFFFu, BinaryPrimitives.ReadUInt32LittleEndian(emptyPacked.ZBinBufferBytes.AsSpan(0, 4)));
         Assert.Equal(0xFFFFu, BinaryPrimitives.ReadUInt32LittleEndian(emptyPacked.ZBinBufferBytes.AsSpan(4, 4)));
 
-        // Multi-word 256-light capacity + custom RenderingLayerMask parity across 80B & 84B strides
+        // Unbounded multi-word additional light capacity + custom RenderingLayerMask parity across 80B & 84B strides
         var customLayerLight = lights[0] with { RenderingLayerMask = 0x80000005u };
         var manyLights = Enumerable.Repeat(customLayerLight, 260).ToArray();
         var packedMany = UrpRenderPipelineProvider.PackAdditionalLights(manyLights, linearColorSpace: true, additionalLightStride: 84);
-        Assert.Equal(256, packedMany.Count);
-        Assert.Equal(256f, packedMany.FpParams0.Z);
-        Assert.Equal(8f, packedMany.FpParams1.W);
-        Assert.Equal(255u << 16, BinaryPrimitives.ReadUInt32LittleEndian(packedMany.ZBinBufferBytes.AsSpan(0, 4)));
+        Assert.Equal(260, packedMany.Count);
+        Assert.Equal(260f, packedMany.FpParams0.Z);
+        Assert.Equal(9f, packedMany.FpParams1.W);
+        Assert.Equal(259u << 16, BinaryPrimitives.ReadUInt32LittleEndian(packedMany.ZBinBufferBytes.AsSpan(0, 4)));
         for (int word = 0; word < 8; word++)
         {
             Assert.Equal(uint.MaxValue, BinaryPrimitives.ReadUInt32LittleEndian(packedMany.TileBufferBytes.AsSpan(word * 4, 4)));
             Assert.Equal(uint.MaxValue, BinaryPrimitives.ReadUInt32LittleEndian(packedMany.ZBinBufferBytes.AsSpan((2 + word) * 4, 4)));
         }
-        Assert.Equal(256 * 80, packedMany.StructuredBufferBytes80.Length);
-        Assert.Equal(256 * 84, packedMany.StructuredBufferBytes84.Length);
-        Assert.Equal(0x80000005u, BinaryPrimitives.ReadUInt32LittleEndian(packedMany.StructuredBufferBytes84.AsSpan(255 * 84 + 80, 4)));
+        Assert.Equal(0xFu, BinaryPrimitives.ReadUInt32LittleEndian(packedMany.TileBufferBytes.AsSpan(8 * 4, 4)));
+        Assert.Equal(0xFu, BinaryPrimitives.ReadUInt32LittleEndian(packedMany.ZBinBufferBytes.AsSpan((2 + 8) * 4, 4)));
+        Assert.Equal(260 * 80, packedMany.StructuredBufferBytes80.Length);
+        Assert.Equal(260 * 84, packedMany.StructuredBufferBytes84.Length);
+        Assert.Equal(0x80000005u, BinaryPrimitives.ReadUInt32LittleEndian(packedMany.StructuredBufferBytes84.AsSpan(259 * 84 + 80, 4)));
     }
 
     [Fact]

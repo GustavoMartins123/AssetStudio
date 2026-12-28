@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -6,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using AssetStudio.Models;
+using AssetStudio.Avalonia.Services.Lighting;
 using AssetStudio.Avalonia.Services.Shaders.Keywords;
 using AssetStudio.Avalonia.Services.Shaders.Reflection;
 using AssetStudio.Avalonia.Services.Shaders.Rules;
@@ -95,7 +97,21 @@ internal readonly record struct PackedMainLightShadowUniforms(
     NumericsVector4 ShadowOffset0,
     NumericsVector4 ShadowOffset1,
     NumericsVector4 ShadowOffset2,
-    NumericsVector4 ShadowOffset3);
+    NumericsVector4 ShadowOffset3)
+{
+    public NumericsMatrix4x4 WorldToShadow4 { get; init; }
+    public NumericsVector4 ShadowFadeParams { get; init; }
+    public int CascadeCount { get; init; } = 1;
+    public NumericsVector4[] CascadeAtlasRects { get; init; } = Array.Empty<NumericsVector4>();
+}
+
+internal readonly record struct PackedAdditionalLightShadowUniforms(
+    NumericsMatrix4x4[] WorldToShadow,
+    NumericsVector4[] ShadowParams,
+    NumericsVector4 ShadowOffset0,
+    NumericsVector4 ShadowOffset1,
+    NumericsVector4 ShadowmapSize,
+    NumericsVector4 ShadowFadeParams);
 
 /// <summary>
 /// Modular Universal Render Pipeline (URP 7-17 / Unity 6 + Shader Graph) runtime emulator.
@@ -478,7 +494,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         bool hasMainLightShadows = false,
         bool softShadows = false,
         bool hasLightmaps = false,
-        bool isLwrp = false)
+        bool isLwrp = false,
+        int cascadeCount = 1)
     {
         var declared = reader.GetDeclaredKeywords(pass);
         var keywords = new HashSet<string>(baseKeywords, StringComparer.Ordinal);
@@ -509,6 +526,15 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             {
                 keywords.Add("_MAIN_LIGHT_SHADOWS_SCREEN");
                 allowed.Add("_MAIN_LIGHT_SHADOWS_SCREEN");
+            }
+            else if (cascadeCount > 1 && declared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
+            {
+                keywords.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                if (declared.Contains("_MAIN_LIGHT_SHADOWS"))
+                {
+                    allowed.Add("_MAIN_LIGHT_SHADOWS");
+                }
             }
             else if (declared.Contains("_MAIN_LIGHT_SHADOWS"))
             {
@@ -1282,12 +1308,27 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         {
             if (name is "_MainLightWorldToShadow" or "_AdditionalLightsWorldToShadow")
             {
+                if (ctx.Draw.Matrices != null)
+                {
+                    if (ctx.Draw.Matrices.TryGetValue($"{name}[{element}]", out value))
+                    {
+                        return true;
+                    }
+                    if (element == 0 && ctx.Draw.Matrices.TryGetValue(name, out value))
+                    {
+                        return true;
+                    }
+                }
                 // Zero shadow projection yields shadowCoord.z == 0 (BEYOND_SHADOW_FAR under reversed-Z -> unshadowed 1.0).
                 value = default;
                 return true;
             }
             if (name == "_AdditionalLightsWorldToLight")
             {
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue($"{name}[{element}]", out value))
+                {
+                    return true;
+                }
                 value = NumericsMatrix4x4.Identity;
                 return true;
             }
@@ -1464,6 +1505,10 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     {
         if (name == "_AdditionalShadowParams")
         {
+            if (ctx.Draw.TryGetVector(name, arraySize, element, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+            {
+                return true;
+            }
             // URP uses w = -1 for a light with no shadow atlas slice. Zero selects slice 0.
             value = new NumericsVector4(0f, 0f, 0f, -1f);
             return true;
@@ -1505,7 +1550,14 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 case "_AdditionalLightsShadowOffset1":
                 case "_AdditionalLightsShadowFadeParams":
                 case "_AdditionalLightsShadowmapSize":
-                    value = NumericsVector4.Zero;
+                case "_AdditionalShadowParams":
+                    if (ctx.Draw.TryGetVector(name, arraySize, element, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                    {
+                        return true;
+                    }
+                    value = name == "_AdditionalShadowParams"
+                        ? new NumericsVector4(0f, 0f, 0f, -1f)
+                        : NumericsVector4.Zero;
                     return true;
                 case "urp_ZBins":
                 case "URP_ZBins":
@@ -1520,10 +1572,14 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 case "_UrpDeferredParams":
                     value = NumericsVector4.Zero;
                     return true;
-            case "_CascadeShadowSplitSpheres0":
+                case "_CascadeShadowSplitSpheres0":
                 case "_CascadeShadowSplitSpheres1":
                 case "_CascadeShadowSplitSpheres2":
                 case "_CascadeShadowSplitSpheres3":
+                    if (ctx.Draw.TryGetVector(name, arraySize, element, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                    {
+                        return true;
+                    }
                     value = NumericsVector4.Zero;
                     return true;
                 case "urp_ReflProbes_BoxMax":
@@ -1621,10 +1677,18 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "_AdditionalLightsShadowOffset0":
             case "_AdditionalLightsShadowOffset1":
             case "_AdditionalLightsShadowFadeParams":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = NumericsVector4.Zero;
                 return true;
             case "_AdditionalShadowmapSize":
             case "_AdditionalLightsShadowmapSize":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = new NumericsVector4(1f / 1024f, 1f / 1024f, 1024f, 1024f);
                 return true;
             case "_RenderingLayerMaxInt":
@@ -2419,11 +2483,11 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         ForwardPlusClusterCamera? clusterCamera,
         ReadOnlySpan<ForwardPlusProbeBounds> probeBounds = default)
     {
-        var ordered = new List<Scene3DLightInfo>(Math.Min(lights?.Count ?? 0, MaxAdditionalLights));
+        var ordered = new List<Scene3DLightInfo>(lights?.Count ?? 0);
         int directionalCount = 0;
         if (lights is { Count: > 0 })
         {
-            for (int i = 0; i < lights.Count && ordered.Count < MaxAdditionalLights; i++)
+            for (int i = 0; i < lights.Count; i++)
             {
                 var light = lights[i];
                 if (IsPackableAdditionalLight(light) && light.Kind == LightType.Directional)
@@ -2432,7 +2496,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     directionalCount++;
                 }
             }
-            for (int i = 0; i < lights.Count && ordered.Count < MaxAdditionalLights; i++)
+            for (int i = 0; i < lights.Count; i++)
             {
                 var light = lights[i];
                 if (IsPackableAdditionalLight(light) && light.Kind is LightType.Point or LightType.Spot)
@@ -2453,15 +2517,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         for (int i = 0; i < count; i++)
         {
             var light = ordered[i];
-            var rawRgb = light.EffectiveColorRgb;
-            var rgb = linearColorSpace
-                ? new NumericsVector3(
-                    SoftUniformDefaults.SrgbToLinear(rawRgb.X),
-                    SoftUniformDefaults.SrgbToLinear(rawRgb.Y),
-                    SoftUniformDefaults.SrgbToLinear(rawRgb.Z))
-                : rawRgb;
-            float intensity = float.IsFinite(light.Intensity) && light.Intensity > 0f ? light.Intensity : 0f;
-            var color4 = new NumericsVector4(rgb * intensity, 0f);
+            var rgb = linearColorSpace ? light.EffectiveColorLinear : light.EffectiveColorRgb;
+            var color4 = new NumericsVector4(rgb * light.Intensity, 0f);
 
             NumericsVector4 pos4;
             NumericsVector4 atten4;
@@ -2673,17 +2730,20 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             return Math.Clamp((int)MathF.Floor(mapped), 0, zBinCount - 1);
         }
 
-        var zBinMinLight = new int[zBinCount];
-        var zBinMaxLight = new int[zBinCount];
-        var zBinMinProbe = new int[zBinCount];
-        var zBinMaxProbe = new int[zBinCount];
-        Array.Fill(zBinMinLight, 0xFFFF);
-        Array.Fill(zBinMaxLight, -1);
-        Array.Fill(zBinMinProbe, 0xFFFF);
-        Array.Fill(zBinMaxProbe, -1);
-
-        var zBinMasks = new uint[zBinCount * words];
-        var tileMasks = new uint[tileCount * words];
+        var zBinMinLight = ArrayPool<int>.Shared.Rent(zBinCount);
+        var zBinMaxLight = ArrayPool<int>.Shared.Rent(zBinCount);
+        var zBinMinProbe = ArrayPool<int>.Shared.Rent(zBinCount);
+        var zBinMaxProbe = ArrayPool<int>.Shared.Rent(zBinCount);
+        var zBinMasks = ArrayPool<uint>.Shared.Rent(zBinCount * words);
+        var tileMasks = ArrayPool<uint>.Shared.Rent(tileCount * words);
+        try
+        {
+        Array.Fill(zBinMinLight, 0xFFFF, 0, zBinCount);
+        Array.Fill(zBinMaxLight, -1, 0, zBinCount);
+        Array.Fill(zBinMinProbe, 0xFFFF, 0, zBinCount);
+        Array.Fill(zBinMaxProbe, -1, 0, zBinCount);
+        Array.Clear(zBinMasks, 0, zBinCount * words);
+        Array.Clear(tileMasks, 0, tileCount * words);
         Span<NumericsVector3> corners = stackalloc NumericsVector3[8];
 
         for (int e = 0; e < entities; e++)
@@ -2820,6 +2880,16 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         fpParams0 = new NumericsVector4(zBinScale, zBinOffset, punctualCount, directionalCount);
         fpParams1 = new NumericsVector4(tilesX, tilesY, tilesX, words);
         fpParams2 = new NumericsVector4(zBinCount, tileCount, 0f, 0f);
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(zBinMinLight);
+            ArrayPool<int>.Shared.Return(zBinMaxLight);
+            ArrayPool<int>.Shared.Return(zBinMinProbe);
+            ArrayPool<int>.Shared.Return(zBinMaxProbe);
+            ArrayPool<uint>.Shared.Return(zBinMasks);
+            ArrayPool<uint>.Shared.Return(tileMasks);
+        }
 
         static void FillBoxCorners(NumericsVector3 min, NumericsVector3 max, Span<NumericsVector3> dst)
         {
@@ -3060,7 +3130,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     {
         ArgumentNullException.ThrowIfNull(packed);
 
-        int count = Math.Min(packed.Count, MaxAdditionalLights);
+        int count = packed.Count;
         if (count <= 0)
         {
             lightData = new NumericsVector4(0f, 0f, 1f, 0f);
@@ -3144,30 +3214,179 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         float shadowFadeScale = 0f,
         float shadowFadeBias = 0f)
     {
+        Span<NumericsMatrix4x4> matrices = [worldToShadow0];
+        Span<NumericsVector4> spheres = [new NumericsVector4(splitSphereCenterLH, float.IsFinite(splitSphereRadiusSq) && splitSphereRadiusSq > 0f ? splitSphereRadiusSq : 0f)];
+        return PackMainLightShadowUniforms(
+            matrices,
+            spheres,
+            new NumericsVector4(spheres[0].W, 0f, 0f, 0f),
+            shadowStrength,
+            softShadows,
+            shadowMapSize,
+            shadowFadeScale,
+            shadowFadeBias);
+    }
+
+    internal static PackedMainLightShadowUniforms PackMainLightShadowUniforms(
+        in ShadowCascadeResult cascades,
+        float shadowStrength,
+        bool softShadows,
+        int shadowMapSize)
+    {
+        Span<NumericsMatrix4x4> matrices =
+        [
+            cascades.WorldToShadow0,
+            cascades.WorldToShadow1,
+            cascades.WorldToShadow2,
+            cascades.WorldToShadow3
+        ];
+        Span<NumericsVector4> spheres =
+        [
+            cascades.SplitSphere0,
+            cascades.SplitSphere1,
+            cascades.SplitSphere2,
+            cascades.SplitSphere3
+        ];
+        int activeCount = Math.Clamp(cascades.CascadeCount, 1, 4);
+        Span<NumericsVector4> atlasRects = stackalloc NumericsVector4[activeCount];
+        for (int i = 0; i < activeCount && i < cascades.Cascades.Length; i++)
+        {
+            atlasRects[i] = cascades.Cascades[i].AtlasRectNormalized;
+        }
+        return PackMainLightShadowUniforms(
+            matrices.Slice(0, activeCount),
+            spheres.Slice(0, activeCount),
+            cascades.SplitSqRadii,
+            shadowStrength,
+            softShadows,
+            shadowMapSize,
+            cascades.ShadowFadeScale,
+            cascades.ShadowFadeBias,
+            cascades.ShadowFadeParams,
+            atlasRects);
+    }
+
+    internal static PackedMainLightShadowUniforms PackMainLightShadowUniforms(
+        ReadOnlySpan<NumericsMatrix4x4> worldToShadow,
+        ReadOnlySpan<NumericsVector4> cascadeSplitSpheres,
+        NumericsVector4 splitSphereRadii,
+        float shadowStrength,
+        bool softShadows,
+        int shadowMapSize,
+        float shadowFadeScale = 0f,
+        float shadowFadeBias = 0f,
+        NumericsVector4 shadowFadeParams = default,
+        ReadOnlySpan<NumericsVector4> atlasRects = default)
+    {
         int safeSize = Math.Max(1, shadowMapSize);
         float invSize = 1f / safeSize;
         float halfTexel = 0.5f * invSize;
         float clampedStrength = float.IsFinite(shadowStrength) ? Math.Clamp(shadowStrength, 0f, 1f) : 0f;
-        float clampedRadiusSq = float.IsFinite(splitSphereRadiusSq) && splitSphereRadiusSq > 0f ? splitSphereRadiusSq : 0f;
+        int cascadeCount = Math.Clamp(worldToShadow.Length, 1, 4);
+
+        NumericsMatrix4x4 m0 = cascadeCount > 0 ? worldToShadow[0] : default;
+        NumericsMatrix4x4 m1 = cascadeCount > 1 ? worldToShadow[1] : default;
+        NumericsMatrix4x4 m2 = cascadeCount > 2 ? worldToShadow[2] : default;
+        NumericsMatrix4x4 m3 = cascadeCount > 3 ? worldToShadow[3] : default;
+
+        NumericsVector4 s0 = cascadeSplitSpheres.Length > 0 ? SanitizeSplitSphere(cascadeSplitSpheres[0]) : NumericsVector4.Zero;
+        NumericsVector4 s1 = cascadeSplitSpheres.Length > 1 ? SanitizeSplitSphere(cascadeSplitSpheres[1]) : NumericsVector4.Zero;
+        NumericsVector4 s2 = cascadeSplitSpheres.Length > 2 ? SanitizeSplitSphere(cascadeSplitSpheres[2]) : NumericsVector4.Zero;
+        NumericsVector4 s3 = cascadeSplitSpheres.Length > 3 ? SanitizeSplitSphere(cascadeSplitSpheres[3]) : NumericsVector4.Zero;
+
+        // Preserve URP's 4-vector texel offset layout; UV coordinates are already mapped into the atlas tile.
+        NumericsVector4 off0 = new(-halfTexel, -halfTexel, halfTexel, -halfTexel);
+        NumericsVector4 off1 = new(-halfTexel, halfTexel, halfTexel, halfTexel);
+        NumericsVector4 off2 = new(halfTexel, -halfTexel, 0f, 0f);
+        NumericsVector4 off3 = new(halfTexel, halfTexel, 0f, 0f);
 
         return new PackedMainLightShadowUniforms(
-            WorldToShadow0: worldToShadow0,
-            WorldToShadow1: default,
-            WorldToShadow2: default,
-            WorldToShadow3: default,
-            CascadeSplitSphere0: new NumericsVector4(splitSphereCenterLH, clampedRadiusSq),
-            CascadeSplitSphere1: NumericsVector4.Zero,
-            CascadeSplitSphere2: NumericsVector4.Zero,
-            CascadeSplitSphere3: NumericsVector4.Zero,
-            CascadeSplitSphereRadii: new NumericsVector4(clampedRadiusSq, 0f, 0f, 0f),
+            WorldToShadow0: m0,
+            WorldToShadow1: m1,
+            WorldToShadow2: m2,
+            WorldToShadow3: m3,
+            CascadeSplitSphere0: s0,
+            CascadeSplitSphere1: s1,
+            CascadeSplitSphere2: s2,
+            CascadeSplitSphere3: s3,
+            CascadeSplitSphereRadii: new NumericsVector4(
+                float.IsFinite(splitSphereRadii.X) && splitSphereRadii.X > 0f ? splitSphereRadii.X : 0f,
+                float.IsFinite(splitSphereRadii.Y) && splitSphereRadii.Y > 0f ? splitSphereRadii.Y : 0f,
+                float.IsFinite(splitSphereRadii.Z) && splitSphereRadii.Z > 0f ? splitSphereRadii.Z : 0f,
+                float.IsFinite(splitSphereRadii.W) && splitSphereRadii.W > 0f ? splitSphereRadii.W : 0f),
             ShadowParams: clampedStrength > 0f
                 ? new NumericsVector4(clampedStrength, softShadows ? 1f : 0f, shadowFadeScale, shadowFadeBias)
                 : NumericsVector4.Zero,
             ShadowmapSize: new NumericsVector4(invSize, invSize, safeSize, safeSize),
-            ShadowOffset0: new NumericsVector4(-halfTexel, -halfTexel, halfTexel, -halfTexel),
-            ShadowOffset1: new NumericsVector4(-halfTexel, halfTexel, halfTexel, halfTexel),
-            ShadowOffset2: new NumericsVector4(halfTexel, -halfTexel, 0f, 0f),
-            ShadowOffset3: new NumericsVector4(halfTexel, halfTexel, 0f, 0f));
+            ShadowOffset0: off0,
+            ShadowOffset1: off1,
+            ShadowOffset2: off2,
+            ShadowOffset3: off3)
+        {
+            WorldToShadow4 = ShadowCascadeMath.BuildOutOfBoundsShadowMatrix(),
+            ShadowFadeParams = shadowFadeParams != default
+                ? shadowFadeParams
+                : new NumericsVector4(shadowFadeScale, shadowFadeBias, 0f, 0f),
+            CascadeCount = cascadeCount,
+            CascadeAtlasRects = atlasRects.Length > 0 ? atlasRects.ToArray() : Array.Empty<NumericsVector4>()
+        };
+
+        static NumericsVector4 SanitizeSplitSphere(NumericsVector4 sphere) =>
+            new(sphere.X, sphere.Y, sphere.Z, float.IsFinite(sphere.W) && sphere.W > 0f ? sphere.W : 0f);
+    }
+
+    internal static PackedAdditionalLightShadowUniforms PackAdditionalLightShadowUniforms(
+        int lightCount,
+        ReadOnlySpan<NumericsMatrix4x4> worldToShadow,
+        ReadOnlySpan<int> atlasSliceIndices,
+        ReadOnlySpan<float> shadowStrengths,
+        ReadOnlySpan<bool> softShadows,
+        int atlasWidth,
+        int atlasHeight,
+        float shadowDistance = 0f,
+        float cascadeBorder = 0.1f)
+    {
+        int count = Math.Max(0, lightCount);
+        var matrices = new NumericsMatrix4x4[count];
+        var paramsVec = new NumericsVector4[count];
+        for (int i = 0; i < count; i++)
+        {
+            int slice = i < atlasSliceIndices.Length ? atlasSliceIndices[i] : -1;
+            float strength = i < shadowStrengths.Length && float.IsFinite(shadowStrengths[i])
+                ? Math.Clamp(shadowStrengths[i], 0f, 1f)
+                : 0f;
+            bool isSoft = i < softShadows.Length && softShadows[i];
+            if (slice >= 0 && strength > 0f && i < worldToShadow.Length)
+            {
+                matrices[i] = worldToShadow[i];
+                paramsVec[i] = new NumericsVector4(strength, isSoft ? 1f : 0f, 0f, slice);
+            }
+            else
+            {
+                matrices[i] = default;
+                paramsVec[i] = new NumericsVector4(0f, 0f, 0f, -1f);
+            }
+        }
+
+        int safeW = Math.Max(1, atlasWidth);
+        int safeH = Math.Max(1, atlasHeight);
+        float invW = 1f / safeW;
+        float invH = 1f / safeH;
+        float halfX = 0.5f * invW;
+        float halfY = 0.5f * invH;
+        NumericsVector4 fadeParams = NumericsVector4.Zero;
+        if (shadowDistance > 0f)
+        {
+            ShadowCascadeMath.ComputeBorderAndDistanceFade(shadowDistance, cascadeBorder, out _, out _, out fadeParams);
+        }
+
+        return new PackedAdditionalLightShadowUniforms(
+            WorldToShadow: matrices,
+            ShadowParams: paramsVec,
+            ShadowOffset0: new NumericsVector4(-halfX, -halfY, halfX, -halfY),
+            ShadowOffset1: new NumericsVector4(-halfX, halfY, halfX, halfY),
+            ShadowmapSize: new NumericsVector4(invW, invH, safeW, safeH),
+            ShadowFadeParams: fadeParams);
     }
 
     internal static bool IsHdrTextureFormat(TextureFormat format) => format is
@@ -3320,7 +3539,13 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 ? MathF.Max(0f, environment.AmbientIntensity)
                 : 1f;
 
-            if (environment.AmbientMode is 0 or 4
+            if (environment.AmbientMode == 4
+                && environment.AmbientProbeSh is { Length: >= SphericalHarmonicsL2.CoefficientCount } customProbeSh)
+            {
+                return SphericalHarmonicsL2.ToUnityShaderVectors(customProbeSh);
+            }
+
+            if (environment.AmbientMode == 0
                 && environment.AmbientProbeSh is { Length: >= SphericalHarmonicsL2.CoefficientCount } probeSh
                 && HasNonZeroShEnergy(probeSh))
             {
@@ -3333,20 +3558,22 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 var equator = SrgbVectorToLinear(environment.AmbientEquatorColor) * intensity;
                 var ground = SrgbVectorToLinear(environment.AmbientGroundColor) * intensity;
 
+                // Project f(y) = poleAvg + l1Y * y + diff * (1 - y^2) onto Unity's SH L2 basis so
+                // nz^2 + (nx^2 - ny^2) = 1 - 2 * ny^2 stays radially symmetric around Y while matching
+                // sky (+Y), equator (Y = 0), and ground (-Y) exactly.
                 var poleAvg = (sky + ground) * 0.5f;
                 var diff = equator - poleAvg;
-                var l0 = poleAvg + diff * 0.5f;
-                var l1Y = (sky - ground) * 0.5f;
-                var l2 = diff * 0.5f;
+                var r0 = poleAvg + diff * (2f / 3f);
+                var r1 = (sky - ground) * 0.5f;
+                var r6 = diff * (1f / 6f);
+                var r8 = diff * 0.5f;
 
-                return new UnityShaderShVectors(
-                    ShAr: new NumericsVector4(0f, l1Y.X, 0f, l0.X),
-                    ShAg: new NumericsVector4(0f, l1Y.Y, 0f, l0.Y),
-                    ShAb: new NumericsVector4(0f, l1Y.Z, 0f, l0.Z),
-                    ShBr: new NumericsVector4(0f, 0f, l2.X, 0f),
-                    ShBg: new NumericsVector4(0f, 0f, l2.Y, 0f),
-                    ShBb: new NumericsVector4(0f, 0f, l2.Z, 0f),
-                    ShC: new NumericsVector4(l2.X, l2.Y, l2.Z, 1f));
+                Span<float> shCoeffs = stackalloc float[SphericalHarmonicsL2.CoefficientCount];
+                shCoeffs.Clear();
+                shCoeffs[0] = r0.X; shCoeffs[1] = r1.X; shCoeffs[6] = r6.X; shCoeffs[8] = r8.X;
+                shCoeffs[9] = r0.Y; shCoeffs[10] = r1.Y; shCoeffs[15] = r6.Y; shCoeffs[17] = r8.Y;
+                shCoeffs[18] = r0.Z; shCoeffs[19] = r1.Z; shCoeffs[24] = r6.Z; shCoeffs[26] = r8.Z;
+                return SphericalHarmonicsL2.ToUnityShaderVectors(shCoeffs);
             }
 
             var flat = SrgbVectorToLinear(environment.AmbientSkyColor) * intensity;
@@ -3370,22 +3597,22 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             ShBb: NumericsVector4.Zero,
             ShC: new NumericsVector4(0f, 0f, 0f, 1f));
 
-        static bool HasNonZeroShEnergy(float[] sh)
-        {
-            for (int i = 0; i < SphericalHarmonicsL2.CoefficientCount; i++)
-            {
-                if (float.IsFinite(sh[i]) && MathF.Abs(sh[i]) > 1e-6f)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
         static NumericsVector3 SrgbVectorToLinear(NumericsVector3 srgb) => new(
             SoftUniformDefaults.SrgbToLinear(float.IsFinite(srgb.X) ? MathF.Max(0f, srgb.X) : 0f),
             SoftUniformDefaults.SrgbToLinear(float.IsFinite(srgb.Y) ? MathF.Max(0f, srgb.Y) : 0f),
             SoftUniformDefaults.SrgbToLinear(float.IsFinite(srgb.Z) ? MathF.Max(0f, srgb.Z) : 0f));
+    }
+
+    internal static bool HasNonZeroShEnergy(float[] sh)
+    {
+        for (int i = 0; i < SphericalHarmonicsL2.CoefficientCount; i++)
+        {
+            if (float.IsFinite(sh[i]) && MathF.Abs(sh[i]) > 1e-6f)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     internal static NumericsVector3 ConvertPointRhToLh(NumericsVector3 rh) =>
@@ -3405,9 +3632,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     }
 
     private static bool IsPackableAdditionalLight(Scene3DLightInfo? light) =>
-        light != null
-        && light.IsRealtimeContributor
-        && light.Intensity > 1e-5f;
+        light is { IsRealtimeContributor: true };
 
     private static bool HasBoundTexture(IReadOnlyDictionary<string, UnityTexEnv> slots, string name) =>
         slots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull;

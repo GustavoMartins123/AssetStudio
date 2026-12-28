@@ -385,6 +385,10 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
     {
         if (arraySize == 4 && name == "unity_WorldToShadow")
         {
+            if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue($"unity_World2Shadow{element}", out value))
+            {
+                return true;
+            }
             value = default;
             return true;
         }
@@ -464,6 +468,10 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             case "unity_World2Shadow3":
             case "_World2Shadow":
             case "unity_World2Shadow":
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = default;
                 return true;
             case "unity_MatrixPreviousM":
@@ -493,6 +501,12 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         }
         if (name == "unity_ShadowSplitSpheres" && arraySize == 4 && (uint)element < 4u)
         {
+            if (ctx.Draw.TryGetVector(name, arraySize, element, out value)
+                || ctx.Scene.Values.TryGetValue($"unity_ShadowSplitSpheres{element}", out value)
+                || ctx.Scene.Values.TryGetValue($"_CascadeShadowSplitSpheres{element}", out value))
+            {
+                return true;
+            }
             value = NumericsVector4.Zero;
             return true;
         }
@@ -622,12 +636,22 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(0.005f, 1f, 0.01f, 0f);
                 return true;
             case "_LightShadowData":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 // Unshadowed fallback when lighting == null in Scene 3D (x = 1 - shadowStrength).
                 value = new NumericsVector4(1f, 0f, 0f, 0f);
                 return true;
             case "unity_ShadowFadeCenterAndType":
-            case "unity_LightmapFade":
             case "unity_ShadowSplitSqRadii":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
+                value = NumericsVector4.Zero;
+                return true;
+            case "unity_LightmapFade":
             case "unity_HalfStereoSeparation":
             case "_LightProjectionParams":
             case "unity_4LightPosX0":
@@ -641,6 +665,10 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 value = NumericsVector4.Zero;
                 return true;
             case "unity_ShadowColor":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 // Unity's default RenderSettings.subtractiveShadowColor (5.6-2019.4 mixed lighting).
                 value = ctx.Scene.LinearColorSpace
                     ? new NumericsVector4(
@@ -657,9 +685,17 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(1f, 1f, 0f, 0f);
                 return true;
             case "_LightSplitsNear":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = new NumericsVector4(ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, ShaderPreviewCamera.Far, ShaderPreviewCamera.Far);
                 return true;
             case "_LightSplitsFar":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = new NumericsVector4(ShaderPreviewCamera.Far, 0f, 0f, 0f);
                 return true;
             case "unity_Lightmap_HDR":
@@ -919,7 +955,9 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
     internal static PackedBuiltInVertexLights PackVertexLights(
         IReadOnlyList<Scene3DLightInfo>? additionalLights,
         NumericsVector3 worldCenterLH,
-        bool linearColorSpace = false)
+        bool linearColorSpace = false,
+        int drawLayer = 0,
+        uint drawRenderingLayerMask = uint.MaxValue)
     {
         if (additionalLights is null or { Count: 0 })
         {
@@ -938,10 +976,12 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         {
             var light = additionalLights[i];
             if (light == null
-                || !light.IsEnabled
-                || light.Kind is not (LightType.Point or LightType.Spot)
-                || !float.IsFinite(light.Intensity)
-                || light.Intensity <= 1e-5f)
+                || !light.IsRealtimeContributor
+                || light.Kind is not (LightType.Point or LightType.Spot))
+            {
+                continue;
+            }
+            if ((uint)drawLayer < 32u && (light.CullingMask & (1u << drawLayer)) == 0u)
             {
                 continue;
             }
@@ -950,7 +990,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
             float distSq = NumericsVector3.DistanceSquared(worldCenterLH, posLH);
             float atten = 1f / (1f + distSq * (25f / (range * range)));
-            var rgb = light.EffectiveColorRgb;
+            var rgb = light.EffectiveColorLinear;
             float lum = MathF.Max(0f, 0.2126f * rgb.X + 0.7152f * rgb.Y + 0.0722f * rgb.Z) * MathF.Max(0f, light.Intensity);
             float score = lum * atten;
 
@@ -992,13 +1032,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
             float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
             float intensity = MathF.Max(0f, light.Intensity);
-            var rawRgb = light.EffectiveColorRgb;
-            var rgb = linearColorSpace
-                ? new NumericsVector3(
-                    SoftUniformDefaults.SrgbToLinear(rawRgb.X),
-                    SoftUniformDefaults.SrgbToLinear(rawRgb.Y),
-                    SoftUniformDefaults.SrgbToLinear(rawRgb.Z))
-                : rawRgb;
+            var rgb = linearColorSpace ? light.EffectiveColorLinear : light.EffectiveColorRgb;
 
             posX[slot] = posLH.X;
             posY[slot] = posLH.Y;

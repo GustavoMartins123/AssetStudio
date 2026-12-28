@@ -282,3 +282,23 @@ MaterialBSDF BuildHdrpLitMaterial(VsOut input, float3 N, float3 V, float3 albedo
     PrepareHdrpRoughness(mat, V, nv);
     return mat;
 }
+
+float3 ResolveHdrpLitEmission(float3 baseEmission, float liveInverseExposureScale)
+{
+#ifdef HDRP_LAYERED
+    return baseEmission;
+#else
+    float3 result = baseEmission;
+    uint emissiveFlags = (uint)SpecializedFlags.y;
+    if ((emissiveFlags & 1u) != 0u && EmissiveAndSpecializedKind.y > 0.5)
+    {
+        result *= max(EmissiveAndSpecializedKind.z, 0.0);
+    }
+    if ((emissiveFlags & 2u) != 0u && liveInverseExposureScale > 0.0)
+    {
+        float weight = saturate(EmissiveAndSpecializedKind.x);
+        result *= lerp(liveInverseExposureScale, 1.0, weight);
+    }
+    return result;
+#endif
+}

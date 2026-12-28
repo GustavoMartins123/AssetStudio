@@ -584,15 +584,9 @@ internal readonly struct DrawConstantResolver : IConstantValueResolver
                 : new NumericsVector4(0.5f, 0.5f, 0.5f, 0.5f),
             "unity_WorldTransformParams" => new NumericsVector4(0f, 0f, 0f, UrpRenderPipelineProvider.ComputeWorldTransformSign(_draw.Matrices)),
             "unity_FogParams" => new NumericsVector4(0f, 0f, 0f, 1f),
-            "unity_SHAr" => _isLinear
-                ? UrpRenderPipelineProvider.ComputeHemisphereSh(_scene.AmbientLinear, _light).ShAr
-                : new NumericsVector4(0, 0, 0, _scene.AmbientLinear.X),
-            "unity_SHAg" => _isLinear
-                ? UrpRenderPipelineProvider.ComputeHemisphereSh(_scene.AmbientLinear, _light).ShAg
-                : new NumericsVector4(0, 0, 0, _scene.AmbientLinear.Y),
-            "unity_SHAb" => _isLinear
-                ? UrpRenderPipelineProvider.ComputeHemisphereSh(_scene.AmbientLinear, _light).ShAb
-                : new NumericsVector4(0, 0, 0, _scene.AmbientLinear.Z),
+            "unity_SHAr" => UrpRenderPipelineProvider.ComputeHemisphereSh(_scene.AmbientLinear, _light).ShAr,
+            "unity_SHAg" => UrpRenderPipelineProvider.ComputeHemisphereSh(_scene.AmbientLinear, _light).ShAg,
+            "unity_SHAb" => UrpRenderPipelineProvider.ComputeHemisphereSh(_scene.AmbientLinear, _light).ShAb,
             "unity_SHBr" or "unity_SHBg" or "unity_SHBb" or "unity_SHC" => NumericsVector4.Zero,
             "unity_OcclusionMaskSelector" => new NumericsVector4(1, 0, 0, 0),
             "unity_ProbesOcclusion" => NumericsVector4.One,

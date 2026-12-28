@@ -1900,7 +1900,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             GBufferOut main(float4 pos : SV_Position, float3 posWS : TEXCOORD0)
             {
                 GBufferOut o;
-                o.rt0 = float4(0.08, 0.85, 0.08, 1.0);
+                o.rt0 = float4(0.08, 0.85, 0.08, 10.0 / 255.0);
                 o.rt1 = float4(0.0, 0.0, 0.0, 1.0);
                 o.rt2 = float4(0.0, 0.0, 1.0, 0.5);
                 o.rt3 = float4(0.02, 0.02, 0.02, 1.0);

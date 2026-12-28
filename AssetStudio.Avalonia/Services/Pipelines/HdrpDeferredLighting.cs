@@ -13,7 +13,7 @@ internal static class HdrpDeferredLighting
 {
     internal const string PassName = "HDRP Deferred Lighting";
     internal const int ConstantVectorCount = 9;
-    internal const int SceneConstantVectorCount = 28;
+    internal const int SceneConstantVectorCount = 34;
     internal const int DiffusionProfileConstantVectorCount = 80;
 
     // Precompiled SM 4.0 DXBC (900 bytes): blits 2D light cookie (RGB or Alpha8) into 256x256 tile.

@@ -1243,8 +1243,8 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
         Span<byte> computedChecksum = stackalloc byte[16];
         UrpRenderPipelineProvider.ComputeDxbcChecksum(deferredDxbc, computedChecksum);
         Assert.True(deferredDxbc.AsSpan(4, 16).SequenceEqual(computedChecksum), "HdrpDeferredSceneLighting.dxbc internal DXBC checksum mismatch.");
-        Assert.Equal("FE4BE7C9B62E76D9AD491C698B9E8D8D", Convert.ToHexString(computedChecksum));
-        Assert.Equal("F8AFE2435E349A637F47446A7E28B1D9", Convert.ToHexString(System.Security.Cryptography.MD5.HashData(deferredDxbc)));
+        Assert.Equal("D2E6BB2D192C8004C7DEE48FD1EF15E0", Convert.ToHexString(computedChecksum));
+        Assert.Equal("9A3EF258840136ACEDB2C775F466E5C0", Convert.ToHexString(System.Security.Cryptography.MD5.HashData(deferredDxbc)));
 
         var shadowBytes = new byte[HdrpRenderPipelineProvider.HdShadowDataStride];
         shadowBytes.AsSpan().Fill(0xCC);

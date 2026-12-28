@@ -1208,12 +1208,17 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         bool allowLm = options.EnableLightmap && declared.Contains("LIGHTMAP_ON");
         bool allowDir = allowLm && options.EnableDirLightmap && declared.Contains("DIRLIGHTMAP_COMBINED");
         bool allowSm = (options.EnableShadowmask || options.HasSceneShadowmask) && hasSm;
+        bool hasMixing = declared.Contains("LIGHTMAP_SHADOW_MIXING");
+        bool allowMixing = hasMixing && (options.EnableShadowmask || options.HasSceneShadowmask);
 
-        var combos = new List<string[]>(7);
+        var combos = new List<string[]>(10);
         if (allowLm)
         {
+            if (allowDir && allowSm && allowMixing) combos.Add(["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "SHADOWS_SHADOWMASK", "LIGHTMAP_SHADOW_MIXING"]);
+            if (allowSm && allowMixing) combos.Add(["LIGHTMAP_ON", "SHADOWS_SHADOWMASK", "LIGHTMAP_SHADOW_MIXING"]);
             if (allowDir && allowSm) combos.Add(["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "SHADOWS_SHADOWMASK"]);
             if (allowSm) combos.Add(["LIGHTMAP_ON", "SHADOWS_SHADOWMASK"]);
+            if (allowDir && allowMixing) combos.Add(["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "LIGHTMAP_SHADOW_MIXING"]);
             if (allowDir) combos.Add(["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED"]);
             combos.Add(["LIGHTMAP_ON"]);
             if (allowSm) combos.Add(["SHADOWS_SHADOWMASK"]);
@@ -1316,14 +1321,17 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         NumericsVector4 cookieScaleOffset = default,
         NumericsVector3? rightLH = null,
         NumericsVector3? upLH = null,
-        float lightDimmer = 1f)
+        float lightDimmer = 1f,
+        bool nonLightMappedOnly = false,
+        int contactShadowIndex = -1)
     {
         if (dest.Length == DirectionalLightDataStrideHdrp10)
         {
             WriteDirectionalLightDataHdrp10(
                 dest, forwardLH, linearColorIntensity, lightLayers, affectDiffuse, affectSpecular,
                 shadowIndex, shadowTintLinear, shadowDimmer, penumbraTint, shadowMaskChannel,
-                cookieMode, cookieScaleOffset, rightLH, upLH, lightDimmer);
+                cookieMode, cookieScaleOffset, rightLH, upLH, lightDimmer,
+                nonLightMappedOnly: nonLightMappedOnly, contactShadowIndex: contactShadowIndex);
             return;
         }
         if (dest.Length == DirectionalLightDataStrideHdrp17)
@@ -1331,7 +1339,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             WriteDirectionalLightDataHdrp17(
                 dest, forwardLH, linearColorIntensity, lightLayers, affectDiffuse, affectSpecular,
                 shadowIndex, shadowTintLinear, shadowDimmer, penumbraTint, shadowMaskChannel,
-                cookieMode, cookieScaleOffset, rightLH, upLH, lightDimmer);
+                cookieMode, cookieScaleOffset, rightLH, upLH, lightDimmer,
+                nonLightMappedOnly: nonLightMappedOnly, contactShadowIndex: contactShadowIndex);
             return;
         }
 
@@ -1356,10 +1365,15 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         MemoryMarshal.Write(dest[56..], in right);
         BinaryPrimitives.WriteInt32LittleEndian(dest[68..], shadowIndex);
         MemoryMarshal.Write(dest[72..], in up);
-        BinaryPrimitives.WriteInt32LittleEndian(dest[84..], -1);
+        BinaryPrimitives.WriteInt32LittleEndian(dest[84..], contactShadowIndex);
         MemoryMarshal.Write(dest[88..], in linearColorIntensity);
+        if (contactShadowIndex >= 0)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(dest[100..], 1u << (contactShadowIndex & 31));
+        }
         MemoryMarshal.Write(dest[104..], in shadowTintLinear);
         BinaryPrimitives.WriteSingleLittleEndian(dest[116..], shadowDimmer);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[124..], nonLightMappedOnly ? 1f : 0f);
         BinaryPrimitives.WriteSingleLittleEndian(dest[128..], 0.002f);
         BinaryPrimitives.WriteInt32LittleEndian(dest[132..], InvalidScreenSpaceShadowIndex);
         WriteShadowMaskSelector(dest[136..], shadowMaskChannel);
@@ -1386,7 +1400,9 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         NumericsVector3? rightLH = null,
         NumericsVector3? upLH = null,
         float lightDimmer = 1f,
-        NumericsVector2 cascadesBorderFadeScaleBias = default)
+        NumericsVector2 cascadesBorderFadeScaleBias = default,
+        bool nonLightMappedOnly = false,
+        int contactShadowIndex = -1)
     {
         dest[..DirectionalLightDataStrideHdrp10].Clear();
         ComputeLightBasis(forwardLH, out var forward, out var computedRight, out var computedUp);
@@ -1407,10 +1423,15 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         MemoryMarshal.Write(dest[56..], in right);
         BinaryPrimitives.WriteInt32LittleEndian(dest[68..], shadowIndex);
         MemoryMarshal.Write(dest[72..], in up);
-        BinaryPrimitives.WriteInt32LittleEndian(dest[84..], -1);
+        BinaryPrimitives.WriteInt32LittleEndian(dest[84..], contactShadowIndex);
         MemoryMarshal.Write(dest[88..], in linearColorIntensity);
+        if (contactShadowIndex >= 0)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(dest[100..], 1u << (contactShadowIndex & 31));
+        }
         MemoryMarshal.Write(dest[104..], in shadowTintLinear);
         BinaryPrimitives.WriteSingleLittleEndian(dest[116..], shadowDimmer);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[124..], nonLightMappedOnly ? 1f : 0f);
         BinaryPrimitives.WriteSingleLittleEndian(dest[128..], 0.002f);
         BinaryPrimitives.WriteInt32LittleEndian(dest[132..], InvalidScreenSpaceShadowIndex);
         WriteShadowMaskSelector(dest[136..], shadowMaskChannel);
@@ -1437,7 +1458,9 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         NumericsVector4 cookieScaleOffset = default,
         NumericsVector3? rightLH = null,
         NumericsVector3? upLH = null,
-        float lightDimmer = 1f)
+        float lightDimmer = 1f,
+        bool nonLightMappedOnly = false,
+        int contactShadowIndex = -1)
     {
         dest[..DirectionalLightDataStrideHdrp17].Clear();
         ComputeLightBasis(forwardLH, out var forward, out var computedRight, out var computedUp);
@@ -1459,10 +1482,15 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         MemoryMarshal.Write(dest[48..], in right);
         BinaryPrimitives.WriteInt32LittleEndian(dest[60..], shadowIndex);
         MemoryMarshal.Write(dest[64..], in up);
-        BinaryPrimitives.WriteInt32LittleEndian(dest[76..], -1);
+        BinaryPrimitives.WriteInt32LittleEndian(dest[76..], contactShadowIndex);
         MemoryMarshal.Write(dest[80..], in linearColorIntensity);
+        if (contactShadowIndex >= 0)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(dest[92..], 1u << (contactShadowIndex & 31));
+        }
         MemoryMarshal.Write(dest[96..], in shadowTintLinear);
         BinaryPrimitives.WriteSingleLittleEndian(dest[108..], shadowDimmer);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[116..], nonLightMappedOnly ? 1f : 0f);
         BinaryPrimitives.WriteSingleLittleEndian(dest[120..], 0.002f);
         BinaryPrimitives.WriteInt32LittleEndian(dest[124..], InvalidScreenSpaceShadowIndex);
         WriteShadowMaskSelector(dest[128..], shadowMaskChannel);
@@ -1500,7 +1528,9 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         int cookieMode = 0,
         NumericsVector4 cookieScaleOffset = default,
         float iesCut = 1f,
-        float boxLightSafeExtent = 1f)
+        float boxLightSafeExtent = 1f,
+        bool nonLightMappedOnly = false,
+        int contactShadowIndex = -1)
     {
         dest[..PunctualLightDataStride].Clear();
         ComputeLightBasis(forwardLH, out var forward, out var computedRight, out var computedUp);
@@ -1541,6 +1571,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         MemoryMarshal.Write(dest[112..], in cookieScaleOffset);
         MemoryMarshal.Write(dest[128..], in shadowTintLinear);
         BinaryPrimitives.WriteSingleLittleEndian(dest[140..], shadowDimmer);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[148..], nonLightMappedOnly ? 1f : 0f);
         BinaryPrimitives.WriteSingleLittleEndian(dest[152..], 0.002f);
         WriteShadowMaskSelector(dest[160..], shadowMaskChannel);
         if (size.HasValue)
@@ -1551,6 +1582,10 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         else
         {
             BinaryPrimitives.WriteSingleLittleEndian(dest[176..], radiusSq);
+        }
+        if (contactShadowIndex >= 0)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(dest[192..], 1u << (contactShadowIndex & 31));
         }
         BinaryPrimitives.WriteSingleLittleEndian(dest[196..], affectDiffuse ? 1f : 0f);
         BinaryPrimitives.WriteSingleLittleEndian(dest[200..], affectSpecular ? 1f : 0f);
