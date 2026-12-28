@@ -108,14 +108,24 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
         Assert.Equal(160, (int)Marshal.OffsetOf<ShadowCasterCb>(nameof(ShadowCasterCb.UvScaleOffset)));
         Assert.Equal(176, (int)Marshal.OffsetOf<ShadowCasterCb>(nameof(ShadowCasterCb.Cutoff)));
 
-        // ScreenSpaceShadowCb (cb0, 176B = 11 float4s)
+        // ScreenSpaceShadowCb (cb0, 480B = 30 float4s)
         Assert.Equal(ScreenSpaceShadowCb.SizeInBytes, Marshal.SizeOf<ScreenSpaceShadowCb>());
         Assert.Equal(ScreenSpaceShadowCb.SizeInBytes, Unsafe.SizeOf<ScreenSpaceShadowCb>());
         Assert.Equal(0, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.InvViewProj)));
         Assert.Equal(64, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.MainLightWorldToShadow)));
-        Assert.Equal(128, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.CameraPos)));
-        Assert.Equal(144, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.MainLightShadowParams)));
-        Assert.Equal(160, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.MainLightShadowmapSize)));
+        Assert.Equal(128, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.CascadeWorldToShadow1)));
+        Assert.Equal(192, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.CascadeWorldToShadow2)));
+        Assert.Equal(256, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.CascadeWorldToShadow3)));
+        Assert.Equal(320, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.SplitSphere0)));
+        Assert.Equal(336, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.SplitSphere1)));
+        Assert.Equal(352, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.SplitSphere2)));
+        Assert.Equal(368, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.SplitSphere3)));
+        Assert.Equal(384, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.SplitSqRadii)));
+        Assert.Equal(400, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.CascadeBorders)));
+        Assert.Equal(416, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.CameraPos)));
+        Assert.Equal(432, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.MainLightShadowParams)));
+        Assert.Equal(448, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.MainLightShadowmapSize)));
+        Assert.Equal(464, (int)Marshal.OffsetOf<ScreenSpaceShadowCb>(nameof(ScreenSpaceShadowCb.CascadeParams)));
 
         // CubemapPrefilterCb (cb0, 16B = 1 float4)
         Assert.Equal(CubemapPrefilterCb.SizeInBytes, Marshal.SizeOf<CubemapPrefilterCb>());
@@ -154,7 +164,8 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
                 ? DxbcShaderStage.Vertex
                 : DxbcShaderStage.Pixel;
             Assert.Equal(expectedStage, parsed.Stage);
-            Assert.Equal(4, parsed.MajorVersion);
+            int expectedMajor = shader.Name == nameof(SceneRendererBuiltinShaders.FallbackPbrPs) ? 5 : 4;
+            Assert.Equal(expectedMajor, parsed.MajorVersion);
             Assert.Equal(0, parsed.MinorVersion);
             Assert.NotEmpty(parsed.Instructions);
             _output.WriteLine($"{shader.Name}: {bytes.Length}B, SM {parsed.MajorVersion}.{parsed.MinorVersion}, {parsed.Instructions.Count} inst, {parsed.ConstantBuffers.Count} CBs, {parsed.Resources.Count} SRVs");
@@ -201,7 +212,7 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
                 }
                 else if (pipe.Name == "ScreenSpaceShadowCollect")
                 {
-                    Assert.Contains(translated.UniformBuffers, u => u.Stage == DxbcShaderStage.Pixel && u.DxbcSlot == ScreenSpaceShadowCb.Slot && u.Vec4Count == 11);
+                    Assert.Contains(translated.UniformBuffers, u => u.Stage == DxbcShaderStage.Pixel && u.DxbcSlot == ScreenSpaceShadowCb.Slot && u.Vec4Count == 30);
                     Assert.Contains(translated.CombinedSamplers, s => s.IsShadowComparison && s.TextureSlot == SceneRendererBuiltinShaders.ScreenSpaceShadowMapSlot && s.SamplerSlot == SceneRendererBuiltinShaders.ScreenSpaceShadowCmpSamplerSlot);
                 }
                 else if (pipe.Name == "CubemapPrefilter")
