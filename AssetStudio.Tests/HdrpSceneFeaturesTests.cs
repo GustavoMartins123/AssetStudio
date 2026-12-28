@@ -3305,7 +3305,8 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var skyOnOpts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = true };
         var skyOffOpts = skyOnOpts with { EnableSkybox = false };
 
-        Scene3DShaderFrame RenderSky(Scene3DHdrpVolume volume, Scene3DShaderRenderOptions opts, Scene3DCameraInfo? camInfo = null)
+        Scene3DShaderFrame RenderSky(Scene3DHdrpVolume volume, Scene3DShaderRenderOptions opts,
+            Scene3DCameraInfo? camInfo = null, Scene3DLightInfo? sun = null)
         {
             var env = new Scene3DEnvironmentInfo
             {
@@ -3313,7 +3314,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
                 HdrpSettings = new Scene3DHdrpFrameSettings(false, false, 0),
                 HdrpVolumes = new Scene3DHdrpVolumeStack(null, [volume])
             };
-            var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, env, camera.Position) with { Camera = camInfo };
+            var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(sun == null ? [] : [sun], true, env, camera.Position) with { Camera = camInfo };
             return renderer.Render([], view, projection, eye, width, height, 0f, CancellationToken.None, opts, lighting, camera.NearPlane, camera.FarPlane);
         }
 
@@ -3330,7 +3331,23 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             Exposure: new(Mode: Scene3DHdrpExposureMode.Fixed, FixedExposure: 0f),
             Tonemapping: new(Scene3DHdrpTonemappingMode.None));
 
-        var gradFrame = RenderSky(gradientVol, skyOnOpts);
+        // HDRP multiplies the vertical unit direction by diffusion. At 0.35 even the zenith
+        // retains the middle color. Check the actual screen ray before testing saturated poles.
+        var diffuseFrame = RenderSky(gradientVol, skyOnOpts);
+        var diffuseTop = ReadPixel(diffuseFrame.RgbaPixels, width, width / 2, 4);
+        var diffuseBottom = ReadPixel(diffuseFrame.RgbaPixels, width, width / 2, height - 5);
+        float slope = (1f - 2f * 4.5f / height) * MathF.Tan(camera.FovDegrees * MathF.PI / 360f);
+        float factor = slope / MathF.Sqrt(1f + slope * slope) * 0.35f;
+        float radiance = float.Lerp(0.02f, 1f, factor) * 1.5f / 1.2f;
+        float expectedChannel = (1.055f * MathF.Pow(radiance, 1f / 2.4f) - 0.055f) * 255f;
+        Assert.InRange(MathF.Abs(diffuseTop.R - expectedChannel), 0f, 1f);
+        Assert.InRange(MathF.Abs(diffuseBottom.B - expectedChannel), 0f, 1f);
+        Assert.Equal(255, diffuseTop.G);
+        Assert.Equal(255, diffuseBottom.G);
+        var gradFrame = RenderSky(gradientVol with
+        {
+            GradientSky = gradientVol.GradientSky! with { GradientDiffusion = 2f }
+        }, skyOnOpts);
         var gradTop = ReadPixel(gradFrame.RgbaPixels, width, width / 2, 4);
         var gradMid = ReadPixel(gradFrame.RgbaPixels, width, width / 2, height / 2);
         var gradBot = ReadPixel(gradFrame.RgbaPixels, width, width / 2, height - 5);
@@ -3356,10 +3373,16 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             Exposure: new(Mode: Scene3DHdrpExposureMode.Fixed, FixedExposure: -1f),
             Tonemapping: new(Scene3DHdrpTonemappingMode.Neutral));
 
-        var pbsFrame = RenderSky(pbsVol, skyOnOpts);
+        var night = RenderSky(pbsVol, skyOnOpts);
+        var unlitHorizon = ReadPixel(night.RgbaPixels, width, width / 2, height / 2);
+        var sun = new Scene3DLightInfo("Sun", LightType.Directional, -NumericsVector3.UnitY, NumericsVector3.One, 1f, 0f, true);
+        var excludedSun = RenderSky(pbsVol, skyOnOpts, sun: sun with { InteractsWithSky = false });
+        Assert.Equal(unlitHorizon, ReadPixel(excludedSun.RgbaPixels, width, width / 2, height / 2));
+        var pbsFrame = RenderSky(pbsVol, skyOnOpts, sun: sun);
         var pbsHorizon = ReadPixel(pbsFrame.RgbaPixels, width, width / 2, height / 2);
         var pbsUpper = ReadPixel(pbsFrame.RgbaPixels, width, width / 2, 4);
         _output.WriteLine($"PhysicallyBasedSky: horizon={pbsHorizon}, upper={pbsUpper}");
+        Assert.True(pbsHorizon.B > unlitHorizon.B);
         Assert.True(pbsHorizon.B > 60 && pbsHorizon.B > pbsUpper.B + 15,
             $"Expected PhysicallyBasedSky horizon ({pbsHorizon}) brighter than dark-zenith upper sky ({pbsUpper}).");
 

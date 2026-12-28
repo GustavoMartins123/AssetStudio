@@ -209,23 +209,53 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpDistortionWidth = 0;
             _hdrpDistortionHeight = 0;
             ReleaseTexture(_hdrpAoScratch);
+            ReleaseTexture(_urpAoScratch);
             ReleaseTexture(_hdrpAoTexture);
             ReleaseTexture(_urpAoTexture);
             _hdrpAoScratch = default;
+            _urpAoScratch = default;
             _hdrpAoTexture = default;
             _urpAoTexture = default;
             _hdrpAoWidth = 0;
             _hdrpAoHeight = 0;
             _urpAoWidth = 0;
             _urpAoHeight = 0;
+            _urpAoScratchWidth = 0;
+            _urpAoScratchHeight = 0;
+            _hdrpAoReadyLastFrame = false;
+            _urpAoReadyLastFrame = false;
             ReleaseHdrpBloomPyramid();
-            ReleaseTexture(_advPostFxLdrScratch);
-            _advPostFxLdrScratch = default;
-            _advPostFxLdrWidth = 0;
-            _advPostFxLdrHeight = 0;
+            ReleaseTexture(_refractionOutputTex);
+            _refractionOutputTex = default;
+            _refractionOutputWidth = 0;
+            _refractionOutputHeight = 0;
+            ReleaseTexture(_refractionParamsTex);
+            ReleaseTexture(_refractionTintTex);
+            ReleaseTexture(_reflectionNormalTex);
+            _reflectionNormalTex = default;
+            _hasOpaqueReflectionSurface = false;
+            ReleaseTexture(_refractionDepthTex);
+            _refractionParamsTex = default;
+            _refractionTintTex = default;
+            _refractionDepthTex = default;
+            _refractionDepthHasStencil = false;
+            _refractionMaskWidth = 0;
+            _refractionMaskHeight = 0;
+            LastFrameRefractionActive = false;
             ReleasePlanarReflectionTargets();
+            ReleaseFogDensityTargets();
             ReleaseTexture(_volumetricFogFroxel3D);
+            ReleaseTexture(_volumetricFogFroxelHistory3D);
+            ReleaseTexture(_volumetricFogBlack3D);
             _volumetricFogFroxel3D = default;
+            _volumetricFogFroxelHistory3D = default;
+            _volumetricFogBlack3D = default;
+            _volumetricFogHasWrittenCurrent = false;
+            _volumetricFogHasPrevMedium = false;
+            _volumetricFroxelHistoryValid = false;
+            _lastVolumetricShadowTex = default;
+            _lastVolumetricLocalLightsBuf = default;
+            _lastVolumetricLocalVolumesBuf = default;
         }
 
         private void DisposeHdrpPostFxResources()
@@ -297,6 +327,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpBlack2D = default;
             _hdrpBloomPipelinesInitialized = false;
 
+            DisposeRefractionResources();
+            DisposeAdvancedSsrResources();
+            DisposeMultiPlanarResources();
+            DisposeVolumetricFogPassResources();
+            DisposePostFxResources();
             DisposeAdvancedPostFxAndEffectsResources();
         }
 
@@ -323,6 +358,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpDistortionScratch.Clear();
             _hdrpBlack2D = default;
             _hdrpBlack2DArray = default;
+            _postFxWhite2D = default;
+            _postFxNeutralLut2D = default;
             if (_exposureHistories != null)
             {
                 foreach (var history in _exposureHistories.Values)
@@ -356,6 +393,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _cameraTaaStates.Clear();
             _volumetricLocalLightsScratch.Clear();
             _volumetricFroxelHistoryValid = false;
+            _volumetricFogHasWrittenCurrent = false;
+            _volumetricFogHasPrevMedium = false;
+            _lastVolumetricShadowTex = default;
+            _lastVolumetricLocalLightsBuf = default;
+            _lastVolumetricLocalVolumesBuf = default;
+            _localVolumetricFogsOverride = null;
+            LastFrameRefractionActive = false;
+            ClearPostFxTextures();
+            _activeBloomDirtTexture = Scene3DAssetRef.Empty;
+            _activeBloomDirtIntensity = 0f;
             _ssrHistoryValid = false;
             _activeHdrpWaterState = Scene3DHdrpWaterCameraState.Disabled;
         }
@@ -375,20 +422,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _advMotionBlurInitialized = false;
             _hasPrevFrameViewProj = false;
 
-            ReleaseBuffer(_advSplitToningCb);
-            ReleaseGraphicsPipeline(_advSplitToningPipeline);
-            _advSplitToningPipeline = default;
-            _advSplitToningCb = default;
-            _advSplitToningInitialized = false;
-
-            ReleaseTexture(_advPostFxLdrScratch);
             ReleaseBuffer(_advFinalPostFxCb);
             ReleaseGraphicsPipeline(_advFinalPostFxPipeline);
             _advFinalPostFxPipeline = default;
             _advFinalPostFxCb = default;
-            _advPostFxLdrScratch = default;
-            _advPostFxLdrWidth = 0;
-            _advPostFxLdrHeight = 0;
             _advFinalPostFxInitialized = false;
 
             ReleaseBuffer(_advSsrCb);
@@ -414,6 +451,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _planarTransparentScratch.Clear();
             _planarRenderedScratch.Reset();
 
+            ReleaseFogDensityTargets();
             ReleaseTexture(_volumetricFogFroxel3D);
             ReleaseBuffer(_volumetricFogCb);
             _volumetricFogFroxel3D = default;

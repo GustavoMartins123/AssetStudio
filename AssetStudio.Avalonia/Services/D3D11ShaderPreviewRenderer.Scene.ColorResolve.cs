@@ -35,6 +35,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         return Math.Clamp(mapped, 0f, 1f);
     }
 
+    internal static NumericsVector3 AcesCgToneMap(NumericsVector3 color)
+    {
+        float r = float.IsFinite(color.X) && color.X > 0f ? color.X : 0f;
+        float g = float.IsFinite(color.Y) && color.Y > 0f ? color.Y : 0f;
+        float b = float.IsFinite(color.Z) && color.Z > 0f ? color.Z : 0f;
+        float ap1R = r * 0.613097f + g * 0.339523f + b * 0.047379f;
+        float ap1G = r * 0.070194f + g * 0.916354f + b * 0.013452f;
+        float ap1B = r * 0.020616f + g * 0.109570f + b * 0.869815f;
+
+        float rrtR = MathF.Max((ap1R * (ap1R + 0.0245786f) - 0.000090537f) / MathF.Max(ap1R * (0.983729f * ap1R + 0.4329510f) + 0.238081f, 1e-6f), 0f);
+        float rrtG = MathF.Max((ap1G * (ap1G + 0.0245786f) - 0.000090537f) / MathF.Max(ap1G * (0.983729f * ap1G + 0.4329510f) + 0.238081f, 1e-6f), 0f);
+        float rrtB = MathF.Max((ap1B * (ap1B + 0.0245786f) - 0.000090537f) / MathF.Max(ap1B * (0.983729f * ap1B + 0.4329510f) + 0.238081f, 1e-6f), 0f);
+
+        float outR = rrtR * 1.704859f - rrtG * 0.621716f - rrtB * 0.083299f;
+        float outG = -rrtR * 0.130077f + rrtG * 1.140736f - rrtB * 0.010560f;
+        float outB = -rrtR * 0.023964f - rrtG * 0.128976f + rrtB * 1.153014f;
+        return new NumericsVector3(Math.Clamp(outR, 0f, 1f), Math.Clamp(outG, 0f, 1f), Math.Clamp(outB, 0f, 1f));
+    }
+
+    internal static float NeutralToneMap(float x)
+    {
+        if (!float.IsFinite(x) || x <= 0f)
+        {
+            return 0f;
+        }
+        static float Curve(float v) =>
+            ((v * (0.2f * v + 0.24f * 0.29f) + 0.272f * 0.02f) / (v * (0.2f * v + 0.29f) + 0.272f * 0.3f)) - 0.02f / 0.3f;
+        float whiteScale = 1f / MathF.Max(Curve(5.3f), 1e-6f);
+        return MathF.Max(Curve(x) * whiteScale, 0f);
+    }
+
     internal static float LinearToSrgbChannel(float linear)
     {
         if (!float.IsFinite(linear) || linear <= 0f)

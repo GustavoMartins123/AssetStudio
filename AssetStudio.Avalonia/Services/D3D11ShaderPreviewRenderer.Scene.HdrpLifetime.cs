@@ -51,6 +51,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpBlackCube = default;
             _hdrpBlackCubeArray = default;
             _hdrpActiveProbeCubeArray = default;
+            _hdrpProbeSlotCapacity = 0;
+            _hdrpProbeSlotSource = [];
+            _hdrpProbeSlotLastFrame = [];
+            _hdrpProbeSelectedCube = [];
+            _hdrpProbeSelectedSlot = [];
+            _hdrpActiveProbesScratch = [];
             _hdrpActiveProbesBuffer = default;
             _hdrpActiveProbesBufferBytes = 0;
             ReleaseGraphicsPipeline(_hdrpProbeFilterPipeline);
@@ -110,6 +116,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_hdrpActiveProbeCubeArray);
             ReleaseBuffer(_hdrpActiveProbesBuffer);
             _hdrpActiveProbeCubeArray = default;
+            _hdrpProbeSlotCapacity = 0;
+            Array.Clear(_hdrpProbeSlotSource);
+            Array.Clear(_hdrpProbeSlotLastFrame);
+            Array.Clear(_hdrpProbeSelectedCube);
+            Array.Clear(_hdrpProbeSelectedSlot);
             _hdrpActiveProbesBuffer = default;
             _hdrpActiveProbesBufferBytes = 0;
             _hdrpProbeCandidatesScratch.Clear();

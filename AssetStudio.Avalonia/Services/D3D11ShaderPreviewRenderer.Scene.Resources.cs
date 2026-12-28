@@ -246,6 +246,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (_volumetricFogFroxel3D.IsValid)
                     {
                         long froxelBytes = (long)VolumetricFogGridW * VolumetricFogGridH * VolumetricFogGridD * 8L;
+                        int densityCount = (_fogDensityA.IsValid ? 1 : 0) + (_fogDensityB.IsValid ? 1 : 0);
+                        ReleaseFogDensityTargets();
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, froxelBytes * densityCount);
+                        evictedCount += densityCount;
                         ReleaseTexture(_volumetricFogFroxel3D);
                         _volumetricFogFroxel3D = default;
                         _volumetricFroxelHistoryValid = false;

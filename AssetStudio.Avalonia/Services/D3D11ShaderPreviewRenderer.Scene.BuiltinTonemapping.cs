@@ -92,7 +92,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             out int presentSlotIndex,
             bool passThroughGamma = false)
         {
+            bool useUnified = !_postFxIsolationMask.Equals(PostFxIsolationMask.All)
+                || HasActiveVignette(cameraColor)
+                || NeedsFinalLdrOutputPass(frameCtx, cameraColor)
+                || cameraColor is { Tonemapping: Scene3DTonemapping.Custom or Scene3DTonemapping.External } or { HasExtendedPostFx: true };
+            if (!options.SkipPostProcessing && useUnified)
+            {
+                return ExecuteGpuUnifiedTonemapAndPresent(
+                    hdrTarget,
+                    width,
+                    height,
+                    frameId,
+                    options,
+                    frameCtx,
+                    cameraColor,
+                    passThroughGamma,
+                    out sharedHandle,
+                    out presentSlotIndex);
+            }
+
             EnsureFullscreenPostPipelines();
+            if (_capturePreTonemapHdrEnabled && !options.SkipPostProcessing)
+            {
+                if (cameraColor is { } grading && grading != default)
+                    RunPostFxGradingTonemapPass(hdrTarget, default, width, height, frameCtx, cameraColor,
+                        options.PreserveOutputAlpha, outputLinearForFinalLdr: true, passThroughGamma, captureOnly: true);
+                else
+                    CapturePreTonemapHdrTargetIfRequested(hdrTarget, width, height);
+            }
             var parameters = cameraColor?.ShaderParameters ?? default;
             var resolveOptions = new NumericsVector4(
                 options.PreserveOutputAlpha ? 1f : 0f,

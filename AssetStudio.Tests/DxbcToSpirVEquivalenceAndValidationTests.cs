@@ -28,7 +28,9 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         string[] dxbcFiles = Directory.GetFiles(pipelinesDir, "*.dxbc")
             .OrderBy(static p => Path.GetFileName(p), StringComparer.Ordinal)
             .ToArray();
-        Assert.Equal(32, dxbcFiles.Length);
+        Assert.Equal(49, dxbcFiles.Length);
+        Assert.Contains("SceneReflectionSurface.dxbc", typeof(SceneRendererBuiltinShaders).Assembly.GetManifestResourceNames());
+        Assert.Contains("SceneVolumetricFogDensity.dxbc", typeof(SceneRendererBuiltinShaders).Assembly.GetManifestResourceNames());
         Assert.Contains(Path.Combine(pipelinesDir, "HighlightPlusComposite.dxbc"), dxbcFiles);
         Assert.Contains("HighlightPlusComposite.dxbc", typeof(SceneRendererBuiltinShaders).Assembly.GetManifestResourceNames());
 

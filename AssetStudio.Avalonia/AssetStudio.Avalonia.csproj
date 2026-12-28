@@ -74,6 +74,9 @@
     <EmbeddedResource Include="Services\Pipelines\HdrpSsaoBlur.dxbc" LogicalName="HdrpSsaoBlur.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpVolumetricFog.dxbc" LogicalName="HdrpVolumetricFog.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpProbeFilter.dxbc" LogicalName="HdrpProbeFilter.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpExposure.dxbc" LogicalName="HdrpExposure.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\PostFx*.dxbc" LogicalName="%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Services\Pipelines\Scene*.dxbc" LogicalName="%(Filename)%(Extension)" />
     <AvaloniaResource Include="Assets\as.ico" />
     <AvaloniaResource Include="Assets\as.png" />
     <Content Include="Assets\WalkAvatar.glb" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

@@ -123,6 +123,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public uint HdrpDirectionalLightCount;
             public bool IsHdrpScene;
             public bool UseBuiltInStandard;
+            public RenderPipelineKind PipelineKind;
+            public string PipelineFamilyName = string.Empty;
+            public int PipelineMajorVersion;
+            public int PipelineMinorVersion;
+            public bool IsLightweightPipeline;
+            public bool IsPostProcessingV1;
             public bool HasHdrpVolumeState;
             public EvaluatedHdrpVolumeState HdrpVolumeState;
             public float HdrpExposureMultiplier = 1f;
@@ -271,6 +277,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private readonly List<Scene3DLightInfo> _activeAdditionalLightsScratch = new();
         private readonly List<Scene3DLightInfo> _frustumCulledAdditionalLightsScratch = new();
+
+        private int[] _volumeSelections = [];
 
         private void ClearFrameLighting()
         {
@@ -575,6 +583,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             // Resolve Fog, L2 SH, Environment Reflection, and bake Skybox Cubemap IBL if needed.
+            PopulatePipelineMetadata(ctx, sceneLighting?.Environment);
             ResolveFrameEnvironmentAndBakeIbl(ctx, token);
 
             // Evaluate optional advanced post-processing & rendering overrides (zero cost when none active).
@@ -583,15 +592,30 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ctx.PlanarReflViewProj = NumericsMatrix4x4.Identity;
             if (_advancedPostFxOverride.HasValue)
             {
-                var ov = _advancedPostFxOverride.Value;
-                if (!options.EnableFog && ov.HasVolumetricFog)
+                ctx.AdvancedPostFx = _advancedPostFxOverride.Value;
+            }
+            else if (!ctx.IsHdrpScene && _advancedPostFxStack != null)
+            {
+                var volumeCamera = sceneLighting?.Camera;
+                var environment = sceneLighting?.Environment;
+                var grading = volumeCamera == null ? environment?.CameraVolumes?.InspectionGrading : volumeCamera.Grading;
+                if (volumeCamera is { RenderPostProcessing: false } || (grading == null && environment?.CameraVolumes != null))
                 {
-                    ov = ov with { VolumetricFog = EvaluatedAdvancedVolumetricFog.Default };
+                    ctx.AdvancedPostFx = EvaluatedAdvancedPostFxState.Disabled;
                 }
-                ctx.AdvancedPostFx = ov;
+                else
+                {
+                    var anchor = grading?.TriggerUnity ?? eye;
+                    uint layerMask = grading?.LayerMask ?? _advancedPostFxStack.DefaultVolumeLayerMask;
+                    int count = environment?.GroupSelectors.Length ?? 0;
+                    if (_volumeSelections.Length < count) Array.Resize(ref _volumeSelections, count);
+                    var selections = _volumeSelections.AsSpan(0, count);
+                    environment?.SelectGroups(eye, selections);
+                    ctx.AdvancedPostFx = AdvancedPostFxEvaluator.Evaluate(_advancedPostFxStack, anchor, layerMask, selections);
+                }
             }
             else if (_advancedPostFxStack != null
-                || (ctx.HasHdrpVolumeState && options.EnableFog && ctx.HdrpVolumeState.Fog.Enabled && ctx.HdrpVolumeState.Fog.EnableVolumetricFog))
+                || (ctx.HasHdrpVolumeState && options.EnableVolumetricFog && ctx.HdrpVolumeState.Fog.Enabled && ctx.HdrpVolumeState.Fog.EnableVolumetricFog))
             {
                 var hdrpFog = ctx.HdrpVolumeState.Fog;
                 var evaluatedAdv = HdrpVolumeSettings.EvaluateAdvancedPostFx(
@@ -599,17 +623,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     eye,
                     sceneLighting?.Camera,
                     in hdrpFog,
-                    ctx.HasHdrpVolumeState && options.EnableFog);
-                if (!options.EnableFog && evaluatedAdv.HasVolumetricFog)
-                {
-                    evaluatedAdv = evaluatedAdv with { VolumetricFog = EvaluatedAdvancedVolumetricFog.Default };
-                }
+                    ctx.HasHdrpVolumeState && options.EnableVolumetricFog);
                 ctx.AdvancedPostFx = evaluatedAdv;
             }
             else
             {
                 ctx.AdvancedPostFx = EvaluatedAdvancedPostFxState.Disabled;
             }
+            if (!options.EnableVolumetricFog && ctx.AdvancedPostFx.HasVolumetricFog)
+                ctx.AdvancedPostFx = ctx.AdvancedPostFx with { VolumetricFog = EvaluatedAdvancedVolumetricFog.Default };
             if (ctx.HasHdrpVolumeState)
             {
                 ref readonly var hState = ref ctx.HdrpVolumeState;
@@ -640,6 +662,109 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 };
             }
             ctx.HasAdvancedPostFx = ctx.AdvancedPostFx.HasAnyActiveEffect;
+        }
+
+        private static void PopulatePipelineMetadata(SceneFrameContext ctx, Scene3DEnvironmentInfo? env)
+        {
+            var camStack = env?.CameraVolumes;
+            var descriptor = env?.PipelineDescriptor;
+            string family = !string.IsNullOrWhiteSpace(camStack?.PipelineFamilyName)
+                ? camStack.PipelineFamilyName
+                : (!string.IsNullOrWhiteSpace(env?.ActiveRenderPipeline)
+                    ? env.ActiveRenderPipeline
+                    : (descriptor?.Family.ToString() ?? string.Empty));
+
+            bool isLwrp = descriptor?.Family == RenderPipelineFamily.Lwrp
+                || family.Contains("Lightweight", StringComparison.OrdinalIgnoreCase)
+                || family.Contains("LWRP", StringComparison.OrdinalIgnoreCase);
+
+            RenderPipelineKind kind;
+            if (ctx.IsHdrpScene || descriptor?.Family == RenderPipelineFamily.Hdrp
+                || family.Contains("HighDefinition", StringComparison.OrdinalIgnoreCase)
+                || family.Contains("HDRP", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = RenderPipelineKind.Hdrp;
+                isLwrp = false;
+            }
+            else if (descriptor?.Family == RenderPipelineFamily.BuiltIn || family.Equals("Built-in", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = RenderPipelineKind.BuiltIn;
+                isLwrp = false;
+            }
+            else if (isLwrp
+                || descriptor?.Family == RenderPipelineFamily.Urp
+                || family.Contains("Universal", StringComparison.OrdinalIgnoreCase)
+                || family.Contains("URP", StringComparison.OrdinalIgnoreCase)
+                || env?.UsesUniversalPipeline == true
+                || ctx.ResolvedUrpSettings != null)
+            {
+                kind = RenderPipelineKind.Urp;
+            }
+            else
+            {
+                kind = RenderPipelineKind.BuiltIn;
+            }
+
+            int major = camStack?.PipelineMajorVersion ?? 0;
+            int minor = camStack?.PipelineMinorVersion ?? 0;
+            if (major <= 0 && !string.IsNullOrWhiteSpace(descriptor?.Generation))
+            {
+                ParseLeadingVersionNumbers(descriptor.Generation, out major, out minor);
+            }
+            if (major <= 0 && kind == RenderPipelineKind.Urp && ctx.ResolvedUrpSettings is { UrpGeneration: > 0 } urpSettings)
+            {
+                major = urpSettings.UrpGeneration;
+            }
+
+            ctx.PipelineKind = kind;
+            ctx.PipelineFamilyName = family;
+            ctx.PipelineMajorVersion = major;
+            ctx.PipelineMinorVersion = minor;
+            ctx.IsLightweightPipeline = isLwrp;
+            ctx.IsPostProcessingV1 = kind == RenderPipelineKind.BuiltIn && !isLwrp && major == 1;
+        }
+
+        private static void ParseLeadingVersionNumbers(string text, out int major, out int minor)
+        {
+            major = 0;
+            minor = 0;
+            int i = 0;
+            while (i < text.Length && !char.IsAsciiDigit(text[i]))
+            {
+                i++;
+            }
+            if (i >= text.Length)
+            {
+                return;
+            }
+
+            int parsedMajor = 0;
+            while (i < text.Length && char.IsAsciiDigit(text[i]))
+            {
+                int digit = text[i] - '0';
+                if (parsedMajor <= (int.MaxValue - digit) / 10)
+                {
+                    parsedMajor = parsedMajor * 10 + digit;
+                }
+                i++;
+            }
+            major = parsedMajor;
+
+            if (i < text.Length && text[i] == '.')
+            {
+                i++;
+                int parsedMinor = 0;
+                while (i < text.Length && char.IsAsciiDigit(text[i]))
+                {
+                    int digit = text[i] - '0';
+                    if (parsedMinor <= (int.MaxValue - digit) / 10)
+                    {
+                        parsedMinor = parsedMinor * 10 + digit;
+                    }
+                    i++;
+                }
+                minor = parsedMinor;
+            }
         }
     }
 }

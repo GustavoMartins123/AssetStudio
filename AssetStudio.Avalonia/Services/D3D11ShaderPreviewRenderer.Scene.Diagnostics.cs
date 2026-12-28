@@ -57,6 +57,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _diagPrePostTarget;
         private int _diagPrePostWidth;
         private int _diagPrePostHeight;
+        private GpuTextureHandle _diagSsaoVisTex;
+        private int _diagSsaoVisWidth;
+        private int _diagSsaoVisHeight;
         private GpuTextureHandle _diagFallbackCube;
         private Dictionary<(int MeshKey, int ItemIndex, int MaterialKey), NumericsMatrix4x4>? _diagPrevWorlds;
         private bool _diagResourcesAllocated;
@@ -66,6 +69,153 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private long _diagDepthTargetBytes;
         private long _diagPrePostTargetBytes;
         private long _diagCbBytes;
+
+        internal enum Scene3DPostFxDiagnosticBuffer
+        {
+            None = 0,
+            Ssao = 1,
+            Bloom = 2,
+            AutoExposure = 3,
+            Dof = 4,
+            MotionBlur = 5,
+            Ssr = 6,
+            Refraction = 7,
+            VolumetricFog = 8
+        }
+
+        private Scene3DPostFxDiagnosticBuffer _diagnosticPostFxBuffer;
+
+        internal void SetDiagnosticPostFxBuffer(Scene3DPostFxDiagnosticBuffer buffer) =>
+            _diagnosticPostFxBuffer = buffer;
+
+        internal GpuTextureHandle GetDiagnosticPostFxBufferTexture(Scene3DPostFxDiagnosticBuffer buffer) =>
+            buffer switch
+            {
+                Scene3DPostFxDiagnosticBuffer.Ssao => _hdrpAoReadyLastFrame && _hdrpAoTexture.IsValid
+                    ? _hdrpAoTexture
+                    : (_urpAoReadyLastFrame && _urpAoTexture.IsValid ? _urpAoTexture : default),
+                Scene3DPostFxDiagnosticBuffer.Bloom => _bloomActiveLastFrame
+                    ? (_bloomMipCount > 1 && _hdrpBloomUp.Length > 0 && _hdrpBloomUp[0].IsValid
+                        ? _hdrpBloomUp[0]
+                        : (_bloomMipCount > 0 && _hdrpBloomDown.Length > 0 ? _hdrpBloomDown[0] : default))
+                    : default,
+                Scene3DPostFxDiagnosticBuffer.AutoExposure => _autoExposureActiveLastFrame
+                    ? (_activeExposureHistory is { Valid: true, Texture.IsValid: true } h
+                        ? h.Texture
+                        : _hdrpExposureTexture)
+                    : default,
+                Scene3DPostFxDiagnosticBuffer.Dof => _dofActiveLastFrame ? _postFxDofOutput : default,
+                Scene3DPostFxDiagnosticBuffer.MotionBlur => _motionBlurActiveLastFrame ? _postFxMotionBlurOutput : default,
+                Scene3DPostFxDiagnosticBuffer.Ssr => LastFrameSsrActive
+                    ? (_hdrpColorPyramid.IsValid ? _hdrpColorPyramid : _ssrColorPyramid)
+                    : default,
+                Scene3DPostFxDiagnosticBuffer.Refraction => LastFrameRefractionActive && RefractionOutputTexture.IsValid
+                    ? RefractionOutputTexture
+                    : default,
+                Scene3DPostFxDiagnosticBuffer.VolumetricFog => LastFrameVolumetricFogActive
+                    ? VolumetricFogFroxelTexture
+                    : default,
+                _ => default
+            };
+
+        internal Half[]? CaptureDiagnosticAoPixels(out int width, out int height, out bool isInverted)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            using (_device.EnterContextScope())
+            {
+                if (_hdrpAoReadyLastFrame && _hdrpAoTexture.IsValid && _hdrpAoScratch.IsValid && _hdrpAoWidth > 0 && _hdrpAoHeight > 0)
+                {
+                    width = _hdrpAoWidth;
+                    height = _hdrpAoHeight;
+                    isInverted = true;
+                    _device.ClearBindings();
+                    _device.CopySubresource(_hdrpAoTexture, 0, 0, _hdrpAoScratch, 0, 0);
+                    int byteCount = checked(width * height * 4);
+                    byte[] rented = ArrayPool<byte>.Shared.Rent(byteCount);
+                    try
+                    {
+                        _device.ReadPixelsInto(_hdrpAoScratch, width, height, PreviewTextureFormat.Rg16Float, rented.AsSpan(0, byteCount));
+                        var halfs = new Half[width * height * 2];
+                        MemoryMarshal.Cast<byte, Half>(rented.AsSpan(0, byteCount)).CopyTo(halfs);
+                        return halfs;
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
+                }
+                if (_urpAoReadyLastFrame && _urpAoTexture.IsValid && _urpAoWidth > 0 && _urpAoHeight > 0)
+                {
+                    width = _urpAoWidth;
+                    height = _urpAoHeight;
+                    isInverted = false;
+                    _device.ClearBindings();
+                    int byteCount = checked(width * height * 4);
+                    byte[] rented = ArrayPool<byte>.Shared.Rent(byteCount);
+                    try
+                    {
+                        _device.ReadPixelsInto(_urpAoTexture, width, height, PreviewTextureFormat.Rg16Float, rented.AsSpan(0, byteCount));
+                        var halfs = new Half[width * height * 2];
+                        MemoryMarshal.Cast<byte, Half>(rented.AsSpan(0, byteCount)).CopyTo(halfs);
+                        return halfs;
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
+                }
+                width = 0;
+                height = 0;
+                isInverted = false;
+                return null;
+            }
+        }
+
+        internal Half[]? CaptureDiagnosticPostFxBufferHdr(Scene3DPostFxDiagnosticBuffer buffer, out int width, out int height)
+        {
+            width = 0;
+            height = 0;
+            var tex = GetDiagnosticPostFxBufferTexture(buffer);
+            if (!tex.IsValid)
+            {
+                return null;
+            }
+            switch (buffer)
+            {
+                case Scene3DPostFxDiagnosticBuffer.Bloom:
+                    width = _bloomMipCount > 0 && _hdrpBloomWidths.Length > 0 ? _hdrpBloomWidths[0] : 0;
+                    height = _bloomMipCount > 0 && _hdrpBloomHeights.Length > 0 ? _hdrpBloomHeights[0] : 0;
+                    break;
+                case Scene3DPostFxDiagnosticBuffer.Dof:
+                    width = _postFxDofWidth;
+                    height = _postFxDofHeight;
+                    break;
+                case Scene3DPostFxDiagnosticBuffer.MotionBlur:
+                    width = _postFxMbWidth;
+                    height = _postFxMbHeight;
+                    break;
+                case Scene3DPostFxDiagnosticBuffer.Ssr:
+                    width = _hdrpColorPyramid.IsValid ? _hdrpColorPyramidWidth : _ssrColorPyramidWidth;
+                    height = _hdrpColorPyramid.IsValid ? _hdrpColorPyramidHeight : _ssrColorPyramidHeight;
+                    break;
+                case Scene3DPostFxDiagnosticBuffer.Refraction:
+                    width = RefractionOutputTexture.IsValid ? _refractionOutputWidth : _hdrpDistortionWidth;
+                    height = RefractionOutputTexture.IsValid ? _refractionOutputHeight : _hdrpDistortionHeight;
+                    break;
+                default:
+                    return null;
+            }
+            if (width <= 0 || height <= 0)
+            {
+                return null;
+            }
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            using (_device.EnterContextScope())
+            {
+                _device.ClearBindings();
+                return _readback.ReadRawHdrPixelsCopy(tex, width, height);
+            }
+        }
 
         internal bool DiagnosticResourcesAllocated => _diagResourcesAllocated;
         internal long DiagnosticGpuBytes => _diagGpuBytes;
@@ -239,6 +389,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             ReleaseTexture(_diagPrePostTarget);
             _diagPrePostTarget = default;
+            ReleaseTexture(_diagSsaoVisTex);
+            _diagSsaoVisTex = default;
+            _diagSsaoVisWidth = _diagSsaoVisHeight = 0;
             _diagPrePostWidth = _diagPrePostHeight = 0;
             _diagPrePostTargetBytes = 0L;
             RecomputeDiagnosticGpuBytes();
@@ -309,6 +462,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _diagDepthTarget = default;
             ReleaseTexture(_diagPrePostTarget);
             _diagPrePostTarget = default;
+            ReleaseTexture(_diagSsaoVisTex);
+            _diagSsaoVisTex = default;
+            _diagSsaoVisWidth = _diagSsaoVisHeight = 0;
             ReleaseTexture(_diagFallbackCube);
             _diagFallbackCube = default;
             _diagPrevWorlds = null;
@@ -532,6 +688,60 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (IsOrthographicProjection(in inputProjection))
                 {
                     passCb.Flags |= (uint)DiagnosticPassFlags.IsOrtho;
+                }
+            }
+            else if (_diagnosticPostFxBuffer != Scene3DPostFxDiagnosticBuffer.None)
+            {
+                var pfTex = GetDiagnosticPostFxBufferTexture(_diagnosticPostFxBuffer);
+                if (pfTex.IsValid && _diagnosticPostFxBuffer is Scene3DPostFxDiagnosticBuffer.Bloom
+                    or Scene3DPostFxDiagnosticBuffer.Dof
+                    or Scene3DPostFxDiagnosticBuffer.MotionBlur
+                    or Scene3DPostFxDiagnosticBuffer.Ssr
+                    or Scene3DPostFxDiagnosticBuffer.Refraction)
+                {
+                    colorSource = pfTex;
+                    passCb.Flags |= (uint)DiagnosticPassFlags.TonemapDisplay;
+                }
+                else if (pfTex.IsValid && _diagnosticPostFxBuffer == Scene3DPostFxDiagnosticBuffer.Ssao)
+                {
+                    var aoHalfs = CaptureDiagnosticAoPixels(out int aoW, out int aoH, out bool isInverted);
+                    if (aoHalfs != null && aoW > 0 && aoH > 0)
+                    {
+                        var rgba = new byte[checked(aoW * aoH * 4)];
+                        for (int i = 0; i < aoW * aoH; i++)
+                        {
+                            float aoVal = (float)aoHalfs[i * 2];
+                            if (!float.IsFinite(aoVal)) aoVal = isInverted ? 0f : 1f;
+                            float direct = isInverted ? (1f - aoVal) : aoVal;
+                            byte b = (byte)Math.Clamp((int)MathF.Round(Math.Clamp(direct, 0f, 1f) * 255f), 0, 255);
+                            int o = i * 4;
+                            rgba[o] = b;
+                            rgba[o + 1] = b;
+                            rgba[o + 2] = b;
+                            rgba[o + 3] = 255;
+                        }
+                        if (!_diagSsaoVisTex.IsValid || _diagSsaoVisWidth != aoW || _diagSsaoVisHeight != aoH)
+                        {
+                            ReleaseTexture(_diagSsaoVisTex);
+                            _diagSsaoVisTex = _device.CreateTexture(new PreviewTextureDesc(
+                                Width: aoW,
+                                Height: aoH,
+                                Format: PreviewTextureFormat.Rgba8Unorm,
+                                Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
+                                MipLevels: 1,
+                                ArraySize: 1,
+                                Mutable: true));
+                            _diagSsaoVisWidth = aoW;
+                            _diagSsaoVisHeight = aoH;
+                        }
+                        _device.UpdateTexture2D(_diagSsaoVisTex, rgba, rowPitch: aoW * 4);
+                        colorSource = _diagSsaoVisTex;
+                    }
+                }
+                else if (pfTex.IsValid && _diagnosticPostFxBuffer == Scene3DPostFxDiagnosticBuffer.AutoExposure)
+                {
+                    colorSource = pfTex;
+                    passCb.Flags |= (uint)DiagnosticPassFlags.TonemapDisplay;
                 }
             }
             else if (mode == Scene3DDiagnosticBufferMode.PrePostProcessing)

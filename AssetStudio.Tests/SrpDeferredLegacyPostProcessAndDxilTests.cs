@@ -437,9 +437,9 @@ public sealed class SrpDeferredLegacyPostProcessAndDxilTests
             Colliders: [new Scene3DVolumeCollider(new Vector3(10f, 0f, 0f), Quaternion.Identity, Vector3.One, 0f)],
             ChromaticAberration: new(Intensity: 0.8f));
 
-        // Anchor at distance 2 from box edge (x=11 -> x=13) => blend factor 0.5 => CA = lerp(0.2, 0.8, 0.5) = 0.5
+        // Anchor at distance 2 from box edge (x=11 -> x=13) => blend factor 0.75 => CA = lerp(0.2, 0.8, 0.75) = 0.65
         var (state, hdrpOrder) = HdrpVolumeSettings.EvaluateExtendedPostProcessWithOrder([globalVol, localVol], new Vector3(13f, 0f, 0f), null, 6000, 3);
-        Assert.InRange(state.ChromaticAberration.Intensity, 0.499f, 0.501f);
+        Assert.Equal(0.65f, state.ChromaticAberration.Intensity, 5);
         Assert.Equal(6, state.DepthOfField.BladeCount);
         Assert.True(state.DepthOfField.HighQualitySampling);
         Assert.Equal(77L, state.ChromaticAberration.SpectralLut.PathId);
@@ -458,8 +458,17 @@ public sealed class SrpDeferredLegacyPostProcessAndDxilTests
             hdrpOrder);
 
         var urp12Order = ScenePostProcessingPreview.GetSrpPostProcessPassOrder(RenderPipelineKind.Urp, 2021, 3, in state);
-        Assert.Equal(SrpPostProcessPassId.ChromaticAberration, urp12Order[2]);
-        Assert.Equal(SrpPostProcessPassId.LensDistortion, urp12Order[3]);
+        // URP 12 UberPost samples each color channel with DistortUV, including the displaced green and blue UVs.
+        Assert.Equal(
+            [
+                SrpPostProcessPassId.DepthOfField,
+                SrpPostProcessPassId.MotionBlur,
+                SrpPostProcessPassId.LensDistortion,
+                SrpPostProcessPassId.ChromaticAberration,
+                SrpPostProcessPassId.ColorGrading,
+                SrpPostProcessPassId.FilmGrain
+            ],
+            urp12Order);
 
         // Uniform packing
         var packed = ScenePostProcessingPreview.PackSrpExtendedPostProcessUniforms(in state, 1280, 720, seed: 3f);

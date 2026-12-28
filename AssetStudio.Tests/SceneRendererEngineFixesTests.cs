@@ -694,7 +694,10 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             3f, 0f, true) { Groups = [new(0, 0)] };
         var eastLight = westLight with { Name = "East", Intensity = 0.4f, Groups = [new(0, 1)] };
         foreach (var (position, expected, exposure) in new[] {
-            (west, westLight, 1f), (east, eastLight, 2f), (east + 2f * NVector3.UnitX, eastLight, 1.5f),
+            (west, westLight, 1f), (east, eastLight, 2f),
+            (east + 1.5f * NVector3.UnitX, eastLight, 1.875f),
+            (east + 2f * NVector3.UnitX, eastLight, 1.5f),
+            (east + 2.5f * NVector3.UnitX, eastLight, 0.875f),
             (east + 4f * NVector3.UnitX, eastLight, 0f) })
         {
             var eyeRh = new NVector3(-position.X, position.Y, position.Z);

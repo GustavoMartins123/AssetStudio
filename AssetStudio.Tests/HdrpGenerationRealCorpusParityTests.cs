@@ -452,14 +452,14 @@ public sealed class HdrpGenerationRealCorpusParityTests
 
         var stack = new Scene3DHdrpVolumeStack(defaultProfile, [highPriorityLocal], LensAttenuationMode: 1, DefaultVolumeLayerMask: 0xFFFFFFFFu);
 
-        // Anchor 2m outside box face (box X=[18..22], anchor=24 -> dist=2, blend=4 -> t=0.5)
+        // Anchor 2m outside box face (box X=[18..22], anchor=24 -> dist=2, blend=4 -> t=0.75)
         var evaluated = HdrpVolumeSettings.Evaluate(stack, new NumericsVector3(24f, 0f, 0f), volumeLayerMask: 1u << 2);
         Assert.Equal(Scene3DHdrpSkyType.PhysicallyBased, evaluated.SkyType);
         Assert.Equal(HdrpVolumeSettings.PerfectLensAttenuation, evaluated.Exposure.LensAttenuation);
-        // FixedExposure lerp(10, 14, 0.5) = 12; Compensation lerp(0, 1, 0.5) = 0.5 => EffectiveEv100 = 11.5
-        Assert.InRange(evaluated.Exposure.EffectiveEv100, 11.49f, 11.51f);
+        // Interpolated EV100 is 13 minus the interpolated compensation of 0.75.
+        Assert.Equal(12.25f, evaluated.Exposure.EffectiveEv100, 5);
         Assert.Equal(Scene3DHdrpTonemappingMode.Aces, evaluated.TonemappingMode);
-        Assert.InRange(evaluated.Bloom.Intensity, 0.49f, 0.51f);
+        Assert.Equal(0.625f, evaluated.Bloom.Intensity, 5);
 
         // Volumetric fog shader params & advanced post-fx fallback
         var fogParams = HdrpRenderPipelineProvider.ComputeHdrpFogShaderParams(evaluated.Fog, fogEnabled: true, eyeY: 2f);

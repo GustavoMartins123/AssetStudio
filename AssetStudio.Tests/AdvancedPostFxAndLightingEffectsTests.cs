@@ -615,7 +615,7 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
         var insideSphere = AdvancedPostFxEvaluator.Evaluate(read.VolumeStack, new Vec3(0f, 0f, -10f));
 
         Assert.InRange(insideBox.ChromaticAberration.Intensity, 0.74f, 0.76f);
-        Assert.InRange(halfwayBox.ChromaticAberration.Intensity, 0.37f, 0.38f);
+        Assert.Equal(0.5625f, halfwayBox.ChromaticAberration.Intensity, 5);
         Assert.False(outsideAll.ChromaticAberration.IsActive);
         Assert.InRange(insideSphere.ChromaticAberration.Intensity, 0.74f, 0.76f);
     }
@@ -639,11 +639,11 @@ public sealed class AdvancedPostFxAndLightingEffectsTests(ITestOutputHelper outp
 
         var stack = new AdvancedPostFxVolumeStack(null, [localVol, globalVol]);
         var inside = AdvancedPostFxEvaluator.Evaluate(stack, Vec3.Zero);
-        var halfway = AdvancedPostFxEvaluator.Evaluate(stack, new Vec3(3f, 0f, 0f)); // 1 unit outside box of half-extent 2 -> 50% blend
+        var halfway = AdvancedPostFxEvaluator.Evaluate(stack, new Vec3(3f, 0f, 0f)); // 1 unit outside box of half-extent 2 -> 75% blend
         var outside = AdvancedPostFxEvaluator.Evaluate(stack, new Vec3(10f, 0f, 0f));
 
         Assert.InRange(inside.ChromaticAberration.Intensity, 0.79f, 0.81f);
-        Assert.InRange(halfway.ChromaticAberration.Intensity, 0.49f, 0.51f);
+        Assert.Equal(0.65f, halfway.ChromaticAberration.Intensity, 5);
         Assert.InRange(outside.ChromaticAberration.Intensity, 0.19f, 0.21f);
 
         // Planar reflection math: horizontal Y=1 plane reflects (2, 4, -3) -> (2, -2, -3)

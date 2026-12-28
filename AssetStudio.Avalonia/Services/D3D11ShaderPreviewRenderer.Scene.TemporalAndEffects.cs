@@ -1222,7 +1222,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             // Prefer real scene GBuffer / DepthNormals normal+roughness buffer when available.
             GpuTextureHandle normalRoughnessTex = default;
             bool hasSceneNormals = false;
-            if (frameCtx.IsHdrpScene && _gbuffer1.IsValid)
+            if (_hasOpaqueReflectionSurface)
+            {
+                normalRoughnessTex = _reflectionNormalTex;
+                hasSceneNormals = true;
+            }
+            else if (frameCtx.IsHdrpScene && _gbuffer1.IsValid)
             {
                 normalRoughnessTex = _gbuffer1;
                 hasSceneNormals = true;
@@ -1238,27 +1243,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 hasSceneNormals = true;
             }
 
-            // Compute scene-average material smoothness from active opaque draws instead of hardcoding 0.85 when roughness exists.
-            float smoothnessAccum = 0f;
-            int smoothnessSamples = 0;
-            for (int i = 0; i < _opaqueLinearScratch.Count; i++)
+            // Only compute a fallback scalar smoothness when no per-pixel normal/roughness GBuffer is available.
+            float? materialSmoothness = null;
+            if (!hasSceneNormals)
             {
-                var d = _opaqueLinearScratch[i];
-                if (d.IsFallbackPbr && TryGetFallbackMaterial(d.MaterialKey, out var fbMat))
+                float smoothnessAccum = 0f;
+                int smoothnessSamples = 0;
+                for (int i = 0; i < _opaqueLinearScratch.Count; i++)
                 {
-                    if (float.IsFinite(fbMat.Data.Smoothness))
+                    var d = _opaqueLinearScratch[i];
+                    if (d.IsFallbackPbr && TryGetFallbackMaterial(d.MaterialKey, out var fbMat))
                     {
-                        smoothnessAccum += Math.Clamp(fbMat.Data.Smoothness, 0f, 1f);
+                        if (float.IsFinite(fbMat.Data.Smoothness))
+                        {
+                            smoothnessAccum += Math.Clamp(fbMat.Data.Smoothness, 0f, 1f);
+                            smoothnessSamples++;
+                        }
+                    }
+                    else if (TryGetMaterial(d.MaterialKey, out var sceneMat) && !float.IsNaN(sceneMat.SmoothnessEstimate))
+                    {
+                        smoothnessAccum += sceneMat.SmoothnessEstimate;
                         smoothnessSamples++;
                     }
                 }
-                else if (TryGetMaterial(d.MaterialKey, out var sceneMat) && !float.IsNaN(sceneMat.SmoothnessEstimate))
+                if (smoothnessSamples > 0)
                 {
-                    smoothnessAccum += sceneMat.SmoothnessEstimate;
-                    smoothnessSamples++;
+                    materialSmoothness = smoothnessAccum / smoothnessSamples;
                 }
             }
-            float? materialSmoothness = smoothnessSamples > 0 ? smoothnessAccum / smoothnessSamples : null;
             float resolvedSmoothness = ScreenSpaceReflectionPreview.ResolveSceneSmoothness(
                 authoredRoughness: null,
                 authoredSmoothness: materialSmoothness,
@@ -1273,26 +1285,58 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var historyHandle = graph.GetOrCreatePersistentTexture("SsrTemporalHistory", historyDesc, out bool recreated);
             var historyGpu = graph.ResolveTexture(historyHandle);
 
-            bool hasTemporalHistory = _ssrHistoryValid && !recreated && !_motionTracker.ActiveCamera.WasCutThisFrame;
+            var cam = _motionTracker.ActiveCamera;
+            bool hasTemporalHistory = _ssrHistoryValid && !recreated && !cam.WasCutThisFrame;
+            float screenMotionPixels = 0f;
+            if (hasTemporalHistory)
+            {
+                ReadOnlySpan<Vec2> sampleNdcs =
+                [
+                    Vec2.Zero,
+                    new(-0.5f, -0.5f),
+                    new(0.5f, -0.5f),
+                    new(-0.5f, 0.5f),
+                    new(0.5f, 0.5f)
+                ];
+                for (int i = 0; i < sampleNdcs.Length; i++)
+                {
+                    var refNdc = sampleNdcs[i];
+                    var refClip = Vec4.Transform(new Vec4(refNdc.X, refNdc.Y, 0.5f, 1f), frameCtx.InvViewProj);
+                    if (!float.IsFinite(refClip.W) || MathF.Abs(refClip.W) <= 1e-6f)
+                        continue;
+                    var refWorld = new Vec3(refClip.X, refClip.Y, refClip.Z) / refClip.W;
+                    var prevClip = Vec4.Transform(new Vec4(refWorld, 1f), cam.PreviousViewProj);
+                    if (!float.IsFinite(prevClip.W) || MathF.Abs(prevClip.W) <= 1e-6f)
+                        continue;
+                    float dx = (prevClip.X / prevClip.W - refNdc.X) * (frameCtx.Width * 0.5f);
+                    float dy = (prevClip.Y / prevClip.W - refNdc.Y) * (frameCtx.Height * 0.5f);
+                    float dist = MathF.Sqrt(dx * dx + dy * dy);
+                    if (float.IsFinite(dist) && dist > screenMotionPixels)
+                    {
+                        screenMotionPixels = dist;
+                    }
+                }
+            }
+            float temporalSmoothness = hasSceneNormals ? Math.Clamp(minSmoothness, 0f, 1f) : resolvedSmoothness;
             float stabilityWeight = ScreenSpaceReflectionPreview.ComputeTemporalBlendWeight(
                 hasTemporalHistory,
-                _motionTracker.ActiveCamera.WasCutThisFrame,
-                resolvedSmoothness,
-                screenMotionPixels: 0f);
+                cam.WasCutThisFrame,
+                temporalSmoothness,
+                screenMotionPixels);
 
-            var hiZDesc = ScreenSpaceReflectionHiZDesc.Create(frameCtx.Width, frameCtx.Height, reversedZ: true);
+            var hiZDesc = ScreenSpaceReflectionHiZDesc.Create(frameCtx.Width, frameCtx.Height, IsReversedZProjection(in frameCtx.RenderProjection));
 
             var inputs = new ScreenSpaceReflectionSceneInputs(
                 NormalRoughnessTexture: hasSceneNormals ? normalRoughnessTex : EnsureHdrpBlack2D(),
                 HasSceneNormalRoughness: hasSceneNormals,
-                ResolvedDefaultSmoothness: resolvedSmoothness,
-                UsedMaterialRoughness: materialSmoothness.HasValue,
+                ResolvedDefaultSmoothness: hasSceneNormals ? 0f : resolvedSmoothness,
+                UsedMaterialRoughness: hasSceneNormals || materialSmoothness.HasValue,
                 HiZDepthTexture: _depthCopy.Image,
                 HiZDesc: hiZDesc,
                 TemporalHistoryTexture: historyGpu,
                 HasTemporalHistory: hasTemporalHistory,
                 TemporalStabilityWeight: stabilityWeight,
-                PreviousViewProj: _motionTracker.ActiveCamera.PreviousViewProj);
+                PreviousViewProj: cam.PreviousViewProj);
             LastSsrSceneInputs = inputs;
             return inputs;
         }
@@ -1306,7 +1350,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 for (int i = 0; i < additional.Count; i++)
                 {
                     var light = additional[i];
-                    if (light == null || !light.IsEnabled || light.Range <= 1e-4f || light.Intensity <= 1e-4f)
+                    if (light is not { IsRealtimeContributor: true, Kind: LightType.Point or LightType.Spot }
+                        || !float.IsFinite(light.Range) || light.Range <= 0f)
                     {
                         continue;
                     }
@@ -1314,26 +1359,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     bool isSpot = light.Kind == LightType.Spot;
                     var posUnity = new Vec3(-light.DirectionOrPositionRH.X, light.DirectionOrPositionRH.Y, light.DirectionOrPositionRH.Z);
                     var dirUnity = new Vec3(-light.DirectionRH.X, light.DirectionRH.Y, light.DirectionRH.Z);
-                    float dLenSq = dirUnity.LengthSquared();
-                    dirUnity = dLenSq > 1e-8f ? dirUnity / MathF.Sqrt(dLenSq) : new Vec3(0f, -1f, 0f);
-                    float halfOuter = Math.Clamp(light.SpotAngle * 0.5f, 1f, 89f);
-                    float halfInner = light.InnerSpotAngle > 0f
-                        ? Math.Clamp(light.InnerSpotAngle * 0.5f, 0.5f, halfOuter)
-                        : halfOuter * 0.75f;
+                    if (isSpot && (!(dirUnity.LengthSquared() > 0f) || !float.IsFinite(light.SpotAngle) || light.SpotAngle <= 0f))
+                        continue;
+                    dirUnity = isSpot ? Vec3.Normalize(dirUnity) : Vec3.Zero;
+                    float halfOuter = isSpot ? light.SpotAngle * 0.5f : 0f;
+                    float halfInner = isSpot ? Math.Clamp(light.InnerSpotAngle * 0.5f, 0f, halfOuter) : 0f;
                     float outerCos = MathF.Cos(halfOuter * (MathF.PI / 180f));
                     float innerCos = MathF.Cos(halfInner * (MathF.PI / 180f));
-                    bool castsShadows = light.ShadowType != 0;
-                    float shadowAtten = castsShadows ? Math.Clamp(1f - light.ShadowStrength * 0.35f, 0.1f, 1f) : 1f;
 
                     _volumetricLocalLightsScratch.Add(new VolumetricLocalLightSample(
                         PositionWorld: posUnity,
-                        ColorLinear: SrgbVectorToLinear(light.ColorRgb) * light.Intensity,
+                        ColorLinear: light.EffectiveColorLinear * light.Intensity,
                         Range: light.Range,
                         IsSpot: isSpot,
                         SpotDirection: dirUnity,
                         SpotInnerCos: innerCos,
                         SpotOuterCos: outerCos,
-                        ShadowAttenuation: shadowAtten));
+                        ShadowAttenuation: 1f));
                 }
             }
             LastVolumetricLocalLightCount = _volumetricLocalLightsScratch.Count;

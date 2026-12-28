@@ -21,7 +21,10 @@ namespace AssetStudio.Avalonia
         float ViewDepth,
         System.Numerics.Vector3 EffectiveWorldMinRH = default,
         System.Numerics.Vector3 EffectiveWorldMaxRH = default,
-        bool IsShadowOnlyCapture = false);
+        bool IsShadowOnlyCapture = false)
+    {
+        internal bool IsPlanarOnlyCapture { get; init; }
+    }
 
     internal sealed record Scene3DShaderViewRequest(
         System.Numerics.Matrix4x4 ViewRightHanded,
@@ -1570,8 +1573,62 @@ void main()
                     visible.Add(new Scene3DShaderViewItem(item, world, -center.Z, min, max));
                 }
 
-                Scene3DCullingAccelerator.ClearOverrideBitset(_shaderVisibility.Overrides, _shaderVisibility.OverrideBits);
             }
+
+            if (filters.ShowRenderers && (enableFrustum || usePublishedOcclusion)
+                && snapshot.Environment?.PlanarReflectionProbes is { Count: > 0 } mirrors)
+            {
+                var submitted = _shaderVisibility.OverriddenItemIndices;
+                submitted.Clear();
+                foreach (var entry in visible)
+                    if (!entry.IsShadowOnlyCapture)
+                        submitted.Add(entry.Item.Index);
+
+                var slots = _shaderVisibility.LbvhSlots;
+                var bvh = accelerator.GetOrBuildLbvh(includeInactive);
+                foreach (var mirror in mirrors)
+                {
+                    if (!mirror.IsEnabled || mirror.Weight <= 0f || mirror.Intensity <= 0f
+                        || (mirror.LightLayerMask & (selectedCamera?.Hdrp?.ProbeLayerMask ?? uint.MaxValue)) == 0)
+                        continue;
+                    var mirrorVp = ScenePlanarCamera.ReflectViewProjection(viewProj, mirror.PlaneOriginUnity, mirror.PlaneNormalUnity);
+                    var mirrorFrustum = ViewFrustum.FromViewProjection(mirrorVp);
+                    slots.Clear();
+                    bvh.QueryFrustumSlots(in mirrorFrustum, slots, includeColliders: false, includeTriggers: false,
+                        visibleLayerMask: visibleLayerMask, activeLodMasks: activeLodMasks);
+                    foreach (int slot in slots)
+                    {
+                        if (hasOverrides && ((_shaderVisibility.OverrideBits[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                            continue;
+                        if (!accelerator.MatchesLayerFilter(slot, visibleLayerMask, hasOutOfRangeLayers, filters.VisibleLayers))
+                            continue;
+                        var item = snapshotItems[origIndexSpan[slot]];
+                        if (!submitted.Add(item.Index)) continue;
+                        visible.Add(new Scene3DShaderViewItem(item, item.WorldMatrix, 0f, item.WorldMin, item.WorldMax)
+                            { IsPlanarOnlyCapture = true });
+                        if (hasLiveEditFilters && IsItemLiveEditedForShaderView(item, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
+                            (liveEditedItems ??= new HashSet<int>()).Add(item.Index);
+                    }
+                    foreach (var (slot, transformOverride) in _shaderVisibility.Overrides)
+                    {
+                        var item = snapshotItems[origIndexSpan[slot]];
+                        if (submitted.Contains(item.Index) || item.IsCollider || item.IsShadowsOnly
+                            || (hasLodMasks && !accelerator.PassesLodMask(slot, activeLodMasks)))
+                            continue;
+                        ComputeEffectiveWorldBounds(item, snapshot, transformOverride, out var world, out var min, out var max, out bool active);
+                        if (!SceneItemOverrides.PassesFilterWithOverride(item, filters, active) || !mirrorFrustum.IntersectsAabb(min, max))
+                            continue;
+                        submitted.Add(item.Index);
+                        visible.Add(new Scene3DShaderViewItem(item, world, 0f, min, max) { IsPlanarOnlyCapture = true });
+                        if (hasLiveEditFilters && IsItemLiveEditedForShaderView(item, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
+                            (liveEditedItems ??= new HashSet<int>()).Add(item.Index);
+                    }
+                }
+                submitted.Clear();
+                slots.Clear();
+            }
+            if (hasOverrides)
+                Scene3DCullingAccelerator.ClearOverrideBitset(_shaderVisibility.Overrides, _shaderVisibility.OverrideBits);
 
             Volatile.Write(ref lastCapturedScene3DShaderCamera, camera);
 
@@ -1581,7 +1638,7 @@ void main()
                 int visibleRenderers = 0;
                 for (int vi = 0; vi < visible.Count; vi++)
                 {
-                    if (!visible[vi].IsShadowOnlyCapture && !visible[vi].Item.IsShadowsOnly)
+                    if (!visible[vi].IsShadowOnlyCapture && !visible[vi].IsPlanarOnlyCapture && !visible[vi].Item.IsShadowsOnly)
                     {
                         visibleRenderers++;
                     }

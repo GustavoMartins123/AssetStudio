@@ -22,8 +22,33 @@ internal enum SrpPostProcessPassId
     ChromaticAberration = 5,
     Vignette = 6,
     ColorGrading = 7,
-    FilmGrain = 8
+    FilmGrain = 8,
+    StopNaN = 9,
+    Ssao = 10,
+    PlanarReflections = 11,
+    ScreenSpaceReflections = 12,
+    VolumetricFog = 13,
+    Refraction = 14,
+    AutoExposure = 15,
+    WhiteBalance = 16,
+    ColorAdjustments = 17,
+    ChannelMixer = 18,
+    LiftGammaGain = 19,
+    ShadowsMidtonesHighlights = 20,
+    SplitToning = 21,
+    ColorCurves = 22,
+    ColorLookup = 23,
+    Tonemapping = 24,
+    Dithering = 25,
+    Fog
 }
+
+internal readonly record struct SrpExecutionStageDescriptor(
+    SrpPostProcessPassId PassId,
+    PostFxEffectFlags EffectFlag,
+    PostFxStageKind Stage,
+    bool IsHdrStage,
+    string Name);
 
 internal sealed record SrpExtendedDofOverride(
     AdvancedDofMode? Mode = null,
@@ -232,24 +257,8 @@ internal static class SrpExtendedPostProcessEvaluator
 {
     internal static float ComputeVolumeWeight(SrpExtendedPostProcessVolume volume, NumericsVector3 anchor)
     {
-        float weight = Math.Clamp(volume.Weight, 0f, 1f);
-        if (weight <= 0f) return 0f;
-        if (volume.IsGlobal) return weight;
-        if (volume.Colliders.Count == 0) return 0f;
-
-        float minDistSq = float.PositiveInfinity;
-        for (int i = 0; i < volume.Colliders.Count; i++)
-        {
-            float d2 = volume.Colliders[i].DistanceSquared(anchor);
-            if (d2 < minDistSq) minDistSq = d2;
-        }
-
-        if (minDistSq <= 0f) return weight;
-        float blend = MathF.Max(0f, volume.BlendDistance);
-        if (blend <= 1e-6f) return 0f;
-        float dist = MathF.Sqrt(minDistSq);
-        if (dist >= blend) return 0f;
-        return weight * (1f - dist / blend);
+        return Scene3DVolumeCollider.VolumeWeight(volume.IsGlobal, volume.Weight,
+            volume.BlendDistance, volume.Colliders, anchor);
     }
 
     internal static EvaluatedSrpExtendedPostProcess Evaluate(
@@ -266,7 +275,7 @@ internal static class SrpExtendedPostProcessEvaluator
         for (int i = 0; i < volumes.Count; i++)
         {
             var v = volumes[i];
-            if (v.Layer is >= 0 and < 32 && (layerMask & (1u << v.Layer)) == 0)
+            if ((uint)v.Layer >= 32u || (layerMask & (1u << v.Layer)) == 0)
             {
                 continue;
             }
@@ -296,7 +305,7 @@ internal static class SrpExtendedPostProcessEvaluator
             if (v.DepthOfField is { } d)
             {
                 dof = new EvaluatedSrpExtendedDof(
-                    d.Mode.HasValue ? (t >= 0.5f ? d.Mode.Value : dof.Mode) : dof.Mode,
+                    d.Mode.HasValue ? (t > 0f ? d.Mode.Value : dof.Mode) : dof.Mode,
                     LerpOpt(dof.NearFocusStart, d.NearFocusStart, t),
                     LerpOpt(dof.NearFocusEnd, d.NearFocusEnd, t),
                     LerpOpt(dof.FarFocusStart, d.FarFocusStart, t),
@@ -306,15 +315,15 @@ internal static class SrpExtendedPostProcessEvaluator
                     LerpOpt(dof.FocalLength, d.FocalLength, t),
                     LerpOpt(dof.Aperture, d.Aperture, t),
                     d.BladeCount.HasValue ? (int)MathF.Round(Lerp(dof.BladeCount, d.BladeCount.Value, t)) : dof.BladeCount,
-                    d.HighQualitySampling.HasValue ? (t >= 0.5f ? d.HighQualitySampling.Value : dof.HighQualitySampling) : dof.HighQualitySampling);
+                    d.HighQualitySampling.HasValue ? (t > 0f ? d.HighQualitySampling.Value : dof.HighQualitySampling) : dof.HighQualitySampling);
             }
 
             if (v.MotionBlur is { } m)
             {
                 mb = new EvaluatedSrpExtendedMotionBlur(
-                    Math.Clamp(LerpOpt(mb.Intensity, m.Intensity, t), 0f, 1f),
-                    Math.Clamp(LerpOpt(mb.Clamp, m.Clamp, t), 0f, 0.2f),
-                    m.Quality.HasValue ? (t >= 0.5f ? m.Quality.Value : mb.Quality) : mb.Quality,
+                    MathF.Max(0f, LerpOpt(mb.Intensity, m.Intensity, t)),
+                    MathF.Max(0f, LerpOpt(mb.Clamp, m.Clamp, t)),
+                    m.Quality.HasValue ? (t > 0f ? m.Quality.Value : mb.Quality) : mb.Quality,
                     MathF.Max(0f, LerpOpt(mb.MinimumVelocity, m.MinimumVelocity, t)),
                     MathF.Max(0f, LerpOpt(mb.MaximumVelocity, m.MaximumVelocity, t)),
                     Math.Clamp(LerpOpt(mb.ShutterAngle, m.ShutterAngle, t), 0f, 360f));
@@ -323,28 +332,29 @@ internal static class SrpExtendedPostProcessEvaluator
             if (v.ChromaticAberration is { } c)
             {
                 ca = new EvaluatedSrpExtendedChromaticAberration(
-                    Math.Clamp(LerpOpt(ca.Intensity, c.Intensity, t), 0f, 1f),
-                    c.SpectralLut.HasValue && t >= 0.5f ? c.SpectralLut.Value : ca.SpectralLut,
+                    MathF.Max(0f, LerpOpt(ca.Intensity, c.Intensity, t)),
+                    c.SpectralLut.HasValue ? c.SpectralLut.Value : ca.SpectralLut,
                     c.MaxSamples.HasValue ? Math.Max(1, (int)MathF.Round(Lerp(ca.MaxSamples, c.MaxSamples.Value, t))) : ca.MaxSamples);
             }
 
             if (v.FilmGrain is { } f)
             {
                 fg = new EvaluatedSrpExtendedFilmGrain(
-                    f.LookupType.HasValue && t >= 0.5f ? f.LookupType.Value : fg.LookupType,
-                    Math.Clamp(LerpOpt(fg.Intensity, f.Intensity, t), 0f, 1f),
+                    f.LookupType.HasValue ? f.LookupType.Value : fg.LookupType,
+                    MathF.Max(0f, LerpOpt(fg.Intensity, f.Intensity, t)),
                     Math.Clamp(LerpOpt(fg.Response, f.Response, t), 0f, 1f),
-                    f.CustomTexture.HasValue && t >= 0.5f ? f.CustomTexture.Value : fg.CustomTexture);
+                    f.CustomTexture.HasValue ? f.CustomTexture.Value : fg.CustomTexture);
             }
 
             if (v.LensDistortion is { } l)
             {
+                float scaleVal = LerpOpt(ld.Scale, l.Scale, t);
                 ld = new EvaluatedSrpExtendedLensDistortion(
                     Math.Clamp(LerpOpt(ld.Intensity, l.Intensity, t), -1f, 1f),
-                    Math.Clamp(LerpOpt(ld.XMultiplier, l.XMultiplier, t), 0f, 1f),
-                    Math.Clamp(LerpOpt(ld.YMultiplier, l.YMultiplier, t), 0f, 1f),
+                    MathF.Max(0f, LerpOpt(ld.XMultiplier, l.XMultiplier, t)),
+                    MathF.Max(0f, LerpOpt(ld.YMultiplier, l.YMultiplier, t)),
                     l.Center.HasValue ? NumericsVector2.Lerp(ld.Center, l.Center.Value, t) : ld.Center,
-                    Math.Clamp(LerpOpt(ld.Scale, l.Scale, t), 0.01f, 5f));
+                    float.IsFinite(scaleVal) && scaleVal > 0f ? scaleVal : 1f);
             }
 
             if (v.ColorGrading is { } cg)
@@ -389,46 +399,123 @@ internal static class SrpExtendedPostProcessEvaluator
     }
 
     /// <summary>
-    /// Returns Unity's exact version-aware post-processing pass sequence for URP and HDRP.
-    /// In URP (UberPost): DoF -> MotionBlur -> ChromaticAberration -> ColorGrading -> LensDistortion -> FilmGrain
-    /// (with HDRP evaluating LensDistortion before ChromaticAberration and ColorGrading before FilmGrain).
+    /// Returns the canonical, data-driven pipeline and Unity-version execution order for post-processing,
+    /// lighting screen-space effects, atmosphere, and reflections, optionally filtered by an isolation mask.
     /// </summary>
+    internal static IReadOnlyList<SrpExecutionStageDescriptor> BuildCanonicalExecutionPlan(
+        RenderPipelineKind pipeline,
+        int majorVersion,
+        int minorVersion,
+        bool isPostProcessingV1 = false,
+        PostFxEffectFlags availableEffects = PostFxEffectFlags.All,
+        PostFxIsolationMask? isolation = null,
+        bool isLightweightPipeline = false)
+    {
+        var mask = isolation ?? PostFxIsolationMask.All;
+        var stages = new List<SrpExecutionStageDescriptor>(25);
+
+        void Add(SrpPostProcessPassId passId, PostFxEffectFlags flag, string name)
+        {
+            if ((availableEffects & flag) == 0 || !mask.IsEnabled(flag))
+            {
+                return;
+            }
+            var stage = PostFxEffectMetadata.GetStage(flag);
+            stages.Add(new SrpExecutionStageDescriptor(passId, flag, stage, PostFxEffectMetadata.IsHdrStage(flag), name));
+        }
+
+        bool isBuiltIn = pipeline == RenderPipelineKind.BuiltIn;
+        bool isLwrp = isLightweightPipeline;
+        bool isHdrp = pipeline == RenderPipelineKind.Hdrp;
+        Add(SrpPostProcessPassId.Ssao, PostFxEffectFlags.Ssao, "SSAO");
+        if (!isBuiltIn && !isLwrp)
+        {
+            Add(SrpPostProcessPassId.PlanarReflections, PostFxEffectFlags.PlanarReflections, "PlanarReflections");
+        }
+        Add(SrpPostProcessPassId.ScreenSpaceReflections, PostFxEffectFlags.ScreenSpaceReflections, "ScreenSpaceReflections");
+        Add(SrpPostProcessPassId.VolumetricFog, PostFxEffectFlags.VolumetricFog, "VolumetricFog");
+        Add(SrpPostProcessPassId.Fog, PostFxEffectFlags.Fog, "Fog");
+        Add(SrpPostProcessPassId.Refraction, PostFxEffectFlags.Refraction, "Refraction");
+        if (!isLwrp && !isPostProcessingV1)
+            Add(SrpPostProcessPassId.StopNaN, PostFxEffectFlags.StopNaN, "StopNaN");
+
+        if (isBuiltIn || isLwrp || isPostProcessingV1)
+        {
+            Add(SrpPostProcessPassId.AutoExposure, PostFxEffectFlags.AutoExposure, "AutoExposure");
+            Add(SrpPostProcessPassId.MotionBlur, PostFxEffectFlags.MotionBlur, "MotionBlur");
+            Add(SrpPostProcessPassId.DepthOfField, PostFxEffectFlags.DepthOfField, "DepthOfField");
+            Add(SrpPostProcessPassId.Bloom, PostFxEffectFlags.Bloom, "Bloom");
+            Add(SrpPostProcessPassId.ChromaticAberration, PostFxEffectFlags.ChromaticAberration, "ChromaticAberration");
+            if (!isPostProcessingV1)
+            {
+                Add(SrpPostProcessPassId.LensDistortion, PostFxEffectFlags.LensDistortion, "LensDistortion");
+            }
+        }
+        else if (isHdrp)
+        {
+            Add(SrpPostProcessPassId.AutoExposure, PostFxEffectFlags.AutoExposure, "AutoExposure");
+            Add(SrpPostProcessPassId.DepthOfField, PostFxEffectFlags.DepthOfField, "DepthOfField");
+            Add(SrpPostProcessPassId.MotionBlur, PostFxEffectFlags.MotionBlur, "MotionBlur");
+            Add(SrpPostProcessPassId.PaniniProjection, PostFxEffectFlags.PaniniProjection, "PaniniProjection");
+            Add(SrpPostProcessPassId.Bloom, PostFxEffectFlags.Bloom, "Bloom");
+            Add(SrpPostProcessPassId.LensDistortion, PostFxEffectFlags.LensDistortion, "LensDistortion");
+            Add(SrpPostProcessPassId.ChromaticAberration, PostFxEffectFlags.ChromaticAberration, "ChromaticAberration");
+        }
+        else
+        {
+            Add(SrpPostProcessPassId.DepthOfField, PostFxEffectFlags.DepthOfField, "DepthOfField");
+            Add(SrpPostProcessPassId.MotionBlur, PostFxEffectFlags.MotionBlur, "MotionBlur");
+            Add(SrpPostProcessPassId.PaniniProjection, PostFxEffectFlags.PaniniProjection, "PaniniProjection");
+            Add(SrpPostProcessPassId.AutoExposure, PostFxEffectFlags.AutoExposure, "AutoExposure");
+            Add(SrpPostProcessPassId.Bloom, PostFxEffectFlags.Bloom, "Bloom");
+            // URP samples the distorted UV separately for each color channel.
+            Add(SrpPostProcessPassId.LensDistortion, PostFxEffectFlags.LensDistortion, "LensDistortion");
+            Add(SrpPostProcessPassId.ChromaticAberration, PostFxEffectFlags.ChromaticAberration, "ChromaticAberration");
+        }
+
+        Add(SrpPostProcessPassId.Vignette, PostFxEffectFlags.Vignette, "Vignette");
+        Add(SrpPostProcessPassId.WhiteBalance, PostFxEffectFlags.WhiteBalance, "WhiteBalance");
+        Add(SrpPostProcessPassId.ColorAdjustments, PostFxEffectFlags.ColorAdjustments, "ColorAdjustments");
+        Add(SrpPostProcessPassId.ChannelMixer, PostFxEffectFlags.ChannelMixer, "ChannelMixer");
+        Add(SrpPostProcessPassId.SplitToning, PostFxEffectFlags.SplitToning, "SplitToning");
+        Add(SrpPostProcessPassId.LiftGammaGain, PostFxEffectFlags.LiftGammaGain, "LiftGammaGain");
+        Add(SrpPostProcessPassId.ShadowsMidtonesHighlights, PostFxEffectFlags.ShadowsMidtonesHighlights, "ShadowsMidtonesHighlights");
+        Add(SrpPostProcessPassId.ColorCurves, PostFxEffectFlags.ColorCurves, "ColorCurves");
+        Add(SrpPostProcessPassId.ColorLookup, PostFxEffectFlags.ColorLookup, "ColorLookup");
+        Add(SrpPostProcessPassId.Tonemapping, PostFxEffectFlags.Tonemapping, "Tonemapping");
+        Add(SrpPostProcessPassId.FilmGrain, PostFxEffectFlags.FilmGrain, "FilmGrain");
+        Add(SrpPostProcessPassId.Dithering, PostFxEffectFlags.Dithering, "Dithering");
+        return stages;
+    }
+
     internal static IReadOnlyList<SrpPostProcessPassId> GetOrderedPassSequence(
         RenderPipelineKind pipeline,
         int majorVersion,
         int minorVersion,
         in EvaluatedSrpExtendedPostProcess state)
     {
-        var order = new List<SrpPostProcessPassId>(6);
-        if (state.DepthOfField.IsActive) order.Add(SrpPostProcessPassId.DepthOfField);
-        if (state.MotionBlur.IsActive) order.Add(SrpPostProcessPassId.MotionBlur);
+        PostFxEffectFlags active = PostFxEffectFlags.None;
+        if (state.DepthOfField.IsActive) active |= PostFxEffectFlags.DepthOfField;
+        if (state.MotionBlur.IsActive) active |= PostFxEffectFlags.MotionBlur;
+        if (state.LensDistortion.IsActive) active |= PostFxEffectFlags.LensDistortion;
+        if (state.ChromaticAberration.IsActive) active |= PostFxEffectFlags.ChromaticAberration;
+        if (state.ColorGrading.IsActive) active |= PostFxEffectFlags.SplitToning;
+        if (state.FilmGrain.IsActive) active |= PostFxEffectFlags.FilmGrain;
 
-        if (pipeline == RenderPipelineKind.Hdrp)
+        var plan = BuildCanonicalExecutionPlan(pipeline, majorVersion, minorVersion, isPostProcessingV1: false, availableEffects: active);
+        var order = new List<SrpPostProcessPassId>(plan.Count);
+        for (int i = 0; i < plan.Count; i++)
         {
-            // HDRP 7-17 UberPost: DoF -> MotionBlur -> LensDistortion -> ChromaticAberration -> ColorGrading -> FilmGrain.
-            if (state.LensDistortion.IsActive) order.Add(SrpPostProcessPassId.LensDistortion);
-            if (state.ChromaticAberration.IsActive) order.Add(SrpPostProcessPassId.ChromaticAberration);
-            if (state.ColorGrading.IsActive) order.Add(SrpPostProcessPassId.ColorGrading);
-            if (state.FilmGrain.IsActive) order.Add(SrpPostProcessPassId.FilmGrain);
-        }
-        else
-        {
-            // URP 7-17 UberPost: DoF -> MotionBlur -> (URP 14+: LensDistortion before CA) -> ColorGrading -> FilmGrain.
-            bool urp14OrNewer = majorVersion >= 6000 || majorVersion >= 2022 || (majorVersion is >= 14 and < 1000);
-            if (urp14OrNewer)
+            var id = plan[i].PassId;
+            if (id == SrpPostProcessPassId.SplitToning)
             {
-                if (state.LensDistortion.IsActive) order.Add(SrpPostProcessPassId.LensDistortion);
-                if (state.ChromaticAberration.IsActive) order.Add(SrpPostProcessPassId.ChromaticAberration);
+                order.Add(SrpPostProcessPassId.ColorGrading);
             }
             else
             {
-                if (state.ChromaticAberration.IsActive) order.Add(SrpPostProcessPassId.ChromaticAberration);
-                if (state.LensDistortion.IsActive) order.Add(SrpPostProcessPassId.LensDistortion);
+                order.Add(id);
             }
-            if (state.ColorGrading.IsActive) order.Add(SrpPostProcessPassId.ColorGrading);
-            if (state.FilmGrain.IsActive) order.Add(SrpPostProcessPassId.FilmGrain);
         }
-
         return order;
     }
 
@@ -471,14 +558,28 @@ internal static class SrpExtendedPostProcessEvaluator
         var ld = state.LensDistortion;
         var ca = state.ChromaticAberration;
         var fg = state.FilmGrain;
-        float theta = MathF.Acos(Math.Clamp(1f - MathF.Abs(ld.Intensity), 0f, 1f));
-        float rcpScale = 1f / MathF.Max(ld.Scale, 0.01f);
+        float safeIntensity = float.IsFinite(ld.Intensity) ? Math.Clamp(ld.Intensity, -1f, 1f) : 0f;
+        float amount = 1.6f * MathF.Max(MathF.Abs(safeIntensity * 100f), 1f);
+        float theta = MathF.Min(160f, amount) * (MathF.PI / 180f);
+        float sigma = 2f * MathF.Tan(theta * 0.5f);
+        float safeScale = float.IsFinite(ld.Scale) && ld.Scale > 0f ? ld.Scale : 1f;
+        float rcpScale = 1f / safeScale;
+        float grainScale = fg.LookupType switch
+        {
+            AdvancedFilmGrainType.Thin1 or AdvancedFilmGrainType.Thin2 => 1.0f,
+            AdvancedFilmGrainType.Large01 or AdvancedFilmGrainType.Large02 => 2.5f,
+            _ => 1.5f
+        };
         var finalCb = new AdvancedFinalPostFxCb
         {
             LensP1 = new NumericsVector4(ld.Center.X * 2f - 1f, ld.Center.Y * 2f - 1f, MathF.Max(ld.XMultiplier, 1e-4f), MathF.Max(ld.YMultiplier, 1e-4f)),
-            LensP2 = new NumericsVector4(ld.Intensity >= 0f ? theta : 1f / MathF.Max(theta, 1e-4f), rcpScale, ld.Intensity, aspect),
-            CaAndGrain0 = new NumericsVector4(ca.Intensity, ca.MaxSamples, fg.Intensity, fg.Response),
-            ScreenAndSeed = new NumericsVector4(w, h, (int)fg.LookupType, seed)
+            LensP2 = new NumericsVector4(safeIntensity >= 0f ? theta : 1f / MathF.Max(theta, 1e-4f), sigma, rcpScale, safeIntensity * 100f),
+            CaAndGrain0 = new NumericsVector4(
+                ca.IsActive ? MathF.Max(ca.Intensity, 0f) : 0f,
+                fg.IsActive ? MathF.Max(fg.Intensity, 0f) : 0f,
+                Math.Clamp(fg.Response, 0f, 1f),
+                grainScale),
+            ScreenAndSeed = new NumericsVector4(w, h, seed, ld.IsActive ? 1f : 0f)
         };
 
         var smh = state.ColorGrading.ShadowsMidtonesHighlights;
@@ -594,9 +695,9 @@ internal static class SrpExtendedPostProcessEvaluator
         in EvaluatedSrpExtendedDof dof)
     {
         bool hasDepth = depth.Length >= w * h;
-        int radiusLimit = Math.Clamp((int)MathF.Ceiling(dof.MaxRadius), 1, 6);
-        int samples = dof.Mode == AdvancedDofMode.Bokeh ? Math.Clamp(dof.BladeCount, 3, 9) : 8;
-        if (dof.HighQualitySampling) samples = Math.Min(samples * 2, 16);
+        int radiusLimit = Math.Max(1, (int)MathF.Ceiling(dof.MaxRadius));
+        int samples = dof.Mode == AdvancedDofMode.Bokeh ? Math.Max(3, dof.BladeCount) : 8;
+        if (dof.HighQualitySampling) samples *= 2;
 
         for (int y = 0; y < h; y++)
         {
@@ -746,23 +847,48 @@ internal static class SrpExtendedPostProcessEvaluator
 
     internal static void ApplyColorGradingInPlace(Span<NumericsVector4> pixels, in EvaluatedSrpExtendedColorGrading cg)
     {
+        static float Rec709Luma(NumericsVector3 v) => v.X * 0.2126729f + v.Y * 0.7151522f + v.Z * 0.0721750f;
+        static NumericsVector3 SafeRgb(NumericsVector4 v) => new(
+            float.IsFinite(v.X) ? MathF.Max(0f, v.X) : 1f,
+            float.IsFinite(v.Y) ? MathF.Max(0f, v.Y) : 1f,
+            float.IsFinite(v.Z) ? MathF.Max(0f, v.Z) : 1f);
+        static float SafeW(NumericsVector4 v) => float.IsFinite(v.W) ? Math.Clamp(v.W, -1f, 1f) : 0f;
+        static NumericsVector3 PrepareSmhChannel(NumericsVector4 v)
+        {
+            if (v == NumericsVector4.One) return NumericsVector3.One;
+            var rgb = SafeRgb(v);
+            float w = SafeW(v);
+            float wScale = w < 0f ? w * 0.89f : w * 0.5f;
+            return NumericsVector3.Max(rgb + new NumericsVector3(wScale), NumericsVector3.Zero);
+        }
+
         var lgg = cg.LiftGammaGain;
         var smh = cg.ShadowsMidtonesHighlights;
         var st = cg.SplitToning;
 
-        var lift = new NumericsVector3(lgg.Lift.X - 1f, lgg.Lift.Y - 1f, lgg.Lift.Z - 1f) + new NumericsVector3(lgg.Lift.W);
-        var gamma = new NumericsVector3(
-            1f / MathF.Max(lgg.Gamma.X + lgg.Gamma.W, 1e-4f),
-            1f / MathF.Max(lgg.Gamma.Y + lgg.Gamma.W, 1e-4f),
-            1f / MathF.Max(lgg.Gamma.Z + lgg.Gamma.W, 1e-4f));
-        var gain = new NumericsVector3(
-            MathF.Max(lgg.Gain.X + lgg.Gain.W, 0f),
-            MathF.Max(lgg.Gain.Y + lgg.Gain.W, 0f),
-            MathF.Max(lgg.Gain.Z + lgg.Gain.W, 0f));
+        var liftRgb = SafeRgb(lgg.Lift);
+        float liftLum = Rec709Luma(liftRgb);
+        var lift = ((liftRgb - new NumericsVector3(liftLum)) + new NumericsVector3(SafeW(lgg.Lift))) * 0.15f;
 
-        var sCol = new NumericsVector3(smh.Shadows.X, smh.Shadows.Y, smh.Shadows.Z);
-        var mCol = new NumericsVector3(smh.Midtones.X, smh.Midtones.Y, smh.Midtones.Z);
-        var hCol = new NumericsVector3(smh.Highlights.X, smh.Highlights.Y, smh.Highlights.Z);
+        var gammaRgb = SafeRgb(lgg.Gamma);
+        float gammaLum = Rec709Luma(gammaRgb);
+        var gammaRaw = (gammaRgb - new NumericsVector3(gammaLum)) + new NumericsVector3(SafeW(lgg.Gamma) + 1f);
+        var invGamma = new NumericsVector3(
+            1f / MathF.Max(gammaRaw.X, 0.01f),
+            1f / MathF.Max(gammaRaw.Y, 0.01f),
+            1f / MathF.Max(gammaRaw.Z, 0.01f));
+
+        var gainRgb = SafeRgb(lgg.Gain);
+        float gainLum = Rec709Luma(gainRgb);
+        var gain = NumericsVector3.Max((gainRgb - new NumericsVector3(gainLum)) + new NumericsVector3(SafeW(lgg.Gain) + 1f), NumericsVector3.Zero);
+
+        var sCol = PrepareSmhChannel(smh.Shadows);
+        var mCol = PrepareSmhChannel(smh.Midtones);
+        var hCol = PrepareSmhChannel(smh.Highlights);
+        float sStart = float.IsFinite(smh.ShadowsStart) ? MathF.Max(0f, smh.ShadowsStart) : 0f;
+        float sEnd = float.IsFinite(smh.ShadowsEnd) ? MathF.Max(sStart + 1e-4f, smh.ShadowsEnd) : MathF.Max(sStart + 1e-4f, 0.3f);
+        float hStart = float.IsFinite(smh.HighlightsStart) ? MathF.Max(0f, smh.HighlightsStart) : 0.55f;
+        float hEnd = float.IsFinite(smh.HighlightsEnd) ? MathF.Max(hStart + 1e-4f, smh.HighlightsEnd) : MathF.Max(hStart + 1e-4f, 1f);
         float balance = st.Balance * 0.01f;
 
         for (int i = 0; i < pixels.Length; i++)
@@ -772,17 +898,17 @@ internal static class SrpExtendedPostProcessEvaluator
                 MathF.Max(pixels[i].Y, 0f),
                 MathF.Max(pixels[i].Z, 0f));
 
-            // Lift-Gamma-Gain.
+            // Lift-Gamma-Gain (luminance-offset trackball matching GPU resolve).
             c = c * gain + lift;
             c = new NumericsVector3(
-                MathF.Pow(MathF.Max(c.X, 0f), gamma.X),
-                MathF.Pow(MathF.Max(c.Y, 0f), gamma.Y),
-                MathF.Pow(MathF.Max(c.Z, 0f), gamma.Z));
+                MathF.Pow(MathF.Max(c.X, 0f), invGamma.X),
+                MathF.Pow(MathF.Max(c.Y, 0f), invGamma.Y),
+                MathF.Pow(MathF.Max(c.Z, 0f), invGamma.Z));
 
-            // Shadows-Midtones-Highlights.
-            float luma = 0.2126f * c.X + 0.7152f * c.Y + 0.0722f * c.Z;
-            float sWeight = 1f - SmoothStep(smh.ShadowsStart, smh.ShadowsEnd, luma);
-            float hWeight = SmoothStep(smh.HighlightsStart, smh.HighlightsEnd, luma);
+            // Shadows-Midtones-Highlights (including .W luminance offset matching GPU resolve).
+            float luma = Rec709Luma(c);
+            float sWeight = 1f - SmoothStep(sStart, sEnd, luma);
+            float hWeight = SmoothStep(hStart, hEnd, luma);
             float mWeight = MathF.Max(0f, 1f - sWeight - hWeight);
             c = c * sCol * sWeight + c * mCol * mWeight + c * hCol * hWeight;
 

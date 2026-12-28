@@ -675,14 +675,44 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             AddTextureId(ids, _hdrpMotionVectorsTexture);
             AddTextureId(ids, _hdrpMotionVectorsArray);
             AddTextureId(ids, _hdrpAoScratch);
+            AddTextureId(ids, _urpAoScratch);
             AddTextureId(ids, _hdrpAoTexture);
             AddTextureId(ids, _urpAoTexture);
             AddTextureId(ids, _urpCameraNormalsTexture);
             AddTextureId(ids, _urpRenderingLayersTexture);
             AddTextureId(ids, _hdrpExposureTexture);
+            if (_exposureHistories != null)
+            {
+                foreach (var history in _exposureHistories.Values)
+                {
+                    AddTextureId(ids, history.Texture);
+                }
+            }
             AddTextureId(ids, _prevHiZTexture);
             AddTextureId(ids, _currHiZTexture);
             AddTextureId(ids, _scratchHiZTexture);
+            AddTextureId(ids, _ssrColorPyramid);
+            if (_litSsrTargets != null)
+            {
+                for (int i = 0; i < _litSsrTargets.Length; i++)
+                {
+                    AddTextureId(ids, _litSsrTargets[i]);
+                }
+            }
+            if (_subsurfaceSsrTargets != null)
+            {
+                for (int i = 0; i < _subsurfaceSsrTargets.Length; i++)
+                {
+                    AddTextureId(ids, _subsurfaceSsrTargets[i]);
+                }
+            }
+            if (_ssrDepthLevels != null)
+            {
+                for (int i = 0; i < _ssrDepthLevels.Length; i++)
+                {
+                    AddTextureId(ids, _ssrDepthLevels[i]);
+                }
+            }
             AddTextureId(ids, _planarReflColor);
             AddTextureId(ids, _planarReflDepth);
             AddTextureId(ids, _planarGbuffer0);
@@ -691,6 +721,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             AddTextureId(ids, _planarGbuffer3);
             AddTextureId(ids, _planarHdrpLightLayer);
             AddTextureId(ids, _planarGammaTarget);
+            for (int i = 0; i < _planarProbeSlots.Count; i++)
+            {
+                var slot = _planarProbeSlots[i];
+                AddTextureId(ids, slot.Color);
+                AddTextureId(ids, slot.Depth);
+                AddTextureId(ids, slot.Gbuffer0);
+                AddTextureId(ids, slot.Gbuffer1);
+                AddTextureId(ids, slot.Gbuffer2);
+                AddTextureId(ids, slot.Gbuffer3);
+                AddTextureId(ids, slot.HdrpLightLayer);
+                AddTextureId(ids, slot.GammaTarget);
+            }
             AddTextureId(ids, _apvShL0Tex);
             AddTextureId(ids, _apvShL1XTex);
             AddTextureId(ids, _apvShL1YTex);
@@ -706,11 +748,47 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 AddTextureId(ids, _lppvVolumesList[i].TextureHandle);
             }
+            AddTextureId(ids, _fogDensityA);
+            AddTextureId(ids, _fogDensityB);
             AddTextureId(ids, _volumetricFogFroxel3D);
+            AddTextureId(ids, _volumetricFogFroxelHistory3D);
+            AddTextureId(ids, _volumetricFogBlack3D);
+            AddTextureId(ids, _refractionOutputTex);
+            AddTextureId(ids, _refractionParamsTex);
+            AddTextureId(ids, _refractionTintTex);
+            AddTextureId(ids, _reflectionNormalTex);
+            AddTextureId(ids, _refractionDepthTex);
             AddTextureId(ids, _pickColorTarget);
             AddTextureId(ids, _pickDepthTarget);
             AddTextureId(ids, _pickPackedTarget);
-            AddTextureId(ids, _advPostFxLdrScratch);
+            AddTextureId(ids, _postFxWhite2D);
+            AddTextureId(ids, _postFxNeutralLut2D);
+            AddTextureId(ids, _postFxNeutralLut3D);
+            AddTextureId(ids, _postFxNeutralCurvesTex);
+            AddTextureId(ids, _postFxColorCurvesTex);
+            AddTextureId(ids, _postFxHdrScratchA);
+            AddTextureId(ids, _postFxHdrScratchB);
+            AddTextureId(ids, _postFxLinearScratch);
+            AddTextureId(ids, _postFxDofOutput);
+            AddTextureId(ids, _postFxMotionBlurOutput);
+            AddTextureId(ids, _preTonemapHdrTarget);
+            if (_postFxTextures != null)
+            {
+                foreach (var entry in _postFxTextures.Values)
+                {
+                    AddTextureId(ids, entry.Gpu.Image);
+                }
+            }
+            for (int i = 0; i < _bloomMipCount && i < _hdrpBloomDown.Length; i++)
+            {
+                AddTextureId(ids, _hdrpBloomDown[i]);
+            }
+            for (int i = 0; i < _bloomMipCount - 1 && i < _hdrpBloomUp.Length; i++)
+            {
+                AddTextureId(ids, _hdrpBloomUp[i]);
+            }
+            AddTextureId(ids, _diagPrePostTarget);
+            AddTextureId(ids, _diagSsaoVisTex);
             AddTextureId(ids, _hdrpSkyStripTarget);
             AddTextureId(ids, _expMeter128);
             AddTextureId(ids, _expMeter32);
