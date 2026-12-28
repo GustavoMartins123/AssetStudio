@@ -1622,7 +1622,7 @@ public sealed class HdrpRenderPipelineFidelityTests(ITestOutputHelper output)
     [Fact]
     public void SqliteSceneCacheV37_RoundTripsAllHdrpCameraLightExposureDiffusionVolumeAndCustomPassFields()
     {
-        Assert.Equal(42, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        Assert.Equal(43, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
         var camOverrideFrame = new Scene3DHdrpFrameSettings(
             LightLayers: true, Decals: true, DecalBufferCount: 4, DecalSurfaceGradient: true,

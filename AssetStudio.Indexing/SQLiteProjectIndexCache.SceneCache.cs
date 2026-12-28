@@ -130,7 +130,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 3;
-        internal const int Scene3DLayoutCacheFormatVersion = 42;
+        internal const int Scene3DLayoutCacheFormatVersion = 43;
         private const int LegacySceneHierarchyCacheFormatVersion = 2;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
@@ -3842,6 +3842,17 @@ namespace AssetStudio.Indexing
                 WriteNullableFloat(bw, fog.MaximumHeight);
                 WriteNullableFloat(bw, fog.MeanFreePath);
                 WriteNullableBool(bw, fog.EnableVolumetricFog);
+                WriteNullableVec3(bw, fog.AlbedoLinear);
+                WriteNullableFloat(bw, fog.Anisotropy);
+                WriteNullableFloat(bw, fog.DepthExtent);
+                WriteNullableFloat(bw, fog.SliceDistributionUniformity);
+                WriteNullableFloat(bw, fog.GlobalLightProbeDimmer);
+                WriteNullableInt(bw, fog.FogControlMode);
+                WriteNullableFloat(bw, fog.ScreenResolutionPercentage);
+                WriteNullableInt(bw, fog.VolumeSliceCount);
+                WriteNullableFloat(bw, fog.VolumetricFogBudget);
+                WriteNullableFloat(bw, fog.ResolutionDepthRatio);
+                WriteNullableBool(bw, fog.DirectionalLightsOnly);
             }
             if (volume.Bloom is { } bloom)
             {
@@ -4088,7 +4099,20 @@ namespace AssetStudio.Indexing
                     ReadNullableFloat(br),
                     ReadNullableFloat(br),
                     ReadNullableFloat(br),
-                    ReadNullableBool(br));
+                    ReadNullableBool(br))
+                {
+                    AlbedoLinear = ReadNullableVec3(br),
+                    Anisotropy = ReadNullableFloat(br),
+                    DepthExtent = ReadNullableFloat(br),
+                    SliceDistributionUniformity = ReadNullableFloat(br),
+                    GlobalLightProbeDimmer = ReadNullableFloat(br),
+                    FogControlMode = ReadNullableInt(br),
+                    ScreenResolutionPercentage = ReadNullableFloat(br),
+                    VolumeSliceCount = ReadNullableInt(br),
+                    VolumetricFogBudget = ReadNullableFloat(br),
+                    ResolutionDepthRatio = ReadNullableFloat(br),
+                    DirectionalLightsOnly = ReadNullableBool(br)
+                };
             }
             if ((flags & (1 << 10)) != 0)
             {

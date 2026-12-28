@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.VisualComparison;
+using AssetStudio.Indexing;
 using AssetStudio.Models;
 using Xunit;
 using Xunit.Abstractions;
@@ -48,6 +49,8 @@ public sealed class AtmosphereAndVolumeResolutionFidelityTests(ITestOutputHelper
         public Vec4 PrevMediumAndDistrib;
         public Vec4 ScreenExtra;
         public Vec4 PrevCamForward;
+        public Vec4 AnalyticFogColorAndMode;
+        public Vec4 AnalyticFogMipAndMaxMip;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -144,6 +147,31 @@ public sealed class AtmosphereAndVolumeResolutionFidelityTests(ITestOutputHelper
             VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
             VertexStride: 0,
             ColorTargetFormats: [colorFormat]));
+    }
+
+    private static GpuTextureHandle CreateSolidCube(IShaderPreviewDevice device, int size, Vec4 color)
+    {
+        byte[] faceBytes = PackRgba16Float(size, size, (_, _) => color);
+        int rowPitch = size * 8;
+        int slicePitch = rowPitch * size;
+        byte[] all = new byte[slicePitch * 6];
+        var subs = new PreviewTextureSubresource[6];
+        for (int f = 0; f < 6; f++)
+        {
+            Buffer.BlockCopy(faceBytes, 0, all, f * slicePitch, slicePitch);
+            subs[f] = new PreviewTextureSubresource(f * slicePitch, slicePitch, rowPitch, slicePitch);
+        }
+        return device.CreateTexture(
+            new PreviewTextureDesc(
+                Width: size,
+                Height: size,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.ShaderResource,
+                Dimension: ShaderPreviewTextureDimension.Cube,
+                MipLevels: 1,
+                ArraySize: 6),
+            all,
+            subs);
     }
 
     private static byte[] PackRgba16Float(int w, int h, Func<int, int, Vec4> gen)
@@ -573,6 +601,7 @@ public sealed class AtmosphereAndVolumeResolutionFidelityTests(ITestOutputHelper
                     PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
                 var black2D = CreateImmutable2DR32(device, 2, 2, (_, _) => 1f);
                 var blackExp = CreateImmutable2DHalf(device, 1, 1, (_, _) => Vec4.One);
+                var blackCube = CreateSolidCube(device, 4, new Vec4(0f, 0f, 0f, 1f));
                 var sceneColor = CreateImmutable2DHalf(device, w, h, (_, _) => new Vec4(0.1f, 0.1f, 0.1f, 1f));
                 var depthTex = CreateImmutable2DR32(device, w, h, (_, _) => 0.004f);
                 var froxelTex = device.CreateTexture(new PreviewTextureDesc(
@@ -654,7 +683,10 @@ public sealed class AtmosphereAndVolumeResolutionFidelityTests(ITestOutputHelper
                     device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, sceneColor);
                     device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, depthTex);
                     device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, froxelTex);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, blackExp);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, blackCube);
                     device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, linearSamp);
+                    device.SetSampler(ShaderPreviewProgramKind.Pixel, 2, linearSamp);
                     device.DrawVertices(3);
                     device.ClearBindings();
                     byte[] px = device.ReadPixels(rt, w, h, PreviewTextureFormat.Rgba16Float);
@@ -728,6 +760,8 @@ public sealed class AtmosphereAndVolumeResolutionFidelityTests(ITestOutputHelper
                 device.DestroyTexture(sceneColor);
                 device.DestroyTexture(blackExp);
                 device.DestroyTexture(black2D);
+                device.DestroyTexture(blackCube);
+                device.DestroyTexture(blackExp);
                 device.DestroyTexture(rt);
                 device.DestroyComputePipeline(injectPipe);
                 device.DestroyGraphicsPipeline(raymarchPipe);
@@ -1016,5 +1050,177 @@ public sealed class AtmosphereAndVolumeResolutionFidelityTests(ITestOutputHelper
         var curveMid = Scene3DColorCurve.Lerp(curveA, curveB, 0.5f);
         Assert.Equal(3, curveMid.Points.Length);
         Assert.InRange(curveMid.Evaluate(1f), 0.55f, 0.65f);
+    }
+
+    [Fact]
+    public void HdrpVolumetricFog_ContinuesAnalyticHeightFogBeyondDepthExtent_AcrossBackends()
+    {
+        byte[] applyDxbc = ReadEmbeddedDxbc("SceneVolumetricFogApply.dxbc");
+        const int w = 32;
+        const int h = 32;
+        var eye = new Vec3(0f, 10f, 0f);
+        BuildCamera(MathF.PI / 3f, 1f, 0.1f, 5000f, reversedZ: true, ortho: false, eye, new Vec3(0f, 10f, 100f), out var vp, out var invVp);
+
+        // Identity froxel (zero in-scatter, transmittance = 1) isolates the analytic height fog continuation beyond DepthExtent = 0.8m.
+        byte[] identityFroxel = new byte[2 * 2 * 2 * 8];
+        for (int i = 0; i < 8; i++)
+        {
+            BitConverter.TryWriteBytes(identityFroxel.AsSpan(i * 8 + 6, 2), (Half)1f);
+        }
+
+        foreach (var backend in GetRequiredBackends())
+        {
+            using var device = CreateDevice(backend);
+            using (device.EnterContextScope())
+            {
+                var linearSamp = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+                var cbBuf = device.CreateBuffer<VolumetricFogPassCb>([default], PreviewBufferKind.Constant, mutable: true);
+                var applyPipe = CreateFullscreenPipeline(device, applyDxbc);
+                var rt = device.CreateTexture(new PreviewTextureDesc(w, h, PreviewTextureFormat.Rgba16Float,
+                    PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+                var sceneColor = CreateImmutable2DHalf(device, w, h, (_, _) => new Vec4(1.0f, 1.0f, 1.0f, 1.0f));
+                var skyDepth = CreateImmutable2DR32(device, w, h, (_, _) => 0.0f);
+                var froxelTex = CreateImmutable3DHalf(device, 2, 2, 2, identityFroxel);
+                var expTex = CreateImmutable2DHalf(device, 1, 1, (_, _) => new Vec4(2.0f, 0.5f, 0f, 0f));
+                var skyCube = CreateSolidCube(device, 4, new Vec4(0.2f, 0.6f, 0.8f, 1.0f));
+
+                Vec4 RenderWithMode(float analyticMode, Vec3 fogColor, float exposureScale)
+                {
+                    float invScaleH = MathF.Log(1000f) / 500f;
+                    var cb = new VolumetricFogPassCb
+                    {
+                        InvViewProj = invVp,
+                        ShadowMatrix = Mat4.Identity,
+                        PrevViewProj = vp,
+                        CameraPosAndNear = new Vec4(eye, 0.1f),
+                        Params0 = new Vec4(1f / 250f, 0f, invScaleH, 0.8f),
+                        Params1 = new Vec4(0f, 0.75f, 0.5f, 0f),
+                        AlbedoAndMaxDist = new Vec4(1f, 1f, 1f, 5000f),
+                        MainLightDirAndShadow = new Vec4(0f, 0.866f, 0.5f, 0f),
+                        MainLightColorAndExposure = new Vec4(1f, 1f, 1f, exposureScale),
+                        AmbientColor = Vec4.Zero,
+                        GridDims = new Vec4(2f, 2f, 2f, 0.5f),
+                        ScreenAndOrtho = new Vec4(w, h, 1f / w, 0f),
+                        CountsAndFlags = new Vec4(0f, 0f, 1f, 0f),
+                        PrevCameraPosAndFar = new Vec4(eye, 5000f),
+                        PrevMediumAndDistrib = new Vec4(0.1f, 0.8f, 0.75f, 0f),
+                        ScreenExtra = new Vec4(1f / h, 0f, 2f, 0f),
+                        PrevCamForward = new Vec4(0f, 0f, 1f, 0f),
+                        AnalyticFogColorAndMode = new Vec4(fogColor, analyticMode),
+                        AnalyticFogMipAndMaxMip = new Vec4(0f, 1000f, 0.5f, 0f)
+                    };
+                    device.UpdateBuffer<VolumetricFogPassCb>(cbBuf, [cb]);
+
+                    device.SetRenderPass(new PreviewRenderPassDesc(rt, default, applyPipe, 0, 0, w, h));
+                    device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                    device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, cbBuf);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, sceneColor);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, skyDepth);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, froxelTex);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, expTex);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, skyCube);
+                    device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, linearSamp);
+                    device.SetSampler(ShaderPreviewProgramKind.Pixel, 2, linearSamp);
+                    device.DrawVertices(3);
+                    device.ClearBindings();
+                    byte[] px = device.ReadPixels(rt, w, h, PreviewTextureFormat.Rgba16Float);
+                    AssertAllFinite(px, $"HdrpFarFog/{backend.Kind}/mode={analyticMode}");
+                    return ReadHalfPixel(px, w, w / 2, h / 2);
+                }
+
+                Vec4 clampedOnly = RenderWithMode(0f, new Vec3(0.05f, 0.15f, 0.10f), 1f);
+                Vec4 constantFar = RenderWithMode(1f, new Vec3(0.05f, 0.15f, 0.10f), -1f);
+                Vec4 skyColorFar = RenderWithMode(2f, Vec3.One, 1f);
+
+                Assert.InRange(clampedOnly.X, 0.98f, 1.02f);
+                // With DepthExtent=0.8m, MeanFreePath=250m, MaxFogDistance=5000m and GPU auto-exposure=2.0,
+                // horizon sky must converge to pre-exposed ConstantColor (0.10, 0.30, 0.20) instead of staying at white (1,1,1).
+                Assert.InRange(constantFar.X, 0.08f, 0.14f);
+                Assert.InRange(constantFar.Y, 0.26f, 0.34f);
+                Assert.InRange(constantFar.Z, 0.17f, 0.24f);
+                // SkyColor mode must sample the bound sky cubemap (0.2, 0.6, 0.8).
+                Assert.InRange(skyColorFar.X, 0.17f, 0.24f);
+                Assert.InRange(skyColorFar.Y, 0.55f, 0.65f);
+                Assert.InRange(skyColorFar.Z, 0.74f, 0.85f);
+
+                device.DestroyTexture(skyCube);
+                device.DestroyTexture(expTex);
+                device.DestroyTexture(froxelTex);
+                device.DestroyTexture(skyDepth);
+                device.DestroyTexture(sceneColor);
+                device.DestroyTexture(rt);
+                device.DestroyGraphicsPipeline(applyPipe);
+                device.DestroyBuffer(cbBuf);
+                device.DestroySampler(linearSamp);
+            }
+        }
+    }
+
+    [Fact]
+    public void SqliteSceneCache_RoundTripsHdrpVolumetricFogParameters()
+    {
+        var fogOverride = new Scene3DHdrpFogOverride(
+            Enabled: true,
+            ColorMode: 0,
+            ColorLinear: new Vec3(0.005f, 0.008f, 0.006f),
+            TintLinear: new Vec3(0.5f, 0.8f, 1.0f),
+            MaxFogDistance: 5000f,
+            MipFogMaxMip: 0.5f,
+            MipFogNear: 0f,
+            MipFogFar: 1000f,
+            BaseHeight: 0f,
+            MaximumHeight: 500f,
+            MeanFreePath: 250f,
+            EnableVolumetricFog: true)
+        {
+            AlbedoLinear = new Vec3(0.9f, 0.95f, 1.0f),
+            Anisotropy = 0.35f,
+            DepthExtent = 0.7f,
+            SliceDistributionUniformity = 0.75f,
+            GlobalLightProbeDimmer = 0.5f,
+            FogControlMode = 0,
+            ScreenResolutionPercentage = 12.5f,
+            VolumeSliceCount = 64,
+            VolumetricFogBudget = 0.166f,
+            ResolutionDepthRatio = 0.5f,
+            DirectionalLightsOnly = true
+        };
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = "HDRP",
+            HdrpVolumes = new Scene3DHdrpVolumeStack(
+                null,
+                [new Scene3DHdrpVolume(true, 10f, 1f, 0f, 0, Fog: fogOverride)])
+        };
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "HdrpVolFogCache",
+            BoundsMin = new Vec3(-1f),
+            BoundsMax = new Vec3(1f),
+            FocusBoundsMin = new Vec3(-1f),
+            FocusBoundsMax = new Vec3(1f),
+            Items = [],
+            SceneLights = [],
+            Environment = env
+        };
+
+        byte[] blob = SQLiteProjectIndexCache.SerializeScene3DLayoutBlob(snapshot, out _);
+        var restored = SQLiteProjectIndexCache.DeserializeScene3DLayoutBlob(blob, "hdrp_fog_roundtrip");
+
+        Assert.NotNull(restored?.Environment?.HdrpVolumes);
+        var restoredFog = Assert.Single(restored!.Environment!.HdrpVolumes!.Volumes).Fog;
+        Assert.NotNull(restoredFog);
+        Assert.Equal(fogOverride.MeanFreePath, restoredFog!.MeanFreePath);
+        Assert.Equal(fogOverride.DepthExtent, restoredFog.DepthExtent);
+        Assert.Equal(fogOverride.AlbedoLinear, restoredFog.AlbedoLinear);
+        Assert.Equal(fogOverride.Anisotropy, restoredFog.Anisotropy);
+        Assert.Equal(fogOverride.SliceDistributionUniformity, restoredFog.SliceDistributionUniformity);
+        Assert.Equal(fogOverride.GlobalLightProbeDimmer, restoredFog.GlobalLightProbeDimmer);
+        Assert.Equal(fogOverride.FogControlMode, restoredFog.FogControlMode);
+        Assert.Equal(fogOverride.ScreenResolutionPercentage, restoredFog.ScreenResolutionPercentage);
+        Assert.Equal(fogOverride.VolumeSliceCount, restoredFog.VolumeSliceCount);
+        Assert.Equal(fogOverride.VolumetricFogBudget, restoredFog.VolumetricFogBudget);
+        Assert.Equal(fogOverride.ResolutionDepthRatio, restoredFog.ResolutionDepthRatio);
+        Assert.Equal(fogOverride.DirectionalLightsOnly, restoredFog.DirectionalLightsOnly);
     }
 }

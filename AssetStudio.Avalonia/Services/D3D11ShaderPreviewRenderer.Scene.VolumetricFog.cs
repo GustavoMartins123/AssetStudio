@@ -49,6 +49,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public Vec4 PrevMediumAndDistrib;
             public Vec4 ScreenExtra;
             public Vec4 PrevCamForward;
+            public Vec4 AnalyticFogColorAndMode;
+            public Vec4 AnalyticFogMipAndMaxMip;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -521,6 +523,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             // Directional scattering uses unit-mean phase in HLSL; local candela lights apply 1 / (4*PI) in HLSL.
             var light = VolumetricDirectionalRadiance(frameCtx.SceneLighting);
             var ambient = frameCtx.IsHdrpScene && !frameCtx.HasHdrpSky ? Vec3.Zero : frameCtx.AmbientEquatorLinear;
+            bool hdrpFarFog = frameCtx.IsHdrpScene && frameCtx.HdrpFog.Enabled;
+            var hdrpFog = frameCtx.HdrpFog;
 
             var cb = new VolumetricFogPassCb
             {
@@ -548,7 +552,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     historyValid ? _volumetricFogPrevSliceUniformity : sliceUniformity,
                     0f),
                 ScreenExtra = new Vec4(1f / Math.Max(1, frameCtx.Height), hasShadow ? 1f : 0f, VolumetricFogGridD, _fogNeedsDensityPass ? 1f : 0f),
-                PrevCamForward = new Vec4(historyValid ? _volumetricFogPrevForward : Vec3.UnitZ, 0f)
+                PrevCamForward = new Vec4(historyValid ? _volumetricFogPrevForward : Vec3.UnitZ, 0f),
+                AnalyticFogColorAndMode = hdrpFarFog
+                    ? new Vec4(hdrpFog.FogColor.X, hdrpFog.FogColor.Y, hdrpFog.FogColor.Z, hdrpFog.ColorMode == 1 ? 2f : 1f)
+                    : default,
+                AnalyticFogMipAndMaxMip = hdrpFarFog
+                    ? new Vec4(hdrpFog.MipFogParameters.X, hdrpFog.MipFogParameters.Y, hdrpFog.MipFogParameters.Z, SkyboxCubemapMips - 1)
+                    : default
             };
             _lastVolumetricFogCb = cb;
             _device.UpdateBuffer<VolumetricFogPassCb>(_volumetricFogCb, [cb]);
@@ -612,6 +622,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 if (!skipApply)
                 {
+                    var applySkyCube = frameCtx.HdrpSkyCube.IsValid ? frameCtx.HdrpSkyCube : EnsureHdrpBlackCube();
                     _device.SetRenderPass(new PreviewRenderPassDesc(
                         ColorTarget: _target,
                         DepthTarget: default,
@@ -625,7 +636,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
                     _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Image);
                     _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _volumetricFogFroxel3D);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, expTex);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, applySkyCube);
                     _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, 2, EnsureLinearClampSampler());
                     _device.DrawVertices(3);
                     _device.ClearBindings();
                     LastFrameAdvancedPostFxPassCount++;
@@ -693,6 +707,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var depthTex = _depthTexture.IsValid ? _depthTexture : _depthCopy.Image;
             if (useFroxel)
             {
+                var expTex = _hdrpExposureTexture.IsValid ? _hdrpExposureTexture : EnsureHdrpNeutralAutoExpTexture();
+                var applySkyCube = frameCtx.HdrpSkyCube.IsValid ? frameCtx.HdrpSkyCube : EnsureHdrpBlackCube();
                 _device.SetRenderPass(new PreviewRenderPassDesc(
                     ColorTarget: target,
                     DepthTarget: default,
@@ -706,7 +722,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, depthTex);
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _volumetricFogFroxel3D);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, expTex);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, applySkyCube);
                 _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 2, EnsureLinearClampSampler());
                 _device.DrawVertices(3);
             }
             else

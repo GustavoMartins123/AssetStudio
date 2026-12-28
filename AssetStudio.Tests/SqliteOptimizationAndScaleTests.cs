@@ -683,7 +683,7 @@ namespace AssetStudio.Tests
         public void SceneCache_RoundTripsOver32767UniqueFileNames_AndDecodesLegacyV2Hierarchy()
         {
             Assert.Equal(3, SQLiteProjectIndexCache.SceneHierarchyCacheFormatVersion);
-            Assert.Equal(42, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+            Assert.Equal(43, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
             const int nodeCount = 33_000;
             var roots = new List<GameObjectNode>(nodeCount);
