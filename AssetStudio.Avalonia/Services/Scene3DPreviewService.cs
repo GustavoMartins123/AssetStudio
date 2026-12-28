@@ -1,12 +1,14 @@
 #nullable enable
 using System;
 using System.Buffers;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Scene3D;
 
 namespace AssetStudio.Avalonia.Services;
@@ -1075,8 +1077,6 @@ public static class Scene3DSceneBuilder
 {
     // Public index range. Scene maps are interned independently of per-draw texture units.
     public const int MaxSecondarySceneTextures = int.MaxValue;
-    public const int MaxSceneLights = 64;
-    public const int MaxAdditionalSceneLights = 32;
 
     private static readonly System.Numerics.Vector3 StudioKeyLightDirection =
         System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(0.50f, 0.78f, 0.38f));
@@ -1167,6 +1167,13 @@ public static class Scene3DSceneBuilder
                 return studioCached.Result;
             }
 
+            var studioProvenance = BuildLightingProvenance(
+                environment,
+                sceneLights: null,
+                lightmaps: null,
+                useSceneLights: false,
+                usingSceneLights: false,
+                studioSunSubstituted: true);
             var studioResult = new Scene3DEffectiveLighting(
                 StudioKeyLightDirection,
                 StudioKeyLightColor,
@@ -1179,7 +1186,8 @@ public static class Scene3DSceneBuilder
                 AdditionalLights = Array.Empty<Scene3DLightInfo>(),
                 MainLightInfo = null,
                 Environment = environment,
-                UseSceneLights = false
+                UseSceneLights = false,
+                Provenance = studioProvenance
             };
 
             Volatile.Write(
@@ -1257,16 +1265,13 @@ public static class Scene3DSceneBuilder
         List<Scene3DLightInfo>? activeDirectionals = null;
         List<Scene3DLightInfo>? activeOthers = null;
         bool hdrp = environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
-        // HDRP culls punctual lights against the actual render camera before uploading them.
-        int additionalLimit = hdrp ? sceneLights?.Count ?? 0 : MaxAdditionalSceneLights;
 
         if (sceneLights != null)
         {
             for (int i = 0; i < sceneLights.Count; i++)
             {
                 var light = sceneLights[i];
-                float minIntensity = hdrp ? 0f : 0.01f;
-                if (light?.IsRealtimeContributor != true || light.Intensity <= minIntensity ||
+                if (light?.IsRealtimeContributor != true ||
                     !Scene3DGroupMembership.IsActive(light.Groups, selections))
                 {
                     continue;
@@ -1299,18 +1304,20 @@ public static class Scene3DSceneBuilder
         if (activeDirectionals == null || activeDirectionals.Count == 0)
         {
             IReadOnlyList<Scene3DLightInfo> additional = activeOthers is { Count: > 0 }
-                ? (activeOthers.Count <= additionalLimit
-                    ? activeOthers.ToArray()
-                    : activeOthers.GetRange(0, additionalLimit).ToArray())
+                ? activeOthers.ToArray()
                 : Array.Empty<Scene3DLightInfo>();
 
-            if (environment != null && (environment.UsesUniversalPipeline || hdrp))
+            if (environment != null && (environment.UsesUniversalPipeline || hdrp || environment.HasRenderSettings
+                || environment.LightProbesAsset.IsValid || environment.LightingProvenance?.Lightmaps == Scene3DLightingDataSource.Original))
             {
                 return new Scene3DEffectiveLighting(System.Numerics.Vector3.UnitY, default,
                     System.Numerics.Vector3.UnitY, default, ComputeEnvironmentAmbientColor(environment),
                     UsingSceneLights: true, SummaryText: $"Scene lighting ({additional.Count} punctual lights)")
                 {
-                    AdditionalLights = additional, Environment = environment, UseSceneLights = true
+                    AdditionalLights = additional,
+                    Environment = environment,
+                    UseSceneLights = true,
+                    Provenance = BuildLightingProvenance(environment, sceneLights, lightmaps: null, useSceneLights: true, usingSceneLights: true, studioSunSubstituted: false)
                 };
             }
             return new Scene3DEffectiveLighting(
@@ -1325,7 +1332,8 @@ public static class Scene3DSceneBuilder
                 AdditionalLights = additional,
                 MainLightInfo = null,
                 Environment = environment,
-                UseSceneLights = true
+                UseSceneLights = true,
+                Provenance = BuildLightingProvenance(environment, sceneLights, lightmaps: null, useSceneLights: true, usingSceneLights: false, studioSunSubstituted: true)
             };
         }
 
@@ -1343,8 +1351,8 @@ public static class Scene3DSceneBuilder
 
         var primary = activeDirectionals[0];
         var keyDir = ResolveSurfaceToLightDirection(primary.EffectiveDirectionRH, StudioKeyLightDirection);
-        var primaryColor = ClampColor(primary.EffectiveColorRgb);
-        float keyIntensity = hdrp ? MathF.Max(0f, primary.Intensity) : Math.Clamp(primary.Intensity, 0.2f, 2.5f);
+        var primaryColor = primary.EffectiveColorRgb;
+        float keyIntensity = primary.Intensity;
         var keyColor = primaryColor * keyIntensity;
 
         System.Numerics.Vector3 fillDir;
@@ -1353,8 +1361,7 @@ public static class Scene3DSceneBuilder
         {
             var secondary = activeDirectionals[1];
             fillDir = ResolveSurfaceToLightDirection(secondary.EffectiveDirectionRH, ComputeOppositeFillDirection(keyDir));
-            float fillIntensity = hdrp ? MathF.Max(0f, secondary.Intensity * 0.5f) : Math.Clamp(secondary.Intensity * 0.5f, 0.15f, 1.0f);
-            fillColor = ClampColor(secondary.EffectiveColorRgb) * fillIntensity;
+            fillColor = secondary.EffectiveColorRgb * (secondary.Intensity * 0.5f);
         }
         else
         {
@@ -1377,18 +1384,18 @@ public static class Scene3DSceneBuilder
 
         int extraDirCount = activeDirectionals.Count - 1;
         int otherCount = activeOthers?.Count ?? 0;
-        int totalAdditional = Math.Min(additionalLimit, extraDirCount + otherCount);
+        int totalAdditional = extraDirCount + otherCount;
         IReadOnlyList<Scene3DLightInfo> additionalLights;
         if (totalAdditional > 0)
         {
             var list = new List<Scene3DLightInfo>(totalAdditional);
-            for (int i = 1; i < activeDirectionals.Count && list.Count < totalAdditional; i++)
+            for (int i = 1; i < activeDirectionals.Count; i++)
             {
                 list.Add(activeDirectionals[i]);
             }
             if (activeOthers != null)
             {
-                for (int i = 0; i < activeOthers.Count && list.Count < totalAdditional; i++)
+                for (int i = 0; i < activeOthers.Count; i++)
                 {
                     list.Add(activeOthers[i]);
                 }
@@ -1418,13 +1425,14 @@ public static class Scene3DSceneBuilder
             AdditionalLights = additionalLights,
             MainLightInfo = primary,
             Environment = environment,
-            UseSceneLights = true
+            UseSceneLights = true,
+            Provenance = BuildLightingProvenance(environment, sceneLights, lightmaps: null, useSceneLights: true, usingSceneLights: true, studioSunSubstituted: false)
         };
     }
 
     private static System.Numerics.Vector3 ComputeEnvironmentAmbientColor(Scene3DEnvironmentInfo env)
     {
-        float intensity = float.IsFinite(env.AmbientIntensity) ? Math.Clamp(env.AmbientIntensity, 0f, 8f) : 1f;
+        float intensity = float.IsFinite(env.AmbientIntensity) ? MathF.Max(env.AmbientIntensity, 0f) : 1f;
         System.Numerics.Vector3 raw;
         if (env.AmbientMode == 0 && env.AmbientProbeSh is { Length: >= SphericalHarmonicsL2.CoefficientCount } sh)
         {
@@ -1444,16 +1452,17 @@ public static class Scene3DSceneBuilder
         }
 
         return new System.Numerics.Vector3(
-            float.IsFinite(raw.X) ? Math.Clamp(raw.X, 0f, 4f) : 0.25f,
-            float.IsFinite(raw.Y) ? Math.Clamp(raw.Y, 0f, 4f) : 0.25f,
-            float.IsFinite(raw.Z) ? Math.Clamp(raw.Z, 0f, 4f) : 0.25f);
+            float.IsFinite(raw.X) ? MathF.Max(raw.X, 0f) : 0.25f,
+            float.IsFinite(raw.Y) ? MathF.Max(raw.Y, 0f) : 0.25f,
+            float.IsFinite(raw.Z) ? MathF.Max(raw.Z, 0f) : 0.25f);
     }
 
     internal static Scene3DLightInfo ExtractLightInfo(
         Light light,
         string? gameObjectName,
         in Matrix4x4 rhWorld,
-        bool effectiveGameObjectActive)
+        bool effectiveGameObjectActive,
+        Func<SerializedFile?, int, long, Scene3DAssetRef>? resolveRef = null)
     {
         var forward = System.Numerics.Vector3.TransformNormal(System.Numerics.Vector3.UnitZ, rhWorld);
         float fwdLenSq = forward.LengthSquared();
@@ -1474,10 +1483,13 @@ public static class Scene3DSceneBuilder
                 : System.Numerics.Vector3.Zero;
         }
 
-        float r = float.IsFinite(light.m_Color.R) ? Math.Clamp(light.m_Color.R, 0f, 4f) : 1f;
-        float g = float.IsFinite(light.m_Color.G) ? Math.Clamp(light.m_Color.G, 0f, 4f) : 1f;
-        float b = float.IsFinite(light.m_Color.B) ? Math.Clamp(light.m_Color.B, 0f, 4f) : 1f;
-        float intensity = float.IsFinite(light.m_Intensity) ? MathF.Max(0f, light.m_Intensity) : 0f;
+        float r = float.IsFinite(light.m_Color.R) ? MathF.Max(0f, light.m_Color.R) : 1f;
+        float g = float.IsFinite(light.m_Color.G) ? MathF.Max(0f, light.m_Color.G) : 1f;
+        float b = float.IsFinite(light.m_Color.B) ? MathF.Max(0f, light.m_Color.B) : 1f;
+        bool hasEv100 = light.HasSerializedLightUnit && light.m_LightUnit == 4;
+        float intensity = float.IsFinite(light.m_Intensity)
+            ? (hasEv100 ? light.m_Intensity : MathF.Max(0f, light.m_Intensity))
+            : 0f;
         float range = float.IsFinite(light.m_Range) ? MathF.Max(0f, light.m_Range) : 0f;
         float spotAngle = float.IsFinite(light.m_SpotAngle) && light.m_SpotAngle > 0f
             ? Math.Clamp(light.m_SpotAngle, 1f, 179f)
@@ -1493,6 +1505,31 @@ public static class Scene3DSceneBuilder
         float shadowNormalBias = shadows != null && float.IsFinite(shadows.m_NormalBias) ? Math.Clamp(shadows.m_NormalBias, 0f, 3f) : 0.4f;
         float shadowNearPlane = shadows != null && float.IsFinite(shadows.m_NearPlane) ? Math.Clamp(shadows.m_NearPlane, 0.01f, 10f) : 0.2f;
         int shadowResolution = shadows?.m_Resolution ?? -1;
+        int shadowCustomResolution = shadows?.m_CustomResolution ?? -1;
+
+        var cookieRef = Scene3DAssetRef.Empty;
+        if (light.m_Cookie is { IsNull: false } cookiePtr)
+        {
+            cookieRef = (resolveRef ?? ResolveDirectPPtrAssetRef)(light.assetsFile, cookiePtr.m_FileID, cookiePtr.m_PathID);
+        }
+
+        System.Numerics.Vector2 cookieSize2D = default;
+        if (float.IsFinite(light.m_CookieSize2D.X) && light.m_CookieSize2D.X > 0f
+            && float.IsFinite(light.m_CookieSize2D.Y) && light.m_CookieSize2D.Y > 0f)
+        {
+            cookieSize2D = new System.Numerics.Vector2(light.m_CookieSize2D.X, light.m_CookieSize2D.Y);
+        }
+        else if (float.IsFinite(light.m_CookieSize) && light.m_CookieSize > 0f)
+        {
+            cookieSize2D = new System.Numerics.Vector2(light.m_CookieSize, light.m_CookieSize);
+        }
+
+        var areaSize = new System.Numerics.Vector2(
+            float.IsFinite(light.m_AreaSize.X) && light.m_AreaSize.X >= 0f ? light.m_AreaSize.X : 0f,
+            float.IsFinite(light.m_AreaSize.Y) && light.m_AreaSize.Y >= 0f ? light.m_AreaSize.Y : 0f);
+        float shapeRadius = float.IsFinite(light.m_ShapeRadius) && light.m_ShapeRadius >= 0f
+            ? light.m_ShapeRadius
+            : 0f;
 
         float colorTemp = float.IsFinite(light.m_ColorTemperature) && light.m_ColorTemperature > 0f
             ? Math.Clamp(light.m_ColorTemperature, 1000f, 40000f)
@@ -1538,7 +1575,15 @@ public static class Scene3DSceneBuilder
                 ? light.m_LightUnit
                 : -1,
             LuxAtDistance = float.IsFinite(light.m_LuxAtDistance) && light.m_LuxAtDistance > 0f ? light.m_LuxAtDistance : 1f,
-            EnableSpotReflector = light.m_EnableSpotReflector
+            EnableSpotReflector = light.m_EnableSpotReflector,
+            CullingMask = light.m_CullingMask,
+            ProbeOcclusionLightIndex = light.m_BakingOutput?.m_ProbeOcclusionLightIndex ?? -1,
+            CookieRef = cookieRef,
+            CookieSize2D = cookieSize2D,
+            AreaSize = areaSize,
+            Shape = light.m_Shape,
+            ShapeRadius = shapeRadius,
+            ShadowCustomResolution = shadowCustomResolution
         };
     }
 
@@ -1560,7 +1605,16 @@ public static class Scene3DSceneBuilder
                 if (!l.Hdrp.HasValue && l.LightUnit >= 0)
                 {
                     float converted = Scene3DLightInfo.ConvertHdrpIntensityToPhysical(
-                        l.Kind, l.Intensity, l.LightUnit, l.LuxAtDistance, l.SpotAngle, l.EnableSpotReflector);
+                        l.Kind,
+                        l.Intensity,
+                        l.LightUnit,
+                        l.LuxAtDistance,
+                        l.SpotAngle,
+                        l.EnableSpotReflector,
+                        l.AreaSize.X > 0f ? l.AreaSize.X : 1f,
+                        l.AreaSize.Y > 0f ? l.AreaSize.Y : 1f,
+                        l.ShapeRadius > 0f ? l.ShapeRadius : 0.5f,
+                        l.Shape);
                     if (converted != l.Intensity)
                     {
                         collectedLights[i] = l with { Intensity = converted };
@@ -1602,16 +1656,625 @@ public static class Scene3DSceneBuilder
             return cmp != 0 ? cmp : string.CompareOrdinal(a.Name, b.Name);
         });
 
-        // HDRP visibility and mutually exclusive light groups depend on the render camera.
-        int count = environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition ||
-            collectedLights.Exists(light => light.Groups.Length > 0)
-            ? collectedLights.Count : Math.Min(collectedLights.Count, MaxSceneLights);
-        var result = new Scene3DLightInfo[count];
-        for (int i = 0; i < count; i++)
+        var result = new Scene3DLightInfo[collectedLights.Count];
+        for (int i = 0; i < collectedLights.Count; i++)
         {
             result[i] = collectedLights[i];
         }
         return result;
+    }
+
+    internal static void ExtractRendererProbeAndShadowMetadata(
+        Renderer renderer,
+        Func<SerializedFile?, int, long, Scene3DAssetRef> resolveRef,
+        Scene3DFlatTransformSolver? transformSolver,
+        out bool staticShadowCaster,
+        out bool hasProbeAnchor,
+        out System.Numerics.Vector3 probeAnchorWorldPos,
+        out Scene3DAssetRef lightProbeVolumeOverride)
+    {
+        staticShadowCaster = renderer.m_StaticShadowCaster != 0;
+        hasProbeAnchor = false;
+        probeAnchorWorldPos = default;
+        lightProbeVolumeOverride = Scene3DAssetRef.Empty;
+
+        if (renderer.m_ProbeAnchor is { IsNull: false } anchorPtr
+            && anchorPtr.TryGet(out var anchorTransform)
+            && anchorTransform != null)
+        {
+            Matrix4x4 anchorWorld = transformSolver != null
+                ? transformSolver.ResolveWorldMatrixRH(anchorTransform)
+                : Matrix4x4.Identity;
+            var pos = anchorWorld.Translation;
+            if (float.IsFinite(pos.X) && float.IsFinite(pos.Y) && float.IsFinite(pos.Z))
+            {
+                hasProbeAnchor = true;
+                probeAnchorWorldPos = pos;
+            }
+        }
+
+        if (renderer.m_LightProbeVolumeOverride is { IsNull: false } lppvOverridePtr)
+        {
+            lightProbeVolumeOverride = resolveRef(renderer.assetsFile, lppvOverridePtr.m_FileID, lppvOverridePtr.m_PathID);
+        }
+    }
+
+    private static bool TryExtractPPtrFromDict(System.Collections.IDictionary dict, string key, out int fileId, out long pathId)
+    {
+        fileId = 0;
+        pathId = 0;
+        if (!dict.Contains(key) || dict[key] is not System.Collections.IDictionary ptrDict)
+        {
+            return false;
+        }
+        return TryExtractInt32FromDict(ptrDict, "m_FileID", out fileId)
+            && TryExtractInt64FromDict(ptrDict, "m_PathID", out pathId);
+    }
+
+    private static bool TryExtractInt32FromDict(System.Collections.IDictionary dict, string key, out int value)
+    {
+        value = 0;
+        if (!dict.Contains(key) || dict[key] is not { } raw)
+        {
+            return false;
+        }
+        switch (raw)
+        {
+            case int i:
+                value = i;
+                return true;
+            case uint u when u <= int.MaxValue:
+                value = (int)u;
+                return true;
+            case long l when l is >= int.MinValue and <= int.MaxValue:
+                value = (int)l;
+                return true;
+            case byte b:
+                value = b;
+                return true;
+            case sbyte sb:
+                value = sb;
+                return true;
+            case short s:
+                value = s;
+                return true;
+            case ushort us:
+                value = us;
+                return true;
+            case bool bo:
+                value = bo ? 1 : 0;
+                return true;
+            case IConvertible conv:
+                try
+                {
+                    value = conv.ToInt32(System.Globalization.CultureInfo.InvariantCulture);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryExtractInt64FromDict(System.Collections.IDictionary dict, string key, out long value)
+    {
+        value = 0;
+        if (!dict.Contains(key) || dict[key] is not { } raw)
+        {
+            return false;
+        }
+        switch (raw)
+        {
+            case long l:
+                value = l;
+                return true;
+            case int i:
+                value = i;
+                return true;
+            case uint u:
+                value = u;
+                return true;
+            case ulong ul when ul <= long.MaxValue:
+                value = (long)ul;
+                return true;
+            case IConvertible conv:
+                try
+                {
+                    value = conv.ToInt64(System.Globalization.CultureInfo.InvariantCulture);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryExtractFloatFromDict(System.Collections.IDictionary dict, string key, out float value)
+    {
+        value = 0f;
+        if (!dict.Contains(key) || dict[key] is not { } raw)
+        {
+            return false;
+        }
+        switch (raw)
+        {
+            case float f:
+                value = f;
+                return true;
+            case double d:
+                value = (float)d;
+                return true;
+            case int i:
+                value = i;
+                return true;
+            case IConvertible conv:
+                try
+                {
+                    value = conv.ToSingle(System.Globalization.CultureInfo.InvariantCulture);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryExtractVector3FromDict(System.Collections.IDictionary dict, string key, out System.Numerics.Vector3 value)
+    {
+        value = System.Numerics.Vector3.Zero;
+        if (!dict.Contains(key) || dict[key] is not System.Collections.IDictionary vecDict)
+        {
+            return false;
+        }
+        if (TryExtractFloatFromDict(vecDict, "x", out float x)
+            && TryExtractFloatFromDict(vecDict, "y", out float y)
+            && TryExtractFloatFromDict(vecDict, "z", out float z))
+        {
+            value = new System.Numerics.Vector3(x, y, z);
+            return true;
+        }
+        return false;
+    }
+
+    internal static Scene3DLightProbeProxyVolumeInfo? ExtractLightProbeProxyVolumeInfo(
+        AssetStudio.Object lppvObj,
+        in Matrix4x4 rhWorld)
+    {
+        if (lppvObj is not LightProbeProxyVolume volume || volume.m_Enabled == 0 || volume.assetsFile == null)
+        {
+            return null;
+        }
+
+        int goFileId = volume.m_GameObject.m_FileID;
+        long goPathId = volume.m_GameObject.m_PathID;
+        int boundingBoxMode = 0;
+        int probePositionMode = 0;
+        int resolutionX = 1;
+        int resolutionY = 1;
+        int resolutionZ = 1;
+        int refreshMode = 0;
+        int dataFormat = 0;
+        var origin = System.Numerics.Vector3.Zero;
+        var size = System.Numerics.Vector3.One;
+        bool parsed = false;
+
+        if (lppvObj.assetsFile.reader != null
+            && lppvObj.serializedType?.m_Type?.m_Nodes is { Count: > 0 }
+            && lppvObj.assetsFile.ObjectInfoDic.TryGetValue(lppvObj.m_PathID, out var ttInfo))
+        {
+            using var readerCopy = lppvObj.assetsFile.reader.Clone();
+            var objReader = new ObjectReader(readerCopy, lppvObj.assetsFile, ttInfo);
+            objReader.Reset();
+            if (TypeTreeHelper.TryReadType(lppvObj.serializedType.m_Type, objReader, out var dict, out var error) && dict != null)
+            {
+                if (TryExtractPPtrFromDict(dict, "m_GameObject", out int goPtrFileId, out long goPtrPathId)
+                    && goPtrPathId != 0)
+                {
+                    goFileId = goPtrFileId;
+                    goPathId = goPtrPathId;
+                }
+                if (TryExtractInt32FromDict(dict, "m_BoundingBoxMode", out int bbm)) boundingBoxMode = bbm;
+                if (TryExtractInt32FromDict(dict, "m_ProbePositionMode", out int ppm)) probePositionMode = ppm;
+                if (TryExtractInt32FromDict(dict, "m_ResolutionX", out int rx) && rx > 0) resolutionX = rx;
+                if (TryExtractInt32FromDict(dict, "m_ResolutionY", out int ry) && ry > 0) resolutionY = ry;
+                if (TryExtractInt32FromDict(dict, "m_ResolutionZ", out int rz) && rz > 0) resolutionZ = rz;
+                if (TryExtractInt32FromDict(dict, "m_RefreshMode", out int rm)) refreshMode = rm;
+                if (TryExtractInt32FromDict(dict, "m_DataFormat", out int df)) dataFormat = df;
+                if (TryExtractVector3FromDict(dict, "m_BoundingBoxOrigin", out var origVec)
+                    && float.IsFinite(origVec.X) && float.IsFinite(origVec.Y) && float.IsFinite(origVec.Z))
+                {
+                    origin = origVec;
+                }
+                if (TryExtractVector3FromDict(dict, "m_BoundingBoxSize", out var sizeVec)
+                    && float.IsFinite(sizeVec.X) && float.IsFinite(sizeVec.Y) && float.IsFinite(sizeVec.Z))
+                {
+                    size = new System.Numerics.Vector3(MathF.Max(0f, sizeVec.X), MathF.Max(0f, sizeVec.Y), MathF.Max(0f, sizeVec.Z));
+                }
+                parsed = true;
+            }
+            else
+            {
+                Logger.Warning($"Light probe proxy volume {lppvObj.m_PathID} has an unreadable type tree: {error}");
+                return null;
+            }
+        }
+
+        if (!parsed
+            && lppvObj.assetsFile.reader != null
+            && lppvObj.assetsFile.ObjectInfoDic.TryGetValue(lppvObj.m_PathID, out var info))
+        {
+            using var readerCopy = lppvObj.assetsFile.reader.Clone();
+            var r = new ObjectReader(readerCopy, lppvObj.assetsFile, info);
+            r.Reset();
+            long objEnd = r.byteStart + r.byteSize;
+            if (volume.PayloadOffset <= r.byteSize)
+            {
+                long bodyStart = r.byteStart + volume.PayloadOffset;
+                long bodyRem = objEnd - bodyStart;
+
+                if (TryReadStrippedLppvRefreshFirst(
+                        r, bodyStart, objEnd, skipGridResolution: false,
+                        out int candRefresh, out var candSize, out var candOrigin,
+                        out int candBbMode, out int candRx, out int candRy, out int candRz,
+                        out int candPosMode, out int candFormat)
+                    || TryReadStrippedLppvBboxFirst(
+                        r, bodyStart, objEnd,
+                        out candRefresh, out candSize, out candOrigin,
+                        out candBbMode, out candRx, out candRy, out candRz,
+                        out candPosMode, out candFormat)
+                    || (bodyRem >= 68 && TryReadStrippedLppvRefreshFirst(
+                        r, bodyStart, objEnd, skipGridResolution: true,
+                        out candRefresh, out candSize, out candOrigin,
+                        out candBbMode, out candRx, out candRy, out candRz,
+                        out candPosMode, out candFormat)))
+                {
+                    refreshMode = candRefresh;
+                    size = candSize;
+                    origin = candOrigin;
+                    boundingBoxMode = candBbMode;
+                    resolutionX = candRx;
+                    resolutionY = candRy;
+                    resolutionZ = candRz;
+                    probePositionMode = candPosMode;
+                    dataFormat = candFormat;
+                    parsed = true;
+                }
+            }
+        }
+
+        static bool TryReadStrippedLppvRefreshFirst(
+            ObjectReader r,
+            long bodyStart,
+            long objEnd,
+            bool skipGridResolution,
+            out int refreshMode,
+            out System.Numerics.Vector3 size,
+            out System.Numerics.Vector3 origin,
+            out int boundingBoxMode,
+            out int resolutionX,
+            out int resolutionY,
+            out int resolutionZ,
+            out int probePositionMode,
+            out int dataFormat)
+        {
+            refreshMode = 0;
+            size = System.Numerics.Vector3.One;
+            origin = System.Numerics.Vector3.Zero;
+            boundingBoxMode = 0;
+            resolutionX = 1;
+            resolutionY = 1;
+            resolutionZ = 1;
+            probePositionMode = 0;
+            dataFormat = 0;
+
+            int minBytes = skipGridResolution ? 52 : 40;
+            long rem = objEnd - bodyStart;
+            if (rem < minBytes) return false;
+
+            r.Position = bodyStart;
+            int candRefresh = r.ReadInt32();
+            float probeDensity = r.ReadSingle();
+            if (candRefresh is < 0 or > 2 || !float.IsFinite(probeDensity) || probeDensity < 0f)
+                return false;
+
+            if (skipGridResolution)
+            {
+                var gridRes = r.ReadVector3();
+                if (!float.IsFinite(gridRes.X) || !float.IsFinite(gridRes.Y) || !float.IsFinite(gridRes.Z)
+                    || gridRes.X < 0f || gridRes.Y < 0f || gridRes.Z < 0f)
+                {
+                    return false;
+                }
+            }
+
+            var bSize = r.ReadVector3();
+            var bOrigin = r.ReadVector3();
+            if (!float.IsFinite(bSize.X) || !float.IsFinite(bSize.Y) || !float.IsFinite(bSize.Z)
+                || bSize.X < 0f || bSize.Y < 0f || bSize.Z < 0f
+                || !float.IsFinite(bOrigin.X) || !float.IsFinite(bOrigin.Y) || !float.IsFinite(bOrigin.Z))
+            {
+                return false;
+            }
+
+            int candBbMode = 0;
+            int rx = 1, ry = 1, rz = 1;
+            int candPosMode = 0;
+            int candFormat = 0;
+
+            if (objEnd - r.Position >= 4)
+            {
+                candBbMode = r.ReadInt32();
+                if (candBbMode is < 0 or > 2) return false;
+            }
+            if (objEnd - r.Position >= 12)
+            {
+                rx = r.ReadInt32();
+                ry = r.ReadInt32();
+                rz = r.ReadInt32();
+                if (rx <= 0 || ry <= 0 || rz <= 0) return false;
+            }
+            if (objEnd - r.Position >= 4)
+            {
+                float probesPerUnit = r.ReadSingle();
+                if (!float.IsFinite(probesPerUnit) || probesPerUnit < 0f) return false;
+            }
+            if (objEnd - r.Position >= 4)
+            {
+                candPosMode = r.ReadInt32();
+                if (candPosMode is < 0 or > 1) return false;
+            }
+            if (objEnd - r.Position >= 4)
+            {
+                candFormat = r.ReadInt32();
+                if (candFormat is < 0 or > 1) return false;
+            }
+            if (objEnd - r.Position != 0)
+            {
+                return false;
+            }
+
+            refreshMode = candRefresh;
+            size = new System.Numerics.Vector3(bSize.X, bSize.Y, bSize.Z);
+            origin = new System.Numerics.Vector3(bOrigin.X, bOrigin.Y, bOrigin.Z);
+            boundingBoxMode = candBbMode;
+            resolutionX = rx;
+            resolutionY = ry;
+            resolutionZ = rz;
+            probePositionMode = candPosMode;
+            dataFormat = candFormat;
+            return true;
+        }
+
+        static bool TryReadStrippedLppvBboxFirst(
+            ObjectReader r,
+            long bodyStart,
+            long objEnd,
+            out int refreshMode,
+            out System.Numerics.Vector3 size,
+            out System.Numerics.Vector3 origin,
+            out int boundingBoxMode,
+            out int resolutionX,
+            out int resolutionY,
+            out int resolutionZ,
+            out int probePositionMode,
+            out int dataFormat)
+        {
+            refreshMode = 0;
+            size = System.Numerics.Vector3.One;
+            origin = System.Numerics.Vector3.Zero;
+            boundingBoxMode = 0;
+            resolutionX = 1;
+            resolutionY = 1;
+            resolutionZ = 1;
+            probePositionMode = 0;
+            dataFormat = 0;
+
+            long rem = objEnd - bodyStart;
+            if (rem != 56 && rem != 60) return false;
+
+            r.Position = bodyStart;
+            int candBbMode = r.ReadInt32();
+            int rx = r.ReadInt32();
+            int ry = r.ReadInt32();
+            int rz = r.ReadInt32();
+            float probesPerUnit = r.ReadSingle();
+            var bSize = r.ReadVector3();
+            var bOrigin = r.ReadVector3();
+            int candPosMode = r.ReadInt32();
+            int candRefresh = r.ReadInt32();
+            float probeDensity = r.ReadSingle();
+            int candFormat = rem == 60 ? r.ReadInt32() : 0;
+
+            if (candBbMode is < 0 or > 2
+                || rx <= 0 || ry <= 0 || rz <= 0
+                || !float.IsFinite(probesPerUnit) || probesPerUnit < 0f
+                || !float.IsFinite(bSize.X) || !float.IsFinite(bSize.Y) || !float.IsFinite(bSize.Z)
+                || bSize.X < 0f || bSize.Y < 0f || bSize.Z < 0f
+                || !float.IsFinite(bOrigin.X) || !float.IsFinite(bOrigin.Y) || !float.IsFinite(bOrigin.Z)
+                || candPosMode is < 0 or > 1
+                || candRefresh is < 0 or > 2
+                || !float.IsFinite(probeDensity) || probeDensity < 0f
+                || candFormat is < 0 or > 1)
+            {
+                return false;
+            }
+
+            refreshMode = candRefresh;
+            size = new System.Numerics.Vector3(bSize.X, bSize.Y, bSize.Z);
+            origin = new System.Numerics.Vector3(bOrigin.X, bOrigin.Y, bOrigin.Z);
+            boundingBoxMode = candBbMode;
+            resolutionX = rx;
+            resolutionY = ry;
+            resolutionZ = rz;
+            probePositionMode = candPosMode;
+            dataFormat = candFormat;
+            return true;
+        }
+
+        if (!parsed)
+        {
+            return null;
+        }
+
+        var worldUnity = ConvertLeftHandedMatrixToRightHanded(rhWorld);
+        if (!Matrix4x4.Invert(worldUnity, out var worldToLocal))
+        {
+            Logger.Warning($"Light probe proxy volume {lppvObj.m_PathID} has a singular transform.");
+            return null;
+        }
+        return new Scene3DLightProbeProxyVolumeInfo(
+            GameObjectPathId: goPathId,
+            SourceFileName: goFileId == 0
+                ? NormalizeSceneFileName(volume.assetsFile.fileName)
+                : ResolveDirectPPtrAssetRef(volume.assetsFile, goFileId, goPathId).SourceFileName,
+            BoundingBoxMode: boundingBoxMode,
+            Origin: origin,
+            Size: size,
+            WorldToLocal: worldToLocal,
+            ProbePositionMode: probePositionMode,
+            ResolutionX: Math.Max(1, resolutionX),
+            ResolutionY: Math.Max(1, resolutionY),
+            ResolutionZ: Math.Max(1, resolutionZ),
+            RefreshMode: refreshMode,
+            DataFormat: dataFormat);
+    }
+
+    internal static Scene3DLightingProvenance BuildLightingProvenance(
+        Scene3DEnvironmentInfo? environment,
+        IReadOnlyList<Scene3DLightInfo>? sceneLights,
+        IReadOnlyList<Scene3DLightmapEntry>? lightmaps,
+        bool useSceneLights,
+        bool usingSceneLights,
+        bool studioSunSubstituted)
+    {
+        bool hasActiveRealtimeLight = false;
+        bool hasNonPunctual = false;
+        bool hasCookies = false;
+        bool hasBakedOrMixed = false;
+
+        if (sceneLights != null)
+        {
+            for (int i = 0; i < sceneLights.Count; i++)
+            {
+                var l = sceneLights[i];
+                if (l == null) continue;
+                if (l.IsBaked || l.Lightmapping != LightBakingOutput.Realtime)
+                {
+                    hasBakedOrMixed = true;
+                }
+                if (l.IsRealtimeContributor)
+                {
+                    hasActiveRealtimeLight = true;
+                    if (l.Kind is LightType.Area or LightType.Disc || (int)l.Kind is 5 or 6 or 7)
+                    {
+                        hasNonPunctual = true;
+                    }
+                    if (l.CookieRef.IsValid || l.Hdrp?.CookieTextureRef is { IsValid: true })
+                    {
+                        hasCookies = true;
+                    }
+                }
+            }
+        }
+
+        var directLights = (!useSceneLights || studioSunSubstituted)
+            ? Scene3DLightingDataSource.SynthesizedFallback
+            : (hasActiveRealtimeLight ? Scene3DLightingDataSource.Original : Scene3DLightingDataSource.Absent);
+
+        var ambientSh = !useSceneLights || environment == null || !environment.HasRenderSettings
+            ? Scene3DLightingDataSource.SynthesizedFallback
+            : (environment.AmbientProbeSh is { Length: >= SphericalHarmonicsL2.CoefficientCount }
+                ? Scene3DLightingDataSource.Original
+                : Scene3DLightingDataSource.Approximated);
+
+        var lightProbes = environment?.LightProbesAsset.IsValid == true
+            ? Scene3DLightingDataSource.Original
+            : Scene3DLightingDataSource.Absent;
+
+        var lppv = environment?.LightProbeProxyVolumes is { Count: > 0 }
+            ? Scene3DLightingDataSource.Original
+            : Scene3DLightingDataSource.Absent;
+
+        var apv = environment?.AdaptiveProbeVolumeAsset.IsValid == true
+            ? Scene3DLightingDataSource.Original
+            : Scene3DLightingDataSource.Absent;
+
+        bool hasColorLm = false;
+        bool hasDirLm = false;
+        bool hasShadowmaskLm = false;
+        if (lightmaps == null && useSceneLights && environment?.LightingProvenance is { } original)
+        {
+            hasColorLm = original.Lightmaps == Scene3DLightingDataSource.Original;
+            hasDirLm = original.LightmapsDirectional;
+            hasShadowmaskLm = original.Shadowmask == Scene3DLightingDataSource.Original;
+        }
+        if (lightmaps != null)
+        {
+            for (int i = 0; i < lightmaps.Count; i++)
+            {
+                var lm = lightmaps[i];
+                if (lm == null) continue;
+                if (lm.ColorLightmap.IsValid) hasColorLm = true;
+                if (lm.DirLightmap.IsValid) hasDirLm = true;
+                if (lm.ShadowMask.IsValid) hasShadowmaskLm = true;
+            }
+        }
+
+        var lmSource = hasColorLm ? Scene3DLightingDataSource.Original : Scene3DLightingDataSource.Absent;
+        bool lmDir = hasDirLm && (environment?.LightmapsMode ?? 0) != 0;
+        var shadowmaskSource = (environment?.UseShadowmask == true || hasShadowmaskLm)
+            ? Scene3DLightingDataSource.Original
+            : Scene3DLightingDataSource.Absent;
+
+        var shadowSettingsSource = environment?.ShadowSettings is { IsOriginalData: true }
+            ? Scene3DLightingDataSource.Original
+            : (environment?.ShadowSettings != null || environment?.UrpSettings != null || environment?.HdrpSettings != null
+                ? Scene3DLightingDataSource.Approximated
+                : Scene3DLightingDataSource.SynthesizedFallback);
+
+        var parts = new List<string>(6);
+        if (studioSunSubstituted || !useSceneLights)
+        {
+            parts.Add("studio fallback sun");
+        }
+        else if (hasActiveRealtimeLight)
+        {
+            parts.Add("original direct lights");
+        }
+        if (hasNonPunctual) parts.Add("non-punctual lights");
+        if (hasCookies) parts.Add("cookies");
+        if (hasColorLm) parts.Add(lmDir ? "directional lightmaps" : "lightmaps");
+        if (shadowmaskSource == Scene3DLightingDataSource.Original) parts.Add("shadowmask");
+        if (lightProbes == Scene3DLightingDataSource.Original) parts.Add("light probes");
+        if (lppv == Scene3DLightingDataSource.Original) parts.Add("LPPV");
+        if (apv == Scene3DLightingDataSource.Original) parts.Add("APV");
+        if (shadowSettingsSource == Scene3DLightingDataSource.Original) parts.Add("original shadow settings");
+
+        return new Scene3DLightingProvenance(
+            DirectLights: directLights,
+            StudioSunSubstituted: studioSunSubstituted,
+            HasApproximatedNonPunctualLights: hasNonPunctual,
+            Cookies: hasCookies ? Scene3DLightingDataSource.Original : Scene3DLightingDataSource.Absent,
+            BakedMixedDedup: hasBakedOrMixed ? Scene3DLightingDataSource.Original : Scene3DLightingDataSource.Absent,
+            AmbientSh: ambientSh,
+            LightProbes: lightProbes,
+            LightProbeProxyVolumes: lppv,
+            AdaptiveProbeVolumes: apv,
+            Lightmaps: lmSource,
+            LightmapsDirectional: lmDir,
+            Shadowmask: shadowmaskSource,
+            ShadowSettings: shadowSettingsSource,
+            CutoutShadowMaps: Scene3DLightingDataSource.Absent,
+            Summary: parts.Count > 0 ? string.Join(", ", parts) : "no lighting data");
     }
 
     internal static Scene3DReflectionProbeInfo ExtractReflectionProbeInfo(
@@ -1731,7 +2394,8 @@ public static class Scene3DSceneBuilder
         CancellationToken cancellationToken = default,
         List<Scene3DReflectionProbeInfo>? reflectionProbes = null,
         Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null,
-        Scene3DEphemeralBundleScope? alreadyOpenScope = null)
+        Scene3DEphemeralBundleScope? alreadyOpenScope = null,
+        List<Scene3DLightProbeProxyVolumeInfo>? lightProbeProxyVolumes = null)
     {
         environment = null;
         lightmaps = new List<Scene3DLightmapEntry>();
@@ -1742,7 +2406,10 @@ public static class Scene3DSceneBuilder
 
         RenderSettings? rs = null;
         LightmapSettings? lms = null;
+        QualitySettings? qs = null;
+        AssetsManager? discoveredManager = null;
         var visited = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+        var visitedList = new List<SerializedFile>();
 
         foreach (var sf in sceneFiles)
         {
@@ -1750,6 +2417,8 @@ public static class Scene3DSceneBuilder
             {
                 continue;
             }
+            visitedList.Add(sf);
+            discoveredManager ??= sf.assetsManager;
 
             var objs = sf.SnapshotObjects();
             for (int i = 0; i < objs.Length; i++)
@@ -1763,16 +2432,10 @@ public static class Scene3DSceneBuilder
                 {
                     lms = foundLms;
                 }
-
-                if (rs != null && lms != null)
+                else if (qs == null && obj is QualitySettings foundQs)
                 {
-                    break;
+                    qs = foundQs;
                 }
-            }
-
-            if (rs != null && lms != null)
-            {
-                break;
             }
         }
 
@@ -1780,9 +2443,26 @@ public static class Scene3DSceneBuilder
             reflectionProbes, resolveRef, resolveMaterialMeta, alreadyOpenScope: alreadyOpenScope);
         IReadOnlyList<Scene3DHdrpCustomPassDescriptor>? hdrpCustomPasses =
             cameraData.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition
-                ? SceneCameraReader.ReadHdrpCustomPasses(sceneFiles.OfType<SerializedFile>().ToArray(), resolveDiskPath, projectTypeTrees, cancellationToken, resolveRef, alreadyOpenScope)
+                ? SceneCameraReader.ReadHdrpCustomPasses(visitedList.ToArray(), resolveDiskPath, projectTypeTrees, cancellationToken, resolveRef, alreadyOpenScope)
                 : null;
-        if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.HdrpVolumes == null
+
+        IReadOnlyList<Scene3DLightProbeProxyVolumeInfo> resolvedLppvs = lightProbeProxyVolumes != null
+            ? lightProbeProxyVolumes
+            : ExtractLightProbeProxyVolumesFromFiles(visitedList);
+
+        var adaptiveProbeVolumeAsset = ExtractAdaptiveProbeVolumeAssetRef(visitedList, resolveRef);
+        var shadowSettings = ExtractShadowSettings(
+            visitedList,
+            discoveredManager,
+            qs,
+            cameraData,
+            resolveDiskPath,
+            projectTypeTrees);
+
+        if (rs == null && lms == null && qs == null && shadowSettings == null
+            && resolvedLppvs.Count == 0
+            && !adaptiveProbeVolumeAsset.IsValid
+            && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.HdrpVolumes == null
             && cameraData.HdrpDecalProjectors is not { Length: > 0 }
             && hdrpCustomPasses is not { Count: > 0 }
             && cameraData.UrpSettings == null
@@ -1804,9 +2484,9 @@ public static class Scene3DSceneBuilder
                 : Scene3DAssetRef.Empty;
 
         static System.Numerics.Vector3 SanitizeColorRgb(Color c, float fallback = 0f) => new(
-            float.IsFinite(c.R) ? Math.Clamp(c.R, 0f, 16f) : fallback,
-            float.IsFinite(c.G) ? Math.Clamp(c.G, 0f, 16f) : fallback,
-            float.IsFinite(c.B) ? Math.Clamp(c.B, 0f, 16f) : fallback);
+            float.IsFinite(c.R) ? MathF.Max(c.R, 0f) : fallback,
+            float.IsFinite(c.G) ? MathF.Max(c.G, 0f) : fallback,
+            float.IsFinite(c.B) ? MathF.Max(c.B, 0f) : fallback);
 
         if (lms?.m_Lightmaps is { Length: > 0 } lmArray)
         {
@@ -1848,6 +2528,7 @@ public static class Scene3DSceneBuilder
             UrpRenderersByIndex = cameraData.UrpRenderersByIndex,
             RendererNamesByIndex = cameraData.RendererNamesByIndex,
             RendererFeatures = cameraData.RendererFeatures ?? Array.Empty<Scene3DRendererFeatureDescriptor>(),
+            HighlightEffects = cameraData.HighlightEffects,
             EnvironmentProvenance = cameraData.EnvironmentProvenance,
             HasRenderSettings = rs != null,
             SkyboxMaterial = rs != null ? ResolveOptional(rs.assetsFile, rs.m_SkyboxMaterial) : Scene3DAssetRef.Empty,
@@ -1873,8 +2554,817 @@ public static class Scene3DSceneBuilder
             LinearFogEnd = rs != null && float.IsFinite(rs.m_LinearFogEnd) ? rs.m_LinearFogEnd : 300f,
             LightmapsMode = lms?.m_LightmapsMode ?? 0,
             UseShadowmask = lms?.m_UseShadowmask ?? false,
-            LightProbesAsset = lms != null ? ResolveOptional(lms.assetsFile, lms.m_LightProbes) : Scene3DAssetRef.Empty
+            LightProbesAsset = lms != null ? ResolveOptional(lms.assetsFile, lms.m_LightProbes) : Scene3DAssetRef.Empty,
+            LightProbeProxyVolumes = resolvedLppvs,
+            ShadowSettings = shadowSettings,
+            AdaptiveProbeVolumeAsset = adaptiveProbeVolumeAsset
         };
+        environment = new Scene3DEnvironmentInfo
+        {
+            Cameras = environment.Cameras,
+            ActiveRenderPipeline = environment.ActiveRenderPipeline,
+            DefaultRenderer = environment.DefaultRenderer,
+            CameraVolumes = environment.CameraVolumes,
+            UrpSettings = environment.UrpSettings,
+            UrpDecalProjectors = environment.UrpDecalProjectors,
+            OriginalShaderError = environment.OriginalShaderError,
+            GroupSelectors = environment.GroupSelectors,
+            ShaderVectors = environment.ShaderVectors,
+            HdrpSettings = environment.HdrpSettings,
+            HdrpVolumes = environment.HdrpVolumes,
+            HdrpDecalProjectors = environment.HdrpDecalProjectors,
+            HdrpCustomPasses = environment.HdrpCustomPasses,
+            HeightFog = environment.HeightFog,
+            PipelineDescriptor = environment.PipelineDescriptor,
+            UrpRenderersByIndex = environment.UrpRenderersByIndex,
+            RendererNamesByIndex = environment.RendererNamesByIndex,
+            RendererFeatures = environment.RendererFeatures,
+            HighlightEffects = environment.HighlightEffects,
+            EnvironmentProvenance = environment.EnvironmentProvenance,
+            HasRenderSettings = environment.HasRenderSettings,
+            SkyboxMaterial = environment.SkyboxMaterial,
+            SunLight = environment.SunLight,
+            AmbientMode = environment.AmbientMode,
+            AmbientSkyColor = environment.AmbientSkyColor,
+            AmbientEquatorColor = environment.AmbientEquatorColor,
+            AmbientGroundColor = environment.AmbientGroundColor,
+            AmbientIntensity = environment.AmbientIntensity,
+            SubtractiveShadowColor = environment.SubtractiveShadowColor,
+            AmbientProbeSh = environment.AmbientProbeSh,
+            DefaultReflectionMode = environment.DefaultReflectionMode,
+            DefaultReflectionResolution = environment.DefaultReflectionResolution,
+            ReflectionIntensity = environment.ReflectionIntensity,
+            ReflectionBounces = environment.ReflectionBounces,
+            CustomReflectionTexture = environment.CustomReflectionTexture,
+            GeneratedSkyboxReflectionTexture = environment.GeneratedSkyboxReflectionTexture,
+            FogEnabled = environment.FogEnabled,
+            FogMode = environment.FogMode,
+            FogColor = environment.FogColor,
+            FogDensity = environment.FogDensity,
+            LinearFogStart = environment.LinearFogStart,
+            LinearFogEnd = environment.LinearFogEnd,
+            LightmapsMode = environment.LightmapsMode,
+            UseShadowmask = environment.UseShadowmask,
+            LightProbesAsset = environment.LightProbesAsset,
+            LightProbeProxyVolumes = environment.LightProbeProxyVolumes,
+            ShadowSettings = environment.ShadowSettings,
+            AdaptiveProbeVolumeAsset = environment.AdaptiveProbeVolumeAsset,
+            LightingProvenance = BuildLightingProvenance(
+                environment,
+                sceneLights,
+                lightmaps,
+                useSceneLights: true,
+                usingSceneLights: sceneLights.Any(static l => l.IsRealtimeContributor),
+                studioSunSubstituted: false)
+        };
+    }
+
+    private static IReadOnlyList<Scene3DLightProbeProxyVolumeInfo> ExtractLightProbeProxyVolumesFromFiles(
+        IReadOnlyList<SerializedFile> sceneFiles)
+    {
+        List<Scene3DLightProbeProxyVolumeInfo>? result = null;
+        var transformSolver = new Scene3DFlatTransformSolver(64);
+        for (int f = 0; f < sceneFiles.Count; f++)
+        {
+            var sf = sceneFiles[f];
+            if (sf?.m_Objects == null) continue;
+            for (int i = 0; i < sf.m_Objects.Count; i++)
+            {
+                var info = sf.m_Objects[i];
+                if (info == null || info.classID != (int)ClassIDType.LightProbeProxyVolume)
+                {
+                    continue;
+                }
+                if (!sf.TryGetObject(info.m_PathID, out var obj) || obj == null)
+                {
+                    continue;
+                }
+                var world = Matrix4x4.Identity;
+                if (obj is Component comp && comp.m_GameObject is { IsNull: false } goPtr
+                    && goPtr.TryGet(out var go) && go != null)
+                {
+                    var tr = ResolveTransform(go);
+                    if (tr != null)
+                    {
+                        world = transformSolver.ResolveWorldMatrixRH(tr);
+                    }
+                }
+                var extracted = ExtractLightProbeProxyVolumeInfo(obj, world);
+                if (extracted != null)
+                {
+                    result ??= new List<Scene3DLightProbeProxyVolumeInfo>(4);
+                    result.Add(extracted);
+                }
+            }
+        }
+        return result ?? (IReadOnlyList<Scene3DLightProbeProxyVolumeInfo>)Array.Empty<Scene3DLightProbeProxyVolumeInfo>();
+    }
+
+    private static MonoScript? TryResolveMonoBehaviourScriptCached(
+        SerializedFile sf,
+        ObjectInfo info,
+        Dictionary<SerializedType, MonoScript?> scriptCache,
+        ref FileReader? clonedReader)
+    {
+        var type = info.serializedType;
+        if (type is { m_ScriptTypeIndex: >= 0 } && scriptCache.TryGetValue(type, out var cached))
+        {
+            return cached;
+        }
+
+        MonoScript? script = null;
+        if (sf.TryGetObject(info.m_PathID, out var existing))
+        {
+            if (existing is MonoBehaviour mb && mb.m_Script is { IsNull: false })
+            {
+                mb.m_Script.TryGet(out script);
+            }
+        }
+        else if (sf.reader != null)
+        {
+            clonedReader ??= sf.reader.Clone();
+            var reader = new ObjectReader(clonedReader, sf, info);
+            reader.Reset();
+            int pptrSize = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
+            long headerEnd = reader.byteStart + reader.byteSize;
+            // Read only m_Script without instantiating MonoBehaviour or allocating m_Name.
+            if (headerEnd - reader.Position >= pptrSize * 2 + 4)
+            {
+                reader.Position += pptrSize + 4;
+                var scriptPtr = new PPtr<MonoScript>(reader);
+                if (!scriptPtr.IsNull)
+                {
+                    scriptPtr.TryGet(out script);
+                }
+            }
+        }
+
+        if (type is { m_ScriptTypeIndex: >= 0 })
+        {
+            scriptCache[type] = script;
+        }
+        return script;
+    }
+
+    private static Scene3DAssetRef ExtractAdaptiveProbeVolumeAssetRef(
+        IReadOnlyList<SerializedFile> sceneFiles,
+        Func<SerializedFile?, int, long, Scene3DAssetRef> resolveRef)
+    {
+        int bestPriority = int.MaxValue;
+        var bestRef = Scene3DAssetRef.Empty;
+
+        static int GetApvPriority(string className) => className switch
+        {
+            "ProbeVolumeBakingSet" => 0,
+            "ProbeVolumeAsset" => 1,
+            "ProbeReferenceVolume" => 2,
+            "ProbeVolumePerSceneData" => 3,
+            _ => int.MaxValue
+        };
+
+        for (int f = 0; f < sceneFiles.Count; f++)
+        {
+            var sf = sceneFiles[f];
+            if (sf?.m_Objects == null || sf.reader == null) continue;
+
+            var scriptCache = new Dictionary<SerializedType, MonoScript?>();
+            FileReader? clonedReader = null;
+            try
+            {
+                for (int i = 0; i < sf.m_Objects.Count; i++)
+                {
+                    var info = sf.m_Objects[i];
+                    if (info == null || info.classID != (int)ClassIDType.MonoBehaviour)
+                    {
+                        continue;
+                    }
+
+                    var script = TryResolveMonoBehaviourScriptCached(sf, info, scriptCache, ref clonedReader);
+                    if (script == null
+                        || !string.Equals(script.m_Namespace, "UnityEngine.Rendering", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    int priority = GetApvPriority(script.m_ClassName);
+                    if (priority >= bestPriority)
+                    {
+                        continue;
+                    }
+
+                    var candidate = resolveRef(sf, 0, info.m_PathID);
+                    if (string.Equals(script.m_ClassName, "ProbeVolumePerSceneData", StringComparison.Ordinal)
+                        && info.serializedType?.m_Type is { m_Nodes.Count: > 0 } perSceneTree)
+                    {
+                        clonedReader ??= sf.reader.Clone();
+                        var reader = new ObjectReader(clonedReader, sf, info);
+                        reader.Reset();
+                        if (TypeTreeHelper.TryReadType(perSceneTree, reader, out var dict, out _) && dict != null)
+                        {
+                            if (TryExtractPPtrFromDict(dict, "m_BakingSet", out int bakingSetFileId, out long bakingSetPathId)
+                                && bakingSetPathId != 0)
+                            {
+                                var setRef = resolveRef(sf, bakingSetFileId, bakingSetPathId);
+                                if (setRef.IsValid)
+                                {
+                                    candidate = setRef;
+                                    priority = 0;
+                                }
+                            }
+                            else if (TryExtractPPtrFromDict(dict, "bakingSet", out int altSetFileId, out long altSetPathId)
+                                && altSetPathId != 0)
+                            {
+                                var setRef = resolveRef(sf, altSetFileId, altSetPathId);
+                                if (setRef.IsValid)
+                                {
+                                    candidate = setRef;
+                                    priority = 0;
+                                }
+                            }
+                        }
+                    }
+
+                    if (candidate.IsValid)
+                    {
+                        bestPriority = priority;
+                        bestRef = candidate;
+                        if (bestPriority == 0)
+                        {
+                            return bestRef;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                clonedReader?.Dispose();
+            }
+        }
+
+        return bestRef;
+    }
+
+    private static int MapQualityShadowResolution(int qualityRes) => qualityRes switch
+    {
+        0 => 512,
+        1 => 1024,
+        2 => 2048,
+        3 => 4096,
+        _ => 2048
+    };
+
+    private static Scene3DShadowSettingsInfo? ExtractShadowSettings(
+        IReadOnlyList<SerializedFile> sceneFiles,
+        AssetsManager? manager,
+        QualitySettings? sceneQualitySettings,
+        SceneCameraData cameraData,
+        Func<string, string?>? resolveDiskPath,
+        TypeTreeStore? projectTypeTrees)
+    {
+        QualitySettings? qs = sceneQualitySettings;
+        BuildTarget target = sceneFiles.Count > 0 ? sceneFiles[0].m_TargetPlatform : BuildTarget.NoTarget;
+
+        SerializedFile[] loadedFiles = Array.Empty<SerializedFile>();
+        if (manager != null)
+        {
+            lock (manager.loadLock)
+            {
+                loadedFiles = manager.assetsFileList?.ToArray() ?? Array.Empty<SerializedFile>();
+            }
+        }
+
+        if (qs == null && loadedFiles.Length > 0)
+        {
+            for (int i = 0; i < loadedFiles.Length; i++)
+            {
+                var lf = loadedFiles[i];
+                if (lf == null) continue;
+                string name = lf.fileName ?? string.Empty;
+                if (!name.Contains("globalgamemanagers", StringComparison.OrdinalIgnoreCase)
+                    && !name.Equals("mainData", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var objs = lf.SnapshotObjects();
+                for (int j = 0; j < objs.Length; j++)
+                {
+                    if (objs[j] is QualitySettings foundQs)
+                    {
+                        qs = foundQs;
+                        if (target == BuildTarget.NoTarget) target = lf.m_TargetPlatform;
+                        break;
+                    }
+                }
+                if (qs != null) break;
+            }
+        }
+
+        List<Scene3DEphemeralBundleScope>? openedScopes = null;
+        HashSet<string>? openedDiskPaths = null;
+        Scene3DEphemeralBundleScope? TryOpenEphemeral(string? logicalName)
+        {
+            if (resolveDiskPath == null || string.IsNullOrWhiteSpace(logicalName)) return null;
+            string? diskPath = resolveDiskPath(logicalName);
+            if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath)) return null;
+            openedDiskPaths ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!openedDiskPaths.Add(diskPath)) return null;
+            var scope = Scene3DEphemeralBundleReader.Open(
+                diskPath,
+                projectRoot: manager?.ProjectRoot,
+                specifyUnityVersion: manager?.SpecifyUnityVersion,
+                externalTypeTreeStore: projectTypeTrees ?? manager?.TypeTreeStore,
+                serializedFilesOnly: true,
+                lazyBlockDecompression: true,
+                lazyFallbackWhenPartialSkipped: true);
+            if (scope != null)
+            {
+                openedScopes ??= new List<Scene3DEphemeralBundleScope>();
+                openedScopes.Add(scope);
+            }
+            return scope;
+        }
+
+        Scene3DEphemeralBundleScope? openedGgmScope = null;
+        try
+        {
+            if (qs == null && resolveDiskPath != null)
+            {
+                openedGgmScope = TryOpenEphemeral("globalgamemanagers") ?? TryOpenEphemeral("mainData");
+                if (openedGgmScope != null)
+                {
+                    for (int f = 0; f < openedGgmScope.SerializedFiles.Count; f++)
+                    {
+                        var sf = openedGgmScope.SerializedFiles[f];
+                        if (sf?.m_Objects == null || sf.reader == null) continue;
+                        for (int i = 0; i < sf.m_Objects.Count; i++)
+                        {
+                            var info = sf.m_Objects[i];
+                            if (info != null && info.classID == (int)ClassIDType.QualitySettings)
+                            {
+                                using var clone = sf.reader.Clone();
+                                var reader = new ObjectReader(clone, sf, info);
+                                qs = new QualitySettings(reader);
+                                if (target == BuildTarget.NoTarget) target = sf.m_TargetPlatform;
+                                break;
+                            }
+                        }
+                        if (qs != null) break;
+                    }
+                }
+            }
+
+            var activeQuality = qs?.GetQualitySetting(target);
+            int shadowmaskMode = activeQuality?.shadowmaskMode ?? 0;
+
+            bool isUrpOrLwrp = cameraData.ActiveRenderPipeline is PlayerRenderPipelineSettings.Universal or PlayerRenderPipelineSettings.Lightweight
+                || cameraData.UrpSettings != null;
+            if (isUrpOrLwrp && TryDecodeActiveSrpShadowSettings(
+                sceneFiles,
+                loadedFiles,
+                qs?.assetsFile,
+                openedGgmScope,
+                TryOpenEphemeral,
+                activeQuality,
+                out float urpDist,
+                out int urpCascades,
+                out float urpSplit2,
+                out System.Numerics.Vector3 urpSplit4,
+                out float urpBorder,
+                out int urpMainRes,
+                out int urpAddRes,
+                out bool urpSoft,
+                out int urpSoftQuality))
+            {
+                return new Scene3DShadowSettingsInfo(
+                    ShadowDistance: urpDist,
+                    CascadeCount: urpCascades,
+                    Cascade2Split: urpSplit2,
+                    Cascade4Split: urpSplit4,
+                    CascadeBorder: urpBorder,
+                    MainLightShadowResolution: urpMainRes,
+                    AdditionalLightShadowResolution: urpAddRes,
+                    SoftShadows: urpSoft,
+                    SoftShadowQuality: urpSoftQuality,
+                    ShadowmaskMode: shadowmaskMode,
+                    IsOriginalData: true)
+                {
+                    ShadowsEnabled = activeQuality == null || activeQuality.shadows != 0
+                };
+            }
+
+            if (cameraData.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition && cameraData.HdrpSettings is { } hdrpFrame)
+            {
+                var volShadow = cameraData.HdrpVolumes?.DefaultProfile?.ShadowSettings;
+                bool hasOriginalHdrp = activeQuality != null
+                    || volShadow is { HasAnyOverride: true };
+                int cascades = volShadow?.CascadeShadowSplitCount ?? 4;
+                if (cascades < 1) cascades = 1;
+                if (cascades > 4) cascades = 4;
+                float s0 = volShadow?.CascadeShadowSplit0 ?? (cascades == 2 ? 0.25f : 0.067f);
+                float s1 = volShadow?.CascadeShadowSplit1 ?? 0.2f;
+                float s2 = volShadow?.CascadeShadowSplit2 ?? 0.467f;
+                int softQ = 1;
+                if (cameraData.ShaderVectors != null
+                    && cameraData.ShaderVectors.TryGetValue("_HdrpShadowFilterParams", out var fp)
+                    && fp.W > 0.5f)
+                {
+                    softQ = (int)MathF.Round(fp.X);
+                }
+                return new Scene3DShadowSettingsInfo(
+                    ShadowDistance: volShadow?.MaxShadowDistance ?? activeQuality?.shadowDistance ?? 150f,
+                    CascadeCount: cascades,
+                    Cascade2Split: s0,
+                    Cascade4Split: new System.Numerics.Vector3(s0, s1, s2),
+                    CascadeBorder: volShadow?.CascadeShadowBorder0 ?? 0.1f,
+                    MainLightShadowResolution: hdrpFrame.ResolveDirectionalShadowResolution(2),
+                    AdditionalLightShadowResolution: hdrpFrame.ResolvePunctualShadowResolution(1),
+                    SoftShadows: activeQuality == null || activeQuality.shadows >= 2,
+                    SoftShadowQuality: softQ,
+                    ShadowmaskMode: shadowmaskMode,
+                    IsOriginalData: hasOriginalHdrp)
+                {
+                    ShadowsEnabled = activeQuality == null || activeQuality.shadows != 0
+                };
+            }
+
+            if (activeQuality != null)
+            {
+                int res = MapQualityShadowResolution(activeQuality.shadowResolution);
+                int cascades = activeQuality.shadowCascades <= 0 ? 1 : activeQuality.shadowCascades;
+                return new Scene3DShadowSettingsInfo(
+                    ShadowDistance: activeQuality.shadowDistance > 0f && float.IsFinite(activeQuality.shadowDistance) ? activeQuality.shadowDistance : 150f,
+                    CascadeCount: cascades,
+                    Cascade2Split: float.IsFinite(activeQuality.shadowCascade2Split) ? activeQuality.shadowCascade2Split : 0.33333334f,
+                    Cascade4Split: new System.Numerics.Vector3(activeQuality.shadowCascade4Split.X, activeQuality.shadowCascade4Split.Y, activeQuality.shadowCascade4Split.Z),
+                    CascadeBorder: 0.1f,
+                    MainLightShadowResolution: res,
+                    AdditionalLightShadowResolution: res,
+                    SoftShadows: activeQuality.shadows >= 2,
+                    SoftShadowQuality: activeQuality.shadows,
+                    ShadowmaskMode: shadowmaskMode,
+                    IsOriginalData: true)
+                {
+                    ShadowsEnabled = activeQuality.shadows != 0
+                };
+            }
+
+            return null;
+        }
+        finally
+        {
+            if (openedScopes != null)
+            {
+                for (int i = 0; i < openedScopes.Count; i++)
+                {
+                    openedScopes[i].Dispose();
+                }
+            }
+        }
+    }
+
+    private static bool TryDecodeActiveSrpShadowSettings(
+        IReadOnlyList<SerializedFile> sceneFiles,
+        SerializedFile[] loadedFiles,
+        SerializedFile? qualityOwnerFile,
+        Scene3DEphemeralBundleScope? ggmScope,
+        Func<string?, Scene3DEphemeralBundleScope?> tryOpenEphemeral,
+        QualitySettingEntry? activeQuality,
+        out float shadowDistance,
+        out int cascadeCount,
+        out float cascade2Split,
+        out System.Numerics.Vector3 cascade4Split,
+        out float cascadeBorder,
+        out int mainRes,
+        out int additionalRes,
+        out bool softShadows,
+        out int softShadowQuality)
+    {
+        shadowDistance = 50f;
+        cascadeCount = 1;
+        cascade2Split = 0.25f;
+        cascade4Split = new System.Numerics.Vector3(0.067f, 0.2f, 0.467f);
+        cascadeBorder = 0.1f;
+        mainRes = 2048;
+        additionalRes = 2048;
+        softShadows = true;
+        softShadowQuality = 0;
+
+        static bool TryDecodePipelineObject(
+            MonoBehaviour mb,
+            MonoScript script,
+            ref float dist,
+            ref int cascades,
+            ref float split2,
+            ref System.Numerics.Vector3 split4,
+            ref float border,
+            ref int mRes,
+            ref int aRes,
+            ref bool soft,
+            ref int softQ)
+        {
+            bool isUrp = string.Equals(script.m_ClassName, "UniversalRenderPipelineAsset", StringComparison.Ordinal);
+            bool isLwrp = string.Equals(script.m_ClassName, "LightweightRenderPipelineAsset", StringComparison.Ordinal);
+            if (!isUrp && !isLwrp) return false;
+            if (mb.assetsFile?.reader == null || !mb.assetsFile.ObjectInfoDic.TryGetValue(mb.m_PathID, out var info))
+            {
+                return false;
+            }
+
+            using var clone = mb.assetsFile.reader.Clone();
+            var reader = new ObjectReader(clone, mb.assetsFile, info);
+            reader.Reset();
+
+            if (mb.serializedType?.m_Type?.m_Nodes is { Count: > 0 }
+                && TypeTreeHelper.TryReadType(mb.serializedType.m_Type, reader, out var fields, out _)
+                && fields != null)
+            {
+                if (isUrp && LegacySrpStrippedDecoders.TryDecodeLegacyUrpPipelineAsset(fields, out var urpDict))
+                {
+                    dist = urpDict.ShadowDistance;
+                    cascades = Math.Max(1, urpDict.CascadeCount);
+                    split2 = urpDict.Cascade2Split;
+                    split4 = urpDict.Cascade4Split;
+                    border = urpDict.CascadeBorder;
+                    mRes = urpDict.MainLightShadowmapResolution;
+                    aRes = urpDict.AdditionalLightsShadowmapResolution;
+                    soft = urpDict.SoftShadowsSupported;
+                    softQ = urpDict.SoftShadowQuality;
+                    return true;
+                }
+                if (isLwrp && LegacySrpStrippedDecoders.TryDecodeLwrpPipelineAsset(fields, out var lwrpDict))
+                {
+                    dist = lwrpDict.ShadowDistance;
+                    cascades = Math.Max(1, lwrpDict.CascadeCount);
+                    split2 = lwrpDict.Cascade2Split;
+                    split4 = lwrpDict.Cascade4Split;
+                    border = lwrpDict.CascadeBorder;
+                    mRes = lwrpDict.MainLightShadowmapResolution;
+                    aRes = lwrpDict.AdditionalLightsShadowmapResolution;
+                    soft = lwrpDict.SoftShadowsSupported;
+                    softQ = lwrpDict.SoftShadowQuality;
+                    return true;
+                }
+            }
+
+            reader.Reset();
+            int pptrSize = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
+            long headerEnd = reader.byteStart + reader.byteSize;
+            // Skip MonoBehaviour header: m_GameObject + m_Enabled(aligned) + m_Script + m_Name(aligned).
+            if (headerEnd - reader.Position < pptrSize * 2 + 8) return false;
+            reader.Position += pptrSize;
+            reader.Position += 4;
+            reader.Position += pptrSize;
+            int nameLen = reader.ReadInt32();
+            if (nameLen < 0 || nameLen > headerEnd - reader.Position) return false;
+            reader.Position += nameLen;
+            reader.AlignStream();
+            long remaining = headerEnd - reader.Position;
+            if (remaining <= 0) return false;
+            byte[] body = reader.ReadBytes(checked((int)remaining));
+
+            if (isUrp && LegacySrpStrippedDecoders.TryDecodeLegacyUrpPipelineAsset(body, out var urpBin))
+            {
+                dist = urpBin.ShadowDistance;
+                cascades = Math.Max(1, urpBin.CascadeCount);
+                split2 = urpBin.Cascade2Split;
+                split4 = urpBin.Cascade4Split;
+                border = urpBin.CascadeBorder;
+                mRes = urpBin.MainLightShadowmapResolution;
+                aRes = urpBin.AdditionalLightsShadowmapResolution;
+                soft = urpBin.SoftShadowsSupported;
+                softQ = urpBin.SoftShadowQuality;
+                return true;
+            }
+            string? typeHashHex = mb.serializedType?.m_OldTypeHash is { Length: > 0 } oldHash
+                ? Convert.ToHexString(oldHash)
+                : null;
+            if (isLwrp && LegacySrpStrippedDecoders.TryDecodeLwrpPipelineAsset(body, typeHashHex, out var lwrpBin))
+            {
+                dist = lwrpBin.ShadowDistance;
+                cascades = Math.Max(1, lwrpBin.CascadeCount);
+                split2 = lwrpBin.Cascade2Split;
+                split4 = lwrpBin.Cascade4Split;
+                border = lwrpBin.CascadeBorder;
+                mRes = lwrpBin.MainLightShadowmapResolution;
+                aRes = lwrpBin.AdditionalLightsShadowmapResolution;
+                soft = lwrpBin.SoftShadowsSupported;
+                softQ = lwrpBin.SoftShadowQuality;
+                return true;
+            }
+            return false;
+        }
+
+        if (activeQuality?.customRenderPipeline is { IsNull: false } crpPtr)
+        {
+            if (crpPtr.TryGet(out var crpObj)
+                && crpObj is MonoBehaviour crpMb
+                && crpMb.m_Script is { IsNull: false } crpScriptPtr
+                && crpScriptPtr.TryGet(out var crpScript)
+                && crpScript != null)
+            {
+                if (TryDecodePipelineObject(
+                    crpMb, crpScript,
+                    ref shadowDistance, ref cascadeCount, ref cascade2Split, ref cascade4Split,
+                    ref cascadeBorder, ref mainRes, ref additionalRes, ref softShadows, ref softShadowQuality))
+                {
+                    return true;
+                }
+            }
+            else if (qualityOwnerFile != null)
+            {
+                string? targetFileName = crpPtr.m_FileID == 0
+                    ? qualityOwnerFile.fileName
+                    : (crpPtr.m_FileID > 0 && qualityOwnerFile.m_Externals != null && crpPtr.m_FileID - 1 < qualityOwnerFile.m_Externals.Count
+                        ? qualityOwnerFile.m_Externals[crpPtr.m_FileID - 1]?.fileName
+                        : null);
+                if (!string.IsNullOrWhiteSpace(targetFileName))
+                {
+                    static bool TryDecodeByPathId(
+                        SerializedFile sf,
+                        long pathId,
+                        ref float dist,
+                        ref int cascades,
+                        ref float split2,
+                        ref System.Numerics.Vector3 split4,
+                        ref float border,
+                        ref int mRes,
+                        ref int aRes,
+                        ref bool soft,
+                        ref int softQ)
+                    {
+                        if (sf.reader == null || !sf.ObjectInfoDic.TryGetValue(pathId, out var info) || info.classID != (int)ClassIDType.MonoBehaviour)
+                        {
+                            return false;
+                        }
+                        var scriptCache = new Dictionary<SerializedType, MonoScript?>();
+                        FileReader? clonedReader = null;
+                        try
+                        {
+                            var script = TryResolveMonoBehaviourScriptCached(sf, info, scriptCache, ref clonedReader);
+                            if (script == null) return false;
+                            MonoBehaviour? mb;
+                            if (sf.TryGetObject(info.m_PathID, out var existing))
+                            {
+                                mb = existing as MonoBehaviour;
+                            }
+                            else
+                            {
+                                clonedReader ??= sf.reader.Clone();
+                                mb = new MonoBehaviour(new ObjectReader(clonedReader, sf, info));
+                            }
+                            return mb != null && TryDecodePipelineObject(
+                                mb, script,
+                                ref dist, ref cascades, ref split2, ref split4,
+                                ref border, ref mRes, ref aRes, ref soft, ref softQ);
+                        }
+                        finally
+                        {
+                            clonedReader?.Dispose();
+                        }
+                    }
+
+                    string normalizedTarget = AssetIndexArena.NormalizeSerializedFileName(targetFileName);
+                    for (int i = 0; i < loadedFiles.Length; i++)
+                    {
+                        var lf = loadedFiles[i];
+                        if (lf == null) continue;
+                        if (string.Equals(AssetIndexArena.NormalizeSerializedFileName(lf.fileName), normalizedTarget, StringComparison.OrdinalIgnoreCase)
+                            && TryDecodeByPathId(lf, crpPtr.m_PathID,
+                                ref shadowDistance, ref cascadeCount, ref cascade2Split, ref cascade4Split,
+                                ref cascadeBorder, ref mainRes, ref additionalRes, ref softShadows, ref softShadowQuality))
+                        {
+                            return true;
+                        }
+                    }
+
+                    var targetScope = tryOpenEphemeral(targetFileName);
+                    if (targetScope != null)
+                    {
+                        for (int f = 0; f < targetScope.SerializedFiles.Count; f++)
+                        {
+                            if (TryDecodeByPathId(targetScope.SerializedFiles[f], crpPtr.m_PathID,
+                                ref shadowDistance, ref cascadeCount, ref cascade2Split, ref cascade4Split,
+                                ref cascadeBorder, ref mainRes, ref additionalRes, ref softShadows, ref softShadowQuality))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        static bool IsPrioritySettingsFile(SerializedFile sf)
+        {
+            string name = sf.fileName ?? string.Empty;
+            return name.Contains("globalgamemanagers", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("mainData", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("resources.assets", StringComparison.OrdinalIgnoreCase);
+        }
+
+        IEnumerable<SerializedFile> CandidateFiles()
+        {
+            var visited = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+            for (int i = 0; i < sceneFiles.Count; i++)
+            {
+                if (sceneFiles[i] != null && visited.Add(sceneFiles[i])) yield return sceneFiles[i];
+            }
+            if (ggmScope != null)
+            {
+                for (int i = 0; i < ggmScope.SerializedFiles.Count; i++)
+                {
+                    if (ggmScope.SerializedFiles[i] != null && visited.Add(ggmScope.SerializedFiles[i])) yield return ggmScope.SerializedFiles[i];
+                }
+            }
+            for (int i = 0; i < loadedFiles.Length; i++)
+            {
+                var lf = loadedFiles[i];
+                if (lf != null && IsPrioritySettingsFile(lf) && visited.Add(lf)) yield return lf;
+            }
+            var ggmAssetsScope = tryOpenEphemeral("globalgamemanagers.assets");
+            if (ggmAssetsScope != null)
+            {
+                for (int f = 0; f < ggmAssetsScope.SerializedFiles.Count; f++)
+                {
+                    var sf = ggmAssetsScope.SerializedFiles[f];
+                    if (sf != null && visited.Add(sf)) yield return sf;
+                }
+            }
+            if (ggmScope == null)
+            {
+                var fallbackGgm = tryOpenEphemeral("globalgamemanagers") ?? tryOpenEphemeral("mainData");
+                if (fallbackGgm != null)
+                {
+                    for (int f = 0; f < fallbackGgm.SerializedFiles.Count; f++)
+                    {
+                        var sf = fallbackGgm.SerializedFiles[f];
+                        if (sf != null && visited.Add(sf)) yield return sf;
+                    }
+                }
+            }
+            for (int i = 0; i < loadedFiles.Length; i++)
+            {
+                var lf = loadedFiles[i];
+                if (lf != null && visited.Add(lf)) yield return lf;
+            }
+            var resourcesScope = tryOpenEphemeral("resources.assets");
+            if (resourcesScope != null)
+            {
+                for (int f = 0; f < resourcesScope.SerializedFiles.Count; f++)
+                {
+                    var sf = resourcesScope.SerializedFiles[f];
+                    if (sf != null && visited.Add(sf)) yield return sf;
+                }
+            }
+        }
+
+        foreach (var sf in CandidateFiles())
+        {
+            if (sf?.m_Objects == null || sf.reader == null) continue;
+            var scriptCache = new Dictionary<SerializedType, MonoScript?>();
+            FileReader? clonedReader = null;
+            try
+            {
+                for (int i = 0; i < sf.m_Objects.Count; i++)
+                {
+                    var info = sf.m_Objects[i];
+                    if (info == null || info.classID != (int)ClassIDType.MonoBehaviour) continue;
+                    var script = TryResolveMonoBehaviourScriptCached(sf, info, scriptCache, ref clonedReader);
+                    if (script == null
+                        || (!string.Equals(script.m_ClassName, "UniversalRenderPipelineAsset", StringComparison.Ordinal)
+                            && !string.Equals(script.m_ClassName, "LightweightRenderPipelineAsset", StringComparison.Ordinal)))
+                    {
+                        continue;
+                    }
+
+                    MonoBehaviour? mb;
+                    if (sf.TryGetObject(info.m_PathID, out var existing))
+                    {
+                        mb = existing as MonoBehaviour;
+                    }
+                    else
+                    {
+                        clonedReader ??= sf.reader.Clone();
+                        mb = new MonoBehaviour(new ObjectReader(clonedReader, sf, info));
+                    }
+                    if (mb == null) continue;
+
+                    if (TryDecodePipelineObject(
+                        mb, script,
+                        ref shadowDistance, ref cascadeCount, ref cascade2Split, ref cascade4Split,
+                        ref cascadeBorder, ref mainRes, ref additionalRes, ref softShadows, ref softShadowQuality))
+                    {
+                        return true;
+                    }
+                }
+            }
+            finally
+            {
+                clonedReader?.Dispose();
+            }
+        }
+
+        return false;
     }
 
     internal static Scene3DAssetRef ResolveDirectPPtrAssetRef(
@@ -1988,15 +3478,10 @@ public static class Scene3DSceneBuilder
 
     private static float ComputeDirectionalLightScore(Scene3DLightInfo light)
     {
-        var c = ClampColor(light.EffectiveColorRgb);
+        var c = light.EffectiveColorRgb;
         float luminance = 0.2126f * c.X + 0.7152f * c.Y + 0.0722f * c.Z;
         return MathF.Max(0f, light.Intensity) * luminance;
     }
-
-    private static System.Numerics.Vector3 ClampColor(System.Numerics.Vector3 c) => new(
-        float.IsFinite(c.X) ? Math.Clamp(c.X, 0f, 1f) : 1f,
-        float.IsFinite(c.Y) ? Math.Clamp(c.Y, 0f, 1f) : 1f,
-        float.IsFinite(c.Z) ? Math.Clamp(c.Z, 0f, 1f) : 1f);
 
     private static System.Numerics.Vector3 ResolveSurfaceToLightDirection(
         System.Numerics.Vector3 lightForwardDirRH,
@@ -2833,6 +4318,10 @@ public static class Scene3DSceneBuilder
             DynamicLightmapScaleOffset = entry.DynamicLightmapScaleOffset,
             ReflectionProbeUsage = entry.ReflectionProbeUsage,
             LightProbeUsage = entry.LightProbeUsage,
+            StaticShadowCaster = entry.StaticShadowCaster,
+            HasProbeAnchor = entry.HasProbeAnchor,
+            ProbeAnchorWorldPos = entry.ProbeAnchorWorldPos,
+            LightProbeVolumeOverride = entry.LightProbeVolumeOverride,
             RenderingLayerMask = entry.RenderingLayerMask,
             IsVertexColorMaterial = entry.IsVertexColorMaterial,
             LodGroupIndex = entry.LodGroupIndex,
@@ -3075,6 +4564,7 @@ public static class Scene3DSceneBuilder
         var layerCounts = new int[32];
         var collectedLights = new List<Scene3DLightInfo>(32);
         var collectedProbes = new List<Scene3DReflectionProbeInfo>(8);
+        var collectedLppvs = new List<Scene3DLightProbeProxyVolumeInfo>();
         var terrainColliderInfos = new List<Scene3DTerrainColliderInfo>();
         var seenSceneFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
         if (explicitSceneFiles != null)
@@ -3227,6 +4717,17 @@ public static class Scene3DSceneBuilder
                         probes ??= new List<ReflectionProbe>(1);
                         probes.Add(probeComp);
                     }
+                    else if (comp.type == ClassIDType.LightProbeProxyVolume)
+                    {
+                        var lppvTr = ResolveTransform(go);
+                        if (lppvTr == null || !transformSolver.ResolveEffectiveActive(go, lppvTr)) continue;
+                        Matrix4x4 lppvWorld = transformSolver.ResolveWorldMatrixRH(lppvTr);
+                        var lppvInfo = ExtractLightProbeProxyVolumeInfo(comp, lppvWorld);
+                        if (lppvInfo != null)
+                        {
+                            collectedLppvs.Add(lppvInfo);
+                        }
+                    }
                 }
             }
 
@@ -3344,7 +4845,7 @@ public static class Scene3DSceneBuilder
             {
                 for (int li = 0; li < lights.Count; li++)
                 {
-                    collectedLights.Add(ExtractLightInfo(lights[li], go.m_Name, world, effectiveActive));
+                    collectedLights.Add(ExtractLightInfo(lights[li], go.m_Name, world, effectiveActive, ResolveDirectPPtrAssetRef));
                 }
             }
 
@@ -3434,6 +4935,14 @@ public static class Scene3DSceneBuilder
                             float.IsFinite(spriteRenderer.m_Color.B) ? Math.Clamp(spriteRenderer.m_Color.B, 0f, 1f) : 1f,
                             float.IsFinite(spriteRenderer.m_Color.A) ? Math.Clamp(spriteRenderer.m_Color.A, 0f, 1f) : 1f);
                         var spriteOverrides = SceneMaterialResolver.BuildRendererInstanceOverrides(spriteRenderer, 0);
+                        ExtractRendererProbeAndShadowMetadata(
+                            spriteRenderer,
+                            ResolveDirectPPtrAssetRef,
+                            transformSolver,
+                            out bool spriteStaticShadowCaster,
+                            out bool spriteHasProbeAnchor,
+                            out var spriteProbeAnchorWorldPos,
+                            out var spriteLppvOverride);
                         int texIdx = InternTexture(textureId, preserveAlpha: true, spriteTexture);
                         items.Add(new Scene3DRenderItem
                         {
@@ -3469,6 +4978,10 @@ public static class Scene3DSceneBuilder
                             DynamicLightmapScaleOffset = SanitizeLightmapScaleOffset(spriteRenderer.m_LightmapTilingOffsetDynamic),
                             ReflectionProbeUsage = spriteRenderer.m_ReflectionProbeUsage,
                             LightProbeUsage = spriteRenderer.m_LightProbeUsage,
+                            StaticShadowCaster = spriteStaticShadowCaster,
+                            HasProbeAnchor = spriteHasProbeAnchor,
+                            ProbeAnchorWorldPos = spriteProbeAnchorWorldPos,
+                            LightProbeVolumeOverride = spriteLppvOverride,
                             RenderingLayerMask = spriteRenderer.m_RenderingLayerMask,
                             LodGroupIndex = spriteLodGroupIndex,
                             LodMask = spriteLodMask,
@@ -3504,6 +5017,14 @@ public static class Scene3DSceneBuilder
                 int dynamicLightmapIdx = renderer.m_LightmapIndexDynamic == 0xFFFF ? -1 : renderer.m_LightmapIndexDynamic;
                 var lightmapSt = SanitizeLightmapScaleOffset(renderer.m_LightmapTilingOffset);
                 var dynamicLightmapSt = SanitizeLightmapScaleOffset(renderer.m_LightmapTilingOffsetDynamic);
+                ExtractRendererProbeAndShadowMetadata(
+                    renderer,
+                    ResolveDirectPPtrAssetRef,
+                    transformSolver,
+                    out bool rendererStaticShadowCaster,
+                    out bool rendererHasProbeAnchor,
+                    out var rendererProbeAnchorWorldPos,
+                    out var rendererLppvOverride);
 
                 Mesh? resolvedMesh = meshResolver?.Invoke(renderer);
                 if (resolvedMesh == null)
@@ -3780,6 +5301,10 @@ public static class Scene3DSceneBuilder
                             DynamicLightmapScaleOffset = dynamicLightmapSt,
                             ReflectionProbeUsage = renderer.m_ReflectionProbeUsage,
                             LightProbeUsage = renderer.m_LightProbeUsage,
+                            StaticShadowCaster = rendererStaticShadowCaster,
+                            HasProbeAnchor = rendererHasProbeAnchor,
+                            ProbeAnchorWorldPos = rendererProbeAnchorWorldPos,
+                            LightProbeVolumeOverride = rendererLppvOverride,
                             RenderingLayerMask = renderer.m_RenderingLayerMask,
                             IsVertexColorMaterial = surface.IsVertexColorMaterial,
                             LodGroupIndex = rendererLodGroupIndex,
@@ -3885,7 +5410,8 @@ public static class Scene3DSceneBuilder
             out var environment,
             out var lightmaps,
             cancellationToken: cancellationToken,
-            reflectionProbes: collectedProbes);
+            reflectionProbes: collectedProbes,
+            lightProbeProxyVolumes: collectedLppvs);
 
         AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(cancellationToken);
 
@@ -4587,7 +6113,7 @@ public static class Scene3DSceneBuilder
             return map with { AssetId = BuildTexId(texture), Texture = texture };
         });
 
-        return SceneMaterialResolver.BuildResolvedSurfaceFromReconstructed(
+        var resolvedSurface = SceneMaterialResolver.BuildResolvedSurfaceFromReconstructed(
             rootMat: mat,
             reconstructed: reconstructed,
             pbr: pbr,
@@ -4629,6 +6155,12 @@ public static class Scene3DSceneBuilder
             detailUvOverride: detailAlbedoEnv != null ? ExtractUvScaleOffset(detailAlbedoEnv) : (detailNormalEnv != null ? ExtractUvScaleOffset(detailNormalEnv) : null),
             heightUvOverride: heightEnv != null ? ExtractUvScaleOffset(heightEnv) : null,
             hdrpLitOverride: resolvedHdrpLit);
+
+        if ((mat.m_LightmapFlags & 4u) != 0 && emissionTex == null && !HasExplicitEmissionKeyword(keywordSet))
+        {
+            resolvedSurface = resolvedSurface with { EmissionColor = System.Numerics.Vector3.Zero };
+        }
+        return resolvedSurface;
     }
 
     public static ShaderPreviewFallbackSummary BuildShaderFallbackSummary(Scene3DPreviewSnapshot snapshot)
@@ -5249,30 +6781,41 @@ public static class Scene3DSceneBuilder
         return resolved;
     }
 
+    internal static bool HasExplicitEmissionKeyword(IReadOnlySet<string>? keywords) =>
+        keywords != null
+        && (keywords.Contains("_EMISSION")
+            || keywords.Contains("EMISSION")
+            || keywords.Contains("_EMISSION_ON")
+            || keywords.Contains("EMISSION_ON")
+            || keywords.Contains("_EMISSION_TOGGLE_ON")
+            || keywords.Contains("_EMISSIVE_ON")
+            || keywords.Contains("_USE_EMISSION")
+            || keywords.Contains("_MK_EMISSION")
+            || keywords.Contains("_MK_EMISSION_MAP")
+            || keywords.Contains("GLOW_ON")
+            || keywords.Contains("GLOW11_GLOW_GLOWTEX")
+            || keywords.Contains("_EMISSIVE_COLOR_MAP"));
+
     internal static System.Numerics.Vector3 ResolveEffectiveEmissionColor(
         System.Numerics.Vector3 pbrEmission,
         string? shaderName,
         IReadOnlyDictionary<string, Color>? colors,
         IReadOnlyDictionary<string, float>? floats,
         IReadOnlySet<string>? keywords,
-        bool hasEmissionTexture)
+        bool hasEmissionTexture,
+        uint? lightmapFlags = null)
     {
         bool isTmpShader = !string.IsNullOrWhiteSpace(shaderName)
             && shaderName.StartsWith("TextMeshPro/", StringComparison.OrdinalIgnoreCase);
 
-        bool hasEmissionKeyword = keywords != null
-            && (keywords.Contains("_EMISSION")
-                || keywords.Contains("EMISSION")
-                || keywords.Contains("_EMISSION_ON")
-                || keywords.Contains("EMISSION_ON")
-                || keywords.Contains("_EMISSION_TOGGLE_ON")
-                || keywords.Contains("_EMISSIVE_ON")
-                || keywords.Contains("_USE_EMISSION")
-                || keywords.Contains("_MK_EMISSION")
-                || keywords.Contains("_MK_EMISSION_MAP")
-                || keywords.Contains("GLOW_ON")
-                || keywords.Contains("GLOW11_GLOW_GLOWTEX")
-                || keywords.Contains("_EMISSIVE_COLOR_MAP"));
+        bool hasEmissionKeyword = HasExplicitEmissionKeyword(keywords);
+        if (lightmapFlags.HasValue
+            && (lightmapFlags.Value & 4u) != 0
+            && !hasEmissionTexture
+            && !hasEmissionKeyword)
+        {
+            return System.Numerics.Vector3.Zero;
+        }
 
         float? explicitToggle = null;
         if (floats != null)
@@ -5303,6 +6846,7 @@ public static class Scene3DSceneBuilder
         float useEmIntRaw = 0f;
         bool hasHdrpUseEmissiveIntensity = floats != null && floats.TryGetValue("_UseEmissiveIntensity", out useEmIntRaw);
         bool useHdrpEmissiveIntensity = hasHdrpUseEmissiveIntensity && float.IsFinite(useEmIntRaw) && useEmIntRaw >= 0.5f;
+
         if (emission.LengthSquared() <= 1e-6f && colors != null)
         {
             Color? customCol = null;
@@ -5338,19 +6882,32 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        if (emission.LengthSquared() > 1e-6f && floats != null && pbrEmission.LengthSquared() <= 1e-6f)
+        if (emission.LengthSquared() > 1e-6f && floats != null)
         {
-            if (isSrgbLdrEmission
-                && useHdrpEmissiveIntensity
-                && floats.TryGetValue("_EmissiveIntensity", out var hdrpEmInt)
-                && float.IsFinite(hdrpEmInt) && hdrpEmInt >= 0f)
+            float ResolveHdrpEmissiveLuminance(float rawIntensity)
             {
-                emission *= hdrpEmInt;
+                int unit = 0;
+                if (floats.TryGetValue("_EmissiveIntensityUnit", out float rawUnit) && float.IsFinite(rawUnit))
+                {
+                    unit = (int)MathF.Round(rawUnit);
+                }
+                return unit == 1
+                    ? MathF.Pow(2f, rawIntensity - 3f)
+                    : MathF.Max(0f, rawIntensity);
             }
-            else if (!hasHdrpUseEmissiveIntensity)
+
+            if (useHdrpEmissiveIntensity
+                && isSrgbLdrEmission
+                && floats.TryGetValue("_EmissiveIntensity", out var hdrpEmInt)
+                && float.IsFinite(hdrpEmInt))
+            {
+                emission *= ResolveHdrpEmissiveLuminance(hdrpEmInt);
+            }
+            else if (!hasHdrpUseEmissiveIntensity && pbrEmission.LengthSquared() <= 1e-6f)
             {
                 float intensity = 1f;
-                if (isSrgbLdrEmission && floats.TryGetValue("_EmissiveIntensity", out var iHdrp) && float.IsFinite(iHdrp) && iHdrp >= 0f) intensity = iHdrp;
+                if (isSrgbLdrEmission && floats.TryGetValue("_EmissiveIntensity", out var iHdrp) && float.IsFinite(iHdrp))
+                    intensity = ResolveHdrpEmissiveLuminance(iHdrp);
                 else if (floats.TryGetValue("_EmissionIntensity", out var i0) && float.IsFinite(i0) && i0 > 0f) intensity = i0;
                 else if (floats.TryGetValue("_EmissionStrength", out var i1) && float.IsFinite(i1) && i1 > 0f) intensity = i1;
                 else if (floats.TryGetValue("_EmisIntensity", out var i2) && float.IsFinite(i2) && i2 > 0f) intensity = i2;

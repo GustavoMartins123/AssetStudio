@@ -88,6 +88,10 @@ namespace AssetStudio.Indexing
         public System.Numerics.Vector4 UvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
         public byte CastShadows { get; init; } = Renderer.ShadowCastingModeOn;
         public byte ReceiveShadows { get; init; } = 1;
+        public bool StaticShadowCaster { get; init; }
+        public bool HasProbeAnchor { get; init; }
+        public System.Numerics.Vector3 ProbeAnchorWorldPos { get; init; }
+        public Scene3DAssetRef LightProbeVolumeOverride { get; init; } = Scene3DAssetRef.Empty;
         public int LightmapIndex { get; init; } = -1;
         public System.Numerics.Vector4 LightmapScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
         public int DynamicLightmapIndex { get; init; } = -1;
@@ -126,7 +130,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 3;
-        internal const int Scene3DLayoutCacheFormatVersion = 37;
+        internal const int Scene3DLayoutCacheFormatVersion = 41;
         private const int LegacySceneHierarchyCacheFormatVersion = 2;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
@@ -863,6 +867,7 @@ namespace AssetStudio.Indexing
                 var item = snapshot.Items[i];
                 InternFileName(item.SourceFileName);
                 InternFileName(item.MaterialSourceFileName);
+                InternFileName(item.LightProbeVolumeOverride.SourceFileName);
                 InternMaterialName(item.MaterialName);
                 InternShaderName(item.ShaderName);
             }
@@ -871,6 +876,7 @@ namespace AssetStudio.Indexing
             for (int i = 0; i < preLights.Count; i++)
             {
                 InternFileName(preLights[i].SourceFileName);
+                InternFileName(preLights[i].CookieRef.SourceFileName);
                 if (preLights[i].Hdrp is { CookieTextureRef: { IsValid: true } preCookieRef })
                 {
                     InternFileName(preCookieRef.SourceFileName);
@@ -879,6 +885,20 @@ namespace AssetStudio.Indexing
 
             if (snapshot.Environment is { } preEnv)
             {
+                void InternFeatureMaterials(IReadOnlyList<Scene3DRendererFeatureDescriptor>? features)
+                {
+                    if (features == null) return;
+                    for (int i = 0; i < features.Count; i++)
+                        InternFileName(features[i].OverrideMaterial.SourceFileName);
+                }
+
+                InternFeatureMaterials(preEnv.RendererFeatures);
+                InternFeatureMaterials(preEnv.UrpSettings?.RendererFeatures);
+                if (preEnv.UrpRenderersByIndex is { } renderers)
+                {
+                    foreach (var renderer in renderers.Values)
+                        InternFeatureMaterials(renderer.RendererFeatures);
+                }
                 InternFileName(preEnv.SkyboxMaterial.SourceFileName);
                 if (preEnv.Cameras is { Length: > 0 } preCameras)
                 {
@@ -941,6 +961,21 @@ namespace AssetStudio.Indexing
                 InternFileName(preEnv.CustomReflectionTexture.SourceFileName);
                 InternFileName(preEnv.GeneratedSkyboxReflectionTexture.SourceFileName);
                 InternFileName(preEnv.LightProbesAsset.SourceFileName);
+                InternFileName(preEnv.AdaptiveProbeVolumeAsset.SourceFileName);
+                foreach (var effect in preEnv.HighlightEffects)
+                {
+                    InternFileName(effect.Source.SourceFileName);
+                    InternFileName(effect.Owner.SourceFileName);
+                    foreach (var target in effect.Targets)
+                        InternFileName(target.SourceFileName);
+                }
+                if (preEnv.LightProbeProxyVolumes is { Count: > 0 } preLppvs)
+                {
+                    for (int p = 0; p < preLppvs.Count; p++)
+                    {
+                        InternFileName(preLppvs[p].SourceFileName);
+                    }
+                }
             }
 
             var preLightmaps = snapshot.Lightmaps ?? Array.Empty<Scene3DLightmapEntry>();
@@ -1151,6 +1186,13 @@ namespace AssetStudio.Indexing
                     bw.Write(item.MaterialPathId);
                     bw.Write(item.CastShadows);
                     bw.Write(item.ReceiveShadows);
+                    bw.Write(item.StaticShadowCaster);
+                    bw.Write(item.HasProbeAnchor);
+                    if (item.HasProbeAnchor)
+                    {
+                        WriteVec3(bw, item.ProbeAnchorWorldPos);
+                    }
+                    WriteAssetRef(bw, item.LightProbeVolumeOverride, InternFileName);
                     bw.Write(item.LightmapIndex);
                     WriteVec4(bw, item.LightmapScaleOffset);
                     bw.Write(item.DynamicLightmapIndex);
@@ -1208,6 +1250,16 @@ namespace AssetStudio.Indexing
                     bw.Write(l.LuxAtDistance);
                     bw.Write(l.EnableSpotReflector);
                     bw.Write(l.InteractsWithSky);
+                    bw.Write(l.CullingMask);
+                    bw.Write(l.ProbeOcclusionLightIndex);
+                    WriteAssetRef(bw, l.CookieRef, InternFileName);
+                    bw.Write(l.CookieSize2D.X);
+                    bw.Write(l.CookieSize2D.Y);
+                    bw.Write(l.AreaSize.X);
+                    bw.Write(l.AreaSize.Y);
+                    bw.Write(l.Shape);
+                    bw.Write(l.ShapeRadius);
+                    bw.Write(l.ShadowCustomResolution);
                     WriteGroups(bw, l.Groups);
                     bw.Write(l.Hdrp.HasValue);
                     if (l.Hdrp is { } hdLight)
@@ -1270,7 +1322,8 @@ namespace AssetStudio.Indexing
                     WriteHdrpVolumes(bw, env.HdrpVolumes, InternFileName);
                     WriteHdrpDecalProjectors(bw, env.HdrpDecalProjectors, InternFileName, InternMaterialName, originIndices);
                     WriteHdrpCustomPasses(bw, env.HdrpCustomPasses, InternFileName);
-                    WriteUrpSettings(bw, env.UrpSettings);
+                    WriteUrpSettings(bw, env.UrpSettings, InternFileName);
+                    WriteUrpRendererFeatures(bw, env.RendererFeatures, InternFileName);
                     bw.Write(env.UrpDecalProjectors != null);
                     if (env.UrpDecalProjectors != null)
                     {
@@ -1327,8 +1380,13 @@ namespace AssetStudio.Indexing
                     bw.Write(env.LightmapsMode);
                     bw.Write(env.UseShadowmask);
                     WriteAssetRef(bw, env.LightProbesAsset, InternFileName);
+                    WriteLightProbeProxyVolumes(bw, env.LightProbeProxyVolumes, InternFileName);
+                    WriteShadowSettingsInfo(bw, env.ShadowSettings);
+                    WriteAssetRef(bw, env.AdaptiveProbeVolumeAsset, InternFileName);
+                    WriteHighlightEffects(bw, env.HighlightEffects, InternFileName);
+                    WriteLightingProvenance(bw, env.LightingProvenance);
                     bw.Write((byte)env.EnvironmentProvenance);
-                    WriteUrpRenderersByIndex(bw, env.UrpRenderersByIndex);
+                    WriteUrpRenderersByIndex(bw, env.UrpRenderersByIndex, InternFileName);
                     WriteRendererNamesByIndex(bw, env.RendererNamesByIndex);
                     WritePipelineDescriptor(bw, env.PipelineDescriptor);
                 }
@@ -1607,7 +1665,7 @@ namespace AssetStudio.Indexing
             }
 
             int itemCount = br.ReadInt32();
-            int minItemBytes = useIntStringIndices ? 261 : 253;
+            int minItemBytes = useIntStringIndices ? 276 : 268;
             if (itemCount < 0 || (long)itemCount * minItemBytes > br.BaseStream.Length - br.BaseStream.Position)
             {
                 return null;
@@ -1654,6 +1712,10 @@ namespace AssetStudio.Indexing
                 long matPathId = br.ReadInt64();
                 byte castShadows = br.ReadByte();
                 byte receiveShadows = br.ReadByte();
+                bool staticShadowCaster = br.ReadBoolean();
+                bool hasProbeAnchor = br.ReadBoolean();
+                System.Numerics.Vector3 probeAnchorWorldPos = hasProbeAnchor ? ReadVec3(br) : default;
+                var lightProbeVolumeOverride = ReadAssetRef(br, fileNames, useIntStringIndices);
                 int lightmapIndex = br.ReadInt32();
                 var lightmapScaleOffset = ReadVec4(br);
                 int dynamicLightmapIndex = br.ReadInt32();
@@ -1722,6 +1784,10 @@ namespace AssetStudio.Indexing
                     UvScaleOffset = uvScaleOffset,
                     CastShadows = castShadows,
                     ReceiveShadows = receiveShadows,
+                    StaticShadowCaster = staticShadowCaster,
+                    HasProbeAnchor = hasProbeAnchor,
+                    ProbeAnchorWorldPos = probeAnchorWorldPos,
+                    LightProbeVolumeOverride = lightProbeVolumeOverride,
                     LightmapIndex = lightmapIndex,
                     LightmapScaleOffset = lightmapScaleOffset,
                     DynamicLightmapIndex = dynamicLightmapIndex,
@@ -1779,6 +1845,14 @@ namespace AssetStudio.Indexing
                     float luxAtDistance = br.ReadSingle();
                     bool enableSpotReflector = br.ReadBoolean();
                     bool interactsWithSky = br.ReadBoolean();
+                    uint cullingMask = br.ReadUInt32();
+                    int probeOcclusionLightIndex = br.ReadInt32();
+                    var cookieRef = ReadAssetRef(br, fileNames, useIntStringIndices);
+                    var cookieSize2D = new System.Numerics.Vector2(br.ReadSingle(), br.ReadSingle());
+                    var areaSize = new System.Numerics.Vector2(br.ReadSingle(), br.ReadSingle());
+                    int shape = br.ReadInt32();
+                    float shapeRadius = br.ReadSingle();
+                    int shadowCustomResolution = br.ReadInt32();
                     string lightSourceFile = (lightSfIdx >= 0 && lightSfIdx < fileNames.Length) ? fileNames[lightSfIdx] : string.Empty;
 
                     sceneLights.Add(new Scene3DLightInfo(
@@ -1815,6 +1889,14 @@ namespace AssetStudio.Indexing
                         LuxAtDistance = luxAtDistance,
                         EnableSpotReflector = enableSpotReflector,
                         InteractsWithSky = interactsWithSky,
+                        CullingMask = cullingMask,
+                        ProbeOcclusionLightIndex = probeOcclusionLightIndex,
+                        CookieRef = cookieRef,
+                        CookieSize2D = cookieSize2D,
+                        AreaSize = areaSize,
+                        Shape = shape,
+                        ShapeRadius = shapeRadius,
+                        ShadowCustomResolution = shadowCustomResolution,
                         Groups = ReadGroups(br),
                         Hdrp = br.ReadBoolean() ?
                             new Scene3DHdrpLight(
@@ -1867,7 +1949,8 @@ namespace AssetStudio.Indexing
                 var hdrpVolumes = ReadHdrpVolumes(br, fileNames, useIntStringIndices);
                 var hdrpDecalProjectors = ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins, useIntStringIndices);
                 var hdrpCustomPasses = ReadHdrpCustomPasses(br, fileNames, useIntStringIndices);
-                var urpSettings = ReadUrpSettings(br);
+                var urpSettings = ReadUrpSettings(br, fileNames, useIntStringIndices);
+                var rendererFeatures = ReadUrpRendererFeatures(br, fileNames, useIntStringIndices);
                 Scene3DHdrpDecalProjectorInfo[]? urpDecalProjectors = br.ReadBoolean()
                     ? ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins, useIntStringIndices)
                     : null;
@@ -1917,8 +2000,13 @@ namespace AssetStudio.Indexing
                 int lightmapsMode = br.ReadInt32();
                 bool useShadowmask = br.ReadBoolean();
                 var lightProbesAsset = ReadAssetRef(br, fileNames, useIntStringIndices);
+                var lightProbeProxyVolumes = ReadLightProbeProxyVolumes(br, fileNames, useIntStringIndices);
+                var shadowSettings = ReadShadowSettingsInfo(br);
+                var adaptiveProbeVolumeAsset = ReadAssetRef(br, fileNames, useIntStringIndices);
+                var highlightEffects = ReadHighlightEffects(br, fileNames, useIntStringIndices);
+                var lightingProvenance = ReadLightingProvenance(br);
                 var environmentProvenance = ReadProvenance(br);
-                var urpRenderersByIndex = ReadUrpRenderersByIndex(br);
+                var urpRenderersByIndex = ReadUrpRenderersByIndex(br, fileNames, useIntStringIndices);
                 var rendererNamesByIndex = ReadRendererNamesByIndex(br);
                 var pipelineDescriptor = ReadPipelineDescriptor(br);
 
@@ -1932,6 +2020,7 @@ namespace AssetStudio.Indexing
                     HdrpDecalProjectors = hdrpDecalProjectors,
                     HdrpCustomPasses = hdrpCustomPasses,
                     UrpSettings = urpSettings,
+                    RendererFeatures = rendererFeatures,
                     UrpDecalProjectors = urpDecalProjectors,
                     HeightFog = fog,
                     Cameras = cameras,
@@ -1962,6 +2051,11 @@ namespace AssetStudio.Indexing
                     LightmapsMode = lightmapsMode,
                     UseShadowmask = useShadowmask,
                     LightProbesAsset = lightProbesAsset,
+                    LightProbeProxyVolumes = lightProbeProxyVolumes,
+                    ShadowSettings = shadowSettings,
+                    AdaptiveProbeVolumeAsset = adaptiveProbeVolumeAsset,
+                    HighlightEffects = highlightEffects,
+                    LightingProvenance = lightingProvenance,
                     EnvironmentProvenance = environmentProvenance,
                     UrpRenderersByIndex = urpRenderersByIndex,
                     RendererNamesByIndex = rendererNamesByIndex,
@@ -2215,6 +2309,269 @@ namespace AssetStudio.Indexing
         private static int ReadStringIndex(BinaryReader br, bool useIntStringIndices) =>
             useIntStringIndices ? br.ReadInt32() : br.ReadInt16();
 
+        private static void WriteLightProbeProxyVolumes(
+            BinaryWriter bw,
+            IReadOnlyList<Scene3DLightProbeProxyVolumeInfo>? volumes,
+            Func<string?, int> internFileName)
+        {
+            int count = volumes?.Count ?? 0;
+            bw.Write(count);
+            if (volumes == null || count == 0) return;
+            for (int i = 0; i < count; i++)
+            {
+                var v = volumes[i];
+                bw.Write(v.GameObjectPathId);
+                bw.Write(internFileName(v.SourceFileName));
+                bw.Write(v.BoundingBoxMode);
+                WriteVec3(bw, v.Origin);
+                WriteVec3(bw, v.Size);
+                WriteMat4(bw, v.WorldToLocal);
+                bw.Write(v.ProbePositionMode);
+                bw.Write(v.ResolutionX);
+                bw.Write(v.ResolutionY);
+                bw.Write(v.ResolutionZ);
+                bw.Write(v.RefreshMode);
+                bw.Write(v.DataFormat);
+            }
+        }
+
+        private static Scene3DLightProbeProxyVolumeInfo[] ReadLightProbeProxyVolumes(
+            BinaryReader br,
+            string[] fileNames,
+            bool useIntStringIndices)
+        {
+            int count = br.ReadInt32();
+            if (count == 0) return Array.Empty<Scene3DLightProbeProxyVolumeInfo>();
+            int minBytes = useIntStringIndices ? 128 : 126;
+            if (count < 0 || (long)count * minBytes > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid light probe proxy volume count.");
+            var result = new Scene3DLightProbeProxyVolumeInfo[count];
+            for (int i = 0; i < count; i++)
+            {
+                long goPathId = br.ReadInt64();
+                int sfIdx = ReadStringIndex(br, useIntStringIndices);
+                string sfName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty;
+                int boundingBoxMode = br.ReadInt32();
+                var origin = ReadVec3(br);
+                var size = ReadVec3(br);
+                var worldToLocal = ReadMat4(br);
+                int probePositionMode = br.ReadInt32();
+                int resX = br.ReadInt32();
+                int resY = br.ReadInt32();
+                int resZ = br.ReadInt32();
+                int refreshMode = br.ReadInt32();
+                int dataFormat = br.ReadInt32();
+                result[i] = new Scene3DLightProbeProxyVolumeInfo(
+                    goPathId, sfName, boundingBoxMode, origin, size, worldToLocal,
+                    probePositionMode, resX, resY, resZ, refreshMode, dataFormat);
+            }
+            return result;
+        }
+
+        private static void WriteHighlightEffects(BinaryWriter bw, IReadOnlyList<Scene3DHighlightEffectInfo> effects,
+            Func<string?, int> internFileName)
+        {
+            bw.Write(effects.Count);
+            foreach (var effect in effects)
+            {
+                WriteAssetRef(bw, effect.Source, internFileName);
+                WriteAssetRef(bw, effect.Owner, internFileName);
+                bw.Write(effect.Name);
+                bw.Write(effect.Enabled);
+                bw.Write(effect.ActiveInHierarchy);
+                bw.Write(effect.Highlighted);
+                bw.Write(effect.Ignore);
+                bw.Write(effect.CamerasLayerMask);
+                bw.Write(effect.SubMeshMask);
+                bw.Write(effect.ConstantWidth);
+                bw.Write(effect.CullBackFaces);
+                bw.Write(effect.AlphaCutOff);
+                bw.Write(effect.Outline);
+                bw.Write(effect.OutlineWidth);
+                WriteVec4(bw, effect.OutlineColor);
+                bw.Write(effect.OutlineQuality);
+                bw.Write(effect.OutlineVisibility);
+                bw.Write(effect.Glow);
+                bw.Write(effect.GlowWidth);
+                WriteVec4(bw, effect.GlowColor);
+                bw.Write(effect.GlowQuality);
+                bw.Write(effect.GlowVisibility);
+                bw.Write(effect.GlowBlendMode);
+                bw.Write(effect.GlowMagicNumber1);
+                bw.Write(effect.GlowMagicNumber2);
+                bw.Write(effect.InnerGlow);
+                bw.Write(effect.InnerGlowWidth);
+                WriteVec4(bw, effect.InnerGlowColor);
+                bw.Write(effect.Overlay);
+                WriteVec4(bw, effect.OverlayColor);
+                bw.Write(effect.GlowPasses.Count);
+                foreach (var pass in effect.GlowPasses)
+                {
+                    bw.Write(pass.Offset);
+                    bw.Write(pass.Alpha);
+                    WriteVec4(bw, pass.Color);
+                }
+                bw.Write(effect.Targets.Count);
+                foreach (var target in effect.Targets)
+                    WriteAssetRef(bw, target, internFileName);
+            }
+        }
+
+        private static Scene3DHighlightEffectInfo[] ReadHighlightEffects(BinaryReader br, string[] fileNames, bool useIntStringIndices)
+        {
+            int refBytes = (useIntStringIndices ? sizeof(int) : sizeof(ushort)) + sizeof(long) + sizeof(byte);
+            int effects = ReadLength(2 * refBytes + sizeof(byte) + 6 * sizeof(bool) + 9 * sizeof(int) + 26 * sizeof(float));
+            if (effects == 0) return [];
+            var result = new Scene3DHighlightEffectInfo[effects];
+            for (int i = 0; i < result.Length; i++)
+            {
+                result[i] = new Scene3DHighlightEffectInfo
+                {
+                    Source = ReadAssetRef(br, fileNames, useIntStringIndices),
+                    Owner = ReadAssetRef(br, fileNames, useIntStringIndices),
+                    Name = br.ReadString(),
+                    Enabled = br.ReadBoolean(),
+                    ActiveInHierarchy = br.ReadBoolean(),
+                    Highlighted = br.ReadBoolean(),
+                    Ignore = br.ReadBoolean(),
+                    CamerasLayerMask = br.ReadUInt32(),
+                    SubMeshMask = br.ReadInt32(),
+                    ConstantWidth = br.ReadBoolean(),
+                    CullBackFaces = br.ReadBoolean(),
+                    AlphaCutOff = br.ReadSingle(),
+                    Outline = br.ReadSingle(),
+                    OutlineWidth = br.ReadSingle(),
+                    OutlineColor = ReadVec4(br),
+                    OutlineQuality = br.ReadInt32(),
+                    OutlineVisibility = br.ReadInt32(),
+                    Glow = br.ReadSingle(),
+                    GlowWidth = br.ReadSingle(),
+                    GlowColor = ReadVec4(br),
+                    GlowQuality = br.ReadInt32(),
+                    GlowVisibility = br.ReadInt32(),
+                    GlowBlendMode = br.ReadInt32(),
+                    GlowMagicNumber1 = br.ReadSingle(),
+                    GlowMagicNumber2 = br.ReadSingle(),
+                    InnerGlow = br.ReadSingle(),
+                    InnerGlowWidth = br.ReadSingle(),
+                    InnerGlowColor = ReadVec4(br),
+                    Overlay = br.ReadSingle(),
+                    OverlayColor = ReadVec4(br),
+                    GlowPasses = ReadPasses(),
+                    Targets = ReadTargets()
+                };
+            }
+            return result;
+
+            int ReadLength(int minimumBytes)
+            {
+                int count = br.ReadInt32();
+                if (count < 0 || (long)count * minimumBytes > br.BaseStream.Length - br.BaseStream.Position)
+                    throw new InvalidDataException("Invalid highlight array length.");
+                return count;
+            }
+
+            Scene3DHighlightGlowPass[] ReadPasses()
+            {
+                int count = ReadLength(6 * sizeof(float));
+                if (count == 0) return [];
+                var passes = new Scene3DHighlightGlowPass[count];
+                for (int i = 0; i < count; i++)
+                    passes[i] = new(br.ReadSingle(), br.ReadSingle(), ReadVec4(br));
+                return passes;
+            }
+
+            Scene3DAssetRef[] ReadTargets()
+            {
+                int count = ReadLength(refBytes);
+                if (count == 0) return [];
+                var targets = new Scene3DAssetRef[count];
+                for (int i = 0; i < count; i++)
+                    targets[i] = ReadAssetRef(br, fileNames, useIntStringIndices);
+                return targets;
+            }
+        }
+
+        private static void WriteShadowSettingsInfo(BinaryWriter bw, Scene3DShadowSettingsInfo? settings)
+        {
+            bw.Write(settings != null);
+            if (settings == null) return;
+            bw.Write(settings.ShadowDistance);
+            bw.Write(settings.CascadeCount);
+            bw.Write(settings.Cascade2Split);
+            WriteVec3(bw, settings.Cascade4Split);
+            bw.Write(settings.CascadeBorder);
+            bw.Write(settings.MainLightShadowResolution);
+            bw.Write(settings.AdditionalLightShadowResolution);
+            bw.Write(settings.SoftShadows);
+            bw.Write(settings.SoftShadowQuality);
+            bw.Write(settings.ShadowmaskMode);
+            bw.Write(settings.IsOriginalData);
+            bw.Write(settings.ShadowsEnabled);
+        }
+
+        private static Scene3DShadowSettingsInfo? ReadShadowSettingsInfo(BinaryReader br)
+        {
+            if (!br.ReadBoolean()) return null;
+            return new Scene3DShadowSettingsInfo(
+                ShadowDistance: br.ReadSingle(),
+                CascadeCount: br.ReadInt32(),
+                Cascade2Split: br.ReadSingle(),
+                Cascade4Split: ReadVec3(br),
+                CascadeBorder: br.ReadSingle(),
+                MainLightShadowResolution: br.ReadInt32(),
+                AdditionalLightShadowResolution: br.ReadInt32(),
+                SoftShadows: br.ReadBoolean(),
+                SoftShadowQuality: br.ReadInt32(),
+                ShadowmaskMode: br.ReadInt32(),
+                IsOriginalData: br.ReadBoolean())
+            {
+                ShadowsEnabled = br.ReadBoolean()
+            };
+        }
+
+        private static void WriteLightingProvenance(BinaryWriter bw, Scene3DLightingProvenance? prov)
+        {
+            bw.Write(prov != null);
+            if (prov == null) return;
+            bw.Write((byte)prov.DirectLights);
+            bw.Write(prov.StudioSunSubstituted);
+            bw.Write(prov.HasApproximatedNonPunctualLights);
+            bw.Write((byte)prov.Cookies);
+            bw.Write((byte)prov.BakedMixedDedup);
+            bw.Write((byte)prov.AmbientSh);
+            bw.Write((byte)prov.LightProbes);
+            bw.Write((byte)prov.LightProbeProxyVolumes);
+            bw.Write((byte)prov.AdaptiveProbeVolumes);
+            bw.Write((byte)prov.Lightmaps);
+            bw.Write(prov.LightmapsDirectional);
+            bw.Write((byte)prov.Shadowmask);
+            bw.Write((byte)prov.ShadowSettings);
+            bw.Write((byte)prov.CutoutShadowMaps);
+            bw.Write(prov.Summary ?? string.Empty);
+        }
+
+        private static Scene3DLightingProvenance? ReadLightingProvenance(BinaryReader br)
+        {
+            if (!br.ReadBoolean()) return null;
+            return new Scene3DLightingProvenance(
+                DirectLights: ReadRequiredEnum<Scene3DLightingDataSource>(br, "direct lights provenance"),
+                StudioSunSubstituted: br.ReadBoolean(),
+                HasApproximatedNonPunctualLights: br.ReadBoolean(),
+                Cookies: ReadRequiredEnum<Scene3DLightingDataSource>(br, "cookies provenance"),
+                BakedMixedDedup: ReadRequiredEnum<Scene3DLightingDataSource>(br, "baked/mixed dedup provenance"),
+                AmbientSh: ReadRequiredEnum<Scene3DLightingDataSource>(br, "ambient SH provenance"),
+                LightProbes: ReadRequiredEnum<Scene3DLightingDataSource>(br, "light probes provenance"),
+                LightProbeProxyVolumes: ReadRequiredEnum<Scene3DLightingDataSource>(br, "LPPV provenance"),
+                AdaptiveProbeVolumes: ReadRequiredEnum<Scene3DLightingDataSource>(br, "APV provenance"),
+                Lightmaps: ReadRequiredEnum<Scene3DLightingDataSource>(br, "lightmaps provenance"),
+                LightmapsDirectional: br.ReadBoolean(),
+                Shadowmask: ReadRequiredEnum<Scene3DLightingDataSource>(br, "shadowmask provenance"),
+                ShadowSettings: ReadRequiredEnum<Scene3DLightingDataSource>(br, "shadow settings provenance"),
+                CutoutShadowMaps: ReadRequiredEnum<Scene3DLightingDataSource>(br, "cutout shadow maps provenance"),
+                Summary: br.ReadString());
+        }
+
         private static void WriteAssetRef(BinaryWriter bw, Scene3DAssetRef assetRef, Func<string?, int> internFileName)
         {
             bw.Write(internFileName(assetRef.SourceFileName));
@@ -2420,6 +2777,7 @@ namespace AssetStudio.Indexing
                 WriteVec4(bw, camera.BackgroundColor);
                 WriteVec4(bw, camera.ViewportRect);
                 bw.Write(camera.CameraDepth);
+                bw.Write(camera.GameObjectLayer);
                 bw.Write(camera.TargetDisplay);
                 if (camera.OverlayStackCameras is { } overlayStack)
                 {
@@ -2524,6 +2882,7 @@ namespace AssetStudio.Indexing
                 var backgroundColor = ReadVec4(br);
                 var viewportRect = ReadVec4(br);
                 float cameraDepth = br.ReadSingle();
+                int gameObjectLayer = br.ReadInt32();
                 int targetDisplay = br.ReadInt32();
                 Scene3DAssetRef[]? overlayStack = null;
                 if (br.ReadBoolean())
@@ -2556,6 +2915,7 @@ namespace AssetStudio.Indexing
                     BackgroundColor = backgroundColor,
                     ViewportRect = viewportRect,
                     CameraDepth = cameraDepth,
+                    GameObjectLayer = gameObjectLayer,
                     TargetDisplay = targetDisplay,
                     OverlayStackCameras = overlayStack,
                     SettingsProvenance = settingsProvenance
@@ -2579,7 +2939,82 @@ namespace AssetStudio.Indexing
             return new(br.ReadUInt32(), br.ReadBoolean() ? ReadVec3(br) : null);
         }
 
-        private static void WriteUrpSettingsValue(BinaryWriter bw, in Scene3DUrpRendererSettings urp)
+        private static void WriteUrpRendererFeatures(
+            BinaryWriter bw,
+            IReadOnlyList<Scene3DRendererFeatureDescriptor> features,
+            Func<string?, int> internFileName)
+        {
+            bw.Write(features.Count);
+            for (int i = 0; i < features.Count; i++)
+            {
+                var feature = features[i];
+                bw.Write(feature.Name);
+                bw.Write(feature.ClassName);
+                bw.Write(feature.AssemblyName);
+                bw.Write((byte)feature.Kind);
+                bw.Write(feature.IsActive);
+                bw.Write(feature.RenderPassEvent);
+                bw.Write(feature.OrderIndex);
+                bw.Write((byte)feature.SupportKind);
+                bw.Write(feature.Detail);
+                bw.Write(feature.LayerMask);
+                bw.Write(feature.RenderQueueType);
+                bw.Write(feature.OverrideDepthState);
+                bw.Write(feature.WriteDepth);
+                bw.Write(feature.DepthCompareFunction);
+                bw.Write(feature.OverrideStencil);
+                bw.Write(feature.StencilRef);
+                bw.Write(feature.FullScreenRequirements);
+                bw.Write(feature.OverrideMaterial != default);
+                if (feature.OverrideMaterial != default)
+                    WriteAssetRef(bw, feature.OverrideMaterial, internFileName);
+                bw.Write(feature.FullScreenPassIndex);
+            }
+        }
+
+        private static Scene3DRendererFeatureDescriptor[] ReadUrpRendererFeatures(
+            BinaryReader br,
+            string[] fileNames,
+            bool useIntStringIndices)
+        {
+            int count = br.ReadInt32();
+            if (count == 0) return Array.Empty<Scene3DRendererFeatureDescriptor>();
+            // Four string length prefixes, two enums, five flags and eight 32-bit fields.
+            const int minimumFeatureBytes = 4 + 2 * sizeof(byte) + 5 * sizeof(bool) + 8 * sizeof(int);
+            if (count < 0 || (long)count * minimumFeatureBytes > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid URP renderer feature count.");
+
+            var features = new Scene3DRendererFeatureDescriptor[count];
+            for (int i = 0; i < count; i++)
+            {
+                features[i] = new Scene3DRendererFeatureDescriptor(
+                    Name: br.ReadString(),
+                    ClassName: br.ReadString(),
+                    AssemblyName: br.ReadString(),
+                    Kind: ReadRequiredEnum<Scene3DUrpFeatureKind>(br, "URP renderer feature kind"),
+                    IsActive: br.ReadBoolean(),
+                    RenderPassEvent: br.ReadInt32(),
+                    OrderIndex: br.ReadInt32(),
+                    SupportKind: ReadRequiredEnum<Scene3DRendererFeatureSupportKind>(br, "URP renderer feature support kind"),
+                    Detail: br.ReadString(),
+                    LayerMask: br.ReadUInt32(),
+                    RenderQueueType: br.ReadInt32(),
+                    OverrideDepthState: br.ReadBoolean(),
+                    WriteDepth: br.ReadBoolean(),
+                    DepthCompareFunction: br.ReadInt32(),
+                    OverrideStencil: br.ReadBoolean(),
+                    StencilRef: br.ReadInt32(),
+                    FullScreenRequirements: br.ReadInt32(),
+                    OverrideMaterial: br.ReadBoolean() ? ReadAssetRef(br, fileNames, useIntStringIndices) : default,
+                    FullScreenPassIndex: br.ReadInt32());
+            }
+            return features;
+        }
+
+        private static void WriteUrpSettingsValue(
+            BinaryWriter bw,
+            in Scene3DUrpRendererSettings urp,
+            Func<string?, int> internFileName)
         {
             bw.Write(urp.RenderingMode);
             bw.Write(urp.DecalTechnique);
@@ -2595,9 +3030,19 @@ namespace AssetStudio.Indexing
             bw.Write(urp.ReflectionProbeBoxProjection);
             bw.Write(urp.ReflectionProbeAtlas);
             bw.Write((byte)urp.Provenance);
+            bw.Write(urp.ScreenSpaceShadowsEnabled);
+            bw.Write(urp.SsaoAfterOpaque);
+            bw.Write(urp.SsaoSource);
+            bw.Write(urp.SsaoDownsample);
+            bw.Write(urp.SsaoSampleCount);
+            bw.Write(urp.UrpGeneration);
+            bw.Write(urp.RendererFeatures != null);
+            if (urp.RendererFeatures is { } features)
+                WriteUrpRendererFeatures(bw, features, internFileName);
         }
 
-        private static Scene3DUrpRendererSettings ReadUrpSettingsValue(BinaryReader br)
+        private static Scene3DUrpRendererSettings ReadUrpSettingsValue(
+            BinaryReader br, string[] fileNames, bool useIntStringIndices)
         {
             int renderingMode = br.ReadInt32();
             int decalTechnique = br.ReadInt32();
@@ -2634,21 +3079,33 @@ namespace AssetStudio.Indexing
                 ReflectionProbeBlending: reflectionProbeBlending,
                 ReflectionProbeBoxProjection: reflectionProbeBoxProjection,
                 ReflectionProbeAtlas: reflectionProbeAtlas,
-                Provenance: provenance);
+                Provenance: provenance)
+            {
+                ScreenSpaceShadowsEnabled = br.ReadBoolean(),
+                SsaoAfterOpaque = br.ReadBoolean(),
+                SsaoSource = br.ReadInt32(),
+                SsaoDownsample = br.ReadBoolean(),
+                SsaoSampleCount = br.ReadInt32(),
+                UrpGeneration = br.ReadInt32(),
+                RendererFeatures = br.ReadBoolean() ? ReadUrpRendererFeatures(br, fileNames, useIntStringIndices) : null
+            };
         }
 
-        private static void WriteUrpSettings(BinaryWriter bw, Scene3DUrpRendererSettings? settings)
+        private static void WriteUrpSettings(
+            BinaryWriter bw, Scene3DUrpRendererSettings? settings, Func<string?, int> internFileName)
         {
             bw.Write(settings.HasValue);
-            if (settings is { } urp) WriteUrpSettingsValue(bw, urp);
+            if (settings is { } urp) WriteUrpSettingsValue(bw, urp, internFileName);
         }
 
-        private static Scene3DUrpRendererSettings? ReadUrpSettings(BinaryReader br) =>
-            br.ReadBoolean() ? ReadUrpSettingsValue(br) : null;
+        private static Scene3DUrpRendererSettings? ReadUrpSettings(
+            BinaryReader br, string[] fileNames, bool useIntStringIndices) =>
+            br.ReadBoolean() ? ReadUrpSettingsValue(br, fileNames, useIntStringIndices) : null;
 
         private static void WriteUrpRenderersByIndex(
             BinaryWriter bw,
-            IReadOnlyDictionary<int, Scene3DUrpRendererSettings>? map)
+            IReadOnlyDictionary<int, Scene3DUrpRendererSettings>? map,
+            Func<string?, int> internFileName)
         {
             bw.Write(map != null);
             if (map == null) return;
@@ -2656,11 +3113,12 @@ namespace AssetStudio.Indexing
             foreach (var (index, settings) in map)
             {
                 bw.Write(index);
-                WriteUrpSettingsValue(bw, settings);
+                WriteUrpSettingsValue(bw, settings, internFileName);
             }
         }
 
-        private static Dictionary<int, Scene3DUrpRendererSettings>? ReadUrpRenderersByIndex(BinaryReader br)
+        private static Dictionary<int, Scene3DUrpRendererSettings>? ReadUrpRenderersByIndex(
+            BinaryReader br, string[] fileNames, bool useIntStringIndices)
         {
             if (!br.ReadBoolean()) return null;
             int count = br.ReadInt32();
@@ -2670,7 +3128,7 @@ namespace AssetStudio.Indexing
             for (int i = 0; i < count; i++)
             {
                 int index = br.ReadInt32();
-                var settings = ReadUrpSettingsValue(br);
+                var settings = ReadUrpSettingsValue(br, fileNames, useIntStringIndices);
                 if (!result.TryAdd(index, settings))
                     throw new InvalidDataException("Duplicate URP renderer settings index.");
             }

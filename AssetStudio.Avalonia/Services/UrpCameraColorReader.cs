@@ -25,7 +25,10 @@ internal sealed record SceneCameraData(Scene3DCameraInfo[] Cameras, Scene3DCamer
     IReadOnlyDictionary<int, Scene3DUrpRendererSettings>? UrpRenderersByIndex = null,
     IReadOnlyDictionary<int, string>? RendererNamesByIndex = null,
     SettingProvenance EnvironmentProvenance = SettingProvenance.Default,
-    IReadOnlyList<Scene3DRendererFeatureDescriptor>? RendererFeatures = null);
+    IReadOnlyList<Scene3DRendererFeatureDescriptor>? RendererFeatures = null)
+{
+    internal IReadOnlyList<Scene3DHighlightEffectInfo> HighlightEffects { get; init; } = [];
+}
 
 /// <summary>Reads native viewpoints and dispatches the active player pipeline while its assets are open.</summary>
 internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token,
@@ -574,9 +577,10 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         var volumes = new List<MonoBehaviour>();
         var legacyPostProcessVolumes = new List<MonoBehaviour>();
         var urpDecalComponents = new List<(MonoBehaviour Component, MonoScript Script)>();
+        var highlights = new List<Scene3DHighlightEffectInfo>();
         var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal);
         foreach (var file in files)
-            CollectSceneComponents(file, layers != 0, isLightweightPipeline, volumes, legacyPostProcessVolumes, urpDecalComponents, selectors, vectors);
+            CollectSceneComponents(file, layers != 0, isLightweightPipeline, volumes, legacyPostProcessVolumes, urpDecalComponents, selectors, vectors, highlights, files);
         Scene3DCameraVolumeStack? stack;
         if (isLightweightPipeline)
         {
@@ -641,7 +645,10 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             UrpRenderersByIndex: urpRenderersByIndex,
             RendererNamesByIndex: rendererNames,
             EnvironmentProvenance: envProvenance,
-            RendererFeatures: urpSettings.RendererFeatures ?? Array.Empty<Scene3DRendererFeatureDescriptor>());
+            RendererFeatures: urpSettings.RendererFeatures ?? Array.Empty<Scene3DRendererFeatureDescriptor>())
+        {
+            HighlightEffects = highlights
+        };
     }
 
     private List<CameraSource> ReadCameras(SerializedFile[] files)
@@ -678,6 +685,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                     owner.m_Tag == MainCameraTag, false, lens, null)
                 {
                     RawUnityRenderingPath = camera.m_RenderingPath,
+                    GameObjectLayer = owner.m_Layer,
                     AllowHdr = camera.HasSerializedHdr ? camera.m_HDR : null,
                     AllowMsaa = camera.HasSerializedMsaa ? camera.m_AllowMSAA : null,
                     ClearFlags = camera.m_ClearFlags,
@@ -1164,7 +1172,8 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         List<MonoBehaviour> volumes,
         List<MonoBehaviour> legacyPostProcessVolumes,
         List<(MonoBehaviour Component, MonoScript Script)> urpDecals,
-        List<Scene3DNearestGroupSelector> selectors, Dictionary<string, Vec4> vectors)
+        List<Scene3DNearestGroupSelector> selectors, Dictionary<string, Vec4> vectors,
+        List<Scene3DHighlightEffectInfo> highlights, SerializedFile[] sceneFiles)
     {
         var scriptsByType = new Dictionary<SerializedType, MonoScript?>();
         foreach (var info in file.m_Objects)
@@ -1173,6 +1182,13 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             token.ThrowIfCancellationRequested();
             var script = ComponentScript(file, info, scriptsByType, out var component);
             if (script == null) continue;
+            if (script is { m_Namespace: "HighlightPlus", m_ClassName: "HighlightEffect" })
+            {
+                component ??= ObjectAt<MonoBehaviour>(file, info.m_PathID);
+                if (!component.m_GameObject.IsNull)
+                    CollectHighlightEffect(component, script, sceneFiles, highlights);
+                continue;
+            }
             bool isVolume = post && script is { m_Namespace: Rendering, m_ClassName: "Volume" };
             bool isLegacyPostProcess = isLightweightPipeline
                 && script is { m_Namespace: PostProcessing, m_ClassName: "PostProcessVolume" };
@@ -1515,23 +1531,67 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         if (script is not { m_Namespace: Rendering, m_ClassName: "Volume" })
             return false;
 
-        // Stripped IL2CPP Volume (28B across URP 10-17):
+        // Stripped IL2CPP Volume (28B across URP 10-18):
         // isGlobal(4B), priority(4F), blendDistance(4F), weight(4F), sharedProfile(12B PPtr).
+        // When a minor/newer build appends trailing fields (or prepends a version int), validate the 28B slice structurally.
         var parsed = ReadBinaryBody(behaviour, static (reader, end) =>
         {
-            if (end - reader.Position != 28)
+            long bodyStart = reader.Position;
+            long bodySize = end - bodyStart;
+            if (bodySize < 28)
                 return ((bool IsGlobal, float Priority, float BlendDistance, float Weight, PPtr<MonoBehaviour> Profile)?)null;
-            bool g = ReadAlignedBool(reader, end);
-            float p = reader.ReadSingle();
-            float bd = reader.ReadSingle();
-            float w = reader.ReadSingle();
-            var prof = new PPtr<MonoBehaviour>(reader);
-            return (g, p, bd, w, prof);
+
+            if (bodySize == 28 && TryReadVolumeHeaderAt(reader, bodyStart, end, allowUnclampedWeight: true, out var exactHeader))
+                return exactHeader;
+
+            if (TryReadVolumeHeaderAt(reader, bodyStart, end, allowUnclampedWeight: false, out var header))
+                return header;
+
+            if (bodySize > 28 && TryReadVolumeHeaderAt(reader, end - 28, end, allowUnclampedWeight: false, out header))
+                return header;
+
+            return null;
         });
         if (!parsed.HasValue)
             return false;
         (isGlobal, priority, blendDistance, weight, sharedProfile) = parsed.Value;
         return true;
+
+        static bool TryReadVolumeHeaderAt(
+            ObjectReader reader,
+            long offset,
+            long end,
+            bool allowUnclampedWeight,
+            out (bool IsGlobal, float Priority, float BlendDistance, float Weight, PPtr<MonoBehaviour> Profile) header)
+        {
+            header = default;
+            if (offset < 0 || end - offset < 28)
+                return false;
+            reader.Position = offset;
+            byte gByte = reader.ReadByte();
+            reader.AlignStream();
+            if (gByte > 1)
+                return false;
+            float p = reader.ReadSingle();
+            float bd = reader.ReadSingle();
+            float w = reader.ReadSingle();
+            if (!float.IsFinite(p) || !float.IsFinite(bd) || !float.IsFinite(w))
+                return false;
+            if (!allowUnclampedWeight && (bd < 0f || w is < 0f or > 1f))
+                return false;
+            var prof = new PPtr<MonoBehaviour>(reader);
+            if (!allowUnclampedWeight)
+            {
+                int maxFileId = reader.assetsFile?.m_Externals?.Count ?? 0;
+                if (prof.m_FileID < 0 || prof.m_FileID > maxFileId || (prof.m_FileID != 0 && prof.m_PathID == 0))
+                    return false;
+                if (prof.m_FileID == 0 && prof.m_PathID != 0 && reader.assetsFile?.ObjectInfoDic != null
+                    && !reader.assetsFile.ObjectInfoDic.ContainsKey(prof.m_PathID))
+                    return false;
+            }
+            header = (gByte != 0, p, bd, w, prof);
+            return true;
+        }
     }
 
     private Scene3DColorVolume? ReadProfile(MonoBehaviour profile, float weight, float blendDistance)
@@ -1669,9 +1729,9 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
 
         // Stripped IL2CPP ColorAdjustments:
-        // URP 7-9 (Core RP 7-9): active(4), displayName(str), postExposure(8), contrast(16), colorFilter(32), hueShift(16), saturation(16).
-        // URP 12-17 (56B): active(4), postExposure(8), contrast(8), colorFilter(20), hueShift(8), saturation(8).
-        // URP 10 (84B-96B): ClampedFloatParameter includes min/max (+8B each), ColorParameter includes flags.
+        // URP 7-9 (Core RP 7-9): active(4), displayName(str) or m_AdvancedMode(4), postExposure(8), contrast(16), colorFilter(32), hueShift(16), saturation(16).
+        // URP 12-18 (56B+): active(4), postExposure(8), contrast(8), colorFilter(20), hueShift(8), saturation(8).
+        // URP 10 (84B-104B+): ClampedFloatParameter includes min/max (+8B each), ColorParameter includes optional flags.
         bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
         var parsed = ReadBinaryBody(comp, (reader, end) =>
         {
@@ -1679,60 +1739,20 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             long bodySize = end - bodyStart;
             if (bodySize < 56)
                 return ((float? Pe, float? Ct, Vec3? Cf, float? Hs, float? Sat)?)null;
-            if (!ReadAlignedBool(reader, end))
+            if (!TryReadSafeAlignedBool(reader, end, out bool isActive) || !isActive)
                 return null;
-
-            if (isLegacyCoreRp && bodySize >= 96)
-            {
-                SkipBinaryString(reader, end); // displayName
-                if (end - reader.Position == 88)
-                {
-                    float? pe = ReadBinaryFloatParam(reader, end);
-                    float? ct = ReadBinaryClampedFloatParam8(reader, end);
-                    Vec3? cf = ReadBinaryColorRgbParam8(reader, end);
-                    float? hs = ReadBinaryClampedFloatParam8(reader, end);
-                    float? sat = ReadBinaryClampedFloatParam8(reader, end);
-                    return (pe, ct, cf, hs, sat);
-                }
-                reader.Position = bodyStart + 4;
-            }
+            long afterActive = reader.Position;
 
             if (bodySize == 56)
-            {
-                float? pe = ReadBinaryFloatParam(reader, end);
-                float? ct = ReadBinaryFloatParam(reader, end);
-                Vec3? cf = ReadBinaryColorRgbParam(reader, end);
-                float? hs = ReadBinaryFloatParam(reader, end);
-                float? sat = ReadBinaryFloatParam(reader, end);
-                return (pe, ct, cf, hs, sat);
-            }
+                return TryReadUrpColorAdjustmentsCompact(reader, afterActive, end);
 
-            if (bodySize is >= 84 and <= 104)
-            {
-                float? pe = ReadBinaryFloatParam(reader, end);
-                float? ct = ReadBinaryFloatParam(reader, end);
-                float ctMin = reader.ReadSingle();
-                float ctMax = reader.ReadSingle();
-                if (MathF.Abs(ctMin - (-100f)) > 1e-3f || MathF.Abs(ctMax - 100f) > 1e-3f)
-                    return null;
-                Vec3? cf = ReadBinaryColorRgbParam(reader, end);
-                // Jump to trailing hueShift(16B) + saturation(16B) at end - 32 to handle 84B/92B/96B URP 10 variants.
-                reader.Position = end - 32;
-                float? hs = ReadBinaryFloatParam(reader, end);
-                float hsMin = reader.ReadSingle();
-                float hsMax = reader.ReadSingle();
-                float? sat = ReadBinaryFloatParam(reader, end);
-                float satMin = reader.ReadSingle();
-                float satMax = reader.ReadSingle();
-                if (MathF.Abs(hsMin - (-180f)) > 1e-3f || MathF.Abs(hsMax - 180f) > 1e-3f
-                    || MathF.Abs(satMin - (-100f)) > 1e-3f || MathF.Abs(satMax - 100f) > 1e-3f)
-                {
-                    return null;
-                }
-                return (pe, ct, cf, hs, sat);
-            }
+            if (TryReadUrpColorAdjustmentsLegacy(reader, afterActive, end, isLegacyCoreRp) is { } legacy)
+                return legacy;
 
-            return null;
+            if (TryReadUrpColorAdjustmentsUrp10(reader, afterActive, end) is { } urp10)
+                return urp10;
+
+            return TryReadUrpColorAdjustmentsCompact(reader, afterActive, end);
         });
 
         if (parsed.HasValue)
@@ -1743,6 +1763,128 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             if (parsed.Value.Hs.HasValue) hueShift = parsed.Value.Hs;
             if (parsed.Value.Sat.HasValue) saturation = parsed.Value.Sat;
         }
+    }
+
+    private static (float? Pe, float? Ct, Vec3? Cf, float? Hs, float? Sat)? TryReadUrpColorAdjustmentsCompact(
+        ObjectReader reader,
+        long offset,
+        long end)
+    {
+        if (end - offset < 52)
+            return null;
+        reader.Position = offset;
+        if (!TryReadSafeFloatParam(reader, end, out float? pe)
+            || !TryReadSafeFloatParam(reader, end, out float? ct)
+            || !TryReadSafeColorRgbParam(reader, end, out Vec3? cf)
+            || !TryReadSafeFloatParam(reader, end, out float? hs)
+            || !TryReadSafeFloatParam(reader, end, out float? sat))
+        {
+            return null;
+        }
+        return (pe, ct, cf, hs, sat);
+    }
+
+    private static (float? Pe, float? Ct, Vec3? Cf, float? Hs, float? Sat)? TryReadUrpColorAdjustmentsLegacy(
+        ObjectReader reader,
+        long afterActive,
+        long end,
+        bool preferLegacy)
+    {
+        if (end - afterActive < 92)
+            return null;
+
+        bool hasDisplayName = TryPeekNonEmptyDisplayName(reader, afterActive, end, out long afterDisplayName);
+        if (hasDisplayName && end - afterDisplayName >= 88
+            && TryReadCoreRpColorAdjustmentsParams(reader, afterDisplayName, end, out var dnResult))
+        {
+            return dnResult;
+        }
+
+        if (preferLegacy && TrySkipOptionalDisplayName(reader, afterActive, end, out long afterOptName)
+            && end - afterOptName >= 88
+            && TryReadCoreRpColorAdjustmentsParams(reader, afterOptName, end, out var optResult))
+        {
+            return optResult;
+        }
+
+        if (TryReadSafeAlignedBoolAt(reader, afterActive, end, out _) && end - (afterActive + 4) >= 88
+            && TryReadCoreRpColorAdjustmentsParams(reader, afterActive + 4, end, out var advResult))
+        {
+            return advResult;
+        }
+
+        return null;
+
+        static bool TryReadCoreRpColorAdjustmentsParams(
+            ObjectReader r,
+            long start,
+            long limit,
+            out (float? Pe, float? Ct, Vec3? Cf, float? Hs, float? Sat) result)
+        {
+            result = default;
+            if (limit - start < 88)
+                return false;
+            r.Position = start;
+            if (!TryReadSafeFloatParam(r, limit, out float? pe)
+                || !TryReadSafeClampedFloatParam8(r, limit, out float? ct, out float ctMin, out float ctMax)
+                || MathF.Abs(ctMin - (-100f)) > 1e-3f || MathF.Abs(ctMax - 100f) > 1e-3f
+                || !TryReadSafeColorRgbParam8(r, limit, out Vec3? cf)
+                || !TryReadSafeClampedFloatParam8(r, limit, out float? hs, out float hsMin, out float hsMax)
+                || MathF.Abs(hsMin - (-180f)) > 1e-3f || MathF.Abs(hsMax - 180f) > 1e-3f
+                || !TryReadSafeClampedFloatParam8(r, limit, out float? sat, out float satMin, out float satMax)
+                || MathF.Abs(satMin - (-100f)) > 1e-3f || MathF.Abs(satMax - 100f) > 1e-3f)
+            {
+                return false;
+            }
+            result = (pe, ct, cf, hs, sat);
+            return true;
+        }
+    }
+
+    private static (float? Pe, float? Ct, Vec3? Cf, float? Hs, float? Sat)? TryReadUrpColorAdjustmentsUrp10(
+        ObjectReader reader,
+        long afterActive,
+        long end)
+    {
+        if (end - afterActive < 76)
+            return null;
+        reader.Position = afterActive;
+        if (!TryReadSafeFloatParam(reader, end, out float? pe)
+            || !TryReadSafeClampedFloatParam8(reader, end, out float? ct, out float ctMin, out float ctMax)
+            || MathF.Abs(ctMin - (-100f)) > 1e-3f || MathF.Abs(ctMax - 100f) > 1e-3f)
+        {
+            return null;
+        }
+
+        long afterContrast = reader.Position;
+        foreach (int colorSize in new[] { 36, 32, 20, 24, 28 })
+        {
+            if (afterContrast + colorSize + 32 > end)
+                continue;
+            reader.Position = afterContrast;
+            Vec3? cf;
+            if (colorSize == 32)
+            {
+                if (!TryReadSafeColorRgbParam8(reader, end, out cf))
+                    continue;
+            }
+            else
+            {
+                if (!TryReadSafeColorRgbParam(reader, end, out cf))
+                    continue;
+                reader.Position = afterContrast + colorSize;
+            }
+
+            if (TryReadSafeClampedFloatParam8(reader, end, out float? hs, out float hsMin, out float hsMax)
+                && MathF.Abs(hsMin - (-180f)) <= 1e-3f && MathF.Abs(hsMax - 180f) <= 1e-3f
+                && TryReadSafeClampedFloatParam8(reader, end, out float? sat, out float satMin, out float satMax)
+                && MathF.Abs(satMin - (-100f)) <= 1e-3f && MathF.Abs(satMax - 100f) <= 1e-3f)
+            {
+                return (pe, ct, cf, hs, sat);
+            }
+        }
+
+        return null;
     }
 
     private Scene3DTonemapping? ReadUrpTonemapping(MonoBehaviour comp, MonoScript script)
@@ -1757,21 +1899,77 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             return (Scene3DTonemapping)valueMode;
         }
 
-        // Stripped IL2CPP Tonemapping: URP 7-9 (+displayName), 12B (URP 12), or 76B (URP 14-17).
+        // Stripped IL2CPP Tonemapping: URP 7-9 (+displayName or +m_AdvancedMode), 12B (URP 12), 76B (URP 14-17), or extended newer builds.
         bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
         return ReadBinaryBody(comp, (reader, end) =>
         {
             long bodySize = end - reader.Position;
-            if (bodySize < 12 || bodySize > 160)
+            if (bodySize < 12)
                 return (Scene3DTonemapping?)null;
-            if (!ReadAlignedBool(reader, end))
+            if (!TryReadSafeAlignedBool(reader, end, out bool isActive) || !isActive)
                 return null;
-            if (isLegacyCoreRp && bodySize >= 16)
+            long afterActive = reader.Position;
+
+            if (TryPeekNonEmptyDisplayName(reader, afterActive, end, out long afterDisplayName)
+                && TryReadTonemappingEnumAt(reader, afterDisplayName, end, out var dnMode))
             {
-                SkipBinaryString(reader, end); // displayName
+                return dnMode;
             }
-            return ReadBinaryEnumParam<Scene3DTonemapping>(reader, end);
+
+            if (isLegacyCoreRp)
+            {
+                if (TrySkipOptionalDisplayName(reader, afterActive, end, out long afterOptName)
+                    && TryReadTonemappingEnumAt(reader, afterOptName, end, out var optMode))
+                {
+                    return optMode;
+                }
+                if (TryReadSafeAlignedBoolAt(reader, afterActive, end, out _)
+                    && TryReadTonemappingEnumAt(reader, afterActive + 4, end, out var advLegacyMode))
+                {
+                    return advLegacyMode;
+                }
+            }
+
+            if (TryReadTonemappingEnumAt(reader, afterActive, end, out var directMode))
+            {
+                if (directMode.HasValue || !TryReadSafeAlignedBoolAt(reader, afterActive, end, out _)
+                    || !TryReadTonemappingEnumAt(reader, afterActive + 4, end, out var advMode)
+                    || !advMode.HasValue)
+                {
+                    return directMode;
+                }
+                return advMode;
+            }
+
+            if (TryReadSafeAlignedBoolAt(reader, afterActive, end, out _)
+                && TryReadTonemappingEnumAt(reader, afterActive + 4, end, out var fallbackAdvMode))
+            {
+                return fallbackAdvMode;
+            }
+
+            return null;
         });
+
+        static bool TryReadTonemappingEnumAt(ObjectReader r, long offset, long end, out Scene3DTonemapping? mode)
+        {
+            mode = null;
+            if (end - offset < 8)
+                return false;
+            r.Position = offset;
+            if (!TryReadSafeAlignedBool(r, end, out bool ov))
+                return false;
+            int raw = r.ReadInt32();
+            if (!Enum.IsDefined((Scene3DTonemapping)raw))
+                return false;
+            if (end - r.Position >= 4)
+            {
+                int nextFlag = r.ReadInt32();
+                if (nextFlag is not (0 or 1))
+                    return false;
+            }
+            mode = ov ? (Scene3DTonemapping)raw : null;
+            return true;
+        }
     }
 
     private Scene3DUrpBloomOverride? ReadUrpBloom(MonoBehaviour comp, MonoScript script)
@@ -1791,50 +1989,121 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
 
         // Stripped IL2CPP Bloom:
-        // URP 7-9 (Core RP 7-9): active(4), displayName(str), threshold(12), intensity(12), scatter(16), clamp(12), tint(32), ...
+        // URP 7-9 (Core RP 7-9): active(4), displayName(str) or m_AdvancedMode(4), threshold(12), intensity(12), scatter(16), clamp(12), tint(32), ...
         // URP 12 (100B): active(4), threshold(8), intensity(8), scatter(8), clamp(8), tint(20), highQualityFiltering(8), skipIterations(8), dirtTexture(20), dirtIntensity(8).
-        // URP 14/17.0 (116B) & URP 17.3-17.4 (124B, adds filter(8) after highQualityFiltering):
-        //   active(4), skipIterations(8), threshold(8), intensity(8), scatter(8), clamp(8), tint(20), ...
+        // URP 14/17.0 (116B) & URP 17.3+ (124B+): active(4), skipIterations(8), threshold(8), intensity(8), scatter(8), clamp(8), tint(20), ...
         bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
         return ReadBinaryBody(comp, (reader, end) =>
         {
             long bodyStart = reader.Position;
             long bodySize = end - bodyStart;
-            if (isLegacyCoreRp && bodySize >= 92)
-            {
-                if (!ReadAlignedBool(reader, end))
-                    return null;
-                SkipBinaryString(reader, end); // displayName
-                if (end - reader.Position >= 84)
-                {
-                    float? lThreshold = ReadBinaryMinFloatParam8(reader, end);
-                    float? lIntensity = ReadBinaryMinFloatParam8(reader, end);
-                    float? lScatter = ReadBinaryClampedFloatParam8(reader, end);
-                    float? lClamp = ReadBinaryMinFloatParam8(reader, end);
-                    Vec3? lTint = ReadBinaryColorRgbSrgbToLinearParam8(reader, end);
-                    if (!lThreshold.HasValue && !lIntensity.HasValue && !lScatter.HasValue && !lClamp.HasValue && !lTint.HasValue)
-                        return null;
-                    return new Scene3DUrpBloomOverride(true, lThreshold, lIntensity, lScatter, lClamp, lTint);
-                }
-                reader.Position = bodyStart;
-            }
-            if (bodySize is not (100 or 116 or 124))
+            if (bodySize < 56)
+                return (Scene3DUrpBloomOverride?)null;
+            if (!TryReadSafeAlignedBool(reader, end, out bool isActive) || !isActive)
                 return null;
-            if (!ReadAlignedBool(reader, end))
-                return null;
+            long afterActive = reader.Position;
+
+            if (bodySize == 100)
+                return TryReadUrpBloomCompact(reader, afterActive, end, skipLeadingIntParam: false);
             if (bodySize is 116 or 124)
+                return TryReadUrpBloomCompact(reader, afterActive, end, skipLeadingIntParam: true);
+
+            if (TryReadUrpBloomLegacy(reader, afterActive, end, isLegacyCoreRp) is { } legacy)
+                return legacy;
+
+            bool preferSkipIterations = bodySize >= 116;
+            if (preferSkipIterations)
             {
-                SkipBytes(reader, end, 8); // obsolete skipIterations
+                if (TryReadUrpBloomCompact(reader, afterActive, end, skipLeadingIntParam: true) is { } withSkip)
+                    return withSkip;
+                return TryReadUrpBloomCompact(reader, afterActive, end, skipLeadingIntParam: false);
             }
-            float? threshold = ReadBinaryFloatParam(reader, end);
-            float? intensity = ReadBinaryFloatParam(reader, end);
-            float? scatter = ReadBinaryFloatParam(reader, end);
-            float? clamp = ReadBinaryFloatParam(reader, end);
-            Vec3? tintLinear = ReadBinaryColorRgbSrgbToLinearParam(reader, end);
+
+            if (TryReadUrpBloomCompact(reader, afterActive, end, skipLeadingIntParam: false) is { } direct)
+                return direct;
+            return TryReadUrpBloomCompact(reader, afterActive, end, skipLeadingIntParam: true);
+        });
+
+        static Scene3DUrpBloomOverride? TryReadUrpBloomCompact(ObjectReader r, long offset, long end, bool skipLeadingIntParam)
+        {
+            r.Position = offset;
+            if (skipLeadingIntParam)
+            {
+                if (end - r.Position < 60)
+                    return null;
+                if (!TryReadSafeAlignedBool(r, end, out _))
+                    return null;
+                _ = r.ReadInt32(); // obsolete skipIterations
+            }
+            if (end - r.Position < 52)
+                return null;
+            if (!TryReadSafeFloatParam(r, end, out float? threshold)
+                || !TryReadSafeFloatParam(r, end, out float? intensity)
+                || !TryReadSafeFloatParam(r, end, out float? scatter)
+                || !TryReadSafeFloatParam(r, end, out float? clamp)
+                || !TryReadSafeColorRgbParam(r, end, out Vec3? tintSrgb))
+            {
+                return null;
+            }
+            if (end - r.Position >= 8 && !TryReadSafeAlignedBool(r, end, out _))
+                return null;
+            Vec3? tintLinear = tintSrgb is { } c
+                ? new Vec3(SrgbToLinearChannel(c.X), SrgbToLinearChannel(c.Y), SrgbToLinearChannel(c.Z))
+                : null;
             if (!threshold.HasValue && !intensity.HasValue && !scatter.HasValue && !clamp.HasValue && !tintLinear.HasValue)
                 return null;
             return new Scene3DUrpBloomOverride(true, threshold, intensity, scatter, clamp, tintLinear);
-        });
+        }
+
+        static Scene3DUrpBloomOverride? TryReadUrpBloomLegacy(ObjectReader r, long afterActive, long end, bool preferLegacy)
+        {
+            if (end - afterActive < 88)
+                return null;
+
+            if (TryPeekNonEmptyDisplayName(r, afterActive, end, out long afterDisplayName)
+                && TryReadCoreRpBloomParams(r, afterDisplayName, end, out var dnResult))
+            {
+                return dnResult;
+            }
+
+            if (preferLegacy && TrySkipOptionalDisplayName(r, afterActive, end, out long afterOptName)
+                && TryReadCoreRpBloomParams(r, afterOptName, end, out var optResult))
+            {
+                return optResult;
+            }
+
+            if (TryReadSafeAlignedBoolAt(r, afterActive, end, out _)
+                && TryReadCoreRpBloomParams(r, afterActive + 4, end, out var advResult))
+            {
+                return advResult;
+            }
+
+            return null;
+
+            static bool TryReadCoreRpBloomParams(ObjectReader reader, long start, long limit, out Scene3DUrpBloomOverride? ov)
+            {
+                ov = null;
+                if (limit - start < 84)
+                    return false;
+                reader.Position = start;
+                if (!TryReadSafeMinFloatParam8(reader, limit, out float? lThreshold, out _)
+                    || !TryReadSafeMinFloatParam8(reader, limit, out float? lIntensity, out _)
+                    || !TryReadSafeClampedFloatParam8(reader, limit, out float? lScatter, out float sMin, out float sMax)
+                    || sMin > sMax || sMin < -1e-3f || sMax > 1.001f
+                    || !TryReadSafeMinFloatParam8(reader, limit, out float? lClamp, out _)
+                    || !TryReadSafeColorRgbParam8(reader, limit, out Vec3? lTintSrgb))
+                {
+                    return false;
+                }
+                Vec3? lTint = lTintSrgb is { } tc
+                    ? new Vec3(SrgbToLinearChannel(tc.X), SrgbToLinearChannel(tc.Y), SrgbToLinearChannel(tc.Z))
+                    : null;
+                ov = (lThreshold.HasValue || lIntensity.HasValue || lScatter.HasValue || lClamp.HasValue || lTint.HasValue)
+                    ? new Scene3DUrpBloomOverride(true, lThreshold, lIntensity, lScatter, lClamp, lTint)
+                    : null;
+                return true;
+            }
+        }
     }
 
     private Scene3DUrpVignetteOverride? ReadUrpVignette(MonoBehaviour comp, MonoScript script)
@@ -1854,41 +2123,98 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
 
         // Stripped IL2CPP Vignette:
-        // URP 7-9: active(4), displayName(str), color(32), center(12), intensity(16), smoothness(16), rounded(8).
-        // URP 12-17 (60B): active(4), color(20), center(12), intensity(8), smoothness(8), rounded(8).
+        // URP 7-9: active(4), displayName(str) or m_AdvancedMode(4), color(32), center(12), intensity(16), smoothness(16), rounded(8).
+        // URP 12-18 (60B+): active(4), color(20), center(12), intensity(8), smoothness(8), rounded(8).
         bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
         return ReadBinaryBody(comp, (reader, end) =>
         {
             long bodySize = end - reader.Position;
-            if (isLegacyCoreRp && bodySize >= 92)
+            if (bodySize < 60)
+                return (Scene3DUrpVignetteOverride?)null;
+            if (!TryReadSafeAlignedBool(reader, end, out bool isActive) || !isActive)
+                return null;
+            long afterActive = reader.Position;
+
+            if (bodySize == 60)
+                return TryReadUrpVignetteCompact(reader, afterActive, end);
+
+            if (TryReadUrpVignetteLegacy(reader, afterActive, end, isLegacyCoreRp) is { } legacy)
+                return legacy;
+
+            return TryReadUrpVignetteCompact(reader, afterActive, end);
+        });
+
+        static Scene3DUrpVignetteOverride? TryReadUrpVignetteCompact(ObjectReader r, long offset, long end)
+        {
+            if (end - offset < 56)
+                return null;
+            r.Position = offset;
+            if (!TryReadSafeColorRgbParam(r, end, out Vec3? colorSrgb)
+                || !TryReadSafeVec2Param(r, end, out Vec2? center)
+                || !TryReadSafeFloatParam(r, end, out float? intensity)
+                || !TryReadSafeFloatParam(r, end, out float? smoothness)
+                || !TryReadSafeBoolParam(r, end, out bool? rounded))
             {
-                if (!ReadAlignedBool(reader, end))
-                    return null;
-                SkipBinaryString(reader, end); // displayName
-                if (end - reader.Position != 84)
-                    return null;
-                Vec3? lColor = ReadBinaryColorRgbSrgbToLinearParam8(reader, end);
-                Vec2? lCenter = ReadBinaryVec2Param(reader, end);
-                float? lIntensity = ReadBinaryClampedFloatParam8(reader, end);
-                float? lSmoothness = ReadBinaryClampedFloatParam8(reader, end);
-                bool? lRounded = ReadBinaryBoolParam(reader, end);
-                if (!lColor.HasValue && !lCenter.HasValue && !lIntensity.HasValue && !lSmoothness.HasValue && !lRounded.HasValue)
-                    return null;
-                return new Scene3DUrpVignetteOverride(true, lColor, lCenter, lIntensity, lSmoothness, lRounded);
+                return null;
             }
-            if (bodySize != 60)
-                return null;
-            if (!ReadAlignedBool(reader, end))
-                return null;
-            Vec3? colorLinear = ReadBinaryColorRgbSrgbToLinearParam(reader, end);
-            Vec2? center = ReadBinaryVec2Param(reader, end);
-            float? intensity = ReadBinaryFloatParam(reader, end);
-            float? smoothness = ReadBinaryFloatParam(reader, end);
-            bool? rounded = ReadBinaryBoolParam(reader, end);
+            Vec3? colorLinear = colorSrgb is { } c
+                ? new Vec3(SrgbToLinearChannel(c.X), SrgbToLinearChannel(c.Y), SrgbToLinearChannel(c.Z))
+                : null;
             if (!colorLinear.HasValue && !center.HasValue && !intensity.HasValue && !smoothness.HasValue && !rounded.HasValue)
                 return null;
             return new Scene3DUrpVignetteOverride(true, colorLinear, center, intensity, smoothness, rounded);
-        });
+        }
+
+        static Scene3DUrpVignetteOverride? TryReadUrpVignetteLegacy(ObjectReader r, long afterActive, long end, bool preferLegacy)
+        {
+            if (end - afterActive < 88)
+                return null;
+
+            if (TryPeekNonEmptyDisplayName(r, afterActive, end, out long afterDisplayName)
+                && TryReadCoreRpVignetteParams(r, afterDisplayName, end, out var dnResult))
+            {
+                return dnResult;
+            }
+
+            if (preferLegacy && TrySkipOptionalDisplayName(r, afterActive, end, out long afterOptName)
+                && TryReadCoreRpVignetteParams(r, afterOptName, end, out var optResult))
+            {
+                return optResult;
+            }
+
+            if (TryReadSafeAlignedBoolAt(r, afterActive, end, out _)
+                && TryReadCoreRpVignetteParams(r, afterActive + 4, end, out var advResult))
+            {
+                return advResult;
+            }
+
+            return null;
+
+            static bool TryReadCoreRpVignetteParams(ObjectReader reader, long start, long limit, out Scene3DUrpVignetteOverride? ov)
+            {
+                ov = null;
+                if (limit - start < 84)
+                    return false;
+                reader.Position = start;
+                if (!TryReadSafeColorRgbParam8(reader, limit, out Vec3? lColorSrgb)
+                    || !TryReadSafeVec2Param(reader, limit, out Vec2? lCenter)
+                    || !TryReadSafeClampedFloatParam8(reader, limit, out float? lIntensity, out float iMin, out float iMax)
+                    || iMin > iMax
+                    || !TryReadSafeClampedFloatParam8(reader, limit, out float? lSmoothness, out float sMin, out float sMax)
+                    || sMin > sMax
+                    || !TryReadSafeBoolParam(reader, limit, out bool? lRounded))
+                {
+                    return false;
+                }
+                Vec3? lColor = lColorSrgb is { } c
+                    ? new Vec3(SrgbToLinearChannel(c.X), SrgbToLinearChannel(c.Y), SrgbToLinearChannel(c.Z))
+                    : null;
+                ov = (lColor.HasValue || lCenter.HasValue || lIntensity.HasValue || lSmoothness.HasValue || lRounded.HasValue)
+                    ? new Scene3DUrpVignetteOverride(true, lColor, lCenter, lIntensity, lSmoothness, lRounded)
+                    : null;
+                return true;
+            }
+        }
     }
 
     private Scene3DUrpWhiteBalanceOverride? ReadUrpWhiteBalance(MonoBehaviour comp, MonoScript script)
@@ -1903,33 +2229,81 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
 
         // Stripped IL2CPP WhiteBalance:
-        // URP 7-9: active(4), displayName(str), temperature(16), tint(16).
-        // URP 12-17 (20B): active(4), temperature(8), tint(8).
+        // URP 7-9: active(4), displayName(str) or m_AdvancedMode(4), temperature(16), tint(16).
+        // URP 12-18 (20B+): active(4), temperature(8), tint(8).
         bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
         return ReadBinaryBody(comp, (reader, end) =>
         {
             long bodySize = end - reader.Position;
-            if (isLegacyCoreRp && bodySize >= 40)
-            {
-                if (!ReadAlignedBool(reader, end))
-                    return null;
-                SkipBinaryString(reader, end); // displayName
-                if (end - reader.Position != 32)
-                    return null;
-                var lov = new Scene3DUrpWhiteBalanceOverride(
-                    ReadBinaryClampedFloatParam8(reader, end),
-                    ReadBinaryClampedFloatParam8(reader, end));
-                return lov.HasAnyOverride ? lov : null;
-            }
-            if (bodySize != 20)
+            if (bodySize < 20)
+                return (Scene3DUrpWhiteBalanceOverride?)null;
+            if (!TryReadSafeAlignedBool(reader, end, out bool isActive) || !isActive)
                 return null;
-            if (!ReadAlignedBool(reader, end))
-                return null;
-            var ov = new Scene3DUrpWhiteBalanceOverride(
-                ReadBinaryFloatParam(reader, end),
-                ReadBinaryFloatParam(reader, end));
-            return ov.HasAnyOverride ? ov : null;
+            long afterActive = reader.Position;
+
+            if (bodySize == 20)
+                return TryReadUrpWhiteBalanceCompact(reader, afterActive, end);
+
+            if (TryReadUrpWhiteBalanceLegacy(reader, afterActive, end, isLegacyCoreRp) is { } legacy)
+                return legacy;
+
+            return TryReadUrpWhiteBalanceCompact(reader, afterActive, end);
         });
+
+        static Scene3DUrpWhiteBalanceOverride? TryReadUrpWhiteBalanceCompact(ObjectReader r, long offset, long end)
+        {
+            if (end - offset < 16)
+                return null;
+            r.Position = offset;
+            if (!TryReadSafeFloatParam(r, end, out float? temp) || !TryReadSafeFloatParam(r, end, out float? tint))
+                return null;
+            var ov = new Scene3DUrpWhiteBalanceOverride(temp, tint);
+            return ov.HasAnyOverride ? ov : null;
+        }
+
+        static Scene3DUrpWhiteBalanceOverride? TryReadUrpWhiteBalanceLegacy(ObjectReader r, long afterActive, long end, bool preferLegacy)
+        {
+            if (end - afterActive < 36)
+                return null;
+
+            if (TryPeekNonEmptyDisplayName(r, afterActive, end, out long afterDisplayName)
+                && TryReadCoreRpWhiteBalanceParams(r, afterDisplayName, end, out var dnResult))
+            {
+                return dnResult;
+            }
+
+            if (preferLegacy && TrySkipOptionalDisplayName(r, afterActive, end, out long afterOptName)
+                && TryReadCoreRpWhiteBalanceParams(r, afterOptName, end, out var optResult))
+            {
+                return optResult;
+            }
+
+            if (TryReadSafeAlignedBoolAt(r, afterActive, end, out _)
+                && TryReadCoreRpWhiteBalanceParams(r, afterActive + 4, end, out var advResult))
+            {
+                return advResult;
+            }
+
+            return null;
+
+            static bool TryReadCoreRpWhiteBalanceParams(ObjectReader reader, long start, long limit, out Scene3DUrpWhiteBalanceOverride? ov)
+            {
+                ov = null;
+                if (limit - start < 32)
+                    return false;
+                reader.Position = start;
+                if (!TryReadSafeClampedFloatParam8(reader, limit, out float? temp, out float tMin, out float tMax)
+                    || MathF.Abs(tMin - (-100f)) > 1e-3f || MathF.Abs(tMax - 100f) > 1e-3f
+                    || !TryReadSafeClampedFloatParam8(reader, limit, out float? tint, out float tiMin, out float tiMax)
+                    || MathF.Abs(tiMin - (-100f)) > 1e-3f || MathF.Abs(tiMax - 100f) > 1e-3f)
+                {
+                    return false;
+                }
+                var candidate = new Scene3DUrpWhiteBalanceOverride(temp, tint);
+                ov = candidate.HasAnyOverride ? candidate : null;
+                return true;
+            }
+        }
     }
 
     private Scene3DUrpLiftGammaGainOverride? ReadUrpLiftGammaGain(MonoBehaviour comp, MonoScript script)
@@ -1945,35 +2319,57 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
 
         // Stripped IL2CPP LiftGammaGain:
-        // URP 7-9: active(4), displayName(str), lift(20), gamma(20), gain(20).
-        // URP 12-17 (64B): active(4), lift(20), gamma(20), gain(20).
+        // URP 7-9: active(4), displayName(str) or m_AdvancedMode(4), lift(20), gamma(20), gain(20).
+        // URP 12-18 (64B+): active(4), lift(20), gamma(20), gain(20).
         bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
         return ReadBinaryBody(comp, (reader, end) =>
         {
             long bodySize = end - reader.Position;
-            if (isLegacyCoreRp && bodySize >= 68)
+            if (bodySize < 64)
+                return (Scene3DUrpLiftGammaGainOverride?)null;
+            if (!TryReadSafeAlignedBool(reader, end, out bool isActive) || !isActive)
+                return null;
+            long afterActive = reader.Position;
+
+            if (bodySize == 64)
+                return TryReadUrpLiftGammaGainParams(reader, afterActive, end);
+
+            if (TryPeekNonEmptyDisplayName(reader, afterActive, end, out long afterDisplayName)
+                && end - afterDisplayName >= 60)
             {
-                if (!ReadAlignedBool(reader, end))
-                    return null;
-                SkipBinaryString(reader, end); // displayName
-                if (end - reader.Position != 60)
-                    return null;
-                var lov = new Scene3DUrpLiftGammaGainOverride(
-                    ReadBinaryVec4Param(reader, end),
-                    ReadBinaryVec4Param(reader, end),
-                    ReadBinaryVec4Param(reader, end));
-                return lov.HasAnyOverride ? lov : null;
+                return TryReadUrpLiftGammaGainParams(reader, afterDisplayName, end);
             }
-            if (bodySize != 64)
-                return null;
-            if (!ReadAlignedBool(reader, end))
-                return null;
-            var ov = new Scene3DUrpLiftGammaGainOverride(
-                ReadBinaryVec4Param(reader, end),
-                ReadBinaryVec4Param(reader, end),
-                ReadBinaryVec4Param(reader, end));
-            return ov.HasAnyOverride ? ov : null;
+
+            if (isLegacyCoreRp && TrySkipOptionalDisplayName(reader, afterActive, end, out long afterOptName)
+                && end - afterOptName >= 60)
+            {
+                return TryReadUrpLiftGammaGainParams(reader, afterOptName, end);
+            }
+
+            if (TryReadSafeAlignedBoolAt(reader, afterActive, end, out _)
+                && end - (afterActive + 4) >= 60
+                && TryReadUrpLiftGammaGainParams(reader, afterActive + 4, end) is { } advResult)
+            {
+                return advResult;
+            }
+
+            return TryReadUrpLiftGammaGainParams(reader, afterActive, end);
         });
+
+        static Scene3DUrpLiftGammaGainOverride? TryReadUrpLiftGammaGainParams(ObjectReader r, long offset, long end)
+        {
+            if (end - offset < 60)
+                return null;
+            r.Position = offset;
+            if (!TryReadSafeVec4Param(r, end, out Vec4? lift)
+                || !TryReadSafeVec4Param(r, end, out Vec4? gamma)
+                || !TryReadSafeVec4Param(r, end, out Vec4? gain))
+            {
+                return null;
+            }
+            var ov = new Scene3DUrpLiftGammaGainOverride(lift, gamma, gain);
+            return ov.HasAnyOverride ? ov : null;
+        }
     }
 
     private Scene3DUrpShadowsMidtonesHighlightsOverride? ReadUrpShadowsMidtonesHighlights(MonoBehaviour comp, MonoScript script)
@@ -1993,43 +2389,92 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
 
         // Stripped IL2CPP ShadowsMidtonesHighlights:
-        // URP 7-9: active(4), displayName(str), shadows(20), midtones(20), highlights(20), 4x MinFloat(12).
-        // URP 12-17 (96B): active(4), shadows(20), midtones(20), highlights(20), shadowsStart(8), shadowsEnd(8), highlightsStart(8), highlightsEnd(8).
+        // URP 7-9: active(4), displayName(str) or m_AdvancedMode(4), shadows(20), midtones(20), highlights(20), 4x MinFloat(12).
+        // URP 12-18 (96B+): active(4), shadows(20), midtones(20), highlights(20), shadowsStart(8), shadowsEnd(8), highlightsStart(8), highlightsEnd(8).
         bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
         return ReadBinaryBody(comp, (reader, end) =>
         {
             long bodySize = end - reader.Position;
-            if (isLegacyCoreRp && bodySize >= 116)
-            {
-                if (!ReadAlignedBool(reader, end))
-                    return null;
-                SkipBinaryString(reader, end); // displayName
-                if (end - reader.Position != 108)
-                    return null;
-                var lov = new Scene3DUrpShadowsMidtonesHighlightsOverride(
-                    ReadBinaryVec4Param(reader, end),
-                    ReadBinaryVec4Param(reader, end),
-                    ReadBinaryVec4Param(reader, end),
-                    ReadBinaryMinFloatParam8(reader, end),
-                    ReadBinaryMinFloatParam8(reader, end),
-                    ReadBinaryMinFloatParam8(reader, end),
-                    ReadBinaryMinFloatParam8(reader, end));
-                return lov.HasAnyOverride ? lov : null;
-            }
-            if (bodySize != 96)
+            if (bodySize < 96)
+                return (Scene3DUrpShadowsMidtonesHighlightsOverride?)null;
+            if (!TryReadSafeAlignedBool(reader, end, out bool isActive) || !isActive)
                 return null;
-            if (!ReadAlignedBool(reader, end))
-                return null;
-            var ov = new Scene3DUrpShadowsMidtonesHighlightsOverride(
-                ReadBinaryVec4Param(reader, end),
-                ReadBinaryVec4Param(reader, end),
-                ReadBinaryVec4Param(reader, end),
-                ReadBinaryFloatParam(reader, end),
-                ReadBinaryFloatParam(reader, end),
-                ReadBinaryFloatParam(reader, end),
-                ReadBinaryFloatParam(reader, end));
-            return ov.HasAnyOverride ? ov : null;
+            long afterActive = reader.Position;
+
+            if (bodySize == 96)
+                return TryReadUrpSmhCompact(reader, afterActive, end);
+
+            if (TryReadUrpSmhLegacy(reader, afterActive, end, isLegacyCoreRp) is { } legacy)
+                return legacy;
+
+            return TryReadUrpSmhCompact(reader, afterActive, end);
         });
+
+        static Scene3DUrpShadowsMidtonesHighlightsOverride? TryReadUrpSmhCompact(ObjectReader r, long offset, long end)
+        {
+            if (end - offset < 92)
+                return null;
+            r.Position = offset;
+            if (!TryReadSafeVec4Param(r, end, out Vec4? shadows)
+                || !TryReadSafeVec4Param(r, end, out Vec4? midtones)
+                || !TryReadSafeVec4Param(r, end, out Vec4? highlights)
+                || !TryReadSafeFloatParam(r, end, out float? shStart)
+                || !TryReadSafeFloatParam(r, end, out float? shEnd)
+                || !TryReadSafeFloatParam(r, end, out float? hiStart)
+                || !TryReadSafeFloatParam(r, end, out float? hiEnd))
+            {
+                return null;
+            }
+            var ov = new Scene3DUrpShadowsMidtonesHighlightsOverride(shadows, midtones, highlights, shStart, shEnd, hiStart, hiEnd);
+            return ov.HasAnyOverride ? ov : null;
+        }
+
+        static Scene3DUrpShadowsMidtonesHighlightsOverride? TryReadUrpSmhLegacy(ObjectReader r, long afterActive, long end, bool preferLegacy)
+        {
+            if (end - afterActive < 112)
+                return null;
+
+            if (TryPeekNonEmptyDisplayName(r, afterActive, end, out long afterDisplayName)
+                && TryReadCoreRpSmhParams(r, afterDisplayName, end, out var dnResult))
+            {
+                return dnResult;
+            }
+
+            if (preferLegacy && TrySkipOptionalDisplayName(r, afterActive, end, out long afterOptName)
+                && TryReadCoreRpSmhParams(r, afterOptName, end, out var optResult))
+            {
+                return optResult;
+            }
+
+            if (TryReadSafeAlignedBoolAt(r, afterActive, end, out _)
+                && TryReadCoreRpSmhParams(r, afterActive + 4, end, out var advResult))
+            {
+                return advResult;
+            }
+
+            return null;
+
+            static bool TryReadCoreRpSmhParams(ObjectReader reader, long start, long limit, out Scene3DUrpShadowsMidtonesHighlightsOverride? ov)
+            {
+                ov = null;
+                if (limit - start < 108)
+                    return false;
+                reader.Position = start;
+                if (!TryReadSafeVec4Param(reader, limit, out Vec4? shadows)
+                    || !TryReadSafeVec4Param(reader, limit, out Vec4? midtones)
+                    || !TryReadSafeVec4Param(reader, limit, out Vec4? highlights)
+                    || !TryReadSafeMinFloatParam8(reader, limit, out float? shStart, out _)
+                    || !TryReadSafeMinFloatParam8(reader, limit, out float? shEnd, out _)
+                    || !TryReadSafeMinFloatParam8(reader, limit, out float? hiStart, out _)
+                    || !TryReadSafeMinFloatParam8(reader, limit, out float? hiEnd, out _))
+                {
+                    return false;
+                }
+                var candidate = new Scene3DUrpShadowsMidtonesHighlightsOverride(shadows, midtones, highlights, shStart, shEnd, hiStart, hiEnd);
+                ov = candidate.HasAnyOverride ? candidate : null;
+                return true;
+            }
+        }
     }
 
     private Scene3DUrpRendererSettings ReadUrpRendererSettings(
@@ -2310,14 +2755,13 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                                     ? "URP ScreenSpaceShadows active."
                                     : "URP ScreenSpaceShadows is disabled."));
                         }
+                        else if (fullClassName == "HighlightPlus.HighlightPlusRenderPassFeature")
+                        {
+                            rendererFeatures.Add(ReadHighlightFeature(featureObj, featureScript, orderIdx, featureName, fullClassName, assemblyName));
+                        }
                         else
                         {
-                            var customDesc = ReadUrpCustomRendererFeature(featureObj, featureScript, orderIdx, featureName, fullClassName, assemblyName);
-                            rendererFeatures.Add(customDesc);
-                            if (customDesc.SupportKind == Scene3DRendererFeatureSupportKind.UnavailableCustomLogic)
-                            {
-                                Logger.Warning(customDesc.Detail);
-                            }
+                            rendererFeatures.Add(ReadUrpCustomRendererFeature(featureObj, featureScript, orderIdx, featureName, fullClassName, assemblyName));
                         }
                     }
                     catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
@@ -2881,6 +3325,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         string assemblyName,
         Scene3DUrpFeatureKind kind = Scene3DUrpFeatureKind.UnknownCustom)
     {
+        const string customCodeUnavailable = "AssetStudio does not run this feature's custom C# code. Its effect is unavailable in the preview.";
         if (TryReadFields(feature, script, out var fields) && fields != null)
         {
             var pass = SrpCustomPassReader.ReadUrpRendererFeature(fullClassName, fields, orderIndex);
@@ -2892,7 +3337,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 : Scene3DRendererFeatureSupportKind.UnavailableCustomLogic;
             string detail = !pass.Enabled
                 ? $"Custom ScriptableRendererFeature '{fullClassName}' (assembly '{assemblyName}') is disabled."
-                : $"Custom ScriptableRendererFeature '{fullClassName}' (assembly '{assemblyName}') runtime C# logic is unavailable in the build.";
+                : customCodeUnavailable;
             if (pass.Enabled && pass.MissingInputDiagnostics.Count > 0)
             {
                 detail += $" Missing inputs: {string.Join("; ", pass.MissingInputDiagnostics.Select(static d => d.InputName))}.";
@@ -2927,7 +3372,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             OrderIndex: orderIndex,
             SupportKind: active ? Scene3DRendererFeatureSupportKind.UnavailableCustomLogic : Scene3DRendererFeatureSupportKind.Disabled,
             Detail: active
-                ? $"Custom ScriptableRendererFeature '{fullClassName}' (assembly '{assemblyName}') runtime C# logic is unavailable in the build."
+                ? customCodeUnavailable
                 : $"Custom ScriptableRendererFeature '{fullClassName}' (assembly '{assemblyName}') is disabled.");
     }
 
@@ -3433,14 +3878,21 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             int lwrpCode = ResolveUrpOrLwrpGenerationCode(pipelineAsset, true, pipelineFields, strippedLwrpData, strippedPipelineData);
             return lwrpCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
-        if (major >= 7000) return "17.7";
-        if (major >= 6000) return minor >= 3 ? "17.3" : "17";
+        if (major >= 7000) return "18.0";
+        if (major >= 6000)
+        {
+            if (minor >= 7) return "17.7";
+            if (minor >= 5) return "17.5";
+            if (minor >= 3) return "17.3";
+            return "17";
+        }
+        if (major == 2023) return minor >= 2 ? "16" : "15";
         if (major == 2022) return minor >= 2 ? "14" : "13";
         if (major == 2021) return "12";
         if (major == 2020) return minor >= 2 ? "10" : "8";
-        if (major > 0) return "7";
+        if (major == 2019) return minor >= 3 ? "7" : (minor <= 1 ? "5" : "6");
         int fallbackCode = ResolveUrpOrLwrpGenerationCode(pipelineAsset, false, pipelineFields, strippedLwrpData, strippedPipelineData);
-        return fallbackCode > 0 ? fallbackCode.ToString(System.Globalization.CultureInfo.InvariantCulture) : string.Empty;
+        return fallbackCode > 0 ? fallbackCode.ToString(System.Globalization.CultureInfo.InvariantCulture) : "7";
     }
 
     private static int ResolveUrpOrLwrpGenerationCode(
@@ -3463,7 +3915,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
 
         if (isLightweightPipeline)
         {
-            if (major == 2018) return 4;
+            if (major == 2018 || (major > 0 && major < 2018)) return 4;
             if (major == 2019) return minor <= 1 ? 5 : 6;
             if (assetVersion > 0)
             {
@@ -3474,11 +3926,15 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             return 6;
         }
 
+        if (major >= 7000) return 18;
         if (major >= 6000) return 17;
-        if (major == 2022) return 14;
+        if (major == 2023) return minor >= 2 ? 16 : 15;
+        if (major == 2022) return minor >= 2 ? 14 : 13;
         if (major == 2021) return 12;
-        if (major == 2020) return 10;
-        if (major == 2019) return 7;
+        if (major == 2020) return minor >= 2 ? 10 : 8;
+        if (major == 2019) return minor >= 3 ? 7 : (minor <= 1 ? 5 : 6);
+        if (major > 0 && major < 2019) return assetVersion >= 4 ? 7 : 4;
+        if (assetVersion >= 16) return 18;
         if (assetVersion >= 12) return 17;
         if (assetVersion >= 10) return 14;
         if (assetVersion >= 7) return 12;
@@ -3790,44 +4246,89 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         if (script is not { m_Namespace: Universal, m_ClassName: "DecalProjector" })
             return false;
 
-        // Stripped IL2CPP URP DecalProjector: 76B (URP 12, no m_RenderingLayerMask) / 80B (URP 14) / 88B (URP 17).
-        // m_Material(12), drawDistance(4), fadeScale(4), startAngleFade(4), endAngleFade(4),
-        // uvScale(8), uvBias(8), [renderingLayerMask/decalLayerMask(4U) in URP 14+], scaleMode(4), offset(12), size(12), fadeFactor(4)
-        // (+ URP 17 tail: version(4), decalLayerMask(4U)).
+        // Stripped IL2CPP URP DecalProjector: 76B (URP 12, no m_RenderingLayerMask) / 80B (URP 14) / 88B (URP 17),
+        // plus structurally validated prefix/suffix fallback for minor-patch and newer builds (17.5/17.7/18+).
         var decoded = ReadBinaryBody(component, static (reader, end) =>
         {
-            long bodySize = end - reader.Position;
-            if (bodySize is not (76 or 80 or 88))
+            long bodyStart = reader.Position;
+            long bodySize = end - bodyStart;
+            if (bodySize < 76)
                 return (ParsedDecalProjectorData?)null;
+
+            if (bodySize is 76 or 80 or 88)
+            {
+                if (TryReadUrpDecalAt(reader, bodyStart, end, hasRenderingLayerMask: bodySize != 76, hasTrailingVersionAndMask: bodySize == 88, out var exact))
+                    return exact;
+            }
+
+            // Probe URP 14/17/18+ layout (with renderingLayerMask and optional trailing m_Version + legacyMask), then URP 12, then leading m_Version.
+            if (bodySize >= 88 && TryReadUrpDecalAt(reader, bodyStart, end, hasRenderingLayerMask: true, hasTrailingVersionAndMask: true, out var ext17))
+                return ext17;
+            if (bodySize >= 80 && TryReadUrpDecalAt(reader, bodyStart, end, hasRenderingLayerMask: true, hasTrailingVersionAndMask: false, out var ext14))
+                return ext14;
+            if (TryReadUrpDecalAt(reader, bodyStart, end, hasRenderingLayerMask: false, hasTrailingVersionAndMask: false, out var ext12))
+                return ext12;
+            if (bodySize >= 84 && TryReadUrpDecalAt(reader, bodyStart + 4, end, hasRenderingLayerMask: true, hasTrailingVersionAndMask: false, out var verPrefixed))
+                return verPrefixed;
+            return null;
+        });
+        if (!decoded.HasValue)
+            return false;
+        parsed = decoded.Value;
+        return true;
+
+        static bool TryReadUrpDecalAt(
+            ObjectReader reader,
+            long start,
+            long end,
+            bool hasRenderingLayerMask,
+            bool hasTrailingVersionAndMask,
+            out ParsedDecalProjectorData result)
+        {
+            result = default;
+            int required = 76 + (hasRenderingLayerMask ? 4 : 0) + (hasTrailingVersionAndMask ? 8 : 0);
+            if (start < 0 || end - start < required)
+                return false;
+            reader.Position = start;
             var matPtr = new PPtr<Material>(reader);
+            int maxFileId = reader.assetsFile?.m_Externals?.Count ?? 0;
+            if (matPtr.m_FileID < 0 || matPtr.m_FileID > maxFileId || (matPtr.m_FileID != 0 && matPtr.m_PathID == 0))
+                return false;
             float drawDistance = reader.ReadSingle();
             float fadeScale = reader.ReadSingle();
             float startAngleFade = reader.ReadSingle();
             float endAngleFade = reader.ReadSingle();
             var uvScale = new Vec2(reader.ReadSingle(), reader.ReadSingle());
             var uvBias = new Vec2(reader.ReadSingle(), reader.ReadSingle());
-            uint layerMask = bodySize == 76 ? 1u : reader.ReadUInt32();
+            uint layerMask = hasRenderingLayerMask ? reader.ReadUInt32() : 1u;
             int scaleMode = reader.ReadInt32();
             var offset = new Vec3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
             var size = new Vec3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
             float fadeFactor = reader.ReadSingle();
-            if (bodySize == 88)
+            if (scaleMode is < 0 or > 1)
+                return false;
+            if (!float.IsFinite(drawDistance) || drawDistance < 0f
+                || !float.IsFinite(fadeScale) || !float.IsFinite(startAngleFade) || !float.IsFinite(endAngleFade)
+                || !float.IsFinite(uvScale.X) || !float.IsFinite(uvScale.Y)
+                || !float.IsFinite(uvBias.X) || !float.IsFinite(uvBias.Y)
+                || !float.IsFinite(offset.X) || !float.IsFinite(offset.Y) || !float.IsFinite(offset.Z)
+                || !float.IsFinite(size.X) || !float.IsFinite(size.Y) || !float.IsFinite(size.Z)
+                || !float.IsFinite(fadeFactor))
+            {
+                return false;
+            }
+            if (hasTrailingVersionAndMask)
             {
                 _ = reader.ReadInt32(); // m_Version
                 uint legacyMask = reader.ReadUInt32();
                 if (layerMask == 0u && legacyMask != 0u)
                     layerMask = legacyMask;
             }
-            if (scaleMode is < 0 or > 1)
-                return null;
-            return new ParsedDecalProjectorData(
+            result = new ParsedDecalProjectorData(
                 matPtr, drawDistance, fadeScale, startAngleFade, endAngleFade,
                 uvScale, uvBias, false, layerMask, scaleMode, offset, size, fadeFactor);
-        });
-        if (!decoded.HasValue)
-            return false;
-        parsed = decoded.Value;
-        return true;
+            return true;
+        }
 
         static uint? ReadLayerMaskField(IDictionary fields, string name)
         {
@@ -3896,7 +4397,205 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         && !behaviourFields.OpenManagedDirectory(behaviour.assetsFile);
 
     private static bool IsLegacyCoreRp7To9VolumeComponent(MonoBehaviour comp) =>
-        comp.assetsFile?.version is { Length: >= 2 } v && v[0] > 0 && (v[0] < 2020 || (v[0] == 2020 && v[1] <= 1));
+        comp.assetsFile?.version is { Length: >= 1 } v && v[0] > 0 && v[0] < 2020;
+
+    private static bool TryReadSafeAlignedBool(ObjectReader reader, long end, out bool value)
+    {
+        value = false;
+        if (end - reader.Position < 4)
+            return false;
+        byte b = reader.ReadByte();
+        reader.AlignStream();
+        if (b > 1)
+            return false;
+        value = b != 0;
+        return true;
+    }
+
+    private static bool TryReadSafeAlignedBoolAt(ObjectReader reader, long offset, long end, out bool value)
+    {
+        value = false;
+        if (offset < 0 || end - offset < 4)
+            return false;
+        reader.Position = offset;
+        return TryReadSafeAlignedBool(reader, end, out value);
+    }
+
+    private static bool TryReadSafeFloatParam(ObjectReader reader, long end, out float? value)
+    {
+        value = null;
+        if (end - reader.Position < 8 || !TryReadSafeAlignedBool(reader, end, out bool ov))
+            return false;
+        float f = reader.ReadSingle();
+        if (!float.IsFinite(f))
+            return false;
+        value = ov ? f : null;
+        return true;
+    }
+
+    private static bool TryReadSafeMinFloatParam8(ObjectReader reader, long end, out float? value, out float minValue)
+    {
+        value = null;
+        minValue = 0f;
+        if (end - reader.Position < 12 || !TryReadSafeAlignedBool(reader, end, out bool ov))
+            return false;
+        float f = reader.ReadSingle();
+        float min = reader.ReadSingle();
+        if (!float.IsFinite(f) || !float.IsFinite(min))
+            return false;
+        minValue = min;
+        value = ov ? f : null;
+        return true;
+    }
+
+    private static bool TryReadSafeClampedFloatParam8(
+        ObjectReader reader,
+        long end,
+        out float? value,
+        out float minValue,
+        out float maxValue)
+    {
+        value = null;
+        minValue = 0f;
+        maxValue = 0f;
+        if (end - reader.Position < 16 || !TryReadSafeAlignedBool(reader, end, out bool ov))
+            return false;
+        float f = reader.ReadSingle();
+        float min = reader.ReadSingle();
+        float max = reader.ReadSingle();
+        if (!float.IsFinite(f) || !float.IsFinite(min) || !float.IsFinite(max) || min > max)
+            return false;
+        minValue = min;
+        maxValue = max;
+        value = ov ? f : null;
+        return true;
+    }
+
+    private static bool TryReadSafeBoolParam(ObjectReader reader, long end, out bool? value)
+    {
+        value = null;
+        if (end - reader.Position < 8
+            || !TryReadSafeAlignedBool(reader, end, out bool ov)
+            || !TryReadSafeAlignedBool(reader, end, out bool b))
+        {
+            return false;
+        }
+        value = ov ? b : null;
+        return true;
+    }
+
+    private static bool TryReadSafeVec2Param(ObjectReader reader, long end, out Vec2? value)
+    {
+        value = null;
+        if (end - reader.Position < 12 || !TryReadSafeAlignedBool(reader, end, out bool ov))
+            return false;
+        float x = reader.ReadSingle();
+        float y = reader.ReadSingle();
+        if (!float.IsFinite(x) || !float.IsFinite(y))
+            return false;
+        value = ov ? new Vec2(x, y) : null;
+        return true;
+    }
+
+    private static bool TryReadSafeVec4Param(ObjectReader reader, long end, out Vec4? value)
+    {
+        value = null;
+        if (end - reader.Position < 20 || !TryReadSafeAlignedBool(reader, end, out bool ov))
+            return false;
+        float x = reader.ReadSingle();
+        float y = reader.ReadSingle();
+        float z = reader.ReadSingle();
+        float w = reader.ReadSingle();
+        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z) || !float.IsFinite(w))
+            return false;
+        value = ov ? new Vec4(x, y, z, w) : null;
+        return true;
+    }
+
+    private static bool TryReadSafeColorRgbParam(ObjectReader reader, long end, out Vec3? value)
+    {
+        value = null;
+        if (end - reader.Position < 20 || !TryReadSafeAlignedBool(reader, end, out bool ov))
+            return false;
+        float r = reader.ReadSingle();
+        float g = reader.ReadSingle();
+        float b = reader.ReadSingle();
+        float a = reader.ReadSingle();
+        if (!float.IsFinite(r) || !float.IsFinite(g) || !float.IsFinite(b) || !float.IsFinite(a))
+            return false;
+        value = ov ? new Vec3(r, g, b) : null;
+        return true;
+    }
+
+    private static bool TryReadSafeColorRgbParam8(ObjectReader reader, long end, out Vec3? value)
+    {
+        value = null;
+        if (end - reader.Position < 32 || !TryReadSafeAlignedBool(reader, end, out bool ov))
+            return false;
+        float r = reader.ReadSingle();
+        float g = reader.ReadSingle();
+        float b = reader.ReadSingle();
+        float a = reader.ReadSingle();
+        if (!float.IsFinite(r) || !float.IsFinite(g) || !float.IsFinite(b) || !float.IsFinite(a))
+            return false;
+        if (!TryReadSafeAlignedBool(reader, end, out _)
+            || !TryReadSafeAlignedBool(reader, end, out _)
+            || !TryReadSafeAlignedBool(reader, end, out _))
+        {
+            return false;
+        }
+        value = ov ? new Vec3(r, g, b) : null;
+        return true;
+    }
+
+    private static bool TryPeekNonEmptyDisplayName(ObjectReader reader, long offset, long end, out long afterOffset)
+    {
+        afterOffset = offset;
+        if (offset < 0 || end - offset < 8)
+            return false;
+        reader.Position = offset;
+        int len = reader.ReadInt32();
+        if (len <= 0)
+            return false;
+        long padded = ((long)len + 3L) & ~3L;
+        if (padded > end - reader.Position)
+            return false;
+        byte[] bytes = reader.ReadBytes(len);
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            byte ch = bytes[i];
+            if (ch < 0x20 || ch == 0x7F)
+                return false;
+        }
+        afterOffset = offset + 4 + padded;
+        return true;
+    }
+
+    private static bool TrySkipOptionalDisplayName(ObjectReader reader, long offset, long end, out long afterOffset)
+    {
+        afterOffset = offset;
+        if (offset < 0 || end - offset < 4)
+            return false;
+        reader.Position = offset;
+        int len = reader.ReadInt32();
+        if (len < 0)
+            return false;
+        long padded = ((long)len + 3L) & ~3L;
+        if (padded > end - reader.Position)
+            return false;
+        if (len > 0)
+        {
+            byte[] bytes = reader.ReadBytes(len);
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                byte ch = bytes[i];
+                if (ch < 0x20 || ch == 0x7F)
+                    return false;
+            }
+        }
+        afterOffset = offset + 4 + padded;
+        return true;
+    }
 
     private Scene3DVolumeCollider[] ReadLocalColliders(GameObject owner)
     {

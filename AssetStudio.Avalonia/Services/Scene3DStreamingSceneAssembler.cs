@@ -194,6 +194,10 @@ public static class Scene3DStreamingSceneAssembler
         public System.Numerics.Vector4 DynamicLightmapScaleOffset = new(1f, 1f, 0f, 0f);
         public byte ReflectionProbeUsage = 1;
         public byte LightProbeUsage = 1;
+        public bool StaticShadowCaster;
+        public bool HasProbeAnchor;
+        public System.Numerics.Vector3 ProbeAnchorWorldPos;
+        public Scene3DAssetRef LightProbeVolumeOverride = Scene3DAssetRef.Empty;
         public uint RenderingLayerMask = 1;
         public bool HasAdditionalVertexStreams;
         public int LodGroupIndex = -1;
@@ -515,6 +519,7 @@ public static class Scene3DStreamingSceneAssembler
         public bool HasCutoutKeyword;
         public bool HasCutoutFloat;
         public bool PreserveAlphaHint;
+        public uint LightmapFlags;
     }
 
     private sealed class RawShaderData
@@ -578,6 +583,7 @@ public static class Scene3DStreamingSceneAssembler
         var pendingMeshColliders = new List<PendingMeshColliderRecord>(64);
         var collectedLights = new List<Scene3DLightInfo>(32);
         var collectedProbes = new List<Scene3DReflectionProbeInfo>(8);
+        var collectedLppvs = new List<Scene3DLightProbeProxyVolumeInfo>();
         IReadOnlyList<Scene3DLodGroupInfo>? extractedLodGroups = null;
         Scene3DEnvironmentInfo? environment = null;
         var lightmaps = new List<Scene3DLightmapEntry>();
@@ -715,6 +721,7 @@ public static class Scene3DStreamingSceneAssembler
                     pendingMeshColliders,
                     collectedLights,
                     collectedProbes,
+                    collectedLppvs,
                     out extractedLodGroups,
                     ResolveSceneAssetRef,
                     loadedSceneFiles,
@@ -736,7 +743,8 @@ public static class Scene3DStreamingSceneAssembler
                     mainAssetsManager.TypeTreeStore,
                     cancellationToken,
                     collectedProbes,
-                    ResolveSceneMaterialMeta);
+                    ResolveSceneMaterialMeta,
+                    lightProbeProxyVolumes: collectedLppvs);
             }
             else if (descriptor != null)
             {
@@ -802,6 +810,7 @@ public static class Scene3DStreamingSceneAssembler
                         pendingMeshColliders,
                         collectedLights,
                         collectedProbes,
+                        collectedLppvs,
                         out extractedLodGroups,
                         ResolveSceneAssetRef,
                         materializedFiles,
@@ -826,7 +835,8 @@ public static class Scene3DStreamingSceneAssembler
                     cancellationToken,
                     collectedProbes,
                     ResolveSceneMaterialMeta,
-                    alreadyOpenScope: sceneScope);
+                    alreadyOpenScope: sceneScope,
+                    lightProbeProxyVolumes: collectedLppvs);
 
                 // Release all materialized Pass-1 GameObjects, Transforms, Renderers, Lights & LODGroups BEFORE Pass 2+3
                 // while keeping sceneScope's FileReaders & ObjectInfoDic alive for zero-reopen in-scene Material/Shader/Mesh reads!
@@ -952,6 +962,8 @@ public static class Scene3DStreamingSceneAssembler
         sceneGraphTypes.Add(ClassIDType.Light);
         sceneGraphTypes.Add(ClassIDType.RenderSettings);
         sceneGraphTypes.Add(ClassIDType.LightmapSettings);
+        sceneGraphTypes.Add(ClassIDType.QualitySettings);
+        sceneGraphTypes.Add(ClassIDType.LightProbeProxyVolume);
         sceneGraphTypes.Add(ClassIDType.ReflectionProbe);
         sceneGraphTypes.Add(ClassIDType.Sprite);
         sceneGraphTypes.Add(ClassIDType.BoxCollider);
@@ -1381,6 +1393,7 @@ public static class Scene3DStreamingSceneAssembler
         List<PendingMeshColliderRecord> pendingMeshColliders,
         List<Scene3DLightInfo> collectedLights,
         List<Scene3DReflectionProbeInfo> collectedProbes,
+        List<Scene3DLightProbeProxyVolumeInfo> collectedLppvs,
         out IReadOnlyList<Scene3DLodGroupInfo> extractedLodGroups,
         Func<SerializedFile?, int, long, Scene3DAssetRef> resolveAssetRef,
         HashSet<SerializedFile> discoveredSceneFiles,
@@ -1608,6 +1621,17 @@ public static class Scene3DStreamingSceneAssembler
                         probes ??= new List<ReflectionProbe>(1);
                         probes.Add(probeComp);
                     }
+                    else if (comp.type == ClassIDType.LightProbeProxyVolume)
+                    {
+                        var lppvTr = Scene3DSceneBuilder.ResolveTransform(go);
+                        if (lppvTr == null || !transformSolver.ResolveEffectiveActive(go, lppvTr)) continue;
+                        Matrix4x4 lppvWorld = transformSolver.ResolveWorldMatrixRH(lppvTr);
+                        var lppvInfo = Scene3DSceneBuilder.ExtractLightProbeProxyVolumeInfo(comp, lppvWorld);
+                        if (lppvInfo != null)
+                        {
+                            collectedLppvs.Add(lppvInfo);
+                        }
+                    }
                 }
             }
 
@@ -1682,7 +1706,7 @@ public static class Scene3DStreamingSceneAssembler
             {
                 for (int li = 0; li < lights.Count; li++)
                 {
-                    collectedLights.Add(Scene3DSceneBuilder.ExtractLightInfo(lights[li], go.m_Name, world, effectiveActive));
+                    collectedLights.Add(Scene3DSceneBuilder.ExtractLightInfo(lights[li], go.m_Name, world, effectiveActive, resolveAssetRef));
                 }
             }
 
@@ -1752,6 +1776,14 @@ public static class Scene3DStreamingSceneAssembler
                         spriteRenderer.m_FlipY);
                     if (spriteGeometry.IsValid)
                     {
+                        Scene3DSceneBuilder.ExtractRendererProbeAndShadowMetadata(
+                            spriteRenderer,
+                            resolveAssetRef,
+                            transformSolver,
+                            out bool spriteStaticShadowCaster,
+                            out bool spriteHasProbeAnchor,
+                            out var spriteProbeAnchorWorldPos,
+                            out var spriteLppvOverride);
                         pendingRenderers.Add(new PendingRendererRecord
                         {
                             Name = go.m_Name ?? string.Empty,
@@ -1776,6 +1808,10 @@ public static class Scene3DStreamingSceneAssembler
                             DynamicLightmapScaleOffset = Scene3DSceneBuilder.SanitizeLightmapScaleOffset(spriteRenderer.m_LightmapTilingOffsetDynamic),
                             ReflectionProbeUsage = spriteRenderer.m_ReflectionProbeUsage,
                             LightProbeUsage = spriteRenderer.m_LightProbeUsage,
+                            StaticShadowCaster = spriteStaticShadowCaster,
+                            HasProbeAnchor = spriteHasProbeAnchor,
+                            ProbeAnchorWorldPos = spriteProbeAnchorWorldPos,
+                            LightProbeVolumeOverride = spriteLppvOverride,
                             RenderingLayerMask = spriteRenderer.m_RenderingLayerMask,
                             LodGroupIndex = spriteLodGroupIndex,
                             LodMask = spriteLodMask,
@@ -1820,6 +1856,14 @@ public static class Scene3DStreamingSceneAssembler
                             isStaticBatched = true;
                         }
 
+                        Scene3DSceneBuilder.ExtractRendererProbeAndShadowMetadata(
+                            renderer,
+                            resolveAssetRef,
+                            transformSolver,
+                            out bool rendererStaticShadowCaster,
+                            out bool rendererHasProbeAnchor,
+                            out var rendererProbeAnchorWorldPos,
+                            out var rendererLppvOverride);
                         pendingRenderers.Add(new PendingRendererRecord
                         {
                             Name = internedGoName,
@@ -1842,6 +1886,10 @@ public static class Scene3DStreamingSceneAssembler
                             DynamicLightmapScaleOffset = Scene3DSceneBuilder.SanitizeLightmapScaleOffset(renderer.m_LightmapTilingOffsetDynamic),
                             ReflectionProbeUsage = renderer.m_ReflectionProbeUsage,
                             LightProbeUsage = renderer.m_LightProbeUsage,
+                            StaticShadowCaster = rendererStaticShadowCaster,
+                            HasProbeAnchor = rendererHasProbeAnchor,
+                            ProbeAnchorWorldPos = rendererProbeAnchorWorldPos,
+                            LightProbeVolumeOverride = rendererLppvOverride,
                             RenderingLayerMask = renderer.m_RenderingLayerMask,
                             HasAdditionalVertexStreams = renderer is MeshRenderer mr && mr.m_AdditionalVertexStreams is { IsNull: false },
                             LodGroupIndex = lodGroupIndex,
@@ -2988,7 +3036,8 @@ public static class Scene3DStreamingSceneAssembler
             Floats = mat.m_SavedProperties?.m_Floats ?? Array.Empty<KeyValuePair<string, float>>(),
             Ints = mat.m_SavedProperties?.m_Ints ?? Array.Empty<KeyValuePair<string, int>>(),
             StringTags = mat.stringTagMap ?? Array.Empty<KeyValuePair<string, string>>(),
-            PreserveAlphaHint = shouldPreserveMaterialTextureAlpha(mat, null)
+            PreserveAlphaHint = shouldPreserveMaterialTextureAlpha(mat, null),
+            LightmapFlags = mat.m_LightmapFlags
         };
 
         if (mat.m_Shader != null && !mat.m_Shader.IsNull)
@@ -3708,7 +3757,7 @@ public static class Scene3DStreamingSceneAssembler
                 ? NormalMapReconstruction.Classify(meta.Format, meta.Name, propName, effectiveShaderName, keywords, normalScale: scale, explicitOrientation: existing?.VerticalOrientation)
                 : existing;
 
-        return surface with
+        var resolved = surface with
         {
             BaseSampler = LookupSampler(texAssetId, surface.BaseSampler),
             NormalSampler = LookupSampler(normalTexAssetId, surface.NormalSampler),
@@ -3720,6 +3769,13 @@ public static class Scene3DStreamingSceneAssembler
             NormalMapDescriptor = LookupNormal(normalTexAssetId, reconstructed.GetTextureBinding("Normal")?.PropertyName, surface.NormalScale, surface.NormalMapDescriptor),
             DetailNormalMapDescriptor = LookupNormal(detailNormalTexAssetId, reconstructed.GetTextureBinding("DetailNormal")?.PropertyName, surface.DetailNormalScale, surface.DetailNormalMapDescriptor)
         };
+        if ((rootRaw.LightmapFlags & 4u) != 0
+            && string.IsNullOrEmpty(emissionTexAssetId)
+            && !Scene3DSceneBuilder.HasExplicitEmissionKeyword(keywords))
+        {
+            resolved = resolved with { EmissionColor = System.Numerics.Vector3.Zero };
+        }
+        return resolved;
     }
 
     internal static Scene3DResolvedSurface? TryResolveSurfaceFromSqliteMaterialCache(
@@ -4512,6 +4568,10 @@ public static class Scene3DStreamingSceneAssembler
                     DynamicLightmapScaleOffset = rec.DynamicLightmapScaleOffset,
                     ReflectionProbeUsage = rec.ReflectionProbeUsage,
                     LightProbeUsage = rec.LightProbeUsage,
+                    StaticShadowCaster = rec.StaticShadowCaster,
+                    HasProbeAnchor = rec.HasProbeAnchor,
+                    ProbeAnchorWorldPos = rec.ProbeAnchorWorldPos,
+                    LightProbeVolumeOverride = rec.LightProbeVolumeOverride,
                     RenderingLayerMask = rec.RenderingLayerMask,
                     LodGroupIndex = rec.LodGroupIndex,
                     LodMask = rec.LodMask,
@@ -4760,6 +4820,10 @@ public static class Scene3DStreamingSceneAssembler
                     DynamicLightmapScaleOffset = rec.DynamicLightmapScaleOffset,
                     ReflectionProbeUsage = rec.ReflectionProbeUsage,
                     LightProbeUsage = rec.LightProbeUsage,
+                    StaticShadowCaster = rec.StaticShadowCaster,
+                    HasProbeAnchor = rec.HasProbeAnchor,
+                    ProbeAnchorWorldPos = rec.ProbeAnchorWorldPos,
+                    LightProbeVolumeOverride = rec.LightProbeVolumeOverride,
                     RenderingLayerMask = rec.RenderingLayerMask,
                     IsVertexColorMaterial = surface.IsVertexColorMaterial,
                     LodGroupIndex = rec.LodGroupIndex,

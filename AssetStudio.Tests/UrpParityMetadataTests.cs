@@ -524,7 +524,7 @@ public sealed class UrpParityMetadataTests
     [Fact]
     public void SqliteSceneCacheV31_RoundTripsUrpSettingsDecalsDefaultProfileAndExtendedVolumes()
     {
-        Assert.Equal(37, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        Assert.Equal(41, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
         string tempDir = Path.Combine(Path.GetTempPath(), $"urp_v31_cache_{Guid.NewGuid():N}");
         string cacheDir = Path.Combine(tempDir, "cache");
@@ -539,6 +539,23 @@ public sealed class UrpParityMetadataTests
             string signature = cache.GetFolderSignature(scan);
             Assert.True(cache.SaveIndexCache(projectDir, signature, scan, "6000.0.25f1", new List<AssetHandle>(), preserveSemanticRelations: false));
 
+            var customFeature = new Scene3DRendererFeatureDescriptor(
+                "Outline", "OutlineRendererFeature", "Custom.Rendering", Scene3DUrpFeatureKind.UnknownCustom,
+                true, 550, 3, Scene3DRendererFeatureSupportKind.UnavailableCustomLogic, "Custom script required.");
+            var shadowFeature = new Scene3DRendererFeatureDescriptor(
+                "Screen Space Shadows", "ScreenSpaceShadows", UniversalNamespace, Scene3DUrpFeatureKind.ScreenSpaceShadows,
+                true, 200, 0, Scene3DRendererFeatureSupportKind.Supported, "Screen space shadows enabled.");
+            var objectFeature = new Scene3DRendererFeatureDescriptor(
+                "Layer objects", "RenderObjects", UniversalNamespace, Scene3DUrpFeatureKind.RenderObjects,
+                true, 350, 1, Scene3DRendererFeatureSupportKind.PartiallySupported, "Layer and depth override.",
+                LayerMask: 0x80000009u, RenderQueueType: 1, OverrideDepthState: true, WriteDepth: false,
+                DepthCompareFunction: 6, OverrideStencil: true, StencilRef: 37,
+                OverrideMaterial: new Scene3DAssetRef("objects.assets", 70001L, "object-override"));
+            var fullScreenFeature = new Scene3DRendererFeatureDescriptor(
+                "Composite", "FullScreenPassRendererFeature", UniversalNamespace, Scene3DUrpFeatureKind.FullScreenPass,
+                false, 600, 4, Scene3DRendererFeatureSupportKind.Disabled, "Disabled by renderer.",
+                FullScreenRequirements: 5, OverrideMaterial: new Scene3DAssetRef("composite.assets", 70002L, "composite"),
+                FullScreenPassIndex: 2);
             var urpSettings = new Scene3DUrpRendererSettings(
                 RenderingMode: 2,
                 DecalTechnique: 1,
@@ -552,7 +569,45 @@ public sealed class UrpParityMetadataTests
                 SsaoDirectLightingStrength: 0.28f,
                 ReflectionProbeBlending: true,
                 ReflectionProbeBoxProjection: false,
-                ReflectionProbeAtlas: true);
+                ReflectionProbeAtlas: true)
+            {
+                ScreenSpaceShadowsEnabled = true,
+                SsaoAfterOpaque = true,
+                SsaoSource = 1,
+                SsaoDownsample = false,
+                SsaoSampleCount = 8,
+                UrpGeneration = 17,
+                RendererFeatures = [shadowFeature, objectFeature]
+            };
+            var camera = new Scene3DCameraInfo(
+                new Scene3DAssetRef("level0", 400L), "Camera", NVector3.Zero, -NVector3.UnitZ, NVector3.UnitY,
+                0.1f, 1000f, 60f, null, uint.MaxValue, true, true, false, null, null)
+            {
+                RendererIndex = 3,
+                GameObjectLayer = 31
+            };
+            var highlight = new Scene3DHighlightEffectInfo
+            {
+                Source = new("level0", 91), Owner = new("level0", 17), Name = "Handle",
+                Enabled = true, ActiveInHierarchy = true, Highlighted = true,
+                CamerasLayerMask = 1u << 31, SubMeshMask = 2, ConstantWidth = true,
+                CullBackFaces = true, AlphaCutOff = 0.25f,
+                Outline = 0.75f, OutlineWidth = 0.3f, OutlineColor = NVector4.UnitX,
+                OutlineQuality = 3, OutlineVisibility = 2,
+                Glow = 1.5f, GlowWidth = 0.15f, GlowColor = NVector4.UnitY,
+                GlowQuality = 2, GlowVisibility = 1, GlowBlendMode = 1,
+                GlowMagicNumber1 = 0.2f, GlowMagicNumber2 = 0.8f,
+                GlowPasses = [new(0.1f, 0.6f, NVector4.One), new(0.2f, 0.3f, NVector4.UnitZ)],
+                InnerGlow = 0.45f, InnerGlowWidth = 0.12f, InnerGlowColor = NVector4.UnitW,
+                Overlay = 0.05f, OverlayColor = NVector4.UnitZ,
+                Targets = [new("level0", 17), new("level0", 44)]
+            };
+            var cameraSettings = urpSettings with
+            {
+                SsaoAfterOpaque = false,
+                SsaoSampleCount = 4,
+                RendererFeatures = [shadowFeature, customFeature, fullScreenFeature]
+            };
 
             var urpDecal = new Scene3DHdrpDecalProjectorInfo(
                 Name: "RoadDecal",
@@ -615,6 +670,15 @@ public sealed class UrpParityMetadataTests
                     DefaultProfile = defaultVol
                 },
                 UrpSettings = urpSettings,
+                Cameras = [camera],
+                HighlightEffects = [highlight],
+                RendererFeatures = [customFeature],
+                UrpRenderersByIndex = new Dictionary<int, Scene3DUrpRendererSettings>
+                {
+                    [camera.RendererIndex] = cameraSettings,
+                    [4] = urpSettings with { RendererFeatures = [] },
+                    [5] = urpSettings with { RendererFeatures = null }
+                },
                 UrpDecalProjectors = [urpDecal]
             };
 
@@ -635,6 +699,21 @@ public sealed class UrpParityMetadataTests
             var env = loaded!.Environment!;
 
             Assert.Equal(urpSettings, env.UrpSettings);
+            Assert.Equal(customFeature, Assert.Single(env.RendererFeatures));
+            Assert.Equal(customFeature, Assert.Single(env.GetUnavailableCustomFeatures()));
+            Assert.Equal(urpSettings.RendererFeatures, env.GetRendererFeaturesForCamera(null));
+            var loadedCamera = Assert.Single(env.Cameras);
+            Assert.Equal(camera.GameObjectLayer, loadedCamera.GameObjectLayer);
+            var restored = Assert.Single(env.HighlightEffects);
+            Assert.Equal(highlight.Targets, restored.Targets);
+            Assert.Equal(highlight.GlowPasses, restored.GlowPasses);
+            Assert.Equal(highlight with { Targets = restored.Targets, GlowPasses = restored.GlowPasses }, restored);
+            Assert.Equal(camera.RendererIndex, loadedCamera.RendererIndex);
+            Assert.Equal(cameraSettings, env.ResolveUrpSettingsForCamera(loadedCamera));
+            Assert.Equal(cameraSettings.RendererFeatures, env.GetRendererFeaturesForCamera(loadedCamera));
+            Assert.NotNull(env.UrpRenderersByIndex);
+            Assert.Empty(env.UrpRenderersByIndex[4].RendererFeatures!);
+            Assert.Null(env.UrpRenderersByIndex[5].RendererFeatures);
             Assert.NotNull(env.UrpDecalProjectors);
             Assert.Single(env.UrpDecalProjectors!);
             Assert.Equal("RoadDecal", env.UrpDecalProjectors[0].Name);
@@ -679,6 +758,8 @@ public sealed class UrpParityMetadataTests
             Assert.True(cache.SaveCachedScene3DLayout(projectDir, signature, minKey, minimalSnapshot));
             Assert.True(cache.TryLoadCachedScene3DLayout(projectDir, signature, minKey, out var loadedMin));
             Assert.Null(loadedMin!.Environment!.UrpSettings);
+            Assert.Empty(loadedMin.Environment.RendererFeatures);
+            Assert.Null(loadedMin.Environment.UrpRenderersByIndex);
             Assert.Null(loadedMin.Environment.UrpDecalProjectors);
             Assert.Null(loadedMin.Environment.CameraVolumes);
         }

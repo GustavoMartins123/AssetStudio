@@ -196,7 +196,46 @@ public enum Scene3DUrpFeatureKind
     Decal,
     RenderObjects,
     FullScreenPass,
-    ScreenSpaceShadows
+    ScreenSpaceShadows,
+    HighlightPlus
+}
+
+public readonly record struct Scene3DHighlightGlowPass(float Offset, float Alpha, NumericsVector4 Color);
+
+public sealed record Scene3DHighlightEffectInfo
+{
+    public Scene3DAssetRef Source { get; init; }
+    public Scene3DAssetRef Owner { get; init; }
+    public string Name { get; init; } = string.Empty;
+    public bool Enabled { get; init; }
+    public bool ActiveInHierarchy { get; init; }
+    public bool Highlighted { get; init; }
+    public bool Ignore { get; init; }
+    public uint CamerasLayerMask { get; init; }
+    public int SubMeshMask { get; init; }
+    public bool ConstantWidth { get; init; }
+    public bool CullBackFaces { get; init; }
+    public float AlphaCutOff { get; init; }
+    public float Outline { get; init; }
+    public float OutlineWidth { get; init; }
+    public NumericsVector4 OutlineColor { get; init; }
+    public int OutlineQuality { get; init; }
+    public int OutlineVisibility { get; init; }
+    public float Glow { get; init; }
+    public float GlowWidth { get; init; }
+    public NumericsVector4 GlowColor { get; init; }
+    public int GlowQuality { get; init; }
+    public int GlowVisibility { get; init; }
+    public int GlowBlendMode { get; init; }
+    public float GlowMagicNumber1 { get; init; }
+    public float GlowMagicNumber2 { get; init; }
+    public IReadOnlyList<Scene3DHighlightGlowPass> GlowPasses { get; init; } = [];
+    public float InnerGlow { get; init; }
+    public float InnerGlowWidth { get; init; }
+    public NumericsVector4 InnerGlowColor { get; init; }
+    public float Overlay { get; init; }
+    public NumericsVector4 OverlayColor { get; init; }
+    public IReadOnlyList<Scene3DAssetRef> Targets { get; init; } = [];
 }
 
 public sealed record Scene3DRendererFeatureDescriptor(
@@ -1413,6 +1452,7 @@ public sealed class Scene3DEnvironmentInfo
     public IReadOnlyDictionary<int, Scene3DUrpRendererSettings>? UrpRenderersByIndex { get; init; }
     public IReadOnlyDictionary<int, string>? RendererNamesByIndex { get; init; }
     public IReadOnlyList<Scene3DRendererFeatureDescriptor> RendererFeatures { get; init; } = Array.Empty<Scene3DRendererFeatureDescriptor>();
+    public IReadOnlyList<Scene3DHighlightEffectInfo> HighlightEffects { get; init; } = [];
     public SettingProvenance EnvironmentProvenance { get; init; } = SettingProvenance.Default;
 
     public Scene3DHdrpFrameSettings? ResolveHdrpFrameSettingsForCamera(Scene3DCameraInfo? camera) =>
@@ -1900,7 +1940,66 @@ public sealed class Scene3DEnvironmentInfo
     public int LightmapsMode { get; init; }
     public bool UseShadowmask { get; init; }
     public Scene3DAssetRef LightProbesAsset { get; init; }
+    public IReadOnlyList<Scene3DLightProbeProxyVolumeInfo> LightProbeProxyVolumes { get; init; } = Array.Empty<Scene3DLightProbeProxyVolumeInfo>();
+    public Scene3DShadowSettingsInfo? ShadowSettings { get; init; }
+    public Scene3DAssetRef AdaptiveProbeVolumeAsset { get; init; } = Scene3DAssetRef.Empty;
+    public Scene3DLightingProvenance? LightingProvenance { get; init; }
 }
+
+public enum Scene3DLightingDataSource : byte
+{
+    Absent = 0,
+    Original = 1,
+    Approximated = 2,
+    SynthesizedFallback = 3
+}
+
+public sealed record Scene3DLightProbeProxyVolumeInfo(
+    long GameObjectPathId,
+    string SourceFileName,
+    int BoundingBoxMode,
+    NumericsVector3 Origin,
+    NumericsVector3 Size,
+    Matrix4x4 WorldToLocal,
+    int ProbePositionMode,
+    int ResolutionX,
+    int ResolutionY,
+    int ResolutionZ,
+    int RefreshMode,
+    int DataFormat);
+
+public sealed record Scene3DShadowSettingsInfo(
+    float ShadowDistance,
+    int CascadeCount,
+    float Cascade2Split,
+    NumericsVector3 Cascade4Split,
+    float CascadeBorder,
+    int MainLightShadowResolution,
+    int AdditionalLightShadowResolution,
+    bool SoftShadows,
+    int SoftShadowQuality,
+    int ShadowmaskMode,
+    bool IsOriginalData)
+{
+    public bool ShadowsEnabled { get; init; } = true;
+}
+
+public sealed record Scene3DLightingProvenance(
+    Scene3DLightingDataSource DirectLights = Scene3DLightingDataSource.Absent,
+    bool StudioSunSubstituted = false,
+    bool HasApproximatedNonPunctualLights = false,
+    Scene3DLightingDataSource Cookies = Scene3DLightingDataSource.Absent,
+    Scene3DLightingDataSource BakedMixedDedup = Scene3DLightingDataSource.Absent,
+    Scene3DLightingDataSource AmbientSh = Scene3DLightingDataSource.Absent,
+    Scene3DLightingDataSource LightProbes = Scene3DLightingDataSource.Absent,
+    Scene3DLightingDataSource LightProbeProxyVolumes = Scene3DLightingDataSource.Absent,
+    Scene3DLightingDataSource AdaptiveProbeVolumes = Scene3DLightingDataSource.Absent,
+    Scene3DLightingDataSource Lightmaps = Scene3DLightingDataSource.Absent,
+    bool LightmapsDirectional = false,
+    Scene3DLightingDataSource Shadowmask = Scene3DLightingDataSource.Absent,
+    Scene3DLightingDataSource ShadowSettings = Scene3DLightingDataSource.Absent,
+    Scene3DLightingDataSource CutoutShadowMaps = Scene3DLightingDataSource.Absent,
+    string Summary = "");
 
 public sealed record Scene3DLightmapEntry(
     int Index,
@@ -1982,6 +2081,14 @@ public sealed record Scene3DLightInfo(
     public float LuxAtDistance { get; init; } = 1f;
     public bool EnableSpotReflector { get; init; }
     public bool InteractsWithSky { get; init; } = true;
+    public uint CullingMask { get; init; } = uint.MaxValue;
+    public int ProbeOcclusionLightIndex { get; init; } = -1;
+    public Scene3DAssetRef CookieRef { get; init; } = Scene3DAssetRef.Empty;
+    public System.Numerics.Vector2 CookieSize2D { get; init; }
+    public System.Numerics.Vector2 AreaSize { get; init; }
+    public int Shape { get; init; }
+    public float ShapeRadius { get; init; }
+    public int ShadowCustomResolution { get; init; } = -1;
     public Scene3DGroupMembership[] Groups { get; init; } = [];
     public bool IsRealtimeContributor => IsEnabled && float.IsFinite(Intensity) && Intensity > 0f
         && (Kind is LightType.Directional or LightType.Spot or LightType.Point
@@ -2024,12 +2131,22 @@ public sealed record Scene3DLightInfo(
         get
         {
             var baseColor = new System.Numerics.Vector3(
-                float.IsFinite(ColorRgb.X) ? Math.Clamp(ColorRgb.X, 0f, 4f) : 1f,
-                float.IsFinite(ColorRgb.Y) ? Math.Clamp(ColorRgb.Y, 0f, 4f) : 1f,
-                float.IsFinite(ColorRgb.Z) ? Math.Clamp(ColorRgb.Z, 0f, 4f) : 1f);
-            return UseColorTemperature
-                ? baseColor * CorrelatedColorTemperatureToRgb(ColorTemperature)
-                : baseColor;
+                float.IsFinite(ColorRgb.X) ? MathF.Max(0f, ColorRgb.X) : 1f,
+                float.IsFinite(ColorRgb.Y) ? MathF.Max(0f, ColorRgb.Y) : 1f,
+                float.IsFinite(ColorRgb.Z) ? MathF.Max(0f, ColorRgb.Z) : 1f);
+            if (!UseColorTemperature)
+            {
+                return baseColor;
+            }
+
+            var linear = new System.Numerics.Vector3(
+                SrgbToLinearChannel(baseColor.X),
+                SrgbToLinearChannel(baseColor.Y),
+                SrgbToLinearChannel(baseColor.Z)) * CorrelatedColorTemperatureToLinearRgb(ColorTemperature);
+            return new System.Numerics.Vector3(
+                LinearToSrgbChannel(linear.X),
+                LinearToSrgbChannel(linear.Y),
+                LinearToSrgbChannel(linear.Z));
         }
     }
 
@@ -2060,7 +2177,8 @@ public sealed record Scene3DLightInfo(
         int areaLightShape = 0,
         float lensAttenuation = 1.2f)
     {
-        if (!float.IsFinite(intensity) || intensity <= 0f)
+        // EV100 is logarithmic. Zero and negative exposures still emit light.
+        if (!float.IsFinite(intensity) || (lightUnit != 4 && intensity <= 0f))
         {
             return 0f;
         }
@@ -2178,25 +2296,20 @@ public sealed record Scene3DLightInfo(
         return MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
     }
 
+    private static float LinearToSrgbChannel(float c)
+    {
+        if (c <= 0f) return 0f;
+        if (c <= 0.0031308f) return c * 12.92f;
+        return 1.055f * MathF.Pow(c, 1f / 2.4f) - 0.055f;
+    }
+
     public static System.Numerics.Vector3 CorrelatedColorTemperatureToRgb(float kelvin)
     {
-        float t = float.IsFinite(kelvin) ? Math.Clamp(kelvin, 1000f, 40000f) / 100f : 65.7f;
-        float r, g, b;
-        if (t <= 66f)
-        {
-            r = 1f;
-            g = Math.Clamp((99.4708025861f * MathF.Log(MathF.Max(t, 1f)) - 161.1195681661f) / 255f, 0f, 1f);
-            b = t <= 19f
-                ? 0f
-                : Math.Clamp((138.5177312231f * MathF.Log(t - 10f) - 305.0447927307f) / 255f, 0f, 1f);
-        }
-        else
-        {
-            r = Math.Clamp((329.698727446f * MathF.Pow(t - 60f, -0.1332047592f)) / 255f, 0f, 1f);
-            g = Math.Clamp((288.1221695283f * MathF.Pow(t - 60f, -0.0755148492f)) / 255f, 0f, 1f);
-            b = 1f;
-        }
-        return new System.Numerics.Vector3(r, g, b);
+        var linear = CorrelatedColorTemperatureToLinearRgb(kelvin);
+        return new System.Numerics.Vector3(
+            LinearToSrgbChannel(linear.X),
+            LinearToSrgbChannel(linear.Y),
+            LinearToSrgbChannel(linear.Z));
     }
 }
 
@@ -2214,6 +2327,7 @@ public sealed record Scene3DEffectiveLighting(
     public Scene3DCameraInfo? Camera { get; init; }
     public Scene3DEnvironmentInfo? Environment { get; init; }
     public bool UseSceneLights { get; init; }
+    public Scene3DLightingProvenance? Provenance { get; init; }
 }
 
 public sealed record Scene3DTextureRef(
@@ -2393,6 +2507,10 @@ public sealed class Scene3DRenderItem
     public System.Numerics.Vector4 UvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
     public byte CastShadows { get; init; } = Renderer.ShadowCastingModeOn;
     public byte ReceiveShadows { get; init; } = 1;
+    public bool StaticShadowCaster { get; init; }
+    public bool HasProbeAnchor { get; init; }
+    public System.Numerics.Vector3 ProbeAnchorWorldPos { get; init; }
+    public Scene3DAssetRef LightProbeVolumeOverride { get; init; } = Scene3DAssetRef.Empty;
     public int LightmapIndex { get; init; } = -1;
     public System.Numerics.Vector4 LightmapScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
     public int DynamicLightmapIndex { get; init; } = -1;

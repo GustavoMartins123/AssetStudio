@@ -235,7 +235,7 @@ public static class RendererPipelineTracer
         bool isUrp = resolvedPipeline.Contains("URP", StringComparison.OrdinalIgnoreCase)
             || resolvedPipeline.Contains("LWRP", StringComparison.OrdinalIgnoreCase);
         bool isLinear = !string.Equals(colorSpace, "Gamma", StringComparison.OrdinalIgnoreCase);
-        bool hasSceneLights = sceneLighting is { UseSceneLights: true };
+        bool hasSceneLights = sceneLighting is { UsingSceneLights: true };
         bool hasFogSetting = enableFog && (sceneLighting?.Environment?.FogEnabled == true || sceneLighting?.Environment?.HeightFog != null);
         bool hasSkyMaterial = enableSkybox && sceneLighting?.Environment?.SkyboxMaterial.IsValid == true;
         var effectiveFeatures = MergeRendererFeatures(
@@ -600,11 +600,75 @@ public static class RendererPipelineTracer
         bool isHdrp)
     {
         int additionalCount = sceneLighting?.AdditionalLights.Count ?? 0;
+        var provenance = sceneLighting?.Provenance ?? sceneLighting?.Environment?.LightingProvenance;
         var divergences = new List<string>();
         if (!hasSceneLights)
         {
             divergences.Add("Scene lights were inactive or unavailable; default studio lighting was substituted.");
         }
+        if (provenance != null)
+        {
+            if (provenance.StudioSunSubstituted)
+            {
+                divergences.Add("[StudioSunSubstituted] No active scene directional light was available; a synthetic studio directional light was substituted.");
+            }
+            if (provenance.HasApproximatedNonPunctualLights)
+            {
+                divergences.Add("[ApproximatedNonPunctualLights] Scene includes area/disc/tube/pyramid/box lights that may use analytic or approximated shading.");
+            }
+            if (provenance.DirectLights is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[DirectLights={provenance.DirectLights}] Direct lighting does not come purely from serialized scene lights.");
+            }
+            if (provenance.Cookies is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[Cookies={provenance.Cookies}] Light cookies are approximated or synthesized.");
+            }
+            if (provenance.BakedMixedDedup is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[BakedMixedDedup={provenance.BakedMixedDedup}] Baked/mixed light deduplication uses an approximation.");
+            }
+            if (provenance.AmbientSh is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[AmbientSh={provenance.AmbientSh}] Ambient spherical harmonics are approximated or synthesized.");
+            }
+            if (provenance.LightProbes is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[LightProbes={provenance.LightProbes}] Light probes are approximated or synthesized.");
+            }
+            if (provenance.LightProbeProxyVolumes is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[LightProbeProxyVolumes={provenance.LightProbeProxyVolumes}] Light probe proxy volumes are approximated or synthesized.");
+            }
+            if (provenance.AdaptiveProbeVolumes is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[AdaptiveProbeVolumes={provenance.AdaptiveProbeVolumes}] Adaptive probe volumes are approximated or synthesized.");
+            }
+            if (provenance.Lightmaps is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[Lightmaps={provenance.Lightmaps}] Lightmaps are approximated or synthesized.");
+            }
+            if (provenance.Shadowmask is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[Shadowmask={provenance.Shadowmask}] Shadowmask data is approximated or synthesized.");
+            }
+            if (provenance.ShadowSettings is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[ShadowSettings={provenance.ShadowSettings}] Shadow settings are approximated or synthesized from defaults.");
+            }
+            if (provenance.CutoutShadowMaps is Scene3DLightingDataSource.Approximated or Scene3DLightingDataSource.SynthesizedFallback)
+            {
+                divergences.Add($"[CutoutShadowMaps={provenance.CutoutShadowMaps}] Alpha-cutout shadow maps are approximated or synthesized.");
+            }
+            if (!string.IsNullOrWhiteSpace(provenance.Summary) && hasSceneLights && divergences.Count == 0 && provenance.DirectLights != Scene3DLightingDataSource.Original)
+            {
+                divergences.Add(provenance.Summary);
+            }
+        }
+
+        string inputsSummary = provenance != null
+            ? $"MainLight={sceneLighting?.MainLightInfo?.Name ?? "default"}, additionalLights={additionalCount}, ambientSH={(sceneLighting?.Environment?.AmbientProbeSh != null)}, provenance=[direct={provenance.DirectLights}, cookies={provenance.Cookies}, ambient={provenance.AmbientSh}, probes={provenance.LightProbes}, lppv={provenance.LightProbeProxyVolumes}, apv={provenance.AdaptiveProbeVolumes}, lightmaps={provenance.Lightmaps}, dirLm={provenance.LightmapsDirectional}, shadowmask={provenance.Shadowmask}, shadowSettings={provenance.ShadowSettings}, cutoutShadows={provenance.CutoutShadowMaps}]."
+            : $"MainLight={sceneLighting?.MainLightInfo?.Name ?? "default"}, additionalLights={additionalCount}, ambientSH={(sceneLighting?.Environment?.AmbientProbeSh != null)}.";
 
         return new RendererPipelineStageRecord(
             Stage: RendererPipelineStageKind.Lighting,
@@ -614,7 +678,7 @@ public static class RendererPipelineTracer
             ActiveMode: hasSceneLights
                 ? $"{pipeline} scene lighting (additionalLights={additionalCount})"
                 : "Synthetic default lighting",
-            InputsSummary: $"MainLight={sceneLighting?.MainLightInfo?.Name ?? "default"}, additionalLights={additionalCount}, ambientSH={(sceneLighting?.Environment?.AmbientProbeSh != null)}.",
+            InputsSummary: inputsSummary,
             OutputsSummary: "Packed directional/punctual light buffers, L2 spherical harmonics, and diffuse/specular shading.",
             KnownDivergences: divergences);
     }

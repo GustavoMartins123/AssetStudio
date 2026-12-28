@@ -226,7 +226,7 @@ public sealed class Scene3DLightsAndDiagnosticsTests
         var lights = new[]
         {
             new Scene3DLightInfo("DisabledSun", LightType.Directional, new System.Numerics.Vector3(0f, -1f, 0f), System.Numerics.Vector3.One, 1.5f, 0f, IsEnabled: false),
-            new Scene3DLightInfo("ZeroIntensitySun", LightType.Directional, new System.Numerics.Vector3(0f, -1f, 0f), System.Numerics.Vector3.One, 0.005f, 0f, IsEnabled: true),
+            new Scene3DLightInfo("ZeroIntensitySun", LightType.Directional, new System.Numerics.Vector3(0f, -1f, 0f), System.Numerics.Vector3.One, 0f, 0f, IsEnabled: true),
             new Scene3DLightInfo("PointLamp", LightType.Point, new System.Numerics.Vector3(2f, 3f, 4f), System.Numerics.Vector3.One, 2.0f, 10f, IsEnabled: true)
         };
 
@@ -251,7 +251,7 @@ public sealed class Scene3DLightsAndDiagnosticsTests
     }
 
     [Fact]
-    public void ComputeEffectiveLighting_SingleActiveDirectionalLight_NegatesForwardDirectionAndClampsIntensity()
+    public void ComputeEffectiveLighting_SingleActiveDirectionalLight_NegatesForwardDirectionAndPreservesIntensity()
     {
         var forwardDir = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(0.3f, -0.8f, 0.5f));
         var warmSun = new Scene3DLightInfo(
@@ -259,7 +259,7 @@ public sealed class Scene3DLightsAndDiagnosticsTests
             Kind: LightType.Directional,
             DirectionOrPositionRH: forwardDir,
             ColorRgb: new System.Numerics.Vector3(1.0f, 0.8f, 0.6f),
-            Intensity: 4.0f, // above clamp upper bound 2.5f
+            Intensity: 4.0f,
             Range: 0f,
             IsEnabled: true);
 
@@ -269,20 +269,23 @@ public sealed class Scene3DLightsAndDiagnosticsTests
         Assert.Contains("WarmSun", lighting.SummaryText);
         // Surface-to-light vector must point opposite to the light's forward travel direction
         Assert.True(System.Numerics.Vector3.Dot(lighting.KeyLightDirection, -forwardDir) > 0.999f);
-        // Clamped to 2.5f * ColorRgb
-        Assert.Equal(2.5f, lighting.KeyLightColor.X, 3);
-        Assert.Equal(2.0f, lighting.KeyLightColor.Y, 3);
-        Assert.Equal(1.5f, lighting.KeyLightColor.Z, 3);
+        Assert.Equal(4f, lighting.KeyLightColor.X, 3);
+        Assert.Equal(3.2f, lighting.KeyLightColor.Y, 3);
+        Assert.Equal(2.4f, lighting.KeyLightColor.Z, 3);
         // Derived fill and ambient keep shadowed surfaces readable
         Assert.InRange(lighting.FillLightDirection.Length(), 0.999f, 1.001f);
         Assert.True(lighting.FillLightColor.Length() > 0.2f);
         Assert.True(lighting.AmbientColor.X > 0.15f && lighting.AmbientColor.Y > 0.15f && lighting.AmbientColor.Z > 0.15f);
 
-        // Verify lower intensity clamp (0.2f)
         var dimSun = warmSun with { Intensity = 0.05f };
         var dimLighting = Scene3DSceneBuilder.ComputeEffectiveLighting([dimSun], useSceneLights: true);
         Assert.True(dimLighting.UsingSceneLights);
-        Assert.Equal(0.2f, dimLighting.KeyLightColor.X, 3);
+        Assert.Equal(dimSun.ColorRgb * dimSun.Intensity, dimLighting.KeyLightColor);
+
+        var faintSun = warmSun with { Intensity = 0.005f };
+        var faintLighting = Scene3DSceneBuilder.ComputeEffectiveLighting([faintSun], useSceneLights: true);
+        Assert.True(faintLighting.UsingSceneLights);
+        Assert.Equal(faintSun.ColorRgb * faintSun.Intensity, faintLighting.KeyLightColor);
     }
 
     [Fact]
@@ -390,8 +393,9 @@ public sealed class Scene3DLightsAndDiagnosticsTests
             pointGo
         };
 
-        // Add extra point lights beyond MaxSceneLights to verify cap prioritizes enabled directional lights first.
-        for (int i = 0; i < Scene3DSceneBuilder.MaxSceneLights + 2; i++)
+        // Add extra point lights beyond legacy 64-light threshold to verify all lights are preserved in priority order.
+        const int extraPointCount = 70;
+        for (int i = 0; i < extraPointCount; i++)
         {
             roots.Add(AddLightGameObject(
                 sf, ref nextId, $"ExtraPoint_{i:D2}", LightType.Point,
@@ -401,7 +405,7 @@ public sealed class Scene3DLightsAndDiagnosticsTests
 
         var snapshot = Scene3DSceneBuilder.BuildFromRootGameObjects(roots, "LitStage");
 
-        Assert.Equal(Scene3DSceneBuilder.MaxSceneLights, snapshot.SceneLights.Count);
+        Assert.Equal(3 + extraPointCount, snapshot.SceneLights.Count);
         var primary = snapshot.SceneLights[0];
         Assert.Equal("PrimarySun", primary.Name);
         Assert.Equal(LightType.Directional, primary.Kind);
@@ -411,6 +415,17 @@ public sealed class Scene3DLightsAndDiagnosticsTests
         Assert.Equal(-MathF.Sqrt(0.5f), primary.DirectionOrPositionRH.Y, 3);
         Assert.Equal(MathF.Sqrt(0.5f), primary.DirectionOrPositionRH.Z, 3);
 
+        Assert.Equal("AccentLamp", snapshot.SceneLights[1].Name);
+        for (int i = 2; i < 2 + extraPointCount; i++)
+        {
+            var prev = snapshot.SceneLights[i - 1];
+            var curr = snapshot.SceneLights[i];
+            Assert.True(curr.IsEnabled);
+            float prevScore = prev.Intensity * MathF.Max(1f, prev.Range);
+            float currScore = curr.Intensity * MathF.Max(1f, curr.Range);
+            Assert.True(prevScore >= currScore, $"Light '{prev.Name}' ({prevScore}) should precede '{curr.Name}' ({currScore}).");
+        }
+
         // AccentLamp position converted from LH (10, 4, -6) to RH (-10, 4, -6)
         var accent = snapshot.SceneLights.First(l => l.Name == "AccentLamp");
         Assert.Equal(LightType.Point, accent.Kind);
@@ -418,8 +433,10 @@ public sealed class Scene3DLightsAndDiagnosticsTests
         Assert.Equal(15f, accent.Range, 3);
         Assert.Equal(new System.Numerics.Vector3(-10f, 4f, -6f), accent.DirectionOrPositionRH);
 
-        // Inactive parent light must NOT displace enabled directional/point lights
-        Assert.DoesNotContain(snapshot.SceneLights, l => l.Name == "InactiveParentSun");
+        // Inactive parent light must NOT displace enabled directional/point lights and remains marked disabled at the end
+        var inactiveSun = Assert.Single(snapshot.SceneLights, l => l.Name == "InactiveParentSun");
+        Assert.False(inactiveSun.IsEnabled);
+        Assert.Equal("InactiveParentSun", snapshot.SceneLights[^1].Name);
 
         // Verify zero Unity Light references exist on Scene3DPreviewSnapshot or Scene3DLightInfo types
         var snapshotFieldsAndProps = typeof(Scene3DPreviewSnapshot)

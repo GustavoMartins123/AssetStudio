@@ -27,6 +27,7 @@ public sealed record Scene3DCameraInfo(Scene3DAssetRef Source, string Name, Vec3
     public const uint ClearFlagsNothing = 4;
 
     public string Renderer { get; init; } = string.Empty;
+    public int GameObjectLayer { get; init; }
     public Scene3DHdrpCameraData? Hdrp { get; init; }
     public int RendererIndex { get; init; } = -1;
     public RenderPathKind RenderingPath { get; init; } = RenderPathKind.Unknown;

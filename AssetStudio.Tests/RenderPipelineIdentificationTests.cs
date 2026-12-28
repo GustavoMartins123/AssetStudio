@@ -1608,7 +1608,7 @@ public sealed class RenderPipelineIdentificationTests
     [Fact]
     public void SqliteScene3DLayoutCache_V36FullRoundtrip_PreservesPipelineDescriptorAndRejectsV35()
     {
-        Assert.Equal(37, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        Assert.Equal(41, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
         using var tempRoot = new TempDir();
         string cacheDir = Path.Combine(tempRoot.Path, "cache");
