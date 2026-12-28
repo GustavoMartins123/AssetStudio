@@ -71,6 +71,7 @@ public sealed partial class UnityProjectExporterService
             WriteTexturesAndUi();
             WriteGeometryAndMaterials();
             WriteExtendedAssets();
+            state.UrpAssets?.WriteAssets(cancellationToken);
             var (sceneFilePath, prefabFilePath) = WriteHierarchy();
             var scriptSummary = RecoverScriptsAndValidateUi();
 
@@ -152,6 +153,7 @@ public sealed partial class UnityProjectExporterService
             }
 
             state.UnityVersion = unityVersion;
+            if (!isPrefabExport) RegisterSourceUrpAssets(state, cancellationToken);
             ResolveRenderPipelineForState(state);
         }
 

@@ -25,6 +25,7 @@ namespace AssetStudio.CLI
             internal bool? IncludeInactiveOverride;
             internal SceneLodExportMode LodMode = SceneLodExportMode.Lod0Only;
             internal UnityProjectRenderPipelineMode RenderPipelineMode = UnityProjectRenderPipelineMode.BuiltIn;
+            internal bool ExplicitRenderPipeline;
             internal UnityTerrainExportMode TerrainExportMode = UnityTerrainExportMode.ConvertedMesh;
             internal UnityProjectScriptRecoveryMode ScriptRecoveryMode = UnityProjectScriptRecoveryMode.None;
             internal bool GenerateStubs = false;
@@ -222,6 +223,7 @@ namespace AssetStudio.CLI
                         {
                             return CliRunner.InvalidArg(stderr, $"Unsupported --render-pipeline '{value}'. Supported: builtin, auto, urp, hdrp.");
                         }
+                        ExplicitRenderPipeline = true;
                         break;
                     case "--terrain-mode":
                         if (!hasValue

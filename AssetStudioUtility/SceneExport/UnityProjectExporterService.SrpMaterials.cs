@@ -70,6 +70,13 @@ public sealed partial class UnityProjectExporterService
         ["UnityEngine.Rendering.Universal.DecalProjector"] = ("0777d029ed3dffa4692f417d4aba19ca", UnityProjectRenderPipelineMode.Urp),
         ["UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset"] = (UrpPipelineAssetScriptGuid, UnityProjectRenderPipelineMode.Urp),
         ["UnityEngine.Rendering.Universal.UniversalRendererData"] = (UrpRendererDataScriptGuid, UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.Universal.Renderer2DData"] = ("11145981673336645838492a2d98e247", UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.Universal.PostProcessData"] = ("572910c10080c0945a0ef731ccedc739", UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.Universal.XRSystemData"] = ("307a736764ebbce44b54d72f8467b6fd", UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Experimental.Rendering.Universal.RenderObjects"] = ("6b3d386ba5cd94485973aee1479b272e", UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.Universal.DecalRendererFeature"] = ("a1614fc811f8f184697d9bee70ab9fe5", UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.Universal.ScreenSpaceAmbientOcclusion"] = ("f62c9c65cf3354c93be831c8bc075510", UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.Universal.ScreenSpaceShadows"] = ("e32e72b6a3f58a24c9033e2b9275eea0", UnityProjectRenderPipelineMode.Urp),
         ["UnityEngine.Rendering.HighDefinition.HDAdditionalCameraData"] = ("23c1ce4fb46143f46bc5cb5224c934f6", UnityProjectRenderPipelineMode.Hdrp),
         ["UnityEngine.Rendering.HighDefinition.HDAdditionalLightData"] = ("7a68c43fe1f2a47cfa234b5eeaa98012", UnityProjectRenderPipelineMode.Hdrp),
         ["UnityEngine.Rendering.HighDefinition.DecalProjector"] = ("f19d9143a39eb3b46bc4563e9889cfbd", UnityProjectRenderPipelineMode.Hdrp),
@@ -273,7 +280,9 @@ public sealed partial class UnityProjectExporterService
             }
         }
 
-        var detected = hdrpSignals > 0 && hdrpSignals >= urpSignals
+        var detected = state.UrpAssets != null
+            ? UnityProjectRenderPipelineMode.Urp
+            : hdrpSignals > 0 && hdrpSignals >= urpSignals
             ? UnityProjectRenderPipelineMode.Hdrp
             : urpSignals > 0
                 ? UnityProjectRenderPipelineMode.Urp
@@ -1586,7 +1595,11 @@ public sealed partial class UnityProjectExporterService
         WriteFolderMeta(state.RootDirWithSep, Path.Combine(assetsDir, "Settings.meta"), "Settings");
 
         string pipelineAssetGuid;
-        if (isUrp)
+        if (isUrp && state.UrpAssets != null)
+        {
+            pipelineAssetGuid = state.UrpAssets.PipelineGuid;
+        }
+        else if (isUrp)
         {
             var rendererGuid = ComputeUnityAssetGuid("srp-asset", string.Empty, 0, "ExportedUrpRenderer");
             pipelineAssetGuid = ComputeUnityAssetGuid("srp-asset", string.Empty, 0, "ExportedUrpAsset");

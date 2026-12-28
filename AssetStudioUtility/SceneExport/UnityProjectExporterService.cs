@@ -185,6 +185,11 @@ public sealed class UnityProjectExportOptions
     public Func<AssetStudio.Object, OrderedDictionary?>? ColliderFieldProvider { get; init; }
     public Func<AssetStudio.Object, OrderedDictionary?>? NativeObjectFieldProvider { get; init; }
     public Func<SerializedFile, int, long, AssetStudio.Object?>? ObjectResolver { get; init; }
+    internal MonoBehaviour? SourceUrpPipeline { get; init; }
+    internal string? SourcePipelineReadError { get; init; }
+    internal Func<SerializedFile, int, long, AssetStudio.Object?>? PipelineObjectResolver { get; init; }
+    internal Func<SerializedFile, int, long, string?>? PipelineShaderNameProvider { get; init; }
+    internal Func<MonoBehaviour, MonoScript, OrderedDictionary?>? PipelineFieldProvider { get; init; }
 
     public IReadOnlyList<string>? AdditionalSceneNames { get; init; }
     public IReadOnlyList<string>? ResolvedDependencies { get; init; }
@@ -1002,6 +1007,7 @@ public sealed partial class UnityProjectExporterService
 
         public List<SceneNodeRecord> SceneNodes { get; } = new();
         public Dictionary<AssetStudio.Object, long> LocalFileIdByObject { get; } = new(ReferenceEqualityComparer.Instance);
+        public SourceUrpAssets? UrpAssets { get; set; }
         public Dictionary<(string FileName, long PathId), long> LocalFileIdByKey { get; } = new();
         public Dictionary<GameObject, SceneNodeRecord> SceneNodeByGameObject { get; } = new(ReferenceEqualityComparer.Instance);
         public Dictionary<Transform, SceneNodeRecord> SceneNodeByTransform { get; } = new(ReferenceEqualityComparer.Instance);
@@ -1835,7 +1841,7 @@ public sealed partial class UnityProjectExporterService
         return asset;
     }
 
-    private static ExportedMaterialAsset RegisterMaterialAsset(Material mat, ExportState state)
+    private static ExportedMaterialAsset RegisterMaterialAsset(Material mat, ExportState state, bool pipelineDependency = false)
     {
         if (state.MaterialsByRef.TryGetValue(mat, out var byRef))
         {
@@ -1852,7 +1858,11 @@ public sealed partial class UnityProjectExporterService
 
         var safeName = state.AllocateUniqueAssetName(state.UsedMaterialFileNames, mat.m_Name, "Material", mat.m_PathID);
         var guid = ComputeUnityAssetGuid("material", sfName, mat.m_PathID, safeName);
-        var shaderName = ResolveShaderName(mat);
+        var shaderName = pipelineDependency && mat.m_Shader is { IsNull: false } shaderPtr
+            && state.Options.PipelineShaderNameProvider is { } readName
+            ? readName(mat.assetsFile ?? throw new InvalidDataException($"Missing source file for material '{mat.m_Name}'."),
+                shaderPtr.m_FileID, shaderPtr.m_PathID) ?? string.Empty
+            : ResolveShaderName(mat);
         bool isCustomShader = !string.IsNullOrEmpty(shaderName) && !BuiltInUnityShaderFileIds.ContainsKey(shaderName);
 
         if (!string.IsNullOrEmpty(shaderName))
@@ -1890,7 +1900,11 @@ public sealed partial class UnityProjectExporterService
                 ExportedTextureAsset? texAsset = null;
                 if (state.Options.ExportTextures)
                 {
-                    var tex2d = ResolveMaterialTexture(mat, propName, texEnv.m_Texture, state);
+                    var tex2d = pipelineDependency && texEnv.m_Texture is { IsNull: false } texturePtr
+                        && state.Options.PipelineObjectResolver is { } resolve
+                        ? resolve(mat.assetsFile ?? throw new InvalidDataException($"Missing source file for material '{mat.m_Name}'."),
+                            texturePtr.m_FileID, texturePtr.m_PathID) as Texture2D
+                        : ResolveMaterialTexture(mat, propName, texEnv.m_Texture, state);
                     if (tex2d != null)
                     {
                         bool isNormalProp = ModelConverter.GetTextureDestination(propName) == 1;
@@ -3706,6 +3720,8 @@ public sealed partial class UnityProjectExporterService
             }
         }
 
+        state.UrpAssets?.ReportUnavailableScripts();
+
         bool shouldGenerateStubs = effectiveMode == UnityProjectScriptRecoveryMode.StubsForMissing
             || effectiveMode == UnityProjectScriptRecoveryMode.StubsOnly;
 
@@ -3715,6 +3731,7 @@ public sealed partial class UnityProjectExporterService
         {
             var targets = state.ScriptUsage.Values
                 .Where(s => !s.IsOfficialUnityPackage
+                    && state.UrpAssets?.IsSourceScript(s.Guid) != true
                     && (effectiveMode == UnityProjectScriptRecoveryMode.StubsOnly || !existingByGuid.ContainsKey(s.Guid)))
                 .OrderBy(static s => s.Assembly, StringComparer.Ordinal)
                 .ThenBy(static s => s.Namespace, StringComparer.Ordinal)

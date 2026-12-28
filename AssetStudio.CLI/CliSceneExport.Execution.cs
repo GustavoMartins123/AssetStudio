@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using AssetStudio.Analysis;
 using AssetStudio.BatchExport;
 using AssetStudio.Storage;
 
@@ -376,8 +377,12 @@ namespace AssetStudio.CLI
                 }
                 try
                 {
+                    using var pipeline = !isPrefab && !request.HasExplicitSelection
+                        && (!request.ExplicitRenderPipeline || request.RenderPipelineMode is UnityProjectRenderPipelineMode.Auto or UnityProjectRenderPipelineMode.Urp)
+                        ? UnitySceneExportPipelineReader.Open(scene.Roots[0].assetsFile)
+                        : null;
                     var unityOptions = BuildUnityOptions(scene, plan, resolverContext, assemblyLoader,
-                        projectDir, buildPackage, packageOutPath, isPackageOnly);
+                        projectDir, buildPackage, packageOutPath, isPackageOnly, pipeline);
                     var result = ExportUnityHierarchy(scene, unityOptions, isPrefab, isPackageOnly);
                     resolverContext.ReleasePooledReaders();
                     return CompleteUnityExport(scene, result, projectDir, isPackageOnly ? packageOutPath : null);
@@ -487,7 +492,7 @@ namespace AssetStudio.CLI
 
             private UnityProjectExportOptions BuildUnityOptions(PreparedScene scene, SceneExportPlan plan,
                 HeadlessSceneResolverContext resolverContext, AssemblyLoader? assemblyLoader, string projectDir,
-                bool buildPackage, string? packageOutPath, bool isPackageOnly)
+                bool buildPackage, string? packageOutPath, bool isPackageOnly, UnitySceneExportPipelineReader? pipeline)
             {
                 string unityVersion = scene.Roots[0].assetsFile?.unityVersion ?? string.Empty;
                 bool useFullSceneTextureStreaming = ShouldUseFullSceneUnityProjectTextureStreaming(request.Mode, request.HasExplicitSelection);
@@ -495,7 +500,12 @@ namespace AssetStudio.CLI
                 {
                     OutputDirectory = projectDir,
                     UnityVersion = unityVersion,
-                    TargetRenderPipeline = request.RenderPipelineMode,
+                    SourceUrpPipeline = pipeline?.Pipeline,
+                    SourcePipelineReadError = pipeline?.Error,
+                    TargetRenderPipeline = pipeline?.Pipeline != null ? UnityProjectRenderPipelineMode.Urp : request.RenderPipelineMode,
+                    PipelineObjectResolver = pipeline == null ? null : pipeline.Resolve,
+                    PipelineShaderNameProvider = pipeline == null ? null : pipeline.ReadShaderName,
+                    PipelineFieldProvider = pipeline == null ? null : pipeline.ReadFields,
                     TerrainExportMode = request.TerrainExportMode,
                     ExportUiComponents = request.ExportUi,
                     ExportParticleSystems = request.ExportParticles,

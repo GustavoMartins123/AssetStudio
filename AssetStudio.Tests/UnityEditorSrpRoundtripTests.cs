@@ -1,13 +1,18 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.Formats.Tar;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AssetStudio;
+using AssetStudio.Avalonia.Services.Export;
+using AssetStudio.Scripting;
 using Xunit;
 
 namespace AssetStudio.Tests;
@@ -15,6 +20,294 @@ namespace AssetStudio.Tests;
 public sealed class UnityEditorSrpRoundtripTests
 {
     public const string SrpExportDirectoryVariable = "ASSETSTUDIO_SRP_ROUNDTRIP_EXPORT_DIR";
+
+    [Fact]
+    public void WholeSceneExport_UsesTheOwningPlayersScriptsWhenAssembliesHaveTheSameName()
+    {
+        var sources = new DiscoveredScriptSources();
+        string player = Path.GetFullPath(Path.Combine("Main", "Player_Data"));
+        string expected = Path.Combine(player, "Managed");
+        sources.ManagedDirectories.Add(Path.GetFullPath(Path.Combine("Extra", "Player_Data", "Managed")));
+        sources.ManagedDirectories.Add(expected + Path.DirectorySeparatorChar);
+        sources.ManagedDirectories.Add(Path.GetFullPath(Path.Combine("Tools", "Player_Data", "Managed")));
+        Assert.Equal(expected, SceneExportCoordinator.GetSceneManagedDirectory(sources, player));
+        Assert.Null(SceneExportCoordinator.GetSceneManagedDirectory(sources, Path.GetFullPath("Other_Data")));
+        Assert.Equal(3, sources.ManagedDirectories.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AdditiveSceneExport_PreservesEachComponentOnlyProfileAndCountsScriptsOnce(bool missingFirstProfileFields)
+    {
+        string destination = CreateTempDirectory("AdditiveUrpProfiles");
+        try
+        {
+            using var manager = new AssetsManager();
+            var fields = new Dictionary<MonoBehaviour, OrderedDictionary>();
+            static OrderedDictionary Pointer(long id) => new() { ["m_FileID"] = 0, ["m_PathID"] = id };
+            MonoBehaviour Add(SerializedFile file, long id, string name, string type, OrderedDictionary data, long owner = 0)
+            {
+                var script = CreateSyntheticObject<MonoScript>(file, id + 100, ClassIDType.MonoScript);
+                bool urp = type is "UniversalRenderPipelineAsset" or "UniversalRendererData";
+                script.m_AssemblyName = urp ? "Unity.RenderPipelines.Universal.Runtime.dll" : "Example.Runtime.dll";
+                script.m_Namespace = urp ? "UnityEngine.Rendering.Universal" : "Example.Rendering";
+                script.m_Name = script.m_ClassName = type;
+                var asset = CreateSyntheticObject<MonoBehaviour>(file, id, ClassIDType.MonoBehaviour);
+                asset.m_Name = name;
+                asset.m_Enabled = 1;
+                asset.m_GameObject = CreatePPtr<GameObject>(file, 0, owner);
+                asset.m_Script = CreatePPtr<MonoScript>(file, 0, script.m_PathID);
+                fields.Add(asset, data);
+                return asset;
+            }
+
+            var settings = CreateSyntheticSerializedFile(manager, "settings.assets", "2022.3.40f1");
+            var pipeline = Add(settings, 10, "Pipeline", "UniversalRenderPipelineAsset",
+                new() { ["m_RendererDataList"] = new[] { Pointer(11) }, ["m_DefaultRendererIndex"] = 0 });
+            Add(settings, 11, "Renderer", "UniversalRendererData", new() { ["m_RendererFeatures"] = new[] { Pointer(12) } });
+            Add(settings, 12, "Outline", "OutlineFeature", new() { ["m_Active"] = 1 });
+            UnityAdditiveSceneDescriptor MakeScene(string name, int intensity)
+            {
+                var file = CreateSyntheticSerializedFile(manager, name, "2022.3.40f1");
+                var root = BuildMeshScene(file, name, []);
+                var component = Add(file, 13, "Target", "OutlineTarget", new() { ["profile"] = Pointer(14) }, root.m_PathID);
+                Add(file, 14, name + "Profile", "OutlineProfile", new() { ["intensity"] = intensity });
+                root.m_Components = [.. root.m_Components, CreatePPtr<Component>(file, 0, component.m_PathID)];
+                return new UnityAdditiveSceneDescriptor { SceneName = name, ScenePath = $"Assets/{name}.unity", RootGameObjects = [root] };
+            }
+
+            var result = new UnityProjectExporterService().ExportAdditiveScenesToUnityProject(
+                [MakeScene("Forest", 17), MakeScene("Harbor", 31)], new UnityProjectExportOptions
+                {
+                    SceneName = "Forest",
+                    OutputDirectory = destination,
+                    TargetRenderPipeline = UnityProjectRenderPipelineMode.Urp,
+                    SourceUrpPipeline = pipeline,
+                    PipelineFieldProvider = (mb, _) => missingFirstProfileFields && mb.m_Name == "ForestProfile" ? null : fields[mb],
+                    MonoBehaviourFieldProvider = mb => fields[mb],
+                    AlsoBuildUnityPackage = true
+                });
+            Assert.True(result.Success, result.ErrorMessage);
+            var manifest = Assert.IsType<UnityProjectExportManifest>(result.Manifest);
+            Assert.Equal(2, manifest.AdditiveScenes.Count);
+            Assert.Equal(1, Assert.Single(manifest.ScriptsReferenced, s => s.ClassName == "OutlineFeature").InstanceCount);
+            Assert.Equal(2, Assert.Single(manifest.ScriptsReferenced, s => s.ClassName == "OutlineTarget").InstanceCount);
+            Assert.Equal(2, Assert.Single(manifest.ScriptsReferenced, s => s.ClassName == "OutlineProfile").InstanceCount);
+            var package = UnityPackageExporterService.InspectUnityPackage(result.UnityPackagePath!);
+            Assert.True(package.IsValid, package.ErrorMessage);
+            foreach (var (name, intensity) in new[] { ("Forest", 17), ("Harbor", 31) })
+            {
+                var profile = Path.Combine(destination, "Assets", "Settings", name + "Profile.asset");
+                var guid = ExtractMetaGuid(profile + ".meta");
+                Assert.Contains(guid, package.Guids);
+                var scene = Assert.Single(manifest.AdditiveScenes, entry => entry.SceneName == name);
+                Assert.Contains(guid, scene.SharedAssetGuids);
+                Assert.Contains($"profile: {{fileID: 11400000, guid: {guid}, type: 2}}",
+                    File.ReadAllText(Path.Combine(destination, scene.AssetPath)));
+                if (missingFirstProfileFields && name == "Forest")
+                {
+                    Assert.DoesNotContain("intensity:", File.ReadAllText(profile));
+                    Assert.Contains(manifest.Diagnostics, d => d.Code == "UrpAssetFieldsUnavailable" && d.AssetName == "ForestProfile");
+                }
+                else
+                {
+                    Assert.Contains($"intensity: {intensity}", File.ReadAllText(profile));
+                }
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(destination);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WholeSceneExport_PreservesRendererFeaturesAndComponentReferencesInProjectAndPackage(bool includeScripts)
+    {
+        string destination = CreateTempDirectory("UrpFeatures");
+        try
+        {
+            using var manager = new AssetsManager();
+            var file = CreateSyntheticSerializedFile(manager, "level0", "2022.3.40f1");
+            var root = BuildMeshScene(file, "SceneRoot", []);
+            var fields = new Dictionary<MonoBehaviour, OrderedDictionary>();
+            const string runtime = "Example.Rendering";
+            const string universal = "UnityEngine.Rendering.Universal";
+            const string assembly = "Assembly-CSharp.dll";
+            MonoBehaviour AddAsset(long id, string name, string ns, string typeName, OrderedDictionary data, long owner = 0)
+            {
+                var script = CreateSyntheticObject<MonoScript>(file, id + 100, ClassIDType.MonoScript);
+                script.m_Namespace = ns;
+                script.m_ClassName = typeName;
+                script.m_Name = typeName;
+                script.m_AssemblyName = ns == runtime ? assembly : "Unity.RenderPipelines.Universal.Runtime.dll";
+                var asset = CreateSyntheticObject<MonoBehaviour>(file, id, ClassIDType.MonoBehaviour);
+                asset.m_Name = name;
+                asset.m_Enabled = 1;
+                asset.m_GameObject = CreatePPtr<GameObject>(file, 0, owner);
+                asset.m_Script = CreatePPtr<MonoScript>(file, 0, script.m_PathID);
+                fields.Add(asset, data);
+                return asset;
+            }
+            static OrderedDictionary Pointer(long id) => new() { ["m_FileID"] = 0, ["m_PathID"] = id };
+            var pipeline = AddAsset(10, "SourcePipeline", universal, "UniversalRenderPipelineAsset", new()
+            {
+                ["m_RendererDataList"] = new[] { Pointer(11), Pointer(12) },
+                ["m_DefaultRendererIndex"] = 1,
+                ["m_ShadowDistance"] = 735f
+            });
+            AddAsset(11, "FirstRenderer", universal, "UniversalRendererData", new()
+            {
+                ["m_RendererFeatures"] = Array.Empty<OrderedDictionary>()
+            });
+            AddAsset(12, "SecondRenderer", universal, "UniversalRendererData", new()
+            {
+                ["m_RendererFeatures"] = new[] { Pointer(14), Pointer(13) },
+                ["m_RendererFeatureMap"] = new long[] { 456, -27 },
+                ["shaders"] = new OrderedDictionary { ["copyDepthPS"] = Pointer(21) },
+                ["m_RenderingMode"] = 2
+            });
+            AddAsset(13, "Outline", runtime, "OutlineFeature", new()
+            {
+                ["m_Active"] = 1, ["material"] = Pointer(20), ["settings"] = Pointer(16), ["shader"] = Pointer(19)
+            });
+            AddAsset(14, "DisabledOutline", runtime, "OutlineFeature", new() { ["m_Active"] = 0 });
+            var component = AddAsset(15, "OutlineTarget", runtime, "OutlineTarget",
+                new() { ["target"] = Pointer(root.m_PathID), ["profile"] = Pointer(16) }, root.m_PathID);
+            AddAsset(16, "Profile", runtime, "OutlineProfile", new() { ["intensity"] = 0.625f });
+            root.m_Components = [.. root.m_Components, CreatePPtr<Component>(file, 0, component.m_PathID)];
+            var shader = CreateSyntheticShader(file, 19, "Universal Render Pipeline/Unlit");
+            CreateSyntheticShader(file, 21, "Hidden/Universal Render Pipeline/CopyDepth");
+            CreateSyntheticMaterial(file, 20, "OutlineMat", shader, [], [], [], 2000);
+            const string source = "namespace Example.Rendering { public class OutlineTarget : UnityEngine.MonoBehaviour { public UnityEngine.GameObject target; public OutlineProfile profile; } }";
+            const string profile = "namespace Example.Rendering { public class OutlineProfile : UnityEngine.ScriptableObject { public float intensity; } }";
+            const string feature = """
+                using UnityEngine;
+                using UnityEngine.Rendering;
+                using UnityEngine.Rendering.Universal;
+                namespace Example.Rendering
+                {
+                    public class OutlineFeature : ScriptableRendererFeature
+                    {
+                        public Material material;
+                        public Shader shader;
+                        public OutlineProfile settings;
+                        private OutlinePass pass;
+                        public override void Create() => pass = new OutlinePass();
+                        public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData data)
+                        {
+                            if (settings == null || material == null) return;
+                            pass.intensity = settings.intensity;
+                            renderer.EnqueuePass(pass);
+                        }
+                        private sealed class OutlinePass : ScriptableRenderPass
+                        {
+                            public float intensity;
+                            public override void Execute(ScriptableRenderContext context, ref RenderingData data)
+                            {
+                                var cmd = CommandBufferPool.Get();
+                                cmd.SetGlobalFloat("_OutlineIntensity", intensity);
+                                context.ExecuteCommandBuffer(cmd);
+                                CommandBufferPool.Release(cmd);
+                            }
+                        }
+                    }
+                }
+                """;
+            static string ScriptGuid(string name) => UnityProjectExporterService.ComputeMonoScriptGuid(assembly, runtime, name);
+            static UnityProjectScriptExportSummary WriteScripts(string path, System.Threading.CancellationToken token)
+            {
+                foreach (var (name, code) in new[] { ("OutlineFeature", feature), ("OutlineTarget", source), ("OutlineProfile", profile) })
+                {
+                    token.ThrowIfCancellationRequested();
+                    File.WriteAllText(Path.Combine(path, name + ".cs"), code);
+                    File.WriteAllText(Path.Combine(path, name + ".cs.meta"), UnityProjectGuidUtility.BuildMonoScriptMetaContent(ScriptGuid(name)));
+                }
+                return new UnityProjectScriptExportSummary { OutputDirectory = path, ExportedScriptFiles = 3, ExportedAssemblies = 1 };
+            }
+            var result = new UnityProjectExporterService().ExportSceneToUnityProject([root], new UnityProjectExportOptions
+            {
+                SceneName = "FeatureScene",
+                OutputDirectory = destination,
+                TargetRenderPipeline = UnityProjectRenderPipelineMode.Auto,
+                SourceUrpPipeline = pipeline,
+                MonoBehaviourFieldProvider = mb => fields[mb],
+                IncludeScriptsCallback = includeScripts ? WriteScripts : null,
+                AlsoBuildUnityPackage = true
+            });
+            Assert.True(result.Success, result.ErrorMessage);
+            Assert.Equal("URP", result.Manifest!.EffectiveRenderPipeline);
+            string settings = Path.Combine(destination, "Assets", "Settings");
+            string Asset(string name) => File.ReadAllText(Path.Combine(settings, name + ".asset"));
+            string GuidFor(string name) => ExtractMetaGuid(Path.Combine(settings, name + ".asset.meta"));
+            Assert.Contains(GuidFor("ExportedUrpAsset"), File.ReadAllText(Path.Combine(destination, "ProjectSettings", "GraphicsSettings.asset")));
+            Assert.Contains(GuidFor("ExportedUrpAsset"), File.ReadAllText(Path.Combine(destination, "ProjectSettings", "QualitySettings.asset")));
+            string pipelineYaml = Asset("ExportedUrpAsset");
+            Assert.Contains("SourcePipeline", pipelineYaml);
+            Assert.Contains("m_DefaultRendererIndex: 1", pipelineYaml);
+            Assert.Contains("m_ShadowDistance: 735", pipelineYaml);
+            Assert.Contains(GuidFor("FirstRenderer"), pipelineYaml);
+            Assert.Contains(GuidFor("SecondRenderer"), pipelineYaml);
+            Assert.Contains("m_RendererFeatures: []", Asset("FirstRenderer"));
+            string renderer = Asset("SecondRenderer");
+            Assert.Contains("m_RendererFeatures:\n  - {fileID: 456}\n  - {fileID: -27}", renderer);
+            Assert.Contains("m_RendererFeatureMap: c801000000000000e5ffffffffffffff", renderer);
+            Assert.Contains("--- !u!114 &456", renderer);
+            Assert.Contains("--- !u!114 &-27", renderer);
+            Assert.Contains("m_Active: 0", renderer);
+            Assert.Contains("m_Active: 1", renderer);
+            Assert.Contains("m_RenderingMode: 2", renderer);
+            Assert.Contains("copyDepthPS: {fileID: 4800000, guid: d6dae50ee9e1bfa4db75f19f99355220, type: 3}", renderer);
+            Assert.Contains(ScriptGuid("OutlineFeature"), renderer);
+            Assert.Contains($"shader: {{fileID: 4800000, guid: {UnityProjectExporterService.UrpUnlitShaderGuid}, type: 3}}", renderer);
+            Assert.Contains(GuidFor("Profile"), renderer);
+            Assert.Contains(ExtractMetaGuid(Path.Combine(destination, "Assets", "Materials", "OutlineMat.mat.meta")), renderer);
+            Assert.Contains("intensity: 0.625", Asset("Profile"));
+            string scene = File.ReadAllText(result.SceneFilePath!);
+            string rootFileId = Regex.Match(scene, @"--- !u!1 &(\d+)").Groups[1].Value;
+            Assert.NotEmpty(rootFileId);
+            Assert.Contains($"target: {{fileID: {rootFileId}}}", scene);
+            Assert.Contains(GuidFor("Profile"), scene);
+            Assert.Contains(ScriptGuid("OutlineTarget"), scene);
+            Assert.Contains(result.Manifest.ScriptsReferenced, s => s.Namespace == runtime && s.Assembly == assembly
+                && s.ClassName == "OutlineFeature" && s.InstanceCount == 2 && s.DeterministicGuid == ScriptGuid(s.ClassName));
+            var package = UnityPackageExporterService.InspectUnityPackage(result.UnityPackagePath!);
+            Assert.True(package.IsValid, package.ErrorMessage);
+            Assert.Contains("Assets/Settings/SecondRenderer.asset", package.Pathnames);
+            Assert.Contains("Assets/Settings/ExportedUrpAsset.asset", package.Pathnames);
+            Assert.Contains("Assets/Settings/Profile.asset", package.Pathnames);
+            Assert.Contains("Assets/Materials/OutlineMat.mat", package.Pathnames);
+            var payloads = new Dictionary<string, string>();
+            using var archive = new GZipStream(File.OpenRead(result.UnityPackagePath!), CompressionMode.Decompress);
+            using var tar = new TarReader(archive);
+            while (tar.GetNextEntry() is { } entry)
+            {
+                if (!entry.Name.EndsWith("/asset", StringComparison.Ordinal) || entry.DataStream == null) continue;
+                using var reader = new StreamReader(entry.DataStream);
+                payloads.Add(entry.Name[..^6], reader.ReadToEnd());
+            }
+            Assert.Equal(renderer, payloads[GuidFor("SecondRenderer")]);
+            if (includeScripts)
+            {
+                Assert.Equal(feature, payloads[ScriptGuid("OutlineFeature")]);
+                Assert.Equal(source, payloads[ScriptGuid("OutlineTarget")]);
+                Assert.Equal(profile, payloads[ScriptGuid("OutlineProfile")]);
+                Assert.DoesNotContain(result.Manifest.Diagnostics, d => d.Code == "UrpScriptUnavailable");
+            }
+            else
+            {
+                Assert.DoesNotContain(ScriptGuid("OutlineFeature"), package.Guids);
+                Assert.Contains(result.Manifest.Diagnostics, d => d.Code == "UrpScriptUnavailable" && d.AssetName == "OutlineFeature");
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(destination);
+        }
+    }
 
     [Fact]
     public void OfficialSrpShaderAndPipelineScriptGuids_MatchVerifiedUnityPackageAssets()

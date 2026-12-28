@@ -1040,10 +1040,13 @@ internal sealed class SceneExportCoordinator
         var includeScriptsCallback = BuildUnityProjectIncludeScriptsCallback(
             includeScriptsInUnityProject,
             discoveredScripts,
-            outputSceneName);
+            outputSceneName,
+            PlayerBehaviourFields.FindDataDirectory(prepared.RootGameObjects[0].assetsFile));
 
+        using var pipeline = UnitySceneExportPipelineReader.Open(
+            prepared.RootGameObjects[0].assetsFile, ResolveSceneDependencyDiskPath);
         var unityOptions = BuildUnityOptions(plan, dest, packageOnlyMode, includeScriptsCallback,
-            mergedSpawnAttachments.Count > 0 ? mergedSpawnAttachments : null);
+            mergedSpawnAttachments.Count > 0 ? mergedSpawnAttachments : null, pipeline);
 
         return _host.GetUnityProjectExporterService().ExportSceneToUnityProject(
             prepared.RootGameObjects,
@@ -1501,10 +1504,22 @@ internal sealed class SceneExportCoordinator
         return managedDirs;
     }
 
+    internal static string? GetSceneManagedDirectory(DiscoveredScriptSources sources, string? dataDirectory)
+    {
+        if (string.IsNullOrEmpty(dataDirectory)) return null;
+        var managed = Path.GetFullPath(Path.Combine(dataDirectory, "Managed"));
+        foreach (var directory in sources.ManagedDirectories)
+            if (string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)), managed,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                return managed;
+        return null;
+    }
+
     private Func<string, CancellationToken, UnityProjectScriptExportSummary?>? BuildUnityProjectIncludeScriptsCallback(
         bool includeScripts,
         DiscoveredScriptSources discoveredScripts,
-        string projectName)
+        string projectName,
+        string? sceneDataDirectory = null)
     {
         var exporter = _host.GetCSharpProjectExporter();
         if (!includeScripts || !discoveredScripts.HasAnySource || exporter == null)
@@ -1512,7 +1527,10 @@ internal sealed class SceneExportCoordinator
             return null;
         }
 
-        var effectiveScriptRoot = _host.ResolveEffectiveScriptProjectRoot();
+        // Multiple players under one project can each supply an unrelated Assembly-CSharp.
+        // Keep the owning player's assemblies isolated during source discovery and decompilation.
+        var managed = GetSceneManagedDirectory(discoveredScripts, sceneDataDirectory);
+        var effectiveScriptRoot = managed == null ? _host.ResolveEffectiveScriptProjectRoot() : null;
         var customScriptsDir = _host.GetCustomScriptsDirectory();
         return (scriptsOutputDir, ct) =>
         {
@@ -1527,7 +1545,7 @@ internal sealed class SceneExportCoordinator
                     GenerateUnityMetaFiles = true,
                     GenerateAsmdefFiles = true,
                     CopyReferenceDlls = false,
-                    ManagedDirectories = discoveredScripts.ManagedDirectories,
+                    ManagedDirectories = managed == null ? discoveredScripts.ManagedDirectories : [managed],
                     DummyDllDirectories = discoveredScripts.DummyDllDirectories,
                     DumpCsPath = discoveredScripts.DumpCsPath,
                     ScriptJsonPath = discoveredScripts.ScriptJsonPath,
@@ -1796,12 +1814,18 @@ internal sealed class SceneExportCoordinator
     private UnityProjectExportOptions BuildUnityOptions(
         SceneExportPlan plan, UnityProjectDestination dest, bool packageOnly,
         Func<string, CancellationToken, UnityProjectScriptExportSummary?>? includeScriptsCallback,
-        List<SceneScriptSpawnAttachment>? attachments)
+        List<SceneScriptSpawnAttachment>? attachments, UnitySceneExportPipelineReader? pipeline = null)
     {
         var resolverContext = new SceneExportResolverContext();
         return new UnityProjectExportOptions(plan, dest.AlsoBuildUnityPackage, dest.UnityPackageOutputPath, packageOnly)
         {
             OutputDirectory = dest.ProjectOutputDir,
+            SourceUrpPipeline = pipeline?.Pipeline,
+            SourcePipelineReadError = pipeline?.Error,
+            TargetRenderPipeline = pipeline?.Pipeline != null ? UnityProjectRenderPipelineMode.Urp : UnityProjectRenderPipelineMode.BuiltIn,
+            PipelineObjectResolver = pipeline == null ? null : pipeline.Resolve,
+            PipelineShaderNameProvider = pipeline == null ? null : pipeline.ReadShaderName,
+            PipelineFieldProvider = pipeline == null ? null : pipeline.ReadFields,
             IncludeScriptsCallback = includeScriptsCallback,
             MeshResolver = renderer => ResolveSceneMeshForRenderer(renderer, resolverContext),
             MaterialResolver = (renderer, mesh, slotIndex) => ResolveSceneMaterialForSubmesh(renderer, mesh, slotIndex, resolverContext),

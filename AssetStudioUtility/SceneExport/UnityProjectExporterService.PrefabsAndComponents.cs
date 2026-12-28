@@ -5112,6 +5112,7 @@ public sealed partial class UnityProjectExporterService
             var firstRoots = scenes.SelectMany(static s => s.RootGameObjects ?? Array.Empty<GameObject>()).ToList();
             var unityVersion = DetectUnityVersion(firstRoots, options.UnityVersion);
             state.UnityVersion = unityVersion;
+            DiscoverSourceUrpAssets(state, cancellationToken);
 
             // Pass 1: Index assets across ALL additive scenes into one shared deduplicated ExportState!
             var sceneSnapshots = new List<(
@@ -5154,7 +5155,7 @@ public sealed partial class UnityProjectExporterService
                     }
                 }
 
-                var referencedGuids = CollectReferencedSharedAssetGuidsForCurrentScene(state);
+                var referencedGuids = CollectReferencedSharedAssetGuidsForCurrentScene(state, cancellationToken);
                 sceneSnapshots.Add((desc, safeName, sceneAssetRel, sceneFullPath, sceneGuid, state.SceneNodes.Count, referencedGuids));
             }
 
@@ -5167,6 +5168,7 @@ public sealed partial class UnityProjectExporterService
             // Clear per-scene accumulators populated during Pass 1 asset discovery so Pass 2f counts
             // every scene component, GameObject, script usage, and diagnostic exactly once (zero 2x double-counting!).
             state.ResetPerSceneAccumulatorsAfterAdditivePrepass();
+            RegisterSourceUrpScripts(state);
 
             // Pass 1b: Resolve SRP pipeline across the full shared material pool
             ResolveRenderPipelineForState(state);
@@ -5239,6 +5241,7 @@ public sealed partial class UnityProjectExporterService
                 ExportColliderAuxiliaryMeshes(state, assetsDir, cancellationToken);
             }
             state.ColliderAuxiliaryTargets.Clear();
+            state.UrpAssets?.WriteAssets(cancellationToken);
 
             // Pass 2f: Stream each additive scene (.unity + .unity.meta) individually to keep scene-node RAM O(1)!
             var additiveManifestEntries = new List<UnityAdditiveSceneManifestEntry>(sceneSnapshots.Count);
@@ -5460,9 +5463,10 @@ public sealed partial class UnityProjectExporterService
         }
     }
 
-    private static List<string> CollectReferencedSharedAssetGuidsForCurrentScene(ExportState state)
+    private static List<string> CollectReferencedSharedAssetGuidsForCurrentScene(ExportState state, CancellationToken token)
     {
         var guids = new SortedSet<string>(StringComparer.Ordinal);
+        state.UrpAssets?.DiscoverSceneDependencies(token, guids);
         for (int i = 0; i < state.SceneNodes.Count; i++)
         {
             var comps = state.SceneNodes[i].Components;

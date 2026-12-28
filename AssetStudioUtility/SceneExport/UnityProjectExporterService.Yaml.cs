@@ -1184,7 +1184,8 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine(enabled ? "1" : "0");
     }
 
-    private static void WriteMonoBehaviourYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)
+    private static void WriteMonoBehaviourYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state,
+        OrderedDictionary? sourceFields = null, string? assetGuid = null)
     {
         var mb = (MonoBehaviour)comp.SourceObject!;
         sw.Write("--- !u!114 &");
@@ -1223,7 +1224,9 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
         sw.WriteLine("  m_EditorClassIdentifier: ");
 
-        var fields = ReadMonoBehaviourFields(mb, state, recordDiagnostics: true, ownerGameObjectName: comp.OwnerGameObjectName);
+        var fields = assetGuid != null ? sourceFields
+            : state.UrpAssets != null ? state.UrpAssets.ReadComponentFields(comp, mb, report: true)
+            : ReadMonoBehaviourFields(mb, state, recordDiagnostics: true, ownerGameObjectName: comp.OwnerGameObjectName);
         if (fields != null && fields.Count > 0)
         {
             var assetName = GetMonoBehaviourDiagnosticName(mb, comp.OwnerGameObjectName);
@@ -1238,7 +1241,7 @@ public sealed partial class UnityProjectExporterService
                 Math.Max(0, state.Options.MaxYamlCollectionElements),
                 Math.Max(0, state.Options.MaxYamlByteArrayLength),
                 injectParticleStructVersions: false,
-                state);
+                state) { AssetGuid = assetGuid };
 
             int unnamedIndex = 0;
             foreach (DictionaryEntry entry in fields)
@@ -1298,6 +1301,7 @@ public sealed partial class UnityProjectExporterService
         public int MaxByteArrayLength { get; }
         public bool InjectParticleStructVersions { get; }
         public ExportState State { get; }
+        public string? AssetGuid { get; init; }
 
         public YamlSerializationContext(
             string assetName,
@@ -2257,7 +2261,10 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        if (TryLookupLocalFileId(ownerFile, fileId, pathId, state, out long localId))
+        if (state.UrpAssets != null && state.UrpAssets.TryWriteReference(sw, ownerFile, fileId, pathId, ctx))
+            return;
+
+        if (ctx.AssetGuid == null && TryLookupLocalFileId(ownerFile, fileId, pathId, state, out long localId))
         {
             sw.Write("{fileID: ");
             WriteInvariant(sw, localId);
@@ -2375,7 +2382,7 @@ public sealed partial class UnityProjectExporterService
             if (resolved != null)
             {
                 resolvedTypeName = resolved.type.ToString();
-                if (state.LocalFileIdByObject.TryGetValue(resolved, out long resolvedLocalId))
+                if (ctx.AssetGuid == null && state.LocalFileIdByObject.TryGetValue(resolved, out long resolvedLocalId))
                 {
                     sw.Write("{fileID: ");
                     WriteInvariant(sw, resolvedLocalId);

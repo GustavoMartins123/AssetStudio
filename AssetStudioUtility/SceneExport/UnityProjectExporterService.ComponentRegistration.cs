@@ -309,7 +309,7 @@ public sealed partial class UnityProjectExporterService
 
                 if (!string.IsNullOrEmpty(scriptGuid))
                 {
-                    RecordScriptUsage(mb, monoScript, scriptGuid, isOfficialUiPackageScript);
+                    RecordScriptUsage(state, mb, monoScript, scriptGuid, isOfficialUiPackageScript);
                 }
             }
             else if (mb.m_Script != null && !mb.m_Script.IsNull)
@@ -319,7 +319,7 @@ public sealed partial class UnityProjectExporterService
             return scriptGuid;
         }
 
-        private void RecordScriptUsage(MonoBehaviour mb, MonoScript monoScript, string scriptGuid, bool isOfficialUiPackageScript)
+        internal static void RecordScriptUsage(ExportState state, MonoBehaviour mb, MonoScript monoScript, string scriptGuid, bool isOfficialUiPackageScript)
         {
             if (!state.ScriptUsage.TryGetValue(scriptGuid, out var counter))
             {
