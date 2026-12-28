@@ -105,7 +105,7 @@ internal sealed class CatalogDependencyLoader(AssetsManager manager, AssetLoadQu
 
         if (totalAutoLoaded > 0)
         {
-            manager.LogInfo($"Auto-resolved {totalAutoLoaded} dependency bundle(s) via Addressables catalog/externals.");
+            manager.LogInfo($"Auto-resolved {totalAutoLoaded} dependency bundle(s) via Addressables catalog/externals.", context);
         }
     }
 }

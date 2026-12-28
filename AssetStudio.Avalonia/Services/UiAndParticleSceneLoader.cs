@@ -754,7 +754,7 @@ public static class UiAndParticleSceneLoader
                         try
                         {
                             beforeLoadFile?.Invoke(siblingPath);
-                            assetsManager.LoadFiles(new[] { siblingPath }, cancellationToken, includeCatalogDependenciesWhenLazy: false);
+                            assetsManager.LoadFilesForPreview(new[] { siblingPath }, cancellationToken, lazyBlockDecompression: assetsManager.LazyLoading);
                         }
                         catch
                         {

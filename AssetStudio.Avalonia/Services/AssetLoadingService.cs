@@ -996,6 +996,7 @@ namespace AssetStudio.Avalonia.Services
                     var scratchManager = new AssetsManager
                     {
                         LazyLoading = true,
+                        InstanceLogger = new DummyLogger(),
                         SpecifyUnityVersion = assetsManager.SpecifyUnityVersion,
                         OnLazySerializedFileIndexed = (sf, bundle, buildSettings, hasGameObjects) =>
                         {

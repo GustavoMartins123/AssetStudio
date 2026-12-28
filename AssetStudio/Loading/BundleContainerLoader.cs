@@ -11,7 +11,7 @@ internal static class BundleContainerLoader
         var manager = traversal.Manager;
         var context = traversal.Context;
         using var ownedReader = reader;
-        manager.LogInfo("Loading " + reader.FullPath);
+        manager.LogInfo("Loading " + reader.FullPath, context);
         BundleFile? bundleFile = null;
         int handedOffCount = 0;
         bool blocksStreamHandedOff = false;
@@ -37,7 +37,7 @@ internal static class BundleContainerLoader
                 blocksStreamHandedOff = true;
                 bundleFile.Dispose();
                 Interlocked.Increment(ref context.LoadedTypeTreeArchivesCount);
-                manager.LogInfo($"Loaded {added} TypeTree(s) from TypeTree data archive {reader.FileName}");
+                manager.LogInfo($"Loaded {added} TypeTree(s) from TypeTree data archive {reader.FileName}", context);
                 return;
             }
             var baseDir = ArchiveContainerReader.TrySplitVirtualPath(reader.FullPath, out var archiveParent, out var archiveEntry)
@@ -304,7 +304,7 @@ internal static class BundleContainerLoader
             {
                 var segment = followingSegments[i];
                 traversal.ThrowIfCanceled();
-                manager.LogInfo($"Found additional {segment.Signature} bundle {segment.Index} at offset 0x{segment.Offset:X} ({segment.Size} bytes) in {reader.FileName}");
+                manager.LogInfo($"Found additional {segment.Signature} bundle {segment.Index} at offset 0x{segment.Offset:X} ({segment.Size} bytes) in {reader.FileName}", context);
                 var segmentReader = MultiBundleReader.OpenSegmentReader(reader, segment, sharedHandle);
                 if (segmentReader.FileType != FileType.BundleFile)
                 {

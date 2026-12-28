@@ -18,7 +18,7 @@ internal sealed class SerializedFileLoader(AssetsManager manager)
         if (registration == null)
         {
             reader.Dispose();
-            manager.LogInfo(embedded ? $"Skipping {originalPath} ({reader.FileName})" : $"Skipping {reader.FullPath}");
+            manager.LogInfo(embedded ? $"Skipping {originalPath} ({reader.FileName})" : $"Skipping {reader.FullPath}", context);
             if (embedded && context.StrictInput)
                 throw new InvalidDataException($"Duplicate serialized file name '{key}' in the input.");
             return false;
@@ -30,7 +30,7 @@ internal sealed class SerializedFileLoader(AssetsManager manager)
         try
         {
             if (!embedded)
-                manager.LogInfo($"Loading {reader.FullPath}");
+                manager.LogInfo($"Loading {reader.FullPath}", context);
             manager.ThrowIfCanceledOrSuperseded(context);
             file = new SerializedFile(reader, manager, context.StrictInput, limits: context.Limits,
                 typeTreeStore: context.TypeTreeStore);

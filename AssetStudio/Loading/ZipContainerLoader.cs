@@ -11,7 +11,7 @@ internal static class ZipContainerLoader
         var manager = traversal.Manager;
         var context = traversal.Context;
         using var ownedReader = reader;
-        manager.LogInfo("Loading " + reader.FileName);
+        manager.LogInfo("Loading " + reader.FileName, context);
         try
         {
             ContainerStreamExtraction.EnsureContainerNestingDepth(containerDepth, reader.FullPath, context);

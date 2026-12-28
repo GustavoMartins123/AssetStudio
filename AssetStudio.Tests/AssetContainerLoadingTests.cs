@@ -407,6 +407,133 @@ public sealed class AssetContainerLoadingTests
         Assert.Equal("leaf.assets", Assert.Single(manager.SnapshotAssetsFiles()).fileName);
     }
 
+    [Fact]
+    public void LoadFilesForPreview_LazyMode_DoesNotEmitInfoStatusMessages()
+    {
+        var directory = Directory.CreateTempSubdirectory("assetstudio-preview-log-");
+        var path = Path.Combine(directory.FullName, "sample.assets");
+        try
+        {
+            File.WriteAllBytes(path, SerializedText("PreviewItem", "payload"));
+            var infoMessages = new System.Collections.Generic.List<string>();
+            using var manager = new AssetsManager
+            {
+                LazyLoading = true,
+                AutoLoadCatalogDependencies = false,
+                AutoLoadExternalDependencies = false,
+                InstanceLogger = new LoadObserver(infoMessages.Add)
+            };
+
+            manager.LoadFilesForPreview(path);
+
+            Assert.Single(manager.SnapshotAssetsFiles());
+            Assert.Empty(infoMessages);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LoadFiles_LazyMode_ClosesReadAssetsInfoStatusWithReady()
+    {
+        var directory = Directory.CreateTempSubdirectory("assetstudio-lazy-log-");
+        var path = Path.Combine(directory.FullName, "sample.assets");
+        try
+        {
+            File.WriteAllBytes(path, SerializedText("LazyItem", "payload"));
+            var infoMessages = new System.Collections.Generic.List<string>();
+            using var manager = new AssetsManager
+            {
+                LazyLoading = true,
+                AutoLoadCatalogDependencies = false,
+                AutoLoadExternalDependencies = false,
+                InstanceLogger = new LoadObserver(infoMessages.Add)
+            };
+
+            manager.LoadFiles(path);
+
+            Assert.Single(manager.SnapshotAssetsFiles());
+            Assert.Contains("Read assets...", infoMessages);
+            Assert.Equal("Ready", infoMessages[^1]);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task LoadFilesForConnectionsAsync_DoesNotEmitInfoStatusMessages()
+    {
+        var directory = Directory.CreateTempSubdirectory("assetstudio-conn-log-");
+        var path = Path.Combine(directory.FullName, "sample.assets");
+        try
+        {
+            File.WriteAllBytes(path, SerializedText("ConnItem", "payload"));
+            var infoMessages = new System.Collections.Generic.List<string>();
+            using var manager = new AssetsManager
+            {
+                LazyLoading = true,
+                AutoLoadCatalogDependencies = false,
+                AutoLoadExternalDependencies = false,
+                InstanceLogger = new LoadObserver(infoMessages.Add)
+            };
+
+            await manager.LoadFilesForConnectionsAsync(path);
+
+            Assert.Single(manager.SnapshotAssetsFiles());
+            Assert.Empty(infoMessages);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LoadFilesForPreview_WithCancellationToken_SuppressesInfoLogsAndRespectsCancellation()
+    {
+        var directory = Directory.CreateTempSubdirectory("assetstudio-preview-log-");
+        var path = Path.Combine(directory.FullName, "sample.assets");
+        try
+        {
+            File.WriteAllBytes(path, SerializedText("PreviewItem", "payload"));
+            var infoMessages = new System.Collections.Generic.List<string>();
+            using var canceledCts = new CancellationTokenSource();
+            canceledCts.Cancel();
+
+            using var canceledManager = new AssetsManager
+            {
+                LazyLoading = true,
+                AutoLoadCatalogDependencies = false,
+                AutoLoadExternalDependencies = false,
+                InstanceLogger = new LoadObserver(infoMessages.Add)
+            };
+            Assert.Throws<OperationCanceledException>(() =>
+                canceledManager.LoadFilesForPreview(new[] { path }, canceledCts.Token, lazyBlockDecompression: true));
+            Assert.Empty(canceledManager.SnapshotAssetsFiles());
+            Assert.Empty(infoMessages);
+
+            using var manager = new AssetsManager
+            {
+                LazyLoading = true,
+                AutoLoadCatalogDependencies = false,
+                AutoLoadExternalDependencies = false,
+                InstanceLogger = new LoadObserver(infoMessages.Add)
+            };
+            manager.LoadFilesForPreview(new[] { path }, CancellationToken.None, lazyBlockDecompression: true);
+
+            Assert.Single(manager.SnapshotAssetsFiles());
+            Assert.Empty(infoMessages);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     private sealed class LoadObserver(Action<string> observe) : ILogger
     {
         public void Log(LoggerEvent loggerEvent, string message)

@@ -4,11 +4,13 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Scene3DLoading;
 using Xunit;
 
 namespace AssetStudio.Tests;
@@ -36,6 +38,71 @@ public sealed class Scene3DShaderAssetLoaderTests
         }
 
         Assert.Equal(texture.m_PathID, index.GetHandle(file, texture.m_PathID)?.PathID);
+    }
+
+    [Fact]
+    public void EphemeralReaders_WrapperInputs_IsolateInstanceLoggerAndDoNotLeakInfo()
+    {
+        string tempDir = CreateTempDirectory("ephemeral_logger");
+        string gzPath = Path.Combine(tempDir, "wrapped_preview.gz");
+        byte[] sfBytes = SyntheticSerializedFile.BuildTextAssets(
+            [(PathId: 42L, Name: "WrappedAsset", Script: "hello")],
+            out _);
+
+        using (var fs = File.Create(gzPath))
+        using (var gzip = new GZipStream(fs, CompressionLevel.Optimal))
+        {
+            gzip.Write(sfBytes, 0, sfBytes.Length);
+        }
+
+        var capturedInfo = new List<string>();
+        var previousLogger = Logger.Default;
+        Logger.Default = new CapturingInfoLogger(capturedInfo);
+        try
+        {
+            using (var scope = Scene3DEphemeralBundleReader.Open(gzPath))
+            {
+                Assert.NotNull(scope);
+                Assert.NotEmpty(scope.SerializedFiles);
+                Assert.All(scope.SerializedFiles, sf => Assert.IsType<DummyLogger>(sf.assetsManager.InstanceLogger));
+            }
+
+            using var mainManager = new AssetsManager
+            {
+                LazyLoading = true,
+                InstanceLogger = new DummyLogger()
+            };
+            var diskResolver = new AssetDiskPathResolver(mainManager, static _ => null);
+            var outcomes = new Scene3DShaderOutcomeTracker();
+            AssetsManager? activeManager = null;
+            using var store = new EphemeralBundleStore(
+                mainManager,
+                diskResolver,
+                outcomes,
+                maxOpenBundles: 4,
+                maxOpenBundleBytes: 4 * 1024 * 1024,
+                onActiveManagerChanged: m => activeManager = m);
+
+            var entry = store.EnsureDiskFileLoaded(gzPath, CancellationToken.None);
+            Assert.NotNull(entry);
+            Assert.NotNull(entry.WrapperManager);
+            Assert.IsType<DummyLogger>(entry.WrapperManager.InstanceLogger);
+            Assert.NotNull(activeManager);
+            Assert.IsType<DummyLogger>(activeManager.InstanceLogger);
+            Assert.All(entry.SerializedFiles, sf => Assert.IsType<DummyLogger>(sf.assetsManager.InstanceLogger));
+
+            lock (capturedInfo)
+            {
+                Assert.DoesNotContain(capturedInfo, m =>
+                    m.Contains(gzPath, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(m, "Read assets...", StringComparison.Ordinal));
+            }
+        }
+        finally
+        {
+            Logger.Default = previousLogger;
+            TryDeleteDirectory(tempDir);
+        }
     }
 
     [Fact]
@@ -1271,6 +1338,20 @@ public sealed class Scene3DShaderAssetLoaderTests
                 lock (warnings)
                 {
                     warnings.Add(message);
+                }
+            }
+        }
+    }
+
+    private sealed class CapturingInfoLogger(List<string> messages) : ILogger
+    {
+        public void Log(LoggerEvent loggerEvent, string message)
+        {
+            if (loggerEvent == LoggerEvent.Info)
+            {
+                lock (messages)
+                {
+                    messages.Add(message);
                 }
             }
         }

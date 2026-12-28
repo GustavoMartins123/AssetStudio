@@ -1027,6 +1027,7 @@ internal sealed class EphemeralBundleStore : IDisposable
         LazyLoading = true,
         AutoLoadExternalDependencies = false,
         AutoLoadCatalogDependencies = false,
+        InstanceLogger = new DummyLogger(),
         ProjectRoot = _mainAssetsManager.ProjectRoot,
         SpecifyUnityVersion = _mainAssetsManager.SpecifyUnityVersion
     };

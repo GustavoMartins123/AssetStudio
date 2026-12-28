@@ -187,6 +187,16 @@ namespace AssetStudio
             }
         }
 
+        internal void LogInfo(string message, LoadContext? context)
+        {
+            if (context?.SuppressInfoLogs == true)
+            {
+                return;
+            }
+
+            LogInfo(message);
+        }
+
         private void LogWarning(string message)
         {
             var instanceLogger = InstanceLogger;
@@ -565,6 +575,11 @@ namespace AssetStudio
         public void LoadFilesForPreview(string?[] files, bool lazyBlockDecompression)
         {
             LoadFilesAsync(true, files, CancellationToken.None, includeCatalogDependenciesWhenLazy: false, lazyBlockDecompression: lazyBlockDecompression).GetAwaiter().GetResult();
+        }
+
+        public void LoadFilesForPreview(string?[] files, CancellationToken cancellationToken, bool lazyBlockDecompression = false)
+        {
+            LoadFilesAsync(true, files, cancellationToken, includeCatalogDependenciesWhenLazy: false, lazyBlockDecompression: lazyBlockDecompression).GetAwaiter().GetResult();
         }
 
         internal async System.Threading.Tasks.Task LoadFilesAsync(

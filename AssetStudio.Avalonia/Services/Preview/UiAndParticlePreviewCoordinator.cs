@@ -813,7 +813,7 @@ public sealed class UiAndParticlePreviewCoordinator : IDisposable
             try
             {
                 host.RemovePendingFileFromProgressiveQueue(diskPath);
-                assetsManager.LoadFiles(new[] { diskPath }, CancellationToken.None, includeCatalogDependenciesWhenLazy: false);
+                assetsManager.LoadFilesForPreview(new[] { diskPath }, CancellationToken.None, lazyBlockDecompression: assetsManager.LazyLoading);
             }
             catch
             {
@@ -1897,7 +1897,7 @@ public sealed class UiAndParticlePreviewCoordinator : IDisposable
             try
             {
                 removePendingFile(originalPath);
-                assetsManager.LoadFiles(new[] { originalPath }, token, includeCatalogDependenciesWhenLazy: false);
+                assetsManager.LoadFilesForPreview(new[] { originalPath }, token, lazyBlockDecompression: assetsManager.LazyLoading);
             }
             catch (OperationCanceledException)
             {

@@ -378,6 +378,7 @@ public static class Scene3DEphemeralBundleReader
             LazyLoading = false,
             AutoLoadExternalDependencies = false,
             AutoLoadCatalogDependencies = false,
+            InstanceLogger = new DummyLogger(),
             ProjectRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : Path.GetDirectoryName(Path.GetFullPath(diskPath)),
             SpecifyUnityVersion = specifyUnityVersion ?? string.Empty
         };

@@ -428,7 +428,7 @@ public sealed class Scene3DVisualCaptureService
             throw new FileNotFoundException($"Bundle or folder not found: '{bundleOrFolderPath}'.", bundleOrFolderPath);
         }
 
-        using var manager = new AssetsManager { LazyLoading = false };
+        using var manager = new AssetsManager { LazyLoading = false, InstanceLogger = new DummyLogger() };
         if (Directory.Exists(bundleOrFolderPath))
         {
             manager.LoadFolder(bundleOrFolderPath, cancellationToken);
@@ -1606,7 +1606,7 @@ public sealed class Scene3DVisualCaptureService
             throw new FileNotFoundException($"Bundle or folder not found: '{bundleOrFolderPath}'.", bundleOrFolderPath);
         }
 
-        using var manager = new AssetsManager { LazyLoading = true };
+        using var manager = new AssetsManager { LazyLoading = true, InstanceLogger = new DummyLogger() };
         if (Directory.Exists(bundleOrFolderPath))
         {
             manager.LoadFolder(bundleOrFolderPath, cancellationToken);

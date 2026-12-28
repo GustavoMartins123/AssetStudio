@@ -36,11 +36,17 @@ internal sealed class AssetObjectReader(AssetsManager manager)
 
     internal async System.Threading.Tasks.Task ReadAssetsAsync(bool highPriority, LoadContext context)
     {
-        manager.LogInfo("Read assets...");
-
         manager.ResolveExternalTypeTrees(context.LoadedAssetsFiles, context);
         var filesForRead = context.LoadedAssetsFiles.ToArray();
-        var progressCount = filesForRead.Sum(x => x.m_Objects.Count);
+        var filesToRead = ClaimUnprocessedFiles(filesForRead);
+        if (filesToRead.Count == 0)
+        {
+            return;
+        }
+
+        manager.LogInfo("Read assets...", context);
+
+        var progressCount = filesToRead.Sum(x => x.m_Objects.Count);
         int progressValue = 0;
         int errorCount = 0;
         manager.ResetProgress();
@@ -51,7 +57,7 @@ internal sealed class AssetObjectReader(AssetsManager manager)
 
         if (manager.LazyLoading)
         {
-            await ReadLazyAsync(ClaimUnprocessedFiles(filesForRead), highPriority, context, progressCount).ConfigureAwait(false);
+            await ReadLazyAsync(filesToRead, highPriority, context, progressCount).ConfigureAwait(false);
             return;
         }
 
@@ -69,7 +75,7 @@ internal sealed class AssetObjectReader(AssetsManager manager)
             CancellationToken = context.CancellationToken
         };
 
-        foreach (var assetsFile in ClaimUnprocessedFiles(filesForRead))
+        foreach (var assetsFile in filesToRead)
         {
             if (manager.IsCanceledOrSuperseded(context))
             {

@@ -40,6 +40,7 @@ internal sealed class LoadContext
     public readonly ILogger? LoggerOverride;
     public bool StrictInput { get; init; }
     public bool ReportFailures { get; init; }
+    public bool SuppressInfoLogs { get; init; }
     public string? ExplicitInput { get; init; }
     public Exception? FirstLoadError;
     public int LoadedTypeTreeArchivesCount;

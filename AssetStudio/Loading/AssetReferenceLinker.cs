@@ -10,7 +10,7 @@ internal sealed class AssetReferenceLinker(AssetsManager manager)
 {
     internal void ProcessAssets(LoadContext context)
     {
-        manager.LogInfo("Process Assets...");
+        manager.LogInfo("Process Assets...", context);
 
         SerializedFile[] snapshot;
         lock (manager.loadLock)

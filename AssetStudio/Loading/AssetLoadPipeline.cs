@@ -128,6 +128,7 @@ internal sealed class AssetLoadPipeline
             typeTreeStore: manager.TypeTreeStore)
         {
             ReportFailures = !structured && manager.ReportInputFailures,
+            SuppressInfoLogs = highPriority || connections,
             ExplicitInput = !folder && !connections && files.Length == 1
                 ? AssetsManager.NormalizeInputPathKey(files[0]) : null
         };
@@ -166,7 +167,7 @@ internal sealed class AssetLoadPipeline
             int skipped = context.SkippedExternalFiles.Count;
             manager.SetSkippedExternalCount(generation, skipped);
             if (skipped > 0)
-                manager.LogInfo($"Skipped {skipped} external .assets dependency file(s) due to cascade settings.");
+                manager.LogInfo($"Skipped {skipped} external .assets dependency file(s) due to cascade settings.", context);
 
             stage = AssetOperationStage.Decoding;
             long objectLoadStart = trackPerf ? Stopwatch.GetTimestamp() : 0;
@@ -186,6 +187,11 @@ internal sealed class AssetLoadPipeline
                     hub.RecordLoadDuration(PerformanceLoadStage.StructureBuild, Stopwatch.GetElapsedTime(structStart).TotalMilliseconds);
                 }
                 manager.ThrowIfCanceledOrSuperseded(context);
+            }
+            else
+            {
+                manager.ThrowIfCanceledOrSuperseded(context);
+                manager.LogInfo("Ready", context);
             }
             // A completed partial load deliberately keeps its valid files. An exception aborts the operation.
             if (!structured)

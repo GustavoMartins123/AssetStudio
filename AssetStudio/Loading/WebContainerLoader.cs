@@ -10,7 +10,7 @@ internal static class WebContainerLoader
         var manager = traversal.Manager;
         var context = traversal.Context;
         using var ownedReader = reader;
-        manager.LogInfo("Loading " + reader.FullPath);
+        manager.LogInfo("Loading " + reader.FullPath, context);
         WebFile? webFile = null;
         int handedOffCount = 0;
         try
