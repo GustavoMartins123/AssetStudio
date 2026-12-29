@@ -69,6 +69,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
     private ShaderPreviewCamera _camera;
     private float _time, _deltaTime;
     private bool _active, _isAnimated, _busy, _suspended, _pending;
+    internal TimeSpan? FirstFrameTimeout { get; set; }
     private bool _resetMotionHistory;
     private ShaderPreviewFrame? _frame;
     private string? _status, _error, _passDetails, _backendName;
@@ -311,6 +312,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
             }
             try
             {
+                using var deadline = initialScene == null ? WatchFirstFrame(request) : null;
                 frame = await Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
@@ -356,7 +358,9 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                         }
                     }
 
-                    return renderer.Render(camera, token, time, deltaTime, resetMotionHistory);
+                    var rendered = renderer.Render(camera, token, time, deltaTime, resetMotionHistory);
+                    token.ThrowIfCancellationRequested();
+                    return rendered;
                 }, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested || IsDisposed)
@@ -521,6 +525,35 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                 }
             }
         }
+    }
+
+    // A driver call cannot safely be interrupted in-process. Invalidate this
+    // request on the UI dispatcher. Only its worker may release GPU resources
+    // when control returns from the driver.
+    private Timer? WatchFirstFrame(long request)
+    {
+        var timeout = FirstFrameTimeout;
+        if (timeout == null)
+        {
+            string? setting = Environment.GetEnvironmentVariable("ASSETSTUDIO_SHADER_FIRST_FRAME_MS");
+            if (string.IsNullOrEmpty(setting)) return null;
+            if (!uint.TryParse(setting, out var milliseconds) || milliseconds is 0 or uint.MaxValue)
+                throw new ArgumentException("Invalid ASSETSTUDIO_SHADER_FIRST_FRAME_MS.");
+            timeout = TimeSpan.FromMilliseconds(milliseconds);
+        }
+        return new Timer(_ =>
+        {
+            if (IsDisposed || !_requests.IsCurrent(request)) return;
+            _dispatchToUi(() =>
+            {
+                if (IsDisposed || !_busy || !_requests.IsCurrent(request)) return;
+                _requests.CancelCurrent();
+                _prepare = null;
+                _pending = _busy = false;
+                Frame = null;
+                Error = $"Shader preview exceeded the configured first frame time of {timeout.Value.TotalMilliseconds} ms.";
+            });
+        }, null, timeout.Value, Timeout.InfiniteTimeSpan);
     }
 
     internal bool ApplyLiveMaterialOverride(MaterialLivePreviewOverride liveOverride)
