@@ -102,4 +102,36 @@ public sealed class BufferAndGraphTests
         for (uint id = 6; id <= depth + 5; id++) deep.Op(30, id, id - 1);
         Assert.True(SpirvProgram.Read(Finish(deep)).IsSuccess);
     }
+
+    [Fact]
+    public void EntryModelDisambiguatesIdenticalNamesAndDepthIsNotAColor()
+    {
+        var w = new SampleWords(12);
+        w.Op(17, 1);
+        w.Op(14, 0, 1);
+        w.Entry(0, 3, "same");
+        w.Entry(4, 5, "same", 9);
+        w.Op(16, 5, 7);
+        w.Op(16, 5, 12);
+        w.Op(71, 9, 11, 22);
+        w.Op(19, 1);
+        w.Op(33, 2, 1);
+        w.Op(22, 7, 32);
+        w.Op(32, 8, 3, 7);
+        w.Op(59, 8, 9, 3);
+        w.Op(43, 7, 10, 0x3f000000);
+        w.Op(54, 1, 5, 0, 2);
+        w.Op(248, 6);
+        w.Op(62, 9, 10);
+        w.Op(253);
+        w.Op(56);
+        var module = SpirvProgram.Read(Finish(w)).Value;
+        Assert.Equal(ShaderStatus.Ambiguous, module.Select("same", null).Error!.Status);
+        Assert.Empty(module.Select("same", SpirvStage.Vertex).Value.Interface.Outputs);
+        var pixel = module.Select("same", SpirvStage.Fragment).Value;
+        var depth = Assert.Single(pixel.Interface.Outputs);
+        Assert.Equal(22u, depth.BuiltIn);
+        Assert.Null(depth.Location);
+        Assert.Contains("SV_Depth", pixel.Emit(ShaderTarget.Hlsl).Value.Text);
+    }
 }

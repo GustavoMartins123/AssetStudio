@@ -88,4 +88,6 @@ internal sealed partial class ShaderQuery
     public ulong Constant(uint id) => Constants.TryGetValue(id, out var bits) ? bits
         : throw new ShaderFault(ShaderStatus.Unsupported, $"Unresolved scalar %{id}.", Program.Definition(id));
     public ImmutableArray<ShaderBinding> Bindings(ShaderTarget target) => PlanResources(target);
+    public ShaderResult<GeneratedShader> Emit(ShaderTarget target, CancellationToken cancellation = default)
+        => Translate(target, cancellation);
 }

@@ -204,4 +204,21 @@ internal sealed partial class ShaderQuery
         }
         return [];
     }
+
+    private ShaderResult<GeneratedShader> Translate(ShaderTarget target, CancellationToken cancellation)
+    {
+        ShaderResult<GeneratedShader> Failure(ShaderIssue issue) =>
+            new(issue with { Entry = Entry.Name, Stage = Entry.Stage, Target = target, Operation = "emission" });
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            Program.CheckComplete();
+            return new(SourceWriter.Write(this, target, cancellation));
+        }
+        catch (ShaderFault fault) { return Failure(fault.Issue); }
+        catch (OperationCanceledException) { return Failure(new(ShaderStatus.Cancelled, "Generation cancelled.")); }
+        catch (OverflowException) { return Failure(new(ShaderStatus.Limit, "Target representation overflow.")); }
+        catch (Exception e) when (e is ArgumentException or IndexOutOfRangeException or InvalidOperationException or KeyNotFoundException)
+        { return Failure(new(ShaderStatus.Emission, e.Message)); }
+    }
 }
