@@ -535,6 +535,46 @@ public sealed class ShaderEngineFidelityTests
         Assert.Equal(new NVector4(0.5f, 0.25f, 0.75f, 1.0f), values["_VectorParam"]);
     }
 
+    [Theory]
+    [InlineData(2017, 0.21404114f)]
+    [InlineData(2022, 0.5f)]
+    [InlineData(6000, 0.5f)]
+    public void SerializedReader_LinearMaterialTransferSurvivesReleaseOfSourceShader(int year, float expectedHdr)
+    {
+        var gammaScale = MakeProp("_Strength", SerializedPropertyType.Range, SerializedPropertyFlag.None);
+        gammaScale.m_Attributes = ["Gamma"];
+        var shader = CreateSyntheticShaderWithProperties(
+        [
+            MakeProp("_Tint", SerializedPropertyType.Color, SerializedPropertyFlag.None),
+            MakeProp("_EmissionColor", SerializedPropertyType.Color, SerializedPropertyFlag.HDR),
+            MakeProp("_GammaColor", SerializedPropertyType.Color, SerializedPropertyFlag.Gamma),
+            MakeProp("_Vector", SerializedPropertyType.Vector, SerializedPropertyFlag.None),
+            gammaScale
+        ]);
+        shader.version = [year, 1, 0];
+        shader.platforms = [ShaderCompilerPlatform.D3D11];
+        Assert.NotNull(shader.m_ParsedForm);
+        shader.m_ParsedForm.m_SubShaders = [];
+        shader.m_ParsedForm.m_Dependencies = [];
+        var reader = new SerializedShaderPreview(shader);
+        var value = new NVector4(0.5f, 0.25f, 0.75f, 0.4f);
+        var colors = reader.Values.Keys.ToDictionary(name => name, _ => value, StringComparer.Ordinal);
+        shader.m_ParsedForm.m_PropInfo.m_Props = [];
+
+        Avalonia.Services.Shaders.Preparation.PropertyResolutionStage.ConvertMaterialColorsToLinear(null, colors, reader);
+
+        Assert.Equal(0.21404114f, colors["_Tint"].X, 5);
+        Assert.Equal(0.05087609f, colors["_Tint"].Y, 5);
+        Assert.Equal(0.52252155f, colors["_Tint"].Z, 5);
+        Assert.Equal(value.W, colors["_Tint"].W);
+        Assert.Equal(expectedHdr, colors["_EmissionColor"].X, 5);
+        Assert.Equal(value, colors["_GammaColor"]);
+        Assert.Equal(value, colors["_Vector"]);
+        Assert.Equal(0.21404114f, colors["_Strength"].X, 5);
+        Assert.Equal(value.Y, colors["_Strength"].Y);
+        Assert.Equal(NVector4.One, reader.Values["_Tint"]);
+    }
+
     [Fact]
     public void BuildTextureScaleOffset_GuardsZeroScaleAndPreservesNonZeroScaleAndOffsets()
     {

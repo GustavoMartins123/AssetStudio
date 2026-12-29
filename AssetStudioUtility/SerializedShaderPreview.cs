@@ -77,6 +77,9 @@ namespace AssetStudio
         private readonly Dictionary<string, string> _textureDefaults = new(StringComparer.Ordinal);
         private readonly HashSet<string> _propertyKeywords = new(StringComparer.Ordinal);
         private readonly List<string> _defaultKeywords = [];
+        private readonly List<LinearMaterialProperty>? _linearProperties;
+        internal ReadOnlySpan<LinearMaterialProperty> LinearProperties =>
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_linearProperties);
         private readonly byte[]? _compressedBlob;
         private readonly uint[] _segmentOffsets;
         private readonly uint[] _segmentCompressedLengths;
@@ -218,8 +221,11 @@ namespace AssetStudio
                 && _segmentCompressedLengths.Length == _segmentOffsets.Length
                 && _segmentDecompressedLengths.Length == _segmentOffsets.Length;
 
+            bool legacyHdr = (shader.version ?? shader.assetsFile?.version) is [> 0 and < 2018, ..];
             foreach (var property in form.m_PropInfo.m_Props)
             {
+                if (LinearMaterialProperty.Classify(property, legacyHdr) is { } transfer)
+                    (_linearProperties ??= []).Add(transfer);
                 if (property.m_Type == SerializedPropertyType.Texture)
                 {
                     _textureDefaults[property.m_Name] = property.m_DefTexture.m_DefaultName;
@@ -492,6 +498,8 @@ namespace AssetStudio
             }
             bytes += (long)_segmentOffsets.Length * (sizeof(uint) * 3L);
             bytes += (long)_values.Count * 48L;
+            if (_linearProperties != null)
+                bytes += 32L + (long)_linearProperties.Capacity * System.Runtime.CompilerServices.Unsafe.SizeOf<LinearMaterialProperty>();
             bytes += (long)_textureDefaults.Count * 48L;
             bytes += (long)_propertyKeywords.Count * 32L;
             bytes += (long)_defaultKeywords.Count * 16L;

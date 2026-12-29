@@ -46,7 +46,7 @@ internal static class PropertyResolutionStage
         // Color-space conversion MUST run after pipeline detection and before provider default injection.
         if (ctx.LinearColorSpace)
         {
-            ConvertMaterialColorsToLinear(ctx.Shader, ctx.Values);
+            ConvertMaterialColorsToLinear(ctx.Shader, ctx.Values, ctx.Reader);
         }
 
         ctx.EffectivePassPredicate = ctx.IsPassCompatible
@@ -203,67 +203,36 @@ internal static class PropertyResolutionStage
         return new NumericsVector4(scaleX, scaleY, offsetX, offsetY);
     }
 
-    internal static void ConvertMaterialColorsToLinear(Shader? shader, Dictionary<string, NumericsVector4> values)
+    internal static void ConvertMaterialColorsToLinear(
+        Shader? shader,
+        Dictionary<string, NumericsVector4> values,
+        ShaderPreviewReader? reader = null)
     {
-        var props = shader?.m_ParsedForm?.m_PropInfo?.m_Props;
-        if (props is null or { Length: 0 })
+        if (reader is SerializedShaderPreview serialized)
         {
+            foreach (var property in serialized.LinearProperties)
+                ConvertProperty(property, values);
             return;
         }
 
-        int[]? version = shader?.version ?? shader?.assetsFile?.version;
-        bool isPre2018 = version is { Length: > 0 } && version[0] > 0 && version[0] < 2018;
+        if (shader?.m_ParsedForm?.m_PropInfo?.m_Props is not { Length: > 0 } props)
+            return;
+        bool legacyHdr = (shader.version ?? shader.assetsFile?.version) is [> 0 and < 2018, ..];
+        foreach (var property in props)
+            if (LinearMaterialProperty.Classify(property, legacyHdr) is { } transfer)
+                ConvertProperty(transfer, values);
+    }
 
-        for (int i = 0; i < props.Length; i++)
+    private static void ConvertProperty(LinearMaterialProperty property, Dictionary<string, NumericsVector4> values)
+    {
+        if (!values.TryGetValue(property.Name, out var value))
+            return;
+        value.X = SoftUniformDefaults.SrgbToLinear(value.X);
+        if (!property.Scalar)
         {
-            var prop = props[i];
-            bool hasHdr = (prop.m_Flags & (uint)SerializedPropertyFlag.HDR) != 0
-                || (prop.m_Attributes is { Length: > 0 } hdrAttrs && HasAttribute(hdrAttrs, "HDR"));
-            bool hasGamma = (prop.m_Flags & (uint)SerializedPropertyFlag.Gamma) != 0
-                || (prop.m_Attributes is { Length: > 0 } gammaAttrs && HasAttribute(gammaAttrs, "Gamma"));
-
-            if (prop.m_Type == SerializedPropertyType.Color)
-            {
-                if (hasGamma)
-                {
-                    continue;
-                }
-                if (hasHdr && !isPre2018)
-                {
-                    continue;
-                }
-                if (values.TryGetValue(prop.m_Name, out var srgb))
-                {
-                    values[prop.m_Name] = new NumericsVector4(
-                        SoftUniformDefaults.SrgbToLinear(srgb.X),
-                        SoftUniformDefaults.SrgbToLinear(srgb.Y),
-                        SoftUniformDefaults.SrgbToLinear(srgb.Z),
-                        srgb.W);
-                }
-            }
-            else if (prop.m_Type is SerializedPropertyType.Float or SerializedPropertyType.Range && hasGamma)
-            {
-                if (values.TryGetValue(prop.m_Name, out var scalar))
-                {
-                    values[prop.m_Name] = new NumericsVector4(
-                        SoftUniformDefaults.SrgbToLinear(scalar.X),
-                        scalar.Y,
-                        scalar.Z,
-                        scalar.W);
-                }
-            }
+            value.Y = SoftUniformDefaults.SrgbToLinear(value.Y);
+            value.Z = SoftUniformDefaults.SrgbToLinear(value.Z);
         }
-
-        static bool HasAttribute(string[] attributes, string target)
-        {
-            for (int i = 0; i < attributes.Length; i++)
-            {
-                if (attributes[i].Equals(target, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
+        values[property.Name] = value;
     }
 }
