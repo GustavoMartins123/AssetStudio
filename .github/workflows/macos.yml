@@ -105,7 +105,7 @@ jobs:
           dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj \
             -c Release \
             --no-build \
-            --filter "Category=MacOsRuntime|FullyQualifiedName~AppUpdateMacOsTests|FullyQualifiedName~CrossPlatformAudioBackendTests|FullyQualifiedName~OpenGlShaderPreviewTests" \
+            --filter "Category=MacOsRuntime|Category=VisualRegressionHeadless|FullyQualifiedName~AppUpdateMacOsTests|FullyQualifiedName~CrossPlatformAudioBackendTests|FullyQualifiedName~OpenGlShaderPreviewTests" \
             --verbosity normal \
             --blame-hang-timeout 10m \
             --blame-hang-dump-type none \

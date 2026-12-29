@@ -469,4 +469,21 @@ public sealed class CiWorkflowAndSmokeScriptParityTests
                 StringComparison.Ordinal);
         }
     }
+
+    [Fact]
+    public void CiWorkflows_IncludeReproducibleVisualRegressionGateAndArtifactUpload()
+    {
+        var buildYaml = ReadRepoFile(".github", "workflows", "build.yml");
+        var avaloniaYaml = ReadRepoFile(".github", "workflows", "avalonia.yml");
+        var macosYaml = ReadRepoFile(".github", "workflows", "macos.yml");
+        AssertBasicYamlIntegrity(buildYaml, "build.yml");
+        AssertBasicYamlIntegrity(avaloniaYaml, "avalonia.yml");
+        AssertBasicYamlIntegrity(macosYaml, "macos.yml");
+
+        Assert.Contains("Category=VisualRegression", buildYaml, StringComparison.Ordinal);
+        Assert.Contains("visual-regression-artifacts-windows", buildYaml, StringComparison.Ordinal);
+        Assert.Contains("Category=VisualRegressionHeadless", avaloniaYaml, StringComparison.Ordinal);
+        Assert.Contains("visual-regression-artifacts-linux", avaloniaYaml, StringComparison.Ordinal);
+        Assert.Contains("Category=VisualRegressionHeadless", macosYaml, StringComparison.Ordinal);
+    }
 }
