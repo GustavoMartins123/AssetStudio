@@ -1909,6 +1909,9 @@
                                                     </Border>
                                                 </WrapPanel>
                                                 <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Button Classes="toolbar-btn" Margin="0,0,4,0"
+                                                            Content="{Binding $parent[local:MainWindow].ViewModel.PreviewSession.ShaderInspection.OpenLabel}"
+                                                            Command="{Binding $parent[local:MainWindow].ViewModel.PreviewSession.ShaderInspection.OpenCommand}" />
                                                     <Button x:Name="ComputeShaderCopyHlslButton"
                                                             Classes="toolbar-btn"
                                                             Content="Copy .compute"
@@ -3906,6 +3909,9 @@
                                                TextTrimming="CharacterEllipsis"
                                                Text="{Binding PreviewSession.ShaderPreviewModeBadgeText}" />
                                 </Border>
+                                <Button Classes="toolbar-btn" IsVisible="{Binding PreviewSession.IsShaderSurfaceVisible}"
+                                        Content="{Binding PreviewSession.ShaderInspection.OpenLabel}"
+                                        Command="{Binding PreviewSession.ShaderInspection.OpenCommand}" />
                                 <Button x:Name="PreviewEditMaterialLiveButton"
                                         Content="Edit Material (Live)"
                                         Height="24"
@@ -4221,6 +4227,47 @@
                                 </StackPanel>
                             </Border>
                         </Grid>
+                        <Border IsVisible="{Binding PreviewSession.ShaderInspection.IsOpen}"
+                                Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}" Padding="8">
+                            <Panel DataContext="{Binding PreviewSession.ShaderInspection}">
+                                <Grid x:DataType="vm:ShaderInspectionViewModel" x:CompileBindings="True"
+                                      RowDefinitions="Auto,Auto,Auto,*" RowSpacing="6">
+                                    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                        <ComboBox Grid.Column="0" ItemsSource="{Binding Outputs}"
+                                                  SelectedIndex="{Binding OutputIndex, Mode=TwoWay}" HorizontalAlignment="Stretch" />
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
+                                            <Button Classes="toolbar-btn" Content="{Binding CopyLabel}" Command="{Binding CopyCommand}" />
+                                            <Button Classes="toolbar-btn" Content="{Binding SaveLabel}" Command="{Binding SaveCommand}" />
+                                            <Button Classes="toolbar-btn" Content="{Binding CloseLabel}" Command="{Binding CloseCommand}" />
+                                        </StackPanel>
+                                    </Grid>
+                                    <WrapPanel Grid.Row="1" Orientation="Horizontal">
+                                        <ComboBox IsVisible="{Binding Compute.HasVariants}" ItemsSource="{Binding Compute.Variants}"
+                                                  SelectedItem="{Binding Compute.SelectedVariant, Mode=TwoWay}" Margin="0,0,6,4" />
+                                        <ComboBox IsVisible="{Binding Compute.HasKernelParents}" ItemsSource="{Binding Compute.KernelParents}"
+                                                  SelectedItem="{Binding Compute.SelectedKernelParent, Mode=TwoWay}" Margin="0,0,6,4" />
+                                        <ComboBox IsVisible="{Binding Compute.HasKernelVariants}" ItemsSource="{Binding Compute.KernelVariants}"
+                                                  SelectedItem="{Binding Compute.SelectedKernelVariant, Mode=TwoWay}" Margin="0,0,6,4" />
+                                        <ComboBox IsVisible="{Binding HasPasses}" ItemsSource="{Binding Passes}" ToolTip.Tip="{Binding PassLabel}"
+                                                  SelectedIndex="{Binding PassIndex, Mode=TwoWay}" Margin="0,0,6,4" />
+                                        <ComboBox IsVisible="{Binding HasVariants}" ItemsSource="{Binding Variants}" ToolTip.Tip="{Binding VariantLabel}"
+                                                  SelectedIndex="{Binding VariantIndex, Mode=TwoWay}" Margin="0,0,6,4" />
+                                        <ComboBox IsVisible="{Binding HasStages}" ItemsSource="{Binding Stages}" ToolTip.Tip="{Binding StageLabel}"
+                                                  SelectedIndex="{Binding StageIndex, Mode=TwoWay}" Margin="0,0,6,4" />
+                                        <ComboBox IsVisible="{Binding HasEntries}" ItemsSource="{Binding Entries}" PlaceholderText="{Binding EntryLabel}"
+                                                  SelectedIndex="{Binding EntryIndex, Mode=TwoWay}" Margin="0,0,6,4" />
+                                        <ComboBox IsVisible="{Binding HasResources}" ItemsSource="{Binding Resources}" PlaceholderText="{Binding ResourceLabel}"
+                                                  SelectedIndex="{Binding ResourceIndex, Mode=TwoWay}" Margin="0,0,6,4" />
+                                    </WrapPanel>
+                                    <TextBlock Grid.Row="2" Text="{Binding Status}" TextWrapping="Wrap" FontSize="11"
+                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                    <TextBox Grid.Row="3" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                                             FontFamily="{StaticResource AppMonoFontFamily}" Text="{Binding Text, Mode=OneWay}"
+                                             SelectionStart="{Binding Start, Mode=OneWay}" SelectionEnd="{Binding End, Mode=OneWay}"
+                                             ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                                </Grid>
+                            </Panel>
+                        </Border>
                         </Panel>
                         <GridSplitter x:Name="DockedMaterialEditorSplitter"
                                       Grid.Column="1"

@@ -440,6 +440,7 @@ namespace AssetStudio.Avalonia.ViewModels
             _navigationHistory = navigationHistory ?? new AssetNavigationHistory();
             ShaderPreview = new ShaderPreviewViewModel(_dispatchToUi);
             ComputeShaderPreview = new ComputeShaderPreviewViewModel(_dispatchToUi);
+            ShaderInspection = new ShaderInspectionViewModel(this, _dispatchToUi);
             TextureMipmap = textureMipmap ?? new TextureMipmapViewModel();
             TextureArraySlice = textureArraySlice ?? new TextureArraySliceViewModel();
             DialogueCards = new BulkObservableCollection<TextAssetDialogueCardViewModel>();
@@ -603,6 +604,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public ShaderPreviewViewModel ShaderPreview { get; }
 
         public ComputeShaderPreviewViewModel ComputeShaderPreview { get; }
+        public ShaderInspectionViewModel ShaderInspection { get; }
 
         public TextureMipmapViewModel TextureMipmap { get; }
 
@@ -638,6 +640,8 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _activeKind, value))
                 {
+                    ShaderInspection.Close();
+                    OnPropertyChanged(nameof(IsShaderSurfaceVisible));
                     OnPropertyChanged(nameof(HasActivePreview));
                     OnPropertyChanged(nameof(IsTextSurfaceVisible));
                     OnPropertyChanged(nameof(IsImageSurfaceVisible));
@@ -652,6 +656,7 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public bool IsMaterialSurfaceVisible => _activeKind == PreviewSurfaceKind.Material;
+        public bool IsShaderSurfaceVisible => _activeKind == PreviewSurfaceKind.Shader;
 
         public bool IsTextureSurfaceVisible => _activeKind == PreviewSurfaceKind.Texture;
 
@@ -690,7 +695,11 @@ namespace AssetStudio.Avalonia.ViewModels
         public AssetItem? ActiveAsset
         {
             get => _activeAsset;
-            set => SetProperty(ref _activeAsset, value);
+            set
+            {
+                if (SetProperty(ref _activeAsset, value))
+                    ShaderInspection.Close();
+            }
         }
 
         public bool IsPreviewEnabled
@@ -700,6 +709,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _isPreviewEnabled, value) && !value)
                 {
+                    ShaderInspection.Close();
                     ClearMonoBehaviourTreeCore();
                     ClearGameObjectInspectorCore();
                     ClearComputeShaderPreviewCore();
@@ -825,6 +835,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     {
                         OnPropertyChanged(nameof(IsPreviewTabActive));
                         ShaderPreview.SetSuspended(!IsPreviewTabActive);
+                        if (!IsPreviewTabActive)
+                            ShaderInspection.Close();
                     }
 
                     if (IsDumpTabActive != prevDump)
@@ -4052,6 +4064,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 TextureArraySlice.Hide();
             }
 
+            ShaderInspection.Dispose();
             ShaderPreview.Dispose();
             ComputeShaderPreview.Clear();
             _previewCoordinator.Dispose();

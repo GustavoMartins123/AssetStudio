@@ -446,6 +446,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             var effectiveProductivityStore = productivityStore ?? workspaceLayout?.Store ?? new WorkspaceProductivityStore();
             LocalizationService = localizationService ?? new LocalizationService(Options.PreferredCulture);
+            PreviewSession.ShaderInspection.Configure(_dialogService, LocalizationService);
             Scene3DPreview.AttachEffectsLocalization(LocalizationService);
             KeyboardShortcuts = keyboardShortcuts ?? new KeyboardShortcutRegistry();
             Localization = new LocalizationViewModel(LocalizationService, KeyboardShortcuts);
