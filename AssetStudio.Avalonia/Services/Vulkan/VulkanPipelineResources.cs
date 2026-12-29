@@ -19,6 +19,7 @@ internal sealed record CompiledSpirVStage(
     ulong SharedModule = 0)
 {
     internal ulong EffectiveModule => SharedModule != 0 ? SharedModule : Module;
+    internal global::AssetStudio.Shaders.SpirV.ShaderInterface? SelectedInterface { get; init; }
 }
 
 internal readonly record struct GraphicsPipelineVariantKey(

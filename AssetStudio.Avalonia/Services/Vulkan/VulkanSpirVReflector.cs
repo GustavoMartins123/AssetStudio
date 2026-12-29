@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
+using AssetStudio.Shaders.SpirV;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.SpirV;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
@@ -100,6 +102,7 @@ internal sealed unsafe class VulkanSpirVReflector(
     IShaderArtifactShareHub? artifactHub = null)
 {
     internal const string ReflectorVersion = "spirv-reflect-v2";
+    private const string EntryReflectorVersion = "spirv-entry-v1";
     private const string ReflectionCacheSlot = "spirv.reflection";
 
     private readonly IShaderArtifactShareHub _artifactHub = artifactHub ?? ShaderArtifactShareHub.Default;
@@ -119,10 +122,24 @@ internal sealed unsafe class VulkanSpirVReflector(
         byte[] spirvBytes,
         ShaderPreviewProgramKind programKind,
         int runtimeTextureCount,
-        ShaderContentDigest spirvDigest)
+        ShaderContentDigest spirvDigest,
+        ShaderQuery? selected = null)
     {
         ArgumentNullException.ThrowIfNull(spirvBytes);
         long startTicks = Stopwatch.GetTimestamp();
+        if (selected != null)
+        {
+            using var builder = ShaderDigestBuilder.Create();
+            builder.AppendDigest(spirvDigest);
+            builder.AppendUtf8(selected.Entry.Name);
+            builder.AppendUInt32(selected.Entry.Function);
+            foreach (var pair in selected.Interface.Specializations.OrderBy(p => p.Key))
+            {
+                builder.AppendUInt32(pair.Key);
+                builder.AppendUInt64(pair.Value);
+            }
+            spirvDigest = builder.Finish();
+        }
         var key = new SpirVReflectionCacheKey(
             SpirVDigest: spirvDigest,
             ProgramKind: programKind,
@@ -130,12 +147,12 @@ internal sealed unsafe class VulkanSpirVReflector(
             SupportsBindlessTextures: capabilities.SupportsBindlessTextures,
             UpdateAfterBind: updateAfterBind,
             RuntimeTextureCount: runtimeTextureCount,
-            ReflectorVersion: ReflectorVersion,
+            ReflectorVersion: selected == null ? ReflectorVersion : EntryReflectorVersion,
             LimitsDigest: _limitsDigest);
         var cache = _artifactHub.GetOrCreateCache<SpirVReflectionCacheKey, SpirVReflection>(ReflectionCacheSlot);
         SpirVReflection result = cache.GetOrAdd(
             key,
-            _ => MakeImmutableReflection(ReflectSpirVUncached(spirvBytes, programKind, runtimeTextureCount)),
+            _ => MakeImmutableReflection(ReflectSpirVUncached(spirvBytes, programKind, runtimeTextureCount, selected)),
             out bool wasCacheHit,
             out bool wasCoalesced);
         _artifactHub.Telemetry.RecordStage(
@@ -161,7 +178,8 @@ internal sealed unsafe class VulkanSpirVReflector(
             LocalWorkgroupSize = reflection.LocalWorkgroupSize
         };
 
-    private SpirVReflection ReflectSpirVUncached(byte[] spirvBytes, ShaderPreviewProgramKind programKind, int runtimeTextureCount)
+    private SpirVReflection ReflectSpirVUncached(byte[] spirvBytes, ShaderPreviewProgramKind programKind, int runtimeTextureCount,
+        ShaderQuery? selected)
     {
         if (spirvBytes.Length < SpirVConstants.HeaderByteSize || (spirvBytes.Length & 3) != 0)
         {
@@ -245,6 +263,7 @@ internal sealed unsafe class VulkanSpirVReflector(
                 }
                 case SpirVOp.ExecutionMode when wordCount >= 4:
                 {
+                    if (selected != null && words[pos + 1] != selected.Entry.Function) break;
                     uint mode = words[pos + 2];
                     if (mode == SpirVExecutionMode.OutputVertices)
                     {
@@ -258,6 +277,7 @@ internal sealed unsafe class VulkanSpirVReflector(
                 }
                 case SpirVOp.ExecutionModeId when wordCount >= 6:
                 {
+                    if (selected != null && words[pos + 1] != selected.Entry.Function) break;
                     if (words[pos + 2] == SpirVExecutionMode.LocalSizeId)
                     {
                         localSizeIds = (words[pos + 3], words[pos + 4], words[pos + 5]);
@@ -471,9 +491,27 @@ internal sealed unsafe class VulkanSpirVReflector(
         var pushConstants = new List<SpirVPushConstantInfo>();
         var layoutStructIds = new HashSet<uint>(blockTypes);
         layoutStructIds.UnionWith(bufferBlockTypes);
+        HashSet<uint>? active = null;
+        if (selected != null)
+        {
+            var info = selected.Interface;
+            active = new HashSet<uint>();
+            foreach (var item in info.Inputs)
+                if (item.Usage != ShaderUsage.Declared) active.Add(item.Id);
+            foreach (var item in info.Outputs)
+                if (item.Usage != ShaderUsage.Declared) active.Add(item.Id);
+            foreach (var item in info.Resources)
+                if (item.Usage != ShaderUsage.Declared) active.Add(item.Id);
+            if (info.WorkgroupSize is [uint x, uint y, uint z])
+                localWorkgroupSize = new SpirVLocalWorkgroupSize(x, y, z, localSizeIds.HasValue);
+            foreach (var item in selected.Constants)
+                if (item.Value <= uint.MaxValue) uintConstants[item.Key] = (uint)item.Value;
+        }
 
         foreach (var (ptrTypeId, varId, storageClass) in variables)
         {
+            if (active != null && !active.Contains(varId))
+                continue;
             if (!pointerTypes.TryGetValue(ptrTypeId, out var ptrInfo))
             {
                 continue;

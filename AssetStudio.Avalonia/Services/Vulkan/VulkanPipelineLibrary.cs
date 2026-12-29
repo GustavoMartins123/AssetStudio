@@ -173,6 +173,19 @@ internal sealed unsafe class VulkanPipelineLibrary(
                 stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Pixel, VK_SHADER_STAGE_FRAGMENT_BIT, desc.NativeFragment, desc.Fragment, required: true, desc.SpecializationConstants, StageProfileFor(ShaderPreviewProgramKind.Pixel))!);
             }
 
+            for (int index = 1; index < stages.Count; index++)
+            {
+                if (stages[index - 1].SelectedInterface is { } producer && stages[index].SelectedInterface is { } consumer)
+                    PreviewSpirv.Link(producer, consumer);
+            }
+            if (!desc.DepthOnly && stages[^1].ProgramKind == ShaderPreviewProgramKind.Pixel && stages[^1].SelectedInterface is { } pixel)
+            {
+                var outputs = PreviewSpirv.Attachments(pixel);
+                outputs.Validate(Math.Min(caps.MaxColorAttachments, desc.EffectiveColorTargetCount));
+                if (!caps.SupportsIndependentBlend && outputs.Count > 0 && outputs.Count != desc.EffectiveColorTargetCount)
+                    throw new NotSupportedException("Sparse SPIR-V color outputs require independent write masks on Vulkan.");
+                desc = desc with { ColorTargetBlends = PreviewSpirv.MaskUnusedColors(desc, outputs) };
+            }
             int patchControlPoints = stages.Select(s => s.Reflection.OutputVertices).FirstOrDefault(v => v > 0);
             if (patchControlPoints <= 0) patchControlPoints = 3;
             return BuildGraphicsPipeline(desc, stages, patchControlPoints);
@@ -402,11 +415,13 @@ internal sealed unsafe class VulkanPipelineLibrary(
         ArgumentException.ThrowIfNullOrWhiteSpace(requestedEntry);
         var resolved = translator.ResolveStage(bytecode, nativeStage?.IrFormat, programKind, requestedEntry, profileOverride ?? shaderTargetProfile);
         ShaderContentDigest spirvDigest = ShaderContentDigest.Compute(resolved.SpirV);
-        SpirVReflection reflection = reflector.ReflectSpirV(resolved.SpirV, programKind, nativeStage?.RuntimeTextureCount ?? 0, spirvDigest);
         var effectiveOverrides = MergeStageSpecializationOverrides(
-            reflection.SpecializationConstants,
             pipelineSpecializationOverrides,
             nativeStage?.SpecializationConstants);
+        var selected = resolved.SourceFormat == PreviewShaderIrFormat.SpirV
+            ? PreviewSpirv.Resolve(resolved.SpirV, requestedEntry, programKind, spirvDigest, _artifactHub, effectiveOverrides)
+            : null;
+        SpirVReflection reflection = reflector.ReflectSpirV(resolved.SpirV, programKind, nativeStage?.RuntimeTextureCount ?? 0, spirvDigest, selected);
         var packedSpec = VulkanShaderTranslator.ResolveSpecialization(reflection.SpecializationConstants, effectiveOverrides, programKind);
         string entryPoint = VulkanSpirVReflector.ResolveEntryPoint(reflection, programKind, requestedEntry);
         ulong sharedModule = GetOrCreateSharedShaderModule(resolved.SpirV, spirvDigest);
@@ -421,11 +436,10 @@ internal sealed unsafe class VulkanPipelineLibrary(
             resolved.SourceFormat is PreviewShaderIrFormat.Dxbc or PreviewShaderIrFormat.Dxil,
             packedSpec,
             SpirVDigest: spirvDigest,
-            SharedModule: sharedModule);
+            SharedModule: sharedModule) { SelectedInterface = selected?.Interface };
     }
 
     private static IReadOnlyList<PreviewSpecializationConstantOverride>? MergeStageSpecializationOverrides(
-        IReadOnlyList<PreviewSpecializationConstantMetadata> declared,
         IReadOnlyList<PreviewSpecializationConstantOverride>? pipelineLevel,
         IReadOnlyList<PreviewSpecializationConstantOverride>? stageLevel)
     {

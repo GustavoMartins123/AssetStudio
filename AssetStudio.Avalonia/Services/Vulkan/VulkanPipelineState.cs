@@ -63,8 +63,9 @@ internal static class VulkanPipelineState
         var result = new List<VkVertexInputAttributeDescription>(spirvInputs.Count);
         foreach (var input in spirvInputs)
         {
-            PreviewVertexAttribute? matched = channels == null ? MatchVertexAttribute(input, descAttrs)
-                : MatchUnityChannel(input.Location, channels, descAttrs);
+            PreviewVertexAttribute? matched = descAttrs[0].Location.HasValue
+                ? MatchLocation(input.Location, descAttrs)
+                : channels == null ? MatchVertexAttribute(input, descAttrs) : MatchUnityChannel(input.Location, channels, descAttrs);
             if (matched is { } attr)
             {
                 int byteOffset = attr.ByteOffset;
@@ -81,13 +82,20 @@ internal static class VulkanPipelineState
                 {
                     Location = (uint)input.Location,
                     Binding = (uint)Math.Max(0, attr.InputSlot),
-                    Format = MapVertexAttributeFormat(attr.ComponentCount, attr.Format, input.ComponentKind),
+                    Format = MapVertexAttributeFormat(attr.ComponentCount, attr.Format, attr.Signed ? VertexComponentKind.SInt32 : input.ComponentKind),
                     Offset = (uint)Math.Max(0, byteOffset)
                 });
             }
             else throw new InvalidDataException($"Missing vertex attribute at SPIR-V location {input.Location}.");
         }
         return result.ToArray();
+    }
+
+    private static PreviewVertexAttribute? MatchLocation(int location, IReadOnlyList<PreviewVertexAttribute> attrs)
+    {
+        foreach (var attr in attrs)
+            if (attr.Location == location) return attr;
+        return null;
     }
 
     private static PreviewVertexAttribute MatchUnityChannel(int location, IReadOnlyDictionary<int, int> channels,
@@ -151,7 +159,7 @@ internal static class VulkanPipelineState
             return VK_FORMAT_R8G8B8A8_UNORM;
         }
         int count = Math.Clamp(componentCount, 1, 4);
-        if (attrFormat == PreviewVertexAttributeFormat.UInt32 || spirvKind == VertexComponentKind.UInt32)
+        if (spirvKind != VertexComponentKind.SInt32 && (attrFormat == PreviewVertexAttributeFormat.UInt32 || spirvKind == VertexComponentKind.UInt32))
         {
             return count switch
             {
