@@ -103,13 +103,16 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             {
                 var (vertices, indices) = GetMesh(scene.Geometry);
                 if (scene.ImageEffect == ImageEffectPass.ObjectMotion && scene.Operations.OfType<ShaderPreviewDraw>()
-                    .Any(draw => UsesVertexNormal(draw.Pass.Vertex.Bytecode)))
+                    .Any(draw => UsesVertexNormal(draw.Pass.Vertex)
+                        ?? throw new InvalidDataException("The motion pass has no reliable vertex channel mapping for normals.")))
                 {
                     _motionVertices = new Vertex[vertices.Length];
                 }
+                AssetStudio.Shaders.SpirV.ShaderTiming.Mark("upload.begin");
                 _vertexBuffer = _device.CreateBuffer<Vertex>(vertices, PreviewBufferKind.Vertex,
                     mutable: scene.Geometry == ShaderPreviewGeometry.Particles || _motionVertices != null);
                 _indexBuffer = _device.CreateBuffer<uint>(indices, PreviewBufferKind.Index);
+                AssetStudio.Shaders.SpirV.ShaderTiming.Mark("upload.end");
                 _indexCount = indices.Length;
 
                 _multisampled = scene.Operations.OfType<ShaderPreviewDraw>().Any(draw => draw.Pass.State.AlphaToMask);
@@ -767,9 +770,11 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 bool isBokehCollect = draw.PointPass == ShaderPreviewPointPass.Collect;
                 bool includeGeometryStage = draw.PointPass == ShaderPreviewPointPass.Draw && pass.Geometry != null;
                 int explicitOutputCount = (draw.Output != null ? 1 : 0) + (draw.AdditionalOutputs?.Count ?? 0);
-                var passKey = new PassKey(pass, outputArraySize, isBokehCollect, includeGeometryStage, usesSecondaryUv, uiElements, explicitOutputCount);
+                var passKey = new PassKey(pass, outputArraySize, isBokehCollect, includeGeometryStage, usesSecondaryUv,
+                    uiElements, explicitOutputCount, draw.Output?.Format, draw.AdditionalOutputs, draw.ColorTargetBlends);
                 if (!_passes.TryGetValue(passKey, out var gpu))
                 {
+                    PreviewSpirv.ValidatePass(pass);
                     ValidateStage(pass.Vertex, ShaderPreviewProgramKind.Vertex, draw);
                     ValidateStage(pass.Fragment, ShaderPreviewProgramKind.Pixel, draw);
                     if (outputArraySize > 1)
@@ -787,15 +792,19 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     ValidateTessellationStage(pass.Hull, ShaderPreviewProgramKind.Hull, draw);
                     ValidateTessellationStage(pass.Domain, ShaderPreviewProgramKind.Domain, draw);
 
-                    var attributes = ExtractVertexAttributes(pass.Vertex.Bytecode, usesSecondaryUv, uiElements);
+                    var attributes = ExtractVertexAttributes(pass.Vertex, usesSecondaryUv, uiElements);
                     if (draw.ProceduralVertexCount != 0 && (attributes.Length != 0 || pass.Hull != null || pass.Geometry != null))
                     {
                         throw new NotSupportedException("The procedural preview draw requires a vertex-ID triangle list.");
                     }
 
-                    int pixelColorTargets = CountPixelColorTargets(pass.Fragment.Bytecode);
-                    int effectiveColorTargets = Math.Max(1, Math.Max(pixelColorTargets, temporal ? 2 : explicitOutputCount));
-                    effectiveColorTargets = Math.Min(effectiveColorTargets, Math.Max(1, _device.Capabilities.MaxColorAttachments));
+                    int pixelColorTargets = CountPixelColorTargets(pass.Fragment);
+                    int effectiveColorTargets = Math.Max(pixelColorTargets, temporal ? 2 : explicitOutputCount);
+                    bool depthOnly = IsSpirV(pass.Fragment.Bytecode) && effectiveColorTargets == 0;
+                    if (!depthOnly)
+                        effectiveColorTargets = Math.Max(1, effectiveColorTargets);
+                    if (effectiveColorTargets > _device.Capabilities.MaxColorAttachments)
+                        throw new NotSupportedException($"The pass needs {effectiveColorTargets} color attachments.");
 
                     PreviewTextureFormat[]? targetFormats = null;
                     if (effectiveColorTargets > 1 || draw.Output != null)
@@ -826,7 +835,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         Hull: pass.Hull,
                         Domain: pass.Domain,
                         Multisampled: passMultisampled,
-                        DepthOnly: false,
+                        DepthOnly: depthOnly,
                         OutputArraySize: outputArraySize,
                         HasSecondaryColorTarget: temporal || effectiveColorTargets > 1,
                         IsBokehCollect: isBokehCollect,
@@ -961,7 +970,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 }
 
                 _device.SetRenderPass(new PreviewRenderPassDesc(
-                    ColorTarget: targetTexture,
+                    ColorTarget: gpu.ColorTargetCount == 0 ? default : targetTexture,
                     DepthTarget: depthTexture,
                     Pipeline: gpu.Pipeline,
                     ViewportX: draw.Viewport?.X ?? 0,
@@ -1126,11 +1135,14 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                              _scene.StructuredBuffers?.TryGetValue(binding.Name, out sbData) == true) &&
                             sbData != null)
                         {
+                            SceneStructuredBufferReflection.ValidateUpload(stage, declaredStride, sbData);
                             var gpuSb = GetOrCreateNamedStructuredBuffer(binding.Name, sbData, declaredStride);
                             _device.SetStructuredBuffer(kind, binding.Slot, gpuSb);
                         }
                         else
                         {
+                            if (IsSpirV(stage.Bytecode))
+                                throw new InvalidDataException($"Missing SPIR-V structured buffer '{binding.Name}'.");
                             var fallbackSb = GetOrCreateDefaultStructuredBuffer(declaredStride > 0 ? declaredStride : 16);
                             _device.SetStructuredBuffer(kind, binding.Slot, fallbackSb);
                         }
@@ -1142,6 +1154,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     {
                         if (slots.Add(decl.Slot))
                         {
+                            if (IsSpirV(stage.Bytecode))
+                                throw new InvalidDataException($"No Unity binding for SPIR-V structured buffer at {decl.Slot}.");
                             var fallbackSb = GetOrCreateDefaultStructuredBuffer(decl.Stride > 0 ? decl.Stride : 16);
                             _device.SetStructuredBuffer(kind, decl.Slot, fallbackSb);
                         }
@@ -1379,14 +1393,14 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         return (view, eye);
     }
 
-    private static bool IsSpirV(ReadOnlySpan<byte> bytecode) =>
-        bytecode.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(bytecode) == 0x07230203u;
+    private static bool IsSpirV(ReadOnlySpan<byte> bytecode) => PreviewSpirv.IsModule(bytecode);
 
-    private static bool UsesVertexNormal(byte[] bytecode)
+    internal static bool? UsesVertexNormal(ShaderPreviewStage stage)
     {
+        var bytecode = stage.Bytecode;
         if (IsSpirV(bytecode))
         {
-            return false;
+            return PreviewSpirv.UsesNormal(PreviewSpirv.Resolve(stage, ShaderPreviewProgramKind.Vertex).Interface, stage.VertexChannels);
         }
         var signature = FindChunk(bytecode, "ISGN"u8);
         int count = ReadSignatureCount(signature);
@@ -1648,11 +1662,12 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         return 0;
     }
 
-    private static int CountPixelColorTargets(byte[] bytecode)
+    internal static int CountPixelColorTargets(ShaderPreviewStage stage)
     {
+        var bytecode = stage.Bytecode;
         if (IsSpirV(bytecode))
         {
-            return 1;
+            return PreviewSpirv.Attachments(PreviewSpirv.Resolve(stage, ShaderPreviewProgramKind.Pixel).Interface).Extent;
         }
         var signature = FindChunk(bytecode, "OSGN"u8);
         int outputs = ReadSignatureCount(signature);
@@ -1682,7 +1697,10 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         bool IncludeGeometryStage,
         bool UsesSecondaryUv,
         bool UiElements,
-        int ExplicitOutputCount);
+        int ExplicitOutputCount,
+        PreviewTextureFormat? PrimaryFormat,
+        IReadOnlyList<ShaderPreviewRenderTarget>? AdditionalOutputs,
+        IReadOnlyList<PreviewRenderTargetBlendDesc>? ColorBlends);
 
     private readonly record struct GpuPass(
         GpuGraphicsPipelineHandle Pipeline,
@@ -1769,6 +1787,30 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         byte[] bytecode = stage.Bytecode;
         if (IsSpirV(bytecode))
         {
+            var info = PreviewSpirv.Resolve(stage, kind).Interface;
+            if (stage.StructuredBuffers.Length > 0)
+                _stageStructuredDecls[(stage, kind)] = SceneStructuredBufferReflection.ExtractStructuredBufferStrides(info);
+            if (!_device.Capabilities.SupportsNativeSpirV &&
+                !(_device.TranslatesSpirvGraphics && kind is ShaderPreviewProgramKind.Vertex or ShaderPreviewProgramKind.Pixel))
+                throw new NotSupportedException($"The selected device cannot execute SPIR-V {kind}.");
+            if (kind == ShaderPreviewProgramKind.Pixel)
+            {
+                var outputs = PreviewSpirv.Attachments(info);
+                outputs.Validate(_device.Capabilities.MaxColorAttachments);
+                if (_scene.ImageEffect == ImageEffectPass.TemporalAntialiasing && !outputs.Locations.Contains(1))
+                    throw new NotSupportedException("The temporal pass has no history render target output.");
+                if (_scene.DepthBlitSamples != 0 && !outputs.Depth)
+                    throw new NotSupportedException("The depth blit pass has no fragment depth output.");
+            }
+            if (operation is ShaderPreviewDispatch dispatch)
+            {
+                var kernel = dispatch.Kernel;
+                if (!_device.Capabilities.SupportsCompute || info.WorkgroupSize.Length != 3 ||
+                    info.WorkgroupSize[0] != kernel.ThreadsX || info.WorkgroupSize[1] != kernel.ThreadsY ||
+                    info.WorkgroupSize[2] != kernel.ThreadsZ)
+                    throw new InvalidDataException("SPIR-V compute workgroup does not match the serialized kernel or device.");
+                PreviewSpirv.ValidateBindings(stage, info, kernel);
+            }
             return;
         }
         ReadOnlySpan<byte> program = FindChunk(bytecode, "SHDR"u8, "SHEX"u8);
@@ -1824,8 +1866,18 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         }
     }
 
-    internal static bool NeedsFragmentInDepthPass(byte[] bytecode)
+    internal static bool NeedsFragmentInDepthPass(ShaderPreviewStage stage)
     {
+        var bytecode = stage.Bytecode;
+        if (IsSpirV(bytecode))
+        {
+            var query = PreviewSpirv.Resolve(stage, ShaderPreviewProgramKind.Pixel);
+            var outputs = PreviewSpirv.Attachments(query.Interface);
+            return outputs.Depth || outputs.Coverage ||
+                query.Functions.Any(f => f.Instructions.Any(i => i.Op is 99 or >= 228 and <= 242 or 252 or 4416 or 5380)) ||
+                query.Interface.Resources.Any(r => r.Usage != global::AssetStudio.Shaders.SpirV.ShaderUsage.Declared &&
+                    r.Access != global::AssetStudio.Shaders.SpirV.ShaderAccess.Read);
+        }
         // Depth-only programs can omit their output signature entirely. The executable
         // declarations describe depth and coverage even in stripped player bytecode.
         var program = FindChunk(bytecode, "SHDR"u8, "SHEX"u8);
@@ -1854,6 +1906,16 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             return;
         }
         ValidateStage(stage, kind, draw);
+        if (IsSpirV(stage.Bytecode))
+        {
+            var modes = PreviewSpirv.Resolve(stage, kind).Interface.Modes;
+            bool trianglePatch = kind == ShaderPreviewProgramKind.Hull
+                ? modes.Any(m => m.Count >= 3 && m[1] == 26 && m[2] == 3)
+                : modes.Any(m => m.Count >= 2 && m[1] == 22);
+            if (!trianglePatch)
+                throw new NotSupportedException("The preview requires triangle patches with three control points.");
+            return;
+        }
         var program = FindChunk(stage.Bytecode, "SHDR"u8, "SHEX"u8);
         const uint declareInputControlPoints = 147, declareOutputControlPoints = 148, declareDomain = 149;
         const uint triangleDomain = 2;
@@ -1878,6 +1940,14 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 
     private void RequireArrayOutput(ShaderPreviewStage vertex)
     {
+        if (IsSpirV(vertex.Bytecode))
+        {
+            if (!PreviewSpirv.Resolve(vertex, ShaderPreviewProgramKind.Vertex).Interface.Outputs.Any(v =>
+                    v.BuiltIn == 9 && v.Usage == global::AssetStudio.Shaders.SpirV.ShaderUsage.Used))
+                throw new NotSupportedException("The vertex shader does not select a render target array slice.");
+            _device.RequireVertexRenderTargetArrayIndex();
+            return;
+        }
         var signature = FindChunk(vertex.Bytecode, "OSGN"u8);
         int count = ReadSignatureCount(signature);
         for (int i = 0; i < count; i++)
@@ -2050,36 +2120,18 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         _ => throw new InvalidDataException($"Unsupported DXBC texture dimension '{dimension}'.")
     };
 
+    internal static PreviewVertexAttribute[] ExtractVertexAttributes(ShaderPreviewStage stage, bool usesSecondaryUv, bool uiElements) =>
+        IsSpirV(stage.Bytecode)
+            ? PreviewSpirv.Attributes(PreviewSpirv.Resolve(stage, ShaderPreviewProgramKind.Vertex).Interface,
+                stage.VertexChannels, usesSecondaryUv, uiElements)
+            : ExtractVertexAttributes(stage.Bytecode, usesSecondaryUv, uiElements);
+
     internal static PreviewVertexAttribute[] ExtractVertexAttributes(byte[] bytecode, bool usesSecondaryUv, bool uiElements)
     {
         const int ZeroFallbackOffset = 176; // Uv7 defaults to (0, 0, 0, 0) for both float4 and uint4 reads.
         if (IsSpirV(bytecode))
         {
-            int uv1Offset = uiElements || usesSecondaryUv ? 80 : 64;
-            return
-            [
-                new PreviewVertexAttribute("POSITION", 0, 0, 4),
-                new PreviewVertexAttribute("NORMAL", 0, 16, 4),
-                new PreviewVertexAttribute("TANGENT", 0, 32, 4),
-                new PreviewVertexAttribute("COLOR", 0, 48, 4),
-                new PreviewVertexAttribute("TEXCOORD", 0, 64, 4),
-                new PreviewVertexAttribute("TEXCOORD", 1, uv1Offset, 4),
-                new PreviewVertexAttribute("TEXCOORD", 2, 96, 4),
-                new PreviewVertexAttribute("TEXCOORD", 3, 112, 4),
-                new PreviewVertexAttribute("TEXCOORD", 4, 128, 4),
-                new PreviewVertexAttribute("TEXCOORD", 5, 144, 4),
-                new PreviewVertexAttribute("TEXCOORD", 6, 160, 4),
-                new PreviewVertexAttribute("TEXCOORD", 7, 176, 4),
-                new PreviewVertexAttribute("BLENDWEIGHT", 0, 192, 4),
-                new PreviewVertexAttribute("BLENDINDICES", 0, 208, 4),
-                new PreviewVertexAttribute("BINORMAL", 0, ZeroFallbackOffset, 4),
-                new PreviewVertexAttribute("COLOR", 1, ZeroFallbackOffset, 4),
-                new PreviewVertexAttribute("NORMAL", 1, ZeroFallbackOffset, 4),
-                new PreviewVertexAttribute("TANGENT", 1, ZeroFallbackOffset, 4),
-                new PreviewVertexAttribute("BLENDWEIGHT", 1, ZeroFallbackOffset, 4),
-                new PreviewVertexAttribute("BLENDINDICES", 1, ZeroFallbackOffset, 4),
-                new PreviewVertexAttribute("BLENDWEIGHTS", 0, 192, 4)
-            ];
+            return ExtractVertexAttributes(new ShaderPreviewStage(bytecode, [], []), usesSecondaryUv, uiElements);
         }
         var signature = FindChunk(bytecode, "ISGN"u8);
         int count = ReadSignatureCount(signature);
@@ -3392,9 +3444,20 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         }
 
         var resolved = new PreviewVertexAttribute[attributes.Count];
+        int[]? strides = null;
         for (int i = 0; i < attributes.Count; i++)
         {
-            resolved[i] = MapAttributeForSplitLayout(attributes[i], layout);
+            var original = attributes[i];
+            var mapped = MapAttributeForSplitLayout(original, layout);
+            if (original.Location.HasValue)
+            {
+                strides ??= GetVertexStreamStrides(layout, VertexStride);
+                int width = mapped.Format == PreviewVertexAttributeFormat.Unorm8 ? 1 : sizeof(float);
+                if (mapped.ByteOffset + mapped.ComponentCount * width > strides[mapped.InputSlot])
+                    throw new NotSupportedException($"The selected vertex stream has no channel for location {original.Location}.");
+                mapped = mapped with { Location = original.Location, Signed = original.Signed };
+            }
+            resolved[i] = mapped;
         }
         return resolved;
     }

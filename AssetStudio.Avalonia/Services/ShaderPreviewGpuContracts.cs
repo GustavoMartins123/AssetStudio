@@ -738,7 +738,11 @@ internal readonly record struct PreviewVertexAttribute(
     int ByteOffset,
     int ComponentCount,
     PreviewVertexAttributeFormat Format = PreviewVertexAttributeFormat.Float,
-    int InputSlot = 0);
+    int InputSlot = 0)
+{
+    internal int? Location { get; init; }
+    internal bool Signed { get; init; }
+}
 
 internal sealed record PreviewGraphicsPipelineDesc(
     ShaderPreviewStage Vertex,
@@ -887,6 +891,7 @@ internal interface IShaderPreviewDevice : IDisposable
     string BackendName { get; }
     ShaderPreviewBackendKind BackendKind { get; }
     PreviewDeviceCapabilities Capabilities { get; }
+    bool TranslatesSpirvGraphics => false;
 
     IDisposable EnterContextScope();
 

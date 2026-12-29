@@ -1199,7 +1199,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return cached;
             }
 
-            bool keepFragment = pass.State.AlphaToMask || ShaderPreviewRenderer.NeedsFragmentInDepthPass(pass.Fragment.Bytecode);
+            bool keepFragment = pass.State.AlphaToMask || compiled.NeedsFragmentInDepth;
             var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, pass.State,
                 compiled.Gpu.VertexAttributes, depthOnly: true, frontCounterClockwise: frontCounterClockwise,
                 keepFragmentForDepthOnly: keepFragment, geometry: pass.Geometry, hull: pass.Hull, domain: pass.Domain,

@@ -350,6 +350,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CompiledStage? domain = null)
         {
             public ShaderPreviewDraw Operation { get; } = operation;
+            private bool? _needsFragmentInDepth;
+            public bool NeedsFragmentInDepth => _needsFragmentInDepth ??=
+                ShaderPreviewRenderer.NeedsFragmentInDepthPass(Operation.Pass.Fragment);
             public ShaderPreviewDraw FrameDraw { get; } = frameDraw;
             public Dictionary<string, NumericsVector4>? OwnValuesTarget { get; } = ownValuesTarget;
             public SceneGpuPass Gpu { get; } = gpu;

@@ -46,7 +46,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private readonly ConditionalWeakTable<byte[], ContentDigestBox> _bytecodeDigestCache = new();
         private readonly ConditionalWeakTable<PreviewVertexAttribute[], ContentDigestBox> _vertexAttributesDigestCache = new();
-        private readonly ConditionalWeakTable<ShaderPreviewStage, ContentDigestBox> _stageSpecConstantsDigestCache = new();
+        private readonly ConditionalWeakTable<ShaderPreviewStage, ContentDigestBox> _stageMetadataDigestCache = new();
 
         internal ShaderContentDigest GetShaderContentDigest(byte[]? bytecode)
         {
@@ -95,20 +95,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 builder.AppendInt32(attr.ComponentCount);
                 builder.AppendInt32((int)attr.Format);
                 builder.AppendInt32(attr.InputSlot);
+                builder.AppendInt32(attr.Location ?? -1);
+                builder.AppendBool(attr.Signed);
             }
             return builder.Finish();
         }
 
-        private ShaderContentDigest GetStageSpecializationConstantsDigest(ShaderPreviewStage? stage)
+        private static bool HasPipelineMetadata(ShaderPreviewStage? stage) =>
+            stage != null && (stage.SpecializationConstants.Length > 0 ||
+                stage.Textures.Length > 0 && PreviewSpirv.IsModule(stage.Bytecode));
+
+        private ShaderContentDigest GetStageMetadataDigest(ShaderPreviewStage? stage)
         {
-            if (stage == null || stage.SpecializationConstants.Length == 0)
+            if (stage == null || !HasPipelineMetadata(stage))
             {
                 return ShaderContentDigest.Zero;
             }
-            if (_stageSpecConstantsDigestCache.TryGetValue(stage, out var cached))
+            if (_stageMetadataDigestCache.TryGetValue(stage, out var cached))
             {
                 return cached.Value;
             }
+            var computed = ComputeStageMetadataDigest(stage);
+            _stageMetadataDigestCache.AddOrUpdate(stage, new ContentDigestBox(computed));
+            return computed;
+        }
+
+        internal static ShaderContentDigest ComputeStageMetadataDigest(ShaderPreviewStage stage)
+        {
             var specs = stage.SpecializationConstants;
             using var builder = ShaderDigestBuilder.Create();
             builder.AppendInt32(specs.Length);
@@ -118,12 +131,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 builder.AppendInt32(specs[i].Slot);
                 builder.AppendUInt32(specs[i].EncodedData);
             }
-            var computed = builder.Finish();
-            _stageSpecConstantsDigestCache.AddOrUpdate(stage, new ContentDigestBox(computed));
-            return computed;
+            if (PreviewSpirv.IsModule(stage.Bytecode))
+            {
+                // Vulkan stores the sampler association in the compiled descriptor layout.
+                // Texture contents and material names remain draw-time data.
+                builder.AppendInt32(stage.Textures.Length);
+                foreach (var binding in stage.Textures)
+                {
+                    builder.AppendInt32(binding.DescriptorSet);
+                    builder.AppendInt32(binding.Slot);
+                    builder.AppendInt32(binding.SamplerSlot);
+                }
+            }
+            return builder.Finish();
         }
 
-        private ShaderContentDigest ComputeSpecializationConstantsDigest(
+        private ShaderContentDigest ComputePipelineMetadataDigest(
             ShaderPreviewStage vertex,
             ShaderPreviewStage? fragment,
             ShaderPreviewStage? geometry,
@@ -131,22 +154,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ShaderPreviewStage? domain,
             IReadOnlyList<PreviewSpecializationConstantOverride>? overrides)
         {
-            bool anyStageSpecs = vertex.SpecializationConstants.Length > 0
-                || (fragment != null && fragment.SpecializationConstants.Length > 0)
-                || (geometry != null && geometry.SpecializationConstants.Length > 0)
-                || (hull != null && hull.SpecializationConstants.Length > 0)
-                || (domain != null && domain.SpecializationConstants.Length > 0);
-            if (!anyStageSpecs && (overrides == null || overrides.Count == 0))
+            bool hasMetadata = HasPipelineMetadata(vertex) || HasPipelineMetadata(fragment) ||
+                HasPipelineMetadata(geometry) || HasPipelineMetadata(hull) || HasPipelineMetadata(domain);
+            if (!hasMetadata && (overrides == null || overrides.Count == 0))
             {
                 return ShaderContentDigest.Zero;
             }
 
             using var builder = ShaderDigestBuilder.Create();
-            builder.AppendDigest(GetStageSpecializationConstantsDigest(vertex));
-            builder.AppendDigest(GetStageSpecializationConstantsDigest(fragment));
-            builder.AppendDigest(GetStageSpecializationConstantsDigest(geometry));
-            builder.AppendDigest(GetStageSpecializationConstantsDigest(hull));
-            builder.AppendDigest(GetStageSpecializationConstantsDigest(domain));
+            builder.AppendDigest(GetStageMetadataDigest(vertex));
+            builder.AppendDigest(GetStageMetadataDigest(fragment));
+            builder.AppendDigest(GetStageMetadataDigest(geometry));
+            builder.AppendDigest(GetStageMetadataDigest(hull));
+            builder.AppendDigest(GetStageMetadataDigest(domain));
             if (overrides != null && overrides.Count > 0)
             {
                 builder.AppendInt32(overrides.Count);
@@ -294,7 +314,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int VertexStride,
             bool Multisampled,
             int OutputArraySize,
-            ShaderContentDigest SpecializationConstantsDigest,
+            ShaderContentDigest PipelineMetadataDigest,
             bool DepthOnly,
             bool FrontCounterClockwise,
             ColorTargetFormatsKey ColorTargetFormats,
@@ -556,12 +576,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return gpu;
             }
 
-            var attributes = ShaderPreviewRenderer.ExtractVertexAttributes(pass.Vertex.Bytecode, usesSecondaryUv: true, uiElements: false);
-            var vertexDecls = SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Vertex.Bytecode);
-            var fragmentDecls = SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Fragment.Bytecode);
-            var geometryDecls = pass.Geometry != null ? SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Geometry.Bytecode) : [];
-            var hullDecls = pass.Hull != null ? SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Hull.Bytecode) : [];
-            var domainDecls = pass.Domain != null ? SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Domain.Bytecode) : [];
+            PreviewSpirv.ValidatePass(pass);
+            var attributes = ShaderPreviewRenderer.ExtractVertexAttributes(pass.Vertex, usesSecondaryUv: true, uiElements: false);
+            var vertexDecls = SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Vertex, ShaderPreviewProgramKind.Vertex);
+            var fragmentDecls = SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Fragment, ShaderPreviewProgramKind.Pixel);
+            var geometryDecls = pass.Geometry != null ? SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Geometry, ShaderPreviewProgramKind.Geometry) : [];
+            var hullDecls = pass.Hull != null ? SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Hull, ShaderPreviewProgramKind.Hull) : [];
+            var domainDecls = pass.Domain != null ? SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Domain, ShaderPreviewProgramKind.Domain) : [];
             gpu = new SceneGpuPass(
                 default,
                 attributes,
@@ -640,7 +661,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 desc.VertexStride,
                 desc.Multisampled,
                 desc.OutputArraySize,
-                ComputeSpecializationConstantsDigest(
+                ComputePipelineMetadataDigest(
                     desc.Vertex,
                     effectiveFragment,
                     desc.Geometry,
@@ -666,6 +687,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return cached;
             }
 
+            if (!desc.DepthOnly && effectiveFragment != null && PreviewSpirv.IsModule(effectiveFragment.Bytecode))
+            {
+                var outputs = PreviewSpirv.Attachments(PreviewSpirv.Resolve(effectiveFragment, ShaderPreviewProgramKind.Pixel).Interface);
+                outputs.Validate(Math.Min(desc.EffectiveColorTargetCount, _device.Capabilities.MaxColorAttachments));
+            }
             var telemetry = ShaderArtifactShareHub.Default.Telemetry;
             telemetry.RecordUiThreadCheck();
             var pipeline = _device.CreateGraphicsPipeline(desc);

@@ -53,14 +53,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         static bool PassRequiresExtraAttributes(LegacyShaderPreviewPass? pass)
         {
-            if (pass?.Vertex?.Bytecode is not { Length: > 0 } bytecode)
+            if (pass?.Vertex?.Bytecode is not { Length: > 0 })
             {
                 return false;
             }
 
             try
             {
-                var attrs = ShaderPreviewRenderer.ExtractVertexAttributes(bytecode, usesSecondaryUv: true, uiElements: false);
+                var attrs = ShaderPreviewRenderer.ExtractVertexAttributes(pass.Vertex, usesSecondaryUv: true, uiElements: false);
                 for (int i = 0; i < attrs.Length; i++)
                 {
                     var attr = attrs[i];
@@ -342,6 +342,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (UnsupportedScenePassKeywords.Contains(keyword))
             {
                 reason = $"pass '{pass.PassName}' requires unsupported variant keyword '{keyword}'";
+                return true;
+            }
+        }
+
+        if (pass.Vertex != null && pass.Fragment != null &&
+            (PreviewSpirv.IsModule(pass.Vertex.Bytecode) || PreviewSpirv.IsModule(pass.Fragment.Bytecode)))
+        {
+            try
+            {
+                PreviewSpirv.ValidatePass(pass);
+            }
+            catch (Exception error) when (error is InvalidDataException or NotSupportedException)
+            {
+                reason = $"pass '{pass.PassName}' cannot use its SPIR-V interface. {error.Message}";
                 return true;
             }
         }

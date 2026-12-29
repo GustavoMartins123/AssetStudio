@@ -1136,15 +1136,19 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
         Assert.Single(uintAttrs);
         Assert.Equal(new PreviewVertexAttribute("BLENDINDICES", 0, 208, 4, PreviewVertexAttributeFormat.UInt32), uintAttrs[0]);
 
-        // SPIR-V attribute layout parity: UV0..UV7, BLENDWEIGHT, BLENDINDICES, BINORMAL, secondary semantics
+        // The mesh layout is tested with declared, accessed SPIR-V inputs and an explicit Unity channel map.
         byte[] spirvMagic = [0x03, 0x02, 0x23, 0x07, 0, 0, 0, 0];
-        var spirvAttrs = ShaderPreviewRenderer.ExtractVertexAttributes(spirvMagic, usesSecondaryUv: true, uiElements: false);
+        Assert.Throws<InvalidDataException>(() => ShaderPreviewRenderer.ExtractVertexAttributes(spirvMagic, true, false));
+        var stage = Shaders.SpirV.PreviewSpirvTests.VertexInputs(4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
+        var spirvAttrs = ShaderPreviewRenderer.ExtractVertexAttributes(stage, usesSecondaryUv: true, uiElements: false);
+        Assert.Equal(10, spirvAttrs.Length);
         Assert.Contains(spirvAttrs, a => a.SemanticName == "TEXCOORD" && a.SemanticIndex == 1 && a.ByteOffset == 80);
         Assert.Contains(spirvAttrs, a => a.SemanticName == "TEXCOORD" && a.SemanticIndex == 7 && a.ByteOffset == 176);
         Assert.Contains(spirvAttrs, a => a.SemanticName == "BLENDWEIGHT" && a.SemanticIndex == 0 && a.ByteOffset == 192);
         Assert.Contains(spirvAttrs, a => a.SemanticName == "BLENDINDICES" && a.SemanticIndex == 0 && a.ByteOffset == 208);
-        Assert.Contains(spirvAttrs, a => a.SemanticName == "BINORMAL" && a.SemanticIndex == 0 && a.ByteOffset == 176);
-        Assert.Contains(spirvAttrs, a => a.SemanticName == "COLOR" && a.SemanticIndex == 1 && a.ByteOffset == 176);
+        Assert.Contains(attrs, a => a.SemanticName == "BINORMAL" && a.SemanticIndex == 0 && a.ByteOffset == 176);
+        Assert.Contains(attrs, a => a.SemanticName == "COLOR" && a.SemanticIndex == 1 && a.ByteOffset == 176);
+        Assert.DoesNotContain(spirvAttrs, a => a.SemanticName is "BINORMAL" or "COLOR");
     }
 
     private static byte[] BuildSyntheticDxbcIsgn((string Name, uint Index, uint CompType, byte Mask)[] inputs)

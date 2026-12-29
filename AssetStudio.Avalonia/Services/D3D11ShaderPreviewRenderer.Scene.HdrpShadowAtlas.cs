@@ -587,7 +587,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return cached;
             }
 
-            bool keepFragment = pass.State.AlphaToMask || ShaderPreviewRenderer.NeedsFragmentInDepthPass(pass.Fragment.Bytecode);
+            bool keepFragment = pass.State.AlphaToMask || ShaderPreviewRenderer.NeedsFragmentInDepthPass(pass.Fragment);
             float effectiveSlope = slopeBiasQuarter * 0.25f;
             var state = new ShaderPreviewState
             {

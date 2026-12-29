@@ -2,12 +2,48 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
+using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Shaders.SpirV;
 
 namespace AssetStudio.Avalonia.Services;
 
-/// <summary>Reads the structured SRV declarations from a compiled DXBC stage.</summary>
+/// <summary>Resolves structured input slots and element strides for the selected stage.</summary>
 internal static class SceneStructuredBufferReflection
 {
+    internal static (int Slot, int Stride)[] ExtractStructuredBufferStrides(ShaderPreviewStage stage, ShaderPreviewProgramKind kind)
+    {
+        if (!PreviewSpirv.IsModule(stage.Bytecode))
+            return ExtractStructuredBufferStrides(stage.Bytecode);
+        if (stage.StructuredBuffers.Length == 0)
+            return [];
+        return ExtractStructuredBufferStrides(PreviewSpirv.Resolve(stage, kind).Interface);
+    }
+
+    internal static (int Slot, int Stride)[] ExtractStructuredBufferStrides(ShaderInterface shader)
+    {
+        List<(int, int)>? strides = null;
+        foreach (var resource in shader.Resources)
+        {
+            if (resource.Usage == ShaderUsage.Declared || resource.Kind != ResourceKind.StorageBuffer ||
+                resource.Access != ShaderAccess.Read)
+                continue;
+            if (resource.Layout is not { Fields: [{ Offset: 0, ArrayStride: ulong stride }] } || stride is 0 or > int.MaxValue ||
+                resource.Count != 1 || resource.Set is not uint set || set > short.MaxValue ||
+                resource.Binding is not uint binding || binding > ushort.MaxValue)
+                throw new NotSupportedException($"Storage buffer %{resource.Id} has no single structured input layout.");
+            (strides ??= []).Add(((int)((set << 16) | binding), (int)stride));
+        }
+        return strides?.ToArray() ?? [];
+    }
+
+    internal static void ValidateUpload(ShaderPreviewStage stage, int stride, ShaderPreviewStructuredBufferData data)
+    {
+        if (stride > 0 && PreviewSpirv.IsModule(stage.Bytecode) &&
+            (data.Stride != stride || data.Data.Length == 0 || data.Data.Length % stride != 0))
+            throw new InvalidDataException($"SPIR-V requires complete structured elements with stride {stride}, received {data.Data.Length} bytes with stride {data.Stride}.");
+    }
+
     internal static (int Slot, int Stride)[] ExtractStructuredBufferStrides(byte[] bytecode)
     {
         ReadOnlySpan<byte> span = bytecode;

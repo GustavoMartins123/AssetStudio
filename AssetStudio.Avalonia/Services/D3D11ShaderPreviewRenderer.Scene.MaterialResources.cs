@@ -129,7 +129,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 IsDepthPrepassAlphaTested = passes.Length > 0 && (
                     passes[0].Operation.Pass.State.AlphaToMask
                     || passes[0].Operation.Pass.Keywords.Contains("_ALPHATEST_ON", StringComparer.Ordinal)
-                    || ShaderPreviewRenderer.NeedsFragmentInDepthPass(passes[0].Operation.Pass.Fragment.Bytecode));
+                    || passes[0].NeedsFragmentInDepth);
                 HasColorBlend = passes.Any(static p => HasColorBlending(p.Operation.Pass.State));
                 HasDestinationDependentBlend = passes.Any(static p => RequiresDestinationColorBlend(p.Operation.Pass.State));
                 UsesStencil = passes.Any(static p => p.Operation.Pass.State.Stencil != null)
@@ -1610,15 +1610,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             // If DepthOnly performs fragment discard, custom depth output, or UAV writes,
             // GBuffer must also perform fragment discard/depth logic to match the authored depth mask.
-            if (ShaderPreviewRenderer.NeedsFragmentInDepthPass(depthPass.Fragment.Bytecode)
-                && !ShaderPreviewRenderer.NeedsFragmentInDepthPass(gbufPass.Fragment.Bytecode))
+            if (hdrpDepthPass.NeedsFragmentInDepth && !passes[0].NeedsFragmentInDepth)
             {
                 return false;
             }
 
             if (passes[0].InstancedPass is { } instGbuf && hdrpDepthPass.InstancedPass is { } instDepth
-                && ShaderPreviewRenderer.NeedsFragmentInDepthPass(instDepth.Operation.Pass.Fragment.Bytecode)
-                && !ShaderPreviewRenderer.NeedsFragmentInDepthPass(instGbuf.Operation.Pass.Fragment.Bytecode))
+                && instDepth.NeedsFragmentInDepth && !instGbuf.NeedsFragmentInDepth)
             {
                 return false;
             }

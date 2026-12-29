@@ -49,7 +49,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool depthPassAlphaTested = material.IsDepthPrepassAlphaTested
                     || (material.DepthOnlyPass != null && (pass.State.AlphaToMask
                         || pass.Keywords.Contains("_ALPHATEST_ON", StringComparer.Ordinal)
-                        || ShaderPreviewRenderer.NeedsFragmentInDepthPass(pass.Fragment.Bytecode)));
+                        || compiledPass.NeedsFragmentInDepth));
                 if (!pass.State.ZWrite || depthPassAlphaTested) continue;
 
                 ref readonly var mesh = ref GetMeshByKey(item.MeshKey);

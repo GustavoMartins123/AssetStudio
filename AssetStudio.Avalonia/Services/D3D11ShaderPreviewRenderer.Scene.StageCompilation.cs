@@ -1216,10 +1216,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                      scene.StructuredBuffers?.TryGetValue(binding.Name, out sbData) == true) &&
                     sbData != null)
                 {
+                    SceneStructuredBufferReflection.ValidateUpload(stage, declaredStride, sbData);
                     sbHandle = GetOrCreateNamedStructuredBuffer(binding.Name, sbData, declaredStride);
                 }
                 else
                 {
+                    if (PreviewSpirv.IsModule(stage.Bytecode) && declaredStride > 0 &&
+                        ClassifyDynamicStructuredBuffer(binding.Name, scene.PipelineKind, declaredStride) == DynamicStructuredKind.None)
+                        throw new InvalidDataException($"Missing SPIR-V structured buffer '{binding.Name}'.");
                     sbHandle = GetOrCreateDefaultStructuredBuffer(declaredStride > 0 ? declaredStride : 16);
                 }
 
