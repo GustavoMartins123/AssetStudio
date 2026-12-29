@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using Smolv;
@@ -59,6 +60,8 @@ namespace AssetStudio
         public IReadOnlyDictionary<int, int>? VertexChannels { get; init; }
         public uint SpirVVersion { get; init; }
         public uint SpirVBound { get; init; }
+        internal WeakReference<Shaders.SpirV.SpirvProgram>? ParsedModule { get; init; }
+        internal ReadOnlyMemory<byte> ParsedDigest { get; init; }
         public ShaderPreviewBuffer[] Buffers { get; init; } = [];
         public ShaderPreviewTextureBinding[] Textures { get; init; } = [];
         public ShaderPreviewStructuredBufferBinding[] StructuredBuffers { get; init; } = [];
@@ -482,15 +485,15 @@ namespace AssetStudio
                 return false;
             }
 
-            var output = new byte[decodedSize];
             if (smolvVersion == 0)
             {
                 // Delegate SMOL-V format v0 directly to existing SmolvDecoder (stream overload supports SPIR-V 1.0..1.6).
                 using var inputStream = new ReadOnlyMemoryStream(smolvOrSpirv.ToArray());
-                using var outputStream = new WritableMemoryStream(output);
+                using var outputStream = new MemoryStream();
                 try
                 {
-                    if (!SmolvDecoder.Decode(inputStream, smolvOrSpirv.Length, outputStream))
+                    if (!SmolvDecoder.Decode(inputStream, smolvOrSpirv.Length, outputStream) ||
+                        inputStream.Position != inputStream.Length || outputStream.Length != decodedSize)
                     {
                         return false;
                     }
@@ -499,7 +502,7 @@ namespace AssetStudio
                 {
                     return false;
                 }
-                spirvBytes = output;
+                spirvBytes = outputStream.ToArray();
                 return true;
             }
 
@@ -510,6 +513,7 @@ namespace AssetStudio
             // - OpDeltaFromResult operands use zigzag-signed deltas from prevResult
             int inPos = 24;
             int outPos = 0;
+            var output = new byte[Math.Min(decodedSize, smolvOrSpirv.Length)];
 
             BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(0, 4), SmolvDecoder.SpirVHeaderMagic);
             BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(4, 4), spirvVersion);
@@ -578,6 +582,7 @@ namespace AssetStudio
                             return false;
                         }
 
+                        EnsureDecodedCapacity(ref output, outPos + (int)wordCount * 4, decodedSize);
                         WriteU32(output, ref outPos, (wordCount << 16) | (uint)SpvOp.MemberDecorate);
                         WriteU32(output, ref outPos, unchecked((uint)prevDecorate));
                         WriteU32(output, ref outPos, prevMember);
@@ -618,6 +623,7 @@ namespace AssetStudio
                     return false;
                 }
 
+                EnsureDecodedCapacity(ref output, outPos + (int)instrLen * 4, decodedSize);
                 WriteU32(output, ref outPos, (instrLen << 16) | (uint)op);
                 uint ioffs = 1;
 
@@ -798,120 +804,32 @@ namespace AssetStudio
             bool strict)
         {
             ArgumentNullException.ThrowIfNull(programCode);
-            if (programCode.Length < 12)
+            var stages = new List<ExtractedShaderStageIr>();
+            InvalidDataException? failure = null;
+            foreach (var snippet in UnityShaderPayload.Extract(programCode))
             {
-                if (strict && programCode.Length > 0)
+                if (snippet.Error != null)
                 {
-                    throw new InvalidDataException("Truncated Vulkan shader program code.");
+                    failure ??= UnityShaderPayload.Error(snippet);
+                    System.Diagnostics.Trace.TraceWarning(UnityShaderPayload.Error(snippet).Message);
+                    continue;
                 }
-                return [];
+                var module = snippet.Module!;
+                var parsed = new WeakReference<Shaders.SpirV.SpirvProgram>(module);
+                var digest = SHA256.HashData(snippet.Bytes!);
+                foreach (var entry in module.Entries)
+                {
+                    stages.Add(new ExtractedShaderStageIr(entry.Stage.ToUnity(), ShaderIrFormat.SpirV, snippet.Bytes!,
+                        entry.Name, ShaderGpuProgramType.SPIRV, keywords, hardwareTier)
+                    {
+                        SpirVVersion = module.Version,
+                        SpirVBound = module.Bound,
+                        ParsedModule = parsed,
+                        ParsedDigest = digest
+                    });
+                }
             }
-
-            // Direct raw SPIR-V or standalone SMOL-V payload.
-            uint headMagic = BinaryPrimitives.ReadUInt32LittleEndian(programCode.AsSpan(0, 4));
-            if (headMagic is SmolvDecoder.SpirVHeaderMagic or SmolvDecoder.SmolHeaderMagic)
-            {
-                if (TryDecodeSmolv(programCode, out var singleSpirv) &&
-                    TryInspectSpirV(singleSpirv, out uint ver, out uint bound, out var stage, out var ep))
-                {
-                    return
-                    [
-                        new ExtractedShaderStageIr(
-                            stage ?? ShaderStageKind.Vertex,
-                            ShaderIrFormat.SpirV,
-                            singleSpirv,
-                            string.IsNullOrEmpty(ep) ? "main" : ep,
-                            ShaderGpuProgramType.SPIRV,
-                            keywords,
-                            hardwareTier)
-                        {
-                            SpirVVersion = ver,
-                            SpirVBound = bound
-                        }
-                    ];
-                }
-                if (strict)
-                {
-                    throw new InvalidDataException("Failed to decode standalone Vulkan SPIR-V/SMOL-V shader payload.");
-                }
-                return [];
-            }
-
-            // Unity Vulkan snippet table: int32 requirements + up to 6 (offset, size) entries.
-            var stages = new List<ExtractedShaderStageIr>(2);
-            int minOffset = programCode.Length;
-            int pos = 4; // skip requirements int32
-            for (int snippetIndex = 0; snippetIndex < 6 && pos + 8 <= minOffset; snippetIndex++, pos += 8)
-            {
-                int offset = BinaryPrimitives.ReadInt32LittleEndian(programCode.AsSpan(pos, 4));
-                int size = BinaryPrimitives.ReadInt32LittleEndian(programCode.AsSpan(pos + 4, 4));
-                if (size < 0)
-                {
-                    if (strict)
-                    {
-                        throw new InvalidDataException($"Invalid negative Vulkan snippet size at slot {snippetIndex} (offset {offset}, size {size}).");
-                    }
-                    continue;
-                }
-                if (size == 0)
-                {
-                    continue;
-                }
-                if (offset < 0 || offset > programCode.Length - size)
-                {
-                    if (strict)
-                    {
-                        throw new InvalidDataException($"Invalid Vulkan snippet bounds at slot {snippetIndex} (offset {offset}, size {size}).");
-                    }
-                    continue;
-                }
-                if (offset < minOffset)
-                {
-                    minOffset = offset;
-                }
-
-                if (!TryDecodeSmolv(programCode.AsSpan(offset, size), out var spirvBytes))
-                {
-                    if (strict)
-                    {
-                        throw new InvalidDataException($"Failed to decode SMOL-V/SPIR-V payload for Vulkan snippet slot {snippetIndex}.");
-                    }
-                    continue;
-                }
-                if (!TryInspectSpirV(spirvBytes, out uint ver, out uint bound, out var inspectedStage, out var ep))
-                {
-                    if (strict)
-                    {
-                        throw new InvalidDataException($"Invalid SPIR-V module header or instruction stream for Vulkan snippet slot {snippetIndex}.");
-                    }
-                    continue;
-                }
-
-                ShaderStageKind stageKind = inspectedStage ?? snippetIndex switch
-                {
-                    0 => ShaderStageKind.Vertex,
-                    1 => ShaderStageKind.Fragment,
-                    2 => ShaderStageKind.Hull,
-                    3 => ShaderStageKind.Domain,
-                    4 => ShaderStageKind.Geometry,
-                    5 => ShaderStageKind.Compute,
-                    _ => ShaderStageKind.Vertex
-                };
-
-                stages.Add(new ExtractedShaderStageIr(
-                    stageKind,
-                    ShaderIrFormat.SpirV,
-                    spirvBytes,
-                    string.IsNullOrEmpty(ep) ? "main" : ep,
-                    ShaderGpuProgramType.SPIRV,
-                    keywords,
-                    hardwareTier)
-                {
-                    SpirVVersion = ver,
-                    SpirVBound = bound
-                });
-            }
-
+            if (strict && stages.Count == 0 && failure != null) throw failure;
             return stages;
         }
 
@@ -2873,6 +2791,12 @@ namespace AssetStudio
 
             reader = new BinaryReader(new ReadOnlyMemoryStream(segBytes.AsMemory(offset, length)));
             return true;
+        }
+
+        private static void EnsureDecodedCapacity(ref byte[] buffer, int required, int declared)
+        {
+            if (required > buffer.Length)
+                Array.Resize(ref buffer, (int)Math.Min(declared, Math.Max(required, buffer.LongLength * 2)));
         }
 
         private static void WriteU32(byte[] dst, ref int pos, uint value)

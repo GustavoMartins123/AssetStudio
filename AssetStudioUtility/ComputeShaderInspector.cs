@@ -11,7 +11,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
-using Smolv;
 
 namespace AssetStudio
 {
@@ -976,9 +975,7 @@ namespace AssetStudio
                 }
                 if (magic == SmolvMagic)
                 {
-                    var slice = rawCode[offset..].ToArray();
-                    var decoded = SmolvDecoder.Decode(slice);
-                    if (decoded == null || decoded.Length < 20 || (decoded.Length & 3) != 0)
+                    if (!UnityShaderPayload.TryUnpack(rawCode[offset..], out var decoded))
                     {
                         error = "Failed to decode SMOL-V payload to valid SPIR-V.";
                         return false;
