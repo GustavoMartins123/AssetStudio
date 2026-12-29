@@ -3,12 +3,14 @@ using System.Collections.Generic;
 using NumericsVector4 = System.Numerics.Vector4;
 using System.Runtime.InteropServices;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Shaders.SpirV;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace AssetStudio.Tests.Shaders.SpirV;
 
-public sealed class PreviewSpirvTransformTests
+public sealed class PreviewSpirvTransformTests(ITestOutputHelper log)
 {
     internal static byte[] Transform() => TransformMatrix(false);
 
@@ -111,5 +113,53 @@ public sealed class PreviewSpirvTransformTests
                 Assert.Contains(target == ShaderTarget.Hlsl && query.Entry.Name == "transform" ? "mul(" : "*", generated.Value.Text, StringComparison.Ordinal);
             }
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Graphics")]
+    public void AsymmetricTransformAndTintMatchEveryQuadrant()
+    {
+        var vs = new ShaderPreviewStage(Transform(), [], [])
+        {
+            EntryPoint = "transform", VertexChannels = new Dictionary<int, int> { [0] = 0, [4] = 4 }
+        };
+        var ps = new ShaderPreviewStage(Tint(), [], [new("palette", 0, 0, ShaderPreviewTextureDimension.Texture2D)]) { EntryPoint = "tint" };
+        var attributes = ShaderPreviewRenderer.ExtractVertexAttributes(vs, false, false);
+        attributes[1] = attributes[1] with { ByteOffset = 8 };
+        using var device = new OpenGlPreviewDevice(null, false, null, enableProgramBinaryDiskCache: false) { TranslateSpirv = true };
+        using var scope = device.EnterContextScope();
+        log.WriteLine($"{device.ContextCapabilities.Renderer}, {device.ContextCapabilities.VersionString}, software={device.Capabilities.IsSoftwareRenderer}");
+        var state = new ShaderPreviewState { ZWrite = false, ZTest = ShaderPreviewDepth.Off, Cull = ShaderPreviewCull.Off };
+        var desc = new PreviewGraphicsPipelineDesc(vs, ps, state, attributes, 16);
+        var swapped = ps with { Textures = [ps.Textures[0] with { Slot = 1 }] };
+        Assert.Throws<System.IO.InvalidDataException>(() => device.CreateGraphicsPipeline(desc with { Fragment = swapped }));
+        var output = device.CreateTexture(new PreviewTextureDesc(2, 2, PreviewTextureFormat.Rgba32Float,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+        byte[] palette = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+        var input = device.CreateTexture(new PreviewTextureDesc(2, 2, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.ShaderResource), palette, [new PreviewTextureSubresource(0, 16, 8, 16)]);
+        var sampler = device.CreateSampler(new PreviewSamplerDesc(0, 1));
+        // The inverse of (2x+y, 3y-x) applied to the four clip-space corners.
+        NumericsVector4[] mesh = [new(-2f / 7, -3f / 7, 0, 0), new(4f / 7, -1f / 7, 1, 0),
+                           new(2f / 7, 3f / 7, 1, 1), new(-4f / 7, 1f / 7, 0, 1)];
+        var ib = device.CreateBuffer<uint>([0, 1, 2, 0, 2, 3], PreviewBufferKind.Index);
+        NumericsVector4[] Draw(ShaderPreviewStage vertex, NumericsVector4[] geometry)
+        {
+            var pipeline = device.CreateGraphicsPipeline(desc with { Vertex = vertex });
+            var vb = device.CreateBuffer<NumericsVector4>(geometry, PreviewBufferKind.Vertex);
+            device.ClearColor(output, NumericsVector4.Zero);
+            device.SetRenderPass(new PreviewRenderPassDesc(output, default, pipeline, 0, 0, 2, 2));
+            device.SetGeometry(vb, ib, 16, PreviewPrimitiveTopology.TriangleList);
+            device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, input);
+            device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);
+            device.DrawIndexed(6);
+            return MemoryMarshal.Cast<byte, NumericsVector4>(device.ReadPixels(output, 2, 2, PreviewTextureFormat.Rgba32Float).AsSpan()).ToArray();
+        }
+        NumericsVector4[] expected = [new(0.5f, 0, 0, 1), new(0, 0.25f, 0, 1), new(0, 0, 1, 1), new(0.5f, 0.25f, 1, 1)];
+        Assert.Equal(expected, Draw(vs, mesh));
+        Assert.NotEqual(expected, Draw(vs with { Bytecode = TransformMatrix(true) }, mesh));
+        var flipped = Array.ConvertAll(mesh, point => new NumericsVector4(point.X, point.Y, point.Z, 1 - point.W));
+        Assert.Equal(new[] { expected[2], expected[3], expected[0], expected[1] }, Draw(vs, flipped));
+        Assert.Equal(expected, Draw(vs, mesh));
     }
 }

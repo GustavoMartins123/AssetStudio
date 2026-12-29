@@ -112,7 +112,10 @@ internal static class ShaderSceneResultBuilder
         {
             return ShaderExecutionMode.CompatibleTranslation;
         }
-        if (ctx.Reader.Platform is ShaderCompilerPlatform.Vulkan or ShaderCompilerPlatform.D3D12
+        if (ctx.Reader.Platform == ShaderCompilerPlatform.Vulkan)
+            return ShaderPreviewRendererFactory.Default.UsesOpenGlSpirvSource
+                ? ShaderExecutionMode.CompatibleTranslation : ShaderExecutionMode.OriginalNative;
+        if (ctx.Reader.Platform is ShaderCompilerPlatform.D3D12
             or ShaderCompilerPlatform.OpenGLCore or ShaderCompilerPlatform.GLES3Plus
             or ShaderCompilerPlatform.Metal or ShaderCompilerPlatform.WebGPU)
         {

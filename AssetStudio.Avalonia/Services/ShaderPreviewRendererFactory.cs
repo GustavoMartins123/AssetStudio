@@ -49,6 +49,10 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         ParseBackendOverride(Environment.GetEnvironmentVariable(BackendOverrideEnvVar)?.Trim() ?? string.Empty)
         == ShaderPreviewBackendKind.Vulkan;
 
+    internal bool UsesOpenGlSpirvSource =>
+        OpenGl.OpenGlSpirvSource.Requested && ParseBackendOverride(_getOverrideSetting()?.Trim() ?? string.Empty)
+            == ShaderPreviewBackendKind.OpenGL;
+
     internal ShaderPreviewBackendKind? ResolveStartupPreferredBackend()
     {
         string? rawOverride = _getOverrideSetting()?.Trim();
@@ -140,8 +144,10 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         if (scene.HdrpLitPreview is { } preview)
             return new HdrpLitPreviewRenderer(preview, CreateDevice());
         if (scene.Operations.OfType<ShaderPreviewProgramOperation>().SelectMany(operation => operation.Stages)
-            .Any(stage => stage.Bytecode.AsSpan().StartsWith("\x03\x02#\x07"u8)))
+            .Any(stage => PreviewSpirv.IsModule(stage.Bytecode)))
         {
+            if (UsesOpenGlSpirvSource)
+                return new ShaderPreviewRenderer(scene, CreateDevice());
             var requested = _getOverrideSetting()?.Trim();
             if (!string.IsNullOrEmpty(requested) && ParseBackendOverride(requested) != ShaderPreviewBackendKind.Vulkan)
                 throw new NotSupportedException($"Native SPIR-V conflicts with {BackendOverrideEnvVar}={requested}.");
@@ -451,7 +457,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         }
     }
 
-    private static ShaderPreviewBackendKind? ParseBackendOverride(string value)
+    internal static ShaderPreviewBackendKind? ParseBackendOverride(string value)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
@@ -492,7 +498,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         return null;
     }
 
-    private static IReadOnlyList<ShaderPreviewBackendRegistration> GetAllBuiltInBackends()
+    internal static IReadOnlyList<ShaderPreviewBackendRegistration> GetAllBuiltInBackends()
     {
         var registered = GetRegisteredBackends();
         if (registered.Any(item => item.Kind == ShaderPreviewBackendKind.Direct3D11))

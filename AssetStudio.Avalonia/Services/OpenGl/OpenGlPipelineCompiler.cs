@@ -148,7 +148,9 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             ForceLayerArrayOutput: desc.OutputArraySize > 1,
             HasAppendBuffer: desc.IsBokehCollect,
             SharedFragmentTexturesDigest: sharedTexturesDigest,
-            TranslatorVersion: hasNativeGlsl ? "native-glsl-v1" : DxbcToGlslTranslator.DxbcToGlslTranslatorVersion);
+            TranslatorVersion: hasNativeGlsl
+                ? PreviewSpirv.IsModule(desc.Vertex.Bytecode) ? OpenGlSpirvSource.Version : "native-glsl-v1"
+                : DxbcToGlslTranslator.DxbcToGlslTranslatorVersion);
 
         long start = Stopwatch.GetTimestamp();
         if (!_graphicsProgramCache.TryGetValue(cacheKey, out var cached))
@@ -170,7 +172,9 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         try
         {
             var resolvedAttrs = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
-            var attributeBindings = BuildVertexAttributeBindings(cached.Translated.VertexInputs, resolvedAttrs);
+            var attributeBindings = hasNativeGlsl && PreviewSpirv.IsModule(desc.Vertex.Bytecode)
+                ? BuildSpirvAttributeBindings(resolvedAttrs)
+                : BuildVertexAttributeBindings(cached.Translated.VertexInputs, resolvedAttrs);
             vao = _gl.GenVertexArray();
             _gl.CheckError("CreateGraphicsPipeline");
 
@@ -278,6 +282,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             {
                 shareHub.Telemetry.RecordUiThreadCheck();
                 long compileStart = Stopwatch.GetTimestamp();
+                AssetStudio.Shaders.SpirV.ShaderTiming.Mark("compile.begin");
                 compiledShaders.Add(_gl.CompileShaderStage(GlDispatchTable.GL_VERTEX_SHADER, translated.Vertex.GlslSource));
                 if (translated.TessControl != null)
                 {
@@ -302,7 +307,10 @@ internal sealed unsafe class OpenGlPipelineCompiler(
                     compiledShaders.Add(_gl.CompileShaderStage(GlDispatchTable.GL_FRAGMENT_SHADER, emptyFs));
                 }
 
+                AssetStudio.Shaders.SpirV.ShaderTiming.Mark("compile.end");
+                AssetStudio.Shaders.SpirV.ShaderTiming.Mark("link.begin");
                 program = _gl.LinkProgramStages(CollectionsMarshal.AsSpan(compiledShaders), retrievableBinary: _useProgramBinaryDiskCache);
+                AssetStudio.Shaders.SpirV.ShaderTiming.Mark("link.end");
                 _programsCompiled++;
                 long compileElapsed = Stopwatch.GetTimestamp() - compileStart;
                 CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Pipeline, rebuildMs: (compileElapsed * 1000.0) / Stopwatch.Frequency);
@@ -582,6 +590,20 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             _gl.UseProgram(0);
         }
         return bindless?.ToArray();
+    }
+
+    private static VertexAttributeSlot[] BuildSpirvAttributeBindings(PreviewVertexAttribute[] attributes)
+    {
+        var result = new VertexAttributeSlot[attributes.Length];
+        for (int i = 0; i < attributes.Length; i++)
+        {
+            var a = attributes[i];
+            int location = a.Location ?? throw new System.IO.InvalidDataException("Missing SPIR-V input location.");
+            var component = a.Format != PreviewVertexAttributeFormat.UInt32 ? DxbcComponentType.Float32
+                : a.Signed ? DxbcComponentType.SInt32 : DxbcComponentType.UInt32;
+            result[i] = new VertexAttributeSlot(location, a.ComponentCount, a.ByteOffset, a.InputSlot, a.Format, component);
+        }
+        return result;
     }
 
     private static VertexAttributeSlot[] BuildVertexAttributeBindings(

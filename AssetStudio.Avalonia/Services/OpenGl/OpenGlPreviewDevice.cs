@@ -402,6 +402,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     }
     public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.OpenGL;
     public PreviewDeviceCapabilities Capabilities { get; }
+    internal bool TranslateSpirv { get; init; } = OpenGlSpirvSource.Requested;
+    bool IShaderPreviewDevice.TranslatesSpirvGraphics => TranslateSpirv;
 
     internal bool UsesNativeGlCompute => _profile.SupportsComputeShaders;
     internal GlslTargetProfile TargetProfile => _profile;
@@ -1034,6 +1036,13 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc)
     {
+        AssetStudio.Shaders.SpirV.ShaderTiming.Mark("pipeline.begin");
+        if (TranslateSpirv && desc.NativeVertex == null && PreviewSpirv.IsModule(desc.Vertex.Bytecode))
+        {
+            if (!_supportsPerTargetBlend && desc.EffectiveColorTargetCount > 1)
+                throw new NotSupportedException("The OpenGL source diagnostic requires independent color masks for multiple attachments.");
+            desc = OpenGlSpirvSource.Prepare(desc, _shareHub, Capabilities, _caps.SupportsGl45);
+        }
         bool programBindingsInitialized = false;
         try
         {
@@ -1041,6 +1050,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
         finally
         {
+            AssetStudio.Shaders.SpirV.ShaderTiming.Mark("pipeline.end");
             if (programBindingsInitialized)
             {
                 _shadowProgram = 0;

@@ -47,6 +47,7 @@ internal static class ShaderPreparationPipeline
 
         // 13. Camera texture discovery, noise resources, operation graph & input/texture validation
         ResourceAndBindingValidationStage.Execute(ctx);
+        PreviewSpirv.Prepare(ctx);
 
         // 14. Pre-animation auxiliary passes (DecalEmissive, DepthNormals, HDRP Depth/Distortion, ShadowCaster, ForwardAdd)
         AuxiliaryPassesStage.PreparePreAnimationAuxiliaryPasses(ctx);

@@ -16,6 +16,29 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         bool SingleThreaded = false)
     {
         public static SharedPreviewDeviceKey Default => new(null, null, false);
+
+        internal bool TranslateSpirv { get; init; }
+
+        internal SharedPreviewDeviceKey ForPreview(string? setting, bool nativeSpirv, bool requestSource)
+        {
+            var backend = PreferredBackend;
+            if (!string.IsNullOrWhiteSpace(setting))
+            {
+                var requested = ShaderPreviewRendererFactory.ParseBackendOverride(setting.Trim())
+                    ?? throw new NotSupportedException($"Unknown preview backend '{setting}'.");
+                if (backend.HasValue && backend != requested)
+                    throw new NotSupportedException($"Preview backend '{requested}' conflicts with '{backend}'.");
+                backend = requested;
+            }
+            bool translate = backend == ShaderPreviewBackendKind.OpenGL && requestSource;
+            if (nativeSpirv && !translate)
+            {
+                if (backend.HasValue && backend != ShaderPreviewBackendKind.Vulkan)
+                    throw new NotSupportedException($"Native SPIR-V conflicts with preview backend '{backend}'.");
+                backend = ShaderPreviewBackendKind.Vulkan;
+            }
+            return this with { PreferredBackend = backend, TranslateSpirv = translate };
+        }
     }
 
     public sealed class SharedPreviewDevicePool : IDisposable
@@ -57,6 +80,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         private readonly Dictionary<long, IDisposable> _deviceTelemetryRegistrations = new();
         private readonly Dictionary<long, long> _lastKnownDeviceBytes = new();
         private readonly Func<SharedPreviewDeviceKey, IShaderPreviewDevice> _deviceFactory;
+        private readonly bool _usesBuiltInDevices;
         private readonly Func<bool> _isAvailableProbe;
         private readonly Func<ShaderPreviewBackendKind?> _preferredBackendProbe;
         private readonly Func<string?> _preferredBackendNameProbe;
@@ -79,6 +103,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 static () => ShaderPreviewRendererFactory.Default.PreferredBackend,
                 static () => ShaderPreviewRendererFactory.Default.PreferredBackendName)
         {
+            _usesBuiltInDevices = true;
         }
 
         internal SharedPreviewDevicePool(Func<IShaderPreviewDevice> deviceFactory)
@@ -469,6 +494,12 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         public SharedPreviewDeviceLease AcquireLease(SharedPreviewDeviceKey key = default)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            if (_usesBuiltInDevices && !key.PreferredBackend.HasValue)
+            {
+                key = key.ForPreview(
+                    Environment.GetEnvironmentVariable(ShaderPreviewRendererFactory.BackendOverrideEnvVar),
+                    nativeSpirv: false, OpenGl.OpenGlSpirvSource.Requested);
+            }
 
             PooledDeviceEntry? reused = null;
             lock (_poolLock)
@@ -999,7 +1030,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
             if (key.PreferredBackend.HasValue)
             {
-                var explicitBackend = ShaderPreviewRendererFactory.GetRegisteredBackends()
+                var explicitBackend = ShaderPreviewRendererFactory.GetAllBuiltInBackends()
                     .FirstOrDefault(b => b.Kind == key.PreferredBackend.Value);
                 if (explicitBackend != null)
                 {
@@ -1009,8 +1040,15 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         return new D3D11PreviewDevice(key.AdapterLuid, key.SingleThreaded);
                     }
 
-                    return explicitBackend.CreateDevice();
+                    var device = explicitBackend.CreateDevice();
+                    if (device.TranslatesSpirvGraphics != key.TranslateSpirv)
+                    {
+                        device.Dispose();
+                        throw new InvalidOperationException("The OpenGL source setting changed during device creation.");
+                    }
+                    return device;
                 }
+                throw new PlatformNotSupportedException($"Preview backend '{key.PreferredBackend}' is not registered.");
             }
 
             return ShaderPreviewRendererFactory.Default.CreateDevice(key.AdapterLuid, key.SingleThreaded);
@@ -1045,10 +1083,16 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             public IShaderPreviewRenderer Create(ShaderPreviewScene scene)
             {
                 ArgumentNullException.ThrowIfNull(scene);
+                var requested = Environment.GetEnvironmentVariable(ShaderPreviewRendererFactory.BackendOverrideEnvVar);
+                bool hasSpirV = scene.HdrpLitPreview == null && scene.Operations
+                    .OfType<ShaderPreviewProgramOperation>()
+                    .SelectMany(static operation => operation.Stages)
+                    .Any(static stage => PreviewSpirv.IsModule(stage.Bytecode));
+                var leaseKey = _defaultKey.ForPreview(requested, hasSpirV, OpenGl.OpenGlSpirvSource.Requested);
 
                 if (scene.HdrpLitPreview is { } hdrpPreview)
                 {
-                    var hdrpLease = _pool.AcquireLease(_defaultKey);
+                    var hdrpLease = _pool.AcquireLease(leaseKey);
                     try
                     {
                         return new HdrpLitPreviewRenderer(hdrpPreview, hdrpLease.Device);
@@ -1058,32 +1102,6 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         hdrpLease.Dispose();
                         throw;
                     }
-                }
-
-                bool hasSpirV = scene.Operations
-                    .OfType<ShaderPreviewProgramOperation>()
-                    .SelectMany(static operation => operation.Stages)
-                    .Any(static stage => stage.Bytecode.AsSpan().StartsWith("\x03\x02#\x07"u8));
-
-                var leaseKey = _defaultKey;
-                if (hasSpirV)
-                {
-                    if (_defaultKey.PreferredBackend.HasValue
-                        && _defaultKey.PreferredBackend.Value != ShaderPreviewBackendKind.Vulkan)
-                    {
-                        throw new NotSupportedException(
-                            $"Native SPIR-V conflicts with explicitly configured backend '{_defaultKey.PreferredBackend.Value}'.");
-                    }
-
-                    var requested = Environment.GetEnvironmentVariable(ShaderPreviewRendererFactory.BackendOverrideEnvVar)?.Trim();
-                    if (!string.IsNullOrEmpty(requested)
-                        && ParseBackendOverride(requested) != ShaderPreviewBackendKind.Vulkan)
-                    {
-                        throw new NotSupportedException(
-                            $"Native SPIR-V conflicts with {ShaderPreviewRendererFactory.BackendOverrideEnvVar}={requested}.");
-                    }
-
-                    leaseKey = _defaultKey with { PreferredBackend = ShaderPreviewBackendKind.Vulkan };
                 }
 
                 var lease = _pool.AcquireLease(leaseKey);
@@ -1096,48 +1114,6 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     lease.Dispose();
                     throw;
                 }
-            }
-
-            private static ShaderPreviewBackendKind? ParseBackendOverride(string value)
-            {
-                if (string.IsNullOrWhiteSpace(value))
-                {
-                    return null;
-                }
-
-                if (value.Equals("d3d11", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("direct3d11", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("dx11", StringComparison.OrdinalIgnoreCase))
-                {
-                    return ShaderPreviewBackendKind.Direct3D11;
-                }
-
-                if (value.Equals("opengl", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("gl", StringComparison.OrdinalIgnoreCase))
-                {
-                    return ShaderPreviewBackendKind.OpenGL;
-                }
-
-                if (value.Equals("vulkan", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("vk", StringComparison.OrdinalIgnoreCase))
-                {
-                    return ShaderPreviewBackendKind.Vulkan;
-                }
-
-                if (value.Equals("d3d12", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("direct3d12", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("dx12", StringComparison.OrdinalIgnoreCase))
-                {
-                    return ShaderPreviewBackendKind.Direct3D12;
-                }
-
-                if (value.Equals("metal", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("mtl", StringComparison.OrdinalIgnoreCase))
-                {
-                    return ShaderPreviewBackendKind.Metal;
-                }
-
-                return null;
             }
         }
     }
@@ -1240,6 +1216,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             public string BackendName => _inner.BackendName;
             public ShaderPreviewBackendKind BackendKind => _inner.BackendKind;
             public PreviewDeviceCapabilities Capabilities => _inner.Capabilities;
+            public bool TranslatesSpirvGraphics => _inner.TranslatesSpirvGraphics;
 
             public IDisposable EnterContextScope()
             {

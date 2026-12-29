@@ -510,9 +510,13 @@ internal sealed class ShaderPreviewSceneCache
     }
 
     internal static ShaderPreviewBackendKind ResolveRequestedBackend(ShaderPreviewBackendKind? preferredBackend = null) =>
-        (preferredBackend ?? ShaderPreviewRendererFactory.Default.PreferredBackend) == ShaderPreviewBackendKind.Vulkan
-            ? ShaderPreviewBackendKind.Vulkan
-            : ShaderPreviewBackendKind.Direct3D11;
+        (preferredBackend ?? ShaderPreviewRendererFactory.Default.PreferredBackend) switch
+        {
+            ShaderPreviewBackendKind.Vulkan => ShaderPreviewBackendKind.Vulkan,
+            ShaderPreviewBackendKind.OpenGL when ShaderPreviewRendererFactory.Default.UsesOpenGlSpirvSource =>
+                ShaderPreviewBackendKind.Vulkan,
+            _ => ShaderPreviewBackendKind.Direct3D11
+        };
 
     internal static ShaderPreviewBackendKind ResolveEffectiveReaderBackend(
         Shader shader,

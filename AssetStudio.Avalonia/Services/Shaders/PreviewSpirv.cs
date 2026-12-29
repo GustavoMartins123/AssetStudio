@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Shaders.Preparation;
 using AssetStudio.Shaders.SpirV;
@@ -33,6 +34,43 @@ internal static class PreviewSpirv
 
     internal static bool IsModule(ReadOnlySpan<byte> data) =>
         data.Length >= sizeof(uint) && BinaryPrimitives.ReadUInt32LittleEndian(data) is 0x07230203 or 0x03022307;
+
+    internal static void Prepare(ShaderPreparationContext context)
+    {
+        for (int i = 0; i < context.Operations.Count; i++)
+        {
+            if (context.Operations[i] is not ShaderPreviewDraw draw || !IsModule(draw.Pass.Vertex.Bytecode))
+                continue;
+            context.CancellationToken.ThrowIfCancellationRequested();
+            var pass = PrepareSamplers(draw.Pass);
+            if (!ReferenceEquals(pass, draw.Pass))
+                context.Operations[i] = draw with { Pass = pass };
+            ValidatePass(pass);
+            bool diagnostic = ShaderPreviewRendererFactory.Default.UsesOpenGlSpirvSource;
+            if (diagnostic)
+            {
+                OpenGlSpirvSource.Emit(pass.Vertex, ShaderPreviewProgramKind.Vertex, ShaderArtifactShareHub.Default);
+                context.CancellationToken.ThrowIfCancellationRequested();
+                OpenGlSpirvSource.Emit(pass.Fragment, ShaderPreviewProgramKind.Pixel, ShaderArtifactShareHub.Default);
+            }
+            string mode = diagnostic ? "GLSL 4.50 diagnostic requested" : "native Vulkan program selected";
+            context.Diagnostics.RecordDiagnostic("shader.spirv", "SPIR-V",
+                $"{pass.ShaderName} {pass.LightMode} [{string.Join(", ", pass.Keywords)}] {pass.Vertex.EntryPoint}/{pass.Fragment.EntryPoint} – {mode}.",
+                ShaderPreparationDiagnosticSeverity.Info, pass.PassName);
+        }
+    }
+
+    private static LegacyShaderPreviewPass PrepareSamplers(LegacyShaderPreviewPass pass)
+    {
+        var vertex = PrepareSamplers(pass.Vertex, ShaderPreviewProgramKind.Vertex);
+        var fragment = PrepareSamplers(pass.Fragment, ShaderPreviewProgramKind.Pixel);
+        var hull = pass.Hull == null ? null : PrepareSamplers(pass.Hull, ShaderPreviewProgramKind.Hull);
+        var domain = pass.Domain == null ? null : PrepareSamplers(pass.Domain, ShaderPreviewProgramKind.Domain);
+        var geometry = pass.Geometry == null ? null : PrepareSamplers(pass.Geometry, ShaderPreviewProgramKind.Geometry);
+        return ReferenceEquals(vertex, pass.Vertex) && ReferenceEquals(fragment, pass.Fragment) &&
+            ReferenceEquals(hull, pass.Hull) && ReferenceEquals(domain, pass.Domain) && ReferenceEquals(geometry, pass.Geometry)
+            ? pass : pass with { Vertex = vertex, Fragment = fragment, Hull = hull, Domain = domain, Geometry = geometry };
+    }
 
     internal static ShaderPreviewStage PrepareSamplers(ShaderPreviewStage stage, ShaderPreviewProgramKind kind)
     {
