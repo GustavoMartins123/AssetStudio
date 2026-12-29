@@ -16,7 +16,6 @@ namespace AssetStudio.Avalonia
     {
         internal const float WalkCharacterOutlineBaseWidth = 0.0033f;
         internal const float WalkDepthOcclusionCorridorRebuildThresholdMeters = 6.0f;
-        internal const int MaxWalkCharacterLocalLights = WalkLighting.MaxWalkCharacterLocalLights;
 
         internal static string WalkCharacterOutlineVertexShaderSource => vsSceneWalkCharacterOutlineSource;
         internal static string WalkCharacterOutlineFragmentShaderSource => fsSceneWalkCharacterOutlineSource;
@@ -24,16 +23,21 @@ namespace AssetStudio.Avalonia
 
         private int pgmSceneWalkCharacterID;
         private bool sceneWalkCharacterCompileAttempted;
-        private int uniformWalkCharBones = -1;
+        private int uniformWalkCharBonePalette = -1;
+        private int uniformWalkCharBoneCount = -1;
+        private int uniformWalkCharBoneTexRowBones = -1;
         private int uniformWalkCharModel = -1;
         private int uniformWalkCharView = -1;
         private int uniformWalkCharProj = -1;
         private int uniformWalkCharCamPos = -1;
+        private int uniformWalkCharCamForward = -1;
         private int uniformWalkCharBaseColorFactor = -1;
         private int uniformWalkCharMetallicRoughness = -1;
         private int uniformWalkCharHasBaseColorMap = -1;
         private int uniformWalkCharHasMrMap = -1;
         private int uniformWalkCharHasNormalMap = -1;
+        private int uniformWalkCharAlphaMode = -1;
+        private int uniformWalkCharAlphaCutoff = -1;
         private int uniformWalkCharBaseColorMap = -1;
         private int uniformWalkCharMrMap = -1;
         private int uniformWalkCharNormalMap = -1;
@@ -44,23 +48,50 @@ namespace AssetStudio.Avalonia
         private int uniformWalkCharMaterialRegion = -1;
         private int uniformWalkCharShadingMode = -1;
         private int uniformWalkCharLocalLightCount = -1;
-        private int uniformWalkCharLocalLightPosRange = -1;
-        private int uniformWalkCharLocalLightColor = -1;
-        private readonly float[] walkLocalLightPosRangeFloats = new float[MaxWalkCharacterLocalLights * 4];
-        private readonly float[] walkLocalLightColorFloats = new float[MaxWalkCharacterLocalLights * 3];
+        private int uniformWalkCharLocalLightTexRowLights = -1;
+        private int uniformWalkCharLocalLights = -1;
+        private int uniformWalkCharFogMode = -1;
+        private int uniformWalkCharFogParams = -1;
+        private int uniformWalkCharFogColor = -1;
+        private readonly System.Collections.Generic.List<Scene3DWalkAvatarLocalLight> walkLocalLightsList = new();
+        private readonly System.Collections.Generic.List<(int BatchIndex, float DistanceSq)> walkTransparentBatchOrder = new();
+        private int sceneWalkBonePaletteTex;
+        private int sceneWalkBoneTexWidth;
+        private int sceneWalkBoneTexHeight;
+        private int sceneWalkBoneTexRowBones;
+        private float[] sceneWalkBoneUploadScratch = System.Array.Empty<float>();
+        private int sceneWalkLocalLightsTex;
+        private int sceneWalkLocalLightsTexWidth;
+        private int sceneWalkLocalLightsTexHeight;
+        private int sceneWalkLocalLightsTexRowLights;
+        private float[] sceneWalkLocalLightsUploadScratch = System.Array.Empty<float>();
+        private int sceneWalkMaxTextureSize;
+        private int sceneWalkUploadedMorphHash;
+        private float[] sceneWalkMorphInterleavedScratch = System.Array.Empty<float>();
+        private System.Numerics.Vector3[] sceneWalkMorphPosScratch = System.Array.Empty<System.Numerics.Vector3>();
+        private System.Numerics.Vector3[] sceneWalkMorphNrmScratch = System.Array.Empty<System.Numerics.Vector3>();
+        private System.Numerics.Vector3[] sceneWalkMorphSmoothScratch = System.Array.Empty<System.Numerics.Vector3>();
 
         private int pgmSceneWalkCharacterOutlineID;
         private bool sceneWalkCharacterOutlineCompileAttempted;
-        private int uniformWalkOutlineBones = -1;
+        private int uniformWalkOutlineBonePalette = -1;
+        private int uniformWalkOutlineBoneCount = -1;
+        private int uniformWalkOutlineBoneTexRowBones = -1;
         private int uniformWalkOutlineModel = -1;
         private int uniformWalkOutlineView = -1;
         private int uniformWalkOutlineProj = -1;
         private int uniformWalkOutlineCamPos = -1;
+        private int uniformWalkOutlineCamForward = -1;
         private int uniformWalkOutlineWidth = -1;
         private int uniformWalkOutlineMaterialRegion = -1;
         private int uniformWalkOutlineBaseColorFactor = -1;
         private int uniformWalkOutlineHasBaseColorMap = -1;
+        private int uniformWalkOutlineAlphaMode = -1;
+        private int uniformWalkOutlineAlphaCutoff = -1;
         private int uniformWalkOutlineBaseColorMap = -1;
+        private int uniformWalkOutlineFogMode = -1;
+        private int uniformWalkOutlineFogParams = -1;
+        private int uniformWalkOutlineFogColor = -1;
 
         private Scene3DWalkCharacterAsset? sceneWalkCharacterAsset;
         private Scene3DWalkCharacterAnimator? sceneWalkCharacterAnimator;
@@ -346,7 +377,7 @@ namespace AssetStudio.Avalonia
             try
             {
                 string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
-                string precision = isGles ? "precision highp float;" : "";
+                string precision = isGles ? "precision highp float;\nprecision highp sampler2D;" : "";
                 pgmSceneWalkCharacterID = CreateShaderProgram(
                     glslVersion,
                     precision,
@@ -354,16 +385,21 @@ namespace AssetStudio.Avalonia
                     fsSceneWalkCharacterSource,
                     nameof(pgmSceneWalkCharacterID));
 
-                uniformWalkCharBones = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uBones");
+                uniformWalkCharBonePalette = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uBonePalette");
+                uniformWalkCharBoneCount = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uBoneCount");
+                uniformWalkCharBoneTexRowBones = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uBoneTexRowBones");
                 uniformWalkCharModel = GL.GetUniformLocation(pgmSceneWalkCharacterID, "modelMatrix");
                 uniformWalkCharView = GL.GetUniformLocation(pgmSceneWalkCharacterID, "viewMatrix");
                 uniformWalkCharProj = GL.GetUniformLocation(pgmSceneWalkCharacterID, "projMatrix");
                 uniformWalkCharCamPos = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uCameraPos");
+                uniformWalkCharCamForward = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uCameraForward");
                 uniformWalkCharBaseColorFactor = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uBaseColorFactor");
                 uniformWalkCharMetallicRoughness = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uMetallicRoughness");
                 uniformWalkCharHasBaseColorMap = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uHasBaseColorMap");
                 uniformWalkCharHasMrMap = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uHasMetallicRoughnessMap");
                 uniformWalkCharHasNormalMap = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uHasNormalMap");
+                uniformWalkCharAlphaMode = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uAlphaMode");
+                uniformWalkCharAlphaCutoff = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uAlphaCutoff");
                 uniformWalkCharBaseColorMap = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uBaseColorMap");
                 uniformWalkCharMrMap = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uMetallicRoughnessMap");
                 uniformWalkCharNormalMap = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uNormalMap");
@@ -374,16 +410,11 @@ namespace AssetStudio.Avalonia
                 uniformWalkCharMaterialRegion = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uMaterialRegion");
                 uniformWalkCharShadingMode = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uShadingMode");
                 uniformWalkCharLocalLightCount = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uLocalLightCount");
-                uniformWalkCharLocalLightPosRange = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uLocalLightPosRange");
-                if (uniformWalkCharLocalLightPosRange < 0)
-                {
-                    uniformWalkCharLocalLightPosRange = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uLocalLightPosRange[0]");
-                }
-                uniformWalkCharLocalLightColor = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uLocalLightColor");
-                if (uniformWalkCharLocalLightColor < 0)
-                {
-                    uniformWalkCharLocalLightColor = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uLocalLightColor[0]");
-                }
+                uniformWalkCharLocalLightTexRowLights = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uLocalLightTexRowLights");
+                uniformWalkCharLocalLights = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uLocalLights");
+                uniformWalkCharFogMode = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uFogMode");
+                uniformWalkCharFogParams = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uFogParams");
+                uniformWalkCharFogColor = GL.GetUniformLocation(pgmSceneWalkCharacterID, "uFogColor");
             }
             catch (Exception ex)
             {
@@ -397,23 +428,31 @@ namespace AssetStudio.Avalonia
                 try
                 {
                     string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
-                    string precision = isGles ? "precision highp float;" : "";
+                    string precision = isGles ? "precision highp float;\nprecision highp sampler2D;" : "";
                     pgmSceneWalkCharacterOutlineID = CreateShaderProgram(
                         glslVersion,
                         precision,
                         vsSceneWalkCharacterOutlineSource,
                         fsSceneWalkCharacterOutlineSource,
                         nameof(pgmSceneWalkCharacterOutlineID));
-                    uniformWalkOutlineBones = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uBones");
+                    uniformWalkOutlineBonePalette = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uBonePalette");
+                    uniformWalkOutlineBoneCount = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uBoneCount");
+                    uniformWalkOutlineBoneTexRowBones = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uBoneTexRowBones");
                     uniformWalkOutlineModel = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "modelMatrix");
                     uniformWalkOutlineView = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "viewMatrix");
                     uniformWalkOutlineProj = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "projMatrix");
                     uniformWalkOutlineCamPos = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uCameraPos");
+                    uniformWalkOutlineCamForward = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uCameraForward");
                     uniformWalkOutlineWidth = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uOutlineWidth");
                     uniformWalkOutlineMaterialRegion = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uMaterialRegion");
                     uniformWalkOutlineBaseColorFactor = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uBaseColorFactor");
                     uniformWalkOutlineHasBaseColorMap = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uHasBaseColorMap");
+                    uniformWalkOutlineAlphaMode = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uAlphaMode");
+                    uniformWalkOutlineAlphaCutoff = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uAlphaCutoff");
                     uniformWalkOutlineBaseColorMap = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uBaseColorMap");
+                    uniformWalkOutlineFogMode = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uFogMode");
+                    uniformWalkOutlineFogParams = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uFogParams");
+                    uniformWalkOutlineFogColor = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uFogColor");
                 }
                 catch
                 {
@@ -454,8 +493,13 @@ namespace AssetStudio.Avalonia
                         BufferTarget.ArrayBuffer,
                         (IntPtr)(verts.Length * sizeof(float)),
                         (IntPtr)vPtr,
-                        BufferUsageHint.StaticDraw);
+                        asset.HasMorphTargets ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
                 }
+            }
+            if (asset.HasMorphTargets)
+            {
+                sceneWalkMorphInterleavedScratch = verts.ToArray();
+                sceneWalkUploadedMorphHash = sceneWalkCharacterAnimator?.MorphStateHash ?? 0;
             }
 
             int strideBytes = Scene3DWalkCharacterAsset.VertexFloatStride * sizeof(float);
@@ -553,6 +597,155 @@ namespace AssetStudio.Avalonia
             return true;
         }
 
+        private void UploadWalkDataTextureRgba32F(
+            ref int texId,
+            ref int texW,
+            ref int texH,
+            ref int itemsPerRow,
+            ref float[] uploadScratch,
+            int itemCount,
+            ReadOnlySpan<float> rgbaData)
+        {
+            if (sceneWalkMaxTextureSize <= 0)
+            {
+                GL.GetInteger(GetPName.MaxTextureSize, out int maxSz);
+                sceneWalkMaxTextureSize = Math.Max(64, maxSz);
+            }
+
+            int safeItems = Math.Max(1, itemCount);
+            int perRow = Math.Max(1, Math.Min(safeItems, sceneWalkMaxTextureSize / 4));
+            int rows = (safeItems + perRow - 1) / perRow;
+            int width = perRow * 4;
+            int totalFloats = width * rows * 4;
+            if (uploadScratch.Length < totalFloats)
+            {
+                Array.Resize(ref uploadScratch, totalFloats);
+            }
+            Array.Clear(uploadScratch, 0, totalFloats);
+            int copyLen = Math.Min(rgbaData.Length, totalFloats);
+            if (copyLen > 0)
+            {
+                rgbaData.Slice(0, copyLen).CopyTo(uploadScratch);
+            }
+
+            bool realloc = texId == 0 || texW != width || texH != rows;
+            if (texId == 0)
+            {
+                texId = GL.GenTexture();
+            }
+            GL.BindTexture(TextureTarget.Texture2D, texId);
+            if (realloc)
+            {
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+                unsafe
+                {
+                    fixed (float* ptr = uploadScratch)
+                    {
+                        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, width, rows, 0, PixelFormat.Rgba, PixelType.Float, (IntPtr)ptr);
+                    }
+                }
+                texW = width;
+                texH = rows;
+            }
+            else
+            {
+                unsafe
+                {
+                    fixed (float* ptr = uploadScratch)
+                    {
+                        GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, width, rows, PixelFormat.Rgba, PixelType.Float, (IntPtr)ptr);
+                    }
+                }
+            }
+            itemsPerRow = perRow;
+        }
+
+        private void SyncWalkGlMorphVerticesIfDirty(Scene3DWalkCharacterAsset asset, Scene3DWalkCharacterAnimator animator)
+        {
+            if (!asset.HasMorphTargets || sceneWalkCharacterVbo == 0)
+            {
+                return;
+            }
+            int hash = animator.MorphStateHash;
+            if (hash == sceneWalkUploadedMorphHash)
+            {
+                return;
+            }
+            int vCount = asset.VertexCount;
+            if (sceneWalkMorphPosScratch.Length < vCount)
+            {
+                sceneWalkMorphPosScratch = new System.Numerics.Vector3[vCount];
+                sceneWalkMorphNrmScratch = new System.Numerics.Vector3[vCount];
+                sceneWalkMorphSmoothScratch = new System.Numerics.Vector3[vCount];
+            }
+            asset.ApplyMorphWeightsToPositionsAndNormals(
+                animator.MorphWeights,
+                sceneWalkMorphPosScratch,
+                sceneWalkMorphNrmScratch,
+                sceneWalkMorphSmoothScratch);
+            int requiredFloats = vCount * Scene3DWalkCharacterAsset.VertexFloatStride;
+            if (sceneWalkMorphInterleavedScratch.Length < requiredFloats)
+            {
+                return;
+            }
+            for (int v = 0; v < vCount; v++)
+            {
+                int o = v * Scene3DWalkCharacterAsset.VertexFloatStride;
+                var p = sceneWalkMorphPosScratch[v];
+                var n = sceneWalkMorphNrmScratch[v];
+                var sn = sceneWalkMorphSmoothScratch[v];
+                sceneWalkMorphInterleavedScratch[o + 0] = p.X;
+                sceneWalkMorphInterleavedScratch[o + 1] = p.Y;
+                sceneWalkMorphInterleavedScratch[o + 2] = p.Z;
+                sceneWalkMorphInterleavedScratch[o + 3] = n.X;
+                sceneWalkMorphInterleavedScratch[o + 4] = n.Y;
+                sceneWalkMorphInterleavedScratch[o + 5] = n.Z;
+                sceneWalkMorphInterleavedScratch[o + 16] = sn.X;
+                sceneWalkMorphInterleavedScratch[o + 17] = sn.Y;
+                sceneWalkMorphInterleavedScratch[o + 18] = sn.Z;
+            }
+            GL.BindBuffer(BufferTarget.ArrayBuffer, sceneWalkCharacterVbo);
+            unsafe
+            {
+                fixed (float* vPtr = sceneWalkMorphInterleavedScratch)
+                {
+                    GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, (IntPtr)(requiredFloats * sizeof(float)), (IntPtr)vPtr);
+                }
+            }
+            sceneWalkUploadedMorphHash = hash;
+        }
+
+        private void ResolveWalkGlFogParams(
+            out int fogMode,
+            out System.Numerics.Vector4 fogParams,
+            out System.Numerics.Vector4 fogColor)
+        {
+            fogMode = 0;
+            fogParams = System.Numerics.Vector4.Zero;
+            fogColor = System.Numerics.Vector4.Zero;
+            var env = activeSceneSnapshot?.Environment;
+            if (env is not { FogEnabled: true } || activeSceneViewModel?.EnableSceneFog == false)
+            {
+                return;
+            }
+
+            static float ToLin(float c) => !float.IsFinite(c) || c <= 0f ? 0f : (c <= 0.04045f ? c / 12.92f : MathF.Pow((c + 0.055f) / 1.055f, 2.4f));
+            fogMode = env.FogMode is >= 1 and <= 3 ? env.FogMode : 3;
+            float density = float.IsFinite(env.FogDensity) ? MathF.Max(0f, env.FogDensity) : 0.01f;
+            float start = float.IsFinite(env.LinearFogStart) ? env.LinearFogStart : 0f;
+            float end = float.IsFinite(env.LinearFogEnd) ? env.LinearFogEnd : 300f;
+            float invRange = MathF.Abs(end - start) > 1e-4f ? (1f / (end - start)) : 0f;
+            fogParams = new System.Numerics.Vector4(
+                density / MathF.Sqrt(MathF.Log(2f)),
+                density / MathF.Log(2f),
+                -invRange,
+                end * invRange);
+            fogColor = new System.Numerics.Vector4(ToLin(env.FogColor.X), ToLin(env.FogColor.Y), ToLin(env.FogColor.Z), 1f);
+        }
+
         private bool TryRenderScene3DWalkCharacter(
             ref Matrix4 glView,
             ref Matrix4 glProj,
@@ -576,10 +769,82 @@ namespace AssetStudio.Avalonia
                 return false;
             }
 
-            var glModel = ToOpenTkMatrix(asset.LocalNormalizationMatrix * sceneWalkController.ComputeAvatarWorldMatrix());
+            SyncWalkGlMorphVerticesIfDirty(asset, animator);
+
+            var avatarWorldRH = asset.LocalNormalizationMatrix * sceneWalkController.ComputeAvatarWorldMatrix();
+            float avatarDet3 =
+                avatarWorldRH.M11 * (avatarWorldRH.M22 * avatarWorldRH.M33 - avatarWorldRH.M23 * avatarWorldRH.M32) -
+                avatarWorldRH.M12 * (avatarWorldRH.M21 * avatarWorldRH.M33 - avatarWorldRH.M23 * avatarWorldRH.M31) +
+                avatarWorldRH.M13 * (avatarWorldRH.M21 * avatarWorldRH.M32 - avatarWorldRH.M22 * avatarWorldRH.M31);
+            var frontFaceDir = avatarDet3 < 0f ? FrontFaceDirection.Cw : FrontFaceDirection.Ccw;
+            var glModel = ToOpenTkMatrix(avatarWorldRH);
+            var camForward = new System.Numerics.Vector3(-glView.M13, -glView.M23, -glView.M33);
+            float camFwdLenSq = camForward.LengthSquared();
+            camForward = camFwdLenSq > 1e-8f ? camForward / MathF.Sqrt(camFwdLenSq) : System.Numerics.Vector3.UnitZ;
+
             var skinFloats = animator.GlSkinMatrixFloats;
-            int uploadJoints = Math.Min(animator.JointCount, Scene3DWalkCharacterAsset.MaxGpuUniformJoints);
+            int uploadJoints = animator.SkinMatrixCount;
+            GL.ActiveTexture(TextureUnit.Texture3);
+            UploadWalkDataTextureRgba32F(
+                ref sceneWalkBonePaletteTex,
+                ref sceneWalkBoneTexWidth,
+                ref sceneWalkBoneTexHeight,
+                ref sceneWalkBoneTexRowBones,
+                ref sceneWalkBoneUploadScratch,
+                uploadJoints,
+                skinFloats);
+
+            var torsoSamplePos = sceneWalkController.FeetPosition + new System.Numerics.Vector3(0f, 1.0f, 0f);
+            bool allowSceneLights = activeSceneViewModel?.UseSceneLights != false;
+            int localLightCount = allowSceneLights
+                ? WalkLighting.CollectWalkCharacterLocalLights(activeSceneSnapshot?.SceneLights, torsoSamplePos, walkLocalLightsList)
+                : 0;
+            int lightFloatCount = localLightCount * 16;
+            if (sceneWalkLocalLightsUploadScratch.Length < Math.Max(16, lightFloatCount))
+            {
+                Array.Resize(ref sceneWalkLocalLightsUploadScratch, Math.Max(16, lightFloatCount));
+            }
+            for (int li = 0; li < localLightCount; li++)
+            {
+                var ll = walkLocalLightsList[li];
+                int o = li * 16;
+                sceneWalkLocalLightsUploadScratch[o + 0] = -ll.PositionLH.X;
+                sceneWalkLocalLightsUploadScratch[o + 1] = ll.PositionLH.Y;
+                sceneWalkLocalLightsUploadScratch[o + 2] = ll.PositionLH.Z;
+                sceneWalkLocalLightsUploadScratch[o + 3] = ll.Range;
+                sceneWalkLocalLightsUploadScratch[o + 4] = ll.Color.X;
+                sceneWalkLocalLightsUploadScratch[o + 5] = ll.Color.Y;
+                sceneWalkLocalLightsUploadScratch[o + 6] = ll.Color.Z;
+                sceneWalkLocalLightsUploadScratch[o + 7] = ll.Kind == LightType.Spot ? 2f : 1f;
+                sceneWalkLocalLightsUploadScratch[o + 8] = -ll.DirectionToLightLH.X;
+                sceneWalkLocalLightsUploadScratch[o + 9] = ll.DirectionToLightLH.Y;
+                sceneWalkLocalLightsUploadScratch[o + 10] = ll.DirectionToLightLH.Z;
+                sceneWalkLocalLightsUploadScratch[o + 11] = ll.CosOuter;
+                sceneWalkLocalLightsUploadScratch[o + 12] = ll.InvCosRange;
+                sceneWalkLocalLightsUploadScratch[o + 13] = 0f;
+                sceneWalkLocalLightsUploadScratch[o + 14] = 0f;
+                sceneWalkLocalLightsUploadScratch[o + 15] = 0f;
+            }
+            GL.ActiveTexture(TextureUnit.Texture4);
+            UploadWalkDataTextureRgba32F(
+                ref sceneWalkLocalLightsTex,
+                ref sceneWalkLocalLightsTexWidth,
+                ref sceneWalkLocalLightsTexHeight,
+                ref sceneWalkLocalLightsTexRowLights,
+                ref sceneWalkLocalLightsUploadScratch,
+                Math.Max(1, localLightCount),
+                sceneWalkLocalLightsUploadScratch.AsSpan(0, Math.Max(16, lightFloatCount)));
+
+            ResolveWalkGlFogParams(out int fogMode, out var fogParams, out var fogColor);
+
             var batches = asset.DrawBatches;
+            var batchCentroids = asset.BatchLocalCentroids;
+            var materials = asset.Materials;
+            var textures = sceneWalkCharacterGlTextures;
+            var shadingMode = activeSceneViewModel?.WalkAvatarShaderMode ?? WalkCharacterShadingMode.Toon;
+            float outlineWidth = activeSceneViewModel != null && double.IsFinite(activeSceneViewModel.WalkAvatarOutlineWidth)
+                ? MathF.Max(0f, (float)activeSceneViewModel.WalkAvatarOutlineWidth)
+                : WalkCharacterOutlineBaseWidth;
 
             GL.Enable(EnableCap.DepthTest);
             GL.DepthFunc(DepthFunction.Lequal);
@@ -587,14 +852,6 @@ namespace AssetStudio.Avalonia
             GL.Disable(EnableCap.Blend);
             GL.BindVertexArray(sceneWalkCharacterVao);
 
-            var materials = asset.Materials;
-            var textures = sceneWalkCharacterGlTextures;
-            var shadingMode = activeSceneViewModel?.WalkAvatarShaderMode ?? WalkCharacterShadingMode.Toon;
-            float outlineWidth = activeSceneViewModel != null
-                ? Math.Clamp((float)activeSceneViewModel.WalkAvatarOutlineWidth, 0f, 0.008f)
-                : WalkCharacterOutlineBaseWidth;
-
-            // Pass 1: seamless material-tinted inverted-hull Toon outline (skipped in PBR mode or when width == 0)
             if (shadingMode == WalkCharacterShadingMode.Toon && outlineWidth > 1e-5f && pgmSceneWalkCharacterOutlineID != 0 && batches.Length > 0)
             {
                 GL.UseProgram(pgmSceneWalkCharacterOutlineID);
@@ -602,110 +859,73 @@ namespace AssetStudio.Avalonia
                 if (uniformWalkOutlineView >= 0) GL.UniformMatrix4(uniformWalkOutlineView, false, ref glView);
                 if (uniformWalkOutlineProj >= 0) GL.UniformMatrix4(uniformWalkOutlineProj, false, ref glProj);
                 if (uniformWalkOutlineCamPos >= 0) GL.Uniform3(uniformWalkOutlineCamPos, cameraPos.X, cameraPos.Y, cameraPos.Z);
+                if (uniformWalkOutlineCamForward >= 0) GL.Uniform3(uniformWalkOutlineCamForward, camForward.X, camForward.Y, camForward.Z);
                 if (uniformWalkOutlineWidth >= 0) GL.Uniform1(uniformWalkOutlineWidth, outlineWidth);
                 if (uniformWalkOutlineBaseColorMap >= 0) GL.Uniform1(uniformWalkOutlineBaseColorMap, 0);
-                if (uniformWalkOutlineBones >= 0 && uploadJoints > 0 && skinFloats.Length >= uploadJoints * 16)
-                {
-                    unsafe
-                    {
-                        fixed (float* bonePtr = skinFloats)
-                        {
-                            GL.UniformMatrix4(uniformWalkOutlineBones, uploadJoints, false, bonePtr);
-                        }
-                    }
-                }
+                if (uniformWalkOutlineBonePalette >= 0) GL.Uniform1(uniformWalkOutlineBonePalette, 3);
+                if (uniformWalkOutlineBoneCount >= 0) GL.Uniform1(uniformWalkOutlineBoneCount, uploadJoints);
+                if (uniformWalkOutlineBoneTexRowBones >= 0) GL.Uniform1(uniformWalkOutlineBoneTexRowBones, sceneWalkBoneTexRowBones);
+                if (uniformWalkOutlineFogMode >= 0) GL.Uniform1(uniformWalkOutlineFogMode, fogMode);
+                if (uniformWalkOutlineFogParams >= 0) GL.Uniform4(uniformWalkOutlineFogParams, fogParams.X, fogParams.Y, fogParams.Z, fogParams.W);
+                if (uniformWalkOutlineFogColor >= 0) GL.Uniform4(uniformWalkOutlineFogColor, fogColor.X, fogColor.Y, fogColor.Z, fogColor.W);
 
                 GL.Enable(EnableCap.CullFace);
                 GL.CullFace(CullFaceMode.Front);
-                GL.FrontFace(FrontFaceDirection.Ccw);
+                GL.FrontFace(frontFaceDir);
                 GL.ActiveTexture(TextureUnit.Texture0);
                 int lastOutlineMatIndex = -1;
                 for (int b = 0; b < batches.Length; b++)
                 {
                     ref readonly var batch = ref batches[b];
                     if (batch.IndexCount <= 0) continue;
+                    ref readonly var matCheck = ref materials[batch.MaterialIndex];
+                    if (matCheck.AlphaMode == 2) continue;
 
                     if (batch.MaterialIndex != lastOutlineMatIndex)
                     {
                         lastOutlineMatIndex = batch.MaterialIndex;
                         ref readonly var mat = ref materials[batch.MaterialIndex];
-                        if (uniformWalkOutlineMaterialRegion >= 0)
-                        {
-                            GL.Uniform1(uniformWalkOutlineMaterialRegion, (int)mat.Region);
-                        }
+                        if (uniformWalkOutlineMaterialRegion >= 0) GL.Uniform1(uniformWalkOutlineMaterialRegion, (int)mat.Region);
+                        if (uniformWalkOutlineAlphaMode >= 0) GL.Uniform1(uniformWalkOutlineAlphaMode, mat.AlphaMode);
+                        if (uniformWalkOutlineAlphaCutoff >= 0) GL.Uniform1(uniformWalkOutlineAlphaCutoff, mat.AlphaCutoff);
                         if (uniformWalkOutlineBaseColorFactor >= 0)
                         {
-                            GL.Uniform4(
-                                uniformWalkOutlineBaseColorFactor,
-                                mat.BaseColorFactor.X,
-                                mat.BaseColorFactor.Y,
-                                mat.BaseColorFactor.Z,
-                                mat.BaseColorFactor.W);
+                            GL.Uniform4(uniformWalkOutlineBaseColorFactor, mat.BaseColorFactor.X, mat.BaseColorFactor.Y, mat.BaseColorFactor.Z, mat.BaseColorFactor.W);
                         }
-
-                        int bcTex = (textures != null && (uint)mat.BaseColorImageIndex < (uint)textures.Length)
-                            ? textures[mat.BaseColorImageIndex]
-                            : 0;
-                        if (uniformWalkOutlineHasBaseColorMap >= 0)
-                        {
-                            GL.Uniform1(uniformWalkOutlineHasBaseColorMap, bcTex != 0 ? 1 : 0);
-                        }
+                        int bcTex = (textures != null && (uint)mat.BaseColorImageIndex < (uint)textures.Length) ? textures[mat.BaseColorImageIndex] : 0;
+                        if (uniformWalkOutlineHasBaseColorMap >= 0) GL.Uniform1(uniformWalkOutlineHasBaseColorMap, bcTex != 0 ? 1 : 0);
                         GL.BindTexture(TextureTarget.Texture2D, bcTex);
                     }
 
-                    GL.DrawElements(
-                        PrimitiveType.Triangles,
-                        batch.IndexCount,
-                        DrawElementsType.UnsignedInt,
-                        (IntPtr)(batch.IndexOffset * sizeof(uint)));
+                    GL.DrawElements(PrimitiveType.Triangles, batch.IndexCount, DrawElementsType.UnsignedInt, (IntPtr)(batch.IndexOffset * sizeof(uint)));
                 }
                 GL.BindTexture(TextureTarget.Texture2D, 0);
                 GL.CullFace(CullFaceMode.Back);
                 GL.Disable(EnableCap.CullFace);
             }
 
-            // Pass 2: stylized Cel-Toon / Cook-Torrance PBR character surface with local scene lights
             GL.UseProgram(pgmSceneWalkCharacterID);
             if (uniformWalkCharModel >= 0) GL.UniformMatrix4(uniformWalkCharModel, false, ref glModel);
             if (uniformWalkCharView >= 0) GL.UniformMatrix4(uniformWalkCharView, false, ref glView);
             if (uniformWalkCharProj >= 0) GL.UniformMatrix4(uniformWalkCharProj, false, ref glProj);
             if (uniformWalkCharCamPos >= 0) GL.Uniform3(uniformWalkCharCamPos, cameraPos.X, cameraPos.Y, cameraPos.Z);
+            if (uniformWalkCharCamForward >= 0) GL.Uniform3(uniformWalkCharCamForward, camForward.X, camForward.Y, camForward.Z);
             if (uniformWalkCharShadingMode >= 0) GL.Uniform1(uniformWalkCharShadingMode, (int)shadingMode);
-
-            // Upload active GPU skinning palette (zero heap allocations)
-            if (uniformWalkCharBones >= 0 && uploadJoints > 0 && skinFloats.Length >= uploadJoints * 16)
-            {
-                unsafe
-                {
-                    fixed (float* bonePtr = skinFloats)
-                    {
-                        GL.UniformMatrix4(uniformWalkCharBones, uploadJoints, false, bonePtr);
-                    }
-                }
-            }
+            if (uniformWalkCharBonePalette >= 0) GL.Uniform1(uniformWalkCharBonePalette, 3);
+            if (uniformWalkCharBoneCount >= 0) GL.Uniform1(uniformWalkCharBoneCount, uploadJoints);
+            if (uniformWalkCharBoneTexRowBones >= 0) GL.Uniform1(uniformWalkCharBoneTexRowBones, sceneWalkBoneTexRowBones);
+            if (uniformWalkCharLocalLights >= 0) GL.Uniform1(uniformWalkCharLocalLights, 4);
+            if (uniformWalkCharLocalLightCount >= 0) GL.Uniform1(uniformWalkCharLocalLightCount, localLightCount);
+            if (uniformWalkCharLocalLightTexRowLights >= 0) GL.Uniform1(uniformWalkCharLocalLightTexRowLights, sceneWalkLocalLightsTexRowLights);
+            if (uniformWalkCharFogMode >= 0) GL.Uniform1(uniformWalkCharFogMode, fogMode);
+            if (uniformWalkCharFogParams >= 0) GL.Uniform4(uniformWalkCharFogParams, fogParams.X, fogParams.Y, fogParams.Z, fogParams.W);
+            if (uniformWalkCharFogColor >= 0) GL.Uniform4(uniformWalkCharFogColor, fogColor.X, fogColor.Y, fogColor.Z, fogColor.W);
 
             ResolveWalkCharacterLighting(out var lightDir, out var lightColor, out var ambientSky, out var ambientGround);
             if (uniformWalkCharLightDir >= 0) GL.Uniform3(uniformWalkCharLightDir, lightDir.X, lightDir.Y, lightDir.Z);
             if (uniformWalkCharLightColor >= 0) GL.Uniform3(uniformWalkCharLightColor, lightColor.X, lightColor.Y, lightColor.Z);
             if (uniformWalkCharAmbientSky >= 0) GL.Uniform3(uniformWalkCharAmbientSky, ambientSky.X, ambientSky.Y, ambientSky.Z);
             if (uniformWalkCharAmbientGround >= 0) GL.Uniform3(uniformWalkCharAmbientGround, ambientGround.X, ambientGround.Y, ambientGround.Z);
-
-            var torsoSamplePos = sceneWalkController.FeetPosition + new System.Numerics.Vector3(0f, 1.0f, 0f);
-            bool allowSceneLights = activeSceneViewModel?.UseSceneLights != false;
-            int localLightCount = allowSceneLights
-                ? CollectWalkCharacterLocalLights(
-                    activeSceneSnapshot?.SceneLights,
-                    torsoSamplePos,
-                    walkLocalLightPosRangeFloats,
-                    walkLocalLightColorFloats)
-                : 0;
-            if (uniformWalkCharLocalLightCount >= 0) GL.Uniform1(uniformWalkCharLocalLightCount, localLightCount);
-            if (localLightCount > 0)
-            {
-                if (uniformWalkCharLocalLightPosRange >= 0) GL.Uniform4(uniformWalkCharLocalLightPosRange, localLightCount, walkLocalLightPosRangeFloats);
-                if (uniformWalkCharLocalLightColor >= 0) GL.Uniform3(uniformWalkCharLocalLightColor, localLightCount, walkLocalLightColorFloats);
-            }
-
             if (uniformWalkCharBaseColorMap >= 0) GL.Uniform1(uniformWalkCharBaseColorMap, 0);
             if (uniformWalkCharMrMap >= 0) GL.Uniform1(uniformWalkCharMrMap, 1);
             if (uniformWalkCharNormalMap >= 0) GL.Uniform1(uniformWalkCharNormalMap, 2);
@@ -713,92 +933,118 @@ namespace AssetStudio.Avalonia
             int lastMatIndex = -1;
             bool cullEnabled = false;
             GL.Disable(EnableCap.CullFace);
+            walkTransparentBatchOrder.Clear();
 
             for (int b = 0; b < batches.Length; b++)
             {
                 ref readonly var batch = ref batches[b];
                 if (batch.IndexCount <= 0) continue;
-
-                if (batch.MaterialIndex != lastMatIndex)
+                ref readonly var mat = ref materials[batch.MaterialIndex];
+                if (mat.AlphaMode == 2)
                 {
-                    lastMatIndex = batch.MaterialIndex;
-                    ref readonly var mat = ref materials[batch.MaterialIndex];
-                    if (uniformWalkCharMaterialRegion >= 0)
-                    {
-                        GL.Uniform1(uniformWalkCharMaterialRegion, (int)mat.Region);
-                    }
-
-                    bool wantCull = !mat.DoubleSided;
-                    if (wantCull != cullEnabled)
-                    {
-                        cullEnabled = wantCull;
-                        if (wantCull)
-                        {
-                            GL.Enable(EnableCap.CullFace);
-                            GL.CullFace(CullFaceMode.Back);
-                            GL.FrontFace(FrontFaceDirection.Ccw);
-                        }
-                        else
-                        {
-                            GL.Disable(EnableCap.CullFace);
-                        }
-                    }
-
-                    if (uniformWalkCharBaseColorFactor >= 0)
-                    {
-                        GL.Uniform4(
-                            uniformWalkCharBaseColorFactor,
-                            mat.BaseColorFactor.X,
-                            mat.BaseColorFactor.Y,
-                            mat.BaseColorFactor.Z,
-                            mat.BaseColorFactor.W);
-                    }
-
-                    if (uniformWalkCharMetallicRoughness >= 0)
-                    {
-                        GL.Uniform2(uniformWalkCharMetallicRoughness, mat.MetallicFactor, mat.RoughnessFactor);
-                    }
-
-                    int bcTex = (textures != null && (uint)mat.BaseColorImageIndex < (uint)textures.Length)
-                        ? textures[mat.BaseColorImageIndex]
-                        : 0;
-                    int mrTex = (textures != null && (uint)mat.MetallicRoughnessImageIndex < (uint)textures.Length)
-                        ? textures[mat.MetallicRoughnessImageIndex]
-                        : 0;
-                    int nrmTex = (textures != null && (uint)mat.NormalImageIndex < (uint)textures.Length)
-                        ? textures[mat.NormalImageIndex]
-                        : 0;
-
-                    if (uniformWalkCharHasBaseColorMap >= 0) GL.Uniform1(uniformWalkCharHasBaseColorMap, bcTex != 0 ? 1 : 0);
-                    if (uniformWalkCharHasMrMap >= 0) GL.Uniform1(uniformWalkCharHasMrMap, mrTex != 0 ? 1 : 0);
-                    if (uniformWalkCharHasNormalMap >= 0) GL.Uniform1(uniformWalkCharHasNormalMap, nrmTex != 0 ? 1 : 0);
-
-                    GL.ActiveTexture(TextureUnit.Texture0);
-                    GL.BindTexture(TextureTarget.Texture2D, bcTex);
-                    GL.ActiveTexture(TextureUnit.Texture1);
-                    GL.BindTexture(TextureTarget.Texture2D, mrTex);
-                    GL.ActiveTexture(TextureUnit.Texture2);
-                    GL.BindTexture(TextureTarget.Texture2D, nrmTex);
+                    var localC = b < batchCentroids.Length ? batchCentroids[b] : System.Numerics.Vector3.Zero;
+                    var worldC = System.Numerics.Vector3.Transform(localC, avatarWorldRH);
+                    walkTransparentBatchOrder.Add((b, System.Numerics.Vector3.DistanceSquared(worldC, cameraPos)));
+                    continue;
                 }
 
-                GL.DrawElements(
-                    PrimitiveType.Triangles,
-                    batch.IndexCount,
-                    DrawElementsType.UnsignedInt,
-                    (IntPtr)(batch.IndexOffset * sizeof(uint)));
+                BindWalkCharacterGlMaterial(in mat, batch.MaterialIndex, ref lastMatIndex, ref cullEnabled, textures, frontFaceDir);
+                GL.DrawElements(PrimitiveType.Triangles, batch.IndexCount, DrawElementsType.UnsignedInt, (IntPtr)(batch.IndexOffset * sizeof(uint)));
             }
 
+            if (walkTransparentBatchOrder.Count > 0)
+            {
+                if (walkTransparentBatchOrder.Count > 1)
+                {
+                    walkTransparentBatchOrder.Sort(static (a, b) => b.DistanceSq.CompareTo(a.DistanceSq));
+                }
+                GL.Enable(EnableCap.Blend);
+                GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+                GL.DepthMask(false);
+                for (int s = 0; s < walkTransparentBatchOrder.Count; s++)
+                {
+                    int b = walkTransparentBatchOrder[s].BatchIndex;
+                    ref readonly var batch = ref batches[b];
+                    ref readonly var mat = ref materials[batch.MaterialIndex];
+                    BindWalkCharacterGlMaterial(in mat, batch.MaterialIndex, ref lastMatIndex, ref cullEnabled, textures, frontFaceDir);
+                    GL.DrawElements(PrimitiveType.Triangles, batch.IndexCount, DrawElementsType.UnsignedInt, (IntPtr)(batch.IndexOffset * sizeof(uint)));
+                }
+                GL.DepthMask(true);
+            }
+
+            GL.ActiveTexture(TextureUnit.Texture4);
+            GL.BindTexture(TextureTarget.Texture2D, 0);
+            GL.ActiveTexture(TextureUnit.Texture3);
+            GL.BindTexture(TextureTarget.Texture2D, 0);
             GL.ActiveTexture(TextureUnit.Texture2);
             GL.BindTexture(TextureTarget.Texture2D, 0);
             GL.ActiveTexture(TextureUnit.Texture1);
             GL.BindTexture(TextureTarget.Texture2D, 0);
             GL.ActiveTexture(TextureUnit.Texture0);
             GL.BindTexture(TextureTarget.Texture2D, 0);
+            GL.FrontFace(FrontFaceDirection.Ccw);
             GL.Disable(EnableCap.CullFace);
             GL.Enable(EnableCap.Blend);
             GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
             GL.BindVertexArray(0);
             return true;
+        }
+
+        private void BindWalkCharacterGlMaterial(
+            ref readonly WalkCharacterMaterial mat,
+            int materialIndex,
+            ref int lastMatIndex,
+            ref bool cullEnabled,
+            int[]? textures,
+            FrontFaceDirection frontFaceDir)
+        {
+            if (materialIndex == lastMatIndex)
+            {
+                return;
+            }
+            lastMatIndex = materialIndex;
+            if (uniformWalkCharMaterialRegion >= 0) GL.Uniform1(uniformWalkCharMaterialRegion, (int)mat.Region);
+            if (uniformWalkCharAlphaMode >= 0) GL.Uniform1(uniformWalkCharAlphaMode, mat.AlphaMode);
+            if (uniformWalkCharAlphaCutoff >= 0) GL.Uniform1(uniformWalkCharAlphaCutoff, mat.AlphaCutoff);
+
+            bool wantCull = !mat.DoubleSided;
+            if (wantCull != cullEnabled)
+            {
+                cullEnabled = wantCull;
+                if (wantCull)
+                {
+                    GL.Enable(EnableCap.CullFace);
+                    GL.CullFace(CullFaceMode.Back);
+                    GL.FrontFace(frontFaceDir);
+                }
+                else
+                {
+                    GL.Disable(EnableCap.CullFace);
+                }
+            }
+
+            if (uniformWalkCharBaseColorFactor >= 0)
+            {
+                GL.Uniform4(uniformWalkCharBaseColorFactor, mat.BaseColorFactor.X, mat.BaseColorFactor.Y, mat.BaseColorFactor.Z, mat.BaseColorFactor.W);
+            }
+            if (uniformWalkCharMetallicRoughness >= 0)
+            {
+                GL.Uniform2(uniformWalkCharMetallicRoughness, mat.MetallicFactor, mat.RoughnessFactor);
+            }
+
+            int bcTex = (textures != null && (uint)mat.BaseColorImageIndex < (uint)textures.Length) ? textures[mat.BaseColorImageIndex] : 0;
+            int mrTex = (textures != null && (uint)mat.MetallicRoughnessImageIndex < (uint)textures.Length) ? textures[mat.MetallicRoughnessImageIndex] : 0;
+            int nrmTex = (textures != null && (uint)mat.NormalImageIndex < (uint)textures.Length) ? textures[mat.NormalImageIndex] : 0;
+            if (uniformWalkCharHasBaseColorMap >= 0) GL.Uniform1(uniformWalkCharHasBaseColorMap, bcTex != 0 ? 1 : 0);
+            if (uniformWalkCharHasMrMap >= 0) GL.Uniform1(uniformWalkCharHasMrMap, mrTex != 0 ? 1 : 0);
+            if (uniformWalkCharHasNormalMap >= 0) GL.Uniform1(uniformWalkCharHasNormalMap, nrmTex != 0 ? 1 : 0);
+
+            GL.ActiveTexture(TextureUnit.Texture0);
+            GL.BindTexture(TextureTarget.Texture2D, bcTex);
+            GL.ActiveTexture(TextureUnit.Texture1);
+            GL.BindTexture(TextureTarget.Texture2D, mrTex);
+            GL.ActiveTexture(TextureUnit.Texture2);
+            GL.BindTexture(TextureTarget.Texture2D, nrmTex);
         }
 
         internal static int CollectWalkCharacterLocalLights(
@@ -1329,6 +1575,24 @@ namespace AssetStudio.Avalonia
         private void ReleaseSceneWalkCharacterGlOnly()
         {
             DeleteSceneWalkCharacterGlTextures();
+            if (sceneWalkBonePaletteTex != 0)
+            {
+                GL.DeleteTexture(sceneWalkBonePaletteTex);
+                sceneWalkBonePaletteTex = 0;
+                sceneWalkBoneTexWidth = 0;
+                sceneWalkBoneTexHeight = 0;
+                sceneWalkBoneTexRowBones = 0;
+            }
+            if (sceneWalkLocalLightsTex != 0)
+            {
+                GL.DeleteTexture(sceneWalkLocalLightsTex);
+                sceneWalkLocalLightsTex = 0;
+                sceneWalkLocalLightsTexWidth = 0;
+                sceneWalkLocalLightsTexHeight = 0;
+                sceneWalkLocalLightsTexRowLights = 0;
+            }
+            sceneWalkUploadedMorphHash = 0;
+            sceneWalkMorphInterleavedScratch = System.Array.Empty<float>();
             if (sceneWalkCharacterVao != 0)
             {
                 GL.DeleteVertexArray(sceneWalkCharacterVao);

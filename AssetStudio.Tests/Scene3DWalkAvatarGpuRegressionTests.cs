@@ -93,8 +93,8 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
     [Fact]
     public void WalkAvatarBuiltinShaders_All9TranslateToSpirVAndGlsl_WithUInt32BlendIndices()
     {
-        Assert.Equal(9, WalkAvatarBuiltinShaders.AllShaders.Count);
-        Assert.Equal(5, WalkAvatarBuiltinShaders.AllPipelines.Count);
+        Assert.Equal(11, WalkAvatarBuiltinShaders.AllShaders.Count);
+        Assert.Equal(6, WalkAvatarBuiltinShaders.AllPipelines.Count);
         Assert.Contains(
             WalkAvatarBuiltinShaders.VertexAttributes,
             a => a.SemanticName == "BLENDINDICES"
@@ -675,8 +675,8 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
 
         // Tall vertical skinned quad (uses bone 1) so shifting skin[1] slides the avatar shadow across the ground
         // while WorldUnity, WorldBoundsExtentUnity, static scene, camera, and sun remain completely unchanged.
-        var skinRest = new NMatrix[WalkAvatarBuiltinShaders.MaxSkinJoints];
-        var skinShifted = new NMatrix[WalkAvatarBuiltinShaders.MaxSkinJoints];
+        var skinRest = new NMatrix[8];
+        var skinShifted = new NMatrix[8];
         Array.Fill(skinRest, NMatrix.Identity);
         Array.Fill(skinShifted, NMatrix.Identity);
         // Under X-mirror, -X moves the avatar and its shadow toward the RIGHT half of the screen away from static pillars at +X.
@@ -846,8 +846,8 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
             MetallicRoughnessMap: null,
             NormalMap: null);
 
-        var skinRest = new NMatrix[WalkAvatarBuiltinShaders.MaxSkinJoints];
-        var skinMoved = new NMatrix[WalkAvatarBuiltinShaders.MaxSkinJoints];
+        var skinRest = new NMatrix[8];
+        var skinMoved = new NMatrix[8];
         Array.Fill(skinRest, NMatrix.Identity);
         Array.Fill(skinMoved, NMatrix.Identity);
         skinMoved[nonZeroBone] = NMatrix.CreateTranslation(10f, 0f, 0f);
@@ -1451,10 +1451,11 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
             var smoothNormal = new NVector3(-source[o + 16], source[o + 17], source[o + 18]);
             float smoothLength = smoothNormal.LengthSquared();
             smoothNormal = smoothLength > 1e-8f ? smoothNormal / MathF.Sqrt(smoothLength) : normal;
-            uint b0 = (uint)Math.Clamp((int)MathF.Round(source[o + 8]), 0, Scene3DWalkCharacterAsset.MaxGpuUniformJoints - 1);
-            uint b1 = (uint)Math.Clamp((int)MathF.Round(source[o + 9]), 0, Scene3DWalkCharacterAsset.MaxGpuUniformJoints - 1);
-            uint b2 = (uint)Math.Clamp((int)MathF.Round(source[o + 10]), 0, Scene3DWalkCharacterAsset.MaxGpuUniformJoints - 1);
-            uint b3 = (uint)Math.Clamp((int)MathF.Round(source[o + 11]), 0, Scene3DWalkCharacterAsset.MaxGpuUniformJoints - 1);
+            int maxJointIdx = Math.Max(0, asset.SkinMatrixCount - 1);
+            uint b0 = (uint)Math.Clamp((int)MathF.Round(source[o + 8]), 0, maxJointIdx);
+            uint b1 = (uint)Math.Clamp((int)MathF.Round(source[o + 9]), 0, maxJointIdx);
+            uint b2 = (uint)Math.Clamp((int)MathF.Round(source[o + 10]), 0, maxJointIdx);
+            uint b3 = (uint)Math.Clamp((int)MathF.Round(source[o + 11]), 0, maxJointIdx);
             vertices[i] = new WalkAvatarVertex(
                 Position: new NVector4(-source[o], source[o + 1], source[o + 2], 1f),
                 Normal: new NVector4(normal, 0f),
@@ -1491,10 +1492,6 @@ public sealed class Scene3DWalkAvatarGpuRegressionTests(ITestOutputHelper output
         var centerUnity = new NVector3(-centerRH.X, centerRH.Y, centerRH.Z);
         var extent = NVector3.Abs(asset.NormalizedBoundsMax - asset.NormalizedBoundsMin) * 0.5f;
         var skin = animator.SkinMatrices.ToArray();
-        if (skin.Length > Scene3DWalkCharacterAsset.MaxGpuUniformJoints)
-        {
-            Array.Resize(ref skin, Scene3DWalkCharacterAsset.MaxGpuUniformJoints);
-        }
         for (int i = 0; i < skin.Length; i++)
         {
             skin[i] = Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(skin[i]);

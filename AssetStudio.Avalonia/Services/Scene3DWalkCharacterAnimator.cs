@@ -137,6 +137,7 @@ public sealed class Scene3DWalkCharacterAnimator
 
     private readonly Scene3DWalkCharacterAsset _asset;
     private readonly int _jointCount;
+    private readonly int _skinMatrixCount;
 
     private readonly WalkCharacterAnimationClip? _clipIdle;
     private readonly WalkCharacterAnimationClip? _clipWalk;
@@ -172,7 +173,16 @@ public sealed class Scene3DWalkCharacterAnimator
     private readonly Matrix4x4[] _skinMats;
     private readonly float[] _glUniformFloats;
     private readonly int[] _pelvisShiftSubtreeJoints;
+    private readonly int[] _leftFootSubtreeJoints;
+    private readonly int[] _rightFootSubtreeJoints;
     private readonly int _pelvisShiftJoint;
+    private readonly float[] _curMorphWeights;
+    private readonly float[] _prevMorphWeights;
+    private readonly float[] _lastPoseMorphWeights;
+    private readonly int[] _morphCursors;
+    private int _morphStateHash;
+    private readonly float _footProbeUp;
+    private readonly float _footProbeDown;
     private bool _hasBuiltHierarchyOnce;
     private float _prevAppliedTurnLean;
     private int _prevPelvisLeanJoint = -1;
@@ -238,6 +248,10 @@ public sealed class Scene3DWalkCharacterAnimator
 
     public Scene3DWalkCharacterAsset Asset => _asset;
     public int JointCount => _jointCount;
+    public int SkinMatrixCount => _skinMatrixCount;
+    public bool HasMorphTargets => _curMorphWeights.Length > 0;
+    public ReadOnlySpan<float> MorphWeights => _curMorphWeights;
+    public int MorphStateHash => _morphStateHash;
     public WalkLocomotionState CurrentState => _currentState;
     public string ActiveClipName => _activeClip?.Name ?? "Bind";
     public float ActiveClipTime => _activeTime;
@@ -267,6 +281,7 @@ public sealed class Scene3DWalkCharacterAnimator
     {
         _asset = asset ?? throw new ArgumentNullException(nameof(asset));
         _jointCount = asset.JointCount;
+        _skinMatrixCount = asset.SkinMatrixCount;
 
         _curPos = new Vector3[_jointCount];
         _curRot = new Quaternion[_jointCount];
@@ -284,15 +299,44 @@ public sealed class Scene3DWalkCharacterAnimator
         _rotCursors = new int[_jointCount];
         _scaleCursors = new int[_jointCount];
         _jointDirty = new bool[_jointCount];
-        _jointUniformDirty = new bool[_jointCount];
+        _jointUniformDirty = new bool[_skinMatrixCount];
         _localMats = new Matrix4x4[_jointCount];
         _worldMats = new Matrix4x4[_jointCount];
-        _skinMats = new Matrix4x4[_jointCount];
-        _glUniformFloats = new float[_jointCount * 16];
+        _skinMats = new Matrix4x4[_skinMatrixCount];
+        _glUniformFloats = new float[_skinMatrixCount * 16];
 
-        // Precompute the exact pelvis/root subtree in evaluation order so Foot IK vertical pelvis shift
-        // updates _worldMats in O(subtree) without running a redundant second BuildHierarchyFromLocalTrs().
+        int morphCount = asset.MorphTargetCount;
+        if (morphCount > 0)
+        {
+            _curMorphWeights = new float[morphCount];
+            _prevMorphWeights = new float[morphCount];
+            _lastPoseMorphWeights = new float[morphCount];
+            _morphCursors = new int[morphCount];
+        }
+        else
+        {
+            _curMorphWeights = Array.Empty<float>();
+            _prevMorphWeights = Array.Empty<float>();
+            _lastPoseMorphWeights = Array.Empty<float>();
+            _morphCursors = Array.Empty<int>();
+        }
+
+        // Precompute pelvis/root and foot descendant subtrees in evaluation order so Foot IK updates
+        // propagate cleanly through every child bone past toeJoint without extra allocations.
         var rig = asset.HumanoidRig;
+        _leftFootSubtreeJoints = BuildSubtreeJointIndices(asset.JointParents, asset.JointEvaluationOrder, rig.LeftFootJoint);
+        _rightFootSubtreeJoints = BuildSubtreeJointIndices(asset.JointParents, asset.JointEvaluationOrder, rig.RightFootJoint);
+        float avgLegLength = (rig.LeftThighLength + rig.LeftShinLength + rig.RightThighLength + rig.RightShinLength) * 0.5f;
+        if (avgLegLength > 0.05f)
+        {
+            _footProbeUp = MathF.Max(FootProbeUp, avgLegLength * 0.72f);
+            _footProbeDown = MathF.Max(FootProbeDown, avgLegLength * 0.80f);
+        }
+        else
+        {
+            _footProbeUp = FootProbeUp;
+            _footProbeDown = FootProbeDown;
+        }
         _pelvisShiftJoint = rig.RootJoint >= 0 ? rig.RootJoint : rig.PelvisJoint;
         _pelvisShiftSubtreeJoints = BuildSubtreeJointIndices(asset.JointParents, asset.JointEvaluationOrder, _pelvisShiftJoint);
 
@@ -372,6 +416,14 @@ public sealed class Scene3DWalkCharacterAnimator
         Array.Clear(_scaleCursors, 0, _scaleCursors.Length);
         Array.Clear(_jointDirty, 0, _jointDirty.Length);
         Array.Clear(_jointUniformDirty, 0, _jointUniformDirty.Length);
+        if (_curMorphWeights.Length > 0)
+        {
+            _asset.DefaultMorphWeights.CopyTo(_curMorphWeights);
+            Array.Copy(_curMorphWeights, _prevMorphWeights, _curMorphWeights.Length);
+            Array.Copy(_curMorphWeights, _lastPoseMorphWeights, _curMorphWeights.Length);
+            Array.Clear(_morphCursors, 0, _morphCursors.Length);
+            UpdateMorphStateHash();
+        }
 
         if (_clipIdle != null)
         {
@@ -435,6 +487,7 @@ public sealed class Scene3DWalkCharacterAnimator
 
         // 4. Sample active pose (+ pop-free SLERP crossfade from snapped previous pose)
         SampleLocalTrs(_activeClip, _activeTime, _activeLoop, _curPos, _curRot, _curScale);
+        SampleMorphWeights(_activeClip, _activeTime, _activeLoop, _curMorphWeights);
         if (_isBlending && _blendDuration > 1e-4f)
         {
             _blendElapsed += dt;
@@ -453,9 +506,17 @@ public sealed class Scene3DWalkCharacterAnimator
                     _curRot[j] = Quaternion.Slerp(_prevRot[j], _curRot[j], alpha);
                     _curScale[j] = Vector3.Lerp(_prevScale[j], _curScale[j], alpha);
                 }
+                for (int m = 0; m < _curMorphWeights.Length; m++)
+                {
+                    _curMorphWeights[m] = _prevMorphWeights[m] + (_curMorphWeights[m] - _prevMorphWeights[m]) * alpha;
+                }
             }
         }
 
+        if (_curMorphWeights.Length > 0)
+        {
+            UpdateMorphStateHash();
+        }
         SnapshotCurrentPoseToLast();
 
         // 5. Jump vertical root compensation:
@@ -838,6 +899,10 @@ public sealed class Scene3DWalkCharacterAnimator
             Array.Copy(_lastPosePos, _prevPos, _jointCount);
             Array.Copy(_lastPoseRot, _prevRot, _jointCount);
             Array.Copy(_lastPoseScale, _prevScale, _jointCount);
+            if (_curMorphWeights.Length > 0)
+            {
+                Array.Copy(_lastPoseMorphWeights, _prevMorphWeights, _curMorphWeights.Length);
+            }
             _isBlending = true;
             _blendFromJump = _activeClip == _clipJump;
             _blendElapsed = 0f;
@@ -867,7 +932,70 @@ public sealed class Scene3DWalkCharacterAnimator
         Array.Copy(_curPos, _lastPosePos, _jointCount);
         Array.Copy(_curRot, _lastPoseRot, _jointCount);
         Array.Copy(_curScale, _lastPoseScale, _jointCount);
+        if (_curMorphWeights.Length > 0)
+        {
+            Array.Copy(_curMorphWeights, _lastPoseMorphWeights, _curMorphWeights.Length);
+        }
         _hasPoseSnapshot = true;
+    }
+
+    private void SampleMorphWeights(WalkCharacterAnimationClip? clip, float time, bool loop, float[] dstWeights)
+    {
+        if (dstWeights.Length == 0)
+        {
+            return;
+        }
+        _asset.DefaultMorphWeights.CopyTo(dstWeights);
+        if (clip == null || clip.MorphWeightTracks.Length == 0)
+        {
+            return;
+        }
+
+        float dur = clip.DurationSeconds;
+        float t = dur > 1e-4f
+            ? (loop ? ((time % dur) + dur) % dur : Math.Clamp(time, 0f, dur))
+            : 0f;
+
+        var tracks = clip.MorphWeightTracks;
+        for (int ti = 0; ti < tracks.Length; ti++)
+        {
+            var tr = tracks[ti];
+            int kCount = tr.Times.Length;
+            int targetCount = tr.TargetCount;
+            if (kCount == 0 || targetCount <= 0)
+            {
+                continue;
+            }
+            int cursorIdx = Math.Min(tr.TargetOffset, _morphCursors.Length - 1);
+            int i0 = FindKeyframeInterval(tr.Times, t, ref _morphCursors[cursorIdx], out float alpha);
+            int i1 = Math.Min(i0 + 1, kCount - 1);
+            int base0 = i0 * targetCount;
+            int base1 = i1 * targetCount;
+            for (int c = 0; c < targetCount; c++)
+            {
+                int dst = tr.TargetOffset + c;
+                if ((uint)dst >= (uint)dstWeights.Length || base0 + c >= tr.WeightsFlat.Length || base1 + c >= tr.WeightsFlat.Length)
+                {
+                    break;
+                }
+                float v0 = tr.WeightsFlat[base0 + c];
+                float v1 = tr.WeightsFlat[base1 + c];
+                dstWeights[dst] = v0 + (v1 - v0) * alpha;
+            }
+        }
+    }
+
+    private void UpdateMorphStateHash()
+    {
+        unchecked
+        {
+            int h = 17;
+            for (int i = 0; i < _curMorphWeights.Length; i++)
+            {
+                h = h * 31 + BitConverter.SingleToInt32Bits(_curMorphWeights[i]);
+            }
+            _morphStateHash = h;
+        }
     }
 
     private WalkCharacterAnimationClip? ResolveLoopClip(WalkLocomotionState state) => state switch
@@ -1196,6 +1324,8 @@ public sealed class Scene3DWalkCharacterAnimator
                     normScale,
                     lAnkleAnim,
                     cosSlope,
+                    _footProbeUp,
+                    _footProbeDown,
                     out rawLeftOffsetY,
                     out rawLeftNormalLocal);
             }
@@ -1217,6 +1347,8 @@ public sealed class Scene3DWalkCharacterAnimator
                     normScale,
                     rAnkleAnim,
                     cosSlope,
+                    _footProbeUp,
+                    _footProbeDown,
                     out rawRightOffsetY,
                     out rawRightNormalLocal);
             }
@@ -1321,16 +1453,18 @@ public sealed class Scene3DWalkCharacterAnimator
         }
 
         // Solve analytical two-bone IK for each leg independently
+        float maxFootTiltRadians = MathF.Max(MaxFootTiltRadians, MathF.Acos(Math.Clamp(cosSlope, 0f, 1f)));
         if (lPlant > 0.005f && effectiveLeftHit)
         {
             SolveTwoBoneLegIk(
                 rig.LeftThighJoint,
                 rig.LeftShinJoint,
                 rig.LeftFootJoint,
-                rig.LeftToeJoint,
+                _leftFootSubtreeJoints,
                 rig.LeftFootRestAnkleHeight,
                 _smoothedLeftFootOffsetY,
                 _smoothedLeftNormal,
+                maxFootTiltRadians,
                 lPlant);
             _prevIkModifiedLeftLeg = true;
         }
@@ -1341,10 +1475,11 @@ public sealed class Scene3DWalkCharacterAnimator
                 rig.RightThighJoint,
                 rig.RightShinJoint,
                 rig.RightFootJoint,
-                rig.RightToeJoint,
+                _rightFootSubtreeJoints,
                 rig.RightFootRestAnkleHeight,
                 _smoothedRightFootOffsetY,
                 _smoothedRightNormal,
+                maxFootTiltRadians,
                 rPlant);
             _prevIkModifiedRightLeg = true;
         }
@@ -1371,6 +1506,8 @@ public sealed class Scene3DWalkCharacterAnimator
         float normalizationScale,
         Vector3 footLocalPos,
         float cosSlopeLimit,
+        float probeUp,
+        float probeDown,
         out float localSoleOffsetY,
         out Vector3 localGroundNormal)
     {
@@ -1383,8 +1520,8 @@ public sealed class Scene3DWalkCharacterAnimator
         }
 
         var footWorld = Vector3.Transform(footLocalPos, effectiveAvatarWorld);
-        var rayOrigin = new Vector3(footWorld.X, baseFeetWorldY + FootProbeUp, footWorld.Z);
-        float maxDist = FootProbeUp + FootProbeDown;
+        var rayOrigin = new Vector3(footWorld.X, baseFeetWorldY + probeUp, footWorld.Z);
+        float maxDist = probeUp + probeDown;
 
         if (!index.Raycast(rayOrigin, -Vector3.UnitY, maxDist, out var hit, filter))
         {
@@ -1406,10 +1543,11 @@ public sealed class Scene3DWalkCharacterAnimator
         int thighJoint,
         int shinJoint,
         int footJoint,
-        int toeJoint,
+        int[] footSubtreeJoints,
         float restAnkleHeight,
         float targetSoleOffsetY,
         Vector3 localGroundNormal,
+        float maxFootTiltRadians,
         float weight)
     {
         Vector3 hipPos = _worldMats[thighJoint].Translation;
@@ -1487,20 +1625,30 @@ public sealed class Scene3DWalkCharacterAnimator
         _worldMats[shinJoint] = RotateMatrixAroundPivot(_worldMats[shinJoint], solvedKneePos, deltaShin);
         _worldMats[footJoint] = _localMats[footJoint] * _worldMats[shinJoint];
 
-        // 3. Align foot sole orientation to sloped ground surface normal (clamped to +/-35 deg)
+        // Align foot sole orientation to sloped ground surface normal matched to walkable slope limit
         Vector3 solvedAnklePos = _worldMats[footJoint].Translation;
-        Quaternion fullTilt = FromToRotationClamped(Vector3.UnitY, localGroundNormal, MaxFootTiltRadians);
+        Quaternion fullTilt = FromToRotationClamped(Vector3.UnitY, localGroundNormal, maxFootTiltRadians);
         Quaternion weightedTilt = Quaternion.Slerp(Quaternion.Identity, fullTilt, weight);
         _worldMats[footJoint] = RotateMatrixAroundPivot(_worldMats[footJoint], solvedAnklePos, weightedTilt);
 
-        // Propagate solved foot transform cleanly to child toe bone and mark IK-modified joints dirty.
+        // Propagate solved foot transform through the entire descendant subtree past toeJoint.
         _jointDirty[thighJoint] = true;
         _jointDirty[shinJoint] = true;
         _jointDirty[footJoint] = true;
-        if (toeJoint >= 0 && toeJoint < _jointCount)
+        var parents = _asset.JointParents;
+        for (int i = 0; i < footSubtreeJoints.Length; i++)
         {
-            _worldMats[toeJoint] = _localMats[toeJoint] * _worldMats[footJoint];
-            _jointDirty[toeJoint] = true;
+            int childJoint = footSubtreeJoints[i];
+            if (childJoint == footJoint)
+            {
+                continue;
+            }
+            int p = parents[childJoint];
+            if (p >= 0 && p < _jointCount)
+            {
+                _worldMats[childJoint] = _localMats[childJoint] * _worldMats[p];
+                _jointDirty[childJoint] = true;
+            }
         }
     }
 
@@ -1628,16 +1776,18 @@ public sealed class Scene3DWalkCharacterAnimator
     private void ComputeSkinMatricesAndUniforms()
     {
         var ibms = _asset.InverseBindMatrices;
+        var sourceJoints = _asset.SkinSourceJoints;
         bool anyDirty = false;
-        for (int j = 0; j < _jointCount; j++)
+        for (int slot = 0; slot < _skinMatrixCount; slot++)
         {
-            if (!_jointDirty[j])
+            int jointIdx = sourceJoints[slot];
+            if (!_jointDirty[jointIdx])
             {
                 continue;
             }
 
-            _skinMats[j] = ibms[j] * _worldMats[j];
-            _jointUniformDirty[j] = true;
+            _skinMats[slot] = ibms[slot] * _worldMats[jointIdx];
+            _jointUniformDirty[slot] = true;
             anyDirty = true;
         }
 
@@ -1649,15 +1799,15 @@ public sealed class Scene3DWalkCharacterAnimator
 
     private void PackGlUniformFloats()
     {
-        for (int j = 0; j < _jointCount; j++)
+        for (int slot = 0; slot < _skinMatrixCount; slot++)
         {
-            if (!_jointUniformDirty[j])
+            if (!_jointUniformDirty[slot])
             {
                 continue;
             }
 
-            var m = _skinMats[j];
-            int o = j * 16;
+            var m = _skinMats[slot];
+            int o = slot * 16;
             _glUniformFloats[o + 0] = m.M11;
             _glUniformFloats[o + 1] = m.M12;
             _glUniformFloats[o + 2] = m.M13;
@@ -1674,7 +1824,7 @@ public sealed class Scene3DWalkCharacterAnimator
             _glUniformFloats[o + 13] = m.M42;
             _glUniformFloats[o + 14] = m.M43;
             _glUniformFloats[o + 15] = m.M44;
-            _jointUniformDirty[j] = false;
+            _jointUniformDirty[slot] = false;
         }
         _glUniformsDirty = false;
     }

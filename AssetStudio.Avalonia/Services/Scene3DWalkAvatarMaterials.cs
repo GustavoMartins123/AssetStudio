@@ -2,14 +2,19 @@
 using System;
 using System.IO;
 using SkiaSharp;
+using Vec3 = System.Numerics.Vector3;
 using Vec4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
 internal readonly record struct Scene3DWalkAvatarLocalLight(
-    System.Numerics.Vector3 PositionLH,
+    Vec3 PositionLH,
     float Range,
-    System.Numerics.Vector3 Color);
+    Vec3 Color,
+    LightType Kind = LightType.Point,
+    Vec3 DirectionToLightLH = default,
+    float CosOuter = -1f,
+    float InvCosRange = 0f);
 
 internal sealed record Scene3DWalkAvatarMaterialData(
     Vec4 BaseColorFactor,
@@ -25,12 +30,13 @@ internal sealed record Scene3DWalkAvatarMaterialData(
 
 internal sealed record Scene3DWalkAvatarGpuBatch(
     int MaterialIndex,
-    uint[] Indices);
+    uint[] Indices,
+    Vec3 LocalCentroid = default);
 
 internal sealed record Scene3DWalkContactShadowPayload(
     System.Numerics.Matrix4x4 WorldUnity,
-    System.Numerics.Vector3 WorldCenterUnity,
-    System.Numerics.Vector3 WorldBoundsExtentUnity,
+    Vec3 WorldCenterUnity,
+    Vec3 WorldBoundsExtentUnity,
     float ViewDepth,
     float Opacity,
     System.Numerics.Vector2 LeftFootLocalXZ,
@@ -44,8 +50,8 @@ internal sealed record Scene3DWalkAvatarGpuPayload(
     Scene3DWalkAvatarGpuBatch[] Batches,
     Scene3DWalkAvatarMaterialData[] Materials,
     System.Numerics.Matrix4x4 WorldUnity,
-    System.Numerics.Vector3 WorldCenterUnity,
-    System.Numerics.Vector3 WorldBoundsExtentUnity,
+    Vec3 WorldCenterUnity,
+    Vec3 WorldBoundsExtentUnity,
     float ViewDepth,
     System.Numerics.Matrix4x4[]? SkinMatrices,
     WalkCharacterShadingMode ShadingMode = WalkCharacterShadingMode.Toon,
@@ -53,12 +59,15 @@ internal sealed record Scene3DWalkAvatarGpuPayload(
     int SkinPoseHash = 0,
     Scene3DWalkContactShadowPayload? ContactShadow = null,
     bool HasExplicitLighting = false,
-    System.Numerics.Vector3 LightDirUnity = default,
-    System.Numerics.Vector3 LightColor = default,
-    System.Numerics.Vector3 AmbientSky = default,
-    System.Numerics.Vector3 AmbientGround = default,
+    Vec3 LightDirUnity = default,
+    Vec3 LightColor = default,
+    Vec3 AmbientSky = default,
+    Vec3 AmbientGround = default,
     Scene3DWalkAvatarLocalLight[]? LocalLights = null,
-    int LocalLightCount = 0);
+    int LocalLightCount = 0,
+    Vec3 AmbientEquator = default,
+    bool HasAmbientEquator = false,
+    int MorphStateHash = 0);
 
 internal static class Scene3DWalkAvatarMaterials
 {

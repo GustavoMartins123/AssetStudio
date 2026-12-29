@@ -353,7 +353,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
         };
         var sharedVerifyOpts = liveZeroCopyOpts with { RequireCpuReadback = true };
 
-        var avatarPayload = BuildFrontWalkAvatarPayload(new NVector4(0.05f, 0.25f, 1.0f, 1f), geometryVersion: 42);
+        var avatarPayload = BuildFrontWalkAvatarPayload(new NVector4(0.02f, 0.08f, 1.0f, 1f), geometryVersion: 42);
 
         // Scene A: red cube + bright blue Walk Avatar directly in front of camera, with shared present active.
         await worker.ScheduleInteractiveAsync(renderer =>

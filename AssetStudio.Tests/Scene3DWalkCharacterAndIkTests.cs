@@ -1897,8 +1897,9 @@ public sealed class Scene3DWalkCharacterAndIkTests
                 IsEnabled: true));
         }
 
-        var posRangeOut = new float[AssetStudio.Avalonia.MeshPreviewControl.MaxWalkCharacterLocalLights * 4];
-        var colorOut = new float[AssetStudio.Avalonia.MeshPreviewControl.MaxWalkCharacterLocalLights * 3];
+        const int sampleSlots = 4;
+        var posRangeOut = new float[sampleSlots * 4];
+        var colorOut = new float[sampleSlots * 3];
         int gatheredCount = AssetStudio.Avalonia.MeshPreviewControl.CollectWalkCharacterLocalLights(
             sceneLights, torsoPos, posRangeOut, colorOut);
         Assert.Equal(4, gatheredCount);
@@ -2078,8 +2079,8 @@ public sealed class Scene3DWalkCharacterAndIkTests
         Assert.Contains("uniform int uMaterialRegion;", surfaceFs);
         Assert.Contains("uniform int uShadingMode;", surfaceFs);
         Assert.Contains("uniform int uLocalLightCount;", surfaceFs);
-        Assert.Contains("uniform vec4 uLocalLightPosRange[4];", surfaceFs);
-        Assert.Contains("uniform vec3 uLocalLightColor[4];", surfaceFs);
+        Assert.Contains("uniform int uLocalLightTexRowLights;", surfaceFs);
+        Assert.Contains("uniform sampler2D uLocalLights;", surfaceFs);
         Assert.Contains("faceHalfLambert", surfaceFs);
         Assert.Contains("smoothstep(0.32, 0.56, faceHalfLambert)", surfaceFs);
         Assert.Contains("eyeCatchlight", surfaceFs);
@@ -2159,7 +2160,7 @@ public sealed class Scene3DWalkCharacterAndIkTests
                     outlineWidthControlSupported = true,
                     walkSpeedToolbarControlSupported = true,
                     localSceneLightsSupported = true,
-                    maxLocalSceneLights = AssetStudio.Avalonia.MeshPreviewControl.MaxWalkCharacterLocalLights,
+                    maxLocalSceneLights = -1,
                     localLightGatherIterations = lightBenchIters,
                     localLightGatherSourceLightCount = 64,
                     localLightGatherTotalMs = Math.Round(lightGatherTotalMs, 3),

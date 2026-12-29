@@ -656,6 +656,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _initializedUnifiedTarget = _target;
                 var (vpX, vpY, vpW, vpH, isSubRect) = ResolveCameraViewport(sceneLighting, width, height);
                 var activeCam = sceneLighting?.Camera;
+                int activeViewportCamId = ResolveActiveCameraId(activeCam);
+                var activeViewportRect = (vpX, vpY, vpW, vpH);
+                if (_cameraViewportRects.TryGetValue(activeViewportCamId, out var prevViewportRect))
+                {
+                    if (prevViewportRect != activeViewportRect)
+                    {
+                        NotifyViewportResize(vpX, vpY, vpW, vpH, activeViewportCamId);
+                    }
+                }
+                else
+                {
+                    _cameraViewportRects[activeViewportCamId] = activeViewportRect;
+                }
                 uint clearFlags = activeCam?.ClearFlags ?? Scene3DCameraInfo.ClearFlagsSkybox;
                 bool isOverlayPass = options.IsOverlayPass;
                 bool preserveColorTarget = isOverlayPass || options.PreserveColorTarget;
@@ -1788,6 +1801,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     EndGpuOcclusionOpaquePasses(frameCtx);
                 }
 
+                var stageColorFormat = (options.UnifiedMode || _frameTargets.Linear)
+                    ? PreviewTextureFormat.Rgba16Float
+                    : PreviewTextureFormat.Rgba8Unorm;
+                if (!skipCameraGeometry && HasActiveWalkAvatar)
+                {
+                    RenderWalkAvatarOpaquePass(_target, stageColorFormat, width, height, frameCtx);
+                }
+
                 if (!frameCtx.IsHdrpScene)
                 {
                     bool hasPreTransparentFeatures = HasUrpFeaturesInWindow(urpFeaturesForFrame, (int)UrpRenderPassEvent.BeforeRenderingSkybox, (int)UrpRenderPassEvent.BeforeRenderingTransparents - 1);
@@ -1887,7 +1908,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool needPostOpaquePlanar = planarAllowed && frameCtx.PlanarReflectionReady && !frameCtx.HasHdrpLitDraws;
                 bool needPostOpaqueSsr = ssrAllowed && frameCtx.AdvancedPostFx.HasSsr;
                 bool needPostOpaqueVolumetricFog = options.EnableVolumetricFog && frameCtx.AdvancedPostFx.HasVolumetricFog;
-                bool deferVolumetricCompositeForTransparents = needPostOpaqueVolumetricFog && !skipCameraGeometry && _transparentScratch.Count > 0;
+                bool hasWalkTransparent = !skipCameraGeometry && HasActiveWalkAvatarTransparentBatches;
+                bool deferVolumetricCompositeForTransparents = needPostOpaqueVolumetricFog && !skipCameraGeometry && (_transparentScratch.Count > 0 || hasWalkTransparent);
                 bool copiedDepthForAdvanced = false;
                 if (needPostOpaqueApv || needPostOpaquePlanar || needPostOpaqueSsr || needPostOpaqueVolumetricFog)
                 {
@@ -1919,6 +1941,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         RenderVolumetricFogPass(frameCtx, skipApply: deferVolumetricCompositeForTransparents);
                     }
                 }
+                if (!needPostOpaqueSsr && !(separateLit && frameCtx.HdrpLitSsr))
+                {
+                    _ssrHistoryValid = false;
+                }
+                if (!needPostOpaqueVolumetricFog)
+                {
+                    _volumetricFroxelHistoryValid = false;
+                    _volumetricFogHasWrittenCurrent = false;
+                    _volumetricFogHasPrevMedium = false;
+                }
 
                 // Optional GPU copy for refractive transparents/water, HDRP pyramids/normal buffer/motion vectors, or explicit URP opaque/depth texture requirements
                 if (frameCtx.IsHdrpScene)
@@ -1947,9 +1979,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     PrepareGpuUiFrameBuffers();
                 }
-                var stageColorFormat = (options.UnifiedMode || _frameTargets.Linear)
-                    ? PreviewTextureFormat.Rgba16Float
-                    : PreviewTextureFormat.Rgba8Unorm;
 
                 if (hasActiveGpuParticles || anyTransparentSamplesCamera || urpNeedsOpaqueTexture || urpNeedsDepthTexture)
                 {
@@ -1988,9 +2017,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         token);
                 }
 
-                if (!skipCameraGeometry && (_transparentScratch.Count > 0 || hasActiveGpuParticles || hasActiveWorldUi))
+                if (!skipCameraGeometry && (_transparentScratch.Count > 0 || hasActiveGpuParticles || hasActiveWorldUi || hasWalkTransparent))
                 {
-                    RenderStageCTransparentsParticlesAndWorldUi(frameCtx, rendered, hasActiveGpuParticles, hasActiveWorldUi, stageColorFormat, token);
+                    if (_transparentScratch.Count > 0 || hasActiveGpuParticles || hasActiveWorldUi)
+                    {
+                        RenderStageCTransparentsParticlesAndWorldUi(frameCtx, rendered, hasActiveGpuParticles, hasActiveWorldUi, stageColorFormat, token);
+                    }
+                    if (hasWalkTransparent)
+                    {
+                        RenderWalkAvatarTransparentPass(_target, stageColorFormat, width, height, frameCtx);
+                    }
                     if (deferVolumetricCompositeForTransparents && LastFrameVolumetricFogActive)
                     {
                         CompositeVolumetricFogOnTransparents(frameCtx, _target);
@@ -2369,6 +2405,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     && _opaqueDeferredScratch.Count == 0
                     && _hdrpDeferredScratch.Count == 0
                     && _opaqueGammaScratch.Count > 0
+                    && !HasActiveWalkAvatar
                     && effectiveColor is not { Tonemapping: not Scene3DTonemapping.None };
 
                 if (presentDiagnosticOverride)
@@ -2426,7 +2463,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         using var finalTarget = _presentTargets.Acquire(width, height, options.UseSharedPresent, frameId);
                         RunPostFxFinalLdrPass(_target, finalTarget.Texture, width, height, frameCtx, effectiveColor,
                             inputIsLinear: true, pureGammaNoTonemap, options.PreserveOutputAlpha, transferOnly: true);
-                        RenderWalkAvatarOverlayIfActive(finalTarget.Texture, width, height, frameCtx);
                         RenderGpuUiOverlayPassIfActive(finalTarget.Texture, width, height, frameCtx);
                         sharedHandle = finalTarget.SharedHandle;
                         presentSlotIndex = finalTarget.Slot;
@@ -2492,6 +2528,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _prevFrameViewProj = frameCtx.ViewProj;
                 _prevFrameEye = frameCtx.Eye;
                 _hasPrevFrameViewProj = true;
+                RecordWalkAvatarPrevFrameState();
                 UpdateHasUnconvergedTemporalState(frameCtx);
 
                 return new Scene3DShaderFrame(

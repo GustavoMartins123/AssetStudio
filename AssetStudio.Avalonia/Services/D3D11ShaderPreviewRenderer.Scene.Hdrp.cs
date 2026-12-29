@@ -772,6 +772,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
             }
+            if (!anyMotionPass && HasActiveWalkAvatar)
+            {
+                anyMotionPass = true;
+            }
             if (!anyMotionPass)
             {
                 return;
@@ -795,7 +799,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             _device.ClearBindings();
-            _device.ClearColor(_hdrpMotionVectorsTexture, Vec4.Zero);
+            _device.ClearColor(_hdrpMotionVectorsTexture, new Vec4(1e4f, 1e4f, 0f, -1f));
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
@@ -803,6 +807,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             DrawMotionList(_opaqueLinearScratch);
             DrawMotionList(_hdrpDeferredScratch);
+            if (HasActiveWalkAvatar)
+            {
+                DrawWalkAvatarMotionVectorsPass(_hdrpMotionVectorsTexture, frameCtx);
+            }
             _device.ClearBindings();
             _device.CopySubresource(_hdrpMotionVectorsTexture, 0, 0, _hdrpMotionVectorsArray, 0, 0);
             frameCtx.HdrpMotionVectorsReady = true;
