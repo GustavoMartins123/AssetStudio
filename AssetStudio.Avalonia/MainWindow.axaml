@@ -1280,11 +1280,15 @@
                                     Padding="6,2"/>
                             <TextBox x:Name="listSearch" PlaceholderText=" Filter " AutomationProperties.Name="{Binding Localization.A11yAssetSearch}" Text="{Binding AssetList.SearchText, Mode=TwoWay}" TextChanged="ListSearch_TextChanged"/>
                         </DockPanel>
-                        <Panel Grid.Row="1">
-                        <DataGrid x:Name="AssetListDataGrid" IsVisible="{Binding $parent[local:MainWindow].ViewModel.AssetList.IsTableViewMode}" AutoGenerateColumns="False" IsReadOnly="True" GridLinesVisibility="All" x:CompileBindings="True" x:DataType="coremodels:AssetItem" SelectionChanged="AssetListDataGrid_SelectionChanged" CellPointerPressed="AssetListDataGrid_CellPointerPressed" Sorting="AssetListDataGrid_Sorting" CanUserResizeColumns="True" CanUserSortColumns="True" HorizontalScrollBarVisibility="Auto" SelectionMode="Extended">
-                            <DataGrid.ContextMenu>
-                                <ContextMenu x:DataType="vm:MainWindowViewModel" Opened="AssetListContextMenu_Opened">
+                        <Panel x:Name="AssetListHostPanel" Grid.Row="1">
+                            <Panel.ContextMenu>
+                                <ContextMenu x:Name="AssetListContextMenu"
+                                             x:DataType="vm:MainWindowViewModel"
+                                             x:CompileBindings="True"
+                                             Opening="AssetListContextMenu_Opening"
+                                             Opened="AssetListContextMenu_Opened">
                                     <MenuItem Header="Copy text" Command="{Binding CopyAssetCellTextCommand}" />
+                                    <MenuItem x:Name="copyAssetPathMenuItem" Header="Copy path" Command="{Binding CopyAssetPathCommand}" />
                                     <MenuItem x:Name="openInNewTabContextMenuItem"
                                               Header="{Binding Localization.WorkspaceTabsOpenInNewTabLabel}"
                                               Command="{Binding OpenSelectedAssetInNewTabCommand}" />
@@ -1306,7 +1310,8 @@
                                     <MenuItem x:Name="goToSceneHierarchyMenuItem" Header="Go to scene hierarchy" Command="{Binding GoToSceneHierarchyCommand}" />
                                     <MenuItem x:Name="showOriginalFileMenuItem" Header="Show original file" Command="{Binding ShowOriginalFileCommand}" />
                                 </ContextMenu>
-                            </DataGrid.ContextMenu>
+                            </Panel.ContextMenu>
+                        <DataGrid x:Name="AssetListDataGrid" IsVisible="{Binding $parent[local:MainWindow].ViewModel.AssetList.IsTableViewMode}" AutoGenerateColumns="False" IsReadOnly="True" GridLinesVisibility="All" x:CompileBindings="True" x:DataType="coremodels:AssetItem" SelectionChanged="AssetListDataGrid_SelectionChanged" CellPointerPressed="AssetListDataGrid_CellPointerPressed" Sorting="AssetListDataGrid_Sorting" CanUserResizeColumns="True" CanUserSortColumns="True" HorizontalScrollBarVisibility="Auto" SelectionMode="Extended">
                             <DataGrid.Columns>
                                 <DataGridTextColumn Header="Name" Binding="{Binding Name}" SortMemberPath="Name" Width="220" MinWidth="90" />
                                 <DataGridTextColumn Header="Container" Binding="{Binding Container}" SortMemberPath="Container" Width="220" MinWidth="90" />
@@ -1320,6 +1325,7 @@
                                  Background="Transparent"
                                  BorderThickness="0"
                                  Padding="2"
+                                 PointerPressed="AssetGalleryListBox_PointerPressed"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                  ScrollViewer.VerticalScrollBarVisibility="Auto">
                             <ListBox.Styles>

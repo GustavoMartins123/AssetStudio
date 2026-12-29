@@ -231,9 +231,19 @@ public partial class MainWindow
         }
     }
 
+    private void AssetGalleryListBox_PointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (e.GetCurrentPoint(AssetGalleryListBox).Properties.IsRightButtonPressed)
+        {
+            assetContextItem = null;
+            assetContextCellText = string.Empty;
+            _uiVirtualizationState.SuppressNextEmptyAssetListContextMenu = true;
+        }
+    }
+
     private void AssetGalleryCard_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
-        if (sender is not Control { DataContext: AssetGalleryCardViewModel card } anchor)
+        if (sender is not Control { DataContext: AssetGalleryCardViewModel card })
         {
             return;
         }
@@ -250,10 +260,11 @@ public partial class MainWindow
 
         if (isRightClick)
         {
+            _uiVirtualizationState.SuppressNextEmptyAssetListContextMenu = false;
             var selectedItems = AssetListDataGrid.SelectedItems;
             if (selectedItems == null || !selectedItems.Contains(card.Item))
             {
-                ApplyGallerySelection(new[] { card.Item }, card.Item, triggerSelectionChanged: true);
+                ApplyGallerySelection(new[] { card.Item }, card.Item, triggerSelectionChanged: false);
                 _uiVirtualizationState.GallerySelectionAnchorIndex = clickedIndex;
             }
             else
@@ -262,11 +273,7 @@ public partial class MainWindow
             }
 
             AssetGalleryListBox?.Focus();
-            if (AssetListDataGrid.ContextMenu != null)
-            {
-                AssetListDataGrid.ContextMenu.Open(anchor);
-                e.Handled = true;
-            }
+            e.Handled = true;
             return;
         }
 

@@ -40,6 +40,7 @@ public partial class MainWindow
         public bool GalleryScrollHooksAttached;
         public PropertyChangedEventHandler? ProjectSessionPropertyChangedHandler;
         public int GallerySelectionAnchorIndex = -1;
+        public bool SuppressNextEmptyAssetListContextMenu;
 
         public bool LastSceneTreeRebuildWasIncremental;
         public ScrollViewer? SceneTreeScrollViewer;
@@ -146,6 +147,7 @@ public partial class MainWindow
                 UpdateSortHeaderIndicators = () => UpdateAssetListSortHeaderIndicators(),
                 CopyTextToClipboardAsync = text => ViewModel.DialogService.CopyTextToClipboardAsync(text),
                 ShowOriginalFile = item => ShowOriginalFile(item),
+                ResolveLazyHandleSourcePath = ResolveLazyHandleSourcePath,
                 CaptureExecutionContextToken = () => CaptureCurrentExecutionToken(),
                 GetProjectSelectionState = () => _projectSessionScope?.Selection,
                 GetMemoryBudgetTracker = () => CompositionRoot?.Scope.MemoryBudget,
@@ -278,6 +280,7 @@ public partial class MainWindow
             return;
         }
 
+        _uiVirtualizationState.SuppressNextEmptyAssetListContextMenu = false;
         assetContextItem = item;
         assetContextCellText = AssetSelectionCoordinator.GetAssetCellText(item, e.Column?.SortMemberPath ?? e.Column?.Header?.ToString());
 
@@ -288,11 +291,34 @@ public partial class MainWindow
         }
     }
 
-    private void AssetListContextMenu_Opened(object? sender, RoutedEventArgs e)
+    private void AssetListContextMenu_Opening(object? sender, CancelEventArgs e)
     {
-        var state = AssetSelectionCoordinator.ComputeContextMenuState(GetSelectedAssets());
+        if (_uiVirtualizationState.SuppressNextEmptyAssetListContextMenu)
+        {
+            _uiVirtualizationState.SuppressNextEmptyAssetListContextMenu = false;
+            e.Cancel = true;
+            return;
+        }
+
+        var selected = GetSelectedAssets();
+        if (selected.Count == 0 && assetContextItem == null)
+        {
+            e.Cancel = true;
+            return;
+        }
+
+        UpdateAssetListContextMenuVisibility(selected);
+    }
+
+    private void AssetListContextMenu_Opened(object? sender, RoutedEventArgs e)
+        => UpdateAssetListContextMenuVisibility(GetSelectedAssets());
+
+    private void UpdateAssetListContextMenuVisibility(IReadOnlyList<AssetItem> selectedAssets)
+    {
+        var state = AssetSelectionCoordinator.ComputeContextMenuState(selectedAssets);
         goToSceneHierarchyMenuItem.IsVisible = state.ShowGoToSceneHierarchy;
         showOriginalFileMenuItem.IsVisible = state.ShowOriginalFile;
+        copyAssetPathMenuItem.IsVisible = selectedAssets.Count > 0 || assetContextItem != null;
         editTextAssetCopyContextMenuItem.IsVisible = state.ShowEditTextAssetCopy;
         editTexture2DCopyContextMenuItem.IsVisible = state.ShowEditTexture2DCopy;
         editMonoBehaviourCopyContextMenuItem.IsVisible = state.ShowEditMonoBehaviourCopy;
@@ -303,6 +329,9 @@ public partial class MainWindow
 
     private Task CopyAssetCellTextCommandHandlerAsync()
         => SelectionCoordinator.CopyAssetCellTextAsync(assetContextCellText, AssetListDataGrid.SelectedItem as AssetItem);
+
+    private Task CopyAssetPathCommandHandlerAsync()
+        => SelectionCoordinator.CopyAssetPathAsync(assetContextItem, GetSelectedAssets(), AssetListDataGrid.SelectedItem as AssetItem);
 
     private Task ShowOriginalFileCommandHandlerAsync()
     {

@@ -6,6 +6,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -86,6 +87,7 @@ public sealed class AssetSelectionHostContext
     public required Action UpdateSortHeaderIndicators { get; init; }
     public required Func<string, Task<bool>> CopyTextToClipboardAsync { get; init; }
     public required Action<AssetItem> ShowOriginalFile { get; init; }
+    public Func<AssetHandle, string?>? ResolveLazyHandleSourcePath { get; init; }
     public Func<ExecutionContextToken>? CaptureExecutionContextToken { get; init; }
     public Func<ProjectSelectionState?>? GetProjectSelectionState { get; init; }
     public Func<MemoryBudgetTracker?>? GetMemoryBudgetTracker { get; init; }
@@ -555,6 +557,116 @@ public sealed class AssetSelectionCoordinator : IDisposable
         if (await _host.CopyTextToClipboardAsync(text))
         {
             _host.UpdateStatus("Copied asset cell text.");
+        }
+    }
+
+    public static string ResolveAssetPath(
+        AssetItem item,
+        Func<AssetHandle, string?>? resolveLazyHandleSourcePath = null)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+
+        string? candidate = !string.IsNullOrWhiteSpace(item.SourceFile?.originalPath)
+            ? item.SourceFile.originalPath
+            : item.SourceFile?.fullName;
+
+        if (item.Handle != null && (string.IsNullOrWhiteSpace(candidate) || !File.Exists(candidate)))
+        {
+            var resolved = resolveLazyHandleSourcePath?.Invoke(item.Handle);
+            if (!string.IsNullOrWhiteSpace(resolved))
+            {
+                candidate = resolved;
+            }
+            else if (string.IsNullOrWhiteSpace(candidate) && !string.IsNullOrWhiteSpace(item.Handle.OriginalPath))
+            {
+                candidate = item.Handle.OriginalPath;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(candidate))
+        {
+            return candidate;
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.Container))
+        {
+            return item.Container;
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.Handle?.SerializedFileName))
+        {
+            return item.Handle.SerializedFileName;
+        }
+
+        return item.Name ?? string.Empty;
+    }
+
+    public static string FormatAssetPathsForClipboard(
+        AssetItem? contextItem,
+        IReadOnlyList<AssetItem>? selectedItems,
+        AssetItem? fallbackSelectedItem,
+        Func<AssetHandle, string?>? resolveLazyHandleSourcePath,
+        out int pathCount)
+    {
+        if (selectedItems is { Count: > 1 })
+        {
+            var paths = new List<string>(selectedItems.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < selectedItems.Count; i++)
+            {
+                var path = ResolveAssetPath(selectedItems[i], resolveLazyHandleSourcePath);
+                if (!string.IsNullOrWhiteSpace(path) && seen.Add(path))
+                {
+                    paths.Add(path);
+                }
+            }
+
+            pathCount = paths.Count;
+            return paths.Count > 0 ? string.Join(Environment.NewLine, paths) : string.Empty;
+        }
+
+        var target = contextItem
+            ?? (selectedItems is { Count: 1 } ? selectedItems[0] : fallbackSelectedItem);
+        if (target == null)
+        {
+            pathCount = 0;
+            return string.Empty;
+        }
+
+        var single = ResolveAssetPath(target, resolveLazyHandleSourcePath);
+        if (string.IsNullOrWhiteSpace(single))
+        {
+            pathCount = 0;
+            return string.Empty;
+        }
+
+        pathCount = 1;
+        return single;
+    }
+
+    public async Task CopyAssetPathAsync(
+        AssetItem? contextItem,
+        IReadOnlyList<AssetItem>? selectedItems,
+        AssetItem? fallbackSelectedItem = null)
+    {
+        var text = FormatAssetPathsForClipboard(
+            contextItem,
+            selectedItems,
+            fallbackSelectedItem,
+            _host.ResolveLazyHandleSourcePath,
+            out int pathCount);
+
+        if (pathCount == 0 || string.IsNullOrWhiteSpace(text))
+        {
+            _host.UpdateStatus("Asset path is unavailable.");
+            return;
+        }
+
+        if (await _host.CopyTextToClipboardAsync(text))
+        {
+            _host.UpdateStatus(pathCount == 1
+                ? $"Copied asset path: {text}"
+                : $"Copied {pathCount} asset paths.");
         }
     }
 

@@ -831,6 +831,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
 
         handlers.ClearClassFilter = ExecuteClearClassFilter;
         handlers.CopyAssetCellTextAsync = CopyAssetCellTextCommandHandlerAsync;
+        handlers.CopyAssetPathAsync = CopyAssetPathCommandHandlerAsync;
         handlers.GoToSceneHierarchy = ExecuteGoToSceneHierarchy;
         handlers.ShowOriginalFileAsync = ShowOriginalFileCommandHandlerAsync;
         handlers.ShowClassInstances = ExecuteShowClassInstances;

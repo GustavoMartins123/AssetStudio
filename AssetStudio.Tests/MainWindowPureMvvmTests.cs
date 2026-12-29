@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
 using AssetStudio.ExternalMiddleware;
@@ -234,6 +235,9 @@ namespace AssetStudio.Tests
 
             await vm.CopyAssetCellTextCommand.ExecuteAsync();
             Assert.Equal("HeroMesh", fakeDialogs.LastClipboardText);
+
+            await vm.CopyAssetPathCommand.ExecuteAsync();
+            Assert.Equal(sampleBundle, fakeDialogs.LastClipboardText);
 
             await vm.ShowOriginalFileCommand.ExecuteAsync();
             Assert.Equal(sampleBundle, fakeDialogs.LastRevealedPath);
@@ -1557,6 +1561,68 @@ namespace AssetStudio.Tests
             {
                 target.Add(typeRef.FullName);
             }
+        }
+
+        [Fact]
+        public void AssetListContextMenu_CopyPathAndGalleryRightClick_ResolvePathsAndSharePanelOwner()
+        {
+            var bundleHandle = new AssetHandle
+            {
+                SerializedFileName = "cab-abc",
+                OriginalPath = Path.Combine(Path.GetTempPath(), "missing-sample.bundle"),
+                PathID = 1629,
+                Type = ClassIDType.Shader,
+                Name = "Shader Graphs/ProceduralInstanced",
+                ByteSize = 512,
+                UniqueID = "cab-abc#1629"
+            };
+            var bundleItem = new AssetItem(bundleHandle, 0)
+            {
+                Container = "obimaterials/common/instanced/compute/proceduralinstanced"
+            };
+
+            string resolvedFallback = AssetSelectionCoordinator.ResolveAssetPath(
+                bundleItem,
+                resolveLazyHandleSourcePath: _ => Path.Combine(Path.GetTempPath(), "resolved-demo.bundle"));
+            Assert.Equal(Path.Combine(Path.GetTempPath(), "resolved-demo.bundle"), resolvedFallback);
+
+            string originalFallback = AssetSelectionCoordinator.ResolveAssetPath(bundleItem);
+            Assert.Equal(bundleHandle.OriginalPath, originalFallback);
+
+            var containerOnlyHandle = new AssetHandle
+            {
+                SerializedFileName = string.Empty,
+                OriginalPath = string.Empty,
+                PathID = 42,
+                Type = ClassIDType.Shader,
+                Name = "Custom/Shader",
+                ByteSize = 128,
+                UniqueID = "#42"
+            };
+            var containerOnlyItem = new AssetItem(containerOnlyHandle, 0)
+            {
+                Container = "assets/shaders/custom.shader"
+            };
+            Assert.Equal("assets/shaders/custom.shader", AssetSelectionCoordinator.ResolveAssetPath(containerOnlyItem));
+
+            string multiText = AssetSelectionCoordinator.FormatAssetPathsForClipboard(
+                contextItem: bundleItem,
+                selectedItems: new[] { bundleItem, bundleItem, containerOnlyItem },
+                fallbackSelectedItem: null,
+                resolveLazyHandleSourcePath: null,
+                out int pathCount);
+            Assert.Equal(2, pathCount);
+            Assert.Equal($"{bundleHandle.OriginalPath}{Environment.NewLine}assets/shaders/custom.shader", multiText);
+
+            string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+            string mainWindowXaml = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MainWindow.axaml"));
+            Assert.Contains("x:Name=\"AssetListHostPanel\"", mainWindowXaml, StringComparison.Ordinal);
+            Assert.Contains("x:Name=\"AssetListContextMenu\"", mainWindowXaml, StringComparison.Ordinal);
+            Assert.Contains("Command=\"{Binding CopyAssetPathCommand}\"", mainWindowXaml, StringComparison.Ordinal);
+
+            string galleryCode = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MainWindow.AssetGallery.cs"));
+            Assert.DoesNotContain("AssetListDataGrid.ContextMenu.Open", galleryCode, StringComparison.Ordinal);
+            Assert.Contains("ApplyGallerySelection(new[] { card.Item }, card.Item, triggerSelectionChanged: false);", galleryCode, StringComparison.Ordinal);
         }
 
         private sealed class RecordingDialogService : IDialogService

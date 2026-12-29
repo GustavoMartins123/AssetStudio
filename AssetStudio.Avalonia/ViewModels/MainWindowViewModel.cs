@@ -103,6 +103,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public Action? ClearClassFilter { get; set; }
         public Func<Task>? CopyAssetCellTextAsync { get; set; }
+        public Func<Task>? CopyAssetPathAsync { get; set; }
         public Action? GoToSceneHierarchy { get; set; }
         public Func<Task>? ShowOriginalFileAsync { get; set; }
         public Action? ShowClassInstances { get; set; }
@@ -248,6 +249,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             ClearClassFilter = null;
             CopyAssetCellTextAsync = null;
+            CopyAssetPathAsync = null;
             GoToSceneHierarchy = null;
             ShowOriginalFileAsync = null;
             ShowClassInstances = null;
@@ -580,6 +582,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SetAssetListViewModeCommand = new RelayCommand<string>(ExecuteSetAssetListViewMode);
             SetGalleryTileSizeCommand = new RelayCommand<string>(ExecuteSetGalleryTileSize);
             CopyAssetCellTextCommand = new AsyncRelayCommand(ExecuteCopyAssetCellTextAsync, onException: HandleCommandException);
+            CopyAssetPathCommand = new AsyncRelayCommand(ExecuteCopyAssetPathAsync, onException: HandleCommandException);
             GoToSceneHierarchyCommand = new RelayCommand(ExecuteGoToSceneHierarchy);
             ShowOriginalFileCommand = new AsyncRelayCommand(ExecuteShowOriginalFileAsync, onException: HandleCommandException);
             ShowClassInstancesCommand = new RelayCommand(ExecuteShowClassInstances);
@@ -872,6 +875,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand<string> SetAssetListViewModeCommand { get; }
         public RelayCommand<string> SetGalleryTileSizeCommand { get; }
         public AsyncRelayCommand CopyAssetCellTextCommand { get; }
+        public AsyncRelayCommand CopyAssetPathCommand { get; }
         public RelayCommand GoToSceneHierarchyCommand { get; }
         public AsyncRelayCommand ShowOriginalFileCommand { get; }
         public RelayCommand ShowClassInstancesCommand { get; }
@@ -2578,6 +2582,35 @@ namespace AssetStudio.Avalonia.ViewModels
             if (await _dialogService.CopyTextToClipboardAsync(text))
             {
                 StatusText = "Copied asset cell text.";
+            }
+        }
+
+        private async Task ExecuteCopyAssetPathAsync()
+        {
+            if (CommandHandlers.CopyAssetPathAsync != null)
+            {
+                await CommandHandlers.CopyAssetPathAsync();
+                return;
+            }
+
+            var text = AssetSelectionCoordinator.FormatAssetPathsForClipboard(
+                contextItem: null,
+                selectedItems: AssetList.SelectedItems,
+                fallbackSelectedItem: AssetList.PrimarySelectedItem,
+                resolveLazyHandleSourcePath: null,
+                out int pathCount);
+
+            if (pathCount == 0 || string.IsNullOrWhiteSpace(text))
+            {
+                StatusText = "Asset path is unavailable.";
+                return;
+            }
+
+            if (await _dialogService.CopyTextToClipboardAsync(text))
+            {
+                StatusText = pathCount == 1
+                    ? $"Copied asset path: {text}"
+                    : $"Copied {pathCount} asset paths.";
             }
         }
 
