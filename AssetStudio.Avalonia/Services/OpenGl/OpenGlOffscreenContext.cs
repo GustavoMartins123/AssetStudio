@@ -420,7 +420,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         bool supportsSsbo = isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_shader_storage_buffer_object");
         bool supportsTessellation = gl.PatchParameteri != null &&
             (isVersionAtLeast(4, 0) || extensions.Contains("GL_ARB_tessellation_shader"));
-        bool supportsTextureArrays = isVersionAtLeast(4, 3);
+        bool supportsTextureArrays = isVersionAtLeast(3, 0);
         bool supportsCopyImage = gl.CopyImageSubData != null &&
             (isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_copy_image"));
         bool supportsClearTex = gl.ClearTexImage != null &&

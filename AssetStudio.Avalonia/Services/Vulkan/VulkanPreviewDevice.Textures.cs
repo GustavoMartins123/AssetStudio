@@ -41,20 +41,23 @@ internal sealed unsafe partial class VulkanPreviewDevice
         ResolvedVkFormat fmt = _formats.ResolveTextureFormat(effectiveFormat, desc.Srgb, desc.Dimension, desc.IncludeStencil);
         bool isRenderTargetMipTarget = desc.Usage.HasFlag(PreviewTextureUsage.RenderTarget)
             && desc.Dimension is ShaderPreviewTextureDimension.Texture2D
+                or ShaderPreviewTextureDimension.Texture3D
                 or ShaderPreviewTextureDimension.Cube
                 or ShaderPreviewTextureDimension.TextureCubeArray
                 or ShaderPreviewTextureDimension.Texture2DArray;
         bool generateMips = desc.GenerateMips
             && desc.SampleCount <= 1
             && desc.MipLevels <= 1
-            && (desc.Width > 1 || desc.Height > 1)
+            && (desc.Width > 1 || desc.Height > 1 || (desc.Dimension == ShaderPreviewTextureDimension.Texture3D && desc.Depth > 1))
             && !fmt.IsCompressed
             && !fmt.IsDepth
             && ((desc.Dimension == ShaderPreviewTextureDimension.Texture2D
                     && effectiveFormat is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm)
                 || isRenderTargetMipTarget);
         int effectiveMipLevels = generateMips
-            ? PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height)
+            ? desc.Dimension == ShaderPreviewTextureDimension.Texture3D
+                ? PreviewTextureFormatInfo.ComputeFullMipCount(Math.Max(desc.Width, Math.Max(desc.Height, Math.Max(1, desc.Depth))), 1)
+                : PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height)
             : desc.MipLevels;
         PreviewTextureDesc effectiveDesc = generateMips
             ? desc with { MipLevels = effectiveMipLevels }
@@ -163,7 +166,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 _ => VK_IMAGE_VIEW_TYPE_2D
             };
 
-            VkComponentMapping swizzle = desc.Format == PreviewTextureFormat.A8Unorm
+            bool useA8ViewSwizzle = desc.Format == PreviewTextureFormat.A8Unorm
+                && fmt.UploadTransform == CpuUploadTransform.None
+                && _caps.SupportsImageViewFormatSwizzle;
+            VkComponentMapping swizzle = useA8ViewSwizzle
                 ? new VkComponentMapping
                 {
                     R = VK_COMPONENT_SWIZZLE_ZERO,
@@ -185,7 +191,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             // Attachment/storage views must have IDENTITY swizzle per Vulkan specification, single mip level,
             // and include stencil aspect for depth-stencil attachments while keeping 3D images as VK_IMAGE_VIEW_TYPE_3D.
             uint attachAspect = fmt.AspectMask;
-            if (desc.Format == PreviewTextureFormat.A8Unorm || attachAspect != sampledAspect || effectiveMipLevels > 1)
+            if (useA8ViewSwizzle || attachAspect != sampledAspect || effectiveMipLevels > 1)
             {
                 var identity = new VkComponentMapping
                 {
@@ -197,10 +203,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 uint attachViewType = desc.Dimension switch
                 {
                     ShaderPreviewTextureDimension.Texture3D => VK_IMAGE_VIEW_TYPE_3D,
-                    ShaderPreviewTextureDimension.Texture2DArray or ShaderPreviewTextureDimension.TextureCubeArray => VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                    ShaderPreviewTextureDimension.Cube or ShaderPreviewTextureDimension.Texture2DArray or ShaderPreviewTextureDimension.TextureCubeArray => VK_IMAGE_VIEW_TYPE_2D_ARRAY,
                     _ => VK_IMAGE_VIEW_TYPE_2D
                 };
-                uint attachLayers = desc.Dimension is ShaderPreviewTextureDimension.Texture2DArray or ShaderPreviewTextureDimension.TextureCubeArray ? arrayLayers : 1u;
+                uint attachLayers = desc.Dimension is ShaderPreviewTextureDimension.Cube or ShaderPreviewTextureDimension.Texture2DArray or ShaderPreviewTextureDimension.TextureCubeArray ? arrayLayers : 1u;
                 attachmentView = CreateImageViewInternal(image, attachViewType, fmt.VkFormat, identity, attachAspect, 0, 1, 0, attachLayers);
             }
             else
@@ -552,7 +558,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
             if (useBlitGeneratedMips)
             {
-                RecordBlitMipChain(cmd, tex.Image, desc.Width, desc.Height, (uint)mips, tex.ArrayLayers,
+                RecordBlitMipChain(cmd, tex.Image, desc.Width, desc.Height, (int)tex.Depth, (uint)mips, tex.ArrayLayers,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                 _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     finalLayout, (uint)mips, tex.ArrayLayers);
@@ -671,6 +677,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         ulong image,
         int baseWidth,
         int baseHeight,
+        int baseDepth,
         uint mipCount,
         uint layers,
         uint mip0Layout,
@@ -687,16 +694,16 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _context.TransitionImageLayout(cmd, image, aspect, restLayout,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mipCount - 1, layers, baseMipLevel: 1);
         }
-        int width = baseWidth, height = baseHeight;
+        int width = baseWidth, height = baseHeight, depth = Math.Max(1, baseDepth);
         for (uint level = 1; level < mipCount; level++)
         {
-            int w = Math.Max(1, width / 2), h = Math.Max(1, height / 2);
+            int w = Math.Max(1, width / 2), h = Math.Max(1, height / 2), d = Math.Max(1, depth / 2);
             var blit = new VkImageBlit
             {
                 SrcSubresource = new VkImageSubresourceLayers { AspectMask = aspect, MipLevel = level - 1, BaseArrayLayer = 0, LayerCount = layers },
-                SrcOffsets1 = new VkOffset3D { X = width, Y = height, Z = 1 },
+                SrcOffsets1 = new VkOffset3D { X = width, Y = height, Z = depth },
                 DstSubresource = new VkImageSubresourceLayers { AspectMask = aspect, MipLevel = level, BaseArrayLayer = 0, LayerCount = layers },
-                DstOffsets1 = new VkOffset3D { X = w, Y = h, Z = 1 }
+                DstOffsets1 = new VkOffset3D { X = w, Y = h, Z = d }
             };
             _dev.CmdBlitImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
@@ -704,6 +711,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, layers, baseMipLevel: level);
             width = w;
             height = h;
+            depth = d;
         }
     }
 
@@ -712,6 +720,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         var tex = _resources.GetTexture(texture);
         if (!tex.Desc.GenerateMips || tex.Desc.MipLevels <= 1 ||
             tex.Desc.Dimension is not (ShaderPreviewTextureDimension.Texture2D
+                or ShaderPreviewTextureDimension.Texture3D
                 or ShaderPreviewTextureDimension.Cube
                 or ShaderPreviewTextureDimension.TextureCubeArray
                 or ShaderPreviewTextureDimension.Texture2DArray) ||
@@ -731,7 +740,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         MaterializePendingClear(tex);
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
-        RecordBlitMipChain(cmd, tex.Image, tex.Desc.Width, tex.Desc.Height, (uint)tex.Desc.MipLevels, tex.ArrayLayers,
+        RecordBlitMipChain(cmd, tex.Image, tex.Desc.Width, tex.Desc.Height, (int)tex.Depth, (uint)tex.Desc.MipLevels, tex.ArrayLayers,
             tex.CurrentLayout, tex.CurrentLayout);
         tex.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         tex.LastUsedInBatchSeq = _batch.Sequence;
@@ -775,7 +784,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
             bool regenerateMips = mipLevel == 0
                 && tex.Desc.GenerateMips
                 && tex.Desc.MipLevels > 1
-                && tex.Desc.Dimension == ShaderPreviewTextureDimension.Texture2D
+                && tex.Desc.Dimension is ShaderPreviewTextureDimension.Texture2D
+                    or ShaderPreviewTextureDimension.Cube
+                    or ShaderPreviewTextureDimension.Texture2DArray
+                    or ShaderPreviewTextureDimension.TextureCubeArray
                 && (tex.Desc.Format is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm);
 
             if (regenerateMips)

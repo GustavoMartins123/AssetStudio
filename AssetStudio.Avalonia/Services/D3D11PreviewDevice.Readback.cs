@@ -16,13 +16,20 @@ internal sealed unsafe partial class D3D11PreviewDevice
     private const uint MapFlagDoNotFlush = 0x100000u;
     private const int DxgiErrorWasStillDrawing = unchecked((int)0x887A000A);
 
+    private enum DepthStencilUnpackMode : byte
+    {
+        None,
+        Depth32Stencil8,
+        Depth24Stencil8
+    }
+
     private readonly List<StagingEntry> _stagingTextures = new();
     private nint _activeReadbackPinnedStaging;
     private nint _activeReadbackPinnedSecond;
     private StagingEntry? _pendingAsyncReadbackEntry;
     private int _pendingAsyncRowBytes;
     private int _pendingAsyncHeight;
-    private bool _pendingAsyncUnpackDepthStencil;
+    private DepthStencilUnpackMode _pendingAsyncUnpackMode;
 
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format) =>
         ReadPixelsCore(source, width, height, format, default, 0, allocate: true)!;
@@ -59,18 +66,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         int rowBytes = checked(width * bytesPerPixel);
         _ = checked(rowBytes * height);
 
-        bool unpackDepth32Stencil8 = format == PreviewTextureFormat.Depth32Float
-            && src.Desc.Format == PreviewTextureFormat.Depth32Float
-            && src.Desc.IncludeStencil;
-        int stagingFormat = unpackDepth32Stencil8
-            ? DxgiR32G8X24Typeless
-            : format == PreviewTextureFormat.Depth32Float
-                ? DxgiR32Float
-                : format == src.Desc.Format ? src.DxgiFormat : ToDxgiFormat(format);
-        bool allowBoxReuse = format != PreviewTextureFormat.Depth32Float
-            && !PreviewTextureFormatInfo.IsDepthFormat(format)
-            && !unpackDepth32Stencil8
-            && (src.Desc.Usage & PreviewTextureUsage.DepthStencil) == 0;
+        ResolveReadbackFormat(src, format, out DepthStencilUnpackMode unpackMode, out int stagingFormat, out bool allowBoxReuse);
 
         nint staging = GetOrCreateStagingTexture(width, height, stagingFormat, format, pinnedStaging: 0, allowBoxReuse, out bool requiresBoxCopy);
         StagingEntry? entry = FindStagingEntry(staging);
@@ -100,7 +96,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         _pendingAsyncReadbackEntry = entry;
         _pendingAsyncRowBytes = rowBytes;
         _pendingAsyncHeight = height;
-        _pendingAsyncUnpackDepthStencil = unpackDepth32Stencil8;
+        _pendingAsyncUnpackMode = unpackMode;
         Flush();
         return true;
     }
@@ -123,7 +119,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         try
         {
             completed = TryCopyMappedRows(entry.Texture, _pendingAsyncRowBytes, _pendingAsyncHeight, destination,
-                _pendingAsyncUnpackDepthStencil, profiler, doNotFlush: true);
+                _pendingAsyncUnpackMode, profiler, doNotFlush: true);
             faulted = false;
             return completed;
         }
@@ -135,7 +131,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 _pendingAsyncReadbackEntry = null;
                 _pendingAsyncRowBytes = 0;
                 _pendingAsyncHeight = 0;
-                _pendingAsyncUnpackDepthStencil = false;
+                _pendingAsyncUnpackMode = DepthStencilUnpackMode.None;
             }
         }
     }
@@ -148,7 +144,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             _pendingAsyncReadbackEntry = null;
             _pendingAsyncRowBytes = 0;
             _pendingAsyncHeight = 0;
-            _pendingAsyncUnpackDepthStencil = false;
+            _pendingAsyncUnpackMode = DepthStencilUnpackMode.None;
         }
     }
 
@@ -169,19 +165,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             throw new ArgumentException("Destination buffer is smaller than the requested pixel region.", nameof(destination));
         }
 
-        bool unpackDepth32Stencil8 = format == PreviewTextureFormat.Depth32Float
-            && src.Desc.Format == PreviewTextureFormat.Depth32Float
-            && src.Desc.IncludeStencil;
-        int stagingFormat = unpackDepth32Stencil8
-            ? DxgiR32G8X24Typeless
-            : format == PreviewTextureFormat.Depth32Float
-                ? DxgiR32Float
-                : format == src.Desc.Format ? src.DxgiFormat : ToDxgiFormat(format);
-        // D3D11 forbids partial-box copies on depth-stencil resources, so keep exact sizing for them.
-        bool allowBoxReuse = format != PreviewTextureFormat.Depth32Float
-            && !PreviewTextureFormatInfo.IsDepthFormat(format)
-            && !unpackDepth32Stencil8
-            && (src.Desc.Usage & PreviewTextureUsage.DepthStencil) == 0;
+        ResolveReadbackFormat(src, format, out DepthStencilUnpackMode unpackMode, out int stagingFormat, out bool allowBoxReuse);
         bool fullRgba = format == PreviewTextureFormat.Rgba8Unorm && src.DxgiFormat == DxgiRgba8
             && src.Desc is { Dimension: ShaderPreviewTextureDimension.Texture2D, MipLevels: 1,
                 ArraySize: 1, SampleCount: 1, SharedKeyedMutex: false }
@@ -233,10 +217,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 result = GC.AllocateUninitializedArray<byte>(totalBytes);
                 destination = result;
             }
-            CopyMappedRows(staging, rowBytes, firstRows, destination, unpackDepth32Stencil8, profiler);
+            CopyMappedRows(staging, rowBytes, firstRows, destination, unpackMode, profiler);
             if (split)
             {
-                CopyMappedRows(second, rowBytes, height - firstRows, destination[(firstRows * rowBytes)..], false, profiler);
+                CopyMappedRows(second, rowBytes, height - firstRows, destination[(firstRows * rowBytes)..], DepthStencilUnpackMode.None, profiler);
             }
             return result;
         }
@@ -247,15 +231,42 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
     }
 
+    private static void ResolveReadbackFormat(TextureResource src, PreviewTextureFormat format,
+        out DepthStencilUnpackMode unpackMode, out int stagingFormat, out bool allowBoxReuse)
+    {
+        unpackMode = DepthStencilUnpackMode.None;
+        if (format == PreviewTextureFormat.Depth32Float && src.Desc.Format == PreviewTextureFormat.Depth32Float && src.Desc.IncludeStencil)
+        {
+            unpackMode = DepthStencilUnpackMode.Depth32Stencil8;
+        }
+        else if (format == PreviewTextureFormat.Depth32Float && src.Desc.Format == PreviewTextureFormat.Depth24Stencil8)
+        {
+            unpackMode = DepthStencilUnpackMode.Depth24Stencil8;
+        }
+        stagingFormat = unpackMode switch
+        {
+            DepthStencilUnpackMode.Depth32Stencil8 => DxgiR32G8X24Typeless,
+            DepthStencilUnpackMode.Depth24Stencil8 => DxgiR24G8Typeless,
+            _ => format == PreviewTextureFormat.Depth32Float
+                ? DxgiR32Float
+                : format == src.Desc.Format ? src.DxgiFormat : ToDxgiFormat(format)
+        };
+        // D3D11 forbids partial-box copies on depth-stencil resources, so keep exact sizing for them.
+        allowBoxReuse = format != PreviewTextureFormat.Depth32Float
+            && !PreviewTextureFormatInfo.IsDepthFormat(format)
+            && unpackMode == DepthStencilUnpackMode.None
+            && (src.Desc.Usage & PreviewTextureUsage.DepthStencil) == 0;
+    }
+
     private void CopyMappedRows(nint staging, int rowBytes, int height, Span<byte> destination,
-        bool unpackDepth32Stencil8, GpuFrameProfiler? profiler) =>
-        _ = TryCopyMappedRows(staging, rowBytes, height, destination, unpackDepth32Stencil8, profiler, doNotFlush: false);
+        DepthStencilUnpackMode unpackMode, GpuFrameProfiler? profiler) =>
+        _ = TryCopyMappedRows(staging, rowBytes, height, destination, unpackMode, profiler, doNotFlush: false);
 
     private bool TryCopyMappedRows(nint staging, int rowBytes, int height, Span<byte> destination,
-        bool unpackDepth32Stencil8, GpuFrameProfiler? profiler, bool doNotFlush)
+        DepthStencilUnpackMode unpackMode, GpuFrameProfiler? profiler, bool doNotFlush)
     {
         int totalBytes = checked(rowBytes * height);
-        int expectedMinPitch = unpackDepth32Stencil8 ? checked(rowBytes * 2) : rowBytes;
+        int expectedMinPitch = unpackMode == DepthStencilUnpackMode.Depth32Stencil8 ? checked(rowBytes * 2) : rowBytes;
         MappedResource mapped = default;
         long start = profiler == null ? 0 : Stopwatch.GetTimestamp();
         uint mapFlags = doNotFlush ? MapFlagDoNotFlush : 0u;
@@ -277,7 +288,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 throw new InvalidDataException("Direct3D 11 returned an invalid staging row pitch.");
             }
-            if (unpackDepth32Stencil8)
+            if (unpackMode == DepthStencilUnpackMode.Depth32Stencil8)
             {
                 int width = rowBytes / sizeof(float);
                 var dstFloats = MemoryMarshal.Cast<byte, float>(destination[..totalBytes]);
@@ -288,6 +299,21 @@ internal sealed unsafe partial class D3D11PreviewDevice
                     for (int col = 0; col < width; col++)
                     {
                         dstFloats[dstOffset + col] = *(float*)(srcRow + col * 8);
+                    }
+                }
+            }
+            else if (unpackMode == DepthStencilUnpackMode.Depth24Stencil8)
+            {
+                int width = rowBytes / sizeof(float);
+                var dstFloats = MemoryMarshal.Cast<byte, float>(destination[..totalBytes]);
+                for (int row = 0; row < height; row++)
+                {
+                    byte* srcRow = (byte*)mapped.Data + row * (int)mapped.RowPitch;
+                    int dstOffset = row * width;
+                    for (int col = 0; col < width; col++)
+                    {
+                        uint packed = *(uint*)(srcRow + col * 4);
+                        dstFloats[dstOffset + col] = (packed & 0x00FFFFFFu) / 16777215.0f;
                     }
                 }
             }

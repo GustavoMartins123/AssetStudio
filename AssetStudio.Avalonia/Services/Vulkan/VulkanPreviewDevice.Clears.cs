@@ -236,9 +236,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
             {
                 _texturesWithPendingClear.Add(tex);
             }
+            bool preserveStencil = tex.HasPendingDepthClear && tex.PendingDepthClearStencil;
             tex.HasPendingDepthClear = true;
             tex.PendingDepthClearValue = value;
-            tex.PendingDepthClearStencil = clearStencil && tex.Format.HasStencil;
+            tex.PendingDepthClearStencil = (preserveStencil || clearStencil) && tex.Format.HasStencil;
             return;
         }
 

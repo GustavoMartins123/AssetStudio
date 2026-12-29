@@ -16,7 +16,8 @@ internal enum CpuUploadTransform
     DecodeEacRg11ToRg16Float,
     DecodeEacRg11SnormToRg16Float,
     ExpandB5G6R5,
-    ExpandB4G4R4A4
+    ExpandB4G4R4A4,
+    ExpandA8ToRgba8
 }
 
 internal readonly record struct ResolvedVkFormat(
@@ -70,7 +71,9 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         PreviewTextureFormat.R16Float => new(VK_FORMAT_R16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
         PreviewTextureFormat.R16Unorm => new(VK_FORMAT_R16_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
         PreviewTextureFormat.R8Unorm => new(VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
-        PreviewTextureFormat.A8Unorm => new(VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
+        PreviewTextureFormat.A8Unorm => caps.SupportsImageViewFormatSwizzle
+            ? new(VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None)
+            : new(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.ExpandA8ToRgba8),
         PreviewTextureFormat.Bgra8Unorm => new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
         PreviewTextureFormat.B5G6R5Unorm => caps.SupportsR5G6B5
             ? new(VK_FORMAT_R5G6B5_UNORM_PACK16, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None)
@@ -322,6 +325,17 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
                 }
                 break;
             }
+            case CpuUploadTransform.ExpandA8ToRgba8:
+            {
+                int pixelCount = checked(w * h);
+                int count = Math.Min(pixelCount, src.Length);
+                destination[..checked(pixelCount * 4)].Clear();
+                for (int i = 0; i < count; i++)
+                {
+                    destination[i * 4 + 3] = src[i];
+                }
+                break;
+            }
             default:
                 src.CopyTo(destination);
                 break;
@@ -454,6 +468,16 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
                     dst[i * 4 + 1] = (byte)(((p >> 4) & 0xF) * 17);
                     dst[i * 4 + 2] = (byte)((p & 0xF) * 17);
                     dst[i * 4 + 3] = (byte)(((p >> 12) & 0xF) * 17);
+                }
+                return dst;
+            }
+            case CpuUploadTransform.ExpandA8ToRgba8:
+            {
+                var dst = new byte[checked(w * h * 4)];
+                int count = Math.Min(checked(w * h), src.Length);
+                for (int i = 0; i < count; i++)
+                {
+                    dst[i * 4 + 3] = src[i];
                 }
                 return dst;
             }

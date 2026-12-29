@@ -305,10 +305,10 @@ internal sealed class DxbcSpirVInstructionDispatcher
                 _alu.EmitMad(inst);
                 return;
             case DxbcOpcode.Min:
-                _alu.EmitGlslBinaryFloat(inst, SpirVGlslStd450Op.FMin);
+                _alu.EmitGlslBinaryFloat(inst, 79u);
                 return;
             case DxbcOpcode.Max:
-                _alu.EmitGlslBinaryFloat(inst, SpirVGlslStd450Op.FMax);
+                _alu.EmitGlslBinaryFloat(inst, 80u);
                 return;
             case DxbcOpcode.Dp2:
                 _alu.EmitDot(inst, 2);

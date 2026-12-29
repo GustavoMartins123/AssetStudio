@@ -168,7 +168,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
                 additionalValidated++;
             }
         }
-        Assert.Equal(25, additionalValidated);
+        Assert.Equal(27, additionalValidated);
     }
 
     [Fact]
@@ -537,7 +537,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
     public void DxbcSpecFixes_Gather4PoCDepthTextureAndSampleRateShadingCapabilities_PassRealSpirVVal()
     {
         var reflector = CreatePermissiveReflector();
-        var profile = VulkanShaderTargetProfile.DefaultVulkan11;
+        var profile = VulkanShaderTargetProfile.DefaultVulkan11 with { SupportsGeometryShader = true };
 
         // 1) Pixel shader using ONLY Gather4PoC on t0 (must inspect inst.Operands[3], mark t0 as depth=2, and emit ImageGatherExtended).
         {

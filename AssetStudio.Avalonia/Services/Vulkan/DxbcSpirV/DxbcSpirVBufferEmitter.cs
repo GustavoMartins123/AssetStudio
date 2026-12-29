@@ -26,32 +26,44 @@ internal sealed class DxbcSpirVBufferEmitter(
         return q;
     }
 
-    private static readonly ConditionalWeakTable<DxbcProgram, ConcurrentDictionary<(DxbcOperandType Type, int Slot), bool>> ScalarTypedBufferCache = new();
+    private static readonly ConditionalWeakTable<DxbcProgram, ConcurrentDictionary<(DxbcOperandType Type, int Slot), uint>> TypedBufferElementWordsCache = new();
+
+    internal static uint GetTypedBufferElementWords(
+        DxbcSpirVTranslationContext ctx,
+        DxbcOperandType targetType,
+        int slot,
+        DxbcReturnType returnType,
+        uint declaredStride)
+    {
+        if (declaredStride >= 4u && (declaredStride & 3u) == 0u)
+        {
+            return Math.Clamp(declaredStride / 4u, 1u, 4u);
+        }
+
+        if (returnType is not (DxbcReturnType.UInt or DxbcReturnType.SInt))
+        {
+            return 4u;
+        }
+
+        var perProgram = TypedBufferElementWordsCache.GetOrCreateValue(ctx.Program);
+        return perProgram.GetOrAdd(
+            (targetType, slot),
+            static (k, program) => ComputeScalarIntegerTypedBufferWords(program, k.Type, k.Slot),
+            ctx.Program);
+    }
 
     internal static bool IsScalarIntegerTypedBuffer(
         DxbcSpirVTranslationContext ctx,
         DxbcOperandType targetType,
         int slot,
-        DxbcReturnType returnType)
-    {
-        if (returnType is not (DxbcReturnType.UInt or DxbcReturnType.SInt))
-        {
-            return false;
-        }
+        DxbcReturnType returnType) =>
+        returnType is DxbcReturnType.UInt or DxbcReturnType.SInt
+        && GetTypedBufferElementWords(ctx, targetType, slot, returnType, declaredStride: 0u) == 1u;
 
-        var perProgram = ScalarTypedBufferCache.GetOrCreateValue(ctx.Program);
-        var key = (targetType, slot);
-        return perProgram.GetOrAdd(
-            key,
-            static (k, program) => ComputeIsScalarIntegerTypedBuffer(program, k.Type, k.Slot),
-            ctx.Program);
-    }
-
-    private static bool ComputeIsScalarIntegerTypedBuffer(DxbcProgram program, DxbcOperandType targetType, int slot)
+    private static uint ComputeScalarIntegerTypedBufferWords(DxbcProgram program, DxbcOperandType targetType, int slot)
     {
-        bool isScalar = true;
         var instructions = program.Instructions;
-        for (int i = 0; i < instructions.Count && isScalar; i++)
+        for (int i = 0; i < instructions.Count; i++)
         {
             var inst = instructions[i];
             if (inst.Opcode == DxbcOpcode.StoreUavTyped && inst.Operands.Length > 0)
@@ -62,7 +74,7 @@ internal sealed class DxbcSpirVBufferEmitter(
                     byte mask = dst.WriteMask == 0 ? (byte)0xF : dst.WriteMask;
                     if ((mask & 0xE) != 0)
                     {
-                        isScalar = false;
+                        return 4u;
                     }
                 }
                 continue;
@@ -77,7 +89,7 @@ internal sealed class DxbcSpirVBufferEmitter(
                     {
                         if (src.SwizzleX != 0)
                         {
-                            isScalar = false;
+                            return 4u;
                         }
                     }
                     else if (src.SelectionMode == DxbcOperandSelectionMode.Swizzle)
@@ -88,7 +100,7 @@ internal sealed class DxbcSpirVBufferEmitter(
                             || ((dstMask & 0x4) != 0 && src.SwizzleZ != 0)
                             || ((dstMask & 0x8) != 0 && src.SwizzleW != 0))
                         {
-                            isScalar = false;
+                            return 4u;
                         }
                     }
                     else
@@ -96,14 +108,75 @@ internal sealed class DxbcSpirVBufferEmitter(
                         byte mask = src.WriteMask == 0 ? (byte)0xF : src.WriteMask;
                         if ((mask & 0xE) != 0)
                         {
-                            isScalar = false;
+                            return 4u;
                         }
                     }
                 }
             }
         }
 
-        return isScalar;
+        return 1u;
+    }
+
+    internal static uint EmitTypedBufferWordBase(DxbcSpirVTranslationContext ctx, uint elemIdx, uint elementWords)
+    {
+        if (elementWords <= 1u) return elemIdx;
+        uint wordBase = ctx.AllocId();
+        if (elementWords == 2u)
+        {
+            SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.ShiftLeftLogical, ctx.TUint, wordBase, elemIdx, ctx.ConstU32(1u));
+        }
+        else if (elementWords == 4u)
+        {
+            SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.ShiftLeftLogical, ctx.TUint, wordBase, elemIdx, ctx.ConstU32(2u));
+        }
+        else
+        {
+            SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.IMul, ctx.TUint, wordBase, elemIdx, ctx.ConstU32(elementWords));
+        }
+        return wordBase;
+    }
+
+    internal static uint LoadSsboTypedElement(
+        DxbcSpirVTranslationContext ctx,
+        DxbcSpirVOperandCodec codec,
+        uint varId,
+        uint elemIdx,
+        uint elementWords,
+        DxbcReturnType returnType)
+    {
+        if (elementWords == 1u)
+        {
+            if (returnType is DxbcReturnType.UInt or DxbcReturnType.SInt)
+            {
+                return LoadSsboScalarSplat(ctx, codec, varId, elemIdx);
+            }
+        }
+        uint wordBase = EmitTypedBufferWordBase(ctx, elemIdx, elementWords);
+        if (elementWords >= 4u)
+        {
+            return LoadSsboVec4(ctx, codec, varId, wordBase);
+        }
+        var body = ctx.FuncBody;
+        Span<uint> words = stackalloc uint[4];
+        for (uint c = 0; c < 4; c++)
+        {
+            if (c >= elementWords)
+            {
+                words[(int)c] = ctx.CUint0;
+                continue;
+            }
+            uint wIdx = c == 0 ? wordBase : ctx.AllocId();
+            if (c > 0) SpirVModuleBuilder.Emit(body, SpirVOp.IAdd, ctx.TUint, wIdx, wordBase, ctx.ConstU32(c));
+            uint ptr = ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, ctx.TPtrSsboUint, ptr, varId, ctx.CInt0, wIdx);
+            uint v = ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.Load, ctx.TUint, v, ptr);
+            words[(int)c] = v;
+        }
+        uint uv4 = ctx.AllocId();
+        SpirVModuleBuilder.Emit(body, SpirVOp.CompositeConstruct, ctx.TUvec4, uv4, words[0], words[1], words[2], words[3]);
+        return codec.Bitcast(ctx.TVec4, uv4);
     }
 
     internal static uint LoadSsboScalarSplat(
@@ -363,19 +436,10 @@ internal sealed class DxbcSpirVBufferEmitter(
         if (uav.IsBufferSsbo)
         {
             uint elemIdx = _codec.LoadScalarUint(inst.Operands[1]);
-            bool isScalar = uav.Dimension == DxbcResourceDimension.Buffer
-                && IsScalarIntegerTypedBuffer(_ctx, DxbcOperandType.UnorderedAccessView, slot, uav.ReturnType);
-            uint loaded;
-            if (isScalar)
-            {
-                loaded = LoadSsboScalarSplat(_ctx, _codec, uav.VarId, elemIdx);
-            }
-            else
-            {
-                uint wordBase = _ctx.AllocId();
-                SpirVModuleBuilder.Emit(body, SpirVOp.ShiftLeftLogical, _ctx.TUint, wordBase, elemIdx, _ctx.ConstU32(2u));
-                loaded = LoadSsboVec4(_ctx, _codec, uav.VarId, wordBase);
-            }
+            uint elementWords = uav.Dimension == DxbcResourceDimension.Buffer
+                ? GetTypedBufferElementWords(_ctx, DxbcOperandType.UnorderedAccessView, slot, uav.ReturnType, uav.Stride)
+                : 4u;
+            uint loaded = LoadSsboTypedElement(_ctx, _codec, uav.VarId, elemIdx, elementWords, uav.ReturnType);
             _codec.StoreFloat4(inst.Operands[0], _codec.ApplySwizzle(loaded, inst.Operands[2]), inst.Saturate);
             return;
         }
@@ -407,21 +471,12 @@ internal sealed class DxbcSpirVBufferEmitter(
         {
             uint elemIdx = _codec.LoadScalarUint(inst.Operands[1]);
             uint valU = _codec.LoadUint4(inst.Operands[2]);
-            bool isScalar = uav.Dimension == DxbcResourceDimension.Buffer
-                && IsScalarIntegerTypedBuffer(_ctx, DxbcOperandType.UnorderedAccessView, slot, uav.ReturnType);
-            if (isScalar)
-            {
-                uint ptr = _ctx.AllocId();
-                SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, uav.VarId, _ctx.CInt0, elemIdx);
-                uint elem = _ctx.AllocId();
-                SpirVModuleBuilder.Emit(body, SpirVOp.CompositeExtract, _ctx.TUint, elem, valU, 0u);
-                SpirVModuleBuilder.Emit(body, SpirVOp.Store, ptr, elem);
-                return;
-            }
-            uint wordBase = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.ShiftLeftLogical, _ctx.TUint, wordBase, elemIdx, _ctx.ConstU32(2u));
+            uint elementWords = uav.Dimension == DxbcResourceDimension.Buffer
+                ? GetTypedBufferElementWords(_ctx, DxbcOperandType.UnorderedAccessView, slot, uav.ReturnType, uav.Stride)
+                : 4u;
+            uint wordBase = EmitTypedBufferWordBase(_ctx, elemIdx, elementWords);
             byte mask = inst.Operands[0].WriteMask == 0 ? (byte)0xF : inst.Operands[0].WriteMask;
-            for (uint comp = 0; comp < 4; comp++)
+            for (uint comp = 0; comp < elementWords; comp++)
             {
                 if ((mask & (1 << (int)comp)) == 0) continue;
                 uint wIdx = comp == 0 ? wordBase : _ctx.AllocId();

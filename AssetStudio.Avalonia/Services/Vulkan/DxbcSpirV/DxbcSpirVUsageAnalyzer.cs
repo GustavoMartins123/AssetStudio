@@ -68,12 +68,26 @@ internal static class DxbcSpirVUsageAnalyzer
                     }
                     break;
                 case DxbcOpcode.Gather4Po:
+                    if (!ctx.Profile.SupportsImageGatherExtended)
+                    {
+                        throw SpirVTranslationDiagnostics.CapabilityRequired(
+                            ctx.StageName,
+                            "shaderImageGatherExtended",
+                            "Vulkan device does not support shaderImageGatherExtended required by gather4_po.");
+                    }
                     ctx.AddCapability(SpirVCapability.ImageGatherExtended);
                     break;
                 case DxbcOpcode.Gather4PoC:
                     if (inst.Operands.Length >= 4 && inst.Operands[3].Type == DxbcOperandType.Resource && inst.Operands[3].Indices.Length > 0)
                     {
                         ctx.ComparisonTextures.Add((int)inst.Operands[3].Indices[0].Immediate);
+                    }
+                    if (!ctx.Profile.SupportsImageGatherExtended)
+                    {
+                        throw SpirVTranslationDiagnostics.CapabilityRequired(
+                            ctx.StageName,
+                            "shaderImageGatherExtended",
+                            "Vulkan device does not support shaderImageGatherExtended required by gather4_po_c.");
                     }
                     ctx.AddCapability(SpirVCapability.ImageGatherExtended);
                     break;
@@ -92,6 +106,13 @@ internal static class DxbcSpirVUsageAnalyzer
                 case DxbcOpcode.EvalCentroid:
                 case DxbcOpcode.EvalSampleIndex:
                 case DxbcOpcode.EvalSnapped:
+                    if (inst.Opcode is DxbcOpcode.EvalSampleIndex or DxbcOpcode.EvalSnapped && !ctx.Profile.SupportsSampleRateShading)
+                    {
+                        throw SpirVTranslationDiagnostics.CapabilityRequired(
+                            ctx.StageName,
+                            "sampleRateShading",
+                            $"Vulkan device does not support sampleRateShading required by {inst.Opcode}.");
+                    }
                     ctx.AddCapability(SpirVCapability.InterpolationFunction);
                     break;
                 case DxbcOpcode.LdUavTyped:
@@ -157,14 +178,28 @@ internal static class DxbcSpirVUsageAnalyzer
         {
             if (!ctx.AtomicUavSlots.Contains(slot))
             {
-                ctx.AddCapability(SpirVCapability.StorageImageReadWithoutFormat);
+                if (ctx.Profile.SupportsStorageImageReadWithoutFormat)
+                {
+                    ctx.AddCapability(SpirVCapability.StorageImageReadWithoutFormat);
+                }
+                else
+                {
+                    ctx.ExplicitFormatImageUavSlots.Add(slot);
+                }
             }
         }
         foreach (int slot in writeImageUavSlots)
         {
             if (!ctx.AtomicUavSlots.Contains(slot))
             {
-                ctx.AddCapability(SpirVCapability.StorageImageWriteWithoutFormat);
+                if (ctx.Profile.SupportsStorageImageWriteWithoutFormat)
+                {
+                    ctx.AddCapability(SpirVCapability.StorageImageWriteWithoutFormat);
+                }
+                else
+                {
+                    ctx.ExplicitFormatImageUavSlots.Add(slot);
+                }
             }
         }
     }

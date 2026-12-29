@@ -137,27 +137,40 @@ internal sealed unsafe class VulkanPipelineLibrary(
             throw new NotSupportedException("This Vulkan device does not support geometry shaders.");
         }
 
+        bool hasGeometry = desc.NativeGeometry != null || desc.Geometry != null;
+        bool hasDomain = desc.NativeDomain != null || desc.Domain != null;
+        ShaderPreviewProgramKind finalPreRasterStage = hasGeometry
+            ? ShaderPreviewProgramKind.Geometry
+            : hasDomain
+                ? ShaderPreviewProgramKind.Domain
+                : ShaderPreviewProgramKind.Vertex;
+
+        VulkanShaderTargetProfile StageProfileFor(ShaderPreviewProgramKind kind) =>
+            !shaderTargetProfile.SupportsNegativeViewportHeight && kind == finalPreRasterStage
+                ? shaderTargetProfile with { FlipPositionY = true }
+                : shaderTargetProfile with { FlipPositionY = false };
+
         var stages = new List<CompiledSpirVStage>(5);
 
         try
         {
-            stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Vertex, VK_SHADER_STAGE_VERTEX_BIT, desc.NativeVertex, desc.Vertex, required: true, desc.SpecializationConstants)!);
+            stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Vertex, VK_SHADER_STAGE_VERTEX_BIT, desc.NativeVertex, desc.Vertex, required: true, desc.SpecializationConstants, StageProfileFor(ShaderPreviewProgramKind.Vertex))!);
 
             if (desc.NativeHull != null || desc.Hull != null)
             {
-                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Hull, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, desc.NativeHull, desc.Hull, required: true, desc.SpecializationConstants)!);
+                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Hull, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, desc.NativeHull, desc.Hull, required: true, desc.SpecializationConstants, StageProfileFor(ShaderPreviewProgramKind.Hull))!);
             }
             if (desc.NativeDomain != null || desc.Domain != null)
             {
-                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Domain, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, desc.NativeDomain, desc.Domain, required: true, desc.SpecializationConstants)!);
+                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Domain, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, desc.NativeDomain, desc.Domain, required: true, desc.SpecializationConstants, StageProfileFor(ShaderPreviewProgramKind.Domain))!);
             }
             if (desc.NativeGeometry != null || desc.Geometry != null)
             {
-                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Geometry, VK_SHADER_STAGE_GEOMETRY_BIT, desc.NativeGeometry, desc.Geometry, required: true, desc.SpecializationConstants)!);
+                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Geometry, VK_SHADER_STAGE_GEOMETRY_BIT, desc.NativeGeometry, desc.Geometry, required: true, desc.SpecializationConstants, StageProfileFor(ShaderPreviewProgramKind.Geometry))!);
             }
             if (desc.NativeFragment != null || desc.Fragment != null)
             {
-                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Pixel, VK_SHADER_STAGE_FRAGMENT_BIT, desc.NativeFragment, desc.Fragment, required: true, desc.SpecializationConstants)!);
+                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Pixel, VK_SHADER_STAGE_FRAGMENT_BIT, desc.NativeFragment, desc.Fragment, required: true, desc.SpecializationConstants, StageProfileFor(ShaderPreviewProgramKind.Pixel))!);
             }
 
             int patchControlPoints = stages.Select(s => s.Reflection.OutputVertices).FirstOrDefault(v => v > 0);
@@ -370,7 +383,8 @@ internal sealed unsafe class VulkanPipelineLibrary(
         PreviewNativeShaderStage? nativeStage,
         ShaderPreviewStage? legacyStage,
         bool required,
-        IReadOnlyList<PreviewSpecializationConstantOverride>? pipelineSpecializationOverrides = null)
+        IReadOnlyList<PreviewSpecializationConstantOverride>? pipelineSpecializationOverrides = null,
+        VulkanShaderTargetProfile? profileOverride = null)
     {
         byte[]? bytecode = nativeStage is null ? legacyStage?.Bytecode : nativeStage.Bytecode;
         string requestedEntry = nativeStage is null ? legacyStage?.EntryPoint ?? "main" : nativeStage.EntryPoint;
@@ -386,7 +400,7 @@ internal sealed unsafe class VulkanPipelineLibrary(
         }
 
         ArgumentException.ThrowIfNullOrWhiteSpace(requestedEntry);
-        var resolved = translator.ResolveStage(bytecode, nativeStage?.IrFormat, programKind, requestedEntry, shaderTargetProfile);
+        var resolved = translator.ResolveStage(bytecode, nativeStage?.IrFormat, programKind, requestedEntry, profileOverride ?? shaderTargetProfile);
         ShaderContentDigest spirvDigest = ShaderContentDigest.Compute(resolved.SpirV);
         SpirVReflection reflection = reflector.ReflectSpirV(resolved.SpirV, programKind, nativeStage?.RuntimeTextureCount ?? 0, spirvDigest);
         var effectiveOverrides = MergeStageSpecializationOverrides(
@@ -567,6 +581,33 @@ internal sealed unsafe class VulkanPipelineLibrary(
         }
     }
 
+    private static bool IsFinalPreRasterFlipped(VkGraphicsPipelineResource pipeline, VulkanContextCapabilities caps)
+    {
+        if (caps.SupportsNegativeViewportHeight)
+        {
+            return false;
+        }
+        CompiledSpirVStage? lastPreRaster = null;
+        for (int i = 0; i < pipeline.Stages.Count; i++)
+        {
+            var stage = pipeline.Stages[i];
+            if (stage.ProgramKind == ShaderPreviewProgramKind.Geometry)
+            {
+                lastPreRaster = stage;
+                break;
+            }
+            if (stage.ProgramKind == ShaderPreviewProgramKind.Domain)
+            {
+                lastPreRaster = stage;
+            }
+            else if (stage.ProgramKind == ShaderPreviewProgramKind.Vertex && lastPreRaster == null)
+            {
+                lastPreRaster = stage;
+            }
+        }
+        return lastPreRaster != null && lastPreRaster.FromDxbc;
+    }
+
     internal ulong GetOrCreateCompiledGraphicsPipeline(
         VkGraphicsPipelineResource pipeline,
         RenderPassKey rpKey,
@@ -604,7 +645,7 @@ internal sealed unsafe class VulkanPipelineLibrary(
                 ShaderPreviewCull.Front => VK_CULL_MODE_FRONT_BIT,
                 _ => VK_CULL_MODE_BACK_BIT
             },
-            FrontFace = pipeline.Desc.FrontCounterClockwise
+            FrontFace = (pipeline.Desc.FrontCounterClockwise != IsFinalPreRasterFlipped(pipeline, caps))
                 ? VK_FRONT_FACE_COUNTER_CLOCKWISE
                 : VK_FRONT_FACE_CLOCKWISE,
             DepthBiasEnable = (state.OffsetFactor != 0f || state.OffsetUnits != 0) ? VK_TRUE : VK_FALSE,

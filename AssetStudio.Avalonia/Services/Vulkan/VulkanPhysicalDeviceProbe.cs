@@ -53,7 +53,22 @@ internal readonly record struct VulkanContextCapabilities(
     bool IsUnifiedMemory = false,
     GpuMemoryArchitecture MemoryArchitecture = GpuMemoryArchitecture.Unknown,
     bool SupportsShaderOutputViewportIndex = false,
-    uint MaxBoundDescriptorSets = 0u);
+    uint MaxBoundDescriptorSets = 0u,
+    bool SupportsNegativeViewportHeight = true,
+    bool SupportsImageGatherExtended = false,
+    bool SupportsClipDistance = false,
+    bool SupportsCullDistance = false,
+    bool SupportsSampleRateShading = false,
+    bool SupportsMultiViewport = false,
+    bool SupportsDualSrcBlend = false,
+    bool SupportsStorageImageReadWithoutFormat = false,
+    bool SupportsStorageImageWriteWithoutFormat = false,
+    bool IsPortabilitySubset = false,
+    bool SupportsImageViewFormatSwizzle = true,
+    bool SupportsMutableComparisonSamplers = true,
+    bool SupportsPointPolygons = true,
+    bool SupportsImageViewFormatReinterpretation = true,
+    uint MinVertexInputBindingStrideAlignment = 1u);
 
 internal static unsafe class VulkanPhysicalDeviceProbe
 {
@@ -217,7 +232,14 @@ internal static unsafe class VulkanPhysicalDeviceProbe
         VulkanZeroCopyCapabilities zeroCopyCaps,
         bool supportsMemoryBudget = false,
         VkPhysicalDeviceMemoryProperties? memoryProperties = null,
-        bool supportsShaderOutputViewportIndex = false)
+        bool supportsShaderOutputViewportIndex = false,
+        bool supportsNegativeViewportHeight = true,
+        bool isPortabilitySubset = false,
+        bool supportsImageViewFormatSwizzle = true,
+        bool supportsMutableComparisonSamplers = true,
+        bool supportsPointPolygons = true,
+        bool supportsImageViewFormatReinterpretation = true,
+        uint minVertexInputBindingStrideAlignment = 1u)
     {
         string deviceName = ReadFixedUtf8(props.DeviceName, 256);
         bool isSoftware = IsSoftwareDevice(props.DeviceType, deviceName);
@@ -291,7 +313,22 @@ internal static unsafe class VulkanPhysicalDeviceProbe
             IsUnifiedMemory: isUnifiedMemory,
             MemoryArchitecture: architecture,
             SupportsShaderOutputViewportIndex: supportsShaderOutputViewportIndex,
-            MaxBoundDescriptorSets: props.Limits.MaxBoundDescriptorSets);
+            MaxBoundDescriptorSets: props.Limits.MaxBoundDescriptorSets,
+            SupportsNegativeViewportHeight: supportsNegativeViewportHeight,
+            SupportsImageGatherExtended: enabledFeatures.ShaderImageGatherExtended != 0,
+            SupportsClipDistance: enabledFeatures.ShaderClipDistance != 0,
+            SupportsCullDistance: enabledFeatures.ShaderCullDistance != 0,
+            SupportsSampleRateShading: enabledFeatures.SampleRateShading != 0,
+            SupportsMultiViewport: enabledFeatures.MultiViewport != 0,
+            SupportsDualSrcBlend: enabledFeatures.DualSrcBlend != 0,
+            SupportsStorageImageReadWithoutFormat: enabledFeatures.ShaderStorageImageReadWithoutFormat != 0,
+            SupportsStorageImageWriteWithoutFormat: enabledFeatures.ShaderStorageImageWriteWithoutFormat != 0,
+            IsPortabilitySubset: isPortabilitySubset,
+            SupportsImageViewFormatSwizzle: supportsImageViewFormatSwizzle,
+            SupportsMutableComparisonSamplers: supportsMutableComparisonSamplers,
+            SupportsPointPolygons: supportsPointPolygons,
+            SupportsImageViewFormatReinterpretation: supportsImageViewFormatReinterpretation,
+            MinVertexInputBindingStrideAlignment: Math.Max(1u, minVertexInputBindingStrideAlignment));
     }
 
     internal static (GpuMemoryArchitecture Architecture, bool IsUnifiedMemory) ClassifyMemoryArchitecture(

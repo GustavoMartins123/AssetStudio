@@ -101,6 +101,7 @@ internal static class OpenGlConversions
     private const uint GL_RG16 = 0x822C;
     private const uint GL_RG32F = 0x8230;
     private const uint GL_R8I = 0x8231;
+    private const uint GL_R8UI = 0x8232;
     private const uint GL_R16I = 0x8233;
     private const uint GL_R16UI = 0x8234;
     private const uint GL_R32I = 0x8235;
@@ -177,11 +178,33 @@ internal static class OpenGlConversions
 
         if (returnType == DxbcReturnType.SInt)
         {
-            return format == DxbcImageFormat.R32Float ? GL_R32I : GL_RGBA32I;
+            return format switch
+            {
+                DxbcImageFormat.Rgba32Float => GL_RGBA32I,
+                DxbcImageFormat.Rgba16Float => GL_RGBA16I,
+                DxbcImageFormat.Rgba8Unorm => GL_RGBA8I,
+                DxbcImageFormat.Rg16Float => GL_RG16I,
+                DxbcImageFormat.R32Float => GL_R32I,
+                DxbcImageFormat.Rg8Unorm => GL_RG8I,
+                DxbcImageFormat.R16Float or DxbcImageFormat.R16Unorm => GL_R16I,
+                DxbcImageFormat.R8Unorm or DxbcImageFormat.A8Unorm => GL_R8I,
+                _ => GL_RGBA32I
+            };
         }
         if (returnType == DxbcReturnType.UInt)
         {
-            return format == DxbcImageFormat.R32Float ? GlDispatchTable.GL_R32UI : GL_RGBA32UI;
+            return format switch
+            {
+                DxbcImageFormat.Rgba32Float => GL_RGBA32UI,
+                DxbcImageFormat.Rgba16Float => GL_RGBA16UI,
+                DxbcImageFormat.Rgba8Unorm => GL_RGBA8UI,
+                DxbcImageFormat.Rg16Float => GL_RG16UI,
+                DxbcImageFormat.R32Float => GlDispatchTable.GL_R32UI,
+                DxbcImageFormat.Rg8Unorm => GL_RG8UI,
+                DxbcImageFormat.R16Float or DxbcImageFormat.R16Unorm => GL_R16UI,
+                DxbcImageFormat.R8Unorm or DxbcImageFormat.A8Unorm => GL_R8UI,
+                _ => GL_RGBA32UI
+            };
         }
 
         return format switch

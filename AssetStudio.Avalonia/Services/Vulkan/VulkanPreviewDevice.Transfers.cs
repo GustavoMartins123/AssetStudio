@@ -203,6 +203,18 @@ internal sealed unsafe partial class VulkanPreviewDevice
         dst.LastUsedInBatchSeq = _batch.Sequence;
     }
 
+    private static bool AreCopyCompatibleVkFormats(uint srcVkFormat, uint dstVkFormat)
+    {
+        if (srcVkFormat == dstVkFormat) return true;
+        return (srcVkFormat, dstVkFormat) is
+            (VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB) or (VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM) or
+            (VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB) or (VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM) or
+            (VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK) or (VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_BC1_RGBA_UNORM_BLOCK) or
+            (VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC2_SRGB_BLOCK) or (VK_FORMAT_BC2_SRGB_BLOCK, VK_FORMAT_BC2_UNORM_BLOCK) or
+            (VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK) or (VK_FORMAT_BC3_SRGB_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK) or
+            (VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK) or (VK_FORMAT_BC7_SRGB_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK);
+    }
+
     private void CopyOrBlitImageRegion(
         VkTextureResource src,
         uint srcMip,
@@ -214,11 +226,13 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         int srcW = Math.Max(1, src.Desc.Width >> (int)srcMip);
         int srcH = Math.Max(1, src.Desc.Height >> (int)srcMip);
+        int srcD = Math.Max(1, (int)src.Depth >> (int)srcMip);
         int dstW = Math.Max(1, dst.Desc.Width >> (int)dstMip);
         int dstH = Math.Max(1, dst.Desc.Height >> (int)dstMip);
+        int dstD = Math.Max(1, (int)dst.Depth >> (int)dstMip);
 
-        bool canCopy = src.Format.VkFormat == dst.Format.VkFormat &&
-                       srcW == dstW && srcH == dstH &&
+        bool canCopy = AreCopyCompatibleVkFormats(src.Format.VkFormat, dst.Format.VkFormat) &&
+                       srcW == dstW && srcH == dstH && srcD == dstD &&
                        src.SampleCountBits == dst.SampleCountBits;
 
         nint cmd = EnsureBatchRecording();
@@ -246,7 +260,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     BaseArrayLayer = dstSlice,
                     LayerCount = layerCount
                 },
-                Extent = new VkExtent3D { Width = (uint)srcW, Height = (uint)srcH, Depth = 1 }
+                Extent = new VkExtent3D { Width = (uint)srcW, Height = (uint)srcH, Depth = (uint)srcD }
             };
             _dev.CmdCopyImage(cmd, src.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 dst.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
@@ -262,7 +276,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     BaseArrayLayer = srcSlice,
                     LayerCount = layerCount
                 },
-                SrcOffsets1 = new VkOffset3D { X = srcW, Y = srcH, Z = 1 },
+                SrcOffsets1 = new VkOffset3D { X = srcW, Y = srcH, Z = srcD },
                 DstSubresource = new VkImageSubresourceLayers
                 {
                     AspectMask = dst.Format.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
@@ -270,7 +284,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     BaseArrayLayer = dstSlice,
                     LayerCount = layerCount
                 },
-                DstOffsets1 = new VkOffset3D { X = dstW, Y = dstH, Z = 1 }
+                DstOffsets1 = new VkOffset3D { X = dstW, Y = dstH, Z = dstD }
             };
             _dev.CmdBlitImage(cmd, src.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 dst.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
@@ -347,6 +361,13 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
             if (format == PreviewTextureFormat.Rgba8Unorm && readSource.Desc.Format == PreviewTextureFormat.A8Unorm)
             {
+                if (readSource.Format.UploadTransform == CpuUploadTransform.ExpandA8ToRgba8)
+                {
+                    CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int rgbaA8Bytes);
+                    readbackBytesUsed = rgbaA8Bytes;
+                    new ReadOnlySpan<byte>(_readback.Mapped, rgbaA8Bytes).CopyTo(destination);
+                    return;
+                }
                 // Preserve A8Unorm swizzle semantics (0, 0, 0, R) on direct CPU readback.
                 CopyImageToStagingBuffer(readSource, width, height, 1, VK_IMAGE_ASPECT_COLOR_BIT, out int r8Bytes);
                 readbackBytesUsed = r8Bytes;
@@ -355,6 +376,20 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 for (int i = 0; i < r8.Length; i++)
                 {
                     destination[i * 4 + 3] = r8[i];
+                }
+                return;
+            }
+
+            if (format == PreviewTextureFormat.A8Unorm
+                && readSource.Desc.Format == PreviewTextureFormat.A8Unorm
+                && readSource.Format.UploadTransform == CpuUploadTransform.ExpandA8ToRgba8)
+            {
+                CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int rgbaA8Bytes);
+                readbackBytesUsed = rgbaA8Bytes;
+                var rgba = new ReadOnlySpan<byte>(_readback.Mapped, rgbaA8Bytes);
+                for (int i = 0; i < outputBytes; i++)
+                {
+                    destination[i] = rgba[i * 4 + 3];
                 }
                 return;
             }
@@ -408,7 +443,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 return;
             }
 
-            if (format == PreviewTextureFormat.Rgba8Unorm && readSource.Format.VkFormat == VK_FORMAT_R8G8B8A8_UNORM)
+            if (format == PreviewTextureFormat.Rgba8Unorm
+                && readSource.Format.VkFormat is VK_FORMAT_R8G8B8A8_UNORM or VK_FORMAT_R8G8B8A8_SRGB)
             {
                 var profiler = ActiveProfiler is { IsFinalCopy: true } active ? active : null;
                 CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int rgbaBytes);
@@ -419,6 +455,37 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 {
                     profiler.CpuCopyMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                 }
+                return;
+            }
+
+            if (format == PreviewTextureFormat.Rgba8Unorm
+                && readSource.Format.VkFormat is VK_FORMAT_B8G8R8A8_UNORM or VK_FORMAT_B8G8R8A8_SRGB)
+            {
+                var profiler = ActiveProfiler is { IsFinalCopy: true } active ? active : null;
+                CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int bgraBytes);
+                readbackBytesUsed = bgraBytes;
+                long start = profiler != null ? Stopwatch.GetTimestamp() : 0;
+                var srcSpan = new ReadOnlySpan<byte>(_readback.Mapped, bgraBytes);
+                for (int i = 0; i < bgraBytes; i += 4)
+                {
+                    destination[i + 0] = srcSpan[i + 2];
+                    destination[i + 1] = srcSpan[i + 1];
+                    destination[i + 2] = srcSpan[i + 0];
+                    destination[i + 3] = srcSpan[i + 3];
+                }
+                if (profiler != null)
+                {
+                    profiler.CpuCopyMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                }
+                return;
+            }
+
+            if (format == PreviewTextureFormat.Bgra8Unorm
+                && readSource.Format.VkFormat is VK_FORMAT_B8G8R8A8_UNORM or VK_FORMAT_B8G8R8A8_SRGB)
+            {
+                CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int bgraBytes);
+                readbackBytesUsed = bgraBytes;
+                new ReadOnlySpan<byte>(_readback.Mapped, bgraBytes).CopyTo(destination);
                 return;
             }
 

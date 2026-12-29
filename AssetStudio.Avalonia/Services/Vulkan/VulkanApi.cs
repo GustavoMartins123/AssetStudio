@@ -130,6 +130,8 @@ internal static unsafe class VulkanApi
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES = 1000161001;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES = 1000161002;
     internal const uint VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO = 1000161003;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR = 1000163000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_PROPERTIES_KHR = 1000163001;
 
     // Instance flags & extension names
     internal const uint VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR = 0x00000001;
@@ -148,6 +150,7 @@ internal static unsafe class VulkanApi
     internal const string VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME = "VK_KHR_external_semaphore_win32";
     internal const string VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME = "VK_KHR_dedicated_allocation";
     internal const string VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME = "VK_KHR_get_memory_requirements2";
+    internal const string VK_KHR_MAINTENANCE_1_EXTENSION_NAME = "VK_KHR_maintenance1";
     internal const string VK_KHR_MAINTENANCE_3_EXTENSION_NAME = "VK_KHR_maintenance3";
     internal const string VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME = "VK_EXT_descriptor_indexing";
     internal const string VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME = "VK_KHR_draw_indirect_count";
@@ -285,6 +288,7 @@ internal static unsafe class VulkanApi
     internal const uint VK_IMAGE_TILING_OPTIMAL = 0;
     internal const uint VK_IMAGE_TILING_LINEAR = 1;
 
+    internal const uint VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT = 0x00000008;
     internal const uint VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT = 0x00000010;
     internal const uint VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT = 0x00000020;
 
@@ -481,6 +485,9 @@ internal static unsafe class VulkanApi
     internal const uint VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT = 0x00000002;
     internal const uint VK_PIPELINE_STAGE_VERTEX_INPUT_BIT = 0x00000004;
     internal const uint VK_PIPELINE_STAGE_VERTEX_SHADER_BIT = 0x00000008;
+    internal const uint VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT = 0x00000010;
+    internal const uint VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT = 0x00000020;
+    internal const uint VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT = 0x00000040;
     internal const uint VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT = 0x00000080;
     internal const uint VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT = 0x00000100;
     internal const uint VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT = 0x00000200;
@@ -1150,6 +1157,36 @@ internal static unsafe class VulkanApi
         public uint SType;
         public void* PNext;
         public VkPhysicalDeviceFeatures Features;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDevicePortabilitySubsetFeaturesKHR
+    {
+        public uint SType;
+        public void* PNext;
+        public uint ConstantAlphaColorBlendFactors;
+        public uint Events;
+        public uint ImageViewFormatReinterpretation;
+        public uint ImageViewFormatSwizzle;
+        public uint ImageView2DOn3DImage;
+        public uint MultisampleArrayImage;
+        public uint MutableComparisonSamplers;
+        public uint PointPolygons;
+        public uint SamplerMipLodBias;
+        public uint SeparateStencilMaskRef;
+        public uint ShaderSampleRateInterpolationFunctions;
+        public uint TessellationIsolines;
+        public uint TessellationPointMode;
+        public uint TriangleFans;
+        public uint VertexAttributeAccessBeyondStride;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDevicePortabilitySubsetPropertiesKHR
+    {
+        public uint SType;
+        public void* PNext;
+        public uint MinVertexInputBindingStrideAlignment;
     }
 
     [StructLayout(LayoutKind.Sequential)]

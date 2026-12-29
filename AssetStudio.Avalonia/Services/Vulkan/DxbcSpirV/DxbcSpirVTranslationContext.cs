@@ -90,6 +90,7 @@ internal sealed class DxbcSpirVTranslationContext
     internal Dictionary<int, uint> UavCounterVars { get; } = new();
     internal HashSet<int> CounterUavSlots { get; } = new();
     internal HashSet<int> AtomicUavSlots { get; } = new();
+    internal HashSet<int> ExplicitFormatImageUavSlots { get; } = new();
     internal Dictionary<int, DxbcSpirVTgsmInfo> TgsmVars { get; } = new();
     internal uint IcbVar;
     internal uint SamplePosTableVar;
@@ -153,8 +154,8 @@ internal sealed class DxbcSpirVTranslationContext
     internal uint TessLevelInnerInVar;
     internal uint TessLevelOuterOutVar;
     internal uint TessLevelInnerOutVar;
-    internal Dictionary<uint, (bool IsOuter, uint Index)> PatchInputTessFactorMap { get; } = new();
-    internal Dictionary<uint, (bool IsOuter, uint Index)> HsPatchOutputTessFactorMap { get; } = new();
+    internal Dictionary<(uint Register, uint Component), (bool IsOuter, uint Index)> PatchInputTessFactorMap { get; } = new();
+    internal Dictionary<(uint Register, uint Component), (bool IsOuter, uint Index)> HsPatchOutputTessFactorMap { get; } = new();
     internal Dictionary<uint, uint> HsOutputArrayRegs { get; } = new();
     internal uint HsOutPerVertexArrayVar;
     internal uint HsOutPositionReg = uint.MaxValue;

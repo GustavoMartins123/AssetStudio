@@ -81,6 +81,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
         ObjectDisposedException.ThrowIf(_disposed, this);
         ActiveProfiler?.RecordUpload(initialData.Length);
         bool depth32Stencil8 = desc.Format == PreviewTextureFormat.Depth32Float && desc.IncludeStencil;
+        bool depth24Stencil8Typeless = desc.Format == PreviewTextureFormat.Depth24Stencil8
+            && (desc.Usage & PreviewTextureUsage.ShaderResource) != 0;
         PreviewTextureFormat effectiveFormat = desc.BgraOrder && desc.Format == PreviewTextureFormat.Rgba8Unorm
             ? PreviewTextureFormat.Bgra8Unorm
             : desc.Format;
@@ -88,7 +90,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             return CreateCpuDecodedTexture(desc, effectiveFormat, initialData, subresources);
         }
-        int dxgiFormat = depth32Stencil8 ? DxgiR32G8X24Typeless : ToDxgiFormat(effectiveFormat, desc.Srgb);
+        int dxgiFormat = depth32Stencil8
+            ? DxgiR32G8X24Typeless
+            : depth24Stencil8Typeless
+                ? DxgiR24G8Typeless
+                : ToDxgiFormat(effectiveFormat, desc.Srgb);
         bool supportedMipDim = desc.Dimension is ShaderPreviewTextureDimension.Texture2D
             or ShaderPreviewTextureDimension.Cube
             or ShaderPreviewTextureDimension.TextureCubeArray
@@ -98,18 +104,17 @@ internal sealed unsafe partial class D3D11PreviewDevice
             && supportedMipDim
             && desc.SampleCount <= 1
             && !desc.SharedKeyedMutex
-            && desc.MipLevels <= 1
             && (desc.Width > 1 || desc.Height > 1 || (desc.Dimension == ShaderPreviewTextureDimension.Texture3D && desc.Depth > 1))
             && (desc.Usage & PreviewTextureUsage.ShaderResource) != 0
             && (desc.Usage & (PreviewTextureUsage.DepthStencil | PreviewTextureUsage.UnorderedAccess)) == 0
             && effectiveFormat is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm
                 or PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.Rgba32Float;
-        int effectiveMipLevels = generateMips
+        int effectiveMipLevels = generateMips && desc.MipLevels <= 1
             ? (desc.Dimension == ShaderPreviewTextureDimension.Texture3D
                 ? PreviewTextureFormatInfo.ComputeFullMipCount(Math.Max(desc.Width, desc.Depth), desc.Height)
                 : PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height))
             : desc.MipLevels;
-        PreviewTextureDesc effectiveDesc = generateMips
+        PreviewTextureDesc effectiveDesc = effectiveMipLevels != desc.MipLevels
             ? desc with { MipLevels = effectiveMipLevels }
             : desc;
 
@@ -206,9 +211,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
             if ((desc.Usage & PreviewTextureUsage.ShaderResource) != 0)
             {
                 int srvFormat;
-                if (desc.Format == PreviewTextureFormat.Depth32Float)
+                if (desc.Format == PreviewTextureFormat.Depth32Float || desc.Format == PreviewTextureFormat.Depth24Stencil8)
                 {
-                    srvFormat = depth32Stencil8 ? DxgiR32FloatX8X24Typeless : DxgiR32Float;
+                    srvFormat = desc.Format == PreviewTextureFormat.Depth24Stencil8
+                        ? DxgiR24UnormX8Typeless
+                        : depth32Stencil8 ? DxgiR32FloatX8X24Typeless : DxgiR32Float;
                     bool is2DArray = desc.Dimension == ShaderPreviewTextureDimension.Texture2DArray && desc.SampleCount == 1;
                     shaderView = is2DArray
                         ? CreateTexture2DArrayView(image, srvFormat, effectiveDesc.MipLevels, desc.ArraySize)
@@ -259,7 +266,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                     : 0u;
                 for (int slice = 0; slice < sliceCount; slice++)
                 {
-                    int srcSubIdx = slice * Math.Max(1, desc.MipLevels);
+                    int srcSubIdx = subresources.Length == sliceCount ? slice : slice * Math.Max(1, desc.MipLevels);
                     ReadOnlySpan<byte> mip0Data;
                     uint mip0RowPitch;
                     uint mip0DepthPitch;
@@ -298,9 +305,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 depthView = depth32Stencil8
                     ? CreateDepth32Stencil8View(image, checked((uint)desc.SampleCount))
-                    : desc.Format == PreviewTextureFormat.Depth32Float
-                        ? CreateDepth32View(image, checked((uint)desc.SampleCount))
-                        : CreateDepthView(image);
+                    : depth24Stencil8Typeless
+                        ? CreateDepth24Stencil8View(image, checked((uint)desc.SampleCount))
+                        : desc.Format == PreviewTextureFormat.Depth32Float
+                            ? CreateDepth32View(image, checked((uint)desc.SampleCount))
+                            : CreateDepthView(image);
             }
             unorderedView = (desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0 ? CreateUnorderedTextureView(image) : 0;
 

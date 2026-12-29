@@ -77,12 +77,16 @@ internal sealed class DxbcSpirVAluEmitter(
         }
     }
 
+    private const uint GlslStd450NMin = 79u;
+    private const uint GlslStd450NMax = 80u;
+    private const uint GlslStd450NClamp = 81u;
+
     internal void EmitBinaryFloat(DxbcInstruction inst, uint spirvOp)
     {
         uint a = _codec.LoadFloat4(inst.Operands[1]);
         uint b = _codec.LoadFloat4(inst.Operands[2]);
         uint res = _ctx.AllocId();
-        if (inst.Opcode == DxbcOpcode.Div && _ctx.Program.UsesDiscard)
+        if ((_ctx.Program.UsesDiscard && inst.Opcode is DxbcOpcode.Div or DxbcOpcode.Mul) || inst.PreciseMask != 0)
         {
             _ctx.Decorate(res, SpirVDecoration.NoContraction);
         }
@@ -96,8 +100,13 @@ internal sealed class DxbcSpirVAluEmitter(
         uint b = _codec.LoadFloat4(inst.Operands[2]);
         uint c = _codec.LoadFloat4(inst.Operands[3]);
         uint prod = _ctx.AllocId();
-        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.FMul, _ctx.TVec4, prod, a, b);
         uint sum = _ctx.AllocId();
+        if (_ctx.Program.UsesDiscard || inst.PreciseMask != 0)
+        {
+            _ctx.Decorate(prod, SpirVDecoration.NoContraction);
+            _ctx.Decorate(sum, SpirVDecoration.NoContraction);
+        }
+        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.FMul, _ctx.TVec4, prod, a, b);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.FAdd, _ctx.TVec4, sum, prod, c);
         _codec.StoreFloat4(inst.Operands[0], sum, inst.Saturate);
     }
@@ -106,6 +115,10 @@ internal sealed class DxbcSpirVAluEmitter(
     {
         uint a = _codec.LoadFloat4(inst.Operands[1]);
         uint res = _ctx.AllocId();
+        if (_ctx.Program.UsesDiscard || inst.PreciseMask != 0)
+        {
+            _ctx.Decorate(res, SpirVDecoration.NoContraction);
+        }
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.FDiv, _ctx.TVec4, res, _ctx.CVec4One, a);
         _codec.StoreFloat4(inst.Operands[0], res, inst.Saturate);
     }
@@ -210,16 +223,71 @@ internal sealed class DxbcSpirVAluEmitter(
 
     internal void EmitConvertFloatToInt(DxbcInstruction inst, bool signed)
     {
+        var body = _ctx.FuncBody;
         uint a = _codec.LoadFloat4(inst.Operands[1]);
-        uint res = _ctx.AllocId();
         if (signed)
         {
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ConvertFToS, _ctx.TIvec4, res, a);
+            uint minF = _ctx.ConstF32(-2147483648.0f);
+            uint maxSafeF = _ctx.ConstF32(BitConverter.Int32BitsToSingle(0x4EFFFFFF));
+            uint posLimitF = _ctx.ConstF32(2147483648.0f);
+            uint vMinF = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.ConstantComposite, _ctx.TVec4, vMinF, minF, minF, minF, minF);
+            uint vMaxSafeF = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.ConstantComposite, _ctx.TVec4, vMaxSafeF, maxSafeF, maxSafeF, maxSafeF, maxSafeF);
+            uint vPosLimitF = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.ConstantComposite, _ctx.TVec4, vPosLimitF, posLimitF, posLimitF, posLimitF, posLimitF);
+
+            uint cIntMin = _ctx.ConstS32(int.MinValue);
+            uint cIntMax = _ctx.ConstS32(int.MaxValue);
+            uint vIntMin = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.ConstantComposite, _ctx.TIvec4, vIntMin, cIntMin, cIntMin, cIntMin, cIntMin);
+            uint vIntMax = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.ConstantComposite, _ctx.TIvec4, vIntMax, cIntMax, cIntMax, cIntMax, cIntMax);
+            uint vZeroI = _codec.Bitcast(_ctx.TIvec4, _ctx.CUvec4Zero);
+
+            uint isNan = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.IsNan, _ctx.TBvec4, isNan, a);
+            uint zeroed = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.Select, _ctx.TVec4, zeroed, isNan, _ctx.CVec4Zero, a);
+            uint safeA = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.ExtInst, _ctx.TVec4, safeA, _ctx.GlslExtId, GlslStd450NClamp, zeroed, vMinF, vMaxSafeF);
+            uint converted = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.ConvertFToS, _ctx.TIvec4, converted, safeA);
+
+            uint isGeMax = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.FOrdGreaterThanEqual, _ctx.TBvec4, isGeMax, a, vPosLimitF);
+            uint isLeMin = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.FOrdLessThanEqual, _ctx.TBvec4, isLeMin, a, vMinF);
+            uint hiSel = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.Select, _ctx.TIvec4, hiSel, isGeMax, vIntMax, converted);
+            uint loSel = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.Select, _ctx.TIvec4, loSel, isLeMin, vIntMin, hiSel);
+            uint res = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.Select, _ctx.TIvec4, res, isNan, vZeroI, loSel);
             _codec.StoreInt4(inst.Operands[0], res);
         }
         else
         {
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ConvertFToU, _ctx.TUvec4, res, a);
+            uint maxSafeU = _ctx.ConstF32(BitConverter.Int32BitsToSingle(0x4F7FFFFF));
+            uint posLimitU = _ctx.ConstF32(4294967296.0f);
+            uint vMaxSafeU = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.ConstantComposite, _ctx.TVec4, vMaxSafeU, maxSafeU, maxSafeU, maxSafeU, maxSafeU);
+            uint vPosLimitU = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.ConstantComposite, _ctx.TVec4, vPosLimitU, posLimitU, posLimitU, posLimitU, posLimitU);
+
+            uint isPos = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.FOrdGreaterThan, _ctx.TBvec4, isPos, a, _ctx.CVec4Zero);
+            uint clamped = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.ExtInst, _ctx.TVec4, clamped, _ctx.GlslExtId, GlslStd450NMin, a, vMaxSafeU);
+            uint safeA = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.Select, _ctx.TVec4, safeA, isPos, clamped, _ctx.CVec4Zero);
+            uint converted = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.ConvertFToU, _ctx.TUvec4, converted, safeA);
+
+            uint isGeMax = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.FOrdGreaterThanEqual, _ctx.TBvec4, isGeMax, a, vPosLimitU);
+            uint res = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.Select, _ctx.TUvec4, res, isGeMax, _ctx.CUvec4AllOnes, converted);
             _codec.StoreUint4(inst.Operands[0], res);
         }
     }
@@ -387,16 +455,27 @@ internal sealed class DxbcSpirVAluEmitter(
         var body = _ctx.FuncBody;
         uint a = _codec.LoadUint4(inst.Operands[2]);
         uint b = _codec.LoadUint4(inst.Operands[3]);
+        uint isZero = _ctx.AllocId();
+        SpirVModuleBuilder.Emit(body, SpirVOp.IEqual, _ctx.TBvec4, isZero, b, _ctx.CUvec4Zero);
+        uint cOne = _ctx.ConstU32(1u);
+        uint vOne = _ctx.AllocId();
+        SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.ConstantComposite, _ctx.TUvec4, vOne, cOne, cOne, cOne, cOne);
+        uint safeB = _ctx.AllocId();
+        SpirVModuleBuilder.Emit(body, SpirVOp.ExtInst, _ctx.TUvec4, safeB, _ctx.GlslExtId, SpirVGlslStd450Op.UMax, b, vOne);
         if (inst.Operands[0].Type != DxbcOperandType.Null)
         {
+            uint qRaw = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.UDiv, _ctx.TUvec4, qRaw, a, safeB);
             uint q = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.UDiv, _ctx.TUvec4, q, a, b);
+            SpirVModuleBuilder.Emit(body, SpirVOp.Select, _ctx.TUvec4, q, isZero, _ctx.CUvec4AllOnes, qRaw);
             _codec.StoreUint4(inst.Operands[0], q);
         }
         if (inst.Operands[1].Type != DxbcOperandType.Null)
         {
+            uint rRaw = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.UMod, _ctx.TUvec4, rRaw, a, safeB);
             uint r = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.UMod, _ctx.TUvec4, r, a, b);
+            SpirVModuleBuilder.Emit(body, SpirVOp.Select, _ctx.TUvec4, r, isZero, _ctx.CUvec4AllOnes, rRaw);
             _codec.StoreUint4(inst.Operands[1], r);
         }
     }
@@ -455,6 +534,9 @@ internal sealed class DxbcSpirVAluEmitter(
         uint src = signed ? _codec.LoadInt4(inst.Operands[3]) : _codec.LoadUint4(inst.Operands[3]);
         uint ty = signed ? _ctx.TIvec4 : _ctx.TUvec4;
         uint scalarTy = signed ? _ctx.TInt : _ctx.TUint;
+        uint scalarZero = signed ? _ctx.CInt0 : _ctx.CUint0;
+        uint c31 = _ctx.ConstU32(31u);
+        uint c32 = _ctx.ConstU32(32u);
         Span<uint> comps = stackalloc uint[4];
         for (uint c = 0; c < 4; c++)
         {
@@ -465,11 +547,19 @@ internal sealed class DxbcSpirVAluEmitter(
             uint w = _ctx.AllocId();
             SpirVModuleBuilder.Emit(body, SpirVOp.CompositeExtract, _ctx.TUint, w, width, c);
             uint oM = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.BitwiseAnd, _ctx.TUint, oM, o, _ctx.ConstU32(31u));
+            SpirVModuleBuilder.Emit(body, SpirVOp.BitwiseAnd, _ctx.TUint, oM, o, c31);
+            uint wRaw = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.BitwiseAnd, _ctx.TUint, wRaw, w, c31);
+            uint maxW = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.ISub, _ctx.TUint, maxW, c32, oM);
             uint wM = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.BitwiseAnd, _ctx.TUint, wM, w, _ctx.ConstU32(31u));
+            SpirVModuleBuilder.Emit(body, SpirVOp.ExtInst, _ctx.TUint, wM, _ctx.GlslExtId, SpirVGlslStd450Op.UMin, wRaw, maxW);
+            uint isZeroW = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.IEqual, _ctx.TBool, isZeroW, wM, _ctx.CUint0);
+            uint raw = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, signed ? SpirVOp.BitFieldSExtract : SpirVOp.BitFieldUExtract, scalarTy, raw, s, oM, wM);
             uint r = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, signed ? SpirVOp.BitFieldSExtract : SpirVOp.BitFieldUExtract, scalarTy, r, s, oM, wM);
+            SpirVModuleBuilder.Emit(body, SpirVOp.Select, scalarTy, r, isZeroW, scalarZero, raw);
             comps[(int)c] = r;
         }
         uint res = _ctx.AllocId();
@@ -485,6 +575,8 @@ internal sealed class DxbcSpirVAluEmitter(
         uint offset = _codec.LoadUint4(inst.Operands[2]);
         uint insert = _codec.LoadUint4(inst.Operands[3]);
         uint baseVal = _codec.LoadUint4(inst.Operands[4]);
+        uint c31 = _ctx.ConstU32(31u);
+        uint c32 = _ctx.ConstU32(32u);
         Span<uint> comps = stackalloc uint[4];
         for (uint c = 0; c < 4; c++)
         {
@@ -497,11 +589,19 @@ internal sealed class DxbcSpirVAluEmitter(
             uint w = _ctx.AllocId();
             SpirVModuleBuilder.Emit(body, SpirVOp.CompositeExtract, _ctx.TUint, w, width, c);
             uint oM = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.BitwiseAnd, _ctx.TUint, oM, o, _ctx.ConstU32(31u));
+            SpirVModuleBuilder.Emit(body, SpirVOp.BitwiseAnd, _ctx.TUint, oM, o, c31);
+            uint wRaw = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.BitwiseAnd, _ctx.TUint, wRaw, w, c31);
+            uint maxW = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.ISub, _ctx.TUint, maxW, c32, oM);
             uint wM = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.BitwiseAnd, _ctx.TUint, wM, w, _ctx.ConstU32(31u));
+            SpirVModuleBuilder.Emit(body, SpirVOp.ExtInst, _ctx.TUint, wM, _ctx.GlslExtId, SpirVGlslStd450Op.UMin, wRaw, maxW);
+            uint isZeroW = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.IEqual, _ctx.TBool, isZeroW, wM, _ctx.CUint0);
+            uint raw = _ctx.AllocId();
+            SpirVModuleBuilder.Emit(body, SpirVOp.BitFieldInsert, _ctx.TUint, raw, b, ins, oM, wM);
             uint r = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.BitFieldInsert, _ctx.TUint, r, b, ins, oM, wM);
+            SpirVModuleBuilder.Emit(body, SpirVOp.Select, _ctx.TUint, r, isZeroW, b, raw);
             comps[(int)c] = r;
         }
         uint res = _ctx.AllocId();

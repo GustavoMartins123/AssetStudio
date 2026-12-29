@@ -302,7 +302,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         int vpY1 = (int)Math.Clamp((long)rawY + rawH, vpY0 + 1L, targetH);
         int vpW = vpX1 - vpX0;
         int vpH = vpY1 - vpY0;
-        bool d3dViewport = pipeline.Stages[0].FromDxbc;
+        bool d3dViewport = pipeline.Stages[0].FromDxbc && _caps.SupportsNegativeViewportHeight;
         var viewport = new VkViewport
         {
             X = vpX0,

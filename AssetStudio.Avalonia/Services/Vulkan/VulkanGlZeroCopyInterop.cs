@@ -76,6 +76,8 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
     private const uint GL_ALREADY_SIGNALED = 0x911A;
     private const uint GL_TIMEOUT_EXPIRED = 0x911B;
     private const uint GL_CONDITION_SATISFIED = 0x911C;
+    private const uint GL_WAIT_FAILED = 0x911D;
+    private const ulong GL_TIMEOUT_IGNORED = ulong.MaxValue;
 
     // EGL DMA-BUF import constants
     private const int EGL_NONE = 0x3038;
@@ -783,7 +785,7 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
         if (surface.HasExternalSemaphores && _glSignalSemaphoreEXT != null)
         {
             uint tex = surface.GlTexture;
-            uint dstLayout = GL_LAYOUT_COLOR_ATTACHMENT_EXT;
+            uint dstLayout = GL_LAYOUT_SHADER_READ_ONLY_EXT;
             _glSignalSemaphoreEXT(surface.GlCompleteSemaphore, 0, null, 1, &tex, &dstLayout);
             _glFlush();
             if (waitForGlCompletion)
@@ -810,11 +812,17 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
             nint sync = _glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             if (sync != 0)
             {
-                uint status = _glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 2_000_000_000UL);
-                _glDeleteSync(sync);
-                if (status is GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED)
+                try
                 {
-                    return;
+                    uint status = _glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, GL_TIMEOUT_IGNORED);
+                    if (status is GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED)
+                    {
+                        return;
+                    }
+                }
+                finally
+                {
+                    _glDeleteSync(sync);
                 }
             }
         }
@@ -830,12 +838,24 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
             throw new NotSupportedException("The OpenGL viewport requires sync objects.");
         nint sync = _glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (sync == 0) throw new InvalidOperationException("OpenGL could not fence the viewport draw.");
-        uint status = _glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 2_000_000_000UL);
-        _glDeleteSync(sync);
-        if (status == GL_TIMEOUT_EXPIRED)
-            throw new TimeoutException("The OpenGL viewport did not finish drawing the shared texture.");
+        uint status;
+        try
+        {
+            status = _glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, GL_TIMEOUT_IGNORED);
+        }
+        finally
+        {
+            _glDeleteSync(sync);
+        }
         if (status is not (GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED))
+        {
+            if (status == GL_WAIT_FAILED && _glFinish != null)
+            {
+                _glFinish();
+                return;
+            }
             throw new InvalidOperationException($"OpenGL viewport synchronization failed (0x{status:X}).");
+        }
     }
 
     private void DrainRetiredSurfaces(bool waitForAll)
@@ -861,7 +881,7 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
                 continue;
             }
             uint status = waitForAll
-                ? (fallbackFinished ? GL_ALREADY_SIGNALED : _glClientWaitSync(fence.Handle, GL_SYNC_FLUSH_COMMANDS_BIT, 2_000_000_000UL))
+                ? (fallbackFinished ? GL_ALREADY_SIGNALED : _glClientWaitSync(fence.Handle, GL_SYNC_FLUSH_COMMANDS_BIT, GL_TIMEOUT_IGNORED))
                 : _glClientWaitSync(fence.Handle, 0u, 0UL);
             if (status is not (GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED))
             {

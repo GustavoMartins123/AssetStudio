@@ -1,3 +1,4 @@
+using System;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.SpirV;
 
@@ -139,15 +140,32 @@ internal sealed class DxbcSpirVOperandCodec(DxbcSpirVTranslationContext ctx)
             case DxbcOperandType.InputPatchConstant:
             {
                 uint reg = op.Indices[0].Immediate;
-                if (_ctx.PatchInputTessFactorMap.TryGetValue(reg, out var tf))
+                bool hasTf0 = _ctx.PatchInputTessFactorMap.TryGetValue((reg, 0u), out var tf0);
+                bool hasTf1 = _ctx.PatchInputTessFactorMap.TryGetValue((reg, 1u), out var tf1);
+                bool hasTf2 = _ctx.PatchInputTessFactorMap.TryGetValue((reg, 2u), out var tf2);
+                bool hasTf3 = _ctx.PatchInputTessFactorMap.TryGetValue((reg, 3u), out var tf3);
+                if (hasTf0 || hasTf1 || hasTf2 || hasTf3)
                 {
-                    uint arrVar = tf.IsOuter ? _ctx.TessLevelOuterInVar : _ctx.TessLevelInnerInVar;
-                    uint ptr = _ctx.AllocId();
-                    SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.GetPointerType(SpirVStorageClass.Input, _ctx.TFloat), ptr, arrVar, _ctx.ConstU32(tf.Index));
-                    uint f = _ctx.AllocId();
-                    SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TFloat, f, ptr);
+                    uint ptrFloatIn = _ctx.GetPointerType(SpirVStorageClass.Input, _ctx.TFloat);
+                    Span<uint> lanes = stackalloc uint[4];
+                    for (uint c = 0; c < 4; c++)
+                    {
+                        bool has = c switch { 0 => hasTf0, 1 => hasTf1, 2 => hasTf2, _ => hasTf3 };
+                        if (!has)
+                        {
+                            lanes[(int)c] = _ctx.CFloat0;
+                            continue;
+                        }
+                        var tf = c switch { 0 => tf0, 1 => tf1, 2 => tf2, _ => tf3 };
+                        uint arrVar = tf.IsOuter ? _ctx.TessLevelOuterInVar : _ctx.TessLevelInnerInVar;
+                        uint ptr = _ctx.AllocId();
+                        SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, ptrFloatIn, ptr, arrVar, _ctx.ConstU32(tf.Index));
+                        uint f = _ctx.AllocId();
+                        SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TFloat, f, ptr);
+                        lanes[(int)c] = f;
+                    }
                     uint id = _ctx.AllocId();
-                    SpirVModuleBuilder.Emit(body, SpirVOp.CompositeConstruct, _ctx.TVec4, id, f, _ctx.CFloat0, _ctx.CFloat0, _ctx.CFloat0);
+                    SpirVModuleBuilder.Emit(body, SpirVOp.CompositeConstruct, _ctx.TVec4, id, lanes[0], lanes[1], lanes[2], lanes[3]);
                     return id;
                 }
                 if (_ctx.PatchInputRegs.TryGetValue(reg, out var pcInfo))
@@ -205,6 +223,13 @@ internal sealed class DxbcSpirVOperandCodec(DxbcSpirVTranslationContext ctx)
                 {
                     if (_ctx.Program.Stage == DxbcShaderStage.Pixel)
                     {
+                        if (!_ctx.Profile.SupportsGeometryShader)
+                        {
+                            throw SpirVTranslationDiagnostics.CapabilityRequired(
+                                _ctx.StageName,
+                                "geometryShader",
+                                "Vulkan device does not support geometryShader required for fragment shader SV_PrimitiveID.");
+                        }
                         _ctx.AddCapability(SpirVCapability.Geometry);
                     }
                     primVar = DxbcSpirVStageIoEmitter.DeclareBuiltInInput(_ctx, _ctx.TUint, SpirVBuiltIn.PrimitiveId);
@@ -379,7 +404,7 @@ internal sealed class DxbcSpirVOperandCodec(DxbcSpirVTranslationContext ctx)
         if (saturate)
         {
             uint clamped = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ExtInst, _ctx.TVec4, clamped, _ctx.GlslExtId, SpirVGlslStd450Op.FClamp, valVec4, _ctx.CVec4Zero, _ctx.CVec4One);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ExtInst, _ctx.TVec4, clamped, _ctx.GlslExtId, 81u, valVec4, _ctx.CVec4Zero, _ctx.CVec4One);
             valVec4 = clamped;
         }
 
@@ -422,14 +447,23 @@ internal sealed class DxbcSpirVOperandCodec(DxbcSpirVTranslationContext ctx)
             {
                 if (_ctx.InHullPatchConstantPhase)
                 {
-                    if (_ctx.HsPatchOutputTessFactorMap.TryGetValue(reg, out var tf))
+                    bool wroteTessFactor = false;
+                    for (uint c = 0; c < 4; c++)
                     {
-                        uint arrVar = tf.IsOuter ? _ctx.TessLevelOuterOutVar : _ctx.TessLevelInnerOutVar;
-                        uint sx = _ctx.AllocId();
-                        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.CompositeExtract, _ctx.TFloat, sx, valVec4, 0u);
-                        uint ptr = _ctx.AllocId();
-                        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, _ctx.GetPointerType(SpirVStorageClass.Output, _ctx.TFloat), ptr, arrVar, _ctx.ConstU32(tf.Index));
-                        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, ptr, sx);
+                        if ((mask & (1 << (int)c)) == 0) continue;
+                        if (_ctx.HsPatchOutputTessFactorMap.TryGetValue((reg, c), out var tf))
+                        {
+                            uint arrVar = tf.IsOuter ? _ctx.TessLevelOuterOutVar : _ctx.TessLevelInnerOutVar;
+                            uint sc = _ctx.AllocId();
+                            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.CompositeExtract, _ctx.TFloat, sc, valVec4, c);
+                            uint ptr = _ctx.AllocId();
+                            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, _ctx.GetPointerType(SpirVStorageClass.Output, _ctx.TFloat), ptr, arrVar, _ctx.ConstU32(tf.Index));
+                            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, ptr, sc);
+                            wroteTessFactor = true;
+                        }
+                    }
+                    if (wroteTessFactor)
+                    {
                         return;
                     }
                     if (_ctx.HsPatchOutputRegs.TryGetValue(reg, out var pcOut))

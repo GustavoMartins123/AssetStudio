@@ -73,6 +73,11 @@ internal sealed unsafe class OpenGlReadback(
         }
 
         var tex = resources.GetTexture(source);
+        if (tex.Desc.Format is not (PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm))
+        {
+            throw new NotSupportedException(
+                $"Presentation readback requires an 8-bit 4-channel UNORM texture (got {tex.Desc.Format}).");
+        }
         long bytes = checked((long)width * height * 4L);
         if (bytes > nint.MaxValue)
         {
@@ -127,13 +132,14 @@ internal sealed unsafe class OpenGlReadback(
         ref var slot = ref _slots[slotIndex];
         slot.Bytes = bytes;
 
+        int savedPackAlignment = _gl.GetInteger(GlDispatchTable.GL_PACK_ALIGNMENT);
         _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, slot.Buffer);
         _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _readFbo);
         try
         {
             _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
-            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, tex.Target, tex.GlTexture, 0);
+            AttachReadColorOrDepth(GlDispatchTable.GL_COLOR_ATTACHMENT0, tex);
             _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
             _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
             _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_UNSIGNED_BYTE, null);
@@ -151,6 +157,7 @@ internal sealed unsafe class OpenGlReadback(
         }
         finally
         {
+            _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, savedPackAlignment);
             _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
@@ -352,6 +359,7 @@ internal sealed unsafe class OpenGlReadback(
             _ => GlDispatchTable.GL_COLOR_ATTACHMENT0
         };
 
+        int savedPackAlignment = _gl.GetInteger(GlDispatchTable.GL_PACK_ALIGNMENT);
         _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _readFbo);
         try
         {
@@ -362,7 +370,7 @@ internal sealed unsafe class OpenGlReadback(
                 _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
                     GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             }
-            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, tex.Target, tex.GlTexture, 0);
+            AttachReadColorOrDepth(attachment, tex);
             _gl.ReadBuffer(depth ? GlDispatchTable.GL_NONE : GlDispatchTable.GL_COLOR_ATTACHMENT0);
             _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
             var profiler = resources.Profiler is { IsFinalCopy: true } current ? current : null;
@@ -386,6 +394,7 @@ internal sealed unsafe class OpenGlReadback(
         }
         finally
         {
+            _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, savedPackAlignment);
             _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             if (depth)
@@ -393,6 +402,22 @@ internal sealed unsafe class OpenGlReadback(
                 _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             }
             _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
+        }
+    }
+
+    private void AttachReadColorOrDepth(uint attachment, GlTextureResource tex)
+    {
+        if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
+        {
+            _gl.FramebufferTextureLayer(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, tex.GlTexture, 0, 0);
+        }
+        else if (tex.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
+        {
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X, tex.GlTexture, 0);
+        }
+        else
+        {
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, tex.Target, tex.GlTexture, 0);
         }
     }
 

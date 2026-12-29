@@ -119,7 +119,7 @@ internal static class VulkanShaderArtifactCache
             GlslVersion: 0,
             SupportsBindlessTextures: profile.SupportsBindlessTextures,
             SupportsClipControlZeroToOne: profile.SupportsClipControlZeroToOne,
-            FlipClipY: false,
+            FlipClipY: profile.FlipPositionY,
             SupportsGeometryShader: profile.SupportsGeometryShader,
             SupportsTessellationShader: profile.SupportsTessellationShader,
             SupportsFragmentStoresAndAtomics: profile.SupportsFragmentStoresAndAtomics,
@@ -172,6 +172,19 @@ internal readonly record struct VulkanShaderTargetProfile(
     }
 
     public uint MaxBoundDescriptorSets { get; init; } = 0u;
+    public bool SupportsNegativeViewportHeight { get; init; } = true;
+    public bool SupportsImageGatherExtended { get; init; } = true;
+    public bool SupportsClipDistance { get; init; } = true;
+    public bool SupportsCullDistance { get; init; } = true;
+    public bool SupportsSampleRateShading { get; init; } = true;
+    public bool SupportsMultiViewport { get; init; } = true;
+    public bool SupportsStorageImageReadWithoutFormat { get; init; } = true;
+    public bool SupportsStorageImageWriteWithoutFormat { get; init; } = true;
+    public bool SupportsImageViewFormatSwizzle { get; init; } = true;
+    public bool SupportsMutableComparisonSamplers { get; init; } = true;
+    public bool SupportsPointPolygons { get; init; } = true;
+    public bool SupportsImageViewFormatReinterpretation { get; init; } = true;
+    public bool FlipPositionY { get; init; } = false;
 
     public bool Equals(VulkanShaderTargetProfile other) =>
         TargetApiVersion == other.TargetApiVersion &&
@@ -184,7 +197,20 @@ internal readonly record struct VulkanShaderTargetProfile(
         SupportsImageCubeArray == other.SupportsImageCubeArray &&
         SupportsShaderOutputLayer == other.SupportsShaderOutputLayer &&
         SupportsShaderOutputViewportIndex == other.SupportsShaderOutputViewportIndex &&
-        MaxBoundDescriptorSets == other.MaxBoundDescriptorSets;
+        MaxBoundDescriptorSets == other.MaxBoundDescriptorSets &&
+        SupportsNegativeViewportHeight == other.SupportsNegativeViewportHeight &&
+        SupportsImageGatherExtended == other.SupportsImageGatherExtended &&
+        SupportsClipDistance == other.SupportsClipDistance &&
+        SupportsCullDistance == other.SupportsCullDistance &&
+        SupportsSampleRateShading == other.SupportsSampleRateShading &&
+        SupportsMultiViewport == other.SupportsMultiViewport &&
+        SupportsStorageImageReadWithoutFormat == other.SupportsStorageImageReadWithoutFormat &&
+        SupportsStorageImageWriteWithoutFormat == other.SupportsStorageImageWriteWithoutFormat &&
+        SupportsImageViewFormatSwizzle == other.SupportsImageViewFormatSwizzle &&
+        SupportsMutableComparisonSamplers == other.SupportsMutableComparisonSamplers &&
+        SupportsPointPolygons == other.SupportsPointPolygons &&
+        SupportsImageViewFormatReinterpretation == other.SupportsImageViewFormatReinterpretation &&
+        FlipPositionY == other.FlipPositionY;
 
     public override int GetHashCode()
     {
@@ -200,6 +226,19 @@ internal readonly record struct VulkanShaderTargetProfile(
         hash.Add(SupportsShaderOutputLayer);
         hash.Add(SupportsShaderOutputViewportIndex);
         hash.Add(MaxBoundDescriptorSets);
+        hash.Add(SupportsNegativeViewportHeight);
+        hash.Add(SupportsImageGatherExtended);
+        hash.Add(SupportsClipDistance);
+        hash.Add(SupportsCullDistance);
+        hash.Add(SupportsSampleRateShading);
+        hash.Add(SupportsMultiViewport);
+        hash.Add(SupportsStorageImageReadWithoutFormat);
+        hash.Add(SupportsStorageImageWriteWithoutFormat);
+        hash.Add(SupportsImageViewFormatSwizzle);
+        hash.Add(SupportsMutableComparisonSamplers);
+        hash.Add(SupportsPointPolygons);
+        hash.Add(SupportsImageViewFormatReinterpretation);
+        hash.Add(FlipPositionY);
         return hash.ToHashCode();
     }
 
@@ -229,7 +268,19 @@ internal readonly record struct VulkanShaderTargetProfile(
             SupportsShaderOutputLayer: caps.SupportsShaderOutputLayer)
         {
             SupportsShaderOutputViewportIndex = caps.SupportsShaderOutputViewportIndex,
-            MaxBoundDescriptorSets = caps.MaxBoundDescriptorSets
+            MaxBoundDescriptorSets = caps.MaxBoundDescriptorSets,
+            SupportsNegativeViewportHeight = caps.SupportsNegativeViewportHeight,
+            SupportsImageGatherExtended = caps.SupportsImageGatherExtended,
+            SupportsClipDistance = caps.SupportsClipDistance,
+            SupportsCullDistance = caps.SupportsCullDistance,
+            SupportsSampleRateShading = caps.SupportsSampleRateShading,
+            SupportsMultiViewport = caps.SupportsMultiViewport,
+            SupportsStorageImageReadWithoutFormat = caps.SupportsStorageImageReadWithoutFormat,
+            SupportsStorageImageWriteWithoutFormat = caps.SupportsStorageImageWriteWithoutFormat,
+            SupportsImageViewFormatSwizzle = caps.SupportsImageViewFormatSwizzle,
+            SupportsMutableComparisonSamplers = caps.SupportsMutableComparisonSamplers,
+            SupportsPointPolygons = caps.SupportsPointPolygons,
+            SupportsImageViewFormatReinterpretation = caps.SupportsImageViewFormatReinterpretation
         };
     }
 

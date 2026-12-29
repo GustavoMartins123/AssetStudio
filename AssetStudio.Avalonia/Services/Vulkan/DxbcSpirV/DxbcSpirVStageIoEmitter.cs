@@ -134,6 +134,15 @@ internal static class DxbcSpirVStageIoEmitter
             {
                 uint posVal = ctx.AllocId();
                 SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.Load, ctx.TVec4, posVal, ctx.VsPositionShadowVar);
+                if (ctx.Profile.FlipPositionY && ctx.Program.Stage is DxbcShaderStage.Vertex or DxbcShaderStage.Geometry or DxbcShaderStage.Domain)
+                {
+                    uint posY = _codecExtract(ctx, posVal, 1u);
+                    uint negY = ctx.AllocId();
+                    SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.FNegate, ctx.TFloat, negY, posY);
+                    uint flipped = ctx.AllocId();
+                    SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.CompositeInsert, ctx.TVec4, flipped, negY, posVal, 1u);
+                    posVal = flipped;
+                }
                 uint ptrPos = ctx.AllocId();
                 SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.AccessChain, ctx.GetPointerType(SpirVStorageClass.Output, ctx.TVec4), ptrPos, ctx.VsPerVertexVar, ctx.CInt0);
                 SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.Store, ptrPos, posVal);
@@ -380,6 +389,13 @@ internal static class DxbcSpirVStageIoEmitter
         uint cullMember = uint.MaxValue;
         if (clipCount > 0u)
         {
+            if (!ctx.Profile.SupportsClipDistance)
+            {
+                throw SpirVTranslationDiagnostics.CapabilityRequired(
+                    ctx.StageName,
+                    "shaderClipDistance",
+                    "Vulkan device does not support shaderClipDistance required by SV_ClipDistance.");
+            }
             ctx.AddCapability(SpirVCapability.ClipDistance);
             clipMember = (uint)memberCount;
             members[memberCount++] = ctx.GetArrayType(ctx.TFloat, clipCount);
@@ -387,6 +403,13 @@ internal static class DxbcSpirVStageIoEmitter
         }
         if (cullCount > 0u)
         {
+            if (!ctx.Profile.SupportsCullDistance)
+            {
+                throw SpirVTranslationDiagnostics.CapabilityRequired(
+                    ctx.StageName,
+                    "shaderCullDistance",
+                    "Vulkan device does not support shaderCullDistance required by SV_CullDistance.");
+            }
             ctx.AddCapability(SpirVCapability.CullDistance);
             cullMember = (uint)memberCount;
             members[memberCount++] = ctx.GetArrayType(ctx.TFloat, cullCount);
@@ -482,6 +505,13 @@ internal static class DxbcSpirVStageIoEmitter
                     }
                     else
                     {
+                        if (!ctx.Profile.SupportsMultiViewport)
+                        {
+                            throw SpirVTranslationDiagnostics.CapabilityRequired(
+                                ctx.StageName,
+                                "multiViewport",
+                                "Vulkan device does not support multiViewport required by SV_ViewportArrayIndex.");
+                        }
                         ctx.AddCapability(SpirVCapability.MultiViewport);
                     }
                     uint ptrOutInt = ctx.GetPointerType(SpirVStorageClass.Output, ctx.TInt);
@@ -617,7 +647,14 @@ internal static class DxbcSpirVStageIoEmitter
                     ctx.TessLevelOuterInVar = DeclareBuiltInInput(ctx, arr, SpirVBuiltIn.TessLevelOuter);
                     ctx.Decorate(ctx.TessLevelOuterInVar, SpirVDecoration.Patch);
                 }
-                ctx.PatchInputTessFactorMap[elem.Register] = (true, Math.Min(3u, outerIdx++));
+                byte mask = elem.Mask == 0 ? (byte)0xF : elem.Mask;
+                for (uint c = 0; c < 4; c++)
+                {
+                    if ((mask & (1 << (int)c)) != 0)
+                    {
+                        ctx.PatchInputTessFactorMap[(elem.Register, c)] = (true, Math.Min(3u, outerIdx++));
+                    }
+                }
                 continue;
             }
             if (elem.SystemValue is DxbcSystemValue.FinalTriInsideTessFactor or DxbcSystemValue.FinalQuadInsideTessFactor or DxbcSystemValue.FinalLineDensityTessFactor
@@ -629,7 +666,14 @@ internal static class DxbcSpirVStageIoEmitter
                     ctx.TessLevelInnerInVar = DeclareBuiltInInput(ctx, arr, SpirVBuiltIn.TessLevelInner);
                     ctx.Decorate(ctx.TessLevelInnerInVar, SpirVDecoration.Patch);
                 }
-                ctx.PatchInputTessFactorMap[elem.Register] = (false, Math.Min(1u, innerIdx++));
+                byte mask = elem.Mask == 0 ? (byte)0xF : elem.Mask;
+                for (uint c = 0; c < 4; c++)
+                {
+                    if ((mask & (1 << (int)c)) != 0)
+                    {
+                        ctx.PatchInputTessFactorMap[(elem.Register, c)] = (false, Math.Min(1u, innerIdx++));
+                    }
+                }
                 continue;
             }
             if (!seenPc.Add(elem.Register)) continue;
@@ -738,7 +782,14 @@ internal static class DxbcSpirVStageIoEmitter
                     ctx.Decorate(ctx.TessLevelOuterOutVar, SpirVDecoration.BuiltIn, SpirVBuiltIn.TessLevelOuter);
                     ctx.InterfaceVars.Add(ctx.TessLevelOuterOutVar);
                 }
-                ctx.HsPatchOutputTessFactorMap[elem.Register] = (true, Math.Min(3u, outerIdx++));
+                byte mask = elem.Mask == 0 ? (byte)0xF : elem.Mask;
+                for (uint c = 0; c < 4; c++)
+                {
+                    if ((mask & (1 << (int)c)) != 0)
+                    {
+                        ctx.HsPatchOutputTessFactorMap[(elem.Register, c)] = (true, Math.Min(3u, outerIdx++));
+                    }
+                }
                 continue;
             }
             if (elem.SystemValue is DxbcSystemValue.FinalTriInsideTessFactor or DxbcSystemValue.FinalQuadInsideTessFactor or DxbcSystemValue.FinalLineDensityTessFactor
@@ -754,7 +805,14 @@ internal static class DxbcSpirVStageIoEmitter
                     ctx.Decorate(ctx.TessLevelInnerOutVar, SpirVDecoration.BuiltIn, SpirVBuiltIn.TessLevelInner);
                     ctx.InterfaceVars.Add(ctx.TessLevelInnerOutVar);
                 }
-                ctx.HsPatchOutputTessFactorMap[elem.Register] = (false, Math.Min(1u, innerIdx++));
+                byte mask = elem.Mask == 0 ? (byte)0xF : elem.Mask;
+                for (uint c = 0; c < 4; c++)
+                {
+                    if ((mask & (1 << (int)c)) != 0)
+                    {
+                        ctx.HsPatchOutputTessFactorMap[(elem.Register, c)] = (false, Math.Min(1u, innerIdx++));
+                    }
+                }
                 continue;
             }
             if (!seenPc.Add(elem.Register)) continue;
@@ -809,6 +867,13 @@ internal static class DxbcSpirVStageIoEmitter
             {
                 if (ctx.PsSampleIdVar == 0)
                 {
+                    if (!ctx.Profile.SupportsSampleRateShading)
+                    {
+                        throw SpirVTranslationDiagnostics.CapabilityRequired(
+                            ctx.StageName,
+                            "sampleRateShading",
+                            "Vulkan device does not support sampleRateShading required by SV_SampleIndex.");
+                    }
                     ctx.AddCapability(SpirVCapability.SampleRateShading);
                     ctx.PsSampleIdVar = DeclareBuiltInInput(ctx, ctx.TUint, SpirVBuiltIn.SampleId);
                     ctx.Decorate(ctx.PsSampleIdVar, SpirVDecoration.Flat);
@@ -821,6 +886,13 @@ internal static class DxbcSpirVStageIoEmitter
             {
                 if (ctx.PsPrimIdVar == 0)
                 {
+                    if (!ctx.Profile.SupportsGeometryShader)
+                    {
+                        throw SpirVTranslationDiagnostics.CapabilityRequired(
+                            ctx.StageName,
+                            "geometryShader",
+                            "Vulkan device does not support geometryShader required for fragment shader SV_PrimitiveID.");
+                    }
                     ctx.AddCapability(SpirVCapability.Geometry);
                     ctx.PsPrimIdVar = DeclareBuiltInInput(ctx, ctx.TUint, SpirVBuiltIn.PrimitiveId);
                     ctx.Decorate(ctx.PsPrimIdVar, SpirVDecoration.Flat);
@@ -873,6 +945,13 @@ internal static class DxbcSpirVStageIoEmitter
                 }
                 if (interp is DxbcInterpolationMode.LinearSample or DxbcInterpolationMode.LinearNoPerspectiveSample)
                 {
+                    if (!ctx.Profile.SupportsSampleRateShading)
+                    {
+                        throw SpirVTranslationDiagnostics.CapabilityRequired(
+                            ctx.StageName,
+                            "sampleRateShading",
+                            "Vulkan device does not support sampleRateShading required by per-sample interpolation.");
+                    }
                     ctx.AddCapability(SpirVCapability.SampleRateShading);
                     ctx.Decorate(varId, SpirVDecoration.Sample);
                 }
@@ -984,6 +1063,13 @@ internal static class DxbcSpirVStageIoEmitter
                 }
             }
         }
+    }
+
+    private static uint _codecExtract(DxbcSpirVTranslationContext ctx, uint vec4Id, uint comp)
+    {
+        uint id = ctx.AllocId();
+        SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.CompositeExtract, ctx.TFloat, id, vec4Id, comp);
+        return id;
     }
 
     private static uint FirstMaskComponent(byte mask)

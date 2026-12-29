@@ -115,7 +115,7 @@ internal sealed class DxbcSpirVTextureEmitter(
                     else SpirVModuleBuilder.Emit(body, SpirVOp.ImageSampleDrefImplicitLod, _ctx.TFloat, scalarRes, combined, coord, dref);
                 }
                 rawResult = _ctx.AllocId();
-                SpirVModuleBuilder.Emit(body, SpirVOp.CompositeConstruct, _ctx.TVec4, rawResult, scalarRes, _ctx.CFloat0, _ctx.CFloat0, _ctx.CFloat0);
+                SpirVModuleBuilder.Emit(body, SpirVOp.CompositeConstruct, _ctx.TVec4, rawResult, scalarRes, scalarRes, scalarRes, scalarRes);
                 break;
             }
             default:
@@ -212,19 +212,10 @@ internal sealed class DxbcSpirVTextureEmitter(
             uint idx = _ctx.AllocId();
             SpirVModuleBuilder.Emit(body, SpirVOp.CompositeExtract, _ctx.TUint, idx, _codec.Bitcast(_ctx.TUvec4, coordI), 0u);
             int srvSlot = (int)inst.Operands[2].Indices[0].Immediate;
-            bool isScalar = srv.Dimension == DxbcResourceDimension.Buffer
-                && DxbcSpirVBufferEmitter.IsScalarIntegerTypedBuffer(_ctx, DxbcOperandType.Resource, srvSlot, srv.ReturnType);
-            uint loaded;
-            if (isScalar)
-            {
-                loaded = DxbcSpirVBufferEmitter.LoadSsboScalarSplat(_ctx, _codec, srv.VarId, idx);
-            }
-            else
-            {
-                uint wordBase = _ctx.AllocId();
-                SpirVModuleBuilder.Emit(body, SpirVOp.ShiftLeftLogical, _ctx.TUint, wordBase, idx, _ctx.ConstU32(2u));
-                loaded = DxbcSpirVBufferEmitter.LoadSsboVec4(_ctx, _codec, srv.VarId, wordBase);
-            }
+            uint elementWords = srv.Dimension == DxbcResourceDimension.Buffer
+                ? DxbcSpirVBufferEmitter.GetTypedBufferElementWords(_ctx, DxbcOperandType.Resource, srvSlot, srv.ReturnType, srv.Stride)
+                : 4u;
+            uint loaded = DxbcSpirVBufferEmitter.LoadSsboTypedElement(_ctx, _codec, srv.VarId, idx, elementWords, srv.ReturnType);
             _codec.StoreFloat4(inst.Operands[0], _codec.ApplySwizzle(loaded, inst.Operands[2]), inst.Saturate);
             return;
         }
@@ -297,15 +288,8 @@ internal sealed class DxbcSpirVTextureEmitter(
                 }
                 else if (uav.Dimension == DxbcResourceDimension.Buffer)
                 {
-                    if (DxbcSpirVBufferEmitter.IsScalarIntegerTypedBuffer(_ctx, DxbcOperandType.UnorderedAccessView, slot, uav.ReturnType))
-                    {
-                        w = wordLen;
-                    }
-                    else
-                    {
-                        w = _ctx.AllocId();
-                        SpirVModuleBuilder.Emit(body, SpirVOp.ShiftRightLogical, _ctx.TUint, w, wordLen, _ctx.ConstU32(2u));
-                    }
+                    uint elementWords = DxbcSpirVBufferEmitter.GetTypedBufferElementWords(_ctx, DxbcOperandType.UnorderedAccessView, slot, uav.ReturnType, uav.Stride);
+                    w = elementWords > 1u ? DxbcSpirVBufferEmitter.EmitUDivConst(_ctx, wordLen, elementWords) : wordLen;
                 }
                 else
                 {
@@ -337,15 +321,8 @@ internal sealed class DxbcSpirVTextureEmitter(
                 else if (srv.Dimension == DxbcResourceDimension.Buffer)
                 {
                     int srvSlot = (int)resOp.Indices[0].Immediate;
-                    if (DxbcSpirVBufferEmitter.IsScalarIntegerTypedBuffer(_ctx, DxbcOperandType.Resource, srvSlot, srv.ReturnType))
-                    {
-                        w = wordLen;
-                    }
-                    else
-                    {
-                        w = _ctx.AllocId();
-                        SpirVModuleBuilder.Emit(body, SpirVOp.ShiftRightLogical, _ctx.TUint, w, wordLen, _ctx.ConstU32(2u));
-                    }
+                    uint elementWords = DxbcSpirVBufferEmitter.GetTypedBufferElementWords(_ctx, DxbcOperandType.Resource, srvSlot, srv.ReturnType, srv.Stride);
+                    w = elementWords > 1u ? DxbcSpirVBufferEmitter.EmitUDivConst(_ctx, wordLen, elementWords) : wordLen;
                 }
                 else
                 {

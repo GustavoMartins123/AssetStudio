@@ -1682,6 +1682,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         BindPipelineVao(pipeline, indexBuffer: null);
         PrepareTopology(_activeTopology, pipeline.Translated.TessellationControlPoints);
         _gl.DrawArrays(MapTopology(_activeTopology), 0, vertexCount);
+        if (_activeAppendTarget.IsValid && _gl.MemoryBarrier != null)
+        {
+            _gl.MemoryBarrier(GlDispatchTable.GL_SHADER_STORAGE_BARRIER_BIT | GlDispatchTable.GL_ATOMIC_COUNTER_BARRIER_BIT);
+        }
     }
 
     public void DrawAppendPoints(GpuAppendBufferHandle appendBuffer)
@@ -1811,6 +1815,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     | GlDispatchTable.GL_BUFFER_UPDATE_BARRIER_BIT
                     | GlDispatchTable.GL_COMMAND_BARRIER_BIT
                     | GlDispatchTable.GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT
+                    | GlDispatchTable.GL_ELEMENT_ARRAY_BARRIER_BIT
+                    | GlDispatchTable.GL_UNIFORM_BARRIER_BIT
                     | GlDispatchTable.GL_TEXTURE_FETCH_BARRIER_BIT;
                 if (hasAppend)
                 {
@@ -2208,9 +2214,13 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     finalTexture = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
                     boundFallback = true;
                 }
-                else if (cs.IsShadowComparison && tex.Desc.Format == PreviewTextureFormat.R32Float && tex.Target == GlDispatchTable.GL_TEXTURE_2D)
+                else if (cs.IsShadowComparison && tex.Desc.Format == PreviewTextureFormat.R32Float
+                    && tex.Target is GlDispatchTable.GL_TEXTURE_2D
+                        or GlDispatchTable.GL_TEXTURE_2D_ARRAY
+                        or GlDispatchTable.GL_TEXTURE_CUBE_MAP
+                        or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
                 {
-                    finalTarget = GlDispatchTable.GL_TEXTURE_2D;
+                    finalTarget = tex.Target;
                     if (tex.ShadowDepthMirror == 0 || tex.ShadowDepthMirrorDirty)
                     {
                         uint oldMirror = tex.ShadowDepthMirror;
@@ -3000,6 +3010,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _gl.DrawBuffer(colorBuffer);
             _gl.BlitFramebuffer(0, 0, src.Desc.Width, src.Desc.Height, 0, 0, dst.Desc.Width, dst.Desc.Height,
                 blitMask, GlDispatchTable.GL_NEAREST);
+            if (_gl.MemoryBarrier != null)
+            {
+                _gl.MemoryBarrier(GlDispatchTable.GL_TEXTURE_FETCH_BARRIER_BIT | GlDispatchTable.GL_FRAMEBUFFER_BARRIER_BIT);
+            }
         }
         finally
         {
@@ -3018,6 +3032,24 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var dst = _resources.GetTexture(destination);
         int w = Math.Max(1, src.Desc.Width >> sourceMip);
         int h = Math.Max(1, src.Desc.Height >> sourceMip);
+        int copyDepth = 1;
+        if (src.Desc.Dimension == ShaderPreviewTextureDimension.Texture3D
+            && dst.Desc.Dimension == ShaderPreviewTextureDimension.Texture3D)
+        {
+            int srcMipDepth = Math.Max(1, src.Desc.Depth >> sourceMip);
+            int dstMipDepth = Math.Max(1, dst.Desc.Depth >> destinationMip);
+            if ((uint)sourceSlice >= (uint)srcMipDepth)
+            {
+                throw new ArgumentOutOfRangeException(nameof(sourceSlice),
+                    $"Source 3D texture slice {sourceSlice} is outside mip {sourceMip} depth range [0, {srcMipDepth}).");
+            }
+            if ((uint)destinationSlice >= (uint)dstMipDepth)
+            {
+                throw new ArgumentOutOfRangeException(nameof(destinationSlice),
+                    $"Destination 3D texture slice {destinationSlice} is outside mip {destinationMip} depth range [0, {dstMipDepth}).");
+            }
+            copyDepth = Math.Min(srcMipDepth - sourceSlice, dstMipDepth - destinationSlice);
+        }
 
         bool useCopyImage = _caps.SupportsCopyImage && _gl.CopyImageSubData != null
             && src.Desc.Format == dst.Desc.Format
@@ -3031,7 +3063,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             BindDrawFramebuffer(0);
             _gl.CopyImageSubData(src.GlTexture, src.Target, sourceMip, 0, 0, sourceSlice,
                 dst.GlTexture, dst.Target, destinationMip, 0, 0, destinationSlice,
-                w, h, 1);
+                w, h, copyDepth);
             if (_gl.MemoryBarrier != null)
             {
                 _gl.MemoryBarrier(GlDispatchTable.GL_TEXTURE_FETCH_BARRIER_BIT
@@ -3071,11 +3103,18 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
                 _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
             }
-            Attach2DOrMsaa(_blitReadFbo, GlDispatchTable.GL_READ_FRAMEBUFFER, srcAttachment, src, sourceMip, sourceSlice);
-            Attach2DOrMsaa(_blitDrawFbo, GlDispatchTable.GL_DRAW_FRAMEBUFFER, dstAttachment, dst, destinationMip, destinationSlice);
             _gl.ReadBuffer(colorBuffer);
             _gl.DrawBuffer(colorBuffer);
-            _gl.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, blitMask, GlDispatchTable.GL_NEAREST);
+            for (int z = 0; z < copyDepth; z++)
+            {
+                Attach2DOrMsaa(_blitReadFbo, GlDispatchTable.GL_READ_FRAMEBUFFER, srcAttachment, src, sourceMip, sourceSlice + z);
+                Attach2DOrMsaa(_blitDrawFbo, GlDispatchTable.GL_DRAW_FRAMEBUFFER, dstAttachment, dst, destinationMip, destinationSlice + z);
+                _gl.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, blitMask, GlDispatchTable.GL_NEAREST);
+            }
+            if (_gl.MemoryBarrier != null)
+            {
+                _gl.MemoryBarrier(GlDispatchTable.GL_TEXTURE_FETCH_BARRIER_BIT | GlDispatchTable.GL_FRAMEBUFFER_BARRIER_BIT);
+            }
         }
         finally
         {
@@ -3326,10 +3365,18 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 }
                 try { _gl.Finish(); }
                 catch (Exception ex) { AssetStudio.Logger.Warning($"OpenGL glFinish during dispose failed: {ex.Message}"); }
+                try { _gl.Disable(GlDispatchTable.GL_FRAMEBUFFER_SRGB); } catch { }
+                try { _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST); } catch { }
+                try { _gl.Disable(GlDispatchTable.GL_POLYGON_OFFSET_FILL); } catch { }
+                try { _gl.ColorMask(1, 1, 1, 1); } catch { }
+                try { _gl.DepthMask(1); } catch { }
+                try { _gl.StencilMaskSeparate(GlDispatchTable.GL_FRONT_AND_BACK, 0xFF); } catch { }
                 try { _gl.UseProgram(0); } catch { }
                 try { _gl.BindVertexArray(0); } catch { }
                 try { _gl.BindFramebuffer(GlDispatchTable.GL_FRAMEBUFFER, 0); } catch { }
 
+                try { _textureUploader?.DisposeShadowMirrorResources(); }
+                catch (Exception ex) { AssetStudio.Logger.Warning($"OpenGL shadow mirror dispose failed: {ex.Message}"); }
                 try { _readback?.Dispose(); }
                 catch (Exception ex) { AssetStudio.Logger.Warning($"OpenGlReadback dispose failed: {ex.Message}"); }
                 try { _resources.Dispose(); }
@@ -4087,7 +4134,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     private void Attach2DOrMsaa(uint fbo, uint fboTarget, uint attachment, GlTextureResource tex, int mip, int slice)
     {
-        if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
+        if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY or GlDispatchTable.GL_TEXTURE_3D)
         {
             _gl.FramebufferTextureLayer(fboTarget, attachment, tex.GlTexture, mip, slice);
         }

@@ -201,24 +201,37 @@ internal static unsafe class VulkanDeviceFactory
                 IndependentBlend = supportedFeatures.IndependentBlend,
                 GeometryShader = supportedFeatures.GeometryShader,
                 TessellationShader = supportedFeatures.TessellationShader,
+                SampleRateShading = supportedFeatures.SampleRateShading,
+                DualSrcBlend = supportedFeatures.DualSrcBlend,
                 DepthClamp = supportedFeatures.DepthClamp,
                 FillModeNonSolid = supportedFeatures.FillModeNonSolid,
+                MultiViewport = supportedFeatures.MultiViewport,
                 SamplerAnisotropy = supportedFeatures.SamplerAnisotropy,
                 TextureCompressionETC2 = supportedFeatures.TextureCompressionETC2,
                 TextureCompressionASTC_LDR = supportedFeatures.TextureCompressionASTC_LDR,
                 TextureCompressionBC = supportedFeatures.TextureCompressionBC,
                 VertexPipelineStoresAndAtomics = supportedFeatures.VertexPipelineStoresAndAtomics,
                 FragmentStoresAndAtomics = supportedFeatures.FragmentStoresAndAtomics,
+                ShaderImageGatherExtended = supportedFeatures.ShaderImageGatherExtended,
                 ShaderStorageImageExtendedFormats = supportedFeatures.ShaderStorageImageExtendedFormats,
                 ShaderStorageImageReadWithoutFormat = supportedFeatures.ShaderStorageImageReadWithoutFormat,
-                ShaderStorageImageWriteWithoutFormat = supportedFeatures.ShaderStorageImageWriteWithoutFormat
+                ShaderStorageImageWriteWithoutFormat = supportedFeatures.ShaderStorageImageWriteWithoutFormat,
+                ShaderClipDistance = supportedFeatures.ShaderClipDistance,
+                ShaderCullDistance = supportedFeatures.ShaderCullDistance
             };
 
-            var enabledDeviceExts = new List<string>(4);
-            if (deviceExtensions.Contains(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME))
+            var enabledDeviceExts = new List<string>(6);
+            bool hasPortabilitySubset = deviceExtensions.Contains(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
+            if (hasPortabilitySubset)
             {
                 enabledDeviceExts.Add(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
             }
+            bool hasMaintenance1 = deviceExtensions.Contains(VK_KHR_MAINTENANCE_1_EXTENSION_NAME);
+            if (selectedProps.ApiVersion < VK_API_VERSION_1_1 && hasMaintenance1)
+            {
+                enabledDeviceExts.Add(VK_KHR_MAINTENANCE_1_EXTENSION_NAME);
+            }
+            bool supportsNegativeViewportHeight = selectedProps.ApiVersion >= VK_API_VERSION_1_1 || hasMaintenance1;
             bool supportsMemoryBudget = false;
             if (deviceExtensions.Contains(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) && inst.GetPhysicalDeviceMemoryProperties2 != null)
             {
@@ -246,7 +259,14 @@ internal static unsafe class VulkanDeviceFactory
             var indexing12 = new VkPhysicalDeviceVulkan12Features { SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
             var indexingExt = new VkPhysicalDeviceDescriptorIndexingFeatures { SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
             var indexingProps = new VkPhysicalDeviceDescriptorIndexingProperties { SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES };
+            var portabilityFeatures = new VkPhysicalDevicePortabilitySubsetFeaturesKHR { SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR };
+            var portabilityProps = new VkPhysicalDevicePortabilitySubsetPropertiesKHR { SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_PROPERTIES_KHR };
             bool hasIndexingProps = false;
+            bool supportsImageViewFormatSwizzle = !hasPortabilitySubset;
+            bool supportsMutableComparisonSamplers = !hasPortabilitySubset;
+            bool supportsPointPolygons = !hasPortabilitySubset;
+            bool supportsImageViewFormatReinterpretation = !hasPortabilitySubset;
+            uint minVertexInputBindingStrideAlignment = 1u;
             bool bindless = false;
             bool partiallyBound = false;
             bool updateAfterBind = false;
@@ -367,6 +387,35 @@ internal static unsafe class VulkanDeviceFactory
                 }
             }
 
+            if (hasPortabilitySubset)
+            {
+                if (inst.GetPhysicalDeviceProperties2 != null)
+                {
+                    var pProps2 = new VkPhysicalDeviceProperties2
+                    {
+                        SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                        PNext = &portabilityProps
+                    };
+                    inst.GetPhysicalDeviceProperties2(physicalDevice, &pProps2);
+                    minVertexInputBindingStrideAlignment = Math.Max(1u, portabilityProps.MinVertexInputBindingStrideAlignment);
+                }
+                if (inst.GetPhysicalDeviceFeatures2 != null)
+                {
+                    var pFeats2 = new VkPhysicalDeviceFeatures2
+                    {
+                        SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                        PNext = &portabilityFeatures
+                    };
+                    inst.GetPhysicalDeviceFeatures2(physicalDevice, &pFeats2);
+                    supportsImageViewFormatSwizzle = portabilityFeatures.ImageViewFormatSwizzle != 0;
+                    supportsMutableComparisonSamplers = portabilityFeatures.MutableComparisonSamplers != 0;
+                    supportsPointPolygons = portabilityFeatures.PointPolygons != 0;
+                    supportsImageViewFormatReinterpretation = portabilityFeatures.ImageViewFormatReinterpretation != 0;
+                    portabilityFeatures.PNext = deviceCreatePNext;
+                    deviceCreatePNext = &portabilityFeatures;
+                }
+            }
+
             if (!options.DisableZeroCopyPresentation)
             {
                 void AddDevExtIfPresent(string extName)
@@ -476,7 +525,14 @@ internal static unsafe class VulkanDeviceFactory
             var caps = VulkanPhysicalDeviceProbe.BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue,
                 supportsMirrorClamp, bindless, counted && dev.CmdDrawIndexedIndirectCount != null, asyncCompute,
                 partiallyBound, updateAfterBind, variableCount, indexingProps, hasIndexingProps, shaderOutputLayer,
-                zeroCopyCaps, supportsMemoryBudget, memProps, shaderOutputViewportIndex);
+                zeroCopyCaps, supportsMemoryBudget, memProps, shaderOutputViewportIndex,
+                supportsNegativeViewportHeight,
+                hasPortabilitySubset,
+                supportsImageViewFormatSwizzle,
+                supportsMutableComparisonSamplers,
+                supportsPointPolygons,
+                supportsImageViewFormatReinterpretation,
+                minVertexInputBindingStrideAlignment);
 
             IShaderArtifactShareHub artifactHub = options.ArtifactShareHub ?? ShaderArtifactShareHub.Default;
             if (!string.IsNullOrWhiteSpace(options.PipelineCacheDirectory))

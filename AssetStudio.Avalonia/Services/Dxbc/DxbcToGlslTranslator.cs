@@ -656,6 +656,7 @@ internal static class DxbcToGlslTranslator
         private readonly List<string> _diagnostics = [];
         private bool _usesBindlessTextures;
         private bool _usesTextureSamples;
+        private bool _usesCubeArrayShadowExplicitLod;
 
         private readonly HashSet<uint> _outputRegs = [];
         private readonly HashSet<uint> _patchOutputRegs = [];
@@ -665,6 +666,7 @@ internal static class DxbcToGlslTranslator
         private uint? _viewportOutReg;
         private char _viewportOutComp = 'x';
         private readonly List<(uint Register, uint SemanticIndex, byte Mask)> _clipDistOutputs = [];
+        private readonly List<(uint Register, uint SemanticIndex, byte Mask)> _cullDistOutputs = [];
         private bool _writesDepth;
         private readonly Dictionary<uint, int> _psTargetRegs = [];
         private int _indent = 1;
@@ -753,6 +755,10 @@ internal static class DxbcToGlslTranslator
             }
             if (_usesBindlessTextures)
                 sb.AppendLine("#extension GL_ARB_bindless_texture : require");
+            if (_cullDistOutputs.Count > 0 && emittedVersion < 450)
+                sb.AppendLine("#extension GL_ARB_cull_distance : enable");
+            if (_usesCubeArrayShadowExplicitLod)
+                sb.AppendLine("#extension GL_EXT_texture_shadow_lod : enable");
 
             bool usesVertexLayerExtension = _program.Stage == DxbcShaderStage.Vertex
                 && ((_layerOutReg.HasValue && !_emitLayerToVarying) || _viewportOutReg.HasValue)
@@ -855,6 +861,10 @@ internal static class DxbcToGlslTranslator
                     {
                         _clipDistOutputs.Add((o.Register, o.SemanticIndex, o.Mask == 0 ? (byte)0xF : o.Mask));
                     }
+                    else if (o.SystemValue == DxbcSystemValue.CullDistance || o.SemanticName.Equals("SV_CullDistance", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _cullDistOutputs.Add((o.Register, o.SemanticIndex, o.Mask == 0 ? (byte)0xF : o.Mask));
+                    }
                     _outputRegs.Add(o.Register);
                 }
             }
@@ -895,7 +905,12 @@ internal static class DxbcToGlslTranslator
                         int sIdx = tIdx + 1;
                         int tSlot = GetSlot(inst.Operands[tIdx]);
                         int sSlot = GetSlot(inst.Operands[sIdx]);
-                        EnsureCombinedSampler(tSlot, sSlot, isShadow: true);
+                        var shadowBinding = EnsureCombinedSampler(tSlot, sSlot, isShadow: true);
+                        if (shadowBinding.Dimension == DxbcResourceDimension.TextureCubeArray &&
+                            (inst.Opcode == DxbcOpcode.SampleCLz || (inst.Opcode == DxbcOpcode.SampleC && _program.Stage != DxbcShaderStage.Pixel)))
+                        {
+                            _usesCubeArrayShadowExplicitLod = true;
+                        }
                         break;
                     }
                     case DxbcOpcode.Ld:
@@ -1081,7 +1096,7 @@ internal static class DxbcToGlslTranslator
                     int ssboBinding = _allocator.NextStorageBinding++;
                     int counterBinding = isAppend ? _allocator.NextStorageBinding++ : -1;
                     uint elemStride = uav.Dimension == DxbcResourceDimension.Buffer
-                        ? (IsScalarIntegerTypedBuffer(_program, DxbcOperandType.UnorderedAccessView, uav.Slot, uav.ReturnType) ? 4u : 16u)
+                        ? GetTypedBufferElementWords(_program, DxbcOperandType.UnorderedAccessView, uav.Slot, uav.ReturnType, uav.Stride) * 4u
                         : (uav.Stride == 0 ? 4u : uav.Stride);
                     var binding = new GlslStorageBufferBinding(
                         _program.Stage,
@@ -1354,11 +1369,16 @@ internal static class DxbcToGlslTranslator
             };
         }
 
-        private static bool IsScalarIntegerTypedBuffer(DxbcProgram program, DxbcOperandType targetType, int slot, DxbcReturnType returnType)
+        private static uint GetTypedBufferElementWords(DxbcProgram program, DxbcOperandType targetType, int slot, DxbcReturnType returnType, uint declaredStride)
         {
+            if (declaredStride >= 4u && (declaredStride & 3u) == 0u)
+            {
+                return Math.Clamp(declaredStride / 4u, 1u, 4u);
+            }
+
             if (returnType is not (DxbcReturnType.UInt or DxbcReturnType.SInt))
             {
-                return false;
+                return 4u;
             }
 
             var instructions = program.Instructions;
@@ -1373,7 +1393,7 @@ internal static class DxbcToGlslTranslator
                         byte mask = dst.WriteMask == 0 ? (byte)0xF : dst.WriteMask;
                         if ((mask & 0xE) != 0)
                         {
-                            return false;
+                            return 4u;
                         }
                     }
                     continue;
@@ -1388,7 +1408,7 @@ internal static class DxbcToGlslTranslator
                         {
                             if (src.SwizzleX != 0)
                             {
-                                return false;
+                                return 4u;
                             }
                         }
                         else if (src.SelectionMode == DxbcOperandSelectionMode.Swizzle)
@@ -1399,7 +1419,7 @@ internal static class DxbcToGlslTranslator
                                 || ((dstMask & 0x4) != 0 && src.SwizzleZ != 0)
                                 || ((dstMask & 0x8) != 0 && src.SwizzleW != 0))
                             {
-                                return false;
+                                return 4u;
                             }
                         }
                         else
@@ -1407,14 +1427,14 @@ internal static class DxbcToGlslTranslator
                             byte mask = src.WriteMask == 0 ? (byte)0xF : src.WriteMask;
                             if ((mask & 0xE) != 0)
                             {
-                                return false;
+                                return 4u;
                             }
                         }
                     }
                 }
             }
 
-            return true;
+            return 1u;
         }
 
         private void EmitImages(StringBuilder sb)
@@ -2063,6 +2083,21 @@ internal static class DxbcToGlslTranslator
                 }
             }
 
+            if (_cullDistOutputs.Count > 0)
+            {
+                sb.AppendLine("#if __VERSION__ >= 450 || defined(GL_ARB_cull_distance)");
+                int cullIdx = 0;
+                foreach (var (reg, _, mask) in _cullDistOutputs.OrderBy(static c => c.SemanticIndex).ThenBy(static c => c.Register))
+                {
+                    for (int lane = 0; lane < 4; lane++)
+                    {
+                        if ((mask & (1 << lane)) == 0) continue;
+                        sb.AppendLine($"{indent}gl_CullDistance[{cullIdx++}] = o{reg}.{CompChar(lane)};");
+                    }
+                }
+                sb.AppendLine("#endif");
+            }
+
             if (_outputInterface != null)
             {
                 foreach (var slot in _outputInterface.VaryingSlots)
@@ -2223,10 +2258,18 @@ internal static class DxbcToGlslTranslator
                 case DxbcOpcode.Add:
                     EmitBinaryFloat(sb, ind, ops, "+", inst.Saturate);
                     break;
+                case DxbcOpcode.Mul when _program.UsesDiscard || inst.PreciseMask != 0:
+                {
+                    byte mask = DestMask(ops[0]);
+                    string prod = $"dxbc_prod_{sb.Length}";
+                    sb.AppendLine($"{ind}precise {FloatType(PopCount(mask))} {prod} = {ReadFloat(ops[1], mask)} * {ReadFloat(ops[2], mask)};");
+                    WriteFloat(sb, ind, ops[0], prod, inst.Saturate);
+                    break;
+                }
                 case DxbcOpcode.Mul:
                     EmitBinaryFloat(sb, ind, ops, "*", inst.Saturate);
                     break;
-                case DxbcOpcode.Div when _program.UsesDiscard:
+                case DxbcOpcode.Div when _program.UsesDiscard || inst.PreciseMask != 0:
                 {
                     // Replacing division with a reciprocal can change which pixels survive a zero divisor.
                     byte mask = DestMask(ops[0]);
@@ -2241,20 +2284,47 @@ internal static class DxbcToGlslTranslator
                 case DxbcOpcode.Mad:
                 {
                     byte m = DestMask(ops[0]);
-                    string expr = $"({ReadFloat(ops[1], m)} * {ReadFloat(ops[2], m)} + {ReadFloat(ops[3], m)})";
-                    WriteFloat(sb, ind, ops[0], expr, inst.Saturate);
+                    if (_program.UsesDiscard || inst.PreciseMask != 0)
+                    {
+                        string prod = $"dxbc_mad_p_{sb.Length}";
+                        string sum = $"dxbc_mad_s_{sb.Length}";
+                        sb.AppendLine($"{ind}precise {FloatType(PopCount(m))} {prod} = {ReadFloat(ops[1], m)} * {ReadFloat(ops[2], m)};");
+                        sb.AppendLine($"{ind}precise {FloatType(PopCount(m))} {sum} = {prod} + {ReadFloat(ops[3], m)};");
+                        WriteFloat(sb, ind, ops[0], sum, inst.Saturate);
+                    }
+                    else
+                    {
+                        string expr = $"({ReadFloat(ops[1], m)} * {ReadFloat(ops[2], m)} + {ReadFloat(ops[3], m)})";
+                        WriteFloat(sb, ind, ops[0], expr, inst.Saturate);
+                    }
                     break;
                 }
                 case DxbcOpcode.Min:
                 {
                     byte m = DestMask(ops[0]);
-                    WriteFloat(sb, ind, ops[0], $"min({ReadFloat(ops[1], m)}, {ReadFloat(ops[2], m)})", inst.Saturate);
+                    int n = PopCount(m);
+                    string ta = $"dxbc_mina_{sb.Length}";
+                    string tb = $"dxbc_minb_{sb.Length}";
+                    string ty = FloatType(n);
+                    sb.AppendLine($"{ind}{ty} {ta} = {ReadFloat(ops[1], m)}; {ty} {tb} = {ReadFloat(ops[2], m)};");
+                    string expr = n == 1
+                        ? $"(isnan({ta}) ? {tb} : (isnan({tb}) ? {ta} : min({ta}, {tb})))"
+                        : $"mix(mix(min({ta}, {tb}), {ta}, isnan({tb})), {tb}, isnan({ta}))";
+                    WriteFloat(sb, ind, ops[0], expr, inst.Saturate);
                     break;
                 }
                 case DxbcOpcode.Max:
                 {
                     byte m = DestMask(ops[0]);
-                    WriteFloat(sb, ind, ops[0], $"max({ReadFloat(ops[1], m)}, {ReadFloat(ops[2], m)})", inst.Saturate);
+                    int n = PopCount(m);
+                    string ta = $"dxbc_maxa_{sb.Length}";
+                    string tb = $"dxbc_maxb_{sb.Length}";
+                    string ty = FloatType(n);
+                    sb.AppendLine($"{ind}{ty} {ta} = {ReadFloat(ops[1], m)}; {ty} {tb} = {ReadFloat(ops[2], m)};");
+                    string expr = n == 1
+                        ? $"(isnan({ta}) ? {tb} : (isnan({tb}) ? {ta} : max({ta}, {tb})))"
+                        : $"mix(mix(max({ta}, {tb}), {ta}, isnan({tb})), {tb}, isnan({ta}))";
+                    WriteFloat(sb, ind, ops[0], expr, inst.Saturate);
                     break;
                 }
                 case DxbcOpcode.Dp2:
@@ -2275,7 +2345,17 @@ internal static class DxbcToGlslTranslator
                 case DxbcOpcode.Rcp:
                 {
                     byte m = DestMask(ops[0]);
-                    WriteFloat(sb, ind, ops[0], $"({FloatType(PopCount(m))}(1.0) / {ReadFloat(ops[1], m)})", inst.Saturate);
+                    int n = PopCount(m);
+                    if (_program.UsesDiscard || inst.PreciseMask != 0)
+                    {
+                        string rcp = $"dxbc_rcp_{sb.Length}";
+                        sb.AppendLine($"{ind}precise {FloatType(n)} {rcp} = {FloatType(n)}(1.0) / {ReadFloat(ops[1], m)};");
+                        WriteFloat(sb, ind, ops[0], rcp, inst.Saturate);
+                    }
+                    else
+                    {
+                        WriteFloat(sb, ind, ops[0], $"({FloatType(n)}(1.0) / {ReadFloat(ops[1], m)})", inst.Saturate);
+                    }
                     break;
                 }
                 case DxbcOpcode.Exp:
@@ -2351,13 +2431,63 @@ internal static class DxbcToGlslTranslator
                 case DxbcOpcode.FtoI:
                 {
                     byte m = DestMask(ops[0]);
-                    WriteInt(sb, ind, ops[0], $"{IntType(PopCount(m))}({ReadFloat(ops[1], m)})");
+                    int n = PopCount(m);
+                    string fTy = FloatType(n);
+                    string iTy = IntType(n);
+                    string srcV = $"dxbc_ftoi_s_{sb.Length}";
+                    string safeV = $"dxbc_ftoi_c_{sb.Length}";
+                    string resV = $"dxbc_ftoi_r_{sb.Length}";
+                    sb.AppendLine($"{ind}{fTy} {srcV} = {ReadFloat(ops[1], m)};");
+                    string noNan = n == 1 ? $"(isnan({srcV}) ? 0.0 : {srcV})" : $"mix({srcV}, {fTy}(0.0), isnan({srcV}))";
+                    sb.AppendLine($"{ind}{fTy} {safeV} = clamp({noNan}, -2147483648.0, 2147483520.0);");
+                    sb.AppendLine($"{ind}{iTy} {resV} = {iTy}({safeV});");
+                    string clamped;
+                    if (n == 1)
+                    {
+                        clamped = $"(isnan({srcV}) ? 0 : (({srcV} >= 2147483648.0) ? 2147483647 : (({srcV} <= -2147483648.0) ? (-2147483647 - 1) : {resV})))";
+                    }
+                    else
+                    {
+                        var parts = new string[n];
+                        for (int i = 0; i < n; i++)
+                        {
+                            string c = CompChar(i);
+                            parts[i] = $"(isnan({srcV}.{c}) ? 0 : (({srcV}.{c} >= 2147483648.0) ? 2147483647 : (({srcV}.{c} <= -2147483648.0) ? (-2147483647 - 1) : {resV}.{c})))";
+                        }
+                        clamped = $"{iTy}({string.Join(", ", parts)})";
+                    }
+                    WriteInt(sb, ind, ops[0], clamped);
                     break;
                 }
                 case DxbcOpcode.FtoU:
                 {
                     byte m = DestMask(ops[0]);
-                    WriteUInt(sb, ind, ops[0], $"{UIntType(PopCount(m))}({ReadFloat(ops[1], m)})");
+                    int n = PopCount(m);
+                    string fTy = FloatType(n);
+                    string uTy = UIntType(n);
+                    string srcV = $"dxbc_ftou_s_{sb.Length}";
+                    string safeV = $"dxbc_ftou_c_{sb.Length}";
+                    sb.AppendLine($"{ind}{fTy} {srcV} = {ReadFloat(ops[1], m)};");
+                    string safeExpr = n == 1
+                        ? $"(({srcV} > 0.0) ? min({srcV}, 4294967040.0) : 0.0)"
+                        : $"mix({fTy}(0.0), min({srcV}, {fTy}(4294967040.0)), greaterThan({srcV}, {fTy}(0.0)))";
+                    sb.AppendLine($"{ind}{fTy} {safeV} = {safeExpr};");
+                    string resExpr;
+                    if (n == 1)
+                    {
+                        resExpr = $"(({srcV} >= 4294967296.0) ? 0xFFFFFFFFu : uint({safeV}))";
+                    }
+                    else
+                    {
+                        var parts = new string[n];
+                        for (int i = 0; i < n; i++)
+                        {
+                            string c = CompChar(i);
+                            parts[i] = $"(({srcV}.{c} >= 4294967296.0) ? 0xFFFFFFFFu : uint({safeV}.{c}))";
+                        }
+                        resExpr = $"{uTy}({string.Join(", ", parts)})";
+                    }
+                    WriteUInt(sb, ind, ops[0], resExpr);
                     break;
                 }
                 case DxbcOpcode.ItoF:
@@ -2493,12 +2623,54 @@ internal static class DxbcToGlslTranslator
                     if (ops[0].Type != DxbcOperandType.Null)
                     {
                         byte m = DestMask(ops[0]);
-                        WriteUInt(sb, ind, ops[0], $"({ReadUInt(ops[2], m)} / {ReadUInt(ops[3], m)})");
+                        int n = PopCount(m);
+                        string uTy = UIntType(n);
+                        string numV = $"dxbc_udiv_n_{sb.Length}";
+                        string denV = $"dxbc_udiv_d_{sb.Length}";
+                        string safeV = $"dxbc_udiv_s_{sb.Length}";
+                        sb.AppendLine($"{ind}{uTy} {numV} = {ReadUInt(ops[2], m)}; {uTy} {denV} = {ReadUInt(ops[3], m)}; {uTy} {safeV} = max({denV}, {uTy}(1u));");
+                        string qExpr;
+                        if (n == 1)
+                        {
+                            qExpr = $"(({denV} == 0u) ? 0xFFFFFFFFu : ({numV} / {safeV}))";
+                        }
+                        else
+                        {
+                            var parts = new string[n];
+                            for (int i = 0; i < n; i++)
+                            {
+                                string c = CompChar(i);
+                                parts[i] = $"(({denV}.{c} == 0u) ? 0xFFFFFFFFu : ({numV}.{c} / {safeV}.{c}))";
+                            }
+                            qExpr = $"{uTy}({string.Join(", ", parts)})";
+                        }
+                        WriteUInt(sb, ind, ops[0], qExpr);
                     }
                     if (ops[1].Type != DxbcOperandType.Null)
                     {
                         byte m = DestMask(ops[1]);
-                        WriteUInt(sb, ind, ops[1], $"({ReadUInt(ops[2], m)} % {ReadUInt(ops[3], m)})");
+                        int n = PopCount(m);
+                        string uTy = UIntType(n);
+                        string numV = $"dxbc_umod_n_{sb.Length}";
+                        string denV = $"dxbc_umod_d_{sb.Length}";
+                        string safeV = $"dxbc_umod_s_{sb.Length}";
+                        sb.AppendLine($"{ind}{uTy} {numV} = {ReadUInt(ops[2], m)}; {uTy} {denV} = {ReadUInt(ops[3], m)}; {uTy} {safeV} = max({denV}, {uTy}(1u));");
+                        string rExpr;
+                        if (n == 1)
+                        {
+                            rExpr = $"(({denV} == 0u) ? 0xFFFFFFFFu : ({numV} % {safeV}))";
+                        }
+                        else
+                        {
+                            var parts = new string[n];
+                            for (int i = 0; i < n; i++)
+                            {
+                                string c = CompChar(i);
+                                parts[i] = $"(({denV}.{c} == 0u) ? 0xFFFFFFFFu : ({numV}.{c} % {safeV}.{c}))";
+                            }
+                            rExpr = $"{uTy}({string.Join(", ", parts)})";
+                        }
+                        WriteUInt(sb, ind, ops[1], rExpr);
                     }
                     break;
                 }
@@ -2546,8 +2718,8 @@ internal static class DxbcToGlslTranslator
                     sb.AppendLine($"{ind}{FloatType(n)} {ta} = {a}; {FloatType(n)} {tb} = {b};");
                     string d0 = n == 1 ? $"(({c} != 0u) ? {tb} : {ta})" : $"mix({ta}, {tb}, notEqual({c}, uvec{n}(0u)))";
                     string d1 = n == 1 ? $"(({c} != 0u) ? {ta} : {tb})" : $"mix({tb}, {ta}, notEqual({c}, uvec{n}(0u)))";
-                    WriteFloat(sb, ind, ops[0], d0, saturate: false);
-                    WriteFloat(sb, ind, ops[1], d1, saturate: false);
+                    WriteFloat(sb, ind, ops[0], d0, inst.Saturate);
+                    WriteFloat(sb, ind, ops[1], d1, inst.Saturate);
                     break;
                 }
                 case DxbcOpcode.EvalCentroid:
@@ -2565,11 +2737,15 @@ internal static class DxbcToGlslTranslator
                             DxbcOpcode.EvalSnapped => $"interpolateAtOffset({varyingName}, vec2({ReadInt(ops[2], 0x3)}) * 0.0625)",
                             _ => varyingName
                         };
-                        WriteFloat(sb, ind, ops[0], ApplySwizzleAndModifiers(interpVec, ops[1], m), saturate: false);
+                        WriteFloat(sb, ind, ops[0], ApplySwizzleAndModifiers(interpVec, ops[1], m), inst.Saturate);
                     }
                     else
                     {
-                        WriteFloat(sb, ind, ops[0], ReadFloat(ops[1], m), saturate: false);
+                        string reason = varyingName == null
+                            ? "source operand could not be resolved to a pixel input varying"
+                            : $"GLSL {_profile.GlslVersion} does not support interpolateAt* functions (requires GLSL 400+)";
+                        _diagnostics.Add($"{inst.Opcode} fallback to standard varying load: {reason}.");
+                        WriteFloat(sb, ind, ops[0], ReadFloat(ops[1], m), inst.Saturate);
                     }
                     break;
                 }
@@ -2674,31 +2850,52 @@ internal static class DxbcToGlslTranslator
                 case DxbcOpcode.UBfe:
                 {
                     byte m = DestMask(ops[0]);
-                    EmitPerComponent(sb, ind, ops[0], m, lane =>
+                    int n = PopCount(m);
+                    string uTy = UIntType(n);
+                    string p = $"dxbc_ubfe_{sb.Length}";
+                    var parts = new List<string>(4);
+                    for (int lane = 0; lane < 4; lane++)
                     {
+                        if ((m & (1 << lane)) == 0) continue;
                         byte lm = (byte)(1 << lane);
-                        return $"bitfieldExtract({ReadUInt(ops[3], lm)}, int({ReadUInt(ops[2], lm)} & 31u), int({ReadUInt(ops[1], lm)} & 31u))";
-                    }, isFloat: false, saturate: false);
+                        sb.AppendLine($"{ind}uint {p}_o{lane} = ({ReadUInt(ops[2], lm)} & 31u); uint {p}_w{lane} = min({ReadUInt(ops[1], lm)} & 31u, 32u - {p}_o{lane});");
+                        parts.Add($"(({p}_w{lane} == 0u) ? 0u : bitfieldExtract({ReadUInt(ops[3], lm)}, int({p}_o{lane}), int({p}_w{lane})))");
+                    }
+                    WriteUInt(sb, ind, ops[0], parts.Count == 1 ? parts[0] : $"{uTy}({string.Join(", ", parts)})");
                     break;
                 }
                 case DxbcOpcode.IBfe:
                 {
                     byte m = DestMask(ops[0]);
-                    EmitPerComponent(sb, ind, ops[0], m, lane =>
+                    int n = PopCount(m);
+                    string uTy = UIntType(n);
+                    string p = $"dxbc_ibfe_{sb.Length}";
+                    var parts = new List<string>(4);
+                    for (int lane = 0; lane < 4; lane++)
                     {
+                        if ((m & (1 << lane)) == 0) continue;
                         byte lm = (byte)(1 << lane);
-                        return $"uint(bitfieldExtract({ReadInt(ops[3], lm)}, int({ReadUInt(ops[2], lm)} & 31u), int({ReadUInt(ops[1], lm)} & 31u)))";
-                    }, isFloat: false, saturate: false);
+                        sb.AppendLine($"{ind}uint {p}_o{lane} = ({ReadUInt(ops[2], lm)} & 31u); uint {p}_w{lane} = min({ReadUInt(ops[1], lm)} & 31u, 32u - {p}_o{lane});");
+                        parts.Add($"(({p}_w{lane} == 0u) ? 0u : uint(bitfieldExtract({ReadInt(ops[3], lm)}, int({p}_o{lane}), int({p}_w{lane}))))");
+                    }
+                    WriteUInt(sb, ind, ops[0], parts.Count == 1 ? parts[0] : $"{uTy}({string.Join(", ", parts)})");
                     break;
                 }
                 case DxbcOpcode.Bfi:
                 {
                     byte m = DestMask(ops[0]);
-                    EmitPerComponent(sb, ind, ops[0], m, lane =>
+                    int n = PopCount(m);
+                    string uTy = UIntType(n);
+                    string p = $"dxbc_bfi_{sb.Length}";
+                    var parts = new List<string>(4);
+                    for (int lane = 0; lane < 4; lane++)
                     {
+                        if ((m & (1 << lane)) == 0) continue;
                         byte lm = (byte)(1 << lane);
-                        return $"bitfieldInsert({ReadUInt(ops[4], lm)}, {ReadUInt(ops[3], lm)}, int({ReadUInt(ops[2], lm)} & 31u), int({ReadUInt(ops[1], lm)} & 31u))";
-                    }, isFloat: false, saturate: false);
+                        sb.AppendLine($"{ind}uint {p}_o{lane} = ({ReadUInt(ops[2], lm)} & 31u); uint {p}_w{lane} = min({ReadUInt(ops[1], lm)} & 31u, 32u - {p}_o{lane}); uint {p}_b{lane} = {ReadUInt(ops[4], lm)};");
+                        parts.Add($"(({p}_w{lane} == 0u) ? {p}_b{lane} : bitfieldInsert({p}_b{lane}, {ReadUInt(ops[3], lm)}, int({p}_o{lane}), int({p}_w{lane})))");
+                    }
+                    WriteUInt(sb, ind, ops[0], parts.Count == 1 ? parts[0] : $"{uTy}({string.Join(", ", parts)})");
                     break;
                 }
 
@@ -2731,8 +2928,10 @@ internal static class DxbcToGlslTranslator
                 case DxbcOpcode.SampleInfo:
                 {
                     byte m = DestMask(ops[0]);
-                    bool asUint = (inst.Controls & 3u) == 2u || (inst.Controls & 1u) != 0u;
-                    string sampleCountInt = "1";
+                    bool asUint = (inst.Controls & 1u) != 0u;
+                    string sampleCountInt = ops[1].Type == DxbcOperandType.Rasterizer && _program.Stage == DxbcShaderStage.Pixel && _profile.GlslVersion >= 400
+                        ? "gl_NumSamples"
+                        : "1";
                     if (ops[1].Type == DxbcOperandType.Resource && NeedsSampleCount(GetSlot(ops[1])))
                     {
                         var binding = EnsureCombinedSampler(GetSlot(ops[1]), -1, isShadow: false);
@@ -2743,14 +2942,16 @@ internal static class DxbcToGlslTranslator
                     }
                     string expr = asUint ? $"uvec4(uint({sampleCountInt}), 0u, 0u, 0u)" : $"vec4(float({sampleCountInt}), 0.0, 0.0, 0.0)";
                     if (asUint) WriteUInt(sb, ind, ops[0], ApplyResourceSwizzle(expr, ops[1], m));
-                    else WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(expr, ops[1], m), saturate: false);
+                    else WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(expr, ops[1], m), inst.Saturate);
                     break;
                 }
 
                 case DxbcOpcode.SamplePos:
                 {
                     byte m = DestMask(ops[0]);
-                    string sampleCountInt = "1";
+                    string sampleCountInt = ops[1].Type == DxbcOperandType.Rasterizer && _program.Stage == DxbcShaderStage.Pixel && _profile.GlslVersion >= 400
+                        ? "gl_NumSamples"
+                        : "1";
                     if (ops[1].Type == DxbcOperandType.Resource && NeedsSampleCount(GetSlot(ops[1])))
                     {
                         var binding = EnsureCombinedSampler(GetSlot(ops[1]), -1, isShadow: false);
@@ -2760,7 +2961,7 @@ internal static class DxbcToGlslTranslator
                         }
                     }
                     string idxExpr = ReadInt(ops[2], 1);
-                    WriteFloat(sb, ind, ops[0], ApplyMask($"dxbc_sample_pos({sampleCountInt}, {idxExpr})", m), saturate: false);
+                    WriteFloat(sb, ind, ops[0], ApplyMask($"dxbc_sample_pos({sampleCountInt}, {idxExpr})", m), inst.Saturate);
                     break;
                 }
 
@@ -2770,7 +2971,7 @@ internal static class DxbcToGlslTranslator
                     int coordCount = CoordCount(binding.Dimension);
                     string coord = ReadFloat(ops[1], (byte)((1 << coordCount) - 1));
                     string lodExpr = $"vec4(textureQueryLod({binding.GlslUniformName}, {coord}), 0.0, 0.0)";
-                    WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(lodExpr, ops[2], DestMask(ops[0])), saturate: false);
+                    WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(lodExpr, ops[2], DestMask(ops[0])), inst.Saturate);
                     break;
                 }
 
@@ -2788,7 +2989,7 @@ internal static class DxbcToGlslTranslator
                     EmitStoreRaw(sb, ind, ops);
                     break;
                 case DxbcOpcode.LdUavTyped:
-                    EmitLoadUavTyped(sb, ind, ops);
+                    EmitLoadUavTyped(sb, ind, ops, inst.Saturate);
                     break;
                 case DxbcOpcode.StoreUavTyped:
                     EmitStoreUavTyped(sb, ind, ops);
@@ -2907,7 +3108,21 @@ internal static class DxbcToGlslTranslator
                     bool useExplicitLod = inst.Opcode == DxbcOpcode.SampleCLz || forceExplicitLod;
                     if (binding.Dimension == DxbcResourceDimension.TextureCubeArray)
                     {
-                        call = $"vec4(texture({binding.GlslUniformName}, {coord}, {cmp}))";
+                        if (useExplicitLod)
+                        {
+                            string tmp = $"dxbc_cshadow_{sb.Length}";
+                            sb.AppendLine($"{ind}vec4 {tmp};");
+                            sb.AppendLine("#ifdef GL_EXT_texture_shadow_lod");
+                            sb.AppendLine($"{ind}{tmp} = vec4(textureLod({binding.GlslUniformName}, {coord}, {cmp}, 0.0));");
+                            sb.AppendLine("#else");
+                            sb.AppendLine($"{ind}{tmp} = vec4(texture({binding.GlslUniformName}, {coord}, {cmp}));");
+                            sb.AppendLine("#endif");
+                            call = tmp;
+                        }
+                        else
+                        {
+                            call = $"vec4(texture({binding.GlslUniformName}, {coord}, {cmp}))";
+                        }
                     }
                     else
                     {
@@ -2953,7 +3168,7 @@ internal static class DxbcToGlslTranslator
                 call = $"uintBitsToFloat({call})";
             }
 
-            WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(call, ops[2], DestMask(ops[0])), saturate: false);
+            WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(call, ops[2], DestMask(ops[0])), inst.Saturate);
         }
 
         private void EmitGather(StringBuilder sb, string ind, DxbcInstruction inst)
@@ -2998,7 +3213,7 @@ internal static class DxbcToGlslTranslator
             string finalExpr = ops[tIdx].SelectionMode == DxbcOperandSelectionMode.Select1
                 ? ApplyMask(call, dstMask)
                 : ApplyResourceSwizzle(call, ops[tIdx], dstMask);
-            WriteFloat(sb, ind, ops[0], finalExpr, saturate: false);
+            WriteFloat(sb, ind, ops[0], finalExpr, inst.Saturate);
         }
 
         private void EmitTexelFetch(StringBuilder sb, string ind, DxbcInstruction inst)
@@ -3057,7 +3272,7 @@ internal static class DxbcToGlslTranslator
             if (binding.ReturnType == DxbcReturnType.SInt) call = $"intBitsToFloat({call})";
             else if (binding.ReturnType == DxbcReturnType.UInt) call = $"uintBitsToFloat({call})";
 
-            WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(call, ops[2], DestMask(ops[0])), saturate: false);
+            WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(call, ops[2], DestMask(ops[0])), inst.Saturate);
         }
 
         private void EmitBufInfo(StringBuilder sb, string ind, DxbcOperand[] ops)
@@ -3155,8 +3370,16 @@ internal static class DxbcToGlslTranslator
                 }
                 else if (_stageStorageBuffers.TryGetValue((slot, true), out var sbBind))
                 {
-                    uint sw = Math.Max(1u, sbBind.ElementStride / 4u);
-                    sizeVec = $"ivec4(int(uint({sbBind.GlslName}.data.length()) / {sw}u), 0, 0, 0)";
+                    var uavDim = _uavsBySlot.TryGetValue(slot, out var ud) ? ud.Dimension : DxbcResourceDimension.RawBuffer;
+                    if (uavDim == DxbcResourceDimension.RawBuffer)
+                    {
+                        sizeVec = $"ivec4(int(uint({sbBind.GlslName}.data.length()) * 4u), 0, 0, 0)";
+                    }
+                    else
+                    {
+                        uint sw = Math.Max(1u, sbBind.ElementStride / 4u);
+                        sizeVec = $"ivec4(int(uint({sbBind.GlslName}.data.length()) / {sw}u), 0, 0, 0)";
+                    }
                 }
                 else
                 {
@@ -3165,11 +3388,19 @@ internal static class DxbcToGlslTranslator
             }
             else if (_stageStorageBuffers.TryGetValue((slot, false), out var srvBuf))
             {
-                uint sw = Math.Max(1u, srvBuf.ElementStride / 4u);
-                string len = srvBuf.UsesTextureBuffer
-                    ? $"int(uint(textureSize({srvBuf.GlslName})) / {sw}u)"
-                    : $"int(uint({srvBuf.GlslName}.data.length()) / {sw}u)";
-                sizeVec = $"ivec4({len}, 0, 0, 0)";
+                var srvDim = _resourcesBySlot.TryGetValue(slot, out var rd) ? rd.Dimension : DxbcResourceDimension.RawBuffer;
+                string rawLen = srvBuf.UsesTextureBuffer
+                    ? $"uint(textureSize({srvBuf.GlslName}))"
+                    : $"uint({srvBuf.GlslName}.data.length())";
+                if (srvDim == DxbcResourceDimension.RawBuffer)
+                {
+                    sizeVec = $"ivec4(int({rawLen} * 4u), 0, 0, 0)";
+                }
+                else
+                {
+                    uint sw = Math.Max(1u, srvBuf.ElementStride / 4u);
+                    sizeVec = $"ivec4(int({rawLen} / {sw}u), 0, 0, 0)";
+                }
             }
             else
             {
@@ -3200,12 +3431,12 @@ internal static class DxbcToGlslTranslator
             }
             else if (mode == 1u) // rcpFloat
             {
-                string rcp = $"(vec4(1.0) / max(vec4({sizeVec}), vec4(1.0)))";
-                WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(rcp, ops[2], m), saturate: false);
+                string rcp = $"(vec4(1.0) / vec4({sizeVec}))";
+                WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(rcp, ops[2], m), inst.Saturate);
             }
             else
             {
-                WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle($"vec4({sizeVec})", ops[2], m), saturate: false);
+                WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle($"vec4({sizeVec})", ops[2], m), inst.Saturate);
             }
         }
 
@@ -3335,24 +3566,30 @@ internal static class DxbcToGlslTranslator
             }
         }
 
-        private void EmitLoadUavTyped(StringBuilder sb, string ind, DxbcOperand[] ops)
+        private void EmitLoadUavTyped(StringBuilder sb, string ind, DxbcOperand[] ops, bool saturate)
         {
             int slot = GetSlot(ops[2]);
             if (_stageStorageBuffers.TryGetValue((slot, true), out var sbBind))
             {
+                uint elemWords = Math.Clamp(sbBind.ElementStride / 4u, 1u, 4u);
+                var retType = _uavsBySlot.TryGetValue(slot, out var uavDecl) ? uavDecl.ReturnType : DxbcReturnType.Float;
                 string vec4Float;
-                if (sbBind.ElementStride == 4u)
+                if (elemWords == 1u && retType is DxbcReturnType.UInt or DxbcReturnType.SInt)
                 {
                     string wordIdx = ReadUInt(ops[1], 1);
                     vec4Float = $"vec4(uintBitsToFloat({sbBind.GlslName}.data[{wordIdx}]))";
                 }
                 else
                 {
-                    string wordBase = $"({ReadUInt(ops[1], 1)} * 4u)";
-                    string vec4Bits = $"uvec4({sbBind.GlslName}.data[{wordBase}], {sbBind.GlslName}.data[{wordBase} + 1u], {sbBind.GlslName}.data[{wordBase} + 2u], {sbBind.GlslName}.data[{wordBase} + 3u])";
-                    vec4Float = $"uintBitsToFloat({vec4Bits})";
+                    string elemIdx = ReadUInt(ops[1], 1);
+                    string wordBase = elemWords == 1u ? elemIdx : $"({elemIdx} * {elemWords}u)";
+                    string w0 = $"{sbBind.GlslName}.data[{wordBase}]";
+                    string w1 = elemWords > 1u ? $"{sbBind.GlslName}.data[{wordBase} + 1u]" : "0u";
+                    string w2 = elemWords > 2u ? $"{sbBind.GlslName}.data[{wordBase} + 2u]" : "0u";
+                    string w3 = elemWords > 3u ? $"{sbBind.GlslName}.data[{wordBase} + 3u]" : "0u";
+                    vec4Float = $"uintBitsToFloat(uvec4({w0}, {w1}, {w2}, {w3}))";
                 }
-                WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(vec4Float, ops[2], DestMask(ops[0])), saturate: false);
+                WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(vec4Float, ops[2], DestMask(ops[0])), saturate);
                 return;
             }
             var img = _stageImages[slot];
@@ -3365,7 +3602,7 @@ internal static class DxbcToGlslTranslator
             string call = $"imageLoad({img.GlslName}, {coord})";
             if (img.ReturnType == DxbcReturnType.SInt) call = $"intBitsToFloat({call})";
             else if (img.ReturnType == DxbcReturnType.UInt) call = $"uintBitsToFloat({call})";
-            WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(call, ops[2], DestMask(ops[0])), saturate: false);
+            WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(call, ops[2], DestMask(ops[0])), saturate);
         }
 
         private void EmitStoreUavTyped(StringBuilder sb, string ind, DxbcOperand[] ops)
@@ -3373,16 +3610,21 @@ internal static class DxbcToGlslTranslator
             int slot = GetSlot(ops[0]);
             if (_stageStorageBuffers.TryGetValue((slot, true), out var sbBind))
             {
-                if (sbBind.ElementStride == 4u)
+                uint elemWords = Math.Clamp(sbBind.ElementStride / 4u, 1u, 4u);
+                string elemIdx = ReadUInt(ops[1], 1);
+                if (elemWords == 1u)
                 {
-                    string wordIdx = ReadUInt(ops[1], 1);
-                    string laneVal = ReadUInt(ops[2], 1);
-                    sb.AppendLine($"{ind}{sbBind.GlslName}.data[{wordIdx}] = {laneVal};");
+                    byte scalarMask = ops[0].WriteMask == 0 ? (byte)0xF : ops[0].WriteMask;
+                    if ((scalarMask & 1) != 0)
+                    {
+                        string laneVal = ReadUInt(ops[2], 1);
+                        sb.AppendLine($"{ind}{sbBind.GlslName}.data[{elemIdx}] = {laneVal};");
+                    }
                     return;
                 }
-                string wordBase = $"({ReadUInt(ops[1], 1)} * 4u)";
+                string wordBase = $"({elemIdx} * {elemWords}u)";
                 byte mask = ops[0].WriteMask == 0 ? (byte)0xF : ops[0].WriteMask;
-                for (int lane = 0; lane < 4; lane++)
+                for (int lane = 0; lane < (int)elemWords; lane++)
                 {
                     if ((mask & (1 << lane)) == 0) continue;
                     string laneVal = ReadUInt(ops[2], (byte)(1 << lane));
@@ -3649,7 +3891,12 @@ internal static class DxbcToGlslTranslator
             }
             if (saturate)
             {
-                expr = $"clamp({expr}, 0.0, 1.0)";
+                int satN = PopCount(DestMask(dst));
+                string satTy = FloatType(satN);
+                string satVar = $"dxbc_sat_{sb.Length}";
+                sb.AppendLine($"{ind}{satTy} {satVar} = {expr};");
+                string noNan = satN == 1 ? $"(isnan({satVar}) ? 0.0 : {satVar})" : $"mix({satVar}, {satTy}(0.0), isnan({satVar}))";
+                expr = $"clamp({noNan}, 0.0, 1.0)";
             }
 
             if (dst.Type is DxbcOperandType.OutputDepth or DxbcOperandType.OutputDepthGreaterEqual or DxbcOperandType.OutputDepthLessEqual)

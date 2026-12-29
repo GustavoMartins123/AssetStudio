@@ -88,9 +88,12 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             return cached;
         }
-        int viewFormat = resource.Desc.Format == PreviewTextureFormat.Depth32Float
-            ? (resource.Desc.IncludeStencil ? DxgiR32FloatX8X24Typeless : DxgiR32Float)
-            : resource.DxgiFormat;
+        int viewFormat = resource.Desc.Format switch
+        {
+            PreviewTextureFormat.Depth32Float => resource.Desc.IncludeStencil ? DxgiR32FloatX8X24Typeless : DxgiR32Float,
+            PreviewTextureFormat.Depth24Stencil8 => DxgiR24UnormX8Typeless,
+            _ => resource.DxgiFormat
+        };
         var srvDesc = new ShaderViewDesc
         {
             Format = viewFormat,
@@ -183,6 +186,12 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         var desc = new DepthViewDesc { Format = DxgiD32FloatS8X24Uint, Dimension = samples == 1 ? 3 : 5 }; // TEXTURE2D or TEXTURE2DMS
         return CreateView(10, texture, "create the 32-bit depth-stencil view", &desc);
+    }
+
+    private nint CreateDepth24Stencil8View(nint texture, uint samples)
+    {
+        var desc = new DepthViewDesc { Format = DxgiD24UnormS8Uint, Dimension = samples == 1 ? 3 : 5 }; // TEXTURE2D or TEXTURE2DMS
+        return CreateView(10, texture, "create the 24-bit depth-stencil view", &desc);
     }
 
     private nint CreateDepthShaderView(nint texture, int format, int samples)

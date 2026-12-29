@@ -145,7 +145,14 @@ internal static class DxbcSpirVResourceBinder
                 };
                 uint format = isAtomicImage
                     ? (effectiveReturnType == DxbcReturnType.SInt ? SpirVImageFormat.R32i : SpirVImageFormat.R32ui)
-                    : SpirVImageFormat.Unknown;
+                    : ctx.ExplicitFormatImageUavSlots.Contains(uav.Slot)
+                        ? effectiveReturnType switch
+                        {
+                            DxbcReturnType.SInt => SpirVImageFormat.Rgba32i,
+                            DxbcReturnType.UInt => SpirVImageFormat.Rgba32ui,
+                            _ => SpirVImageFormat.Rgba32f
+                        }
+                        : SpirVImageFormat.Unknown;
                 uint imgType = ctx.GetImageType(sampledScalar, dim, depth: 0u, arrayed, ms, sampled: 2u, format: format);
                 uint ptrImg = ctx.GetPointerType(SpirVStorageClass.UniformConstant, imgType);
                 uint varId = ctx.AllocId();

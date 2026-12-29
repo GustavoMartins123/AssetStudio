@@ -21,6 +21,24 @@ internal sealed unsafe class OpenGlTextureUploader(
         _context != null ? (delegate* unmanaged<uint, int, uint, int, int, int, void>)_context.GetProcAddress("glTexStorage3D") : null;
     private readonly delegate* unmanaged<uint, int, uint, int, int, byte, void> _glTexStorage2DMultisample =
         _context != null ? (delegate* unmanaged<uint, int, uint, int, int, byte, void>)_context.GetProcAddress("glTexStorage2DMultisample") : null;
+    private readonly delegate* unmanaged<uint, byte> _glIsEnabled =
+        _context != null ? (delegate* unmanaged<uint, byte>)_context.GetProcAddress("glIsEnabled") : null;
+
+    private uint _shadowMirrorFbo;
+    private uint _shadowMirrorVao;
+    private uint _shadowMirrorSampler;
+    private uint _shadowMirrorProgram2D;
+    private int _shadowMirror2DSrcLoc = -1;
+    private uint _shadowMirrorProgram2DArray;
+    private int _shadowMirror2DArraySrcLoc = -1;
+    private int _shadowMirror2DArrayLayerLoc = -1;
+    private uint _shadowMirrorProgramCube;
+    private int _shadowMirrorCubeSrcLoc = -1;
+    private int _shadowMirrorCubeFaceLoc = -1;
+    private uint _shadowMirrorProgramCubeArray;
+    private int _shadowMirrorCubeArraySrcLoc = -1;
+    private int _shadowMirrorCubeArrayFaceLoc = -1;
+    private int _shadowMirrorCubeArrayCubeLoc = -1;
 
     internal bool CanUploadLayerArray(ShaderPreviewTexture map)
     {
@@ -859,84 +877,339 @@ internal sealed unsafe class OpenGlTextureUploader(
 
     internal uint EnsureShadowDepthMirror(GlTextureResource tex)
     {
+        const uint GL_DRAW_FRAMEBUFFER_BINDING = 0x8CA6;
+        const uint GL_CURRENT_PROGRAM = 0x8B8D;
+        const uint GL_VERTEX_ARRAY_BINDING = 0x85B5;
+        const uint GL_ACTIVE_TEXTURE = 0x84E0;
+        const uint GL_SAMPLER_BINDING = 0x8919;
+        const uint GL_VIEWPORT = 0x0BA2;
+        const uint GL_COLOR_WRITEMASK = 0x0C23;
+        const uint GL_DEPTH_WRITEMASK = 0x0B72;
+        const uint GL_DEPTH_FUNC = 0x0B74;
+
+        uint target = tex.Target;
+        bool isArray = target == GlDispatchTable.GL_TEXTURE_2D_ARRAY;
+        bool isCube = target == GlDispatchTable.GL_TEXTURE_CUBE_MAP;
+        bool isCubeArray = target == GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY;
+        if (target != GlDispatchTable.GL_TEXTURE_2D && !isArray && !isCube && !isCubeArray)
+        {
+            throw new NotSupportedException($"R32Float shadow depth mirror is not supported for OpenGL target 0x{target:X}.");
+        }
+
+        int width = tex.Desc.Width;
+        int height = tex.Desc.Height;
+        int layers = isCube ? 6 : isCubeArray ? Math.Max(6, tex.Desc.ArraySize) : isArray ? Math.Max(1, tex.Desc.ArraySize) : 1;
+
+        if (tex.ShadowDepthMirror == 0)
+        {
+            long mirrorBytes = checked((long)width * height * layers * sizeof(float));
+            uint mirror = 0;
+            try
+            {
+                resources.ExecuteWithOomRecovery(mirrorBytes, () =>
+                {
+                    mirror = _gl.GenTexture();
+                    _gl.BindTexture(target, mirror);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, 0);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, 0);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_LINEAR);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_LINEAR);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                    if (isCube || isCubeArray || isArray)
+                    {
+                        _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                    }
+                    if (isArray || isCubeArray)
+                    {
+                        _gl.TexImage3D(target, 0, (int)GlDispatchTable.GL_DEPTH_COMPONENT32F,
+                            width, height, layers, 0, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, null);
+                    }
+                    else if (isCube)
+                    {
+                        for (uint face = 0; face < 6; face++)
+                        {
+                            _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0,
+                                (int)GlDispatchTable.GL_DEPTH_COMPONENT32F, width, height, 0,
+                                GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, null);
+                        }
+                    }
+                    else
+                    {
+                        _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, (int)GlDispatchTable.GL_DEPTH_COMPONENT32F,
+                            width, height, 0, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, null);
+                    }
+                    _gl.CheckError("AllocateShadowDepthMirror", mirrorBytes);
+                });
+                tex.ShadowDepthMirror = mirror;
+                tex.ShadowDepthMirrorBytes = mirrorBytes;
+                tex.ShadowDepthMirrorDirty = true;
+                mirror = 0;
+            }
+            finally
+            {
+                if (mirror != 0) _gl.DeleteTexture(mirror);
+                _gl.BindTexture(target, 0);
+            }
+        }
+
+        if (!tex.ShadowDepthMirrorDirty)
+        {
+            return tex.ShadowDepthMirror;
+        }
+
+        int savedDrawFbo = _gl.GetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+        int savedProgram = _gl.GetInteger(GL_CURRENT_PROGRAM);
+        int savedVao = _gl.GetInteger(GL_VERTEX_ARRAY_BINDING);
+        int savedActiveTex = _gl.GetInteger(GL_ACTIVE_TEXTURE);
+        _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0);
+        int savedSampler0 = _gl.GetInteger(GL_SAMPLER_BINDING);
+        uint texBindingPname = target switch
+        {
+            GlDispatchTable.GL_TEXTURE_2D_ARRAY => 0x8C1Du,
+            GlDispatchTable.GL_TEXTURE_CUBE_MAP => 0x8514u,
+            GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY => 0x900Au,
+            _ => 0x8069u
+        };
+        int savedTex0 = _gl.GetInteger(texBindingPname);
+        int* savedViewport = stackalloc int[4];
+        _gl.GetIntegerv(GL_VIEWPORT, savedViewport);
+        int* savedColorMask = stackalloc int[4];
+        _gl.GetIntegerv(GL_COLOR_WRITEMASK, savedColorMask);
+        int savedDepthMask = _gl.GetInteger(GL_DEPTH_WRITEMASK);
+        int savedDepthFunc = _gl.GetInteger(GL_DEPTH_FUNC);
+        bool savedDepthTest = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_DEPTH_TEST) != 0;
+        bool savedCull = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_CULL_FACE) != 0;
+        bool savedBlend = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_BLEND) != 0;
+        bool savedScissor = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_SCISSOR_TEST) != 0;
+        bool savedStencil = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_STENCIL_TEST) != 0;
+        bool savedSrgb = _glIsEnabled != null && _glIsEnabled(GlDispatchTable.GL_FRAMEBUFFER_SRGB) != 0;
+
         try
         {
-            if (tex.ShadowDepthMirror == 0)
+            EnsureShadowMirrorPipeline(target);
+            _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _shadowMirrorFbo);
+            _gl.DrawBuffer(GlDispatchTable.GL_NONE);
+            _gl.Viewport(0, 0, width, height);
+            _gl.ColorMask(0, 0, 0, 0);
+            _gl.DepthMask(1);
+            _gl.Enable(GlDispatchTable.GL_DEPTH_TEST);
+            _gl.DepthFunc(GlDispatchTable.GL_ALWAYS);
+            _gl.Disable(GlDispatchTable.GL_CULL_FACE);
+            _gl.Disable(GlDispatchTable.GL_BLEND);
+            _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST);
+            _gl.Disable(GlDispatchTable.GL_STENCIL_TEST);
+            _gl.Disable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
+
+            _gl.BindVertexArray(_shadowMirrorVao);
+            _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0);
+            _gl.BindTexture(target, tex.GlTexture);
+            _gl.BindSampler(0, _shadowMirrorSampler);
+
+            if (isCubeArray)
             {
-                uint mirror = _gl.GenTexture();
-                try
+                _gl.UseProgram(_shadowMirrorProgramCubeArray);
+                if (_shadowMirrorCubeArraySrcLoc >= 0) _gl.Uniform1i(_shadowMirrorCubeArraySrcLoc, 0);
+                for (int layer = 0; layer < layers; layer++)
                 {
-                    _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, mirror);
-                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, 0);
-                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, 0);
-                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_LINEAR);
-                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_LINEAR);
-                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
-                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
-                    tex.ShadowDepthMirror = mirror;
-                    tex.ShadowDepthMirrorDirty = true;
-                    mirror = 0;
-                }
-                finally
-                {
-                    if (mirror != 0) _gl.DeleteTexture(mirror);
+                    _gl.FramebufferTextureLayer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT,
+                        tex.ShadowDepthMirror, 0, layer);
+                    if (_shadowMirrorCubeArrayCubeLoc >= 0) _gl.Uniform1i(_shadowMirrorCubeArrayCubeLoc, layer / 6);
+                    if (_shadowMirrorCubeArrayFaceLoc >= 0) _gl.Uniform1i(_shadowMirrorCubeArrayFaceLoc, layer % 6);
+                    _gl.DrawArrays(GlDispatchTable.GL_TRIANGLES, 0, 3);
                 }
             }
-
-            if (tex.ShadowDepthMirrorDirty)
+            else if (isCube)
             {
-                long pixelCountLong = checked((long)tex.Desc.Width * tex.Desc.Height);
-                if (pixelCountLong > Array.MaxLength)
+                _gl.UseProgram(_shadowMirrorProgramCube);
+                if (_shadowMirrorCubeSrcLoc >= 0) _gl.Uniform1i(_shadowMirrorCubeSrcLoc, 0);
+                for (int face = 0; face < 6; face++)
                 {
-                    throw new OverflowException($"Shadow depth mirror size exceeds supported buffer limits ({tex.Desc.Width}x{tex.Desc.Height}).");
-                }
-                int pixelCount = checked((int)pixelCountLong);
-                long mirrorBytes = checked(pixelCountLong * sizeof(float));
-                float[] data = BigArrayPool<float>.Shared.Rent(pixelCount);
-                try
-                {
-                    _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.GlTexture);
-                    _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
-                    fixed (float* ptr = data)
-                    {
-                        _gl.GetTexImage(GlDispatchTable.GL_TEXTURE_2D, 0, GlDispatchTable.GL_RED, GlDispatchTable.GL_FLOAT, ptr);
-                    }
-                    resources.ExecuteWithOomRecovery(mirrorBytes, () =>
-                    {
-                        _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.ShadowDepthMirror);
-                        _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
-                        fixed (float* ptr = data)
-                        {
-                            _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, (int)GlDispatchTable.GL_DEPTH_COMPONENT32F,
-                                tex.Desc.Width, tex.Desc.Height, 0, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, ptr);
-                        }
-                        _gl.CheckError("EnsureShadowDepthMirror", mirrorBytes);
-                    });
-                    tex.ShadowDepthMirrorBytes = mirrorBytes;
-                    tex.ShadowDepthMirrorDirty = false;
-                }
-                catch
-                {
-                    if (tex.ShadowDepthMirror != 0)
-                    {
-                        _gl.DeleteTexture(tex.ShadowDepthMirror);
-                        tex.ShadowDepthMirror = 0;
-                        tex.ShadowDepthMirrorBytes = 0L;
-                    }
-                    throw;
-                }
-                finally
-                {
-                    BigArrayPool<float>.Shared.Return(data);
+                    _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT,
+                        GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + (uint)face, tex.ShadowDepthMirror, 0);
+                    if (_shadowMirrorCubeFaceLoc >= 0) _gl.Uniform1i(_shadowMirrorCubeFaceLoc, face);
+                    _gl.DrawArrays(GlDispatchTable.GL_TRIANGLES, 0, 3);
                 }
             }
+            else if (isArray)
+            {
+                _gl.UseProgram(_shadowMirrorProgram2DArray);
+                if (_shadowMirror2DArraySrcLoc >= 0) _gl.Uniform1i(_shadowMirror2DArraySrcLoc, 0);
+                for (int layer = 0; layer < layers; layer++)
+                {
+                    _gl.FramebufferTextureLayer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT,
+                        tex.ShadowDepthMirror, 0, layer);
+                    if (_shadowMirror2DArrayLayerLoc >= 0) _gl.Uniform1i(_shadowMirror2DArrayLayerLoc, layer);
+                    _gl.DrawArrays(GlDispatchTable.GL_TRIANGLES, 0, 3);
+                }
+            }
+            else
+            {
+                _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT,
+                    GlDispatchTable.GL_TEXTURE_2D, tex.ShadowDepthMirror, 0);
+                _gl.UseProgram(_shadowMirrorProgram2D);
+                if (_shadowMirror2DSrcLoc >= 0) _gl.Uniform1i(_shadowMirror2DSrcLoc, 0);
+                _gl.DrawArrays(GlDispatchTable.GL_TRIANGLES, 0, 3);
+            }
 
+            if (_gl.MemoryBarrier != null)
+            {
+                _gl.MemoryBarrier(GlDispatchTable.GL_TEXTURE_FETCH_BARRIER_BIT | GlDispatchTable.GL_FRAMEBUFFER_BARRIER_BIT);
+            }
+            _gl.CheckError("EnsureShadowDepthMirror");
+            tex.ShadowDepthMirrorDirty = false;
             return tex.ShadowDepthMirror;
+        }
+        catch
+        {
+            if (tex.ShadowDepthMirror != 0)
+            {
+                _gl.DeleteTexture(tex.ShadowDepthMirror);
+                tex.ShadowDepthMirror = 0;
+                tex.ShadowDepthMirrorBytes = 0L;
+            }
+            throw;
         }
         finally
         {
-            _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, 0);
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+            _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, (uint)savedDrawFbo);
+            _gl.UseProgram((uint)savedProgram);
+            _gl.BindVertexArray((uint)savedVao);
+            _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0);
+            _gl.BindSampler(0, (uint)savedSampler0);
+            _gl.BindTexture(target, (uint)savedTex0);
+            _gl.ActiveTexture((uint)savedActiveTex);
+            _gl.Viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
+            _gl.ColorMask(
+                savedColorMask[0] != 0 ? (byte)1 : (byte)0,
+                savedColorMask[1] != 0 ? (byte)1 : (byte)0,
+                savedColorMask[2] != 0 ? (byte)1 : (byte)0,
+                savedColorMask[3] != 0 ? (byte)1 : (byte)0);
+            _gl.DepthMask(savedDepthMask != 0 ? (byte)1 : (byte)0);
+            _gl.DepthFunc((uint)savedDepthFunc);
+            if (savedDepthTest) _gl.Enable(GlDispatchTable.GL_DEPTH_TEST); else _gl.Disable(GlDispatchTable.GL_DEPTH_TEST);
+            if (savedCull) _gl.Enable(GlDispatchTable.GL_CULL_FACE); else _gl.Disable(GlDispatchTable.GL_CULL_FACE);
+            if (savedBlend) _gl.Enable(GlDispatchTable.GL_BLEND); else _gl.Disable(GlDispatchTable.GL_BLEND);
+            if (savedScissor) _gl.Enable(GlDispatchTable.GL_SCISSOR_TEST); else _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST);
+            if (savedStencil) _gl.Enable(GlDispatchTable.GL_STENCIL_TEST); else _gl.Disable(GlDispatchTable.GL_STENCIL_TEST);
+            if (savedSrgb) _gl.Enable(GlDispatchTable.GL_FRAMEBUFFER_SRGB); else _gl.Disable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
         }
+    }
+
+    private void EnsureShadowMirrorPipeline(uint target)
+    {
+        if (_shadowMirrorFbo == 0)
+        {
+            _shadowMirrorFbo = _gl.GenFramebuffer();
+        }
+        if (_shadowMirrorVao == 0)
+        {
+            _shadowMirrorVao = _gl.GenVertexArray();
+        }
+        if (_shadowMirrorSampler == 0)
+        {
+            _shadowMirrorSampler = _gl.GenSampler();
+            _gl.SamplerParameteri(_shadowMirrorSampler, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_NEAREST);
+            _gl.SamplerParameteri(_shadowMirrorSampler, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_NEAREST);
+            _gl.SamplerParameteri(_shadowMirrorSampler, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+            _gl.SamplerParameteri(_shadowMirrorSampler, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+            _gl.SamplerParameteri(_shadowMirrorSampler, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+        }
+
+        const string vsSrc = "#version 330 core\nvoid main() { vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0); gl_Position = vec4(p, 0.0, 1.0); }\n";
+
+        if (target == GlDispatchTable.GL_TEXTURE_2D && _shadowMirrorProgram2D == 0)
+        {
+            const string fs = "#version 330 core\nuniform sampler2D uSrc;\nvoid main() { gl_FragDepth = texelFetch(uSrc, ivec2(gl_FragCoord.xy), 0).r; }\n";
+            _shadowMirrorProgram2D = LinkShadowMirrorProgram(vsSrc, fs);
+            _shadowMirror2DSrcLoc = _gl.GetUniformLocationUtf8(_shadowMirrorProgram2D, "uSrc");
+        }
+        else if (target == GlDispatchTable.GL_TEXTURE_2D_ARRAY && _shadowMirrorProgram2DArray == 0)
+        {
+            const string fs = "#version 330 core\nuniform sampler2DArray uSrc;\nuniform int uLayer;\nvoid main() { gl_FragDepth = texelFetch(uSrc, ivec3(ivec2(gl_FragCoord.xy), uLayer), 0).r; }\n";
+            _shadowMirrorProgram2DArray = LinkShadowMirrorProgram(vsSrc, fs);
+            _shadowMirror2DArraySrcLoc = _gl.GetUniformLocationUtf8(_shadowMirrorProgram2DArray, "uSrc");
+            _shadowMirror2DArrayLayerLoc = _gl.GetUniformLocationUtf8(_shadowMirrorProgram2DArray, "uLayer");
+        }
+        else if (target == GlDispatchTable.GL_TEXTURE_CUBE_MAP && _shadowMirrorProgramCube == 0)
+        {
+            const string fs = """
+                #version 330 core
+                uniform samplerCube uSrc;
+                uniform int uFace;
+                vec3 faceDir(int face, vec2 uv) {
+                    vec2 st = uv * 2.0 - 1.0;
+                    if (face == 0) return vec3(1.0, -st.y, -st.x);
+                    if (face == 1) return vec3(-1.0, -st.y, st.x);
+                    if (face == 2) return vec3(st.x, 1.0, st.y);
+                    if (face == 3) return vec3(st.x, -1.0, -st.y);
+                    if (face == 4) return vec3(st.x, -st.y, 1.0);
+                    return vec3(-st.x, -st.y, -1.0);
+                }
+                void main() {
+                    vec2 uv = gl_FragCoord.xy / vec2(textureSize(uSrc, 0));
+                    gl_FragDepth = textureLod(uSrc, faceDir(uFace, uv), 0.0).r;
+                }
+                """;
+            _shadowMirrorProgramCube = LinkShadowMirrorProgram(vsSrc, fs);
+            _shadowMirrorCubeSrcLoc = _gl.GetUniformLocationUtf8(_shadowMirrorProgramCube, "uSrc");
+            _shadowMirrorCubeFaceLoc = _gl.GetUniformLocationUtf8(_shadowMirrorProgramCube, "uFace");
+        }
+        else if (target == GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY && _shadowMirrorProgramCubeArray == 0)
+        {
+            const string fs = """
+                #version 400 core
+                uniform samplerCubeArray uSrc;
+                uniform int uFace;
+                uniform int uCube;
+                vec3 faceDir(int face, vec2 uv) {
+                    vec2 st = uv * 2.0 - 1.0;
+                    if (face == 0) return vec3(1.0, -st.y, -st.x);
+                    if (face == 1) return vec3(-1.0, -st.y, st.x);
+                    if (face == 2) return vec3(st.x, 1.0, st.y);
+                    if (face == 3) return vec3(st.x, -1.0, -st.y);
+                    if (face == 4) return vec3(st.x, -st.y, 1.0);
+                    return vec3(-st.x, -st.y, -1.0);
+                }
+                void main() {
+                    vec2 uv = gl_FragCoord.xy / vec2(textureSize(uSrc, 0).xy);
+                    gl_FragDepth = textureLod(uSrc, vec4(faceDir(uFace, uv), float(uCube)), 0.0).r;
+                }
+                """;
+            _shadowMirrorProgramCubeArray = LinkShadowMirrorProgram(vsSrc, fs);
+            _shadowMirrorCubeArraySrcLoc = _gl.GetUniformLocationUtf8(_shadowMirrorProgramCubeArray, "uSrc");
+            _shadowMirrorCubeArrayFaceLoc = _gl.GetUniformLocationUtf8(_shadowMirrorProgramCubeArray, "uFace");
+            _shadowMirrorCubeArrayCubeLoc = _gl.GetUniformLocationUtf8(_shadowMirrorProgramCubeArray, "uCube");
+        }
+    }
+
+    private uint LinkShadowMirrorProgram(string vsSrc, string fsSrc)
+    {
+        uint vs = _gl.CompileShaderStage(GlDispatchTable.GL_VERTEX_SHADER, vsSrc);
+        uint fs = 0;
+        try
+        {
+            fs = _gl.CompileShaderStage(GlDispatchTable.GL_FRAGMENT_SHADER, fsSrc);
+            Span<uint> stages = [vs, fs];
+            return _gl.LinkProgramStages(stages, retrievableBinary: false);
+        }
+        finally
+        {
+            if (vs != 0) _gl.DeleteShader(vs);
+            if (fs != 0) _gl.DeleteShader(fs);
+        }
+    }
+
+    internal void DisposeShadowMirrorResources()
+    {
+        if (_shadowMirrorProgram2D != 0) { _gl.DeleteProgram(_shadowMirrorProgram2D); _shadowMirrorProgram2D = 0; }
+        if (_shadowMirrorProgram2DArray != 0) { _gl.DeleteProgram(_shadowMirrorProgram2DArray); _shadowMirrorProgram2DArray = 0; }
+        if (_shadowMirrorProgramCube != 0) { _gl.DeleteProgram(_shadowMirrorProgramCube); _shadowMirrorProgramCube = 0; }
+        if (_shadowMirrorProgramCubeArray != 0) { _gl.DeleteProgram(_shadowMirrorProgramCubeArray); _shadowMirrorProgramCubeArray = 0; }
+        if (_shadowMirrorSampler != 0) { _gl.DeleteSampler(_shadowMirrorSampler); _shadowMirrorSampler = 0; }
+        if (_shadowMirrorVao != 0) { _gl.DeleteVertexArray(_shadowMirrorVao); _shadowMirrorVao = 0; }
+        if (_shadowMirrorFbo != 0) { _gl.DeleteFramebuffer(_shadowMirrorFbo); _shadowMirrorFbo = 0; }
     }
 
 }

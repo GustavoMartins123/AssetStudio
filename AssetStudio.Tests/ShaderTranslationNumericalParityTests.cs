@@ -523,7 +523,7 @@ public sealed class ShaderTranslationNumericalParityTests
             """;
         byte[] clipVsDxbc = CompileHlslDxbc(clipVsHlsl, "main", "vs_5_0");
         byte[] sysValPsDxbc = CompileHlslDxbc(sysValPsHlsl, "main", "ps_5_0");
-        var sysProfile = VulkanShaderTargetProfile.DefaultVulkan11 with { SupportsShaderOutputLayer = true };
+        var sysProfile = VulkanShaderTargetProfile.DefaultVulkan11 with { SupportsShaderOutputLayer = true, SupportsGeometryShader = true };
         ValidateSpirVWithRealTool(VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(clipVsDxbc), sysProfile), "vulkan1.1", "ClipCullVs");
         ValidateSpirVWithRealTool(VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(sysValPsDxbc), sysProfile), "vulkan1.1", "SysValPs");
 

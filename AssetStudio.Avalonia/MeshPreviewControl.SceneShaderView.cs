@@ -75,36 +75,24 @@ namespace AssetStudio.Avalonia
         private Scene3DCameraInfo? _lastShaderViewLightingCamera;
         private Scene3DEffectiveLighting? _lastShaderViewCombinedLighting;
         private int _nativeWalkAvatarPreparedVersion = -1;
+        private int _nativeWalkAvatarUploadedMorphHash;
         private WalkAvatarVertex[]? _nativeWalkAvatarVertices;
         private Scene3DWalkAvatarGpuBatch[]? _nativeWalkAvatarBatches;
         private Scene3DWalkAvatarMaterialData[]? _nativeWalkAvatarMaterials;
         private readonly System.Numerics.Matrix4x4[][] _nativeWalkAvatarSkinRing =
         [
-            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
-            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
-            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
-            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
-            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
-            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
-            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
-            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints]
+            [], [], [], [], [], [], [], []
         ];
         private readonly Scene3DWalkAvatarLocalLight[][] _nativeWalkAvatarLightRing =
         [
-            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
-            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
-            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
-            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
-            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
-            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
-            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
-            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights]
+            [], [], [], [], [], [], [], []
         ];
         private int _nativeWalkAvatarRingCursor;
 
         private void ClearNativeWalkAvatarCache()
         {
             _nativeWalkAvatarPreparedVersion = -1;
+            _nativeWalkAvatarUploadedMorphHash = 0;
             _nativeWalkAvatarVertices = null;
             _nativeWalkAvatarBatches = null;
             _nativeWalkAvatarMaterials = null;
@@ -1915,36 +1903,35 @@ void main()
 
             var mode = activeSceneViewModel?.WalkAvatarShaderMode ?? WalkCharacterShadingMode.Toon;
             float outlineWidth = mode == WalkCharacterShadingMode.Toon
-                ? Math.Clamp((float)(activeSceneViewModel?.WalkAvatarOutlineWidth ?? WalkCharacterOutlineBaseWidth), 0f, 0.008f)
+                ? MathF.Max(0f, float.IsFinite((float)(activeSceneViewModel?.WalkAvatarOutlineWidth ?? WalkCharacterOutlineBaseWidth))
+                    ? (float)(activeSceneViewModel?.WalkAvatarOutlineWidth ?? WalkCharacterOutlineBaseWidth)
+                    : WalkCharacterOutlineBaseWidth)
                 : 0f;
 
-            ResolveWalkCharacterLighting(out var lightDirRH, out var lightColor, out var ambientSky, out var ambientGround);
+            WalkLighting.ResolveWalkCharacterLighting(
+                activeSceneSnapshot,
+                activeSceneViewModel?.UseSceneLights != false,
+                out var lightDirRH,
+                out var lightColor,
+                out var ambientSky,
+                out var ambientEquator,
+                out var ambientGround);
             var lightDirUnity = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(-lightDirRH.X, lightDirRH.Y, lightDirRH.Z));
             bool allowSceneLights = activeSceneViewModel?.UseSceneLights != false;
             var torsoSamplePos = sceneWalkController.FeetPosition + new System.Numerics.Vector3(0f, 1.0f, 0f);
             int localLightCount = allowSceneLights
-                ? CollectWalkCharacterLocalLights(
-                    activeSceneSnapshot?.SceneLights,
-                    torsoSamplePos,
-                    walkLocalLightPosRangeFloats,
-                    walkLocalLightColorFloats)
+                ? WalkLighting.CollectWalkCharacterLocalLights(activeSceneSnapshot?.SceneLights, torsoSamplePos, walkLocalLightsList)
                 : 0;
             int ringIdx = (_nativeWalkAvatarRingCursor++) & (_nativeWalkAvatarSkinRing.Length - 1);
             var localLightsBuf = _nativeWalkAvatarLightRing[ringIdx];
+            if (localLightsBuf.Length < localLightCount)
+            {
+                localLightsBuf = new Scene3DWalkAvatarLocalLight[localLightCount];
+                _nativeWalkAvatarLightRing[ringIdx] = localLightsBuf;
+            }
             for (int li = 0; li < localLightCount; li++)
             {
-                int pOff = li * 4;
-                int cOff = li * 3;
-                localLightsBuf[li] = new Scene3DWalkAvatarLocalLight(
-                    PositionLH: new System.Numerics.Vector3(
-                        -walkLocalLightPosRangeFloats[pOff + 0],
-                        walkLocalLightPosRangeFloats[pOff + 1],
-                        walkLocalLightPosRangeFloats[pOff + 2]),
-                    Range: walkLocalLightPosRangeFloats[pOff + 3],
-                    Color: new System.Numerics.Vector3(
-                        walkLocalLightColorFloats[cOff + 0],
-                        walkLocalLightColorFloats[cOff + 1],
-                        walkLocalLightColorFloats[cOff + 2]));
+                localLightsBuf[li] = walkLocalLightsList[li];
             }
 
             if (ShouldUseRiggedWalkCharacter())
@@ -1978,10 +1965,11 @@ void main()
                                 var smoothNormal = new System.Numerics.Vector3(-source[o + 16], source[o + 17], source[o + 18]);
                                 float smoothLength = smoothNormal.LengthSquared();
                                 smoothNormal = smoothLength > 1e-8f ? smoothNormal / MathF.Sqrt(smoothLength) : normal;
-                                uint b0 = (uint)Math.Clamp((int)MathF.Round(source[o + 8]), 0, Scene3DWalkCharacterAsset.MaxGpuUniformJoints - 1);
-                                uint b1 = (uint)Math.Clamp((int)MathF.Round(source[o + 9]), 0, Scene3DWalkCharacterAsset.MaxGpuUniformJoints - 1);
-                                uint b2 = (uint)Math.Clamp((int)MathF.Round(source[o + 10]), 0, Scene3DWalkCharacterAsset.MaxGpuUniformJoints - 1);
-                                uint b3 = (uint)Math.Clamp((int)MathF.Round(source[o + 11]), 0, Scene3DWalkCharacterAsset.MaxGpuUniformJoints - 1);
+                                int maxJointIdx = Math.Max(0, asset.SkinMatrixCount - 1);
+                                uint b0 = (uint)Math.Clamp((int)MathF.Round(source[o + 8]), 0, maxJointIdx);
+                                uint b1 = (uint)Math.Clamp((int)MathF.Round(source[o + 9]), 0, maxJointIdx);
+                                uint b2 = (uint)Math.Clamp((int)MathF.Round(source[o + 10]), 0, maxJointIdx);
+                                uint b3 = (uint)Math.Clamp((int)MathF.Round(source[o + 11]), 0, maxJointIdx);
                                 vertices[i] = new WalkAvatarVertex(
                                     Position: new System.Numerics.Vector4(-source[o], source[o + 1], source[o + 2], 1f),
                                     Normal: new System.Numerics.Vector4(normal, 0f),
@@ -1996,6 +1984,7 @@ void main()
 
                             var sourceIndices = asset.Indices;
                             var batches = asset.DrawBatches;
+                            var centroids = asset.BatchLocalCentroids;
                             if (sourceIndices.Length < 3 || batches.Length == 0)
                                 return null;
                             var gpuBatches = new Scene3DWalkAvatarGpuBatch[batches.Length];
@@ -2007,8 +1996,10 @@ void main()
                                 if ((uint)batch.MaterialIndex >= (uint)asset.Materials.Length)
                                     throw new InvalidDataException($"Walk avatar batch {i} references material {batch.MaterialIndex}.");
                                 var batchIndices = sourceIndices.Slice(batch.IndexOffset, batch.IndexCount).ToArray();
+                                var localC = i < centroids.Length ? centroids[i] : System.Numerics.Vector3.Zero;
+                                var centroidUnity = new System.Numerics.Vector3(-localC.X, localC.Y, localC.Z);
                                 // ConvertSceneCamera mirrors X back, so RH CCW indices project CCW with FrontCounterClockwise = !isMirrored.
-                                gpuBatches[i] = new Scene3DWalkAvatarGpuBatch(batch.MaterialIndex, batchIndices);
+                                gpuBatches[i] = new Scene3DWalkAvatarGpuBatch(batch.MaterialIndex, batchIndices, centroidUnity);
                             }
 
                             var materialMetadata = asset.Materials.ToArray();
@@ -2019,6 +2010,13 @@ void main()
                             _nativeWalkAvatarVertices = vertices;
                             _nativeWalkAvatarBatches = gpuBatches;
                             _nativeWalkAvatarPreparedVersion = geometryVersion;
+                            _nativeWalkAvatarUploadedMorphHash = animator.MorphStateHash;
+                        }
+
+                        if (asset.HasMorphTargets && animator.MorphStateHash != _nativeWalkAvatarUploadedMorphHash && _nativeWalkAvatarVertices != null)
+                        {
+                            asset.ApplyMorphWeightsToWalkAvatarVertices(animator.MorphWeights, _nativeWalkAvatarVertices, mirrorX: true);
+                            _nativeWalkAvatarUploadedMorphHash = animator.MorphStateHash;
                         }
 
                         var modelRightHanded = asset.LocalNormalizationMatrix * sceneWalkController.ComputeAvatarWorldMatrix();
@@ -2029,8 +2027,13 @@ void main()
                         var extent = System.Numerics.Vector3.Abs(asset.NormalizedBoundsMax - asset.NormalizedBoundsMin) * 0.5f;
                         var viewCenter = System.Numerics.Vector3.Transform(centerRightHanded, viewRightHanded);
                         var srcSkin = animator.SkinMatrices;
+                        int jointCount = srcSkin.Length;
                         var skin = _nativeWalkAvatarSkinRing[ringIdx];
-                        int jointCount = Math.Min(srcSkin.Length, Scene3DWalkCharacterAsset.MaxGpuUniformJoints);
+                        if (skin.Length != jointCount)
+                        {
+                            skin = new System.Numerics.Matrix4x4[jointCount];
+                            _nativeWalkAvatarSkinRing[ringIdx] = skin;
+                        }
                         var poseHash = new HashCode();
                         for (int i = 0; i < jointCount; i++)
                         {
@@ -2048,10 +2051,6 @@ void main()
                             poseHash.Add(m.M41);
                             poseHash.Add(m.M42);
                             poseHash.Add(m.M43);
-                        }
-                        for (int i = jointCount; i < skin.Length; i++)
-                        {
-                            skin[i] = System.Numerics.Matrix4x4.Identity;
                         }
 
                         var contactShadow = CaptureNativeWalkContactShadowPayload(viewRightHanded, includeFootContactsFromAnimator: true, in modelRightHanded);
@@ -2075,7 +2074,10 @@ void main()
                             AmbientSky: ambientSky,
                             AmbientGround: ambientGround,
                             LocalLights: localLightsBuf,
-                            LocalLightCount: localLightCount);
+                            LocalLightCount: localLightCount,
+                            AmbientEquator: ambientEquator,
+                            HasAmbientEquator: true,
+                            MorphStateHash: animator.MorphStateHash);
                     }
                 }
             }
@@ -2171,7 +2173,9 @@ void main()
                 AmbientSky: ambientSky,
                 AmbientGround: ambientGround,
                 LocalLights: localLightsBuf,
-                LocalLightCount: localLightCount);
+                LocalLightCount: localLightCount,
+                AmbientEquator: ambientEquator,
+                HasAmbientEquator: true);
         }
 
         private Scene3DWalkContactShadowPayload? CaptureNativeWalkContactShadowPayload(
@@ -2736,6 +2740,7 @@ void main()
         private int _activeUnifiedBlitFrameWidth;
         private int _activeUnifiedBlitFrameHeight;
         private readonly int[] _unifiedBlitViewportScratch = new int[4];
+        private readonly bool[] _unifiedBlitColorMaskScratch = new bool[4];
 
         internal static (int X, int Y, int Width, int Height) ComputeAspectPreservingOpenGlViewport(
             int vpX,
@@ -2798,10 +2803,23 @@ void main()
                 }
             }
 
+            bool savedBlend = GL.IsEnabled(EnableCap.Blend);
+            bool savedDepthTest = GL.IsEnabled(EnableCap.DepthTest);
+            bool savedCullFace = GL.IsEnabled(EnableCap.CullFace);
+            bool savedScissorTest = GL.IsEnabled(EnableCap.ScissorTest);
+            bool savedStencilTest = GL.IsEnabled(EnableCap.StencilTest);
+            bool savedFramebufferSrgb = GL.IsEnabled(EnableCap.FramebufferSrgb);
+            GL.GetBoolean(GetPName.ColorWritemask, _unifiedBlitColorMaskScratch);
+            GL.GetBoolean(GetPName.DepthWritemask, out bool savedDepthMask);
+            GL.GetInteger(GetPName.ActiveTexture, out int savedActiveTexture);
+            int savedSampler0 = 0;
+
             try
             {
-                GL.UseProgram(sceneShaderUnifiedPresentProgram);
                 GL.ActiveTexture(TextureUnit.Texture0);
+                GL.GetInteger(GetPName.SamplerBinding, out savedSampler0);
+                GL.UseProgram(sceneShaderUnifiedPresentProgram);
+                GL.BindSampler(0, 0);
                 if (!alreadyBoundOnUnit0)
                 {
                     GL.BindTexture(TextureTarget.Texture2D, glTextureId);
@@ -2809,23 +2827,38 @@ void main()
                 if (uniformSceneShaderUnifiedColor >= 0) GL.Uniform1(uniformSceneShaderUnifiedColor, 0);
                 GL.Disable(EnableCap.Blend);
                 GL.Disable(EnableCap.DepthTest);
-                GL.DepthMask(false);
+                GL.Disable(EnableCap.ScissorTest);
+                GL.Disable(EnableCap.StencilTest);
+                GL.Disable(EnableCap.FramebufferSrgb);
                 GL.Disable(EnableCap.CullFace);
+                GL.ColorMask(true, true, true, true);
+                GL.DepthMask(false);
                 GL.BindVertexArray(sceneShaderCompositeVao);
                 GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+            }
+            finally
+            {
                 GL.BindVertexArray(0);
-                GL.DepthMask(true);
-                GL.Enable(EnableCap.DepthTest);
-                GL.Enable(EnableCap.Blend);
-                GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+                GL.ActiveTexture(TextureUnit.Texture0);
                 if (!alreadyBoundOnUnit0)
                 {
                     GL.BindTexture(TextureTarget.Texture2D, 0);
                 }
+                GL.BindSampler(0, savedSampler0);
+                GL.ActiveTexture((TextureUnit)savedActiveTexture);
                 GL.UseProgram(0);
-            }
-            finally
-            {
+                GL.ColorMask(
+                    _unifiedBlitColorMaskScratch[0],
+                    _unifiedBlitColorMaskScratch[1],
+                    _unifiedBlitColorMaskScratch[2],
+                    _unifiedBlitColorMaskScratch[3]);
+                GL.DepthMask(savedDepthMask);
+                if (savedDepthTest) GL.Enable(EnableCap.DepthTest); else GL.Disable(EnableCap.DepthTest);
+                if (savedBlend) GL.Enable(EnableCap.Blend); else GL.Disable(EnableCap.Blend);
+                if (savedCullFace) GL.Enable(EnableCap.CullFace); else GL.Disable(EnableCap.CullFace);
+                if (savedScissorTest) GL.Enable(EnableCap.ScissorTest); else GL.Disable(EnableCap.ScissorTest);
+                if (savedStencilTest) GL.Enable(EnableCap.StencilTest); else GL.Disable(EnableCap.StencilTest);
+                if (savedFramebufferSrgb) GL.Enable(EnableCap.FramebufferSrgb); else GL.Disable(EnableCap.FramebufferSrgb);
                 if (overrideViewport)
                 {
                     GL.Viewport(savedVpX, savedVpY, savedVpW, savedVpH);
