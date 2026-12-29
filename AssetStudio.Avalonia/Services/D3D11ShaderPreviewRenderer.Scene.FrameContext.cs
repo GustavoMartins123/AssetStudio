@@ -19,6 +19,7 @@ using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Vulkan;
 using BitOperations = System.Numerics.BitOperations;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector2 = System.Numerics.Vector2;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
 
@@ -83,8 +84,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public float DeltaTime;
             public NumericsMatrix4x4 View;
             public NumericsMatrix4x4 RenderProjection;
+            public NumericsMatrix4x4 UnjitteredProjection;
             public NumericsMatrix4x4 ViewProj;
+            public NumericsMatrix4x4 UnjitteredViewProj;
             public NumericsMatrix4x4 InvViewProj;
+            public NumericsMatrix4x4 InvUnjitteredViewProj;
+            public NumericsMatrix4x4 PrevUnjitteredViewProj;
+            public NumericsVector2 CurrentJitterUv;
+            public NumericsVector2 PreviousJitterUv;
             public NumericsVector3 Eye;
             public Scene3DEffectiveLighting? SceneLighting;
             public IReadOnlyList<Scene3DLightInfo> ActiveAdditionalLights = Array.Empty<Scene3DLightInfo>();
@@ -336,8 +343,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ctx.DeltaTime = deltaTime;
             ctx.View = view;
             ctx.RenderProjection = renderProjection;
+            ctx.UnjitteredProjection = renderProjection;
             ctx.ViewProj = view * renderProjection;
+            ctx.UnjitteredViewProj = ctx.ViewProj;
             ctx.InvViewProj = NumericsMatrix4x4.Invert(ctx.ViewProj, out var invVp) ? invVp : NumericsMatrix4x4.Identity;
+            ctx.InvUnjitteredViewProj = ctx.InvViewProj;
+            ctx.PrevUnjitteredViewProj = ctx.UnjitteredViewProj;
+            ctx.CurrentJitterUv = default;
+            ctx.PreviousJitterUv = default;
             ctx.Eye = eye;
             ctx.SceneLighting = sceneLighting;
             ctx.HeightFog = options.EnableFog ? (sceneLighting?.Environment?.HeightFog?.SelectVolume(eye) ?? default) : default;

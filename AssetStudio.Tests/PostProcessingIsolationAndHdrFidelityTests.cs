@@ -65,6 +65,7 @@ public sealed class PostProcessingIsolationAndHdrFidelityTests(ITestOutputHelper
         public Vec4 Params0;
         public Vec4 Params1;
         public Vec4 Params2;
+        public Vec4 Params3;
     }
 
     [StructLayout(LayoutKind.Sequential)]

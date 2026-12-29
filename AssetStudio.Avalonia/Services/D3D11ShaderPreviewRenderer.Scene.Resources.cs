@@ -639,8 +639,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ResetHdrpPostFxSceneState();
                 ReleaseHdrpPostFxTargets();
                 ResetAutoExposureHistory();
+                InvalidateGpuOcclusionHistory();
                 SetHdrpWaterSurface(null);
                 DisposeUrpFeatureAndForwardPlusResources();
+                NotifySceneSwap();
                 DisposeTemporalAndEffectsResources();
                 _readback.Clear();
                 if (_device is D3D11PreviewDevice d3d11Readback)

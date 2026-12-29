@@ -48,6 +48,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             NumericsVector4 ShadowBiasBuiltIn,
             NumericsVector3 MainLightDirLH,
             uint MainCullingMask,
+            uint? RenderingLayers,
             int CascadeCount,
             int AtlasWidth,
             int AtlasHeight,
@@ -82,6 +83,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsVector4 ShadowBiasBuiltIn;
             public NumericsVector3 MainLightDirLH;
             public uint MainCullingMask;
+            public uint? RenderingLayers;
             public int TileSize;
             public ulong StaticCulledHash;
             public int StaticCasterCount;
@@ -118,6 +120,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool IsPoint;
             public int TileSize;
             public uint CullingMask;
+            public uint? RenderingLayers;
             public NumericsVector3 PositionWS;
             public NumericsVector3 ForwardLH;
             public float FovDeg;
@@ -439,25 +442,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            SyncWalkAvatarSkinCbBeforePass(payload, out bool hasSkinning);
+            SyncWalkAvatarSkinBufferBeforePass(payload, out bool hasSkinning, out int jointCount);
 
             float lLenSq = lightDirLH.LengthSquared();
             var lightDir = lLenSq > 1e-8f ? lightDirLH / MathF.Sqrt(lLenSq) : NumericsVector3.UnitY;
 
             bool useRing = EnsureCbRingBuffer();
-            CbRingSlice skinSlice = default;
             int shadowCbBaseSlice = 0;
             if (useRing)
             {
-                int skinAligned = AlignCbRingSize(WalkAvatarBuiltinShaders.MaxSkinJoints * Unsafe.SizeOf<NumericsMatrix4x4>());
                 int shadowCbAligned = AlignCbRingSize(Unsafe.SizeOf<WalkAvatarShadowCb>());
-                int totalBytes = checked(skinAligned + materials.Length * shadowCbAligned);
+                int totalBytes = checked(materials.Length * shadowCbAligned);
                 _chunkSliceCount = 0;
                 nint mapped = BeginCbRingChunkMap(totalBytes, out int startOffset);
                 int writeOffset = startOffset;
                 try
                 {
-                    skinSlice = PackWalkAvatarSkinToRing(mapped, ref writeOffset);
                     shadowCbBaseSlice = _chunkSliceCount;
                     for (int i = 0; i < materials.Length; i++)
                     {
@@ -466,7 +466,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         {
                             LightViewProj = lightViewProj,
                             ObjectToWorld = payload.WorldUnity,
-                            ShadowBias = new NumericsVector4(biasVec.X, biasVec.Y, hasSkinning ? 1f : 0f, 0f),
+                            ShadowBias = new NumericsVector4(biasVec.X, biasVec.Y, hasSkinning ? 1f : 0f, jointCount),
                             LightDir = new NumericsVector4(lightDir, 0f),
                             Cutoff = new NumericsVector4(
                                 Math.Clamp(mat.Data.AlphaCutoff, 0f, 1f),
@@ -492,7 +492,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         LightViewProj = lightViewProj,
                         ObjectToWorld = payload.WorldUnity,
-                        ShadowBias = new NumericsVector4(biasVec.X, biasVec.Y, hasSkinning ? 1f : 0f, 0f),
+                        ShadowBias = new NumericsVector4(biasVec.X, biasVec.Y, hasSkinning ? 1f : 0f, jointCount),
                         LightDir = new NumericsVector4(lightDir, 0f),
                         Cutoff = new NumericsVector4(
                             Math.Clamp(mat.Data.AlphaCutoff, 0f, 1f),
@@ -535,14 +535,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ViewportY: viewportY,
                         ViewportWidth: viewportWidth,
                         ViewportHeight: viewportHeight));
-                    if (useRing)
-                    {
-                        _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _cbRingBuffer, skinSlice.ByteOffset, skinSlice.ByteSize);
-                    }
-                    else
-                    {
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _walkAvatarSkinCb);
-                    }
+                    _device.SetStructuredBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinBufferSlot, _walkAvatarSkinSb);
                     lastPipe = pipe;
                     lastAlphaTex = default;
                 }

@@ -33,11 +33,22 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     private Func<ExecutionContextToken>? _executionTokenProvider;
     private ExecutionContextToken _environmentLoadToken = ExecutionContextToken.Empty;
     private WalkCollisionEnvelope _walkEnvelope;
+    private int _lastWalkTeleportGeneration;
     private IReadOnlySet<int>? _selectedItemIndices;
     private int _evictionKeepSetsInFlight;
     private long _activePresentStartedTimestamp;
 
-    public void UpdateWalkCollisionEnvelope(WalkCollisionEnvelope envelope) => _walkEnvelope = envelope;
+    internal void NotifyCameraCut() => _state.Worker?.NotifyCameraCut();
+
+    public void UpdateWalkCollisionEnvelope(WalkCollisionEnvelope envelope)
+    {
+        if (envelope.TeleportGeneration != _lastWalkTeleportGeneration)
+        {
+            _lastWalkTeleportGeneration = envelope.TeleportGeneration;
+            _state.Worker?.NotifyCameraCut();
+        }
+        _walkEnvelope = envelope;
+    }
 
     public void UpdateSelectedItems(IReadOnlySet<int>? selectedItemIndices) => _selectedItemIndices = selectedItemIndices;
 
@@ -701,6 +712,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         _state.NeedsFrameRefresh = true;
         Volatile.Write(ref _state.LastRenderedSignature, 0);
+        _state.Worker?.NotifyCameraCut();
         _host.EnsureFrameLoopRunning();
         Tick();
     }

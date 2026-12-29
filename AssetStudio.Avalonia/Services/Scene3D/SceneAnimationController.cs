@@ -112,7 +112,8 @@ internal sealed class SceneAnimationController(SceneAnimationState _state, IScen
             {
                 var rig = existingRig ?? Scene3DAnimationRig.Build(clipSet.Root);
                 var playback = Scene3DAnimationPlayback.Create(rig, clip, clipSet.Avatar, snapshot, out string reason);
-                return (Rig: rig, Playback: playback, FirstFrame: playback?.Evaluate(0f), Reason: reason);
+                playback?.ResetMotionHistory();
+                return (Rig: rig, Playback: playback, FirstFrame: playback?.Evaluate(0f, resetHistory: true), Reason: reason);
             }
             catch (Exception ex)
             {
@@ -273,6 +274,7 @@ internal sealed class SceneAnimationController(SceneAnimationState _state, IScen
         var timeline = _state.AnimationClock.Pause();
         if (timeline.CurrentTimeSeconds >= playback.Duration)
         {
+            playback.ResetMotionHistory();
             timeline = direction < 0
                 ? _state.AnimationClock.SeekFrame(playback.FrameCount - 2)
                 : _state.AnimationClock.SeekTime(_state.AnimationClock.IsLooping ? 0.0 : playback.Duration);
@@ -282,6 +284,7 @@ internal sealed class SceneAnimationController(SceneAnimationState _state, IScen
             timeline = _state.AnimationClock.StepFrame(direction);
             if (timeline.CurrentFrame == playback.FrameCount - 1)
             {
+                playback.ResetMotionHistory();
                 timeline = _state.AnimationClock.SeekTime(playback.Duration);
             }
         }
@@ -294,6 +297,7 @@ internal sealed class SceneAnimationController(SceneAnimationState _state, IScen
         _state.AnimationClock.SetLooping(looping);
         if (_state.AnimationPlayback is { } playback && _state.AnimationClock.CurrentTimeSeconds >= playback.Duration)
         {
+            playback.ResetMotionHistory();
             ApplyAnimationTime(_state.AnimationClock.SeekTime(playback.Duration));
         }
     }

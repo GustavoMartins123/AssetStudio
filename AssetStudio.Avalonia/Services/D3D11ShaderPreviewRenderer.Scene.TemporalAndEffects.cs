@@ -755,6 +755,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private readonly Scene3DMotionHistoryTracker _motionTracker = new();
         private readonly Dictionary<int, TemporalAntialiasingCameraState> _cameraTaaStates = new();
+        private readonly Dictionary<Scene3DAssetRef, int> _cameraIds = new();
+        private readonly Dictionary<int, (int X, int Y, int W, int H)> _cameraViewportRects = new();
+        private int _nextCameraId = 1;
         private readonly Scene3DTerrainVegetationBatcher _vegetationBatcher = new();
         private readonly Scene3DSceneVfxIntegrator _sceneVfxIntegrator = new();
         private readonly List<VolumetricLocalLightSample> _volumetricLocalLightsScratch = new(32);
@@ -831,6 +834,41 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private int ResolveActiveCameraId(SceneFrameContext frameCtx) =>
+            ResolveActiveCameraId(frameCtx.SceneLighting?.Camera);
+
+        private int ResolveActiveCameraId(Scene3DCameraInfo? camera)
+        {
+            var src = camera?.Source ?? Scene3DAssetRef.Empty;
+            if (!src.IsValid)
+            {
+                return 0;
+            }
+            if (!_cameraIds.TryGetValue(src, out int id))
+            {
+                id = _nextCameraId++;
+                _cameraIds[src] = id;
+            }
+            return id;
+        }
+
+        private void ResetAutoExposureForCameraId(int cameraId)
+        {
+            if (cameraId == 0)
+            {
+                ResetAutoExposureHistory(Scene3DAssetRef.Empty);
+                return;
+            }
+            foreach (var (camRef, id) in _cameraIds)
+            {
+                if (id == cameraId)
+                {
+                    ResetAutoExposureHistory(camRef);
+                    return;
+                }
+            }
+        }
+
         public void NotifyCameraCut(int? cameraId = null)
         {
             _motionTracker.NotifyCameraCut(cameraId);
@@ -840,6 +878,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     taa.Reset();
                 }
+                ResetAutoExposureForCameraId(cameraId.Value);
             }
             else
             {
@@ -847,30 +886,73 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     taa.Reset();
                 }
+                ResetAutoExposureHistory();
+            }
+            _hasPrevFrameViewProj = false;
+            if (!cameraId.HasValue || cameraId.Value == _motionTracker.ActiveCamera.CameraId)
+            {
+                _walkAvatarHasPrevFrame = false;
             }
             _volumetricFroxelHistoryValid = false;
+            _volumetricFogHasWrittenCurrent = false;
+            _volumetricFogHasPrevMedium = false;
             _ssrHistoryValid = false;
+            InvalidateGpuOcclusionHistory();
         }
 
         public void NotifySceneSwap()
         {
             _motionTracker.NotifySceneSwap();
+            _cameraIds.Clear();
+            _cameraViewportRects.Clear();
+            _nextCameraId = 1;
             foreach (var taa in _cameraTaaStates.Values)
             {
                 taa.Reset();
             }
+            _hasPrevFrameViewProj = false;
+            _walkAvatarHasPrevFrame = false;
+            ResetAutoExposureHistory();
+            InvalidateGpuOcclusionHistory();
             _volumetricFroxelHistoryValid = false;
+            _volumetricFogHasWrittenCurrent = false;
+            _volumetricFogHasPrevMedium = false;
             _ssrHistoryValid = false;
         }
 
-        public void NotifyViewportResize(int width, int height, int cameraId = 0)
+        public void NotifyViewportResize(int width, int height, int cameraId = 0) =>
+            NotifyViewportResize(0, 0, width, height, cameraId);
+
+        public void NotifyViewportResize(int x, int y, int width, int height, int cameraId = 0)
         {
-            _motionTracker.NotifyViewportResize(cameraId, width, height);
-            if (_cameraTaaStates.TryGetValue(cameraId, out var taa) && (taa.Width != width || taa.Height != height))
+            _motionTracker.NotifyViewportResize(cameraId, x, y, width, height);
+            if (cameraId < 0)
             {
-                taa.Reset();
+                _cameraViewportRects.Clear();
+                foreach (var taa in _cameraTaaStates.Values)
+                {
+                    taa.Reset();
+                }
+                ResetAutoExposureHistory();
             }
+            else
+            {
+                _cameraViewportRects[cameraId] = (x, y, width, height);
+                if (_cameraTaaStates.TryGetValue(cameraId, out var taa))
+                {
+                    taa.Reset();
+                }
+                ResetAutoExposureForCameraId(cameraId);
+            }
+            _hasPrevFrameViewProj = false;
+            if (cameraId < 0 || cameraId == _motionTracker.ActiveCamera.CameraId)
+            {
+                _walkAvatarHasPrevFrame = false;
+            }
+            InvalidateGpuOcclusionHistory();
             _volumetricFroxelHistoryValid = false;
+            _volumetricFogHasWrittenCurrent = false;
+            _volumetricFogHasPrevMedium = false;
             _ssrHistoryValid = false;
         }
 
@@ -888,11 +970,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             AdvanceResidencyFrame();
             _computeDispatchCoordinator?.BeginFrame();
+            var unjitteredProj = frameCtx.UnjitteredProjection;
             var taa = GetOrCreateCameraTaaState(cameraId);
             var prevCam = _motionTracker.GetOrCreateCamera(cameraId);
             bool cameraStatic = prevCam.HasValidHistory
                 && Vec3.DistanceSquared(prevCam.CurrentEye, frameCtx.Eye) < 1e-6f
-                && prevCam.CurrentView == frameCtx.View;
+                && prevCam.CurrentView == frameCtx.View
+                && prevCam.CurrentNonJitteredProjection == unjitteredProj;
 
             bool taaConvergedStatic = !forceCut
                 && _enableCameraTaaJitter
@@ -901,19 +985,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && taa.Width == Math.Max(1, frameCtx.Width)
                 && taa.Height == Math.Max(1, frameCtx.Height)
                 && taa.ConvergedFrames >= Math.Max(1, taa.SampleCount);
-            var jitterPx = !_enableCameraTaaJitter
-                ? Vec2.Zero
-                : taaConvergedStatic
-                    ? taa.CurrentJitterPixels
-                    : taa.AdvanceFrame(frameCtx.Width, frameCtx.Height, forceCut, cameraStatic);
+            if (_enableCameraTaaJitter && !taaConvergedStatic)
+            {
+                taa.AdvanceFrame(frameCtx.Width, frameCtx.Height, forceCut, cameraStatic);
+            }
             var jitteredProj = _enableCameraTaaJitter
-                ? taa.ApplyJitterToProjection(in frameCtx.RenderProjection)
-                : frameCtx.RenderProjection;
+                ? taa.ApplyJitterToProjection(in unjitteredProj)
+                : unjitteredProj;
 
             var camState = _motionTracker.BeginCameraFrame(
                 cameraId,
                 in frameCtx.View,
-                in frameCtx.RenderProjection,
+                in unjitteredProj,
                 in jitteredProj,
                 frameCtx.Eye,
                 frameCtx.Width,
@@ -921,16 +1004,47 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _enableCameraTaaJitter ? taa.CurrentJitterUv : Vec2.Zero,
                 forceCut);
 
-            if (camState.WasCutThisFrame)
+            if (_enableCameraTaaJitter)
+            {
+                frameCtx.RenderProjection = jitteredProj;
+                frameCtx.ViewProj = camState.CurrentViewProj;
+                frameCtx.InvViewProj = camState.CurrentInvViewProj;
+                frameCtx.CurrentJitterUv = camState.CurrentJitterUv;
+                frameCtx.PreviousJitterUv = camState.PreviousJitterUv;
+            }
+            else
+            {
+                frameCtx.CurrentJitterUv = Vec2.Zero;
+                frameCtx.PreviousJitterUv = Vec2.Zero;
+            }
+            frameCtx.UnjitteredViewProj = camState.CurrentNonJitteredViewProj;
+            frameCtx.InvUnjitteredViewProj = Mat4.Invert(camState.CurrentNonJitteredViewProj, out var invUnjit)
+                ? invUnjit
+                : Mat4.Identity;
+            frameCtx.PrevUnjitteredViewProj = camState.PreviousNonJitteredViewProj;
+
+            if (camState.WasCutThisFrame || _motionTracker.DidSwitchCameraThisFrame)
             {
                 _volumetricFroxelHistoryValid = false;
+                _volumetricFogHasWrittenCurrent = false;
+                _volumetricFogHasPrevMedium = false;
                 _ssrHistoryValid = false;
+                InvalidateGpuOcclusionHistory();
+                if (_motionTracker.DidSwitchCameraThisFrame)
+                {
+                    _hasPrevFrameViewProj = false;
+                }
             }
 
             _activeHdrpWaterState = _hdrpWaterSurface != null
                 ? _hdrpWaterSurface.EvaluateCameraState(frameCtx.Eye)
                 : Scene3DHdrpWaterCameraState.Disabled;
 
+            UpdateActiveApvShaderParams(frameCtx);
+        }
+
+        private void UpdateActiveApvShaderParams(SceneFrameContext frameCtx)
+        {
             _activeApvShaderParams = frameCtx.ApvActive && _adaptiveProbeVolume is { IsValid: true } apv
                 ? apv.BuildShaderSamplingParameters(1f)
                 : new AdaptiveProbeVolumeShaderParams(
@@ -1104,7 +1218,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 switch (s.Kind)
                 {
                     case TemporalOrEffectPatchKind.PrevViewProj:
-                        WriteMatrixInto(dest, s.Offset, s.Rows, s.Columns, in cam.PreviousViewProj);
+                        WriteMatrixInto(dest, s.Offset, s.Rows, s.Columns, in cam.PreviousNonJitteredViewProj);
                         break;
                     case TemporalOrEffectPatchKind.PrevInvViewProj:
                         WriteMatrixInto(dest, s.Offset, s.Rows, s.Columns, in cam.PreviousInvViewProj);
@@ -1227,10 +1341,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 cache.HasInverseWorld = true;
             }
 
-            ulong instanceKey = Scene3DMotionHistoryTracker.ComputeInstanceKey(
-                drawCtx.Draw.MeshKey,
-                drawCtx.Draw.ItemIndex,
-                drawCtx.Draw.MaterialKey);
+            ulong instanceKey = drawCtx.Draw.StableInstanceKey != 0
+                ? drawCtx.Draw.StableInstanceKey
+                : Scene3DMotionHistoryTracker.ComputeInstanceKey(
+                    drawCtx.Draw.MeshKey,
+                    drawCtx.Draw.ItemIndex,
+                    0);
 
             _motionTracker.ResolveInstancePreviousMatrices(
                 instanceKey,
@@ -1321,35 +1437,61 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var historyHandle = graph.GetOrCreatePersistentTexture("SsrTemporalHistory", historyDesc, out bool recreated);
             var historyGpu = graph.ResolveTexture(historyHandle);
 
+            var prevDepthDesc = new RenderGraphTextureDesc(
+                Width: Math.Max(1, frameCtx.Width),
+                Height: Math.Max(1, frameCtx.Height),
+                Format: PreviewTextureFormat.Depth32Float,
+                Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
+                IncludeStencil: _depthTargetHasStencil);
+            var prevDepthHandle = graph.GetOrCreatePersistentTexture("SsrTemporalPrevDepth", prevDepthDesc, out bool prevDepthRecreated);
+            var prevDepthGpu = graph.ResolveTexture(prevDepthHandle);
+
             var cam = _motionTracker.ActiveCamera;
-            bool hasTemporalHistory = _ssrHistoryValid && !recreated && !cam.WasCutThisFrame;
+            bool hasTemporalHistory = _ssrHistoryValid && !recreated && !prevDepthRecreated && !cam.WasCutThisFrame;
             float screenMotionPixels = 0f;
             if (hasTemporalHistory)
             {
+                float nearView = MathF.Max(frameCtx.Near, 1e-4f);
+                float farView = MathF.Max(frameCtx.Far, nearView + 1e-3f);
+                float midView = MathF.Sqrt(nearView * farView);
+                ReadOnlySpan<float> sampleViewDepths = [nearView, midView, farView];
                 ReadOnlySpan<Vec2> sampleNdcs =
                 [
-                    Vec2.Zero,
-                    new(-0.5f, -0.5f),
-                    new(0.5f, -0.5f),
-                    new(-0.5f, 0.5f),
-                    new(0.5f, 0.5f)
+                    new(-1f, -1f),
+                    new(1f, -1f),
+                    new(-1f, 1f),
+                    new(1f, 1f),
+                    Vec2.Zero
                 ];
-                for (int i = 0; i < sampleNdcs.Length; i++)
+                for (int d = 0; d < sampleViewDepths.Length; d++)
                 {
-                    var refNdc = sampleNdcs[i];
-                    var refClip = Vec4.Transform(new Vec4(refNdc.X, refNdc.Y, 0.5f, 1f), frameCtx.InvViewProj);
-                    if (!float.IsFinite(refClip.W) || MathF.Abs(refClip.W) <= 1e-6f)
-                        continue;
-                    var refWorld = new Vec3(refClip.X, refClip.Y, refClip.Z) / refClip.W;
-                    var prevClip = Vec4.Transform(new Vec4(refWorld, 1f), cam.PreviousViewProj);
-                    if (!float.IsFinite(prevClip.W) || MathF.Abs(prevClip.W) <= 1e-6f)
-                        continue;
-                    float dx = (prevClip.X / prevClip.W - refNdc.X) * (frameCtx.Width * 0.5f);
-                    float dy = (prevClip.Y / prevClip.W - refNdc.Y) * (frameCtx.Height * 0.5f);
-                    float dist = MathF.Sqrt(dx * dx + dy * dy);
-                    if (float.IsFinite(dist) && dist > screenMotionPixels)
+                    var clipDepth = Vec4.Transform(new Vec4(0f, 0f, -sampleViewDepths[d], 1f), frameCtx.UnjitteredProjection);
+                    if (!float.IsFinite(clipDepth.W) || MathF.Abs(clipDepth.W) <= 1e-6f)
                     {
-                        screenMotionPixels = dist;
+                        continue;
+                    }
+                    float ndcZ = clipDepth.Z / clipDepth.W;
+                    if (!float.IsFinite(ndcZ))
+                    {
+                        continue;
+                    }
+                    for (int i = 0; i < sampleNdcs.Length; i++)
+                    {
+                        var refNdc = sampleNdcs[i];
+                        var refClip = Vec4.Transform(new Vec4(refNdc.X, refNdc.Y, ndcZ, 1f), frameCtx.InvUnjitteredViewProj);
+                        if (!float.IsFinite(refClip.W) || MathF.Abs(refClip.W) <= 1e-6f)
+                            continue;
+                        var refWorld = new Vec3(refClip.X, refClip.Y, refClip.Z) / refClip.W;
+                        var prevClip = Vec4.Transform(new Vec4(refWorld, 1f), cam.PreviousNonJitteredViewProj);
+                        if (!float.IsFinite(prevClip.W) || MathF.Abs(prevClip.W) <= 1e-6f)
+                            continue;
+                        float dx = (prevClip.X / prevClip.W - refNdc.X) * (frameCtx.Width * 0.5f);
+                        float dy = (prevClip.Y / prevClip.W - refNdc.Y) * (frameCtx.Height * 0.5f);
+                        float dist = MathF.Sqrt(dx * dx + dy * dy);
+                        if (float.IsFinite(dist) && dist > screenMotionPixels)
+                        {
+                            screenMotionPixels = dist;
+                        }
                     }
                 }
             }
@@ -1372,7 +1514,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 TemporalHistoryTexture: historyGpu,
                 HasTemporalHistory: hasTemporalHistory,
                 TemporalStabilityWeight: stabilityWeight,
-                PreviousViewProj: cam.PreviousViewProj);
+                PreviousViewProj: cam.PreviousViewProj,
+                PrevDepthTexture: prevDepthGpu);
             LastSsrSceneInputs = inputs;
             return inputs;
         }
@@ -1460,7 +1603,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 float minSpeed = MathF.Max(0.05f, MathF.Min(
                     MathF.Max(0f, exp.AdaptationSpeedDarkToLight),
                     MathF.Max(0f, exp.AdaptationSpeedLightToDark)));
-                if (MathF.Exp(-minSpeed * expHistory.ElapsedAdaptationTime) > 1e-3f)
+                if (MathF.Pow(2f, -minSpeed * expHistory.ElapsedAdaptationTime) > 1e-3f)
                 {
                     HasUnconvergedTemporalState = true;
                     return;
@@ -1491,6 +1634,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _sceneRenderGraph?.Dispose();
             _sceneRenderGraph = null;
             _cameraTaaStates.Clear();
+            _cameraIds.Clear();
+            _cameraViewportRects.Clear();
+            _nextCameraId = 1;
             _volumetricLocalLightsScratch.Clear();
             _volumetricFroxelHistoryValid = false;
             _ssrHistoryValid = false;

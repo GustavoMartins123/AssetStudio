@@ -210,6 +210,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     && cached.TileSize == tileSize
                     && cached.SlopeBias == slopeBias
                     && cached.CullingMask == dirCullingMask
+                    && cached.RenderingLayers == dirRenderingLayers
                     && cached.HalfExtent == halfExtent
                     && cached.Cx == cx
                     && cached.Cy == cy
@@ -429,6 +430,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             TileSize = tileSize,
                             SlopeBias = slopeBias,
                             CullingMask = dirCullingMask,
+                            RenderingLayers = dirRenderingLayers,
                             HalfExtent = _hdrpCascadeHalfExtentScratch[c],
                             Cx = _hdrpCascadeCxScratch[c],
                             Cy = _hdrpCascadeCyScratch[c],
@@ -960,12 +962,56 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var camForward = NormalizeDirectionOrDefault(new Vec3(-view.M13, -view.M23, -view.M33), Vec3.UnitZ);
             if (PipelineUniformContext.IsOrthographic(projection))
             {
-                float halfW = 1f / MathF.Max(1e-4f, MathF.Abs(projection.M11));
-                float halfH = 1f / MathF.Max(1e-4f, MathF.Abs(projection.M22));
+                float signedInvM11 = 1f / (MathF.Abs(projection.M11) > 1e-4f ? projection.M11 : (projection.M11 < 0f ? -1e-4f : 1e-4f));
+                float signedInvM22 = 1f / (MathF.Abs(projection.M22) > 1e-4f ? projection.M22 : (projection.M22 < 0f ? -1e-4f : 1e-4f));
                 float centerDist = 0.5f * (sliceNear + sliceFar);
                 float halfDepth = 0.5f * (sliceFar - sliceNear);
-                centerRWS = camForward * centerDist;
-                radius = MathF.Sqrt(halfW * halfW + halfH * halfH + halfDepth * halfDepth);
+                float shiftX = -projection.M41 * signedInvM11;
+                float shiftY = -projection.M42 * signedInvM22;
+                var camRight = NormalizeDirectionOrDefault(new Vec3(view.M11, view.M21, view.M31), Vec3.UnitX);
+                var camUp = NormalizeDirectionOrDefault(new Vec3(view.M12, view.M22, view.M32), Vec3.UnitY);
+                centerRWS = camRight * shiftX + camUp * shiftY + camForward * centerDist;
+                radius = MathF.Sqrt(signedInvM11 * signedInvM11 + signedInvM22 * signedInvM22 + halfDepth * halfDepth);
+                return;
+            }
+
+            bool isOblique = MathF.Abs(projection.M31) > 1e-4f || MathF.Abs(projection.M32) > 1e-4f;
+            if (isOblique)
+            {
+                var camRight = NormalizeDirectionOrDefault(new Vec3(view.M11, view.M21, view.M31), Vec3.UnitX);
+                var camUp = NormalizeDirectionOrDefault(new Vec3(view.M12, view.M22, view.M32), Vec3.UnitY);
+                float signedInvM11 = 1f / (MathF.Abs(projection.M11) > 1e-4f ? projection.M11 : (projection.M11 < 0f ? -1e-4f : 1e-4f));
+                float signedInvM22 = 1f / (MathF.Abs(projection.M22) > 1e-4f ? projection.M22 : (projection.M22 < 0f ? -1e-4f : 1e-4f));
+                float m34Sign = projection.M34 < 0f ? -1f : 1f;
+                Span<Vec3> viewCorners = stackalloc Vec3[8];
+                int idx = 0;
+                var viewCenter = Vec3.Zero;
+                for (int ix = 0; ix < 2; ix++)
+                {
+                    float nx = ix == 0 ? -1f : 1f;
+                    for (int iy = 0; iy < 2; iy++)
+                    {
+                        float ny = iy == 0 ? -1f : 1f;
+                        for (int iz = 0; iz < 2; iz++)
+                        {
+                            float d = iz == 0 ? sliceNear : sliceFar;
+                            float vx = (nx - m34Sign * projection.M31) * d * signedInvM11;
+                            float vy = (ny - m34Sign * projection.M32) * d * signedInvM22;
+                            var vc = new Vec3(vx, vy, d);
+                            viewCorners[idx++] = vc;
+                            viewCenter += vc;
+                        }
+                    }
+                }
+                viewCenter *= 0.125f;
+                float maxDistSq = 0f;
+                for (int i = 0; i < 8; i++)
+                {
+                    float dSq = Vec3.DistanceSquared(viewCenter, viewCorners[i]);
+                    if (dSq > maxDistSq) maxDistSq = dSq;
+                }
+                centerRWS = camRight * viewCenter.X + camUp * viewCenter.Y + camForward * viewCenter.Z;
+                radius = MathF.Sqrt(maxDistSq);
                 return;
             }
 

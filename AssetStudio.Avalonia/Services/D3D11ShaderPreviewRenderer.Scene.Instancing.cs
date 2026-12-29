@@ -474,7 +474,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     if (!hasPrevMatrices)
                                     {
                                         var invW = ResolvePerDrawMatrix(PerDrawMatrixKind.WorldToObject, ref matCache, view, projection);
-                                        ulong instanceKey = Scene3DMotionHistoryTracker.ComputeInstanceKey(item.MeshKey, item.ItemIndex, item.MaterialKey);
+                                        ulong instanceKey = item.StableInstanceKey != 0
+                                            ? item.StableInstanceKey
+                                            : Scene3DMotionHistoryTracker.ComputeInstanceKey(item.MeshKey, item.ItemIndex, 0);
                                         _motionTracker.ResolveInstancePreviousMatrices(instanceKey, in matCache.World, in invW, out prevM, out prevMi);
                                         hasPrevMatrices = true;
                                     }

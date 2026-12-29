@@ -202,6 +202,7 @@ namespace AssetStudio.Avalonia
         private bool walkStatusLastGravityGated;
         private bool walkStatusLastBoundaryClamped;
         private bool walkTeleportPending;
+        private int _walkTeleportGeneration;
         private System.Numerics.Vector3 walkTeleportTargetFeet;
         private System.Numerics.Vector3 walkTeleportTargetMin;
         private System.Numerics.Vector3 walkTeleportTargetMax;
@@ -1058,6 +1059,7 @@ namespace AssetStudio.Avalonia
                 out float facingYawRadians);
 
             sceneWalkController.Teleport(targetFeet, yawRadians: facingYawRadians, pitchRadians: -0.18f);
+            _walkTeleportGeneration++;
             PublishLiveWalkFeetForBackground(targetFeet);
             UpdateWalkVisualMeshBubbleIfNeeded(snapshot, vm, centerOverride: targetFeet, allowAsync: true);
             sceneWalkController.ReconcileAfterColliderSwap(sceneColliderIndex, filter);
@@ -1136,6 +1138,7 @@ namespace AssetStudio.Avalonia
                 out float facingYawRadians);
 
             sceneWalkController.Teleport(targetFeet, yawRadians: facingYawRadians, pitchRadians: -0.18f);
+            _walkTeleportGeneration++;
             PublishLiveWalkFeetForBackground(targetFeet);
             sceneWalkController.ReconcileAfterColliderSwap(index, filter);
             sceneWalkCharacterAnimator?.NotifyColliderTransition();
@@ -2081,6 +2084,7 @@ namespace AssetStudio.Avalonia
             {
                 _camera.FocusScene(activeSceneSnapshot, activeSceneViewModel, SceneAspect);
                 activeSceneViewModel.SelectedCamera = Scene3DCameraChoice.Studio;
+                _walkTeleportGeneration++;
                 if (IsWalkModeActive)
                 {
                     var filter = GetActiveWalkColliderFilter();
@@ -2088,9 +2092,9 @@ namespace AssetStudio.Avalonia
                     PublishLiveWalkFeetForBackground(sceneWalkController.FeetPosition);
                     UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, activeSceneViewModel, allowAsync: true, allowAsyncInitialBuild: true);
                     sceneWalkController.InvalidateGroundSupport();
-                    PublishWalkCollisionProtection(activeSceneSnapshot, force: true);
                     EnsureSceneFlyTimerRunning();
                 }
+                PublishWalkCollisionProtection(activeSceneSnapshot, force: true);
                 RefreshScene3DShaderCameraNow();
                 MarkSceneShaderDirty();
                 RequestNextFrameRendering();
@@ -3451,7 +3455,10 @@ namespace AssetStudio.Avalonia
                     lastPublishedWalkSnapshot = null;
                     protectedWalkRegionKeys.Clear();
                     protectedWalkBundlePaths.Clear();
-                    WalkCollisionEnvelopeChanged?.Invoke(default, protectedWalkRegionKeys, protectedWalkBundlePaths);
+                    WalkCollisionEnvelopeChanged?.Invoke(
+                        default(AssetStudio.Models.WalkCollisionEnvelope) with { TeleportGeneration = _walkTeleportGeneration },
+                        protectedWalkRegionKeys,
+                        protectedWalkBundlePaths);
                 }
                 return;
             }
@@ -3553,6 +3560,7 @@ namespace AssetStudio.Avalonia
             lastPublishedWalkRegionCount = protectedWalkRegionKeys.Count;
             lastPublishedWalkRegionHash = regionHash;
             lastPublishedWalkSnapshot = snapshot;
+            env = env with { TeleportGeneration = _walkTeleportGeneration };
             WalkCollisionEnvelopeChanged?.Invoke(env, protectedWalkRegionKeys, protectedWalkBundlePaths);
         }
 

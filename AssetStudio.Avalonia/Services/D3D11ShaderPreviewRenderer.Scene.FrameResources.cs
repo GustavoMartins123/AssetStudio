@@ -211,6 +211,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (!_frameTargets.Matches(width, height, effectiveLinear, unifiedMode, needStencil))
             {
                 InvalidateGpuOcclusionHistory();
+                NotifyViewportResize(width, height, cameraId: -1);
                 _decalTargets.Clear();
                 _target = default;
                 _depthTexture = default;

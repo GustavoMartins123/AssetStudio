@@ -842,6 +842,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var ssr = frameCtx.AdvancedPostFx.ScreenSpaceReflection;
             if (!ssr.IsActive)
             {
+                _ssrHistoryValid = false;
                 return;
             }
 
@@ -928,14 +929,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, ssrInputs.NormalRoughnessTexture);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, albedoOrG0Tex);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, skyCube);
+            var prevDepthTex = ssrInputs.HasTemporalHistory && ssrInputs.PrevDepthTexture.IsValid
+                ? ssrInputs.PrevDepthTexture
+                : EnsureHdrpBlack2D();
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 5, historyTex);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 6, specularOrG2Tex);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 7, prevDepthTex);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
             _device.DrawVertices(3);
             _device.ClearBindings();
             if (ssrInputs.TemporalHistoryTexture.IsValid)
             {
                 _device.CopyColor(_target, ssrInputs.TemporalHistoryTexture, resolveMultisample: false);
+                if (ssrInputs.PrevDepthTexture.IsValid && _depthTexture.IsValid)
+                {
+                    _device.CopyColor(_depthTexture, ssrInputs.PrevDepthTexture, resolveMultisample: false);
+                }
                 _ssrHistoryValid = true;
             }
             LastFrameSsrActive = true;

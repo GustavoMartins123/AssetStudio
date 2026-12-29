@@ -1235,7 +1235,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             ApplyAdaptiveProbeVolumeToFrame(frameCtx);
             EnsureLppvGpuVolumesBuilt();
-            UpdateTemporalAndEffectsFrameState(frameCtx);
+            UpdateTemporalAndEffectsFrameState(frameCtx, ResolveActiveCameraId(frameCtx));
 
             // Environment Reflection Priority:
             // 1. Custom / Generated baked cubemap set via SetEnvironmentReflection

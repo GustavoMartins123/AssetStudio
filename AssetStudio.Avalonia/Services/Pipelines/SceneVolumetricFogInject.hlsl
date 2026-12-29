@@ -270,8 +270,8 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 radiance = 0.0.xxx;
     float visibility = 1.0;
     float start = CameraPosAndNear.w;
-    float3 prevSliceRadiance = 0.0.xxx;
-    float prevSliceVis = 1.0;
+    float expRatio = (isfinite(PrevCamForward.w) && PrevCamForward.w > 0.0) ? PrevCamForward.w : 1.0;
+    const float maxHalf = 65504.0;
 
     [loop]
     for (uint z = 0; z < (uint)GridSize.z; ++z)
@@ -279,6 +279,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float sliceEnd = SliceDistance((z + 1) * GridSize.w, CameraPosAndNear.w, Medium.w, Scattering.y);
         float midDist = 0.5 * (start + sliceEnd);
         float stepLen = max(sliceEnd - start, 0.0);
+        float3 pStart = origin + dir * start;
         float3 p = origin + dir * midDist;
 
         float h = p.y - Medium.y;
@@ -300,46 +301,84 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 localScatter = EvaluateLocalLights(p, dir, aniso);
         float3 scatter = (ambientBase + directScatter + localScatter) * albedo * expScale;
 
-        float halfStep = exp(-0.5 * ext * stepLen);
-        float3 midRadiance = radiance + visibility * (1.0 - halfStep) * scatter;
-        float midVis = visibility * halfStep;
+        float currHalfTr = saturate(exp(-0.5 * ext * stepLen));
+        float3 rawHalfEmit = (1.0 - currHalfTr) * scatter;
+        float3 currHalfEmit = float3(
+            isfinite(rawHalfEmit.x) ? clamp(rawHalfEmit.x, 0.0, maxHalf) : 0.0,
+            isfinite(rawHalfEmit.y) ? clamp(rawHalfEmit.y, 0.0, maxHalf) : 0.0,
+            isfinite(rawHalfEmit.z) ? clamp(rawHalfEmit.z, 0.0, maxHalf) : 0.0);
 
-        float4 currentVal = float4(max(midRadiance, 0.0.xxx), saturate(midVis));
+        float3 blendedHalfEmit = currHalfEmit;
+        float blendedHalfTr = currHalfTr;
 
         if (histWeight > 0.0)
         {
-            float4 prevClip = mul(float4(p, 1.0), PrevViewProj);
-            if (isfinite(prevClip.w) && prevClip.w > 1e-6)
+            float4 prevClipMid = mul(float4(p, 1.0), PrevViewProj);
+            if (isfinite(prevClipMid.w) && prevClipMid.w > 1e-6)
             {
-                float2 prevUv = prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5;
-                float prevDist = ScreenAndOrtho.w > 0.5
+                float2 prevUvMid = prevClipMid.xy / prevClipMid.w * float2(0.5, -0.5) + 0.5;
+                float prevDistMid = ScreenAndOrtho.w > 0.5
                     ? dot(p - PrevCameraPosAndFar.xyz, PrevCamForward.xyz)
                     : length(p - PrevCameraPosAndFar.xyz);
-                if (all(prevUv >= 0.0) && all(prevUv <= 1.0)
-                    && prevDist >= PrevMediumAndDistrib.x && prevDist <= PrevMediumAndDistrib.y)
+                if (all(prevUvMid >= 0.0) && all(prevUvMid <= 1.0)
+                    && prevDistMid >= PrevMediumAndDistrib.x && prevDistMid <= PrevMediumAndDistrib.y)
                 {
-                    float prevT = InverseSliceDistance(prevDist, PrevMediumAndDistrib.x, PrevMediumAndDistrib.y, PrevMediumAndDistrib.z);
-                    float4 hist = PrevFroxelHistory.SampleLevel(LinearClamp, float3(prevUv, prevT), 0.0);
-                    if (all(isfinite(hist)))
+                    float prevTMid = InverseSliceDistance(prevDistMid, PrevMediumAndDistrib.x, PrevMediumAndDistrib.y, PrevMediumAndDistrib.z);
+                    float4 histMid = PrevFroxelHistory.SampleLevel(LinearClamp, float3(prevUvMid, prevTMid), 0.0);
+                    bool histMidValid = all(isfinite(histMid))
+                        && all(histMid.rgb >= 0.0) && all(histMid.rgb <= maxHalf)
+                        && histMid.a >= 0.0 && histMid.a <= 1.0;
+
+                    float4 histStart = float4(0.0, 0.0, 0.0, 1.0);
+                    bool histStartValid = false;
+                    float prevDistStart = ScreenAndOrtho.w > 0.5
+                        ? dot(pStart - PrevCameraPosAndFar.xyz, PrevCamForward.xyz)
+                        : length(pStart - PrevCameraPosAndFar.xyz);
+                    if (z == 0u && prevDistStart <= PrevMediumAndDistrib.x + 1e-4)
                     {
-                        float3 loRgb = min(prevSliceRadiance, currentVal.rgb) * 0.85;
-                        float3 hiRgb = max(prevSliceRadiance, currentVal.rgb) * 1.15 + 0.001;
-                        float loA = min(prevSliceVis, currentVal.a) - 0.05;
-                        float hiA = max(prevSliceVis, currentVal.a) + 0.05;
-                        hist.rgb = clamp(hist.rgb, loRgb, hiRgb);
-                        hist.a = clamp(hist.a, saturate(loA), saturate(hiA));
-                        currentVal = lerp(currentVal, hist, histWeight);
+                        histStartValid = true;
+                    }
+                    else
+                    {
+                        float4 prevClipStart = mul(float4(pStart, 1.0), PrevViewProj);
+                        if (isfinite(prevClipStart.w) && prevClipStart.w > 1e-6)
+                        {
+                            float2 prevUvStart = prevClipStart.xy / prevClipStart.w * float2(0.5, -0.5) + 0.5;
+                            if (all(prevUvStart >= 0.0) && all(prevUvStart <= 1.0)
+                                && prevDistStart >= PrevMediumAndDistrib.x && prevDistStart <= PrevMediumAndDistrib.y)
+                            {
+                                float prevTStart = InverseSliceDistance(prevDistStart, PrevMediumAndDistrib.x, PrevMediumAndDistrib.y, PrevMediumAndDistrib.z);
+                                histStart = PrevFroxelHistory.SampleLevel(LinearClamp, float3(prevUvStart, prevTStart), 0.0);
+                                histStartValid = all(isfinite(histStart))
+                                    && all(histStart.rgb >= 0.0) && all(histStart.rgb <= maxHalf)
+                                    && histStart.a >= 0.0 && histStart.a <= 1.0;
+                            }
+                        }
+                    }
+
+                    if (histMidValid && histStartValid && histStart.a > 1e-4)
+                    {
+                        float histHalfTr = saturate(histMid.a / histStart.a);
+                        float3 histDelta = max(histMid.rgb - histStart.rgb, 0.0.xxx) * expRatio;
+                        float3 histHalfEmit = clamp(histDelta / histStart.a, 0.0.xxx, maxHalf.xxx);
+                        float radErr = length(histHalfEmit - currHalfEmit);
+                        float radScale = length(histHalfEmit) + length(currHalfEmit);
+                        float radAgree = (radScale > 0.0) ? saturate(1.0 - radErr / radScale) : 1.0;
+                        float trAgree = saturate(1.0 - abs(histHalfTr - currHalfTr));
+                        float effWeight = histWeight * radAgree * trAgree;
+                        blendedHalfEmit = clamp(lerp(currHalfEmit, histHalfEmit, effWeight), 0.0.xxx, maxHalf.xxx);
+                        blendedHalfTr = saturate(lerp(currHalfTr, histHalfTr, effWeight));
                     }
                 }
             }
         }
 
-        Fog[uint3(id.xy, z)] = currentVal;
-        prevSliceRadiance = currentVal.rgb;
-        prevSliceVis = currentVal.a;
+        float3 midRadiance = clamp(radiance + visibility * blendedHalfEmit, 0.0.xxx, maxHalf.xxx);
+        float midVis = saturate(visibility * blendedHalfTr);
+        Fog[uint3(id.xy, z)] = float4(midRadiance, midVis);
 
-        radiance = midRadiance + midVis * (1.0 - halfStep) * scatter;
-        visibility = midVis * halfStep;
+        radiance = clamp(midRadiance + midVis * blendedHalfEmit, 0.0.xxx, maxHalf.xxx);
+        visibility = saturate(midVis * blendedHalfTr);
         start = sliceEnd;
     }
 }

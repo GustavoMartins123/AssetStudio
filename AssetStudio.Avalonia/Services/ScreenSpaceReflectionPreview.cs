@@ -39,7 +39,8 @@ internal readonly record struct ScreenSpaceReflectionSceneInputs(
     GpuTextureHandle TemporalHistoryTexture,
     bool HasTemporalHistory,
     float TemporalStabilityWeight,
-    NumericsMatrix PreviousViewProj);
+    NumericsMatrix PreviousViewProj,
+    GpuTextureHandle PrevDepthTexture = default);
 
 internal static class ScreenSpaceReflectionPreview
 {

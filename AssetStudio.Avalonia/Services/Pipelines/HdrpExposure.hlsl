@@ -243,17 +243,27 @@ float4 HdrpAutoExpResolvePs(float4 position : SV_Position, float2 uv : TEXCOORD0
         hi = maxEv;
     }
 
-    ev = clamp(ev, lo, hi) - Limits.w;
-
-    if (Adaptation.x == 0.0)
+    bool evFinite = isfinite(ev);
+    float previous = Previous.Load(int3(0, 0, 0)).w;
+    bool prevFinite = isfinite(previous);
+    if (evFinite)
     {
-        float previous = Previous.Load(int3(0, 0, 0)).w;
+        ev = clamp(ev, lo, hi) - Limits.w;
+        evFinite = isfinite(ev);
+    }
+    if (!evFinite)
+    {
+        ev = prevFinite ? previous : 0.0;
+    }
+
+    if (Adaptation.x == 0.0 && prevFinite)
+    {
         float speed = ev > previous ? Adaptation.z : Adaptation.w;
         if (Adaptation.y > 0.0 && speed > 0.0)
         {
             ev = lerp(previous, ev, 1.0 - exp2(-speed * Adaptation.y));
         }
-        else if (speed > 0.0)
+        else
         {
             ev = previous;
         }
@@ -261,7 +271,14 @@ float4 HdrpAutoExpResolvePs(float4 position : SV_Position, float2 uv : TEXCOORD0
 
     float minBound = min(lo - Limits.w, hi - Limits.w);
     float maxBound = max(lo - Limits.w, hi - Limits.w);
-    ev = clamp(ev, minBound, maxBound);
+    if (isfinite(minBound) && isfinite(maxBound))
+    {
+        ev = clamp(ev, minBound, maxBound);
+    }
+    if (!isfinite(ev))
+    {
+        ev = prevFinite ? previous : 0.0;
+    }
     float denom = max(Meter.y * exp2(ev), 1e-20);
     float multiplier = rcp(denom);
     bool multOk = (multiplier > 0.0) && (multiplier <= 3.402823e38);

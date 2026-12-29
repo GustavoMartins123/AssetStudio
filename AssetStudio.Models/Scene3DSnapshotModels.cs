@@ -40,7 +40,10 @@ public readonly record struct WalkCollisionEnvelope(
     float LookAheadSeconds,
     NumericsVector3 BoundsMin,
     NumericsVector3 BoundsMax,
-    bool IsActive);
+    bool IsActive)
+{
+    public int TeleportGeneration { get; init; }
+}
 
 public sealed record Scene3DTerrainColliderInfo(
     string Name,

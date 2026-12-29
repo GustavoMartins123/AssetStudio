@@ -297,6 +297,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             frameCtx.HdrpSsaoReady = false;
             frameCtx.HdrpBloomTexture = default;
+            UpdateTemporalAndEffectsFrameState(frameCtx, ResolveActiveCameraId(frameCtx));
             PrepareHdrpAutoExposureFrame(frameCtx);
 
             frameCtx.HasHdrpSky = false;
@@ -335,7 +336,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             ApplyAdaptiveProbeVolumeToFrame(frameCtx);
-            UpdateTemporalAndEffectsFrameState(frameCtx);
+            UpdateActiveApvShaderParams(frameCtx);
 
             float reflectionMult = frameCtx.HasHdrpVolumeState
                 ? frameCtx.HdrpVolumeState.IndirectLighting.ReflectionLightingMultiplier

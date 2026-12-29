@@ -183,47 +183,62 @@ internal static class ShadowCascadeMath
             return;
         }
 
-        // Fallback for orthographic or oblique projection matrices: transform the 8 frustum slice corners.
-        Span<Vec3> corners = stackalloc Vec3[8];
-        if (!Mat4.Invert(cameraView * cameraProjection, out var invViewProj))
+        // Compute rotation-invariant bounding spheres in view space for orthographic and oblique projections.
+        if (Mat4.Invert(cameraView, out var invViewFallback))
         {
-            centerWorldLH = Vec3.Zero;
-            radius = MathF.Max(zFar * 0.5f, 1f);
+            var eyeWorld = invViewFallback.Translation;
+            var rightWorld = NormalizeOrDefault(new Vec3(invViewFallback.M11, invViewFallback.M12, invViewFallback.M13), Vec3.UnitX);
+            var upWorld = NormalizeOrDefault(new Vec3(invViewFallback.M21, invViewFallback.M22, invViewFallback.M23), Vec3.UnitY);
+            var forwardWorld = NormalizeOrDefault(new Vec3(-invViewFallback.M31, -invViewFallback.M32, -invViewFallback.M33), -Vec3.UnitZ);
+            bool isOrtho = MathF.Abs(cameraProjection.M34) < 1e-4f && MathF.Abs(cameraProjection.M44 - 1f) < 1e-4f;
+            float signedInvM11 = 1f / (MathF.Abs(cameraProjection.M11) > 1e-5f ? cameraProjection.M11 : (cameraProjection.M11 < 0f ? -1e-5f : 1e-5f));
+            float signedInvM22 = 1f / (MathF.Abs(cameraProjection.M22) > 1e-5f ? cameraProjection.M22 : (cameraProjection.M22 < 0f ? -1e-5f : 1e-5f));
+            if (isOrtho)
+            {
+                float centerDist = 0.5f * (zNear + zFar);
+                float halfDepth = 0.5f * (zFar - zNear);
+                float shiftX = -cameraProjection.M41 * signedInvM11;
+                float shiftY = -cameraProjection.M42 * signedInvM22;
+                centerWorldLH = eyeWorld + rightWorld * shiftX + upWorld * shiftY + forwardWorld * centerDist;
+                radius = MathF.Sqrt(signedInvM11 * signedInvM11 + signedInvM22 * signedInvM22 + halfDepth * halfDepth);
+                return;
+            }
+
+            float m34Sign = cameraProjection.M34 < 0f ? -1f : 1f;
+            Span<Vec3> viewCorners = stackalloc Vec3[8];
+            int idx = 0;
+            var viewAvg = Vec3.Zero;
+            for (int ix = 0; ix < 2; ix++)
+            {
+                float nx = ix == 0 ? -1f : 1f;
+                for (int iy = 0; iy < 2; iy++)
+                {
+                    float ny = iy == 0 ? -1f : 1f;
+                    for (int iz = 0; iz < 2; iz++)
+                    {
+                        float d = iz == 0 ? zNear : zFar;
+                        float vx = (nx - m34Sign * cameraProjection.M31) * d * signedInvM11;
+                        float vy = (ny - m34Sign * cameraProjection.M32) * d * signedInvM22;
+                        var vc = new Vec3(vx, vy, d);
+                        viewCorners[idx++] = vc;
+                        viewAvg += vc;
+                    }
+                }
+            }
+            viewAvg *= 0.125f;
+            float maxDistSq = 0f;
+            for (int i = 0; i < 8; i++)
+            {
+                float dSq = Vec3.DistanceSquared(viewAvg, viewCorners[i]);
+                if (dSq > maxDistSq) maxDistSq = dSq;
+            }
+            centerWorldLH = eyeWorld + rightWorld * viewAvg.X + upWorld * viewAvg.Y + forwardWorld * viewAvg.Z;
+            radius = MathF.Sqrt(maxDistSq);
             return;
         }
 
-        var nearClip = Vec4.Transform(new Vec4(0f, 0f, -zNear, 1f), cameraProjection);
-        var farClip = Vec4.Transform(new Vec4(0f, 0f, -zFar, 1f), cameraProjection);
-        float ndcNear = MathF.Abs(nearClip.W) > 1e-6f ? Math.Clamp(nearClip.Z / nearClip.W, 0f, 1f) : 0f;
-        float ndcFar = MathF.Abs(farClip.W) > 1e-6f ? Math.Clamp(farClip.Z / farClip.W, 0f, 1f) : 1f;
-
-        int idx = 0;
-        var avg = Vec3.Zero;
-        for (int ix = 0; ix < 2; ix++)
-        {
-            float nx = ix == 0 ? -1f : 1f;
-            for (int iy = 0; iy < 2; iy++)
-            {
-                float ny = iy == 0 ? -1f : 1f;
-                for (int iz = 0; iz < 2; iz++)
-                {
-                    float nz = iz == 0 ? ndcNear : ndcFar;
-                    var h = Vec4.Transform(new Vec4(nx, ny, nz, 1f), invViewProj);
-                    var p = MathF.Abs(h.W) > 1e-6f ? new Vec3(h.X, h.Y, h.Z) / h.W : Vec3.Zero;
-                    corners[idx++] = p;
-                    avg += p;
-                }
-            }
-        }
-
-        centerWorldLH = avg * 0.125f;
-        float maxDistSq = 0f;
-        for (int i = 0; i < 8; i++)
-        {
-            float dSq = Vec3.DistanceSquared(centerWorldLH, corners[i]);
-            if (dSq > maxDistSq) maxDistSq = dSq;
-        }
-        radius = MathF.Sqrt(maxDistSq);
+        centerWorldLH = Vec3.Zero;
+        radius = MathF.Max(zFar * 0.5f, 1f);
     }
 
     public static void ComputeBorderAndDistanceFade(

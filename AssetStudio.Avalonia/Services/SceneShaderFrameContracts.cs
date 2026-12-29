@@ -127,6 +127,7 @@ internal readonly record struct Scene3DShaderDraw(
     internal string? LightProbeVolumeOverrideSourceFileName { get; init; }
     internal bool PlanarPassOnly { get; init; }
     internal byte ReflectionProbeUsage { get; init; } = 1;
+    internal ulong StableInstanceKey { get; init; }
 }
 
 internal readonly record struct Scene3DHdrpDecalProjectorDraw(

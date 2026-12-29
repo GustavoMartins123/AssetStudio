@@ -6,6 +6,7 @@ cbuffer PostFxMotionBlurCb : register(b0)
     float4 Params0;   // x=intensity, y=maxVelocity, z=sampleCount, w=minVelocity
     float4 Params1;   // x=invW, y=invH, z=explicitVelX, w=explicitVelY
     float4 Params2;   // x=hasPerObjectMotionTex, y=isReversedZ, z=shutterScale, w=hasCameraHistory
+    float4 Params3;   // x=currentJitterUvX, y=-currentJitterUvY, z=0, w=0
 };
 
 Texture2D<float4> ColorTex : register(t0);
@@ -25,7 +26,8 @@ float4 PostFxMotionBlurPs(float4 position : SV_Position, float2 uv : TEXCOORD0) 
     float4 center = ColorTex.SampleLevel(LinearClamp, uv, 0);
     float3 centerRgb = SanitizeHdr(center.rgb);
 
-    float2 velocity = Params1.zw;
+    float2 explicitVel = Params1.zw;
+    float2 velocity = 0.0;
     if (Params2.w > 0.5)
     {
         float depth = DepthTex.SampleLevel(PointClamp, uv, 0).r;
@@ -41,21 +43,27 @@ float4 PostFxMotionBlurPs(float4 position : SV_Position, float2 uv : TEXCOORD0) 
             {
                 float2 prevNdc = prevH.xy / prevH.w;
                 float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-                velocity += (uv - prevUv);
+                velocity = (uv - Params3.xy) - prevUv;
             }
         }
     }
 
     if (Params2.x > 0.5)
     {
-        float2 objMv = MotionVectorsTex.SampleLevel(PointClamp, uv, 0).xy;
+        float4 mvSample = MotionVectorsTex.SampleLevel(PointClamp, uv, 0);
+        float2 objMv = mvSample.xy;
         bool2 ok = (objMv >= -3.402823e38) && (objMv <= 3.402823e38);
-        objMv = ok ? objMv : 0.0;
-        if (dot(objMv, objMv) > 1e-10)
+        bool isWritten = ok.x && ok.y
+            && ((mvSample.a > 0.5)
+                || (mvSample.a < -0.5 && !(abs(objMv.x) > 1e3 || abs(objMv.y) > 1e3))
+                || (mvSample.a >= -0.5 && dot(objMv, objMv) > 1e-10));
+        if (isWritten)
         {
             velocity = objMv;
         }
     }
+
+    velocity += explicitVel;
 
     velocity *= Params0.x * Params2.z;
     float speed = length(velocity);

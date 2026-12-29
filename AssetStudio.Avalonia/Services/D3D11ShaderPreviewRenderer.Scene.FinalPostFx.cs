@@ -47,12 +47,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private struct PostFxMotionBlurCb
         {
             public const int Slot = 0;
-            public const int SizeInBytes = 176;
+            public const int SizeInBytes = 192;
             public Mat4 InvViewProj;
             public Mat4 PrevViewProj;
             public Vec4 Params0;
             public Vec4 Params1;
             public Vec4 Params2;
+            public Vec4 Params3;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -623,6 +624,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ? mb.MaximumVelocity
                 : (mb.Clamp > 0f && float.IsFinite(mb.Clamp) ? mb.Clamp : 0f);
             bool isReversedZ = IsReversedZProjection(in frameCtx.RenderProjection);
+            bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.UnjitteredProjection);
+            float uvSign = (!isOrtho && frameCtx.UnjitteredProjection.M34 < 0f) ? -1f : 1f;
 
             var cb = new PostFxMotionBlurCb
             {
@@ -642,7 +645,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     hasPerObjectMv ? 1f : 0f,
                     isReversedZ ? 1f : 0f,
                     shutterScale,
-                    hasCameraHistory ? 1f : 0f)
+                    hasCameraHistory ? 1f : 0f),
+                Params3 = new Vec4(
+                    uvSign * frameCtx.CurrentJitterUv.X,
+                    -uvSign * frameCtx.CurrentJitterUv.Y,
+                    0f,
+                    0f)
             };
             _device.UpdateBuffer(_advMotionBlurCb, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
 

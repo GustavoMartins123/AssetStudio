@@ -16,7 +16,8 @@ internal readonly record struct RenderGraphTextureDesc(
     int ArraySize = 1,
     ShaderPreviewTextureDimension Dimension = ShaderPreviewTextureDimension.Texture2D,
     int Depth = 1,
-    int SampleCount = 1)
+    int SampleCount = 1,
+    bool IncludeStencil = false)
 {
     public PreviewTextureDesc ToPreviewDesc() => new(
         Width: Math.Max(1, Width),
@@ -27,7 +28,8 @@ internal readonly record struct RenderGraphTextureDesc(
         ArraySize: Math.Max(1, ArraySize),
         Dimension: Dimension,
         Depth: Math.Max(1, Depth),
-        SampleCount: Math.Max(1, SampleCount));
+        SampleCount: Math.Max(1, SampleCount),
+        IncludeStencil: IncludeStencil);
 
     public long EstimateBytes() =>
         PreviewMemoryMetrics.EstimateTextureBytes(ToPreviewDesc());

@@ -1035,6 +1035,7 @@ public sealed class ReflectionsAndRefractionFidelityTests(ITestOutputHelper outp
                         device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, skyCube);
                         device.SetTexture(ShaderPreviewProgramKind.Pixel, 5, colorTex);
                         device.SetTexture(ShaderPreviewProgramKind.Pixel, 6, blackG2);
+                        device.SetTexture(ShaderPreviewProgramKind.Pixel, 7, depthTex);
                         device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, samp);
                         device.DrawVertices(3);
                         device.ClearBindings();
@@ -1117,6 +1118,7 @@ public sealed class ReflectionsAndRefractionFidelityTests(ITestOutputHelper outp
                         device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, skyCube);
                         device.SetTexture(ShaderPreviewProgramKind.Pixel, 5, colorTex);
                         device.SetTexture(ShaderPreviewProgramKind.Pixel, 6, blackG2);
+                        device.SetTexture(ShaderPreviewProgramKind.Pixel, 7, allSkyDepth);
                         device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, samp);
                         device.DrawVertices(3);
                         device.ClearBindings();

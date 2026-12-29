@@ -21,6 +21,7 @@ Texture2D<float4> AlbedoOrG0 : register(t3);
 TextureCube<float4> SkyCube : register(t4);
 Texture2D<float4> PrevHistory : register(t5);
 Texture2D<float4> SpecularOrG2 : register(t6);
+Texture2D<float> PrevDepth : register(t7);
 SamplerState LinearClamp : register(s0);
 SamplerState PointClamp : register(s1);
 
@@ -452,17 +453,59 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         if (isfinite(prevClip.w) && prevClip.w > 1e-6)
         {
             float2 prevUv = prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5;
-            if (all(prevUv >= 0.0) && all(prevUv <= 1.0))
+            float prevExpectedDepth = prevClip.z / prevClip.w;
+            if (all(prevUv >= 0.0) && all(prevUv <= 1.0) && isfinite(prevExpectedDepth) && prevExpectedDepth >= 0.0 && prevExpectedDepth <= 1.0)
             {
-                float3 hist = SanitizeHdr(PrevHistory.SampleLevel(LinearClamp, prevUv, 0.0).rgb);
-                float3 n0 = SanitizeHdr(SceneColor.Load(int3(ClampPixel(pixel + int2(1, 0)), 0)).rgb);
-                float3 n1 = SanitizeHdr(SceneColor.Load(int3(ClampPixel(pixel - int2(1, 0)), 0)).rgb);
-                float3 n2 = SanitizeHdr(SceneColor.Load(int3(ClampPixel(pixel + int2(0, 1)), 0)).rgb);
-                float3 n3 = SanitizeHdr(SceneColor.Load(int3(ClampPixel(pixel - int2(0, 1)), 0)).rgb);
-                float3 lo = min(min(min(n0, n1), min(n2, n3)), min(scene.rgb, composed));
-                float3 hi = max(max(max(n0, n1), max(n2, n3)), max(scene.rgb, composed));
-                hist = clamp(hist, lo, hi);
-                composed = lerp(composed, hist, saturate(LimitParams.z));
+                int2 prevPixel = ClampPixel((int2)(prevUv * ScreenSize.xy));
+                float prevStoredDepth = PrevDepth.Load(int3(prevPixel, 0));
+                float dR = SceneDepth.Load(int3(ClampPixel(pixel + int2(1, 0)), 0));
+                float dL = SceneDepth.Load(int3(ClampPixel(pixel - int2(1, 0)), 0));
+                float dD = SceneDepth.Load(int3(ClampPixel(pixel + int2(0, 1)), 0));
+                float dU = SceneDepth.Load(int3(ClampPixel(pixel - int2(0, 1)), 0));
+                float localSlope = max(max(abs(dR - depth), abs(dL - depth)), max(abs(dD - depth), abs(dU - depth)));
+                float depthTol = max(localSlope, max(abs(depth), abs(prevStoredDepth)) * 1e-4 + 1e-6);
+                bool depthConsistent = IsValidSceneDepth(prevStoredDepth, reversedZ)
+                    && abs(prevExpectedDepth - prevStoredDepth) <= depthTol;
+
+                if (depthConsistent)
+                {
+                    float4 histSample = PrevHistory.SampleLevel(LinearClamp, prevUv, 0.0);
+                    if (all(isfinite(histSample.rgb)) && all(histSample.rgb >= 0.0) && all(histSample.rgb <= 65504.0))
+                    {
+                        float3 hist = histSample.rgb;
+                        float3 m1 = 0.0.xxx;
+                        float3 m2 = 0.0.xxx;
+                        float3 minBox = scene.rgb;
+                        float3 maxBox = scene.rgb;
+                        [unroll]
+                        for (int oy = -1; oy <= 1; ++oy)
+                        {
+                            [unroll]
+                            for (int ox = -1; ox <= 1; ++ox)
+                            {
+                                float3 s = (ox == 0 && oy == 0)
+                                    ? scene.rgb
+                                    : SanitizeHdr(SceneColor.Load(int3(ClampPixel(pixel + int2(ox, oy)), 0)).rgb);
+                                m1 += s;
+                                m2 += s * s;
+                                minBox = min(minBox, s);
+                                maxBox = max(maxBox, s);
+                            }
+                        }
+                        float3 mean = m1 * (1.0 / 9.0);
+                        float3 variance = max(m2 * (1.0 / 9.0) - mean * mean, 0.0.xxx);
+                        float3 sigma = sqrt(variance);
+                        float3 reflDelta = max(composed - scene.rgb, 0.0.xxx);
+                        float3 lo = max(minBox, mean - sigma);
+                        float3 hi = min(maxBox, mean + sigma) + reflDelta;
+                        float3 clampedHist = clamp(hist, lo, hi);
+                        float clipErr = length(hist - clampedHist);
+                        float clipScale = length(hist) + length(clampedHist);
+                        float varianceAgree = clipScale > 0.0 ? saturate(1.0 - clipErr / clipScale) : 1.0;
+                        float weight = saturate(LimitParams.z) * varianceAgree;
+                        composed = lerp(composed, clampedHist, weight);
+                    }
+                }
             }
         }
     }

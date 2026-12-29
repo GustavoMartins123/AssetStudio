@@ -424,6 +424,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     && cached.ShadowBiasBuiltIn == builtInBiasVec
                     && cached.MainLightDirLH == frameCtx.MainLightDirLH
                     && cached.MainCullingMask == mainCullingMask
+                    && cached.RenderingLayers == mainRenderingLayers
                     && cached.TileSize == tileSize
                     && cached.StaticCulledHash == staticHash
                     && cached.StaticCasterCount == staticList.Count;
@@ -505,8 +506,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool useStaticBackup = needStaticBackup && _staticShadowMap.IsValid;
             bool staticOnlyHit = staticDirtyCount == 0 && anyDynamicOverlayNeeded;
 
-            // A clear or copy can overwrite inactive tiles too. Publish valid entries only after all writes finish.
-            Array.Clear(_dirCascadeCache);
+            // Invalidate only dirty or unused cascades so clean tiles remain valid in partial updates.
+            for (int c = 0; c < cascadeCount; c++)
+            {
+                if (!_dirCascadeCacheHitScratch[c] && !_dirCascadeDynamicOnlyScratch[c])
+                {
+                    _dirCascadeCache[c] = default;
+                }
+            }
+            for (int c = cascadeCount; c < _dirCascadeCache.Length; c++)
+            {
+                _dirCascadeCache[c] = default;
+            }
             if (staticDirtyCount > 0)
             {
                 var staticTarget = useStaticBackup ? _staticShadowMap : _shadowMap;
@@ -646,6 +657,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ShadowBiasBuiltIn = _dirCascadeBuiltInBiasScratch[c],
                         MainLightDirLH = frameCtx.MainLightDirLH,
                         MainCullingMask = mainCullingMask,
+                        RenderingLayers = mainRenderingLayers,
                         TileSize = tileSize,
                         StaticCulledHash = _dirCascadeStaticHashScratch[c],
                         StaticCasterCount = _dirCascadeStaticIndices[c].Count,
@@ -666,6 +678,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 slice0BuiltInBias,
                 frameCtx.MainLightDirLH,
                 mainCullingMask,
+                mainRenderingLayers,
                 cascadeCount,
                 atlasWidth,
                 atlasHeight,
@@ -974,6 +987,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         && cacheSlot.IsPoint == cand.IsPoint
                         && cacheSlot.TileSize == tileSize
                         && cacheSlot.CullingMask == cullingMask
+                        && cacheSlot.RenderingLayers == renderingLayers
                         && cacheSlot.PositionWS == cand.PositionWS
                         && cacheSlot.ForwardLH == cand.ForwardLH
                         && cacheSlot.FovDeg == cand.FovDeg
@@ -1232,6 +1246,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 IsPoint = cand.IsPoint,
                                 TileSize = tileSize,
                                 CullingMask = cand.Light.CullingMask,
+                                RenderingLayers = (frameCtx.ResolvedUrpSettings is { LightLayers: true } ? cand.Light.RenderingLayerMask : null),
                                 PositionWS = cand.PositionWS,
                                 ForwardLH = cand.ForwardLH,
                                 FovDeg = cand.FovDeg,

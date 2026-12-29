@@ -819,6 +819,8 @@ internal sealed class Scene3DAnimationPlayback
     private Scene3DLiveTransformOverride[]? _lastTransforms;
     private Dictionary<int, Scene3DAnimatedMeshFrame>? _lastMeshes;
     private bool _hasEvaluatedFrame;
+    private bool _pendingResetMotionHistory = true;
+    private float _lastEvaluatedTime = float.NaN;
 
     private Scene3DAnimationPlayback(
         string clipName,
@@ -1110,9 +1112,15 @@ internal sealed class Scene3DAnimationPlayback
             skins);
     }
 
-    public Scene3DAnimationFrame Evaluate(float time)
+    public Scene3DAnimationFrame Evaluate(float time) => Evaluate(time, resetHistory: false);
+
+    public Scene3DAnimationFrame Evaluate(float time, bool resetHistory)
     {
         bool hadPreviousFrame = _hasEvaluatedFrame;
+        bool timeWrapped = float.IsFinite(_lastEvaluatedTime) && time < _lastEvaluatedTime;
+        bool effectiveResetHistory = resetHistory || _pendingResetMotionHistory || !hadPreviousFrame || timeWrapped;
+        _pendingResetMotionHistory = false;
+        _lastEvaluatedTime = time;
         if (_animatedNodes.Length > 0)
         {
             _rig.EvaluateAnimated(
@@ -1222,7 +1230,7 @@ internal sealed class Scene3DAnimationPlayback
                     : new Dictionary<int, Scene3DAnimatedMeshFrame>(_totalSkinSlices);
             }
 
-            var (positions, normals, tangents, prevPositions) = binding.DeformWithTangentsAndMotion(_world, time);
+            var (positions, normals, tangents, prevPositions) = binding.DeformWithTangentsAndMotion(_world, time, effectiveResetHistory);
             for (int k = 0; k < slices.Length; k++)
             {
                 ref readonly var slice = ref slices[k];
@@ -1265,6 +1273,8 @@ internal sealed class Scene3DAnimationPlayback
     public void ResetMotionHistory()
     {
         _hasEvaluatedFrame = false;
+        _pendingResetMotionHistory = true;
+        _lastEvaluatedTime = float.NaN;
         _lastTransforms = null;
         _lastMeshes = null;
         Array.Clear(_hasLastLocal, 0, _hasLastLocal.Length);

@@ -24,6 +24,8 @@ using Vector3 = System.Numerics.Vector3;
 internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
 {
     private Tuple<IReadOnlyList<Scene3DSortingLayerEntry>?, SceneSortingLayerRegistry>? _sortingLayerCache;
+    private long _drawListRevision;
+    private int _lastDrawListSignature;
 
     private SceneSortingLayerRegistry ResolveSortingLayerRegistry(IReadOnlyList<Scene3DSortingLayerEntry>? entries)
     {
@@ -495,12 +497,18 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             Scene3DShaderFrame frame;
             try
             {
+                if (_lastDrawListSignature != signature)
+                {
+                    _lastDrawListSignature = signature;
+                    _drawListRevision++;
+                }
                 frame = renderer.Render(
                     draws, view, projection, eye,
                     request.PixelWidth, request.PixelHeight, time, renderToken, renderOptions,
                     sceneLighting: request.EffectiveLighting,
                     cameraNear: request.NearPlane,
-                    cameraFar: request.FarPlane);
+                    cameraFar: request.FarPlane,
+                    drawListRevision: _drawListRevision);
             }
             catch (Exception ex) when (ex is not OperationCanceledException
                 and not ObjectDisposedException
@@ -648,7 +656,11 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             {
                 PlanarPassOnly = visible.IsPlanarOnlyCapture,
                 ReflectionProbeUsage = item.ReflectionProbeUsage,
-                LightProbeVolumeOverrideSourceFileName = item.LightProbeVolumeOverride.SourceFileName
+                LightProbeVolumeOverrideSourceFileName = item.LightProbeVolumeOverride.SourceFileName,
+                StableInstanceKey = Scene3DMotionHistoryTracker.ComputeStableInstanceKey(
+                    item.SourceFileName,
+                    item.GameObjectPathId,
+                    item.Index)
             });
 
             if (!isShadowOnly && !visible.IsPlanarOnlyCapture)

@@ -102,9 +102,8 @@ internal static class TemporalAntialiasingPreview
 
     internal static NumericsVector2 Jitter(float time, int size)
     {
-        // The package cycles eight Halton (2, 3) samples, scaled from pixels into texture UVs.
-        int index = (int)MathF.Round(time * ShaderPreviewService.FramesPerSecond) & 7;
-        return new NumericsVector2(Halton(index, 2), Halton(index, 3)) * (0.75f / size);
+        int index = (int)MathF.Round(time * ShaderPreviewService.FramesPerSecond);
+        return HaltonJitterPixels(index, 8) * (0.75f / Math.Max(1, size));
     }
 
     internal static float Halton(int index, int radix)
@@ -139,8 +138,17 @@ internal static class TemporalAntialiasingPreview
         var jittered = projection;
         float ndcJitterX = (jitterPixels.X * 2f) / width;
         float ndcJitterY = (jitterPixels.Y * 2f) / height;
-        jittered.M31 += ndcJitterX;
-        jittered.M32 += ndcJitterY;
+        bool isOrtho = MathF.Abs(projection.M34) < 1e-4f && MathF.Abs(projection.M44 - 1f) < 1e-4f;
+        if (isOrtho)
+        {
+            jittered.M41 += ndcJitterX;
+            jittered.M42 += ndcJitterY;
+        }
+        else
+        {
+            jittered.M31 += ndcJitterX;
+            jittered.M32 += ndcJitterY;
+        }
         return jittered;
     }
 

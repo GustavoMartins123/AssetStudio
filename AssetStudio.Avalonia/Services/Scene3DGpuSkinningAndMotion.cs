@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -345,6 +346,28 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
     public GpuBufferHandle PreviousBonePoseBuffer => _previousBonePoseBuffer;
     public GpuBufferHandle DeformedVertexBuffer => _deformedVertexBuffer;
 
+    public bool BindPreviousMotionBuffers(
+        IShaderPreviewDevice device,
+        ShaderPreviewProgramKind stage,
+        int prevBonePoseSlot,
+        int deformedVertexSlot)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(device);
+        bool bound = false;
+        if (prevBonePoseSlot >= 0 && _previousBonePoseBuffer.IsValid)
+        {
+            device.SetStructuredBuffer(stage, prevBonePoseSlot, _previousBonePoseBuffer);
+            bound = true;
+        }
+        if (deformedVertexSlot >= 0 && _deformedVertexBuffer.IsValid)
+        {
+            device.SetStructuredBuffer(stage, deformedVertexSlot, _deformedVertexBuffer);
+            bound = true;
+        }
+        return bound;
+    }
+
     public void AttachDevice(IShaderPreviewDevice device)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -520,19 +543,19 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
         if (hasMorphedPos)
         {
             int len = vertexCount * 3;
-            if (_lastMorphedPos.Length < len) _lastMorphedPos = new float[len];
+            EnsurePooledBuffer(ref _lastMorphedPos, len);
             morphedPositions.Slice(0, len).CopyTo(_lastMorphedPos);
         }
         if (hasMorphedNorm)
         {
             int len = vertexCount * 3;
-            if (_lastMorphedNorm.Length < len) _lastMorphedNorm = new float[len];
+            EnsurePooledBuffer(ref _lastMorphedNorm, len);
             morphedNormals.Slice(0, len).CopyTo(_lastMorphedNorm);
         }
         if (hasMorphedTang)
         {
             int len = vertexCount * 4;
-            if (_lastMorphedTang.Length < len) _lastMorphedTang = new float[len];
+            EnsurePooledBuffer(ref _lastMorphedTang, len);
             morphedTangents.Slice(0, len).CopyTo(_lastMorphedTang);
         }
 
@@ -1078,6 +1101,38 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
         _device = null;
     }
 
+    private static void EnsurePooledBuffer(ref float[] buffer, int requiredLength)
+    {
+        if (buffer.Length >= requiredLength)
+        {
+            return;
+        }
+        if (buffer.Length > 0)
+        {
+            ArrayPool<float>.Shared.Return(buffer);
+        }
+        buffer = ArrayPool<float>.Shared.Rent(requiredLength);
+    }
+
+    private void ReturnPooledMorphBuffers()
+    {
+        if (_lastMorphedPos.Length > 0)
+        {
+            ArrayPool<float>.Shared.Return(_lastMorphedPos);
+            _lastMorphedPos = Array.Empty<float>();
+        }
+        if (_lastMorphedNorm.Length > 0)
+        {
+            ArrayPool<float>.Shared.Return(_lastMorphedNorm);
+            _lastMorphedNorm = Array.Empty<float>();
+        }
+        if (_lastMorphedTang.Length > 0)
+        {
+            ArrayPool<float>.Shared.Return(_lastMorphedTang);
+            _lastMorphedTang = Array.Empty<float>();
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -1086,6 +1141,7 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
         }
 
         ReleaseGpuBuffers();
+        ReturnPooledMorphBuffers();
         _disposed = true;
     }
 }
@@ -1094,6 +1150,8 @@ internal sealed class Scene3DCameraMotionState
 {
     public int CameraId;
     public long CurrentFrameToken;
+    public int ViewportX;
+    public int ViewportY;
     public int Width;
     public int Height;
     public bool WasOrtho;
@@ -1124,6 +1182,8 @@ internal sealed class Scene3DCameraMotionState
         HasValidHistory = false;
         WasCutThisFrame = true;
         FramesSinceReset = 0;
+        ViewportX = 0;
+        ViewportY = 0;
         Width = 0;
         Height = 0;
         CurrentJitterUv = Vec2.Zero;
@@ -1133,8 +1193,6 @@ internal sealed class Scene3DCameraMotionState
 
 internal sealed class Scene3DMotionHistoryTracker
 {
-    private const float DefaultCameraCutDistanceSquared = 10_000f; // 100 units teleport threshold
-
     private struct InstanceMotionRecord
     {
         public Mat4 CurrentModel;
@@ -1146,7 +1204,9 @@ internal sealed class Scene3DMotionHistoryTracker
     }
 
     private readonly Dictionary<int, Scene3DCameraMotionState> _cameras = new();
-    private readonly Dictionary<ulong, InstanceMotionRecord> _instances = new();
+    private Dictionary<ulong, InstanceMotionRecord> _currentInstances = new();
+    private Dictionary<ulong, InstanceMotionRecord> _previousInstances = new();
+    private readonly HashSet<int> _activeCycleCameras = new();
     private long _frameToken;
     private int _sceneGeneration = 1;
     private int _activeCameraId;
@@ -1158,7 +1218,8 @@ internal sealed class Scene3DMotionHistoryTracker
         _cameras[0] = _activeCamera;
     }
 
-    public float CameraCutDistanceSquared { get; set; } = DefaultCameraCutDistanceSquared;
+    public float CameraCutDistanceSquared { get; set; } = float.PositiveInfinity;
+    public bool DidSwitchCameraThisFrame { get; private set; }
     public long FrameToken => _frameToken;
     public int SceneGeneration => _sceneGeneration;
     public Scene3DCameraMotionState ActiveCamera => _activeCamera;
@@ -1173,6 +1234,104 @@ internal sealed class Scene3DMotionHistoryTracker
         return state;
     }
 
+    private static bool AreCameraFrustumsDisjoint(
+        Vec3 prevEye,
+        in Mat4 prevProj,
+        bool prevOrtho,
+        Vec3 currEye,
+        in Mat4 currProj,
+        bool currOrtho)
+    {
+        float prevRadius = ComputeFrustumBoundingRadius(in prevProj, prevOrtho);
+        float currRadius = ComputeFrustumBoundingRadius(in currProj, currOrtho);
+        if (!float.IsFinite(prevRadius) || !float.IsFinite(currRadius))
+        {
+            return false;
+        }
+        float maxReach = prevRadius + currRadius;
+        return Vec3.DistanceSquared(currEye, prevEye) > maxReach * maxReach;
+    }
+
+    private static float ComputeFrustumBoundingRadius(in Mat4 proj, bool isOrtho)
+    {
+        float absM11 = MathF.Abs(proj.M11);
+        float absM22 = MathF.Abs(proj.M22);
+        if (absM11 <= 1e-6f || absM22 <= 1e-6f)
+        {
+            return float.PositiveInfinity;
+        }
+        if (isOrtho)
+        {
+            float absM33 = MathF.Abs(proj.M33);
+            if (absM33 <= 1e-6f)
+            {
+                return float.PositiveInfinity;
+            }
+            float halfW = 1f / absM11;
+            float halfH = 1f / absM22;
+            float depthReach = (1f + MathF.Abs(proj.M43)) / absM33;
+            return MathF.Sqrt(halfW * halfW + halfH * halfH + depthReach * depthReach);
+        }
+
+        float m34 = proj.M34;
+        float absM33p = MathF.Abs(proj.M33);
+        float absDenom1 = MathF.Abs(m34 - proj.M33);
+        if (absM33p <= 1e-6f || absDenom1 <= 1e-6f)
+        {
+            return float.PositiveInfinity;
+        }
+        float z0 = MathF.Abs(proj.M43 / proj.M33);
+        float z1 = MathF.Abs(proj.M43 / (m34 - proj.M33));
+        float far = MathF.Max(z0, z1);
+        if (!float.IsFinite(far) || far <= 0f)
+        {
+            return float.PositiveInfinity;
+        }
+        float tanX = 1f / absM11;
+        float tanY = 1f / absM22;
+        return far * MathF.Sqrt(1f + tanX * tanX + tanY * tanY);
+    }
+
+    private static bool HasProjectionDiscontinuity(in Mat4 prev, in Mat4 curr, bool prevOrtho, bool currOrtho)
+    {
+        if (prevOrtho != currOrtho)
+        {
+            return true;
+        }
+        if (MathF.Sign(prev.M34) != MathF.Sign(curr.M34)
+            || MathF.Sign(prev.M11) != MathF.Sign(curr.M11)
+            || MathF.Sign(prev.M22) != MathF.Sign(curr.M22))
+        {
+            return true;
+        }
+        return ComponentJumped(prev.M11, curr.M11)
+            || ComponentJumped(prev.M22, curr.M22)
+            || ComponentJumped(prev.M33, curr.M33)
+            || ComponentJumped(prev.M43, curr.M43)
+            || ComponentJumped(prev.M31, curr.M31)
+            || ComponentJumped(prev.M32, curr.M32);
+
+        static bool ComponentJumped(float a, float b)
+        {
+            float scale = MathF.Max(1f, MathF.Max(MathF.Abs(a), MathF.Abs(b)));
+            return MathF.Abs(a - b) > 1e-4f * scale;
+        }
+    }
+
+    private void AdvanceInstanceCycle(int cameraId)
+    {
+        if (_cameras.Count <= 1 || !_activeCycleCameras.Add(cameraId))
+        {
+            (_currentInstances, _previousInstances) = (_previousInstances, _currentInstances);
+            if (_currentInstances.Count > 0)
+            {
+                _currentInstances.Clear();
+            }
+            _activeCycleCameras.Clear();
+            _activeCycleCameras.Add(cameraId);
+        }
+    }
+
     public Scene3DCameraMotionState BeginCameraFrame(
         int cameraId,
         in Mat4 view,
@@ -1185,9 +1344,11 @@ internal sealed class Scene3DMotionHistoryTracker
         bool forceCut = false)
     {
         _frameToken++;
+        DidSwitchCameraThisFrame = _activeCameraId != cameraId;
         _activeCameraId = cameraId;
         var cam = GetOrCreateCamera(cameraId);
         _activeCamera = cam;
+        AdvanceInstanceCycle(cameraId);
 
         bool isOrtho = MathF.Abs(nonJitteredProjection.M44 - 1f) < 1e-4f && MathF.Abs(nonJitteredProjection.M34) < 1e-4f;
         var currentVp = view * jitteredProjection;
@@ -1195,8 +1356,14 @@ internal sealed class Scene3DMotionHistoryTracker
         var currentInvVp = Mat4.Invert(currentVp, out var inv) ? inv : Mat4.Identity;
 
         bool resized = cam.Width != width || cam.Height != height;
-        bool projChanged = cam.WasOrtho != isOrtho;
-        bool teleported = cam.HasValidHistory && Vec3.DistanceSquared(eye, cam.CurrentEye) > CameraCutDistanceSquared;
+        bool projChanged = cam.HasValidHistory
+            && HasProjectionDiscontinuity(in cam.CurrentNonJitteredProjection, in nonJitteredProjection, cam.WasOrtho, isOrtho);
+        bool explicitTeleport = cam.HasValidHistory
+            && float.IsFinite(CameraCutDistanceSquared)
+            && Vec3.DistanceSquared(eye, cam.CurrentEye) > CameraCutDistanceSquared;
+        bool frustumsDisjoint = cam.HasValidHistory
+            && AreCameraFrustumsDisjoint(cam.CurrentEye, in cam.CurrentNonJitteredProjection, cam.WasOrtho, eye, in nonJitteredProjection, isOrtho);
+        bool teleported = explicitTeleport || frustumsDisjoint;
         bool cut = forceCut || !cam.HasValidHistory || resized || projChanged || teleported;
 
         if (cut)
@@ -1258,32 +1425,49 @@ internal sealed class Scene3DMotionHistoryTracker
         }
 
         bool cameraCut = _activeCamera.WasCutThisFrame;
-        ref var rec = ref CollectionsMarshal.GetValueRefOrAddDefault(_instances, instanceKey, out bool existed);
-        if (!existed || rec.LastSceneGeneration != _sceneGeneration || cameraCut)
+        if (_currentInstances.TryGetValue(instanceKey, out var cur) && cur.LastSceneGeneration == _sceneGeneration)
         {
-            rec.CurrentModel = currentModel;
-            rec.CurrentInverseModel = currentInverseModel;
-            rec.PreviousModel = currentModel;
-            rec.PreviousInverseModel = currentInverseModel;
-            rec.LastUpdatedFrameToken = _frameToken;
-            rec.LastSceneGeneration = _sceneGeneration;
-            previousModel = currentModel;
-            previousInverseModel = currentInverseModel;
+            if (cameraCut)
+            {
+                previousModel = currentModel;
+                previousInverseModel = currentInverseModel;
+                return;
+            }
+            previousModel = cur.PreviousModel;
+            previousInverseModel = cur.PreviousInverseModel;
             return;
         }
 
-        if (rec.LastUpdatedFrameToken != _frameToken)
+        if (!cameraCut
+            && _previousInstances.TryGetValue(instanceKey, out var prev)
+            && prev.LastSceneGeneration == _sceneGeneration)
         {
-            // First access for this instance in this frame: advance history once.
-            rec.PreviousModel = rec.CurrentModel;
-            rec.PreviousInverseModel = rec.CurrentInverseModel;
-            rec.CurrentModel = currentModel;
-            rec.CurrentInverseModel = currentInverseModel;
-            rec.LastUpdatedFrameToken = _frameToken;
+            var rec = new InstanceMotionRecord
+            {
+                CurrentModel = currentModel,
+                CurrentInverseModel = currentInverseModel,
+                PreviousModel = prev.CurrentModel,
+                PreviousInverseModel = prev.CurrentInverseModel,
+                LastUpdatedFrameToken = _frameToken,
+                LastSceneGeneration = _sceneGeneration
+            };
+            _currentInstances[instanceKey] = rec;
+            previousModel = rec.PreviousModel;
+            previousInverseModel = rec.PreviousInverseModel;
+            return;
         }
 
-        previousModel = rec.PreviousModel;
-        previousInverseModel = rec.PreviousInverseModel;
+        _currentInstances[instanceKey] = new InstanceMotionRecord
+        {
+            CurrentModel = currentModel,
+            CurrentInverseModel = currentInverseModel,
+            PreviousModel = currentModel,
+            PreviousInverseModel = currentInverseModel,
+            LastUpdatedFrameToken = _frameToken,
+            LastSceneGeneration = _sceneGeneration
+        };
+        previousModel = currentModel;
+        previousInverseModel = currentInverseModel;
     }
 
     public void NotifyCameraCut(int? cameraId = null)
@@ -1294,6 +1478,12 @@ internal sealed class Scene3DMotionHistoryTracker
             {
                 cam.Reset();
             }
+            if (_cameras.Count <= 1)
+            {
+                _currentInstances.Clear();
+                _previousInstances.Clear();
+                _activeCycleCameras.Clear();
+            }
             return;
         }
 
@@ -1301,22 +1491,71 @@ internal sealed class Scene3DMotionHistoryTracker
         {
             cam.Reset();
         }
+        _currentInstances.Clear();
+        _previousInstances.Clear();
+        _activeCycleCameras.Clear();
     }
 
     public void NotifySceneSwap()
     {
         _sceneGeneration++;
-        _instances.Clear();
+        _currentInstances.Clear();
+        _previousInstances.Clear();
+        _activeCycleCameras.Clear();
+        _activeCameraId = 0;
+        DidSwitchCameraThisFrame = false;
         NotifyCameraCut(cameraId: null);
     }
 
-    public void NotifyViewportResize(int cameraId, int width, int height)
+    public void NotifyViewportResize(int cameraId, int width, int height) =>
+        NotifyViewportResize(cameraId, 0, 0, width, height);
+
+    public void NotifyViewportResize(int cameraId, int x, int y, int width, int height)
     {
+        if (cameraId < 0)
+        {
+            foreach (var c in _cameras.Values)
+            {
+                if (c.ViewportX != x || c.ViewportY != y || c.Width != width || c.Height != height)
+                {
+                    c.Reset();
+                    c.ViewportX = x;
+                    c.ViewportY = y;
+                }
+            }
+            return;
+        }
         var cam = GetOrCreateCamera(cameraId);
-        if (cam.Width != width || cam.Height != height)
+        if (cam.ViewportX != x || cam.ViewportY != y || cam.Width != width || cam.Height != height)
         {
             cam.Reset();
+            cam.ViewportX = x;
+            cam.ViewportY = y;
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ulong ComputeStableInstanceKey(string? sourceFileName, long gameObjectPathId, int fallbackItemIndex)
+    {
+        ulong h = 14695981039346656037UL;
+        if (gameObjectPathId != 0)
+        {
+            if (!string.IsNullOrEmpty(sourceFileName))
+            {
+                for (int i = 0; i < sourceFileName.Length; i++)
+                {
+                    h = (h ^ sourceFileName[i]) * 1099511628211UL;
+                }
+            }
+            h = (h ^ 1UL) * 1099511628211UL;
+            h = (h ^ (ulong)gameObjectPathId) * 1099511628211UL;
+        }
+        else
+        {
+            h = (h ^ 2UL) * 1099511628211UL;
+            h = (h ^ (uint)fallbackItemIndex) * 1099511628211UL;
+        }
+        return h == 0 ? 1UL : h;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

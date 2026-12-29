@@ -135,7 +135,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             using var target = _presentTargets.Acquire(width, height, options.UseSharedPresent, frameId);
             RunAcesTonemapPass(hdrTarget, target.Texture, width, height);
-            RenderWalkAvatarOverlayIfActive(target.Texture, width, height, frameCtx);
             RenderGpuUiOverlayPassIfActive(target.Texture, width, height, frameCtx);
             sharedHandle = target.SharedHandle;
             presentSlotIndex = target.Slot;

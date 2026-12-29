@@ -856,6 +856,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     /// reset on the worker thread, keeping the graphics device, pipeline cache, builtin pipelines,
     /// viewport targets, and present ring alive for instant scene-to-scene switching.
     /// </summary>
+    private int _pendingCameraCut;
+
+    public void NotifyCameraCut() => Interlocked.Exchange(ref _pendingCameraCut, 1);
+
     internal Task ResetSceneAsync(CancellationToken cancellationToken = default)
     {
         if (cancellationToken.IsCancellationRequested)
@@ -1308,6 +1312,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         try
         {
             var renderer = GetOrCreateRenderer();
+            if (Interlocked.Exchange(ref _pendingCameraCut, 0) != 0)
+            {
+                renderer.NotifyCameraCut();
+            }
             item.Execute(renderer, renderCts.Token);
             _lastRenderHasUnconvergedTemporalState = renderer?.HasUnconvergedTemporalState ?? false;
         }

@@ -105,6 +105,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private float _volumetricFogPrevNear;
         private float _volumetricFogPrevDepthExtent;
         private float _volumetricFogPrevSliceUniformity;
+        private bool _volumetricFogPrevIsHdrp;
+        private float _volumetricFogPrevBaseExt;
+        private float _volumetricFogPrevBaseHeight;
+        private float _volumetricFogPrevHeightFalloff;
+        private float _volumetricFogPrevAnisotropy;
+        private Vec3 _volumetricFogPrevAlbedo;
+        private float _volumetricFogPrevMaxFogDist;
+        private Vec3 _volumetricFogPrevLightDir;
+        private Vec3 _volumetricFogPrevLightColor;
+        private Vec3 _volumetricFogPrevAmbient;
+        private float _volumetricFogPrevExposureScale = 1f;
+        private int _volumetricFogPrevLocalLightCount;
+        private int _volumetricFogPrevLocalVolumeCount;
+        private ulong _volumetricFogPrevLocalVolumeHash;
         private bool _volumetricFogComputeInitialized;
         private bool _volumetricFogRaymarchInitialized;
 
@@ -469,6 +483,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var vf = frameCtx.AdvancedPostFx.VolumetricFog;
             if (!vf.IsActive || !frameCtx.Options.EnableVolumetricFog)
             {
+                _volumetricFroxelHistoryValid = false;
+                _volumetricFogHasWrittenCurrent = false;
+                _volumetricFogHasPrevMedium = false;
                 return;
             }
 
@@ -525,12 +542,46 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var ambient = frameCtx.IsHdrpScene && !frameCtx.HasHdrpSky ? Vec3.Zero : frameCtx.AmbientEquatorLinear;
             bool hdrpFarFog = frameCtx.IsHdrpScene && frameCtx.HdrpFog.Enabled;
             var hdrpFog = frameCtx.HdrpFog;
+            var clampedAlbedo = Vec3.Max(vf.AlbedoLinear, Vec3.Zero);
+            var clampedLight = Vec3.Max(light, Vec3.Zero);
+            var clampedAmbient = Vec3.Max(ambient, Vec3.Zero);
+            ulong localVolumeHash = ComputeVolumetricVolumeSignature(localVolumeCount);
+            float currEffectiveExposure = frameCtx.IsHdrpScene ? frameCtx.HdrpExposureMultiplier : 1f;
+            bool mediumOrLightingChanged = !_volumetricFogHasPrevMedium
+                || _volumetricFogPrevIsHdrp != frameCtx.IsHdrpScene
+                || MathF.Abs(_volumetricFogPrevBaseExt - baseExt) > 1e-5f * MathF.Max(1f, baseExt)
+                || MathF.Abs(_volumetricFogPrevBaseHeight - vf.BaseHeight) > 1e-4f * MathF.Max(1f, MathF.Abs(vf.BaseHeight))
+                || MathF.Abs(_volumetricFogPrevHeightFalloff - heightFalloffExp) > 1e-5f * MathF.Max(1f, heightFalloffExp)
+                || MathF.Abs(_volumetricFogPrevAnisotropy - anisotropy) > 1e-4f
+                || Vec3.DistanceSquared(_volumetricFogPrevAlbedo, clampedAlbedo) > 1e-6f
+                || MathF.Abs(_volumetricFogPrevMaxFogDist - maxFogDist) > 1e-4f * MathF.Max(1f, maxFogDist)
+                || Vec3.DistanceSquared(_volumetricFogPrevLightDir, frameCtx.MainLightDirLH) > 1e-6f
+                || Vec3.DistanceSquared(_volumetricFogPrevLightColor, clampedLight) > 1e-5f * MathF.Max(1f, clampedLight.LengthSquared())
+                || Vec3.DistanceSquared(_volumetricFogPrevAmbient, clampedAmbient) > 1e-5f * MathF.Max(1f, clampedAmbient.LengthSquared())
+                || _volumetricFogPrevLocalLightCount != localLights.Length
+                || _volumetricFogPrevLocalVolumeCount != localVolumeCount
+                || _volumetricFogPrevLocalVolumeHash != localVolumeHash;
+            if (mediumOrLightingChanged)
+            {
+                historyValid = false;
+                LastVolumetricUsedTemporalHistory = false;
+            }
+
+            float prevToCurrExposureRatio = historyValid
+                && float.IsFinite(_volumetricFogPrevExposureScale) && _volumetricFogPrevExposureScale > 0f
+                && float.IsFinite(currEffectiveExposure) && currEffectiveExposure > 0f
+                ? (currEffectiveExposure / _volumetricFogPrevExposureScale)
+                : 1f;
+            float fogMotion = historyValid ? ComputeFogCameraMotionFraction(frameCtx) : 0f;
+            float historyBlendWeight = historyValid
+                ? Math.Clamp(MathF.Max(0f, 1f - MathF.Max(frameCtx.DeltaTime, 0f)) * MathF.Exp(-fogMotion), 0f, 1f)
+                : 0f;
 
             var cb = new VolumetricFogPassCb
             {
                 InvViewProj = frameCtx.InvViewProj,
                 ShadowMatrix = hasUrpShadow ? frameCtx.WorldToShadow0 : Mat4.Identity,
-                PrevViewProj = historyValid ? _volumetricFogPrevViewProj : frameCtx.ViewProj,
+                PrevViewProj = historyValid ? _volumetricFogPrevViewProj : frameCtx.UnjitteredViewProj,
                 CameraPosAndNear = new Vec4(frameCtx.Eye, nearD),
                 Params0 = new Vec4(baseExt, vf.BaseHeight, heightFalloffExp, depthExtent),
                 Params1 = new Vec4(
@@ -538,10 +589,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     sliceUniformity,
                     probeDimmer,
                     hasHdrpShadow ? frameCtx.HdrpCascadeShadowCount : hasShadow ? 1f : 0f),
-                AlbedoAndMaxDist = new Vec4(Vec3.Max(vf.AlbedoLinear, Vec3.Zero), maxFogDist),
+                AlbedoAndMaxDist = new Vec4(clampedAlbedo, maxFogDist),
                 MainLightDirAndShadow = new Vec4(frameCtx.MainLightDirLH, frameCtx.MainLightShadowStrength),
-                MainLightColorAndExposure = new Vec4(Vec3.Max(light, Vec3.Zero), exposureScale),
-                AmbientColor = new Vec4(Vec3.Max(ambient, Vec3.Zero), historyValid ? 0.85f : 0f),
+                MainLightColorAndExposure = new Vec4(clampedLight, exposureScale),
+                AmbientColor = new Vec4(clampedAmbient, historyBlendWeight),
                 GridDims = new Vec4(VolumetricFogGridW, VolumetricFogGridH, VolumetricFogGridD, 1f / VolumetricFogGridD),
                 ScreenAndOrtho = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, isOrtho ? 1f : 0f),
                 CountsAndFlags = new Vec4(localLights.Length, localVolumeCount, reversedZ ? 1f : 0f, historyValid ? 1f : 0f),
@@ -552,7 +603,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     historyValid ? _volumetricFogPrevSliceUniformity : sliceUniformity,
                     0f),
                 ScreenExtra = new Vec4(1f / Math.Max(1, frameCtx.Height), hasShadow ? 1f : 0f, VolumetricFogGridD, _fogNeedsDensityPass ? 1f : 0f),
-                PrevCamForward = new Vec4(historyValid ? _volumetricFogPrevForward : Vec3.UnitZ, 0f),
+                PrevCamForward = new Vec4(historyValid ? _volumetricFogPrevForward : Vec3.UnitZ, prevToCurrExposureRatio),
                 AnalyticFogColorAndMode = hdrpFarFog
                     ? new Vec4(hdrpFog.FogColor.X, hdrpFog.FogColor.Y, hdrpFog.FogColor.Z, hdrpFog.ColorMode == 1 ? 2f : 1f)
                     : default,
@@ -611,10 +662,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _volumetricFogHasPrevMedium = true;
                 _volumetricFogPrevEye = frameCtx.Eye;
                 _volumetricFogPrevForward = camFwd;
-                _volumetricFogPrevViewProj = frameCtx.ViewProj;
+                _volumetricFogPrevViewProj = frameCtx.UnjitteredViewProj;
                 _volumetricFogPrevNear = nearD;
                 _volumetricFogPrevDepthExtent = depthExtent;
                 _volumetricFogPrevSliceUniformity = sliceUniformity;
+                _volumetricFogPrevIsHdrp = frameCtx.IsHdrpScene;
+                _volumetricFogPrevBaseExt = baseExt;
+                _volumetricFogPrevBaseHeight = vf.BaseHeight;
+                _volumetricFogPrevHeightFalloff = heightFalloffExp;
+                _volumetricFogPrevAnisotropy = anisotropy;
+                _volumetricFogPrevAlbedo = clampedAlbedo;
+                _volumetricFogPrevMaxFogDist = maxFogDist;
+                _volumetricFogPrevLightDir = frameCtx.MainLightDirLH;
+                _volumetricFogPrevLightColor = clampedLight;
+                _volumetricFogPrevAmbient = clampedAmbient;
+                _volumetricFogPrevExposureScale = currEffectiveExposure;
+                _volumetricFogPrevLocalLightCount = localLights.Length;
+                _volumetricFogPrevLocalVolumeCount = localVolumeCount;
+                _volumetricFogPrevLocalVolumeHash = localVolumeHash;
 
                 _lastVolumetricShadowTex = shadowTex;
                 LastFrameVolumetricFogUsedCompute = true;
@@ -751,6 +816,55 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             _device.ClearBindings();
             LastFrameAdvancedPostFxPassCount++;
+        }
+
+        private ulong ComputeVolumetricVolumeSignature(int localVolumeCount)
+        {
+            ulong h = 14695981039346656037UL;
+            const ulong prime = 1099511628211UL;
+            int count = Math.Min(localVolumeCount, _volumetricVolumeGpuScratch.Count);
+            for (int i = 0; i < count; i++)
+            {
+                var vol = _volumetricVolumeGpuScratch[i];
+                var words = MemoryMarshal.Cast<VolumetricVolumeGpu, uint>(MemoryMarshal.CreateReadOnlySpan(in vol, 1));
+                for (int w = 0; w < words.Length; w++)
+                {
+                    h = (h ^ words[w]) * prime;
+                }
+            }
+            return h;
+        }
+
+        private float ComputeFogCameraMotionFraction(SceneFrameContext frameCtx)
+        {
+            float nearView = MathF.Max(frameCtx.Near, 1e-4f);
+            float farView = MathF.Max(frameCtx.Far, nearView + 1e-3f);
+            float midView = MathF.Sqrt(nearView * farView);
+            var clipDepth = Vec4.Transform(new Vec4(0f, 0f, -midView, 1f), frameCtx.UnjitteredProjection);
+            if (!float.IsFinite(clipDepth.W) || MathF.Abs(clipDepth.W) <= 1e-6f)
+            {
+                return 0f;
+            }
+            float ndcZ = clipDepth.Z / clipDepth.W;
+            if (!float.IsFinite(ndcZ))
+            {
+                return 0f;
+            }
+            float maxMotionNdc = 0f;
+            ReadOnlySpan<Vec2> samples = [new(-1f, -1f), new(1f, -1f), new(-1f, 1f), new(1f, 1f), Vec2.Zero];
+            for (int i = 0; i < samples.Length; i++)
+            {
+                var s = samples[i];
+                var worldH = Vec4.Transform(new Vec4(s.X, s.Y, ndcZ, 1f), frameCtx.InvUnjitteredViewProj);
+                if (!float.IsFinite(worldH.W) || MathF.Abs(worldH.W) <= 1e-6f) continue;
+                var prevH = Vec4.Transform(new Vec4(worldH.X / worldH.W, worldH.Y / worldH.W, worldH.Z / worldH.W, 1f), _volumetricFogPrevViewProj);
+                if (!float.IsFinite(prevH.W) || MathF.Abs(prevH.W) <= 1e-6f) continue;
+                float dx = prevH.X / prevH.W - s.X;
+                float dy = prevH.Y / prevH.W - s.Y;
+                float d = MathF.Sqrt(dx * dx + dy * dy);
+                if (float.IsFinite(d) && d > maxMotionNdc) maxMotionNdc = d;
+            }
+            return maxMotionNdc;
         }
 
         internal void DisposeVolumetricFogPassResources()

@@ -112,6 +112,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int TileSize;
             public float SlopeBias;
             public uint CullingMask;
+            public uint? RenderingLayers;
             public float HalfExtent;
             public float Cx;
             public float Cy;
