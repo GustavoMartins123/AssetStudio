@@ -167,6 +167,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         internal int LastFrameDrawCallCount { get; private set; }
         internal int LastFrameInstancedDrawCallCount { get; private set; }
         internal int LastFrameInstancedInstanceCount { get; private set; }
+        internal int CompiledPipelineCount =>
+            _pipelines.Count
+            + _opaquePipelines.Count
+            + _singlePassHdrpGBufferPipelines.Count
+            + _transparentPipelines.Count
+            + _depthOnlyPipelines.Count
+            + _forwardAddPipelines.Count
+            + _walkAvatarMainPipelines.Count
+            + _walkAvatarOutlinePipelines.Count
+            + _walkAvatarShadowPipelines.Count
+            + _walkAvatarMotionPipelines.Count
+            + _walkAvatarContactShadowPipelines.Count;
 
         private const byte ChunkFlagFallback = 1;
         private const byte ChunkFlagIncludeFragment = 2;
