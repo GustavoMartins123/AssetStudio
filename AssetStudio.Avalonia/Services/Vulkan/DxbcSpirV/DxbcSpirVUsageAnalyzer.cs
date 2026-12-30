@@ -59,6 +59,20 @@ internal static class DxbcSpirVUsageAnalyzer
                 case DxbcOpcode.Label:
                     ctx.HasSubroutines = true;
                     break;
+                case DxbcOpcode.Discard:
+                    if (program.Stage == DxbcShaderStage.Pixel && ctx.Profile.UseDemoteToHelperInvocation)
+                    {
+                        if (ctx.Profile.MaxSpirVVersion >= SpirVConstants.Version16)
+                        {
+                            ctx.RequireSpirVVersion(SpirVConstants.Version16);
+                        }
+                        else
+                        {
+                            ctx.AddExtension(SpirVConstants.ExtDemoteToHelperInvocation);
+                        }
+                        ctx.AddCapability(SpirVCapability.DemoteToHelperInvocation);
+                    }
+                    break;
                 case DxbcOpcode.SampleC:
                 case DxbcOpcode.SampleCLz:
                 case DxbcOpcode.Gather4C:

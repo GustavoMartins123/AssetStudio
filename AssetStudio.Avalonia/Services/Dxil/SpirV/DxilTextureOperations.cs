@@ -168,6 +168,13 @@ internal sealed class DxilTextureOperations
         }
         else
         {
+            if (!_ctx.Profile.SupportsImageGatherExtended)
+            {
+                throw SpirVTranslationDiagnostics.CapabilityRequired(
+                    _ctx.StageName,
+                    "shaderImageGatherExtended",
+                    "Vulkan device does not support shaderImageGatherExtended required by dynamic DXIL textureGather component index.");
+            }
             _ctx.AddCapability(SpirVCapability.ImageGatherExtended);
             compId = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(compOp), SpvScalarKind.Uint));
         }
@@ -188,6 +195,14 @@ internal sealed class DxilTextureOperations
         }
         if (h.ResourceClass == DxilResourceClass.Uav)
         {
+            if (!_ctx.Profile.SupportsStorageImageReadWithoutFormat)
+            {
+                throw SpirVTranslationDiagnostics.CapabilityRequired(
+                    _ctx.StageName,
+                    "shaderStorageImageReadWithoutFormat",
+                    "Vulkan device does not support shaderStorageImageReadWithoutFormat required by DXIL UAV textureLoad.");
+            }
+            _ctx.AddCapability(SpirVCapability.StorageImageReadWithoutFormat);
             _resources.LoadStorageImageHandle(handleId, allowTypedBuffer: false, out uint img, out var uavKind, out uint uavCompType);
             uint coord = BuildIntCoord(uavKind, _ctx.RequireOperand(inst, 3), _ctx.RequireOperand(inst, 4), _ctx.RequireOperand(inst, 5));
             uint vecType = _types.Vec4ForComp(uavCompType);
@@ -232,6 +247,14 @@ internal sealed class DxilTextureOperations
 
     internal void EmitTextureStore(LlvmInstruction inst)
     {
+        if (!_ctx.Profile.SupportsStorageImageWriteWithoutFormat)
+        {
+            throw SpirVTranslationDiagnostics.CapabilityRequired(
+                _ctx.StageName,
+                "shaderStorageImageWriteWithoutFormat",
+                "Vulkan device does not support shaderStorageImageWriteWithoutFormat required by DXIL UAV textureStore.");
+        }
+        _ctx.AddCapability(SpirVCapability.StorageImageWriteWithoutFormat);
         _resources.LoadStorageImageHandle(_ctx.RequireOperand(inst, 1), allowTypedBuffer: false, out uint img, out var uavKind, out uint uavCompType);
         uint coord = BuildIntCoord(uavKind, _ctx.RequireOperand(inst, 2), _ctx.RequireOperand(inst, 3), _ctx.RequireOperand(inst, 4));
 

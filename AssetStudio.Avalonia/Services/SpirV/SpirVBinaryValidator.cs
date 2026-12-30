@@ -724,6 +724,19 @@ internal static class SpirVBinaryValidator
                         blockTerminated = true;
                         break;
 
+                    case SpirVOp.DemoteToHelperInvocation:
+                        if (!inFunction || !inBlock || blockTerminated)
+                        {
+                            error = $"Invalid OpDemoteToHelperInvocation at word {cursor}.";
+                            return false;
+                        }
+                        if (len != 1)
+                        {
+                            error = $"Malformed OpDemoteToHelperInvocation word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        break;
+
                     case SpirVOp.ReturnValue:
                         if (!inFunction || !inBlock || blockTerminated)
                         {

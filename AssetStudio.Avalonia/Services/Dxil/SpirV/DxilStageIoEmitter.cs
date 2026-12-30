@@ -340,7 +340,24 @@ internal sealed class DxilStageIoEmitter
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, lAfter, SpirVSelectionControl.None);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, cond, lKill, lAfter);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, lKill);
-        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Kill);
+        if (_ctx.Profile.UseDemoteToHelperInvocation)
+        {
+            if (_ctx.Profile.MaxSpirVVersion >= SpirVConstants.Version16)
+            {
+                _ctx.RequireSpirVVersion(SpirVConstants.Version16);
+            }
+            else
+            {
+                _ctx.AddExtension(SpirVConstants.ExtDemoteToHelperInvocation);
+            }
+            _ctx.AddCapability(SpirVCapability.DemoteToHelperInvocation);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.DemoteToHelperInvocation);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, lAfter);
+        }
+        else
+        {
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Kill);
+        }
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, lAfter);
     }
 

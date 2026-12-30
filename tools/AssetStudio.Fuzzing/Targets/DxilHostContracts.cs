@@ -82,6 +82,10 @@ namespace AssetStudio.Avalonia.Services.Vulkan
         }
 
         public uint MaxBoundDescriptorSets { get; init; } = 0u;
+        public bool SupportsImageGatherExtended { get; init; } = true;
+        public bool SupportsStorageImageReadWithoutFormat { get; init; } = true;
+        public bool SupportsStorageImageWriteWithoutFormat { get; init; } = true;
+        public bool UseDemoteToHelperInvocation { get; init; } = false;
 
         public bool Equals(VulkanShaderTargetProfile other) =>
             TargetApiVersion == other.TargetApiVersion &&
@@ -94,7 +98,11 @@ namespace AssetStudio.Avalonia.Services.Vulkan
             SupportsImageCubeArray == other.SupportsImageCubeArray &&
             SupportsShaderOutputLayer == other.SupportsShaderOutputLayer &&
             SupportsShaderOutputViewportIndex == other.SupportsShaderOutputViewportIndex &&
-            MaxBoundDescriptorSets == other.MaxBoundDescriptorSets;
+            MaxBoundDescriptorSets == other.MaxBoundDescriptorSets &&
+            SupportsImageGatherExtended == other.SupportsImageGatherExtended &&
+            SupportsStorageImageReadWithoutFormat == other.SupportsStorageImageReadWithoutFormat &&
+            SupportsStorageImageWriteWithoutFormat == other.SupportsStorageImageWriteWithoutFormat &&
+            UseDemoteToHelperInvocation == other.UseDemoteToHelperInvocation;
 
         public override int GetHashCode()
         {
@@ -110,6 +118,10 @@ namespace AssetStudio.Avalonia.Services.Vulkan
             hash.Add(SupportsShaderOutputLayer);
             hash.Add(SupportsShaderOutputViewportIndex);
             hash.Add(MaxBoundDescriptorSets);
+            hash.Add(SupportsImageGatherExtended);
+            hash.Add(SupportsStorageImageReadWithoutFormat);
+            hash.Add(SupportsStorageImageWriteWithoutFormat);
+            hash.Add(UseDemoteToHelperInvocation);
             return hash.ToHashCode();
         }
 

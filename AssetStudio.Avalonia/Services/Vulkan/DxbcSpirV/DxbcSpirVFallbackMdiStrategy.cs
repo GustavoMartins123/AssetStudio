@@ -5,14 +5,19 @@ namespace AssetStudio.Avalonia.Services.Vulkan.DxbcSpirV;
 
 /// <summary>
 /// Encapsulates the Fallback PBR Multi-Draw Indirect (MDI) and optional bindless texture
-/// specialization hooks applied to Vertex/Domain/Pixel shaders:
-/// rewrites <c>cb1</c> reads to SSBO <c>t10_mdi_draws</c> (stride 68 uints),
-/// forwards <c>gl_InstanceIndex</c> across Location 8, and redirects PS slots
-/// <c>{0,1,2,3,6,7,8}</c> to Set 1 Binding 0 <c>RuntimeArray&lt;Image2D&gt;</c> when bindless.
+/// specialization hooks applied to Vertex/Pixel shaders:
+/// rewrites <c>cb1</c> (and <c>cb7</c> in extended mode) reads to SSBO <c>t10_mdi_draws</c>
+/// (stride 68 uints standard, 116 uints extended), forwards <c>gl_InstanceIndex</c> across
+/// Location 8, and redirects PS texture slots (<c>{0,1,2,3,6,7,8}</c>, plus
+/// <c>{38,39,40}</c> in extended mode) to Set 1 Binding 0 <c>RuntimeArray&lt;Image2D&gt;</c> when bindless.
 /// </summary>
-internal sealed class DxbcSpirVFallbackMdiStrategy(bool bindless)
+internal sealed class DxbcSpirVFallbackMdiStrategy(bool bindless, bool extended = false)
 {
     internal bool Bindless { get; } = bindless;
+    internal bool Extended { get; } = extended;
+    internal uint StrideUInts => Extended
+        ? VulkanDxbcToSpirVTranslator.FallbackMdiExtendedDrawDataStrideUInts
+        : VulkanDxbcToSpirVTranslator.FallbackMdiDrawDataStrideUInts;
     internal uint MdiDrawDataSsboVar { get; private set; }
     internal uint MdiDrawIndexOutVar { get; private set; }
     internal uint MdiDrawIndexInVar { get; private set; }
@@ -20,7 +25,10 @@ internal sealed class DxbcSpirVFallbackMdiStrategy(bool bindless)
     internal uint BindlessImageType2D { get; private set; }
     internal uint BindlessSampledImageType2D { get; private set; }
 
-    internal static bool TryGetBindlessFallbackTexWordOffset(int slot, out uint wordOffset)
+    internal static bool TryGetBindlessFallbackTexWordOffset(int slot, out uint wordOffset) =>
+        TryGetBindlessFallbackTexWordOffset(slot, extended: false, out wordOffset);
+
+    internal static bool TryGetBindlessFallbackTexWordOffset(int slot, bool extended, out uint wordOffset)
     {
         switch (slot)
         {
@@ -31,14 +39,24 @@ internal sealed class DxbcSpirVFallbackMdiStrategy(bool bindless)
             case 6: wordOffset = 64u; return true; // Lightmap
             case 7: wordOffset = 65u; return true; // LightmapDir
             case 8: wordOffset = 66u; return true; // ShadowMask
+            case VulkanDxbcToSpirVTranslator.FallbackDetailAlbedoMapSlot when extended:
+                wordOffset = 67u;
+                return true;
+            case VulkanDxbcToSpirVTranslator.FallbackDetailNormalMapSlot when extended:
+                wordOffset = 68u;
+                return true;
+            case VulkanDxbcToSpirVTranslator.FallbackHeightMapSlot when extended:
+                wordOffset = 69u;
+                return true;
             default: wordOffset = 0u; return false;
         }
     }
 
-    internal bool ShouldSkipConstantBufferSlot(int slot) => slot == 1;
+    internal bool ShouldSkipConstantBufferSlot(int slot) =>
+        slot == 1 || (Extended && slot == VulkanDxbcToSpirVTranslator.FallbackExtendedCbSlot);
 
     internal bool ShouldSkipSrvSlot(DxbcShaderStage stage, int slot) =>
-        Bindless && stage == DxbcShaderStage.Pixel && TryGetBindlessFallbackTexWordOffset(slot, out _);
+        Bindless && stage == DxbcShaderStage.Pixel && TryGetBindlessFallbackTexWordOffset(slot, Extended, out _);
 
     internal void DeclareDrawDataSsbo(DxbcSpirVTranslationContext ctx)
     {
@@ -75,6 +93,13 @@ internal sealed class DxbcSpirVFallbackMdiStrategy(bool bindless)
 
     internal void DeclareVertexOrDomainOutputIo(DxbcSpirVTranslationContext ctx)
     {
+        if (ctx.Program.Stage != DxbcShaderStage.Vertex)
+        {
+            throw SpirVTranslationDiagnostics.UnsupportedFeature(
+                ctx.StageName,
+                "Fallback PBR MDI",
+                $"Fallback PBR MDI draw-index output via BuiltIn InstanceIndex is only valid in Vertex shaders (got {ctx.Program.Stage}).");
+        }
         if (ctx.VsInstanceIndexVar == 0)
         {
             ctx.VsInstanceIndexVar = DxbcSpirVStageIoEmitter.DeclareBuiltInInput(ctx, ctx.TUint, SpirVBuiltIn.InstanceIndex);
@@ -116,18 +141,54 @@ internal sealed class DxbcSpirVFallbackMdiStrategy(bool bindless)
         DxbcOperandIndex elementIndex,
         out uint vec4Id)
     {
-        if (slot == 1 && MdiDrawDataSsboVar != 0)
+        uint slotWordOffset;
+        if (slot == 1)
+        {
+            slotWordOffset = 0u;
+        }
+        else if (Extended && slot == VulkanDxbcToSpirVTranslator.FallbackExtendedCbSlot)
+        {
+            slotWordOffset = VulkanDxbcToSpirVTranslator.FallbackMdiExtendedCbWordOffset;
+        }
+        else
+        {
+            vec4Id = 0u;
+            return false;
+        }
+
+        if (MdiDrawDataSsboVar != 0)
         {
             uint drawIdx = ctx.AllocId();
-            uint drawIdxVar = ctx.Program.Stage is DxbcShaderStage.Vertex or DxbcShaderStage.Domain ? ctx.VsInstanceIndexVar : MdiDrawIndexInVar;
+            uint drawIdxVar;
+            if (ctx.Program.Stage == DxbcShaderStage.Vertex)
+            {
+                drawIdxVar = ctx.VsInstanceIndexVar;
+            }
+            else if (ctx.Program.Stage == DxbcShaderStage.Pixel)
+            {
+                drawIdxVar = MdiDrawIndexInVar;
+            }
+            else
+            {
+                throw SpirVTranslationDiagnostics.UnsupportedFeature(
+                    ctx.StageName,
+                    "Fallback PBR MDI",
+                    $"Fallback PBR MDI draw-index read is only supported in Vertex and Pixel shaders (got {ctx.Program.Stage}).");
+            }
             SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.Load, ctx.TUint, drawIdx, drawIdxVar);
             uint elemIdx = codec.EvalIndexUint(elementIndex);
             uint drawBase = ctx.AllocId();
-            SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.IMul, ctx.TUint, drawBase, drawIdx, ctx.ConstU32(VulkanDxbcToSpirVTranslator.FallbackMdiDrawDataStrideUInts));
+            SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.IMul, ctx.TUint, drawBase, drawIdx, ctx.ConstU32(StrideUInts));
             uint elemWords = ctx.AllocId();
             SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.ShiftLeftLogical, ctx.TUint, elemWords, elemIdx, ctx.ConstU32(2u));
             uint wordBase = ctx.AllocId();
             SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.IAdd, ctx.TUint, wordBase, drawBase, elemWords);
+            if (slotWordOffset != 0u)
+            {
+                uint offsetWordBase = ctx.AllocId();
+                SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.IAdd, ctx.TUint, offsetWordBase, wordBase, ctx.ConstU32(slotWordOffset));
+                wordBase = offsetWordBase;
+            }
             vec4Id = DxbcSpirVBufferEmitter.LoadSsboVec4(ctx, codec, MdiDrawDataSsboVar, wordBase);
             return true;
         }
@@ -147,13 +208,13 @@ internal sealed class DxbcSpirVFallbackMdiStrategy(bool bindless)
             BindlessTextures2DVar != 0 &&
             resourceOp.Type == DxbcOperandType.Resource &&
             resourceOp.Indices.Length > 0 &&
-            TryGetBindlessFallbackTexWordOffset((int)resourceOp.Indices[0].Immediate, out uint texWordOff))
+            TryGetBindlessFallbackTexWordOffset((int)resourceOp.Indices[0].Immediate, Extended, out uint texWordOff))
         {
             dim = DxbcResourceDimension.Texture2D;
             uint drawIdx = ctx.AllocId();
             SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.Load, ctx.TUint, drawIdx, MdiDrawIndexInVar);
             uint drawBase = ctx.AllocId();
-            SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.IMul, ctx.TUint, drawBase, drawIdx, ctx.ConstU32(VulkanDxbcToSpirVTranslator.FallbackMdiDrawDataStrideUInts));
+            SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.IMul, ctx.TUint, drawBase, drawIdx, ctx.ConstU32(StrideUInts));
             uint wordAddr = ctx.AllocId();
             SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.IAdd, ctx.TUint, wordAddr, drawBase, ctx.ConstU32(texWordOff));
             uint idxPtr = ctx.AllocId();

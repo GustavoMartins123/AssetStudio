@@ -7,8 +7,14 @@ using AssetStudio.Avalonia.Services.Vulkan.DxbcSpirV;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
+internal enum FallbackMdiLayoutMode
+{
+    Standard = 0,
+    Extended = 1
+}
+
 /// <summary>
-/// Self-contained, deterministic SM4/SM5 DXBC to Vulkan SPIR-V 1.0/1.5 translator facade.
+/// Self-contained, deterministic SM4/SM5 DXBC to Vulkan SPIR-V 1.0–1.6 translator facade.
 /// Delegates translation to modular emitters in <see cref="DxbcSpirV"/>, shared binding computation
 /// to <see cref="SpirVDescriptorBindings"/>, and built-in compaction compute kernels to
 /// <see cref="VulkanBuiltinSpirVKernels"/>.
@@ -19,6 +25,12 @@ internal sealed class VulkanDxbcToSpirVTranslator
     internal const string TranslatorVersion = "dxbc-spirv-v1";
     internal const int FallbackMdiDrawDataSlot = 10;
     internal const uint FallbackMdiDrawDataStrideUInts = 68u;
+    internal const uint FallbackMdiExtendedDrawDataStrideUInts = 116u;
+    internal const uint FallbackMdiExtendedCbWordOffset = 72u;
+    internal const int FallbackExtendedCbSlot = 7;
+    internal const int FallbackDetailAlbedoMapSlot = 38;
+    internal const int FallbackDetailNormalMapSlot = 39;
+    internal const int FallbackHeightMapSlot = 40;
     internal const uint FallbackMdiDrawIndexLocation = 8u;
 
     internal static int ComputeDxbcBinding(DxbcShaderStage stage, int bank, int slot) =>
@@ -36,13 +48,21 @@ internal sealed class VulkanDxbcToSpirVTranslator
     }
 
     internal static byte[] TranslateFallbackPbrMdi(DxbcProgram program, VulkanShaderTargetProfile targetProfile, bool bindless) =>
-        TranslateFallbackPbrMdi(program, targetProfile, bindless, artifactHub: null);
+        TranslateFallbackPbrMdi(program, targetProfile, bindless, FallbackMdiLayoutMode.Standard, artifactHub: null);
 
     internal static byte[] TranslateFallbackPbrMdi(
         DxbcProgram program,
         VulkanShaderTargetProfile targetProfile,
         bool bindless,
-        IShaderArtifactShareHub? artifactHub)
+        IShaderArtifactShareHub? artifactHub) =>
+        TranslateFallbackPbrMdi(program, targetProfile, bindless, FallbackMdiLayoutMode.Standard, artifactHub);
+
+    internal static byte[] TranslateFallbackPbrMdi(
+        DxbcProgram program,
+        VulkanShaderTargetProfile targetProfile,
+        bool bindless,
+        FallbackMdiLayoutMode layoutMode,
+        IShaderArtifactShareHub? artifactHub = null)
     {
         ArgumentNullException.ThrowIfNull(program);
         if (program.Stage is not (DxbcShaderStage.Vertex or DxbcShaderStage.Pixel))
@@ -60,9 +80,17 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 "Bindless Fallback PBR specialization requires enabled sampled image descriptor indexing.");
         }
 
+        bool extended = layoutMode == FallbackMdiLayoutMode.Extended;
         IShaderArtifactShareHub hub = artifactHub ?? ShaderArtifactShareHub.Default;
         var stage = (ShaderPreviewProgramKind)program.Stage;
         ShaderContentDigest capabilityDigest = VulkanShaderArtifactCache.ComputeVulkanCapabilityDigest(targetProfile);
+        if (extended)
+        {
+            using var capBuilder = ShaderDigestBuilder.Create();
+            capBuilder.AppendDigest(capabilityDigest);
+            capBuilder.AppendInt32((int)layoutMode);
+            capabilityDigest = capBuilder.Finish();
+        }
         var key = new ShaderTranslationCacheKey(
             SourceDigest: ComputeProgramDigest(program),
             SourceFormat: (int)PreviewShaderIrFormat.Dxbc,
@@ -82,6 +110,10 @@ internal sealed class VulkanDxbcToSpirVTranslator
         {
             builder.AppendInt32((int)ShaderTranslationSpecializationMode.FallbackMdi);
             builder.AppendBool(bindless);
+            if (extended)
+            {
+                builder.AppendInt32((int)layoutMode);
+            }
             builder.AppendDigest(capabilityDigest);
             configDigest = builder.Finish();
         }
@@ -101,7 +133,10 @@ internal sealed class VulkanDxbcToSpirVTranslator
             ShaderPipelineStage.DxbcToSpirV,
             () =>
             {
-                byte[] produced = DxbcSpirVInstructionDispatcher.Translate(program, targetProfile, new DxbcSpirVFallbackMdiStrategy(bindless));
+                byte[] produced = DxbcSpirVInstructionDispatcher.Translate(
+                    program,
+                    targetProfile,
+                    new DxbcSpirVFallbackMdiStrategy(bindless, extended));
                 VulkanShaderTranslator.ValidateSpirV(produced, stage, "main", targetProfile.MaxSpirVVersion);
                 return produced;
             },

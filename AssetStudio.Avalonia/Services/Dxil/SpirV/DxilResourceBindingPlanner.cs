@@ -321,11 +321,25 @@ internal sealed class DxilResourceBindingPlanner
                     {
                         if (_ctx.Handles.TryGetValue(_ctx.RequireOperand(inst, 1), out var h) && h.ResourceClass == DxilResourceClass.Uav)
                         {
+                            if (!_ctx.Profile.SupportsStorageImageReadWithoutFormat)
+                            {
+                                throw SpirVTranslationDiagnostics.CapabilityRequired(
+                                    _ctx.StageName,
+                                    "shaderStorageImageReadWithoutFormat",
+                                    "Vulkan device does not support shaderStorageImageReadWithoutFormat required by DXIL UAV textureLoad.");
+                            }
                             _ctx.AddCapability(SpirVCapability.StorageImageReadWithoutFormat);
                         }
                         break;
                     }
                     case 67: // TextureStore
+                        if (!_ctx.Profile.SupportsStorageImageWriteWithoutFormat)
+                        {
+                            throw SpirVTranslationDiagnostics.CapabilityRequired(
+                                _ctx.StageName,
+                                "shaderStorageImageWriteWithoutFormat",
+                                "Vulkan device does not support shaderStorageImageWriteWithoutFormat required by DXIL UAV textureStore.");
+                        }
                         _ctx.AddCapability(SpirVCapability.StorageImageWriteWithoutFormat);
                         break;
                     case 68: // BufferLoad
@@ -334,6 +348,13 @@ internal sealed class DxilResourceBindingPlanner
                             && h.ResourceClass == DxilResourceClass.Uav
                             && h.KindHint == DxilResourceKind.TypedBuffer)
                         {
+                            if (!_ctx.Profile.SupportsStorageImageReadWithoutFormat)
+                            {
+                                throw SpirVTranslationDiagnostics.CapabilityRequired(
+                                    _ctx.StageName,
+                                    "shaderStorageImageReadWithoutFormat",
+                                    "Vulkan device does not support shaderStorageImageReadWithoutFormat required by DXIL typed buffer UAV load.");
+                            }
                             _ctx.AddCapability(SpirVCapability.StorageImageReadWithoutFormat);
                         }
                         break;
@@ -344,10 +365,31 @@ internal sealed class DxilResourceBindingPlanner
                             && h.ResourceClass == DxilResourceClass.Uav
                             && h.KindHint == DxilResourceKind.TypedBuffer)
                         {
+                            if (!_ctx.Profile.SupportsStorageImageWriteWithoutFormat)
+                            {
+                                throw SpirVTranslationDiagnostics.CapabilityRequired(
+                                    _ctx.StageName,
+                                    "shaderStorageImageWriteWithoutFormat",
+                                    "Vulkan device does not support shaderStorageImageWriteWithoutFormat required by DXIL typed buffer UAV store.");
+                            }
                             _ctx.AddCapability(SpirVCapability.StorageImageWriteWithoutFormat);
                         }
                         break;
                     }
+                    case 82: // Discard
+                        if (_ctx.Reflection.Stage == DxbcShaderStage.Pixel && _ctx.Profile.UseDemoteToHelperInvocation)
+                        {
+                            if (_ctx.Profile.MaxSpirVVersion >= SpirVConstants.Version16)
+                            {
+                                _ctx.RequireSpirVVersion(SpirVConstants.Version16);
+                            }
+                            else
+                            {
+                                _ctx.AddExtension(SpirVConstants.ExtDemoteToHelperInvocation);
+                            }
+                            _ctx.AddCapability(SpirVCapability.DemoteToHelperInvocation);
+                        }
+                        break;
                 }
             }
         }

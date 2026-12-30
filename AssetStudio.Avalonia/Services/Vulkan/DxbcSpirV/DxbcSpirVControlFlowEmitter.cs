@@ -174,7 +174,24 @@ internal sealed class DxbcSpirVControlFlowEmitter(
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, afterLabel, SpirVSelectionControl.None);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, cond, killLabel, afterLabel);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, killLabel);
-        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Kill);
+        if (_ctx.Program.Stage == DxbcShaderStage.Pixel && _ctx.Profile.UseDemoteToHelperInvocation)
+        {
+            if (_ctx.Profile.MaxSpirVVersion >= SpirVConstants.Version16)
+            {
+                _ctx.RequireSpirVVersion(SpirVConstants.Version16);
+            }
+            else
+            {
+                _ctx.AddExtension(SpirVConstants.ExtDemoteToHelperInvocation);
+            }
+            _ctx.AddCapability(SpirVCapability.DemoteToHelperInvocation);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.DemoteToHelperInvocation);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, afterLabel);
+        }
+        else
+        {
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Kill);
+        }
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, afterLabel);
         _ctx.BlockTerminated = false;
     }

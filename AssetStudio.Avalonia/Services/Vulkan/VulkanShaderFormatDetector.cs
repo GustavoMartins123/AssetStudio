@@ -6,12 +6,28 @@ using AssetStudio.Avalonia.Services.Dxil;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
+internal enum VulkanShaderOrigin
+{
+    Direct3D,
+    UnityNativeSpirV,
+    EngineSpirV
+}
+
 internal static class VulkanShaderFormatDetector
 {
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static readonly Regex GlslIncludeRegex = new(
         @"#\s*include\b|GL_GOOGLE_include_directive|GL_ARB_shading_language_include",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    internal static VulkanShaderOrigin ClassifyOrigin(PreviewShaderIrFormat format, bool isEngineSpirV = false) =>
+        format switch
+        {
+            PreviewShaderIrFormat.Dxbc or PreviewShaderIrFormat.Dxil => VulkanShaderOrigin.Direct3D,
+            PreviewShaderIrFormat.SpirV => isEngineSpirV ? VulkanShaderOrigin.EngineSpirV : VulkanShaderOrigin.UnityNativeSpirV,
+            PreviewShaderIrFormat.GlslCore or PreviewShaderIrFormat.GlslEs => isEngineSpirV ? VulkanShaderOrigin.EngineSpirV : VulkanShaderOrigin.UnityNativeSpirV,
+            _ => throw new NotSupportedException($"Unsupported shader IR format '{format}' for Vulkan shader origin classification.")
+        };
 
     internal static PreviewShaderIrFormat Detect(ReadOnlySpan<byte> source)
     {

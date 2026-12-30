@@ -21,6 +21,7 @@ internal static class SpirVConstants
     internal const string GlslStd450Name = "GLSL.std.450";
     internal const string ExtShaderViewportIndexLayer = "SPV_EXT_shader_viewport_index_layer";
     internal const string ExtDescriptorIndexing = "SPV_EXT_descriptor_indexing";
+    internal const string ExtDemoteToHelperInvocation = "SPV_EXT_demote_to_helper_invocation";
 }
 
 internal static class SpirVOp
@@ -384,6 +385,7 @@ internal static class SpirVCapability
     internal const uint InputAttachmentArrayNonUniformIndexing = 5310u;
     internal const uint UniformTexelBufferArrayNonUniformIndexing = 5311u;
     internal const uint StorageTexelBufferArrayNonUniformIndexing = 5312u;
+    internal const uint DemoteToHelperInvocation = 5379u;
 }
 
 internal static class SpirVStorageClass

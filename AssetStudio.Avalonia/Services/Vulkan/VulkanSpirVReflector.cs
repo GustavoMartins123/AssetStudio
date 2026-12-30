@@ -43,19 +43,30 @@ internal readonly record struct SpirVStructMemberLayout(
     int MatrixColumns,
     int MatrixRows,
     bool IsMatrix,
-    bool IsRuntimeArray);
+    bool IsRuntimeArray)
+{
+    public int ByteSize { get; init; }
+}
 
 internal readonly record struct SpirVStructLayout(
     uint TypeId,
     string Name,
     bool IsBlock,
     bool IsBufferBlock,
-    IReadOnlyList<SpirVStructMemberLayout> Members);
+    IReadOnlyList<SpirVStructMemberLayout> Members)
+{
+    public int ByteSize { get; init; }
+}
 
 internal readonly record struct SpirVPushConstantInfo(
     string Name,
     uint TypeId,
-    SpirVStructLayout? Layout);
+    SpirVStructLayout? Layout)
+{
+    public int ByteOffset { get; init; }
+    public int ByteSize { get; init; }
+    public uint StageFlags { get; init; }
+}
 
 internal readonly record struct SpirVLocalWorkgroupSize(
     uint X,
@@ -101,8 +112,8 @@ internal sealed unsafe class VulkanSpirVReflector(
     PreviewDeviceCapabilities capabilities,
     IShaderArtifactShareHub? artifactHub = null)
 {
-    internal const string ReflectorVersion = "spirv-reflect-v2";
-    private const string EntryReflectorVersion = "spirv-entry-v1";
+    internal const string ReflectorVersion = "spirv-reflect-v3";
+    private const string EntryReflectorVersion = "spirv-entry-v2";
     private const string ReflectionCacheSlot = "spirv.reflection";
 
     private readonly IShaderArtifactShareHub _artifactHub = artifactHub ?? ShaderArtifactShareHub.Default;
@@ -559,7 +570,10 @@ internal sealed unsafe class VulkanSpirVReflector(
                 {
                     layoutStructIds.Add(pcBaseType);
                 }
-                pushConstants.Add(new SpirVPushConstantInfo(name, pcBaseType, null));
+                pushConstants.Add(new SpirVPushConstantInfo(name, pcBaseType, null)
+                {
+                    StageFlags = MapShaderStageFlags(programKind)
+                });
                 continue;
             }
 
@@ -683,6 +697,7 @@ internal sealed unsafe class VulkanSpirVReflector(
             }
 
             var reflectedMembers = new SpirVStructMemberLayout[memberTypes.Length];
+            int structEnd = 0;
             for (int m = 0; m < memberTypes.Length; m++)
             {
                 uint memberIdx = (uint)m;
@@ -701,19 +716,50 @@ internal sealed unsafe class VulkanSpirVReflector(
                 var key = (structId, memberIdx);
                 int byteOffset = memberOffsets.TryGetValue(key, out uint offVal) ? (int)offVal : -1;
                 int matStride = memberMatrixStrides.TryGetValue(key, out uint msVal) ? (int)msVal : 0;
+                bool isRowMajor = memberRowMajor.Contains(key);
+                bool isColMajor = memberColMajor.Contains(key);
+                int memberSize = ComputeTypeByteSize(
+                    memberType,
+                    matStride,
+                    isRowMajor,
+                    boolTypes,
+                    intTypes,
+                    floatTypes,
+                    vectorTypes,
+                    matrixTypes,
+                    structTypes,
+                    arrayTypes,
+                    runtimeArrays,
+                    arrayStrides,
+                    memberOffsets,
+                    memberMatrixStrides,
+                    memberRowMajor,
+                    uintConstants,
+                    visitingStructs: new HashSet<uint> { structId });
+                if (byteOffset >= 0 && memberSize > 0)
+                {
+                    int memberEnd = checked(byteOffset + memberSize);
+                    if (memberEnd > structEnd)
+                    {
+                        structEnd = memberEnd;
+                    }
+                }
                 reflectedMembers[m] = new SpirVStructMemberLayout(
                     m,
                     memberNames.GetValueOrDefault(key, string.Empty),
                     memberType,
                     byteOffset,
                     matStride,
-                    memberRowMajor.Contains(key),
-                    memberColMajor.Contains(key),
+                    isRowMajor,
+                    isColMajor,
                     arrayStride,
                     matCols,
                     matRows,
                     isMatrix,
-                    isRuntimeArray);
+                    isRuntimeArray)
+                {
+                    ByteSize = memberSize
+                };
             }
 
             structLayoutsById[structId] = new SpirVStructLayout(
@@ -721,7 +767,10 @@ internal sealed unsafe class VulkanSpirVReflector(
                 names.GetValueOrDefault(structId, string.Empty),
                 blockTypes.Contains(structId),
                 bufferBlockTypes.Contains(structId),
-                reflectedMembers);
+                reflectedMembers)
+            {
+                ByteSize = structEnd
+            };
         }
 
         for (int i = 0; i < pushConstants.Count; i++)
@@ -729,7 +778,13 @@ internal sealed unsafe class VulkanSpirVReflector(
             var pc = pushConstants[i];
             if (structLayoutsById.TryGetValue(pc.TypeId, out var pcLayout))
             {
-                pushConstants[i] = pc with { Layout = pcLayout };
+                ComputePushConstantRange(pcLayout, out int pcOffset, out int pcSize);
+                pushConstants[i] = pc with
+                {
+                    Layout = pcLayout,
+                    ByteOffset = pcOffset,
+                    ByteSize = pcSize
+                };
             }
         }
 
@@ -774,6 +829,218 @@ internal sealed unsafe class VulkanSpirVReflector(
             PushConstants = pushConstants,
             LocalWorkgroupSize = localWorkgroupSize
         };
+    }
+
+    private static uint MapShaderStageFlags(ShaderPreviewProgramKind kind) => kind switch
+    {
+        ShaderPreviewProgramKind.Vertex => VK_SHADER_STAGE_VERTEX_BIT,
+        ShaderPreviewProgramKind.Hull => VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+        ShaderPreviewProgramKind.Domain => VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+        ShaderPreviewProgramKind.Geometry => VK_SHADER_STAGE_GEOMETRY_BIT,
+        ShaderPreviewProgramKind.Pixel => VK_SHADER_STAGE_FRAGMENT_BIT,
+        ShaderPreviewProgramKind.Compute => VK_SHADER_STAGE_COMPUTE_BIT,
+        _ => 0u
+    };
+
+    private static void ComputePushConstantRange(SpirVStructLayout layout, out int byteOffset, out int byteSize)
+    {
+        int minOffset = int.MaxValue;
+        int maxEnd = 0;
+        for (int i = 0; i < layout.Members.Count; i++)
+        {
+            var member = layout.Members[i];
+            if (member.ByteOffset < 0)
+            {
+                continue;
+            }
+            if (member.ByteOffset < minOffset)
+            {
+                minOffset = member.ByteOffset;
+            }
+            int end = member.ByteSize > 0 ? checked(member.ByteOffset + member.ByteSize) : member.ByteOffset;
+            if (end > maxEnd)
+            {
+                maxEnd = end;
+            }
+        }
+
+        if (minOffset == int.MaxValue || maxEnd <= minOffset)
+        {
+            byteOffset = 0;
+            byteSize = layout.ByteSize > 0 ? checked((layout.ByteSize + 3) & ~3) : 0;
+            return;
+        }
+
+        int alignedOffset = minOffset & ~3;
+        int alignedEnd = checked((maxEnd + 3) & ~3);
+        byteOffset = alignedOffset;
+        byteSize = alignedEnd - alignedOffset;
+    }
+
+    private static int ComputeTypeByteSize(
+        uint typeId,
+        int memberMatrixStride,
+        bool memberRowMajor,
+        HashSet<uint> boolTypes,
+        Dictionary<uint, (uint Width, uint Signedness)> intTypes,
+        Dictionary<uint, uint> floatTypes,
+        Dictionary<uint, (uint ComponentType, uint Count)> vectorTypes,
+        Dictionary<uint, (uint ColumnType, uint ColumnCount)> matrixTypes,
+        Dictionary<uint, uint[]> structTypes,
+        Dictionary<uint, (uint ElementType, uint LengthId)> arrayTypes,
+        Dictionary<uint, uint> runtimeArrays,
+        Dictionary<uint, uint> arrayStrides,
+        Dictionary<(uint StructId, uint MemberIdx), uint> memberOffsets,
+        Dictionary<(uint StructId, uint MemberIdx), uint> memberMatrixStrides,
+        HashSet<(uint StructId, uint MemberIdx)> memberRowMajorSet,
+        Dictionary<uint, uint> uintConstants,
+        HashSet<uint> visitingStructs)
+    {
+        if (runtimeArrays.ContainsKey(typeId))
+        {
+            return 0;
+        }
+        if (floatTypes.TryGetValue(typeId, out uint floatWidth))
+        {
+            return Math.Max(1, (int)(floatWidth >> 3));
+        }
+        if (intTypes.TryGetValue(typeId, out var intInfo))
+        {
+            return Math.Max(1, (int)(intInfo.Width >> 3));
+        }
+        if (boolTypes.Contains(typeId))
+        {
+            return 4;
+        }
+        if (vectorTypes.TryGetValue(typeId, out var vec))
+        {
+            int scalarSize = ComputeTypeByteSize(
+                vec.ComponentType,
+                0,
+                false,
+                boolTypes,
+                intTypes,
+                floatTypes,
+                vectorTypes,
+                matrixTypes,
+                structTypes,
+                arrayTypes,
+                runtimeArrays,
+                arrayStrides,
+                memberOffsets,
+                memberMatrixStrides,
+                memberRowMajorSet,
+                uintConstants,
+                visitingStructs);
+            return checked(scalarSize * (int)vec.Count);
+        }
+        if (matrixTypes.TryGetValue(typeId, out var mat))
+        {
+            if (memberMatrixStride > 0)
+            {
+                int majorCount = memberRowMajor && vectorTypes.TryGetValue(mat.ColumnType, out var colVec)
+                    ? (int)colVec.Count
+                    : (int)mat.ColumnCount;
+                return checked(majorCount * memberMatrixStride);
+            }
+            int colSize = ComputeTypeByteSize(
+                mat.ColumnType,
+                0,
+                false,
+                boolTypes,
+                intTypes,
+                floatTypes,
+                vectorTypes,
+                matrixTypes,
+                structTypes,
+                arrayTypes,
+                runtimeArrays,
+                arrayStrides,
+                memberOffsets,
+                memberMatrixStrides,
+                memberRowMajorSet,
+                uintConstants,
+                visitingStructs);
+            return checked(colSize * (int)mat.ColumnCount);
+        }
+        if (arrayTypes.TryGetValue(typeId, out var arr))
+        {
+            if (!uintConstants.TryGetValue(arr.LengthId, out uint len) || len == 0u)
+            {
+                return 0;
+            }
+            int stride = arrayStrides.TryGetValue(typeId, out uint explicitStride) && explicitStride > 0u
+                ? (int)explicitStride
+                : ComputeTypeByteSize(
+                    arr.ElementType,
+                    memberMatrixStride,
+                    memberRowMajor,
+                    boolTypes,
+                    intTypes,
+                    floatTypes,
+                    vectorTypes,
+                    matrixTypes,
+                    structTypes,
+                    arrayTypes,
+                    runtimeArrays,
+                    arrayStrides,
+                    memberOffsets,
+                    memberMatrixStrides,
+                    memberRowMajorSet,
+                    uintConstants,
+                    visitingStructs);
+            return checked((int)len * stride);
+        }
+        if (structTypes.TryGetValue(typeId, out uint[]? members))
+        {
+            if (!visitingStructs.Add(typeId))
+            {
+                return 0;
+            }
+            try
+            {
+                int maxEnd = 0;
+                for (int m = 0; m < members.Length; m++)
+                {
+                    var key = (typeId, (uint)m);
+                    if (!memberOffsets.TryGetValue(key, out uint offVal))
+                    {
+                        continue;
+                    }
+                    int subMatStride = memberMatrixStrides.TryGetValue(key, out uint msVal) ? (int)msVal : 0;
+                    bool subRowMajor = memberRowMajorSet.Contains(key);
+                    int subSize = ComputeTypeByteSize(
+                        members[m],
+                        subMatStride,
+                        subRowMajor,
+                        boolTypes,
+                        intTypes,
+                        floatTypes,
+                        vectorTypes,
+                        matrixTypes,
+                        structTypes,
+                        arrayTypes,
+                        runtimeArrays,
+                        arrayStrides,
+                        memberOffsets,
+                        memberMatrixStrides,
+                        memberRowMajorSet,
+                        uintConstants,
+                        visitingStructs);
+                    int end = checked((int)offVal + subSize);
+                    if (end > maxEnd)
+                    {
+                        maxEnd = end;
+                    }
+                }
+                return maxEnd;
+            }
+            finally
+            {
+                visitingStructs.Remove(typeId);
+            }
+        }
+        return 0;
     }
 
     private static uint UnwrapArrayElementType(

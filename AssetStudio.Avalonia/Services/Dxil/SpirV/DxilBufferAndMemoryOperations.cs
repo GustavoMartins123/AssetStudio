@@ -127,6 +127,13 @@ internal sealed class DxilBufferAndMemoryOperations
             uint loadedVec = _ctx.AllocId();
             if (tbIsUav)
             {
+                if (!_ctx.Profile.SupportsStorageImageReadWithoutFormat)
+                {
+                    throw SpirVTranslationDiagnostics.CapabilityRequired(
+                        _ctx.StageName,
+                        "shaderStorageImageReadWithoutFormat",
+                        "Vulkan device does not support shaderStorageImageReadWithoutFormat required by DXIL typed buffer UAV load.");
+                }
                 _ctx.AddCapability(SpirVCapability.StorageImageReadWithoutFormat);
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageRead, vecType, loadedVec, tbImg, elemCoord);
             }
@@ -276,6 +283,13 @@ internal sealed class DxilBufferAndMemoryOperations
                 throw SpirVTranslationDiagnostics.InvalidBytecode(
                     _ctx.StageName,
                     "DXIL bufferStore cannot target read-only typed buffer SRV.");
+            }
+            if (!_ctx.Profile.SupportsStorageImageWriteWithoutFormat)
+            {
+                throw SpirVTranslationDiagnostics.CapabilityRequired(
+                    _ctx.StageName,
+                    "shaderStorageImageWriteWithoutFormat",
+                    "Vulkan device does not support shaderStorageImageWriteWithoutFormat required by DXIL typed buffer UAV store.");
             }
             _ctx.AddCapability(SpirVCapability.StorageImageWriteWithoutFormat);
             uint elemCoord = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(idxOp), SpvScalarKind.Uint));

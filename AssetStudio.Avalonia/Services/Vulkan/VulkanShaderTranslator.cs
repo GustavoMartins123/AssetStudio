@@ -112,8 +112,9 @@ internal static class VulkanShaderArtifactCache
     internal static ShaderContentDigest ComputeVulkanCapabilityDigest(
         VulkanShaderTargetProfile profile,
         bool enableDynamicDescriptorIndexing = false,
-        bool enableTypedBuffers = false) =>
-        new ShaderCacheCapabilityFingerprint(
+        bool enableTypedBuffers = false)
+    {
+        ShaderContentDigest baseDigest = new ShaderCacheCapabilityFingerprint(
             TargetApiVersion: profile.TargetApiVersion,
             MaxSpirVVersion: profile.MaxSpirVVersion,
             GlslVersion: 0,
@@ -135,6 +136,24 @@ internal static class VulkanShaderArtifactCache
             AllowNonRasterStages: false,
             SupportsShaderOutputViewportIndex: profile.SupportsShaderOutputViewportIndex,
             MaxBoundDescriptorSets: profile.MaxBoundDescriptorSets).ComputeDigest();
+
+        using var builder = ShaderDigestBuilder.Create();
+        builder.AppendDigest(baseDigest);
+        builder.AppendBool(profile.UseDemoteToHelperInvocation);
+        builder.AppendBool(profile.UseScalarBlockLayout);
+        builder.AppendBool(profile.SupportsStorageBufferUpdateAfterBind);
+        builder.AppendBool(profile.SupportsBufferDeviceAddress);
+        builder.AppendUInt32(profile.MaxPushConstantsSize);
+        builder.AppendBool(profile.SupportsNegativeViewportHeight);
+        builder.AppendBool(profile.SupportsImageGatherExtended);
+        builder.AppendBool(profile.SupportsClipDistance);
+        builder.AppendBool(profile.SupportsCullDistance);
+        builder.AppendBool(profile.SupportsSampleRateShading);
+        builder.AppendBool(profile.SupportsMultiViewport);
+        builder.AppendBool(profile.SupportsStorageImageReadWithoutFormat);
+        builder.AppendBool(profile.SupportsStorageImageWriteWithoutFormat);
+        return builder.Finish();
+    }
 
     private static SpirVValidationResult MakeImmutableValidationResult(SpirVValidationResult result) =>
         new(
@@ -185,6 +204,12 @@ internal readonly record struct VulkanShaderTargetProfile(
     public bool SupportsPointPolygons { get; init; } = true;
     public bool SupportsImageViewFormatReinterpretation { get; init; } = true;
     public bool FlipPositionY { get; init; } = false;
+    public bool UseDemoteToHelperInvocation { get; init; } = false;
+    public bool UseScalarBlockLayout { get; init; } = false;
+    public bool SupportsStorageBufferUpdateAfterBind { get; init; } = false;
+    public bool SupportsBufferDeviceAddress { get; init; } = false;
+    public uint MaxPushConstantsSize { get; init; } = 0u;
+    public uint TargetSpirVVersion => MaxSpirVVersion;
 
     public bool Equals(VulkanShaderTargetProfile other) =>
         TargetApiVersion == other.TargetApiVersion &&
@@ -210,7 +235,12 @@ internal readonly record struct VulkanShaderTargetProfile(
         SupportsMutableComparisonSamplers == other.SupportsMutableComparisonSamplers &&
         SupportsPointPolygons == other.SupportsPointPolygons &&
         SupportsImageViewFormatReinterpretation == other.SupportsImageViewFormatReinterpretation &&
-        FlipPositionY == other.FlipPositionY;
+        FlipPositionY == other.FlipPositionY &&
+        UseDemoteToHelperInvocation == other.UseDemoteToHelperInvocation &&
+        UseScalarBlockLayout == other.UseScalarBlockLayout &&
+        SupportsStorageBufferUpdateAfterBind == other.SupportsStorageBufferUpdateAfterBind &&
+        SupportsBufferDeviceAddress == other.SupportsBufferDeviceAddress &&
+        MaxPushConstantsSize == other.MaxPushConstantsSize;
 
     public override int GetHashCode()
     {
@@ -239,6 +269,11 @@ internal readonly record struct VulkanShaderTargetProfile(
         hash.Add(SupportsPointPolygons);
         hash.Add(SupportsImageViewFormatReinterpretation);
         hash.Add(FlipPositionY);
+        hash.Add(UseDemoteToHelperInvocation);
+        hash.Add(UseScalarBlockLayout);
+        hash.Add(SupportsStorageBufferUpdateAfterBind);
+        hash.Add(SupportsBufferDeviceAddress);
+        hash.Add(MaxPushConstantsSize);
         return hash.ToHashCode();
     }
 
@@ -255,10 +290,30 @@ internal readonly record struct VulkanShaderTargetProfile(
 
     internal static VulkanShaderTargetProfile FromCapabilities(VulkanContextCapabilities caps, bool supportsImageCubeArray)
     {
-        bool is12OrNewer = caps.ApiMajor > 1 || (caps.ApiMajor == 1 && caps.ApiMinor >= 2);
+        uint api13 = VulkanApi.MakeApiVersion(0, 1, 3, 0);
+        uint api14 = VulkanApi.MakeApiVersion(0, 1, 4, 0);
+        uint effectiveApi = caps.EffectiveApiVersion != 0u
+            ? caps.EffectiveApiVersion
+            : VulkanApi.MakeApiVersion(0, (uint)Math.Max(0, caps.ApiMajor), (uint)Math.Max(0, caps.ApiMinor), (uint)Math.Max(0, caps.ApiPatch));
+        uint targetApi = effectiveApi >= api14
+            ? api14
+            : effectiveApi >= api13
+                ? api13
+                : effectiveApi >= VulkanApi.VK_API_VERSION_1_2
+                    ? VulkanApi.VK_API_VERSION_1_2
+                    : VulkanApi.VK_API_VERSION_1_1;
+        uint defaultMaxSpirV = targetApi >= api13
+            ? SpirVConstants.Version16
+            : targetApi >= VulkanApi.VK_API_VERSION_1_2
+                ? SpirVConstants.Version15
+                : SpirVConstants.Version13;
+        uint maxSpirV = caps.MaxSpirVVersion != 0u
+            ? Math.Min(caps.MaxSpirVVersion, SpirVConstants.Version16)
+            : defaultMaxSpirV;
+
         return new VulkanShaderTargetProfile(
-            TargetApiVersion: is12OrNewer ? VulkanApi.VK_API_VERSION_1_2 : VulkanApi.VK_API_VERSION_1_1,
-            MaxSpirVVersion: is12OrNewer ? SpirVConstants.Version15 : SpirVConstants.Version13,
+            TargetApiVersion: targetApi,
+            MaxSpirVVersion: maxSpirV,
             SupportsBindlessTextures: caps.BindlessTextures,
             SupportsClipControlZeroToOne: true,
             SupportsGeometryShader: caps.SupportsGeometryShader,
@@ -270,7 +325,7 @@ internal readonly record struct VulkanShaderTargetProfile(
             SupportsShaderOutputViewportIndex = caps.SupportsShaderOutputViewportIndex,
             MaxBoundDescriptorSets = caps.MaxBoundDescriptorSets,
             SupportsNegativeViewportHeight = caps.SupportsNegativeViewportHeight,
-            SupportsImageGatherExtended = caps.SupportsImageGatherExtended,
+            SupportsImageGatherExtended = caps.SupportsShaderImageGatherExtended,
             SupportsClipDistance = caps.SupportsClipDistance,
             SupportsCullDistance = caps.SupportsCullDistance,
             SupportsSampleRateShading = caps.SupportsSampleRateShading,
@@ -280,11 +335,18 @@ internal readonly record struct VulkanShaderTargetProfile(
             SupportsImageViewFormatSwizzle = caps.SupportsImageViewFormatSwizzle,
             SupportsMutableComparisonSamplers = caps.SupportsMutableComparisonSamplers,
             SupportsPointPolygons = caps.SupportsPointPolygons,
-            SupportsImageViewFormatReinterpretation = caps.SupportsImageViewFormatReinterpretation
+            SupportsImageViewFormatReinterpretation = caps.SupportsImageViewFormatReinterpretation,
+            UseDemoteToHelperInvocation = caps.SupportsDemoteToHelperInvocation,
+            UseScalarBlockLayout = caps.SupportsScalarBlockLayout,
+            SupportsStorageBufferUpdateAfterBind = caps.SupportsStorageBufferUpdateAfterBind,
+            SupportsBufferDeviceAddress = caps.SupportsBufferDeviceAddress,
+            MaxPushConstantsSize = caps.MaxPushConstantsSize
         };
     }
 
     internal string GlslangTargetEnv =>
+        TargetApiVersion >= VulkanApi.MakeApiVersion(0, 1, 4, 0) ? "vulkan1.4" :
+        TargetApiVersion >= VulkanApi.MakeApiVersion(0, 1, 3, 0) ? "vulkan1.3" :
         TargetApiVersion >= VulkanApi.VK_API_VERSION_1_2 ? "vulkan1.2" : "vulkan1.1";
 }
 
@@ -292,7 +354,18 @@ internal readonly record struct VulkanResolvedShader(
     byte[] SpirV,
     PreviewShaderIrFormat SourceFormat,
     bool WasTranslated,
-    bool FromCache);
+    bool FromCache)
+{
+    private readonly VulkanShaderOrigin? _origin;
+
+    public VulkanShaderOrigin Origin
+    {
+        get => _origin ?? VulkanShaderFormatDetector.ClassifyOrigin(SourceFormat);
+        init => _origin = value;
+    }
+
+    public bool IsDirect3D => Origin == VulkanShaderOrigin.Direct3D;
+}
 
 /// <summary>
 /// Deterministic off-frame shader format detector and SPIR-V translation cache for Vulkan.
@@ -312,6 +385,10 @@ internal sealed class VulkanShaderTranslator
     private readonly IShaderArtifactShareHub _artifactHub;
     private readonly Func<byte[], PreviewShaderIrFormat, ShaderPreviewProgramKind, VulkanShaderTargetProfile, byte[]>? _customCompile;
     private readonly VulkanShaderTargetProfile _defaultProfile;
+    private readonly ShaderContentDigest _defaultStandardCapDigest;
+    private readonly ShaderContentDigest _defaultDxilCapDigest;
+    private readonly bool _defaultDxilDynamicIndexing;
+    private readonly bool _defaultDxilTypedBuffers;
     private long _nativeSpirVCount;
     private long _translationCount;
     private long _cacheHitCount;
@@ -342,6 +419,12 @@ internal sealed class VulkanShaderTranslator
     {
         _defaultProfile = defaultProfile;
         _artifactHub = artifactHub ?? ShaderArtifactShareHub.Default;
+        _defaultStandardCapDigest = VulkanShaderArtifactCache.ComputeVulkanCapabilityDigest(defaultProfile);
+        var dxilOptions = DxilToSpirVTranslator.DefaultOptionsForProfile(defaultProfile);
+        _defaultDxilDynamicIndexing = dxilOptions.EnableDynamicDescriptorIndexing;
+        _defaultDxilTypedBuffers = dxilOptions.EnableTypedBuffers;
+        _defaultDxilCapDigest = VulkanShaderArtifactCache.ComputeVulkanCapabilityDigest(
+            defaultProfile, _defaultDxilDynamicIndexing, _defaultDxilTypedBuffers);
     }
 
     internal VulkanShaderTranslator(
@@ -351,6 +434,12 @@ internal sealed class VulkanShaderTranslator
     {
         _defaultProfile = defaultProfile ?? VulkanShaderTargetProfile.DefaultVulkan11;
         _artifactHub = artifactHub ?? ShaderArtifactShareHub.Default;
+        _defaultStandardCapDigest = VulkanShaderArtifactCache.ComputeVulkanCapabilityDigest(_defaultProfile);
+        var dxilOptions = DxilToSpirVTranslator.DefaultOptionsForProfile(_defaultProfile);
+        _defaultDxilDynamicIndexing = dxilOptions.EnableDynamicDescriptorIndexing;
+        _defaultDxilTypedBuffers = dxilOptions.EnableTypedBuffers;
+        _defaultDxilCapDigest = VulkanShaderArtifactCache.ComputeVulkanCapabilityDigest(
+            _defaultProfile, _defaultDxilDynamicIndexing, _defaultDxilTypedBuffers);
         if (compile != null)
         {
             _customCompile = (src, fmt, stage, _) => compile(src, fmt, stage);
@@ -366,6 +455,12 @@ internal sealed class VulkanShaderTranslator
         _customCompile = compile;
         _defaultProfile = defaultProfile ?? VulkanShaderTargetProfile.DefaultVulkan11;
         _artifactHub = artifactHub ?? ShaderArtifactShareHub.Default;
+        _defaultStandardCapDigest = VulkanShaderArtifactCache.ComputeVulkanCapabilityDigest(_defaultProfile);
+        var dxilOptions = DxilToSpirVTranslator.DefaultOptionsForProfile(_defaultProfile);
+        _defaultDxilDynamicIndexing = dxilOptions.EnableDynamicDescriptorIndexing;
+        _defaultDxilTypedBuffers = dxilOptions.EnableTypedBuffers;
+        _defaultDxilCapDigest = VulkanShaderArtifactCache.ComputeVulkanCapabilityDigest(
+            _defaultProfile, _defaultDxilDynamicIndexing, _defaultDxilTypedBuffers);
     }
 
     internal byte[] Resolve(
@@ -388,7 +483,16 @@ internal sealed class VulkanShaderTranslator
         PreviewShaderIrFormat? declared,
         ShaderPreviewProgramKind stage,
         string entry,
-        VulkanShaderTargetProfile? targetProfileOverride = null)
+        VulkanShaderTargetProfile? targetProfileOverride = null) =>
+        ResolveStage(source, declared, stage, entry, targetProfileOverride, isEngineSpirV: false);
+
+    internal VulkanResolvedShader ResolveStage(
+        byte[] source,
+        PreviewShaderIrFormat? declared,
+        ShaderPreviewProgramKind stage,
+        string entry,
+        VulkanShaderTargetProfile? targetProfileOverride,
+        bool isEngineSpirV)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentException.ThrowIfNullOrWhiteSpace(entry);
@@ -404,6 +508,7 @@ internal sealed class VulkanShaderTranslator
             throw new InvalidDataException($"Declared {declared.Value} shader contains {format} data.");
         }
 
+        var origin = VulkanShaderFormatDetector.ClassifyOrigin(format, isEngineSpirV);
         var sourceDigest = ShaderContentDigest.Compute(source);
         if (format == PreviewShaderIrFormat.SpirV)
         {
@@ -411,7 +516,10 @@ internal sealed class VulkanShaderTranslator
             ValidateSpirVMetadata(in validation, stage, entry, profile.MaxSpirVVersion);
             RunExternalSpirVValIfEnabled(source, stage, profile, sourceDigest);
             Interlocked.Increment(ref _nativeSpirVCount);
-            return new VulkanResolvedShader(source, PreviewShaderIrFormat.SpirV, WasTranslated: false, FromCache: false);
+            return new VulkanResolvedShader(source, PreviewShaderIrFormat.SpirV, WasTranslated: false, FromCache: false)
+            {
+                Origin = origin
+            };
         }
 
         if (entry != "main")
@@ -456,10 +564,18 @@ internal sealed class VulkanShaderTranslator
             }
         }
 
-        ShaderContentDigest effectiveCapabilityDigest = VulkanShaderArtifactCache.ComputeVulkanCapabilityDigest(
-            profile,
-            enableDynamicDescriptorIndexing: enableDynamicDescriptorIndexing,
-            enableTypedBuffers: enableTypedBuffers);
+        bool isDefaultProfile = !targetProfileOverride.HasValue || profile.Equals(_defaultProfile);
+        ShaderContentDigest effectiveCapabilityDigest = isDefaultProfile
+            && enableDynamicDescriptorIndexing == _defaultDxilDynamicIndexing
+            && enableTypedBuffers == _defaultDxilTypedBuffers
+            && format == PreviewShaderIrFormat.Dxil
+                ? _defaultDxilCapDigest
+                : (isDefaultProfile && !enableDynamicDescriptorIndexing && !enableTypedBuffers
+                    ? _defaultStandardCapDigest
+                    : VulkanShaderArtifactCache.ComputeVulkanCapabilityDigest(
+                        profile,
+                        enableDynamicDescriptorIndexing: enableDynamicDescriptorIndexing,
+                        enableTypedBuffers: enableTypedBuffers));
 
         var key = new ShaderTranslationCacheKey(
             SourceDigest: sourceDigest,
@@ -478,7 +594,7 @@ internal sealed class VulkanShaderTranslator
         if (_localCache.TryGet(key, out byte[]? cached))
         {
             Interlocked.Increment(ref _cacheHitCount);
-            return new VulkanResolvedShader(cached, format, WasTranslated: true, FromCache: true);
+            return new VulkanResolvedShader(cached, format, WasTranslated: true, FromCache: true) { Origin = origin };
         }
 
         bool hubDiskHit = false;
@@ -578,7 +694,7 @@ internal sealed class VulkanShaderTranslator
             if (_localCache.TryGet(fallbackKey, out byte[]? fallbackCached))
             {
                 Interlocked.Increment(ref _cacheHitCount);
-                return new VulkanResolvedShader(fallbackCached, format, WasTranslated: true, FromCache: true);
+                return new VulkanResolvedShader(fallbackCached, format, WasTranslated: true, FromCache: true) { Origin = origin };
             }
 
             hubDiskHit = false;
@@ -616,7 +732,7 @@ internal sealed class VulkanShaderTranslator
         if (localHit)
         {
             Interlocked.Increment(ref _cacheHitCount);
-            return new VulkanResolvedShader(stored, format, WasTranslated: true, FromCache: true);
+            return new VulkanResolvedShader(stored, format, WasTranslated: true, FromCache: true) { Origin = origin };
         }
 
         if (localCoalesced || hubCoalesced)
@@ -629,7 +745,7 @@ internal sealed class VulkanShaderTranslator
         }
 
         Interlocked.Increment(ref _translationCount);
-        return new VulkanResolvedShader(stored, format, WasTranslated: true, FromCache: false);
+        return new VulkanResolvedShader(stored, format, WasTranslated: true, FromCache: false) { Origin = origin };
     }
 
     internal static PreviewShaderIrFormat Detect(ReadOnlySpan<byte> source) =>
