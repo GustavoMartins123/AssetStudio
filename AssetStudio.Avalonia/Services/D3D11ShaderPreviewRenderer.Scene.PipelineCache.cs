@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
@@ -25,6 +25,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        private readonly Dictionary<GpuGraphicsPipelineHandle, ShaderExecutionRecord> _pipelineRoutes = new();
+
+        internal ShaderExecutionRecord? GetMaterialRoute(int key)
+        {
+            if (!TryGetMaterial(key, out var material) || material.Passes.Length == 0) return null;
+            return _pipelineRoutes.GetValueOrDefault(material.Passes[0].Gpu.Pipeline);
+        }
+
         private readonly record struct SceneGpuPass(
             GpuGraphicsPipelineHandle Pipeline,
             PreviewVertexAttribute[] VertexAttributes,
@@ -695,6 +703,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var telemetry = ShaderArtifactShareHub.Default.Telemetry;
             telemetry.RecordUiThreadCheck();
             var pipeline = _device.CreateGraphicsPipeline(desc);
+            var request = Shaders.Preparation.DevicePipelineRoute.Graphics(GraphicsRouting.Current, _device.BackendKind, desc);
+            if (request.Route.Executions.Find(_device.BackendKind, request.Program, request.Stage) is { } program)
+                _pipelineRoutes[pipeline] = program;
             var ownedKey = key.ToOwned();
             _pipelines.Add(ownedKey, pipeline);
             if (isDeviceLifetime)

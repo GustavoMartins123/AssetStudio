@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
@@ -450,8 +450,10 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             renderer.SetWalkAvatar(request.WalkAvatar);
             renderer.SetSortingLayerRegistry(ResolveSortingLayerRegistry(request.Snapshot.SortingLayers));
             bool shadowsSupported = Scene3DEnvironmentCoordinator.AreShadowsSupportedForEnvironment(request.Snapshot.Environment);
+            var routes = _state.Routes;
+            routes.Begin();
             var (hasAnimatedDraw, realDrawCount, fallbackDrawCount) = PopulateFrameDraws(
-                renderer, request, drawState, enableFog, shadowsSupported, draws, out var highlights);
+                renderer, request, drawState, enableFog, shadowsSupported, draws, routes, out var highlights);
 
             bool useSharedPresent = requireVulkanPresent || (allowSharedPresent && renderer.SupportsSharedPresent);
             var renderOptions = new Scene3DShaderRenderOptions(
@@ -474,6 +476,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             if (draws.Count == 0 && !renderer.HasSkyboxMaterial && !_state.HasRenderedUnifiedFrame)
             {
                 Volatile.Write(ref _state.LastRenderedSignature, signature);
+                routes.Publish();
                 return new Scene3DShaderRenderOutcome(false, null, false, signature, 0, 0, HasUnconvergedTemporalState: false);
             }
 
@@ -521,6 +524,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 Volatile.Write(ref _state.LastRenderedSignature, signature);
                 throw;
             }
+            routes.Publish();
             bool hasUnconvergedTemporal = renderer.HasUnconvergedTemporalState;
             Volatile.Write(ref _state.LastRenderedSignature, signature);
             return new Scene3DShaderRenderOutcome(
@@ -546,11 +550,13 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         bool enableFog,
         bool shadowsSupported,
         List<Scene3DShaderDraw> draws,
+        SceneShaderRoutes routes,
         out IReadOnlyDictionary<int, Scene3DHighlightEffectInfo>? highlights)
     {
         bool hasAnimatedDraw = false;
         int realDrawCount = 0;
         int fallbackDrawCount = 0;
+        bool strict = GraphicsRouting.Current.Policy == ShaderTranslationPolicy.Require;
         var items = request.Items;
         var probes = drawState.ReflectionProbes;
         var environment = request.Snapshot.Environment;
@@ -590,6 +596,14 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind, pipelineOptions, meshKey,
                 out int selectedMaterialKey, out bool isFallbackPbr, out byte matFlags))
             {
+                if (!isShadowOnly && !visible.IsPlanarOnlyCapture)
+                    routes.Add(item.Index, selectedMaterialKey, SceneShaderPath.NotDrawn);
+                continue;
+            }
+            var program = isFallbackPbr ? null : renderer.GetMaterialRoute(selectedMaterialKey);
+            if (strict && (isFallbackPbr || program is not { Translated: true, Rejected: false }))
+            {
+                routes.Add(item.Index, selectedMaterialKey, SceneShaderPath.Rejected, program);
                 continue;
             }
 
@@ -667,10 +681,13 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             {
                 if (isFallbackPbr)
                 {
+                    routes.Add(item.Index, selectedMaterialKey, SceneShaderPath.Approximate);
                     fallbackDrawCount++;
                 }
                 else
                 {
+                    routes.Add(item.Index, selectedMaterialKey, program == null ? SceneShaderPath.Unconfirmed :
+                        program.Translated ? SceneShaderPath.Translated : SceneShaderPath.Direct, program);
                     realDrawCount++;
                     if ((matFlags & Scene3DShaderDrawStateSnapshot.MaterialFlagAnimated) != 0)
                     {

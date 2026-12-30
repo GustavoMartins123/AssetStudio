@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
@@ -492,6 +492,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             if (handle.IsValid)
             {
+                _pipelineRoutes.Remove(handle);
                 _device.DestroyGraphicsPipeline(handle);
             }
         }
@@ -572,6 +573,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                     if (pipeline.IsValid)
                     {
+                        _pipelineRoutes.Remove(pipeline);
                         _device.DestroyGraphicsPipeline(pipeline);
                     }
                     (scenePipelineKeys ??= new List<PipelineCacheKey>()).Add(pipeKey);
@@ -999,6 +1001,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _expandedInstancedStages.Clear();
                 _expandedInstancedPasses.Clear();
                 _pipelines.Clear();
+                _pipelineRoutes.Clear();
                 _deviceLifetimePipelineKeys.Clear();
                 _pipelineSortIds.Clear();
                 _opaquePipelines.Clear();

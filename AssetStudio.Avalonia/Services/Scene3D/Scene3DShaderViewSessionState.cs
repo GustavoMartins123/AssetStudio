@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
@@ -264,6 +264,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public int LastRenderedCount { get; set; }
     public int LastRealDrawCount { get; set; }
     public int LastFallbackDrawCount { get; set; }
+    internal SceneShaderRoutes Routes { get; private set; } = new();
     public Scene3DDisplayMode LastDisplayMode { get; set; } = Scene3DDisplayMode.LitPbr;
 
     public bool IsRafScheduled =>
@@ -703,6 +704,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         LastRenderedCount = 0;
         LastRealDrawCount = 0;
         LastFallbackDrawCount = 0;
+        Routes = new();
         LastDisplayMode = Scene3DDisplayMode.LitPbr;
     }
 

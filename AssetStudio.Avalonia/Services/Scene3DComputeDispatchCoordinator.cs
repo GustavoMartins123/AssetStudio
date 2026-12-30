@@ -1,4 +1,4 @@
-#nullable enable
+﻿#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
@@ -1909,6 +1909,13 @@ internal sealed class Scene3DComputeDispatchCoordinator
         ShaderPreviewBackendKind backendKind,
         bool hasCustomTranslator)
     {
+        var route = GraphicsRouting.Current;
+        if (route.Policy == ShaderTranslationPolicy.Require && backendKind == ShaderPreviewBackendKind.Vulkan)
+            return false;
+        if ((route.RequestsSource || route.UsesOpenGlSpirvSource) &&
+            backendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.OpenGL &&
+            irFormat is ShaderIrFormat.SpirV or ShaderIrFormat.Dxil)
+            return true;
         if (hasCustomTranslator && irFormat != ShaderIrFormat.Unknown)
         {
             return true;
