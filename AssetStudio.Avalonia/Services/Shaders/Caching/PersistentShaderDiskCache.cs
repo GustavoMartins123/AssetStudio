@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Enumeration;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Channels;
@@ -649,6 +650,72 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         }
     }
 
+    // Directory entries already carry the byte length. Classify published artifacts
+    // during that walk, without resolving ancestors or opening each file again.
+    internal static (long Bytes, bool NeedsCleanup) ScanPublishedArtifacts(string root, CancellationToken token)
+    {
+        var files = EnumerateArtifacts<(long Size, bool Unknown)>(root, token,
+            static (ref FileSystemEntry entry) =>
+            {
+                ReadOnlySpan<char> name = entry.FileName;
+                if (name.Equals(StoragePathProtection.OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase))
+                    return (0L, false);
+                const string suffix = ".ascache";
+                if (!name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                    return (0L, true);
+                return (entry.Length, !ShaderContentDigest.TryParseHex(name[..^suffix.Length], out _));
+            });
+        long bytes = 0;
+        bool needsCleanup = false;
+        token.ThrowIfCancellationRequested();
+        foreach (var (length, unknown) in files)
+        {
+            token.ThrowIfCancellationRequested();
+            bytes = checked(bytes + length);
+            needsCleanup |= unknown;
+        }
+        return (bytes, needsCleanup);
+    }
+
+    // Recursive enumeration on Windows queues open directory handles. A populated
+    // cache can have thousands of sibling shards. Queue only their paths and close
+    // the current enumerator before opening the next directory.
+    private static IEnumerable<T> EnumerateArtifacts<T>(string root, CancellationToken token,
+        FileSystemEnumerable<T>.FindTransform transform)
+    {
+        var pending = new Stack<string>();
+        pending.Push(root);
+        var options = new EnumerationOptions
+        {
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = false
+        };
+        bool Visit(ref FileSystemEntry entry)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!entry.IsDirectory) return true;
+            pending.Push(entry.ToFullPath());
+            return false;
+        }
+
+        FileSystemEnumerable<T>.FindPredicate visit = Visit;
+        while (pending.TryPop(out string? directory))
+        {
+            token.ThrowIfCancellationRequested();
+            // A shard can disappear or become a link after its parent was visited.
+            try
+            {
+                if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) continue;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                continue;
+            }
+            var files = new FileSystemEnumerable<T>(directory, transform, options) { ShouldIncludePredicate = visit };
+            foreach (var file in files) yield return file;
+        }
+    }
+
     private void RunStartupMaintenance()
     {
         if (!_enabled || Volatile.Read(ref _disposed) != 0)
@@ -660,7 +727,14 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         {
             TryWriteOwnershipMarkerSafe();
 
-            if (_enableCleanup && Directory.Exists(_rootDirectory) && Volatile.Read(ref _disposed) == 0)
+            if (!Directory.Exists(_rootDirectory) || Volatile.Read(ref _disposed) != 0 ||
+                StoragePathProtection.HasReparsePointInChain(_rootDirectory, _rootDirectory))
+                return;
+
+            var (scannedBytes, needsCleanup) = ScanPublishedArtifacts(_rootDirectory, _disposeCts.Token);
+            // Any unrecognized name still goes through the ownership, age,
+            // active-writer and protected-path checks of the storage service.
+            if (_enableCleanup && needsCleanup && Volatile.Read(ref _disposed) == 0)
             {
                 StorageBudgetOptions storageOptions = TempStorageRouter.Default.GetCurrentOptions();
                 var policy = new StorageCleanupPolicy
@@ -702,16 +776,6 @@ internal sealed class PersistentShaderDiskCache : IDisposable
                 return;
             }
 
-            long scannedBytes = 0L;
-            foreach (string file in Directory.EnumerateFiles(_rootDirectory, "*.ascache", SearchOption.AllDirectories))
-            {
-                if (Volatile.Read(ref _disposed) != 0)
-                {
-                    return;
-                }
-                scannedBytes += GetFileLengthSafe(file);
-            }
-
             if (Volatile.Read(ref _disposed) == 0)
             {
                 long current = Interlocked.Read(ref _persistedBytes);
@@ -743,8 +807,11 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         long totalBytes = 0L;
         try
         {
-            foreach (string file in Directory.EnumerateFiles(_rootDirectory, "*.ascache", SearchOption.AllDirectories))
+            foreach (string? file in EnumerateArtifacts<string?>(_rootDirectory, _disposeCts.Token,
+                static (ref FileSystemEntry entry) => entry.FileName.EndsWith(".ascache", StringComparison.OrdinalIgnoreCase)
+                    ? entry.ToFullPath() : null))
             {
+                if (file == null) continue;
                 if (Volatile.Read(ref _disposed) != 0)
                 {
                     return;
@@ -769,7 +836,7 @@ internal sealed class PersistentShaderDiskCache : IDisposable
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
         {
             return;
         }
@@ -807,6 +874,9 @@ internal sealed class PersistentShaderDiskCache : IDisposable
                     return;
                 }
 
+                if (!StoragePathProtection.IsStrictlyInsideRoot(_rootDirectory, candidate.Path) ||
+                    !ShaderContentDigest.TryParseHex(Path.GetFileNameWithoutExtension(candidate.Path), out _))
+                    continue;
                 long actualLength = GetFileLengthSafe(candidate.Path);
                 if (actualLength <= 0L)
                 {
