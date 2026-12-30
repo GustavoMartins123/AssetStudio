@@ -14,7 +14,11 @@ internal readonly record struct GpuFrameMetrics(
     double? CpuCopyMilliseconds,
     double? SynchronousReadMilliseconds,
     int ReadbackBytes,
-    long UploadBytes);
+    long UploadBytes)
+{
+    // Submission counters remain useful even if the GPU has not returned a new interval.
+    internal bool HasFreshTimestamps { get; init; } = true;
+}
 
 internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposable
 {
@@ -22,6 +26,7 @@ internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposa
     private int _bytes;
     private long _uploadBytes;
     private bool _active;
+    protected bool HasFreshTimestamps { get; set; }
     public bool IsFinalCopy => _active && _next == 3;
     public double WaitMilliseconds { get; set; }
     public double CpuCopyMilliseconds { get; set; }
@@ -53,6 +58,7 @@ internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposa
         _uploadBytes = 0;
         WaitMilliseconds = CpuCopyMilliseconds = 0;
         SynchronousReadMilliseconds = null;
+        HasFreshTimestamps = device is not (D3D11PreviewDevice or VulkanPreviewDevice);
         _active = true;
         Attach(this);
         return this;
@@ -95,7 +101,7 @@ internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposa
         _active = false;
         return new(times[1] - times[0], times[2] - times[1], times[3] - times[2], times[4] - times[3],
             WaitMilliseconds, SynchronousReadMilliseconds.HasValue ? null : CpuCopyMilliseconds,
-            SynchronousReadMilliseconds, _bytes, _uploadBytes);
+            SynchronousReadMilliseconds, _bytes, _uploadBytes) { HasFreshTimestamps = HasFreshTimestamps };
     }
 
     public void Abort()

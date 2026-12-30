@@ -28,7 +28,7 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
     private readonly ulong[] _slotBatchSeq = new ulong[VulkanContext.CommandRingSlots];
     private readonly double[] _lastValidMilliseconds = new double[TimestampCount];
     private int _activeSlot = -1;
-    private bool _hasLastValid;
+    private readonly bool[] _discarded = new bool[VulkanContext.CommandRingSlots];
     private bool _pending;
     private bool _disposed;
 
@@ -90,28 +90,9 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
         {
             int slot = _context.ActiveCommandSlot;
             ulong currentBatchSeq = _device.CurrentBatchSequence;
-            if (_slotPending[slot])
-            {
-                if (_slotBatchSeq[slot] == currentBatchSeq)
-                {
-                    _device.FlushPendingCommands();
-                    cmd = _device.GetTimestampCommandBuffer();
-                    slot = _context.ActiveCommandSlot;
-                    currentBatchSeq = _device.CurrentBatchSequence;
-                }
-                if (_slotPending[slot] && _slotBatchSeq[slot] != 0 && _slotBatchSeq[slot] != currentBatchSeq)
-                {
-                    _context.WaitForBatchSequence(_slotBatchSeq[slot]);
-                }
-                if (_slotPending[slot])
-                {
-                    _ = TryReadSlot(slot, _lastValidMilliseconds, out bool readOk);
-                    if (readOk)
-                    {
-                        _hasLastValid = true;
-                    }
-                }
-            }
+            // A profiler cannot flush a live draw batch or recycle a query still referenced by a command.
+            _activeSlot = -1;
+            if (_slotPending[slot] && !PollSlot(slot)) return;
             if (_useHostQueryReset)
             {
                 _context.Api.ResetQueryPool(_context.Device, _pools[slot], 0, TimestampCount);
@@ -129,6 +110,8 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
             _slotBatchSeq[slot] = currentBatchSeq;
             _pending = true;
         }
+        if (_activeSlot < 0) return;
+        _slotBatchSeq[_activeSlot] = _device.CurrentBatchSequence;
         if ((uint)_activeSlot >= (uint)_pools.Length || _pools[_activeSlot] == 0)
         {
             throw new InvalidOperationException("GPU timestamp query pool slot is not active.");
@@ -151,65 +134,51 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
         {
             throw new ArgumentException($"Destination span ({milliseconds.Length}) must hold at least {TimestampCount} timestamps.", nameof(milliseconds));
         }
-        if ((uint)_activeSlot < (uint)_pools.Length && _pools[_activeSlot] != 0)
-        {
-            if (TryReadSlot(_activeSlot, milliseconds, out _))
-            {
-                milliseconds[..TimestampCount].CopyTo(_lastValidMilliseconds);
-                _hasLastValid = true;
-                _pending = false;
-                return;
-            }
-        }
-
-        // Poll older slots non-blockingly so CPU submission never stalls waiting for the current frame's query pool.
+        // Read the active interval last. A result from an older batch is never counted twice.
         for (int i = 0; i < _pools.Length; i++)
         {
-            if (i == _activeSlot || !_slotPending[i] || _pools[i] == 0)
-            {
-                continue;
-            }
-            if (TryReadSlot(i, _lastValidMilliseconds, out _))
-            {
-                _hasLastValid = true;
-            }
+            if (i != _activeSlot && _slotPending[i]) PollSlot(i);
         }
-
-        if (_hasLastValid)
-        {
-            _lastValidMilliseconds.AsSpan(0, TimestampCount).CopyTo(milliseconds);
-        }
-        else
-        {
-            milliseconds[..TimestampCount].Clear();
-        }
+        if (_activeSlot >= 0) PollSlot(_activeSlot);
+        if (HasFreshTimestamps) _lastValidMilliseconds.AsSpan().CopyTo(milliseconds);
+        else milliseconds[..TimestampCount].Clear();
         _pending = false;
     }
 
-    private bool TryReadSlot(int slot, Span<double> destination, out bool ready)
+    private bool PollSlot(int slot)
     {
+        ulong sequence = _slotBatchSeq[slot];
+        if ((_device.IsBatchOpen && sequence == _device.CurrentBatchSequence)
+            || _context.IsTimelineSequenceInFlight(sequence)) return false;
+        if (_discarded[slot])
+        {
+            _discarded[slot] = _slotPending[slot] = false;
+            return true;
+        }
         ulong* ticks = stackalloc ulong[TimestampCount];
         int result = _context.Api.GetQueryPoolResults(_context.Device, _pools[slot], 0, TimestampCount,
             TimestampCount * sizeof(ulong), ticks, sizeof(ulong), VK_QUERY_RESULT_64_BIT);
         if (result == VK_NOT_READY)
         {
-            ready = false;
-            return false;
+            // The covering submission has completed. A missing query cannot become ready later.
+            _slotPending[slot] = false;
+            return true;
         }
         CheckResult(result, "vkGetQueryPoolResults");
         _slotPending[slot] = false;
         for (int i = 0; i < TimestampCount; i++)
         {
             ulong elapsed = unchecked(ticks[i] - ticks[0]) & _timestampMask;
-            destination[i] = elapsed * _millisecondsPerTick;
+            _lastValidMilliseconds[i] = elapsed * _millisecondsPerTick;
         }
-        ready = true;
+        HasFreshTimestamps = true;
         return true;
     }
 
     public override void Cancel()
     {
         if (!_pending) return;
+        if (_activeSlot >= 0) _discarded[_activeSlot] = true;
         _pending = false;
         _activeSlot = -1;
     }

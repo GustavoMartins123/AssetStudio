@@ -234,6 +234,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 if (valid)
                 {
                     sample.CopyTo(_lastCompletedTimes);
+                    HasFreshTimestamps = true;
                 }
             }
         }
