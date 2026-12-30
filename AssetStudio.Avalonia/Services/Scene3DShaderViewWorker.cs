@@ -65,7 +65,7 @@ internal sealed class SceneViewportTransfers
 /// (1) a budgeted asset-upload lane (draining up to ~10ms per burst between frames) and
 /// (2) a latest-wins coalesced render slot where newer frames supersede pending older ones.
 /// </summary>
-internal sealed class Scene3DShaderViewWorker : IDisposable
+internal sealed partial class Scene3DShaderViewWorker : IDisposable
 {
     internal const double DefaultUploadBudgetMs = 10.0;
     internal const double InteractiveUploadBudgetMs = 1.0;
@@ -328,7 +328,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         {
             lock (_sync)
             {
-                return _pendingRender != null || _activeRenderCts != null;
+                return _pendingRender != null || _activeRenderCts != null || Volatile.Read(ref _pendingCopies) >= OpenGlReadback.PackRingSlotCount;
             }
         }
     }
@@ -364,6 +364,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
     internal Services.Dxbc.GlslTargetProfile? OpenGlTargetProfile =>
         Volatile.Read(ref _openGlTargetProfileBox) is Services.Dxbc.GlslTargetProfile profile ? profile : null;
+
+    internal OpenGlContextCapabilities? OpenGlCapabilities => Volatile.Read(ref _renderer)?.OpenGlCapabilities;
 
     internal long? DeviceAdapterLuid
     {
@@ -864,7 +866,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
     public Task<T> ScheduleRender<T>(
         Func<ShaderPreviewRenderer.SceneRenderer, CancellationToken, T> work,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) => ScheduleRenderCore(work, cancellationToken, null);
+
+    private Task<T> ScheduleRenderCore<T>(Func<ShaderPreviewRenderer.SceneRenderer, CancellationToken, T> work,
+        CancellationToken cancellationToken, OpenGlReadbackId? viewport)
     {
         ArgumentNullException.ThrowIfNull(work);
         if (cancellationToken.IsCancellationRequested)
@@ -882,7 +887,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             }
 
             superseded = _pendingRender;
-            next = new RenderWorkItem<T>(work, cancellationToken, _workEpoch);
+            next = new RenderWorkItem<T>(work, cancellationToken, _workEpoch) { Viewport = viewport };
             _pendingRender = next;
             Monitor.Pulse(_sync);
         }
@@ -1043,6 +1048,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         {
             while (true)
             {
+                PumpTransfers();
+                bool retirementPending = PollOpenGlRetirements();
                 RenderWorkItem? renderItem = null;
                 UploadWorkItem? interactiveItem = null;
                 DistantEvictionRequest? evictionItem = null;
@@ -1055,12 +1062,19 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                     while (!_disposed
                         && _presentLifecycleQueue.Count == 0
                         && _interactiveQueue.Count == 0
-                        && _pendingRender == null
+                        && (_pendingRender == null || TransferRingFull)
                         && _pendingEviction == null
                         && _uploadQueue.Count == 0
                         && _backgroundCompileQueue.Count == 0
                         && Volatile.Read(ref _cacheFlushPending) == 0)
                     {
+                        if (_pendingCopies != 0 || retirementPending)
+                        {
+                            // GL fences cannot pulse this monitor. Wait for work or the
+                            // smallest monitor timer tick, then poll without a redraw.
+                            Monitor.Wait(_sync, 1);
+                            break;
+                        }
                         Monitor.Wait(_sync);
                     }
 
@@ -1077,7 +1091,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                     {
                         interactiveItem = _interactiveQueue.Dequeue();
                     }
-                    else if (_pendingRender != null)
+                    else if (_pendingRender != null && !TransferRingFull)
                     {
                         renderItem = _pendingRender;
                         _pendingRender = null;
@@ -1114,9 +1128,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 {
                     ExecuteRender(renderItem);
 
-                    // Drain one bounded burst of queued uploads between frames unless a newer
-                    // render or interactive task is already queued, so streaming makes steady
-                    // progress without stalling interactive walk/camera frame pacing.
+                    // Continuous redraw must not starve uploads (including exact captures).
+                    // Presentation and interactive work still preempt the next upload.
                     DrainUploadBurst(firstItem: null);
                 }
                 else if (evictionItem != null)
@@ -1149,6 +1162,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }
         finally
         {
+            CancelTransfers();
             var vulkanRing = Interlocked.Exchange(ref _vulkanPresentRing, null);
             var vulkanDevice = Volatile.Read(ref _vulkanDevice);
             SaveVulkanPipelineCacheIfDirty(vulkanDevice);
@@ -1226,7 +1240,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                         return;
                     }
 
-                    if (_pendingRender != null)
+                    if (executedAny && _pendingRender != null)
                     {
                         return;
                     }
@@ -1388,6 +1402,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }
 
         bool canceled = false;
+        bool deferred = false;
         Exception? failure = null;
         var perfHub = PerformanceMetricsHub.Default;
         using var perfOpScope = perfHub.IsDetailedCollectionEnabled
@@ -1402,7 +1417,34 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             {
                 renderer.NotifyCameraCut();
             }
-            item.Execute(renderer, renderCts.Token);
+            if (item.Viewport is { } id)
+            {
+                _copies ??= new(OpenGlReadback.PackRingSlotCount);
+                var readback = renderer.FrameReadback;
+                readback.BeginViewportTransfer(id);
+                bool drawn = false;
+                try
+                {
+                    item.Execute(renderer, renderCts.Token);
+                    drawn = true;
+                }
+                finally
+                {
+                    if (readback.EndViewportTransfer() is { } pixels)
+                    {
+                        deferred = drawn && TransferFrame(item) is { } frame &&
+                            ReferenceEquals(frame.RgbaPixels, pixels) && frame.Width == id.Width && frame.Height == id.Height;
+                        _copies.Enqueue(new(item, id, pixels, Stopwatch.GetTimestamp(), !deferred));
+                        Volatile.Write(ref _pendingCopies, _copies.Count);
+                        if (drawn && !deferred)
+                            throw new InvalidOperationException("OpenGL readback lost its owning scene frame.");
+                    }
+                }
+            }
+            else
+            {
+                item.Execute(renderer, renderCts.Token);
+            }
             _lastRenderHasUnconvergedTemporalState = renderer?.HasUnconvergedTemporalState ?? false;
         }
         catch (OperationCanceledException)
@@ -1436,7 +1478,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         {
             item.Fail(failure);
         }
-        else
+        else if (!deferred)
         {
             item.PublishResult();
         }
@@ -1785,6 +1827,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
     private abstract class RenderWorkItem(CancellationToken callerToken, long epoch)
     {
+        public OpenGlReadbackId? Viewport { get; init; }
         public CancellationToken CallerToken { get; } = callerToken;
         public long Epoch { get; } = epoch;
 
@@ -1802,6 +1845,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     {
         private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private T? _result;
+        internal T? Result => _result;
 
         public Task<T> Task => _completion.Task;
 

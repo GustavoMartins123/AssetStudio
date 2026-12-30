@@ -82,6 +82,7 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
         private Scene3DShaderFrame? _owner;
         private int _readers;
         internal byte[] Pixels { get; } = GC.AllocateUninitializedArray<byte>(byteCount);
+        internal BitsetReadOnlySet Indices { get; } = new();
         internal bool InUse => Volatile.Read(ref _owner) != null || Volatile.Read(ref _readers) != 0;
 
         internal void Publish(Scene3DShaderFrame frame)
@@ -113,9 +114,52 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
         return _capture.Task;
     }
 
+    private OpenGlReadbackId? _request;
+    private byte[]? _queuedPixels;
+    private ViewportBuffer? _drawing;
+
+    internal BitsetReadOnlySet? AcquireViewportIndices()
+    {
+        if (_request is not { } id || _capture != null) return null;
+        // Keep coverage on the pixel lease. A delayed UI callback can outlive
+        // any fixed number of subsequent renders, even after a resize.
+        _drawing = FindViewportBuffer(AcquireReadbackBuffer(id.Width, id.Height))!;
+        _drawing.Indices.Reset();
+        return _drawing.Indices;
+    }
+
+    internal OpenGlPreviewDevice? OpenGl => _device as OpenGlPreviewDevice;
+
+    internal void BeginViewportTransfer(OpenGlReadbackId id)
+    {
+        if (_request.HasValue || OpenGl == null)
+            throw new InvalidOperationException("Invalid OpenGL viewport readback scope.");
+        _request = id;
+    }
+
+    internal byte[]? EndViewportTransfer()
+    {
+        var pixels = _queuedPixels;
+        _request = null;
+        _queuedPixels = null;
+        _drawing = null;
+        return pixels;
+    }
+
     internal byte[] CompletePresentation(GpuTextureHandle target, int width, int height,
         bool readback, bool reuse)
     {
+        // Exact captures and exports keep their synchronous contract. Only the
+        // scene worker may defer publication until the matching fence has signaled.
+        if (readback && reuse && _capture == null && _request is { } requestId)
+        {
+            if (_queuedPixels != null || width != requestId.Width || height != requestId.Height)
+                throw new InvalidOperationException("Unexpected OpenGL presentation target or dimensions.");
+            var destination = _drawing?.Pixels ?? AcquireReadbackBuffer(width, height);
+            if (!OpenGl!.TryQueuePresentationReadback(target, requestId))
+                throw new OpenGlPreviewDevice.OpenGlPresentBusyException();
+            return _queuedPixels = destination;
+        }
         byte[] pixels = readback ? ReadPresentPixels(target, width, height, reuse) : [];
         if (_capture is { } request)
         {

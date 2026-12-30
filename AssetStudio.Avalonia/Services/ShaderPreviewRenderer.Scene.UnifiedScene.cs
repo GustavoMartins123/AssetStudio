@@ -1147,7 +1147,7 @@ internal sealed partial class ShaderPreviewRenderer
                             && kind == RenderPipelineKind.BuiltIn));
                 LastFramePreparationMilliseconds = Stopwatch.GetElapsedTime(preparationStart).TotalMilliseconds;
 
-                var rendered = AcquireRenderedSet();
+                var rendered = _readback.AcquireViewportIndices() ?? AcquireRenderedSet();
                 long drawStart = Stopwatch.GetTimestamp();
                 profiler?.BeginDraw();
 
@@ -2090,10 +2090,9 @@ internal sealed partial class ShaderPreviewRenderer
                     nint skippedSharedHandle = 0;
                     int skippedSlot = -1;
                     byte[] skippedPixels = Array.Empty<byte>();
-                    OpenGlPreviewDevice.PresentPacket? skippedGlPacket = null;
+                    OpenGlPreviewDevice.PresentSlot? skippedGlSlot = null;
                     if (!options.HasFollowingOverlay && (options.RequireCpuReadback || options.UseSharedPresent || HasExternalPresentTarget))
                     {
-                        OpenGlPreviewDevice.PresentSlot? skippedGlSlot = null;
                         if (options.UseSharedPresent && _device is OpenGlPreviewDevice glSkip)
                         {
                             if (options.RequireCpuReadback)
@@ -2112,7 +2111,6 @@ internal sealed partial class ShaderPreviewRenderer
                             out skippedSharedHandle,
                             out skippedSlot,
                             passThroughGamma: false);
-                        skippedGlPacket = skippedGlSlot?.Publish();
                     }
                     else
                     {
@@ -2141,8 +2139,8 @@ internal sealed partial class ShaderPreviewRenderer
                         ActiveDiagnosticMode: options.DiagnosticMode,
                         IsPreExposedHdr: frameCtx.IsHdrpScene)
                     {
-                        OpenGlPresentPacket = skippedGlPacket,
-                        ViewportBuffer = options.RetainViewportPixels ? _readback.FindViewportBuffer(skippedPixels) : null
+                        ViewportBuffer = options.RetainViewportPixels ? _readback.FindViewportBuffer(skippedPixels) : null,
+                        OpenGlPresentPacket = skippedGlSlot?.Publish()
                     };
                 }
 
@@ -2506,7 +2504,6 @@ internal sealed partial class ShaderPreviewRenderer
                                 out presentSlotIndex,
                                 passThroughGamma: pureGammaNoTonemap);
                 }
-                var openGlPacket = openGlSlot?.Publish();
                 float[] depthBuffer = CaptureDiagnosticDepthBufferIfRequested(frameCtx, in projection, options);
                 int[]? objectIdBuffer = null;
                 int[]? materialIdBuffer = null;
@@ -2549,9 +2546,9 @@ internal sealed partial class ShaderPreviewRenderer
                     ActiveDiagnosticMode: options.DiagnosticMode,
                     IsPreExposedHdr: frameCtx.IsHdrpScene)
                 {
-                    OpenGlPresentPacket = openGlPacket,
                     ViewportBuffer = options.RetainViewportPixels ? _readback.FindViewportBuffer(presentPixels) : null,
-                    IsGpuOcclusionActive = LastGpuHiZBuildActive
+                    IsGpuOcclusionActive = LastGpuHiZBuildActive,
+                    OpenGlPresentPacket = openGlSlot?.Publish()
                 };
             }
         }

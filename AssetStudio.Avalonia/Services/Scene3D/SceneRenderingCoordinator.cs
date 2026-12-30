@@ -19,7 +19,7 @@ using Matrix4x4 = System.Numerics.Matrix4x4;
 
 internal sealed class SceneRenderingCoordinator : IDisposable
 {
-    private const double ActivePresentWatchdogTimeoutMs = 2000.0;
+    internal const double ActivePresentWatchdogTimeoutMs = 2000.0;
     private const int ActivePresentCheckIntervalMs = 16;
 
     private readonly Scene3DShaderViewSessionState _state;
@@ -2004,7 +2004,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                     enableShadows, enableSkybox, enableFog, allowSharedPresent,
                     forceRender, time, renderToken, requireVulkanPresent),
                 prepToken)
-            : worker.ScheduleRender(
+            : worker.ScheduleViewportRender(generation, renderSequence, request.PixelWidth, request.PixelHeight,
                 (renderer, renderToken) => _frames.BuildAndRenderFrame(
                     renderer, request, drawState, activeDisplayMode,
                     enableShadows, enableSkybox, enableFog, allowSharedPresent,
@@ -2093,9 +2093,25 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
         else if (task.Exception != null)
         {
-            HandleRenderTaskFailure(SceneRenderFailure.FindDeviceError(task.Exception)
-                ?? task.Exception.GetBaseException(), generation);
+            var failure = SceneRenderFailure.FindDeviceError(task.Exception) ?? task.Exception.GetBaseException();
+            if (AcceptRenderFailure(_state, generation, renderSequence, failure))
+                HandleRenderTaskFailure(failure, generation);
         }
+    }
+
+    internal static bool AcceptRenderFailure(Scene3DShaderViewSessionState state, int generation,
+        long sequence, Exception failure)
+    {
+        if (generation != state.Generation) return false;
+        if (sequence < state.LastAppliedRenderSequence)
+            return Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(failure);
+        if (failure is Scene3DShaderViewWorker.OpenGlTransferException transfer)
+        {
+            // The render signature was recorded before the deferred copy completed.
+            // Leave newer work intact and allow the failed image to be requested again.
+            Interlocked.CompareExchange(ref state.LastRenderedSignature, 0, transfer.Signature);
+        }
+        return true;
     }
 
     private void ApplyRenderedFrameOutcome(
@@ -2105,6 +2121,12 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         long renderSequence,
         Matrix4x4 renderedViewProj)
     {
+        if (renderSequence < _state.LastAppliedRenderSequence)
+        {
+            ReleaseUnpresentedFrame(worker, outcome.Frame);
+            return;
+        }
+
         _state.HasAnimatedVisibleDraws = outcome.HasAnimatedDraw;
         _state.HasUnconvergedTemporalState = outcome.HasUnconvergedTemporalState;
         if (outcome.HasAnimatedDraw && !outcome.Skipped)
@@ -2119,12 +2141,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 _host.EnsureFrameLoopRunning();
             }
             RetriggerIfDirtyAndIdle(worker);
-            return;
-        }
-
-        if (renderSequence < _state.LastAppliedRenderSequence)
-        {
-            ReleaseUnpresentedFrame(worker, outcome.Frame);
             return;
         }
 
@@ -2407,6 +2423,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
         else
         {
+            if (baseEx is Scene3DShaderViewWorker.OpenGlTransferException)
+                _host.SetShaderViewStatusText(baseEx.Message);
             LogWarningOnce(
                 "render-transient",
                 baseEx.Message,

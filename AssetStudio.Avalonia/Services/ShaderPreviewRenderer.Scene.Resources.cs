@@ -430,12 +430,17 @@ internal sealed partial class ShaderPreviewRenderer
             return total;
         }
 
+        internal OpenGlContextCapabilities? OpenGlCapabilities => (_device as OpenGlPreviewDevice)?.ContextCapabilities;
+
         public long DeviceAdapterLuid => _device switch
         {
             D3D11PreviewDevice d3d11 => d3d11.AdapterLuid,
+            OpenGlPreviewDevice gl => gl.ContextCapabilities.AdapterLuid,
             VulkanPreviewDevice { ZeroCopyCapabilities.DeviceLuidValid: true } vk => vk.ZeroCopyCapabilities.DeviceLuid,
             _ => 0L
         };
+
+        internal SceneFrameReadback FrameReadback => _readback;
 
         internal System.Threading.Tasks.Task<SceneFrameReadback.Image> CaptureNextPresentation() =>
             _readback.RequestCapture();

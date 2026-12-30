@@ -2814,6 +2814,10 @@ void main()
             }
         }
 
+        // Invoked only for an explicitly armed viewport capture. The observer reads
+        // the actual consumer framebuffer before its GL context is released.
+        internal Action? SceneBlitCapture { get; set; }
+
         private Action<int>? _drawSharedOpenGlTexture;
         private int _activeUnifiedBlitFrameWidth;
         private int _activeUnifiedBlitFrameHeight;
@@ -2913,6 +2917,7 @@ void main()
                 GL.DepthMask(false);
                 GL.BindVertexArray(sceneShaderCompositeVao);
                 GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+                SceneBlitCapture?.Invoke();
             }
             finally
             {
