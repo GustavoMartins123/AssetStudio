@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using static AssetStudio.Avalonia.Services.D3D11Native;
@@ -48,6 +48,16 @@ internal sealed unsafe class D3D11Hardware : IDisposable
     internal bool SupportsMapNoOverwriteSrv => _supportsMapNoOverwriteSrv;
     internal long AdapterLuid { get; }
     internal string AdapterName => _adapterName;
+
+    internal long? QueryDriverVersion()
+    {
+        if (_adapter3 == 0 || _disposed) return null;
+        Guid iid = IidDxgiDevice;
+        long version = 0;
+        // IDXGIAdapter::CheckInterfaceSupport accepts IID_IDXGIDevice on Direct3D 11.
+        int hr = ((delegate* unmanaged[Stdcall]<nint, Guid*, long*, int>)Slot(_adapter3, 9))(_adapter3, &iid, &version);
+        return hr >= 0 && version != 0 ? version : null;
+    }
     internal long DedicatedVideoMemoryBytes => _dedicatedVideoMemoryBytes;
     internal long SharedSystemMemoryBytes => _sharedSystemMemoryBytes;
     internal GpuMemoryArchitecture Architecture => _architecture;

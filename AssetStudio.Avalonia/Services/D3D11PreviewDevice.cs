@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using static AssetStudio.Avalonia.Services.D3D11Native;
 
 namespace AssetStudio.Avalonia.Services;
@@ -68,6 +68,8 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.Direct3D11;
     public PreviewDeviceCapabilities Capabilities => _hardware.Capabilities;
     internal long AdapterLuid => _hardware.AdapterLuid;
+    internal long? QueryDriverVersion() => _hardware.QueryDriverVersion();
+    internal string AdapterName => _hardware.AdapterName;
     internal bool IsSingleThreaded { get; }
     internal long TrackedGpuMemoryBytes => _lifetime.TrackedBytes;
     internal long ReportedMemoryPressureBytes => _lifetime.ReportedBytes;

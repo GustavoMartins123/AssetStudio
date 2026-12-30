@@ -376,6 +376,21 @@ namespace AssetStudio
                 $"ComputeShader '{m_Name}' has no supported graphics API compute variants (found: [{found}]; supported: Direct3D11, Direct3D12, Vulkan, OpenGLCore, OpenGLES30, Metal).");
         }
 
+        internal static ShaderPreviewComputeKernel PrepareSelection(
+            ComputeShaderInspectionReport report, ComputeShaderKernelVariantReport selection)
+        {
+            var preview = new SerializedComputeShaderPreview(report, preferredBackend: null);
+            foreach (var variant in preview._variants)
+            {
+                foreach (var parent in variant.Kernels.Values)
+                {
+                    if (parent.UniqueVariants.Any(kernel => ReferenceEquals(selection, kernel)))
+                        return preview.Prepare(variant, selection);
+                }
+            }
+            throw new InvalidDataException($"The selected kernel '{selection.KernelName}' is not in a resolved platform variant.");
+        }
+
         private ShaderPreviewComputeKernel GetKernelFromVariant(
             ParsedVariant variant,
             string name,
