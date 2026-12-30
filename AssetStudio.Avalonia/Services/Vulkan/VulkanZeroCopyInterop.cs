@@ -405,8 +405,7 @@ internal static unsafe class VulkanZeroCopyInterop
             };
 
             _ = ctx.MemoryAllocator.AllocateRawMemoryWithRecovery(&allocInfo, memReq.Size, out memory);
-            ctx.MemoryAllocator.RegisterExternalAllocation(memory, memReq.Size, memoryTypeIndex);
-            CheckResult(ctx.Api.BindImageMemory(ctx.Device, image, memory, 0), "vkBindImageMemory(ExportableImage)");
+            VulkanMemoryAllocator.CheckMemoryResult(ctx.Api.BindImageMemory(ctx.Device, image, memory, 0), "vkBindImageMemory(ExportableImage)", memReq.Size);
 
             ulong memoryOffset = 0UL;
             uint rowPitchBytes = checked((uint)(width * 4));

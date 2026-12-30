@@ -22,7 +22,7 @@ internal readonly record struct VulkanHeapBudgetSnapshot(
     bool IsHostVisible,
     bool BudgetQuerySupported)
 {
-    internal ulong EffectiveLimit => BudgetQuerySupported && Budget > 0UL ? Budget : Size;
+    internal ulong EffectiveLimit => BudgetQuerySupported ? Math.Min(Size, Budget) : Size;
     internal ulong AvailableBytes => EffectiveLimit > Usage ? EffectiveLimit - Usage : 0UL;
 }
 
@@ -366,7 +366,7 @@ internal sealed unsafe partial class VulkanContext
             return;
         }
         var range = BuildAlignedMappedRange(in allocation, offset, size);
-        CheckResult(_dev.InvalidateMappedMemoryRanges(_device, 1, &range), "vkInvalidateMappedMemoryRanges");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.InvalidateMappedMemoryRanges(_device, 1, &range), "vkInvalidateMappedMemoryRanges");
     }
 
     internal void FlushHostMemoryRange(in VulkanMemoryAllocation allocation, ulong offset = 0UL, ulong size = VK_WHOLE_SIZE)
@@ -376,7 +376,7 @@ internal sealed unsafe partial class VulkanContext
             return;
         }
         var range = BuildAlignedMappedRange(in allocation, offset, size);
-        CheckResult(_dev.FlushMappedMemoryRanges(_device, 1, &range), "vkFlushMappedMemoryRanges");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.FlushMappedMemoryRanges(_device, 1, &range), "vkFlushMappedMemoryRanges");
     }
 
     private VkMappedMemoryRange BuildAlignedMappedRange(in VulkanMemoryAllocation allocation, ulong offset, ulong size)
@@ -562,16 +562,15 @@ internal sealed unsafe partial class VulkanContext
         };
 
         ulong buf = 0;
-        CheckResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer", createInfo.Size);
 
         ulong mem = 0;
         uint memType = 0;
-        ulong allocSize = 0;
+        VkMemoryRequirements req = default;
         try
         {
-            QueryBufferMemoryRequirements(buf, out var req, out bool requiresDedicated);
+            QueryBufferMemoryRequirements(buf, out req, out bool requiresDedicated);
             memType = FindMemoryType(req.MemoryTypeBits, requiredMemoryProperties, preferredMemoryProperties);
-            allocSize = req.Size;
             var dedicatedInfo = new VkMemoryDedicatedAllocateInfo
             {
                 SType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
@@ -585,15 +584,15 @@ internal sealed unsafe partial class VulkanContext
                 MemoryTypeIndex = memType
             };
             _ = _memoryAllocator.AllocateRawMemoryWithRecovery(&allocInfo, req.Size, out mem);
-            _memoryAllocator.RegisterExternalAllocation(mem, allocSize, memType);
-            CheckResult(_dev.BindBufferMemory(_device, buf, mem, 0), "vkBindBufferMemory");
+            VulkanMemoryAllocator.CheckMemoryResult(_dev.BindBufferMemory(_device, buf, mem, 0), "vkBindBufferMemory", req.Size);
         }
-        catch
+        catch (Exception failure)
         {
+            DescribeBindingFailure(failure, "Buffer", createInfo.Usage, req);
             if (mem != 0)
             {
-                _memoryAllocator.UnregisterExternalAllocation(mem);
                 _dev.FreeMemory(_device, mem, null);
+                _memoryAllocator.UnregisterExternalAllocation(mem);
             }
             _dev.DestroyBuffer(_device, buf, null);
             throw;
@@ -620,19 +619,21 @@ internal sealed unsafe partial class VulkanContext
         };
 
         ulong buf = 0;
-        CheckResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(Dedicated)");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(Dedicated)", createInfo.Size);
 
         VulkanMemoryAllocation alloc = default;
+        VkMemoryRequirements req = default;
         try
         {
-            QueryBufferMemoryRequirements(buf, out var req, out bool requiresOrPrefersDedicated);
+            QueryBufferMemoryRequirements(buf, out req, out bool requiresOrPrefersDedicated);
             uint memType = ResolveMemoryTypeForLegacyFlags(req.MemoryTypeBits, requiredMemoryProperties, preferredMemoryProperties);
             bool mapMemory = (requiredMemoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             alloc = _memoryAllocator.AllocateDedicated(req.Size, memType, mapMemory, dedicatedBuffer: requiresOrPrefersDedicated ? buf : 0UL);
-            CheckResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(Dedicated)");
+            VulkanMemoryAllocator.CheckMemoryResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(Dedicated)", req.Size);
         }
-        catch
+        catch (Exception failure)
         {
+            DescribeBindingFailure(failure, "Buffer", createInfo.Usage, req);
             if (alloc.IsValid) _memoryAllocator.Free(alloc);
             _dev.DestroyBuffer(_device, buf, null);
             throw;
@@ -666,12 +667,13 @@ internal sealed unsafe partial class VulkanContext
         };
 
         ulong buf = 0;
-        CheckResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(DedicatedDomain)");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(DedicatedDomain)", createInfo.Size);
 
         VulkanMemoryAllocation alloc = default;
+        VkMemoryRequirements req = default;
         try
         {
-            QueryBufferMemoryRequirements(buf, out var req, out bool requiresOrPrefersDedicated);
+            QueryBufferMemoryRequirements(buf, out req, out bool requiresOrPrefersDedicated);
             uint memType = FindMemoryTypeForDomain(req.MemoryTypeBits, domain, req.Size);
             bool mapMemory = domain != VulkanMemoryDomain.DeviceLocal;
             alloc = _memoryAllocator.AllocateDedicated(
@@ -681,10 +683,11 @@ internal sealed unsafe partial class VulkanContext
                 dedicatedBuffer: requiresOrPrefersDedicated ? buf : 0UL,
                 priority: priority,
                 deviceAddress: deviceAddress);
-            CheckResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(DedicatedDomain)");
+            VulkanMemoryAllocator.CheckMemoryResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(DedicatedDomain)", req.Size);
         }
-        catch
+        catch (Exception failure)
         {
+            DescribeBindingFailure(failure, "Buffer", createInfo.Usage, req);
             if (alloc.IsValid) _memoryAllocator.Free(alloc);
             _dev.DestroyBuffer(_device, buf, null);
             throw;
@@ -700,7 +703,8 @@ internal sealed unsafe partial class VulkanContext
         uint requiredMemoryProperties,
         out ulong buffer,
         out VulkanMemoryAllocation allocation,
-        uint preferredMemoryProperties = 0)
+        uint preferredMemoryProperties = 0,
+        bool speculative = false)
     {
         var createInfo = new VkBufferCreateInfo
         {
@@ -711,12 +715,13 @@ internal sealed unsafe partial class VulkanContext
         };
 
         ulong buf = 0;
-        CheckResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(Suballoc)");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(Suballoc)", createInfo.Size);
 
         VulkanMemoryAllocation alloc = default;
+        VkMemoryRequirements req = default;
         try
         {
-            QueryBufferMemoryRequirements(buf, out var req, out bool prefersDedicated);
+            QueryBufferMemoryRequirements(buf, out req, out bool prefersDedicated);
             uint memType = ResolveMemoryTypeForLegacyFlags(req.MemoryTypeBits, requiredMemoryProperties, preferredMemoryProperties);
             bool mapMemory = (requiredMemoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             ulong align = Math.Max(1UL, req.Alignment);
@@ -735,11 +740,13 @@ internal sealed unsafe partial class VulkanContext
                 mapMemory: mapMemory,
                 isOptimalImage: false,
                 forceDedicated: prefersDedicated,
-                dedicatedBuffer: prefersDedicated ? buf : 0UL);
-            CheckResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(Suballoc)");
+                dedicatedBuffer: prefersDedicated ? buf : 0UL,
+                speculative: speculative);
+            VulkanMemoryAllocator.CheckMemoryResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(Suballoc)", req.Size);
         }
-        catch
+        catch (Exception failure)
         {
+            DescribeBindingFailure(failure, "Buffer", createInfo.Usage, req);
             if (alloc.IsValid) _memoryAllocator.Free(alloc);
             _dev.DestroyBuffer(_device, buf, null);
             throw;
@@ -757,7 +764,8 @@ internal sealed unsafe partial class VulkanContext
         out VulkanMemoryAllocation allocation,
         float priority = 0.5f,
         bool deviceAddress = false,
-        ReadOnlySpan<uint> concurrentFamilies = default)
+        ReadOnlySpan<uint> concurrentFamilies = default,
+        bool speculative = false)
     {
         if (deviceAddress && !Capabilities.SupportsBufferDeviceAddress)
         {
@@ -797,12 +805,13 @@ internal sealed unsafe partial class VulkanContext
         };
 
         ulong buf = 0;
-        CheckResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(SuballocDomain)");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(SuballocDomain)", createInfo.Size);
 
         VulkanMemoryAllocation alloc = default;
+        VkMemoryRequirements req = default;
         try
         {
-            QueryBufferMemoryRequirements(buf, out var req, out bool prefersDedicated);
+            QueryBufferMemoryRequirements(buf, out req, out bool prefersDedicated);
             uint memType = FindMemoryTypeForDomain(req.MemoryTypeBits, domain, req.Size);
             bool mapMemory = domain != VulkanMemoryDomain.DeviceLocal;
             ulong align = Math.Max(1UL, req.Alignment);
@@ -823,11 +832,13 @@ internal sealed unsafe partial class VulkanContext
                 forceDedicated: prefersDedicated,
                 dedicatedBuffer: prefersDedicated ? buf : 0UL,
                 priority: priority,
-                deviceAddress: deviceAddress);
-            CheckResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(SuballocDomain)");
+                deviceAddress: deviceAddress,
+                speculative: speculative);
+            VulkanMemoryAllocator.CheckMemoryResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(SuballocDomain)", req.Size);
         }
-        catch
+        catch (Exception failure)
         {
+            DescribeBindingFailure(failure, "Buffer", createInfo.Usage, req);
             if (alloc.IsValid) _memoryAllocator.Free(alloc);
             _dev.DestroyBuffer(_device, buf, null);
             throw;
@@ -875,12 +886,13 @@ internal sealed unsafe partial class VulkanContext
     {
         VkImageCreateInfo copy = createInfo;
         ulong img = 0;
-        CheckResult(_dev.CreateImage(_device, &copy, null, &img), "vkCreateImage(Suballoc)");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.CreateImage(_device, &copy, null, &img), "vkCreateImage(Suballoc)");
 
         VulkanMemoryAllocation alloc = default;
+        VkMemoryRequirements req = default;
         try
         {
-            QueryImageMemoryRequirements(img, out var req, out bool prefersDedicated);
+            QueryImageMemoryRequirements(img, out req, out bool prefersDedicated);
             uint memType = ResolveMemoryTypeForLegacyFlags(req.MemoryTypeBits, requiredMemoryProperties, preferredProperties: 0);
             bool mapMemory = (requiredMemoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             bool isOptimal = copy.Tiling == VK_IMAGE_TILING_OPTIMAL;
@@ -893,10 +905,11 @@ internal sealed unsafe partial class VulkanContext
                 forceDedicated: prefersDedicated,
                 dedicatedImage: prefersDedicated ? img : 0UL,
                 priority: priority);
-            CheckResult(_dev.BindImageMemory(_device, img, alloc.Memory, alloc.Offset), "vkBindImageMemory(Suballoc)");
+            VulkanMemoryAllocator.CheckMemoryResult(_dev.BindImageMemory(_device, img, alloc.Memory, alloc.Offset), "vkBindImageMemory(Suballoc)", req.Size);
         }
-        catch
+        catch (Exception failure)
         {
+            DescribeBindingFailure(failure, "Image", copy.Usage, req);
             if (alloc.IsValid) _memoryAllocator.Free(alloc);
             _dev.DestroyImage(_device, img, null);
             throw;
@@ -904,6 +917,16 @@ internal sealed unsafe partial class VulkanContext
 
         image = img;
         allocation = alloc;
+    }
+
+    private static void DescribeBindingFailure(Exception failure, string resource, uint usage, VkMemoryRequirements requirements)
+    {
+        if (failure is not GpuMemoryAllocationException) return;
+        failure.Data["Vulkan.Resource"] = resource;
+        failure.Data["Vulkan.Usage"] = usage;
+        failure.Data["Vulkan.RequirementBytes"] = requirements.Size;
+        failure.Data["Vulkan.Alignment"] = requirements.Alignment;
+        failure.Data["Vulkan.MemoryTypeBits"] = requirements.MemoryTypeBits;
     }
 
     private void QueryBufferMemoryRequirements(ulong buffer, out VkMemoryRequirements req, out bool prefersDedicated)
@@ -972,12 +995,13 @@ internal sealed unsafe partial class VulkanContext
     {
         VkImageCreateInfo copy = createInfo;
         ulong img = 0;
-        CheckResult(_dev.CreateImage(_device, &copy, null, &img), "vkCreateImage");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.CreateImage(_device, &copy, null, &img), "vkCreateImage");
 
         ulong mem = 0;
+        VkMemoryRequirements req = default;
         try
         {
-            QueryImageMemoryRequirements(img, out var req, out bool prefersDedicated);
+            QueryImageMemoryRequirements(img, out req, out bool prefersDedicated);
             uint memType = FindMemoryType(req.MemoryTypeBits, requiredMemoryProperties);
             var dedicatedInfo = new VkMemoryDedicatedAllocateInfo
             {
@@ -992,15 +1016,15 @@ internal sealed unsafe partial class VulkanContext
                 MemoryTypeIndex = memType
             };
             _ = _memoryAllocator.AllocateRawMemoryWithRecovery(&allocInfo, req.Size, out mem);
-            _memoryAllocator.RegisterExternalAllocation(mem, req.Size, memType);
-            CheckResult(_dev.BindImageMemory(_device, img, mem, 0), "vkBindImageMemory");
+            VulkanMemoryAllocator.CheckMemoryResult(_dev.BindImageMemory(_device, img, mem, 0), "vkBindImageMemory", req.Size);
         }
-        catch
+        catch (Exception failure)
         {
+            DescribeBindingFailure(failure, "Image", copy.Usage, req);
             if (mem != 0)
             {
-                _memoryAllocator.UnregisterExternalAllocation(mem);
                 _dev.FreeMemory(_device, mem, null);
+                _memoryAllocator.UnregisterExternalAllocation(mem);
             }
             _dev.DestroyImage(_device, img, null);
             throw;
@@ -1078,7 +1102,7 @@ internal sealed unsafe partial class VulkanContext
             return;
         }
         void* mapped = null;
-        CheckResult(_dev.MapMemory(_device, memory, offset, (ulong)data.Length, 0, &mapped), "vkMapMemory(Write)");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.MapMemory(_device, memory, offset, (ulong)data.Length, 0, &mapped), "vkMapMemory(Write)", (ulong)data.Length);
         try
         {
             data.CopyTo(new Span<byte>(mapped, data.Length));
@@ -1096,7 +1120,7 @@ internal sealed unsafe partial class VulkanContext
             return;
         }
         void* mapped = null;
-        CheckResult(_dev.MapMemory(_device, memory, offset, (ulong)destination.Length, 0, &mapped), "vkMapMemory(Read)");
+        VulkanMemoryAllocator.CheckMemoryResult(_dev.MapMemory(_device, memory, offset, (ulong)destination.Length, 0, &mapped), "vkMapMemory(Read)", (ulong)destination.Length);
         try
         {
             new ReadOnlySpan<byte>(mapped, destination.Length).CopyTo(destination);

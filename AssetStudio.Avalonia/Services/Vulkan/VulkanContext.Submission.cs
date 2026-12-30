@@ -8,6 +8,23 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal sealed unsafe partial class VulkanContext
 {
+    private Exception? _submissionFailure;
+
+    private void RequireHealthySubmission()
+    {
+        if (Volatile.Read(ref _submissionFailure) is { } cause)
+            throw new InvalidOperationException("Vulkan submission failed. Recreate the device before recording more commands.", cause);
+        if (_submissionFailed)
+            throw new InvalidOperationException("Vulkan submission failed. Recreate the device before recording more commands.");
+    }
+
+    private void MarkSubmissionFailed(Exception error, string operation)
+    {
+        if (!error.Data.Contains("Vulkan.Submission")) error.Data["Vulkan.Submission"] = operation;
+        Interlocked.CompareExchange(ref _submissionFailure, error, null);
+        _submissionFailed = true;
+    }
+
     private readonly List<ulong> _pendingBinaryWaits = new(8);
     private readonly ulong[] _slotTimelineValue = new ulong[CommandRingSlots];
     private readonly ulong[] _slotCoveredWaitSeq = new ulong[CommandRingSlots];
@@ -313,7 +330,7 @@ internal sealed unsafe partial class VulkanContext
                 SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                 Flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
             };
-            CheckResult(_dev.BeginCommandBuffer(cmd, &beginInfo), "vkBeginCommandBuffer(transfer)");
+            CheckSubmissionResult(_dev.BeginCommandBuffer(cmd, &beginInfo), "vkBeginCommandBuffer(transfer)");
             _prePassTransferOpen = true;
             _prePassTransferSlot = slot;
             _prePassTransferCmd = cmd;
@@ -335,7 +352,7 @@ internal sealed unsafe partial class VulkanContext
         _prePassTransferOpen = false;
         _prePassTransferCmd = 0;
 
-        CheckResult(_dev.EndCommandBuffer(cmd), "vkEndCommandBuffer(transfer)");
+        CheckSubmissionResult(_dev.EndCommandBuffer(cmd), "vkEndCommandBuffer(transfer)");
 
         if (HasDedicatedTransferQueue && UsesTimelineSync && _transferTimelineSemaphore != 0)
         {
@@ -898,14 +915,14 @@ internal sealed unsafe partial class VulkanContext
         else
         {
             cmd = _commandBuffers[slot];
-            CheckResult(_dev.ResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
+            CheckSubmissionResult(_dev.ResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
         }
         var beginInfo = new VkCommandBufferBeginInfo
         {
             SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             Flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
         };
-        CheckResult(_dev.BeginCommandBuffer(cmd, &beginInfo), "vkBeginCommandBuffer");
+        CheckSubmissionResult(_dev.BeginCommandBuffer(cmd, &beginInfo), "vkBeginCommandBuffer");
         return cmd;
     }
 
@@ -921,8 +938,7 @@ internal sealed unsafe partial class VulkanContext
 
     internal bool CanBeginOneShot()
     {
-        if (_submissionFailed)
-            throw new InvalidOperationException("Vulkan submission failed. Recreate the device before recording more commands.");
+        RequireHealthySubmission();
         return TryCompleteSubmit(_activeCommandSlot, _slotBatchSeq[_activeCommandSlot]);
     }
 
@@ -1104,16 +1120,15 @@ internal sealed unsafe partial class VulkanContext
 
     internal void EndAndSubmitOneShotWithSync(ulong waitSemaphore, uint waitStageMask, ulong signalSemaphore, bool waitForFence, ulong batchSeq = 0)
     {
-        if (_submissionFailed)
-            throw new InvalidOperationException("Vulkan submission failed. Recreate the device before recording more commands.");
+        RequireHealthySubmission();
         try
         {
             SubmitCore(waitSemaphore, waitStageMask, signalSemaphore, waitForFence, batchSeq);
         }
-        catch
+        catch (Exception error)
         {
             // Recording already advanced image layouts. No submission path can safely reuse this context.
-            _submissionFailed = true;
+            MarkSubmissionFailed(error, "SubmitCore");
             throw;
         }
     }
@@ -1127,7 +1142,7 @@ internal sealed unsafe partial class VulkanContext
 
         int slot = _activeCommandSlot;
         nint cmd = GetPrimaryCommandBufferForSlot(slot);
-        CheckResult(_dev.EndCommandBuffer(cmd), "vkEndCommandBuffer");
+        CheckSubmissionResult(_dev.EndCommandBuffer(cmd), "vkEndCommandBuffer");
 
         ulong[]? queuedBinaryWaits = null;
         ulong drainedWaitSeq = 0;
@@ -1180,7 +1195,7 @@ internal sealed unsafe partial class VulkanContext
         }
 
         ulong fence = _submitFences[slot];
-        CheckResult(_dev.ResetFences(_device, 1, &fence), "vkResetFences");
+        CheckSubmissionResult(_dev.ResetFences(_device, 1, &fence), "vkResetFences");
 
         int waitCount = (queuedBinaryWaits?.Length ?? 0) + (localWaitSem != 0 ? 1 : 0);
         Span<ulong> waitSemsSpan = waitCount <= 16 ? stackalloc ulong[Math.Max(1, waitCount)] : new ulong[waitCount];
@@ -1225,7 +1240,7 @@ internal sealed unsafe partial class VulkanContext
                 SignalSemaphoreCount = localSignalSem != 0 ? 1u : 0u,
                 PSignalSemaphores = localSignalSem != 0 ? &localSignalSem : null
             };
-            CheckResult(_dev.QueueSubmit(_queue, 1, &submit, fence), "vkQueueSubmit");
+            CheckSubmissionResult(_dev.QueueSubmit(_queue, 1, &submit, fence), "vkQueueSubmit");
         }
         _submissionCount++;
 
@@ -1365,7 +1380,7 @@ internal sealed unsafe partial class VulkanContext
                 SignalSemaphoreInfoCount = signalCount,
                 PSignalSemaphoreInfos = signalInfos
             };
-            CheckResult(_dev.QueueSubmit2(_queue, 1, &submit2, 0UL), "vkQueueSubmit2");
+            CheckSubmissionResult(_dev.QueueSubmit2(_queue, 1, &submit2, 0UL), "vkQueueSubmit2");
         }
         _submissionCount++;
 
@@ -1393,7 +1408,15 @@ internal sealed unsafe partial class VulkanContext
     internal void CheckSubmissionResult(int result, string operation)
     {
         if (result == VK_SUCCESS) return;
-        _submissionFailed = true;
-        CheckResult(result, operation);
+        try
+        {
+            CheckResult(result, operation);
+        }
+        catch (Exception failure)
+        {
+            failure.Data["Vulkan.Result"] = result;
+            MarkSubmissionFailed(failure, operation);
+            throw;
+        }
     }
 }

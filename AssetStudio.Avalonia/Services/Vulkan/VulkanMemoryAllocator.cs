@@ -31,12 +31,12 @@ internal readonly unsafe struct VulkanMemoryAllocation(
 }
 
 /// <summary>
-/// Thread-safe O(1) TLSF (Two-Level Segregated Fit) slab suballocator for Vulkan device memory
+/// Thread-safe TLSF (Two-Level Segregated Fit) slab suballocator for Vulkan device memory
 /// with per-pool locking, separate linear and optimal-image pools per memory type, live
 /// VK_EXT_memory_budget awareness, optional VK_EXT_memory_priority and buffer device address
 /// flags, dedicated allocation support, fragmentation metrics, and synchronized OOM recovery.
 /// </summary>
-internal sealed unsafe class VulkanMemoryAllocator : IDisposable
+internal sealed unsafe partial class VulkanMemoryAllocator : IDisposable
 {
     internal const ulong InitialSlabSize = 4UL * 1024UL * 1024UL;
     internal const ulong DefaultSlabSize = 64UL * 1024UL * 1024UL;
@@ -53,6 +53,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
     {
         public ulong Offset;
         public ulong Size;
+        public ulong RequestedBytes;
         public int PrevPhys;
         public int NextPhys;
         public int PrevFree;
@@ -69,6 +70,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         public ulong Size { get; }
         public void* MappedPtr { get; }
         public int ActiveAllocations;
+        public ulong RequestedBytes;
 
         private TlsfBlock[] _blocks;
         private int _blockCount;
@@ -104,7 +106,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             InsertFreeBlock(root);
         }
 
-        public bool TryAllocate(ulong reqSize, ulong reqAlign, out VulkanMemoryAllocation allocation)
+        public bool TryAllocate(ulong reqSize, ulong reqAlign, ulong requestedBytes, out VulkanMemoryAllocation allocation)
         {
             ulong allocSize = AlignUp(Math.Max(MinTlsfBlockSize, reqSize), MinTlsfBlockSize);
             ulong effAlign = Math.Max(MinTlsfBlockSize, reqAlign);
@@ -112,7 +114,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             int idx = FindSuitableBlock(allocSize);
             if (idx >= 0 && TryFitBlock(idx, allocSize, effAlign, out ulong fastAlignedStart, out ulong fastPadding))
             {
-                CommitBlock(idx, fastAlignedStart, fastPadding, allocSize, out allocation);
+                CommitBlock(idx, fastAlignedStart, fastPadding, allocSize, requestedBytes, out allocation);
                 return true;
             }
 
@@ -124,8 +126,32 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
                     int paddedIdx = FindSuitableBlock(allocSize + padMargin);
                     if (paddedIdx >= 0 && TryFitBlock(paddedIdx, allocSize, effAlign, out ulong alignedStart, out ulong padding))
                     {
-                        CommitBlock(paddedIdx, alignedStart, padding, allocSize, out allocation);
+                        CommitBlock(paddedIdx, alignedStart, padding, allocSize, requestedBytes, out allocation);
                         return true;
+                    }
+                }
+            }
+
+            // Alignment depends on the offset, not just on the size class. A misaligned
+            // head can hide a usable range when no larger padded block is available.
+            if (idx >= 0 && effAlign > MinTlsfBlockSize)
+            {
+                MappingInsert(allocSize, out int firstFl, out int firstSl);
+                for (ulong levels = _flBitmap & (ulong.MaxValue << firstFl); levels != 0; levels &= levels - 1)
+                {
+                    int fl = BitOperations.TrailingZeroCount(levels);
+                    uint bins = (uint)_slBitmaps[fl] & (uint.MaxValue << (fl == firstFl ? firstSl : 0));
+                    for (; bins != 0; bins &= bins - 1)
+                    {
+                        int sl = BitOperations.TrailingZeroCount(bins);
+                        for (int node = _heads[(fl << SlIndexCountLog2) + sl]; node >= 0; node = _blocks[node].NextFree)
+                        {
+                            if (node == idx || !TryFitBlock(node, allocSize, effAlign, out ulong start, out ulong padding))
+                                continue;
+
+                            CommitBlock(node, start, padding, allocSize, requestedBytes, out allocation);
+                            return true;
+                        }
                     }
                 }
             }
@@ -155,6 +181,8 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
                     $"Attempted to free Vulkan slab range [{blk.Offset}, +{blk.Size}) outside slab size {Size}.");
             }
 
+            RequestedBytes -= blk.RequestedBytes;
+            blk.RequestedBytes = 0;
             int prev = blk.PrevPhys;
             if (prev >= 0 && _blocks[prev].IsFree)
             {
@@ -235,7 +263,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             return blk.Size >= padding && blk.Size - padding >= allocSize;
         }
 
-        private void CommitBlock(int idx, ulong alignedStart, ulong padding, ulong allocSize, out VulkanMemoryAllocation allocation)
+        private void CommitBlock(int idx, ulong alignedStart, ulong padding, ulong allocSize, ulong requestedBytes, out VulkanMemoryAllocation allocation)
         {
             RemoveFreeBlock(idx);
 
@@ -293,6 +321,8 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
                 InsertFreeBlock(remIdx);
             }
 
+            RequestedBytes += requestedBytes;
+            _blocks[idx].RequestedBytes = requestedBytes;
             ActiveAllocations++;
             void* ptr = MappedPtr != null ? (byte*)MappedPtr + alignedStart : null;
             allocation = new VulkanMemoryAllocation(Memory, alignedStart, allocSize, MemoryTypeIndex, ptr, this, isDedicated: false, blockIndex: idx, backingSize: Size);
@@ -481,13 +511,11 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
     private readonly Func<uint, VulkanHeapBudgetSnapshot>? _heapBudgetProvider;
     private readonly Dictionary<ulong, (bool IsMapped, ulong Size, uint MemoryTypeIndex)> _dedicatedAllocations = new();
     private readonly Dictionary<ulong, (ulong Size, uint MemoryTypeIndex)> _externalAllocations = new();
-    private readonly HashSet<ulong> _reservedExternalMemories = new();
     private readonly long[] _allocatedBytesByHeap = new long[16];
     private long _totalAllocatedBytes;
     private long _liveVkAllocationCount;
-    private int _activeNativeFrees;
+    private int _activeNativeOperations;
     private bool _inRecovery;
-    private ulong _recoveryEpoch;
     private volatile bool _disposed;
     private Action? _pollAndDrain;
     private Func<GpuMemoryTrimLevel, GpuMemoryTrimResult>? _trimCaches;
@@ -591,7 +619,8 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         ulong dedicatedBuffer = 0UL,
         ulong dedicatedImage = 0UL,
         float priority = 0.5f,
-        bool deviceAddress = false)
+        bool deviceAddress = false,
+        bool speculative = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -609,167 +638,109 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             ? Math.Max(4096UL, _nonCoherentAtomSize)
             : 4096UL;
 
-        if (isHostVisibleType && !isHostCoherentType)
-        {
-            reqAlign = Math.Max(reqAlign, _nonCoherentAtomSize);
-            if (!TryAlignUp(reqSize, _nonCoherentAtomSize, out ulong alignedReqSize))
-            {
-                throw CreateAllocationException(
-                    $"Vulkan allocation size overflow aligning {reqSize} bytes to nonCoherentAtomSize {_nonCoherentAtomSize}.",
-                    VK_ERROR_OUT_OF_HOST_MEMORY,
-                    reqSize,
-                    recoveryAttempted: false);
-            }
-            reqSize = alignedReqSize;
-        }
+        if (mapMemory && !isHostVisibleType)
+            throw CreateAllocationException($"Vulkan memory type {memoryTypeIndex} is not host visible.", VK_SUCCESS, reqSize, false);
 
         if (forceDedicated)
         {
-            return AllocateDedicated(reqSize, memoryTypeIndex, shouldMap, dedicatedBuffer, dedicatedImage, clampedPriority, useDeviceAddress);
+            // A dedicated binding uses the exact size returned in VkMemoryRequirements.
+            return AllocateDedicated(reqSize, memoryTypeIndex, shouldMap, dedicatedBuffer, dedicatedImage, clampedPriority, useDeviceAddress, speculative);
+        }
+
+        ulong requestedBytes = reqSize;
+        if (isHostVisibleType && !isHostCoherentType)
+        {
+            reqAlign = Math.Max(reqAlign, _nonCoherentAtomSize);
+            if (!TryAlignUp(reqSize, _nonCoherentAtomSize, out reqSize))
+            {
+                throw CreateAllocationException(
+                    $"Vulkan allocation size overflow aligning {requestedBytes} bytes to nonCoherentAtomSize {_nonCoherentAtomSize}.",
+                    VK_SUCCESS, requestedBytes, recoveryAttempted: false);
+            }
         }
 
         var poolKey = new MemoryPoolKey(memoryTypeIndex, isOptimalImage, shouldMap, useDeviceAddress);
         var pool = GetOrCreatePool(poolKey);
         if (reqSize > pool.OversizedThreshold || reqAlign > pool.MaxSlabSize)
-        {
-            return AllocateDedicated(reqSize, memoryTypeIndex, shouldMap, dedicatedBuffer, dedicatedImage, clampedPriority, useDeviceAddress);
-        }
+            return AllocateDedicated(requestedBytes, memoryTypeIndex, shouldMap, dedicatedBuffer, dedicatedImage, clampedPriority, useDeviceAddress, speculative);
 
+        // The first block starts at offset zero regardless of its binding alignment.
+        ulong minimum = AlignUp(Math.Max(MinTlsfBlockSize, reqSize), MinTlsfBlockSize);
         bool recoveryAttempted = false;
+        bool minimumOnly = false;
         while (true)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
-            // Fast path: reuse an existing slab without querying external heap budget.
+            ulong desired;
             lock (pool.Sync)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                if (TryAllocateFromSlabsLocked(pool.Slabs, reqSize, reqAlign, out var reused))
-                {
+                if (TryAllocateFromSlabsLocked(pool.Slabs, reqSize, reqAlign, requestedBytes, out var reused))
                     return reused;
+
+                // A large image can exceed a power of two by only its metadata.
+                // Keep the usual growth for small resources, but round a larger
+                // single request to a pool increment instead of doubling it.
+                ulong increment = Math.Max(slabPageAlign, pool.InitialSlabSize);
+                ulong capacity = minimum > pool.NextSlabSize ? AlignUp(minimum, increment) : pool.NextSlabSize;
+                desired = minimumOnly ? minimum : Math.Min(pool.MaxSlabSize, AlignUp(capacity, slabPageAlign));
+            }
+
+            int result = VK_SUCCESS;
+            Refusal? denied = Admit(memoryTypeIndex, minimum, desired, out ulong granted);
+            if (denied == null)
+            {
+                bool committed = false;
+                try
+                {
+                    lock (pool.Sync)
+                    {
+                        ObjectDisposedException.ThrowIf(_disposed, this);
+                        if (TryAllocateFromSlabsLocked(pool.Slabs, reqSize, reqAlign, requestedBytes, out var racedReuse))
+                            return racedReuse;
+
+                        result = TryCreateSlabWithReservedSlotLocked(pool, poolKey, granted, clampedPriority, out var created);
+                        if (created != null)
+                        {
+                            if (!created.TryAllocate(reqSize, reqAlign, requestedBytes, out var allocation))
+                            {
+                                pool.Slabs.Remove(created);
+                                if (created.MappedPtr != null) _dev.UnmapMemory(_device, created.Memory);
+                                _dev.FreeMemory(_device, created.Memory, null);
+                                throw new InvalidOperationException("Failed to suballocate from newly created Vulkan memory slab.");
+                            }
+
+                            committed = true;
+                            ulong grown = granted <= ulong.MaxValue / 2UL ? granted * 2UL : pool.MaxSlabSize;
+                            pool.NextSlabSize = granted < desired || minimumOnly
+                                ? Math.Max(pool.InitialSlabSize, granted)
+                                : Math.Min(pool.MaxSlabSize, grown);
+                            return allocation;
+                        }
+                    }
+                }
+                finally
+                {
+                    CompleteAdmission(memoryTypeIndex, granted, committed);
                 }
             }
 
-            // Query live heap budget outside pool.Sync so driver calls never hold the pool lock.
-            ulong liveBudgetCap = QueryLiveBudgetSlabCap(memoryTypeIndex);
-
-            ulong candidateSlabSize = 0UL;
-            ulong minSlabSize = 0UL;
-            bool needAllocationSlotRecovery = false;
-            int lastNativeError = VK_SUCCESS;
-            bool shouldRunRecovery = false;
-
-            lock (pool.Sync)
+            // Discard speculative growth before evicting resident resources.
+            if (IsRecoverableMemoryError(result) && granted > minimum)
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                if (TryAllocateFromSlabsLocked(pool.Slabs, reqSize, reqAlign, out var racedReuse))
-                {
-                    return racedReuse;
-                }
-
-                ulong minNeeded = AlignUp(Math.Max(MinTlsfBlockSize, reqSize), Math.Max(MinTlsfBlockSize, reqAlign));
-                minSlabSize = AlignUp(Math.Max(slabPageAlign, minNeeded), slabPageAlign);
-                ulong roundedNeeded = RoundUpPowerOfTwo(minSlabSize);
-                candidateSlabSize = AlignUp(Math.Max(pool.NextSlabSize, roundedNeeded), slabPageAlign);
-                if (candidateSlabSize > pool.MaxSlabSize && minSlabSize <= pool.MaxSlabSize)
-                {
-                    candidateSlabSize = pool.MaxSlabSize;
-                }
-                if (liveBudgetCap > 0UL)
-                {
-                    ulong budgetCapped = AlignUp(Math.Max(minSlabSize, Math.Min(candidateSlabSize, liveBudgetCap)), slabPageAlign);
-                    candidateSlabSize = Math.Min(candidateSlabSize, budgetCapped);
-                }
-
-                ulong attemptSize = candidateSlabSize;
-                while (attemptSize >= minSlabSize)
-                {
-                    if (!TryReserveAllocationSlot())
-                    {
-                        needAllocationSlotRecovery = true;
-                        break;
-                    }
-
-                    int allocRes = TryCreateSlabWithReservedSlotLocked(pool, poolKey, attemptSize, clampedPriority, out var createdSlab);
-                    if (allocRes == VK_SUCCESS && createdSlab != null)
-                    {
-                        if (!createdSlab.TryAllocate(reqSize, reqAlign, out var freshAlloc))
-                        {
-                            pool.Slabs.Remove(createdSlab);
-                            DestroySlab(createdSlab);
-                            throw new InvalidOperationException("Failed to suballocate from newly created Vulkan memory slab.");
-                        }
-
-                        if (attemptSize < candidateSlabSize)
-                        {
-                            pool.NextSlabSize = Math.Min(pool.NextSlabSize, createdSlab.Size);
-                        }
-                        else
-                        {
-                            ulong grown = createdSlab.Size <= ulong.MaxValue / 2UL ? createdSlab.Size * 2UL : pool.MaxSlabSize;
-                            pool.NextSlabSize = Math.Min(pool.MaxSlabSize, Math.Max(pool.NextSlabSize, grown));
-                        }
-                        return freshAlloc;
-                    }
-
-                    lastNativeError = allocRes;
-                    if (!IsRecoverableMemoryError(allocRes))
-                    {
-                        break;
-                    }
-
-                    if (!recoveryAttempted)
-                    {
-                        shouldRunRecovery = true;
-                        break;
-                    }
-
-                    if (attemptSize == minSlabSize)
-                    {
-                        break;
-                    }
-                    ulong halved = AlignUp(attemptSize / 2UL, slabPageAlign);
-                    attemptSize = halved < minSlabSize ? minSlabSize : halved;
-                }
+                Record("shrink", memoryTypeIndex, granted, result);
+                minimumOnly = true;
+                continue;
             }
-
-            if (needAllocationSlotRecovery)
+            if (!speculative && TryRecover(memoryTypeIndex, minimum, result, denied, ref recoveryAttempted,
+                    out var drained, new SlabRequest(pool, reqSize, reqAlign, requestedBytes)))
             {
-                if (!recoveryAttempted)
-                {
-                    recoveryAttempted = true;
-                    WaitOrRunRecovery(reqSize);
-                    continue;
-                }
-
-                throw CreateAllocationException(
-                    $"Vulkan maxMemoryAllocationCount ({_maxMemoryAllocationCount}) reached while allocating {reqSize} bytes.",
-                    VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                    reqSize,
-                    recoveryAttempted);
-            }
-
-            if (shouldRunRecovery)
-            {
-                recoveryAttempted = true;
-                WaitOrRunRecovery(reqSize);
+                if (drained.IsValid) return drained;
+                minimumOnly = true;
                 continue;
             }
 
-            if (IsRecoverableMemoryError(lastNativeError))
-            {
-                if (TryAllocateDedicatedRaw(reqSize, memoryTypeIndex, shouldMap, dedicatedBuffer, dedicatedImage, clampedPriority, useDeviceAddress, out var fallbackAlloc, out int dedicatedRes))
-                {
-                    return fallbackAlloc;
-                }
-                lastNativeError = dedicatedRes;
-            }
-
-            throw CreateAllocationException(
-                $"Vulkan slab allocation of {reqSize} bytes (slab candidate {candidateSlabSize} bytes, memoryType={memoryTypeIndex}) failed with {FormatResult(lastNativeError)} ({lastNativeError}).",
-                lastNativeError,
-                reqSize,
-                recoveryAttempted);
+            throw NativeFailure(poolKey.IsOptimalImage ? "optimal image slab" : "linear slab",
+                memoryTypeIndex, requestedBytes, granted, result, denied, recoveryAttempted, speculative);
         }
     }
 
@@ -780,7 +751,8 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         ulong dedicatedBuffer = 0UL,
         ulong dedicatedImage = 0UL,
         float priority = 0.5f,
-        bool deviceAddress = false)
+        bool deviceAddress = false,
+        bool speculative = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -789,191 +761,171 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         bool isHostVisibleType = _hasMemoryProperties
             ? (typeFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0
             : mapMemory;
-        bool shouldMap = mapMemory && isHostVisibleType;
-        bool useDeviceAddress = deviceAddress && _supportsBufferDeviceAddress;
-        float clampedPriority = Math.Clamp(priority, 0f, 1f);
+        if (mapMemory && !isHostVisibleType)
+            throw CreateAllocationException($"Vulkan memory type {memoryTypeIndex} is not host visible.", VK_SUCCESS, reqSize, false);
 
         bool recoveryAttempted = false;
         while (true)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
-            if (TryAllocateDedicatedRaw(reqSize, memoryTypeIndex, shouldMap, dedicatedBuffer, dedicatedImage, clampedPriority, useDeviceAddress, out var alloc, out int res))
+            int result = VK_SUCCESS;
+            Refusal? denied = Admit(memoryTypeIndex, reqSize, reqSize, out ulong granted);
+            if (denied == null)
             {
-                return alloc;
+                bool committed = false;
+                try
+                {
+                    committed = TryAllocateDedicatedRaw(reqSize, memoryTypeIndex, mapMemory, dedicatedBuffer, dedicatedImage,
+                        Math.Clamp(priority, 0f, 1f), deviceAddress && _supportsBufferDeviceAddress, out var allocation, out result);
+                    if (committed) return allocation;
+                }
+                finally
+                {
+                    CompleteAdmission(memoryTypeIndex, granted, committed);
+                }
             }
-
-            if (!recoveryAttempted && IsRecoverableMemoryError(res))
-            {
-                recoveryAttempted = true;
-                WaitOrRunRecovery(reqSize);
-                continue;
-            }
-
-            throw CreateAllocationException(
-                $"Vulkan dedicated allocation of {reqSize} bytes (memoryType={memoryTypeIndex}) failed with {FormatResult(res)} ({res}).",
-                res,
-                reqSize,
-                recoveryAttempted);
+            if (speculative || !TryRecover(memoryTypeIndex, reqSize, result, denied, ref recoveryAttempted, out _))
+                throw NativeFailure("dedicated", memoryTypeIndex, reqSize, granted, result, denied, recoveryAttempted, speculative);
         }
     }
 
     internal int AllocateRawMemoryWithRecovery(VkMemoryAllocateInfo* allocInfo, ulong requestedBytes, out ulong memory)
     {
         memory = 0;
+        uint type = allocInfo->MemoryTypeIndex;
+        ulong size = allocInfo->AllocationSize;
         bool recoveryAttempted = false;
         while (true)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
-            if (!TryReserveAllocationSlot())
+            int result = VK_SUCCESS;
+            Refusal? denied = Admit(type, size, size, out ulong granted);
+            if (denied == null)
             {
-                if (!recoveryAttempted)
+                ulong mem = 0;
+                try
                 {
-                    recoveryAttempted = true;
-                    WaitOrRunRecovery(requestedBytes);
-                    continue;
-                }
-
-                throw CreateAllocationException(
-                    $"Vulkan maxMemoryAllocationCount ({_maxMemoryAllocationCount}) reached while allocating {requestedBytes} bytes.",
-                    VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                    requestedBytes,
-                    recoveryAttempted);
-            }
-
-            ulong mem = 0;
-            int res = _dev.AllocateMemory(_device, allocInfo, null, &mem);
-            if (res == VK_SUCCESS && mem != 0)
-            {
-                lock (_dedicatedLock)
-                {
-                    if (!_disposed)
+                    result = _dev.AllocateMemory(_device, allocInfo, null, &mem);
+                    if (result == VK_SUCCESS && mem != 0)
                     {
-                        _reservedExternalMemories.Add(mem);
+                        lock (_dedicatedLock)
+                        {
+                            ObjectDisposedException.ThrowIf(_disposed, this);
+                            _externalAllocations.Add(mem, (size, type));
+                            memory = mem;
+                        }
+                        return VK_SUCCESS;
                     }
                 }
-                memory = mem;
-                return VK_SUCCESS;
-            }
-
-            DecrementLiveAllocationCount();
-
-            if (!recoveryAttempted && IsRecoverableMemoryError(res))
-            {
-                recoveryAttempted = true;
-                WaitOrRunRecovery(requestedBytes);
-                continue;
-            }
-
-            throw CreateAllocationException(
-                $"Vulkan memory allocation of {requestedBytes} bytes failed with {FormatResult(res)} ({res}).",
-                res,
-                requestedBytes,
-                recoveryAttempted);
-        }
-    }
-
-    internal void RegisterExternalAllocation(ulong memory, ulong size, uint memoryTypeIndex)
-    {
-        if (memory == 0)
-        {
-            return;
-        }
-
-        lock (_dedicatedLock)
-        {
-            bool wasReserved = _reservedExternalMemories.Remove(memory);
-            if (_disposed)
-            {
-                if (wasReserved)
+                finally
                 {
-                    DecrementLiveAllocationCount();
-                }
-                return;
-            }
-            if (_externalAllocations.TryAdd(memory, (size, memoryTypeIndex)))
-            {
-                AddTrackedBytes(size, memoryTypeIndex);
-                if (!wasReserved)
-                {
-                    Interlocked.Increment(ref _liveVkAllocationCount);
+                    if (memory == 0 && result == VK_SUCCESS && mem != 0)
+                        _dev.FreeMemory(_device, mem, null);
+                    CompleteAdmission(type, granted, memory != 0);
                 }
             }
-            else if (wasReserved)
-            {
-                DecrementLiveAllocationCount();
-            }
+            if (!TryRecover(type, size, result, denied, ref recoveryAttempted, out _))
+                throw NativeFailure("external", type, requestedBytes, granted, result, denied, recoveryAttempted);
         }
     }
 
     internal void UnregisterExternalAllocation(ulong memory)
     {
-        if (memory == 0)
-        {
-            return;
-        }
-
         lock (_dedicatedLock)
         {
-            bool removedReserved = _reservedExternalMemories.Remove(memory);
             if (_externalAllocations.Remove(memory, out var entry))
             {
                 SubtractTrackedBytes(entry.Size, entry.MemoryTypeIndex);
                 DecrementLiveAllocationCount();
             }
-            else if (removedReserved)
-            {
-                DecrementLiveAllocationCount();
-            }
         }
     }
 
-    private void WaitOrRunRecovery(ulong requestedBytes)
-    {
-        Action? pollAndDrain;
-        Func<GpuMemoryTrimLevel, GpuMemoryTrimResult>? trimCaches;
-        Func<long, long>? evictionCallback;
+    private readonly record struct SlabRequest(MemoryPoolState Pool, ulong Size, ulong Alignment, ulong RequestedBytes);
 
+    private bool TryRecover(uint type, ulong requested, int result, Refusal? denied, ref bool attempted,
+        out VulkanMemoryAllocation reused, SlabRequest? slab = null)
+    {
+        reused = default;
+        if (attempted || (denied == null && !IsRecoverableMemoryError(result)))
+            return false;
+
+        Action? drain;
+        Func<GpuMemoryTrimLevel, GpuMemoryTrimResult>? trim;
+        Func<long, long>? evict;
         lock (_recoveryLock)
         {
-            if (_inRecovery)
-            {
-                ulong observedEpoch = _recoveryEpoch;
-                while (_inRecovery && _recoveryEpoch == observedEpoch && !_disposed)
-                {
-                    Monitor.Wait(_recoveryLock);
-                }
-                return;
-            }
-
+            // Never wait for another recovery. A callback can allocate or hold a lock needed by the caller.
+            if (_inRecovery) return false;
+            ObjectDisposedException.ThrowIf(!TryBeginNativeOperation(), this);
             _inRecovery = true;
-            pollAndDrain = _pollAndDrain;
-            trimCaches = _trimCaches;
-            evictionCallback = _oomEvictionCallback;
+            attempted = true;
+            drain = _pollAndDrain;
+            trim = _trimCaches;
+            evict = _oomEvictionCallback;
         }
 
         try
         {
-            pollAndDrain?.Invoke();
-            TrimEmptySlabs(includeLastSlab: true);
-            trimCaches?.Invoke(GpuMemoryTrimLevel.EmergencyOom);
-            if (evictionCallback != null)
+            bool knownHeap = TryGetHeapIndex(type, out uint heap);
+            ulong Usage() => knownHeap ? GetTrackedHeapUsageBytes(heap) : (ulong)TotalAllocatedBytes;
+            ulong before = Usage();
+            bool Progress()
             {
-                long reqInt64 = (long)Math.Min(requestedBytes, (ulong)long.MaxValue);
-                _ = evictionCallback(reqInt64);
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (denied is { IsBudget: false })
+                    return Interlocked.Read(ref _liveVkAllocationCount) < _maxMemoryAllocationCount;
+                if (denied is not { IsBudget: true } || !knownHeap)
+                    return Usage() < before;
+
+                var state = _heaps[heap];
+                lock (state)
+                {
+                    var budget = ReadBudget(heap);
+                    ulong used = SaturatingAdd(Math.Max(budget.Usage, GetTrackedHeapUsageBytes(heap)), state.Pending);
+                    return used <= budget.EffectiveLimit && requested <= budget.EffectiveLimit - used;
+                }
             }
-            pollAndDrain?.Invoke();
-            TrimEmptySlabs(includeLastSlab: true);
+
+            bool DrainAndCheck(out VulkanMemoryAllocation allocation)
+            {
+                allocation = default;
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                drain?.Invoke();
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                // A completed command can release exactly the range needed without changing heap usage.
+                // Claim it atomically before an eviction callback or concurrent allocation can consume it.
+                if (slab is { } request)
+                {
+                    lock (request.Pool.Sync)
+                    {
+                        ObjectDisposedException.ThrowIf(_disposed, this);
+                        if (TryAllocateFromSlabsLocked(request.Pool.Slabs, request.Size, request.Alignment,
+                                request.RequestedBytes, out allocation))
+                            return true;
+                    }
+                }
+                if (Progress()) return true;
+                TrimEmptySlabs(includeLastSlab: true);
+                return Progress();
+            }
+
+            if (knownHeap) Interlocked.Increment(ref _heaps[heap].Recoveries);
+            Record("recover", type, requested, result);
+            if (DrainAndCheck(out reused)) return true;
+            if (trim != null)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                trim(GpuMemoryTrimLevel.EmergencyOom);
+                if (DrainAndCheck(out reused)) return true;
+            }
+            if (evict == null) return false;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            evict((long)Math.Min(requested, (ulong)long.MaxValue));
+            return DrainAndCheck(out reused);
         }
         finally
         {
-            lock (_recoveryLock)
-            {
-                _recoveryEpoch++;
-                _inRecovery = false;
-                Monitor.PulseAll(_recoveryLock);
-            }
+            lock (_recoveryLock) _inRecovery = false;
+            EndNativeOperation();
         }
     }
 
@@ -993,7 +945,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         }
     }
 
-    private bool TryBeginNativeFree()
+    private bool TryBeginNativeOperation()
     {
         lock (_lifetimeLock)
         {
@@ -1001,20 +953,20 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             {
                 return false;
             }
-            _activeNativeFrees++;
+            _activeNativeOperations++;
             return true;
         }
     }
 
-    private void EndNativeFree()
+    private void EndNativeOperation()
     {
         lock (_lifetimeLock)
         {
-            if (_activeNativeFrees > 0)
+            if (_activeNativeOperations > 0)
             {
-                _activeNativeFrees--;
+                _activeNativeOperations--;
             }
-            if (_activeNativeFrees == 0 && _disposed)
+            if (_activeNativeOperations == 0 && _disposed)
             {
                 Monitor.PulseAll(_lifetimeLock);
             }
@@ -1032,13 +984,6 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         out VulkanMemoryAllocation allocation,
         out int result)
     {
-        if (_disposed || !TryReserveAllocationSlot())
-        {
-            allocation = default;
-            result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            return false;
-        }
-
         void* pNext = null;
         var dedicatedInfo = new VkMemoryDedicatedAllocateInfo
         {
@@ -1086,7 +1031,6 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         result = _dev.AllocateMemory(_device, &allocInfo, null, &mem);
         if (result != VK_SUCCESS || mem == 0)
         {
-            DecrementLiveAllocationCount();
             allocation = default;
             return false;
         }
@@ -1098,28 +1042,25 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             if (mapRes != VK_SUCCESS || mapped == null)
             {
                 _dev.FreeMemory(_device, mem, null);
-                DecrementLiveAllocationCount();
-                result = mapRes == VK_SUCCESS ? VK_ERROR_MEMORY_MAP_FAILED : mapRes;
-                allocation = default;
-                return false;
+                throw NativeFailure("vkMapMemory(dedicated)", memoryTypeIndex, size, size,
+                    mapRes == VK_SUCCESS ? VK_ERROR_MEMORY_MAP_FAILED : mapRes, null, attempted: false);
             }
         }
 
-        lock (_dedicatedLock)
+        try
         {
-            if (_disposed)
+            lock (_dedicatedLock)
             {
-                if (mapped != null) _dev.UnmapMemory(_device, mem);
-                _dev.FreeMemory(_device, mem, null);
-                DecrementLiveAllocationCount();
-                allocation = default;
-                result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-                return false;
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _dedicatedAllocations.Add(mem, (mapped != null, size, memoryTypeIndex));
             }
-            _dedicatedAllocations.Add(mem, (mapped != null, size, memoryTypeIndex));
         }
-
-        AddTrackedBytes(size, memoryTypeIndex);
+        catch
+        {
+            if (mapped != null) _dev.UnmapMemory(_device, mem);
+            _dev.FreeMemory(_device, mem, null);
+            throw;
+        }
         allocation = new VulkanMemoryAllocation(mem, 0UL, size, memoryTypeIndex, mapped, null, isDedicated: true, blockIndex: -1, backingSize: size);
         result = VK_SUCCESS;
         return true;
@@ -1162,7 +1103,6 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         int res = _dev.AllocateMemory(_device, &allocInfo, null, &mem);
         if (res != VK_SUCCESS || mem == 0)
         {
-            DecrementLiveAllocationCount();
             slab = null;
             return res;
         }
@@ -1174,15 +1114,22 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             if (mapRes != VK_SUCCESS || mapped == null)
             {
                 _dev.FreeMemory(_device, mem, null);
-                DecrementLiveAllocationCount();
-                slab = null;
-                return mapRes == VK_SUCCESS ? VK_ERROR_MEMORY_MAP_FAILED : mapRes;
+                throw NativeFailure("vkMapMemory(slab)", poolKey.MemoryTypeIndex, slabSize, slabSize,
+                    mapRes == VK_SUCCESS ? VK_ERROR_MEMORY_MAP_FAILED : mapRes, null, attempted: false);
             }
         }
 
-        slab = new MemorySlab(poolKey, mem, slabSize, mapped);
-        pool.Slabs.Add(slab);
-        AddTrackedBytes(slabSize, poolKey.MemoryTypeIndex);
+        try
+        {
+            slab = new MemorySlab(poolKey, mem, slabSize, mapped);
+            pool.Slabs.Add(slab);
+        }
+        catch
+        {
+            if (mapped != null) _dev.UnmapMemory(_device, mem);
+            _dev.FreeMemory(_device, mem, null);
+            throw;
+        }
         return VK_SUCCESS;
     }
 
@@ -1271,28 +1218,6 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         return bestHeapSize > 0UL ? RoundDownPowerOfTwo(Math.Max(MinHeapClampedSlabSize, bestHeapSize / 32UL)) : 0UL;
     }
 
-    private ulong QueryLiveBudgetSlabCap(uint memoryTypeIndex)
-    {
-        if (_heapBudgetProvider == null || !_hasMemoryProperties || memoryTypeIndex >= Math.Min(_memoryProperties.MemoryTypeCount, 32u))
-        {
-            return 0UL;
-        }
-
-        uint heapIndex = _memoryProperties.MemoryTypes[(int)memoryTypeIndex].HeapIndex;
-        if (heapIndex >= Math.Min(_memoryProperties.MemoryHeapCount, 16u))
-        {
-            return 0UL;
-        }
-
-        VulkanHeapBudgetSnapshot budget = _heapBudgetProvider(heapIndex);
-        if (!budget.BudgetQuerySupported || budget.AvailableBytes == 0UL)
-        {
-            return 0UL;
-        }
-
-        return RoundDownPowerOfTwo(Math.Max(4096UL, budget.AvailableBytes / 4UL));
-    }
-
     private bool IsHeapUnderBudgetPressure(uint memoryTypeIndex, ulong slabSize)
     {
         if (_heapBudgetProvider == null || !_hasMemoryProperties || memoryTypeIndex >= Math.Min(_memoryProperties.MemoryTypeCount, 32u))
@@ -1317,11 +1242,11 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         return _memoryProperties.MemoryTypes[(int)memoryTypeIndex].PropertyFlags;
     }
 
-    private static bool TryAllocateFromSlabsLocked(List<MemorySlab> slabs, ulong size, ulong alignment, out VulkanMemoryAllocation allocation)
+    private static bool TryAllocateFromSlabsLocked(List<MemorySlab> slabs, ulong size, ulong alignment, ulong requestedBytes, out VulkanMemoryAllocation allocation)
     {
         for (int s = 0; s < slabs.Count; s++)
         {
-            if (slabs[s].TryAllocate(size, alignment, out allocation))
+            if (slabs[s].TryAllocate(size, alignment, requestedBytes, out allocation))
             {
                 return true;
             }
@@ -1339,7 +1264,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
 
         if (allocation.IsDedicated || allocation.Block is not MemorySlab slab)
         {
-            if (!TryBeginNativeFree())
+            if (!TryBeginNativeOperation())
             {
                 return;
             }
@@ -1371,7 +1296,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             }
             finally
             {
-                EndNativeFree();
+                EndNativeOperation();
             }
             return;
         }
@@ -1381,7 +1306,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             return;
         }
 
-        if (!TryBeginNativeFree())
+        if (!TryBeginNativeOperation())
         {
             return;
         }
@@ -1401,7 +1326,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
 
                 slab.FreeBlock(allocation.BlockIndex, allocation.Offset, allocation.Size);
 
-                if (slab.ActiveAllocations == 0 && pool.Slabs.Count > 1)
+                if (slab.ActiveAllocations == 0)
                 {
                     int emptyCount = 0;
                     for (int i = 0; i < pool.Slabs.Count; i++)
@@ -1435,7 +1360,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             {
                 lock (pool.Sync)
                 {
-                    if (!_disposed && slab.ActiveAllocations == 0 && pool.Slabs.Count > 1 && pool.Slabs.Remove(slab))
+                    if (!_disposed && slab.ActiveAllocations == 0 && pool.Slabs.Remove(slab))
                     {
                         slabToDestroy = slab;
                     }
@@ -1449,7 +1374,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         }
         finally
         {
-            EndNativeFree();
+            EndNativeOperation();
         }
     }
 
@@ -1472,7 +1397,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
 
     internal (int FreedCount, long ReclaimedBytes) TrimEmptySlabsWithBytes(bool includeLastSlab = true)
     {
-        if (!TryBeginNativeFree())
+        if (!TryBeginNativeOperation())
         {
             return (0, 0L);
         }
@@ -1526,7 +1451,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         }
         finally
         {
-            EndNativeFree();
+            EndNativeOperation();
         }
     }
 
@@ -1595,7 +1520,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
     }
 
     internal static bool IsRecoverableMemoryError(int vkResult) =>
-        vkResult is VK_ERROR_OUT_OF_DEVICE_MEMORY or VK_ERROR_OUT_OF_HOST_MEMORY or VK_ERROR_FRAGMENTED_POOL;
+        vkResult == VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
     private static GpuMemoryAllocationException CreateAllocationException(
         string message,
@@ -1608,7 +1533,8 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             VK_ERROR_OUT_OF_HOST_MEMORY => GpuAllocationFailureKind.OutOfHostMemory,
             VK_ERROR_FRAGMENTED_POOL => GpuAllocationFailureKind.FragmentedPool,
             VK_ERROR_DEVICE_LOST => GpuAllocationFailureKind.DeviceRemoved,
-            _ => GpuAllocationFailureKind.OutOfDeviceMemory
+            VK_ERROR_OUT_OF_DEVICE_MEMORY => GpuAllocationFailureKind.OutOfDeviceMemory,
+            _ => GpuAllocationFailureKind.None
         };
         return new GpuMemoryAllocationException(
             message,
@@ -1645,22 +1571,6 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
     internal static ulong AlignUp(ulong value, ulong alignment) =>
         TryAlignUp(value, alignment, out ulong aligned) ? aligned : ulong.MaxValue;
 
-    private static ulong RoundUpPowerOfTwo(ulong value)
-    {
-        if (value <= 1UL)
-        {
-            return Math.Max(1UL, value);
-        }
-        ulong v = value - 1UL;
-        v |= v >> 1;
-        v |= v >> 2;
-        v |= v >> 4;
-        v |= v >> 8;
-        v |= v >> 16;
-        v |= v >> 32;
-        return v == ulong.MaxValue ? ulong.MaxValue : v + 1UL;
-    }
-
     internal static ulong RoundDownPowerOfTwo(ulong value)
     {
         if (value <= 1UL)
@@ -1685,6 +1595,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         if (TryGetHeapIndex(memoryTypeIndex, out uint heapIndex))
         {
             Interlocked.Add(ref _allocatedBytesByHeap[heapIndex], signedDelta);
+            Record("reserve", memoryTypeIndex, delta, VK_SUCCESS);
         }
     }
 
@@ -1698,7 +1609,9 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         }
         if (TryGetHeapIndex(memoryTypeIndex, out uint heapIndex))
         {
+            Interlocked.Add(ref _heaps[heapIndex].Released, signedDelta);
             long heapUpdated = Interlocked.Add(ref _allocatedBytesByHeap[heapIndex], -signedDelta);
+            Record("release", memoryTypeIndex, delta, VK_SUCCESS);
             if (heapUpdated < 0L)
             {
                 Interlocked.CompareExchange(ref _allocatedBytesByHeap[heapIndex], 0L, heapUpdated);
@@ -1739,7 +1652,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
                 return;
             }
             _disposed = true;
-            while (_activeNativeFrees > 0)
+            while (_activeNativeOperations > 0)
             {
                 Monitor.Wait(_lifetimeLock);
             }
@@ -1781,7 +1694,6 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             }
             _dedicatedAllocations.Clear();
             _externalAllocations.Clear();
-            _reservedExternalMemories.Clear();
         }
 
         for (int i = 0; i < _allocatedBytesByHeap.Length; i++)

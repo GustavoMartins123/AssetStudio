@@ -451,21 +451,24 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
                     domain,
                     out buf,
                     out alloc,
-                    priority: useBar ? 0.9f : 0.4f);
+                    priority: useBar ? 0.9f : 0.4f, speculative: attemptBytes > alignedReq);
                 chunkBytes = attemptBytes;
                 break;
             }
-            catch (GpuMemoryAllocationException) when (useBar)
+            catch (GpuMemoryAllocationException failure) when (CanReduceReservation(failure, attemptBytes, alignedReq))
             {
-                // Spill seamlessly to system-RAM host upload heap if BAR pressure changed concurrently.
-                useBar = false;
-                domain = VulkanMemoryDomain.HostUpload;
-                attemptBytes = minChunkBytes;
+                // Only the exact request is required by this command. Never retry a
+                // failed bind, mapping, driver loss or host allocation on a new heap.
+                attemptBytes = alignedReq;
             }
-            catch (GpuMemoryAllocationException) when (attemptBytes > minChunkBytes)
+            catch (GpuMemoryAllocationException failure)
             {
-                ulong halved = attemptBytes / 2UL;
-                attemptBytes = halved < minChunkBytes ? minChunkBytes : halved;
+                failure.Data["Upload.Slot"] = slot;
+                failure.Data["Upload.Domain"] = domain;
+                failure.Data["Upload.Required"] = reqSize;
+                failure.Data["Upload.Reserved"] = attemptBytes;
+                failure.Data["Upload.Live"] = GetSlotUsedBytes(slot);
+                throw;
             }
         }
 
@@ -489,6 +492,9 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
         _chunkCount++;
         return new UploadRingSlice(newChunk.Buffer, 0UL, (nint)newChunk.MappedPtr, slot);
     }
+
+    internal static bool CanReduceReservation(GpuMemoryAllocationException error, ulong attempted, ulong required) =>
+        attempted > required && error.Data["Vulkan.Reducible"] is true && VulkanMemoryAllocator.IsHeapPressure(error);
 
     private static bool TryAllocateFromChunks(
         List<UploadRingChunk> chunks,

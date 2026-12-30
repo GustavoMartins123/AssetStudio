@@ -745,6 +745,9 @@ internal static unsafe class VulkanApi
     {
         if (result != VK_SUCCESS)
         {
+            if (result is VK_ERROR_OUT_OF_HOST_MEMORY or VK_ERROR_OUT_OF_DEVICE_MEMORY or VK_ERROR_DEVICE_LOST
+                or VK_ERROR_OUT_OF_POOL_MEMORY or VK_ERROR_FRAGMENTED_POOL)
+                VulkanMemoryAllocator.CheckMemoryResult(result, operation);
             throw new InvalidOperationException($"Vulkan call '{operation}' failed with VkResult={FormatResult(result)} ({result}).");
         }
     }

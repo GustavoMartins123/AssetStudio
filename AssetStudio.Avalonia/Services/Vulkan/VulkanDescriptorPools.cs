@@ -114,7 +114,8 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
         while (true)
         {
             int activeIdx = _activeTransientPoolIndexBySlot[slot];
-            if (activeIdx >= pools.Count)
+            bool fresh = activeIdx >= pools.Count;
+            if (fresh)
             {
                 CreateTransientDescriptorPoolInternal(slot, required);
             }
@@ -138,6 +139,14 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
                     _usedTransientPoolCountBySlot[slot] = activeIdx + 1;
                 }
                 return set;
+            }
+            if (fresh)
+            {
+                // An empty pool sized for this exact layout has just failed.
+                // Repeating its creation cannot provide a different capacity.
+                pools.RemoveAt(activeIdx);
+                _dev.DestroyDescriptorPool(_device, pool, null);
+                CheckResult(res, "vkAllocateDescriptorSets(new transient pool)");
             }
             if (res == VK_ERROR_OUT_OF_POOL_MEMORY || res == VK_ERROR_FRAGMENTED_POOL)
             {
