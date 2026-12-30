@@ -21,7 +21,8 @@ internal enum Scene3DShaderPresentationPath
     OpenGlSharedTexture = 4,
     OpenGlReadback = 5,
     VulkanReadback = 6,
-    Direct3D11Readback = 7
+    Direct3D11Readback = 7,
+    D3D11CompositionSharedHandle = 8
 }
 
 internal sealed record Scene3DShaderWorkerPresentationStats(
@@ -34,7 +35,29 @@ internal sealed record Scene3DShaderWorkerPresentationStats(
     long GpuToCpuBytesCopied,
     long ResizeCount,
     long RingBufferAllocations,
-    VulkanZeroCopyHandleSnapshot Handles);
+    VulkanZeroCopyHandleSnapshot Handles)
+{
+    public long CpuToGpuBytesCopied { get; init; }
+    public long ReadbackFramesPresented { get; init; }
+}
+
+internal sealed class SceneViewportTransfers
+{
+    internal long PresentedSharedFrames;
+    internal long PresentedReadbacks;
+    internal long UploadedBytes;
+
+    internal void RecordDraw(Scene3DShaderFrame frame)
+    {
+        if (frame.OpenGlPresentPacket != null)
+            Interlocked.Increment(ref PresentedSharedFrames);
+        else
+        {
+            Interlocked.Increment(ref PresentedReadbacks);
+            Interlocked.Add(ref UploadedBytes, (long)frame.Width * frame.Height * 4);
+        }
+    }
+}
 
 /// <summary>
 /// Single-threaded GPU worker for Scene 3D shader rendering that preserves
@@ -69,7 +92,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private object? _openGlTargetProfileBox;
     private int _activeBackendKindValue = -1;
     private readonly bool _vulkanZeroCopyRequested;
-    private readonly bool _d3d11SharedPresentRequested;
+    private readonly SceneViewportTransfers _viewportTransfers = new();
     private volatile Scene3DShaderPresentationPath _activePresentationPath;
     private long _viewportReadbackBytes;
     private RenderWorkItem? _pendingRender;
@@ -90,7 +113,6 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     public Scene3DShaderViewWorker(long? preferredAdapterLuid, bool enableSharedPresent, GpuMemoryTelemetryHub? telemetryHub = null)
         : this(() => new ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent, singleThreaded: true), DefaultUploadBudgetMs, telemetryHub)
     {
-        _d3d11SharedPresentRequested = enableSharedPresent;
         Volatile.Write(ref _activeBackendKindValue, (int)ShaderPreviewBackendKind.Direct3D11);
         _activePresentationPath = enableSharedPresent
             ? Scene3DShaderPresentationPath.D3D11AngleZeroCopy
@@ -382,25 +404,48 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         return new Scene3DShaderWorkerPresentationStats(
             Path: _activePresentationPath,
-            HandleType: _d3d11SharedPresentRequested ? PreviewZeroCopyHandleType.D3D11SharedHandle : PreviewZeroCopyHandleType.None,
+            HandleType: _activePresentationPath is Scene3DShaderPresentationPath.D3D11AngleZeroCopy
+                or Scene3DShaderPresentationPath.D3D11CompositionSharedHandle
+                ? PreviewZeroCopyHandleType.D3D11SharedHandle : PreviewZeroCopyHandleType.None,
             UsesExternalSemaphores: false,
             FallbackReason: null,
-            ZeroCopyFrames: 0L,
+            ZeroCopyFrames: Interlocked.Read(ref _viewportTransfers.PresentedSharedFrames),
             FallbackFrames: 0L,
             GpuToCpuBytesCopied: Interlocked.Read(ref _viewportReadbackBytes),
             ResizeCount: 0L,
             RingBufferAllocations: 0L,
-            Handles: VulkanZeroCopyHandleTracker.CaptureSnapshot());
+            Handles: VulkanZeroCopyHandleTracker.CaptureSnapshot())
+        {
+            CpuToGpuBytesCopied = Interlocked.Read(ref _viewportTransfers.UploadedBytes),
+            ReadbackFramesPresented = Interlocked.Read(ref _viewportTransfers.PresentedReadbacks)
+        };
+    }
+
+    internal void ConfirmD3D11SurfaceUpdate()
+    {
+        _activePresentationPath = Scene3DShaderPresentationPath.D3D11CompositionSharedHandle;
+        Interlocked.Increment(ref _viewportTransfers.PresentedSharedFrames);
     }
 
     internal void RecordViewportReadback(Scene3DShaderFrame frame)
     {
+        if (frame.SharedPresentHandle != 0 || frame.VulkanPresentPacket is { IsZeroCopy: true }) return;
+        if (frame.OpenGlPresentPacket != null)
+        {
+            _activePresentationPath = Scene3DShaderPresentationPath.OpenGlSharedTexture;
+            frame.TrackViewportTransfer(_viewportTransfers);
+            return;
+        }
         if (frame.RgbaPixels is not { Length: > 0 }) return;
-        if (_activePresentationPath == Scene3DShaderPresentationPath.Unspecified && ActiveBackendKind == ShaderPreviewBackendKind.Direct3D11)
-            _activePresentationPath = Scene3DShaderPresentationPath.Direct3D11Readback;
-        if (_activePresentationPath is Scene3DShaderPresentationPath.OpenGlReadback
-            or Scene3DShaderPresentationPath.VulkanReadback or Scene3DShaderPresentationPath.Direct3D11Readback)
-            Interlocked.Add(ref _viewportReadbackBytes, frame.RgbaPixels.LongLength);
+        _activePresentationPath = ActiveBackendKind switch
+        {
+            ShaderPreviewBackendKind.Direct3D11 => Scene3DShaderPresentationPath.Direct3D11Readback,
+            ShaderPreviewBackendKind.Vulkan => Scene3DShaderPresentationPath.VulkanReadback,
+            ShaderPreviewBackendKind.OpenGL => Scene3DShaderPresentationPath.OpenGlReadback,
+            _ => _activePresentationPath
+        };
+        frame.TrackViewportTransfer(_viewportTransfers);
+        Interlocked.Add(ref _viewportReadbackBytes, frame.RgbaPixels.LongLength);
     }
 
     internal Task<VulkanZeroCopyFramePacket> ScheduleVulkanPresentRenderAsync(

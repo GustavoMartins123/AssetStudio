@@ -323,9 +323,24 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         await PresentCoreAsync(packet, new VulkanPresentationSource(device)).ConfigureAwait(true);
     }
 
-    internal async Task ResetAsync()
+    internal async Task WaitForPresentationAsync(CancellationToken token)
     {
-        InvalidatePendingPresents();
+        ObjectDisposedException.ThrowIf(!TryAcquireGateUser(), this);
+        try
+        {
+            await _presentGate.WaitAsync(token).ConfigureAwait(false);
+            _presentGate.Release();
+        }
+        finally
+        {
+            ReleaseGateUser();
+        }
+    }
+
+    internal async Task ResetAsync(bool keepLastFrame = false)
+    {
+        if (keepLastFrame) _visibilityEpoch++;
+        else InvalidatePendingPresents();
         if (!TryAcquireGateUser())
         {
             return;
@@ -335,10 +350,13 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         {
             await _presentGate.WaitAsync().ConfigureAwait(true);
             entered = true;
-            _presentedPixelWidth = 0;
-            _presentedPixelHeight = 0;
-            _presentedSettledWidth = 0;
-            _presentedSettledHeight = 0;
+            if (!keepLastFrame)
+            {
+                _presentedPixelWidth = 0;
+                _presentedPixelHeight = 0;
+                _presentedSettledWidth = 0;
+                _presentedSettledHeight = 0;
+            }
             await _imports.ReleaseAllImportedSlotsAsync().ConfigureAwait(true);
         }
         finally

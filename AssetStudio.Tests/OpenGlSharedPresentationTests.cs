@@ -113,14 +113,20 @@ public sealed class OpenGlSharedPresentationTests
         }
 
         var red = Render(257, 129, new NumericsVector4(1, 0, 0, 1));
+        Assert.True(red.CanPresent(257, 129));
+        Assert.False(red.CanPresent(129, 257));
         var blue = Render(257, 129, new NumericsVector4(0, 0, 1, 1));
         Assert.Throws<OpenGlPreviewDevice.OpenGlPresentBusyException>(() => Render(257, 129, NumericsVector4.One));
         int first = Check(red, 257, 129, 0xff0000ff);
+        byte[] detached = worker.InvokeAsync(_ => red.CopyForTransition(viewport, 257, 129)).GetAwaiter().GetResult();
         Assert.Equal(first, Check(red, 257, 129, 0xff0000ff));
         Assert.NotEqual(first, Check(blue, 257, 129, 0xffff0000));
         red.Release();
         var green = Render(257, 129, new NumericsVector4(0, 1, 0, 1));
+        Assert.False(red.CanPresent(257, 129));
         Assert.Equal(first, Check(green, 257, 129, 0xff00ff00));
+        Assert.Equal(257 * 129 * 4, detached.Length);
+        Assert.False(MemoryMarshal.Cast<byte, uint>(detached.AsSpan()).ContainsAnyExcept(0xff0000ffu));
         Assert.False(red.Draw(viewport, _ => Assert.Fail("Stale frame was presented.")));
         red.Release();
         blue.Release();
@@ -133,6 +139,7 @@ public sealed class OpenGlSharedPresentationTests
         using var replacement = OpenGlOffscreenContext.Viewport.Capture(consumer.GetProcAddress);
         Assert.False(resized.Draw(replacement, _ => Assert.Fail("Wrong share group was accepted.")));
         viewport.Dispose();
+        Assert.False(resized.CanPresent(13, 7));
         Assert.False(resized.Draw(viewport, _ => Assert.Fail("Destroyed viewport was accepted.")));
         Assert.Throws<ObjectDisposedException>(() => viewport.CreateShared());
         resized.Release();

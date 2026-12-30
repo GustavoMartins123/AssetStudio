@@ -662,22 +662,21 @@ public partial class MainWindow : ISceneRenderingHost
 
             bool presented = await surface.PresentSharedHandleAsync(
                 frame.SharedPresentHandle,
-                frame.Width,
-                frame.Height,
-                frame.PresentSlotIndex >= 0 ? frame.PresentSlotIndex : 0,
-                isCurrent: () => coordinator.IsPresentGenerationCurrent(generation),
+                frame.Width, frame.Height,
+                frame.PresentSlotIndex,
+                isCurrent: () => coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestD3D11PresentSeq, frame.Width, frame.Height),
                 isSuperseded: () => presentSeq != coordinator.State.LatestD3D11PresentSeq).ConfigureAwait(true);
-            if (presented && coordinator.IsPresentGenerationCurrent(generation))
+            if (presented && coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestD3D11PresentSeq, frame.Width, frame.Height))
             {
-                coordinator.State.PresentedGeneration = generation;
+                coordinator.ConfirmNativePresentation(generation);
                 if (!host.IsVisible) host.IsVisible = true;
                 SyncSceneOverlayHostVisibility(allowOverlay: true);
             }
         }
         catch (Exception ex)
         {
-            if (!coordinator.IsPresentGenerationCurrent(generation)) return;
-            coordinator.LogWarningOnce("d3d11-present", ex.Message, $"Direct3D 11 scene present failed: {ex.Message}");
+            if (!coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestD3D11PresentSeq, frame.Width, frame.Height)) return;
+            coordinator.ReportPresentationFailure(ex, "d3d11-present", ex.Message, $"Direct3D 11 scene present failed: {ex.Message}");
             GLPreviewControl?.NativeScenePresentationActive = false;
             GLPreviewControl?.InvalidateSceneOverlay();
             host.IsVisible = false;
@@ -730,26 +729,26 @@ public partial class MainWindow : ISceneRenderingHost
                         SceneRenderingCoordinator.DiscardVulkanFrame(worker, frame);
                     return Task.CompletedTask;
                 },
-                isCurrent: () => coordinator.IsPresentGenerationCurrent(generation),
+                isCurrent: () => coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestVulkanPresentSeq, packet.Width, packet.Height),
                 isSuperseded: () => presentSeq != coordinator.State.LatestVulkanPresentSeq)
                 .ConfigureAwait(true);
-            if (presented && coordinator.IsPresentGenerationCurrent(generation))
+            if (presented && coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestVulkanPresentSeq, packet.Width, packet.Height))
             {
-                coordinator.State.PresentedGeneration = generation;
+                coordinator.ConfirmNativePresentation(generation);
                 if (!host.IsVisible) host.IsVisible = true;
                 SyncSceneOverlayHostVisibility(allowOverlay: true);
             }
         }
         catch (VulkanCompositionSurface.VulkanPresentDeferredTimeoutException ex)
         {
-            if (!coordinator.IsPresentGenerationCurrent(generation)) return;
-            coordinator.LogWarningOnce("vulkan-present-timeout", "deferred-timeout", $"Vulkan scene present timed out; deferring retirement: {ex.Message}");
+            if (!coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestVulkanPresentSeq, packet.Width, packet.Height)) return;
+            coordinator.ReportPresentationFailure(ex, "vulkan-present-timeout", "deferred-timeout", $"Vulkan scene present timed out; deferring retirement: {ex.Message}");
         }
         catch (Exception ex)
         {
             if (!packetHandled) SceneRenderingCoordinator.DiscardVulkanFrame(worker, packet);
-            if (!coordinator.IsPresentGenerationCurrent(generation)) return;
-            coordinator.LogWarningOnce("vulkan-present", ex.Message, $"Vulkan scene present failed: {ex.Message}");
+            if (!coordinator.IsNativeFrameCurrent(generation, presentSeq, coordinator.State.LatestVulkanPresentSeq, packet.Width, packet.Height)) return;
+            coordinator.ReportPresentationFailure(ex, "vulkan-present", ex.Message, $"Vulkan scene present failed: {ex.Message}");
             GLPreviewControl?.NativeScenePresentationActive = false;
             GLPreviewControl?.InvalidateSceneOverlay();
             host.IsVisible = false;
@@ -842,11 +841,12 @@ public partial class MainWindow : ISceneRenderingHost
     void ISceneRenderingHost.CancelDeferredPresentRetry() => CancelDeferredPresentRetry();
     void ISceneRenderingHost.SetShaderFrame(Scene3DShaderFrame? frame, Matrix4x4? renderedViewProj)
     {
-        if (renderedViewProj.HasValue)
-            GLPreviewControl?.SetScene3DShaderFrame(frame, renderedViewProj);
-        else
-            GLPreviewControl?.SetScene3DShaderFrame(frame);
+        if (renderedViewProj.HasValue) GLPreviewControl?.SetScene3DShaderFrame(frame, renderedViewProj);
+        else GLPreviewControl?.SetScene3DShaderFrame(frame);
     }
+    Scene3DShaderFrame? ISceneRenderingHost.CaptureViewportSnapshot() => GLPreviewControl?.CaptureViewportSnapshot();
+    bool ISceneRenderingHost.CanRetainViewportPixels => GLPreviewControl?.CanRetainViewportPixels == true;
+    Task ISceneRenderingHost.PrepareGraphicsChangeAsync(Scene3DShaderViewWorker? worker, CancellationToken token) => _sceneSurfaces.PrepareGraphicsChangeAsync(GLPreviewControl, worker, token);
     void ISceneRenderingHost.SetOverlayHostVisible(bool visible) { if (SceneOverlayHost != null) SceneOverlayHost.IsVisible = visible; }
     void ISceneRenderingHost.SyncOverlayHostVisibility(bool allowOverlay, bool invalidate) => SyncSceneOverlayHostVisibility(allowOverlay, invalidate);
     void ISceneRenderingHost.ClearVulkanZeroCopyCallbacks() => GLPreviewControl?.ClearVulkanZeroCopyCallbacks();
@@ -866,6 +866,7 @@ public partial class MainWindow : ISceneRenderingHost
     Task<bool> ISceneRenderingHost.TryPrepareGpuSurfaceAsync(ShaderPreviewBackendKind backend) => TryPrepareSceneGpuSurfaceAsync(backend);
     void ISceneRenderingHost.InvalidatePendingSurfacePresents() => _sceneSurfaces.Current?.InvalidatePendingPresents();
     Task ISceneRenderingHost.ResetGpuSurfaceImportsAsync() => _sceneSurfaces.ResetImportsAsync();
+    Task ISceneRenderingHost.DrainVisibleSurfaceImportsAsync() => _sceneSurfaces.ResetImportsAsync(keepLastFrame: true);
     Task ISceneRenderingHost.ResetGpuSurfaceAsync() => ResetSceneGpuSurfaceAsync();
     Task ISceneRenderingHost.PresentD3D11FrameAsync(Scene3DShaderFrame frame, long? rendererAdapterLuid, int generation, long presentSeq) =>
         PresentSceneD3D11FrameAsync(frame, rendererAdapterLuid, generation, presentSeq);

@@ -26,6 +26,9 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
     internal Func<Task>? ShowDialogAsync { get; set; }
     internal Func<GraphicsProbeResult, CancellationToken, Task>? PresentAsync { get; set; }
     internal Func<GraphicsRoute, CancellationToken, Task>? ValidatePreviewAsync { get; set; }
+    internal Func<CancellationToken, Task>? PrepareSceneChangeAsync { get; set; }
+    internal Func<ShaderPreviewBackendKind, CancellationToken, Task>? ApplySceneAsync { get; set; }
+    internal Action? RestoreScene { get; set; }
     internal Func<SceneShaderRoutes?>? GetSceneRoutes { get; set; }
     internal event Action? CloseRequested;
     private int _cause;
@@ -204,14 +207,37 @@ public sealed class GraphicsSettingsViewModel : ViewModelBase, IDisposable
             if (previous != selected || _warning != null)
             {
                 if (_persist == null) throw new InvalidOperationException("Settings storage is unavailable.");
-                _persist(selected);
+                if (PrepareSceneChangeAsync != null)
+                {
+                    long current = _session.Generation;
+                    await PrepareSceneChangeAsync(token);
+                    token.ThrowIfCancellationRequested();
+                    if (revision != _revision || current != _session.Generation) return;
+                }
                 _session.Set(selected);
-                try { _refresh?.Invoke(); }
+                long generation = _session.Generation;
+                try
+                {
+                    _refresh?.Invoke();
+                    if (ApplySceneAsync != null)
+                    {
+                        Status = L("Aguardando a primeira imagem da cena…", "Waiting for the first scene frame…");
+                        await ApplySceneAsync(candidate.Backend, token);
+                    }
+                    token.ThrowIfCancellationRequested();
+                    if (revision != _revision || generation != _session.Generation)
+                        throw new OperationCanceledException(token);
+                    _persist(selected);
+                }
                 catch
                 {
-                    _session.Set(previous);
-                    _persist(previous);
-                    _refresh?.Invoke();
+                    if (generation == _session.Generation)
+                    {
+                        _session.Set(previous);
+                        try { _refresh?.Invoke(); }
+                        finally { RestoreScene?.Invoke(); }
+                    }
+                    OnPropertyChanged(nameof(Current));
                     throw;
                 }
             }

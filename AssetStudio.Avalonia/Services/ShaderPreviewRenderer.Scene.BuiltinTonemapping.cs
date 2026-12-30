@@ -138,9 +138,8 @@ internal sealed partial class ShaderPreviewRenderer
             RenderGpuUiOverlayPassIfActive(target.Texture, width, height, frameCtx);
             sharedHandle = target.SharedHandle;
             presentSlotIndex = target.Slot;
-            return options.RequireCpuReadback
-                ? _readback.ReadPresentPixels(target.Texture, width, height, options.ReuseReadbackBuffer)
-                : Array.Empty<byte>();
+            return _readback.CompletePresentation(target.Texture, width, height,
+                options.RequireCpuReadback, options.ReuseReadbackBuffer);
         }
 
         private void RunAcesTonemapPass(GpuTextureHandle hdrSource, GpuTextureHandle presentDestination, int width, int height)

@@ -891,9 +891,8 @@ internal sealed partial class ShaderPreviewRenderer
 
             sharedHandle = target.SharedHandle;
             presentSlotIndex = target.Slot;
-            return options.RequireCpuReadback
-                ? _readback.ReadPresentPixels(target.Texture, width, height, options.ReuseReadbackBuffer)
-                : Array.Empty<byte>();
+            return _readback.CompletePresentation(target.Texture, width, height,
+                options.RequireCpuReadback, options.ReuseReadbackBuffer);
         }
 
         private void RenderDiagnosticGeometryPass(

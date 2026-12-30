@@ -1338,6 +1338,10 @@ internal interface ISceneRenderingHost
     Task<bool> TryPrepareGpuSurfaceAsync(ShaderPreviewBackendKind backend);
     void InvalidatePendingSurfacePresents();
     Task ResetGpuSurfaceImportsAsync();
+    Task PrepareGraphicsChangeAsync(Scene3DShaderViewWorker? worker, CancellationToken token) => Task.CompletedTask;
+    bool CanRetainViewportPixels => false;
+    Scene3DShaderFrame? CaptureViewportSnapshot() => null;
+    Task DrainVisibleSurfaceImportsAsync() => ResetGpuSurfaceImportsAsync();
     Task ResetGpuSurfaceAsync();
     Task PresentD3D11FrameAsync(Scene3DShaderFrame frame, long? rendererAdapterLuid, int generation, long presentSeq);
     Task PresentVulkanFrameAsync(VulkanZeroCopyFramePacket packet, Scene3DShaderViewWorker worker, int generation, long presentSeq);

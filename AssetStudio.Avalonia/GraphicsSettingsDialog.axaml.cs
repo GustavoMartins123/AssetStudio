@@ -26,6 +26,10 @@ public sealed partial class GraphicsSettingsDialog : Window
         model.Configure(settings, Persist, Refresh);
         host.Scene3DPreview.RefreshShaderAvailability();
         model.ValidatePreviewAsync = preview.ValidateConfigurationAsync;
+        model.PrepareSceneChangeAsync = token => scene()?.PrepareGraphicsChangeAsync(token) ?? Task.CompletedTask;
+        model.ApplySceneAsync = (backend, token) =>
+            scene()?.ApplyGraphicsConfigurationAsync(backend, token) ?? Task.CompletedTask;
+        model.RestoreScene = () => scene()?.ChangeGraphicsConfiguration();
         model.GetSceneRoutes = () => scene()?.State.Snapshot != null ? scene()?.State.Routes : null;
         model.ShowDialogAsync = () =>
         {
@@ -49,7 +53,6 @@ public sealed partial class GraphicsSettingsDialog : Window
             host.Scene3DPreview.RefreshShaderAvailability();
             preview.DevicePool?.InvalidateAll();
             preview.ChangeConfiguration();
-            scene()?.ChangeGraphicsConfiguration();
         }
     }
 

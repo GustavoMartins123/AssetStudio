@@ -89,6 +89,26 @@ public sealed record Scene3DShaderFrame(
     internal VulkanZeroCopyFramePacket? VulkanPresentPacket { get; init; }
     internal OpenGlPreviewDevice.PresentPacket? OpenGlPresentPacket { get; init; }
     internal bool IsGpuOcclusionActive { get; init; }
+    internal SceneFrameReadback.ViewportBuffer? ViewportBuffer
+    {
+        get;
+        init
+        {
+            field = value;
+            value?.Publish(this);
+        }
+    }
+    private Action<bool>? _viewportDrawn;
+    private SceneViewportTransfers? _transfers;
+    internal void TrackViewportTransfer(SceneViewportTransfers counters) => _transfers = counters;
+    internal void ObserveViewportDraw(Action<bool> completed) => _viewportDrawn = completed;
+    internal void CompleteViewportDraw(bool drawn)
+    {
+        if (drawn && _transfers != null)
+            System.Threading.Interlocked.Exchange(ref _transfers, null)?.RecordDraw(this);
+        if (_viewportDrawn != null)
+            System.Threading.Interlocked.Exchange(ref _viewportDrawn, null)?.Invoke(drawn);
+    }
 }
 
 internal readonly record struct Scene3DShaderDraw(
@@ -158,6 +178,7 @@ internal readonly record struct Scene3DShaderRenderOptions(
     internal bool HasFollowingOverlay { get; init; }
     internal bool OverlayClearDepth { get; init; }
     internal bool PreviewAllEffects { get; init; }
+    internal bool RetainViewportPixels { get; init; }
     internal IReadOnlyDictionary<int, Scene3DHighlightEffectInfo>? Highlights { get; init; }
 
     internal static Scene3DShaderRenderOptions LegacyDefault => new(

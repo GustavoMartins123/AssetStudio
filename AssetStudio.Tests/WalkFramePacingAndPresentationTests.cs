@@ -1089,6 +1089,44 @@ public sealed class WalkFramePacingAndPresentationTests
     }
 
     [Fact]
+    public async Task SameSceneDeviceChangeCanDrainImportsWithoutBlankingTheCompositor()
+    {
+        var dx = new FakeD3D11PreviewBackend();
+        await using (var surface = new PreviewGpuSurface(dx, () => (640, 480)))
+        {
+            Assert.True(await surface.PresentSharedHandleAsync(1, 640, 480, slot: 0));
+            await surface.ResetAsync(keepLastFrame: true);
+            Assert.Equal(1f, dx.LastOpacity);
+            Assert.Equal(1, Assert.Single(dx.ImportedImages).DisposeCount);
+            await surface.ResetAsync();
+            Assert.Equal(0f, dx.LastOpacity);
+        }
+
+        var vk = new FakeVulkanCompositionBackend();
+        await using (var surface = new VulkanCompositionSurface(vk, () => (640, 480)))
+        {
+            int acknowledgements = 0;
+            Assert.True(await surface.PresentAsync(MakeFakePacket(1, 0, 640, 480, 1),
+                packet => Task.FromResult((true, MakeFakeExportInfo(packet.GenerationId,
+                    packet.Width, packet.Height, packet.SlotIndex))),
+                (_, signaled) =>
+                {
+                    Assert.True(signaled);
+                    acknowledgements++;
+                    return Task.CompletedTask;
+                }));
+            await surface.ResetAsync(keepLastFrame: true);
+            Assert.Equal(1f, vk.LastOpacity);
+            Assert.Equal(1, Assert.Single(vk.ImportedImages).DisposeCount);
+            Assert.Equal(2, vk.ImportedSemaphores.Count);
+            Assert.All(vk.ImportedSemaphores, imported => Assert.Equal(1, imported.DisposeCount));
+            await surface.ResetAsync();
+            Assert.Equal(0f, vk.LastOpacity);
+            Assert.Equal(1, acknowledgements);
+        }
+    }
+
+    [Fact]
     public async Task PreviewGpuSurface_AndVulkanSurface_DoNotReShowStaleSceneAfterTransitionInvalidate()
     {
         // Direct3D 11 surface: Scene A update finishes AFTER InvalidatePendingPresents() -> must NOT set Opacity=1,

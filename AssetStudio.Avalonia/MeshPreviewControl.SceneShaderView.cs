@@ -535,6 +535,7 @@ void main()
         private void ClearPendingScene3DShaderFrameLocked()
         {
             DiscardPendingVulkanFrame();
+            pendingScene3DShaderFrame?.ViewportBuffer?.Release(pendingScene3DShaderFrame);
             pendingScene3DShaderFrame?.OpenGlPresentPacket?.Release();
             pendingScene3DShaderFrame = null;
             pendingScene3DShaderViewProj = null;
@@ -915,6 +916,76 @@ void main()
             return true;
         }
 
+        internal bool CanRetainViewportPixels
+        {
+            get
+            {
+                lock (scene3DUploadLock)
+                    return pendingScene3DShaderFrame is
+                    {
+                        IsUnifiedSceneFrame: true, OpenGlPresentPacket: null,
+                        SharedPresentHandle: 0, VulkanPresentPacket: null
+                    } frame && IsValidSceneShaderFrame(frame);
+            }
+        }
+
+        internal Scene3DShaderFrame? CaptureViewportSnapshot()
+        {
+            lock (scene3DUploadLock)
+            {
+                if (pendingScene3DShaderFrame is not { } frame || !CanRetainViewportPixels) return null;
+                return CopyViewportPixels(frame);
+            }
+        }
+
+        internal static Scene3DShaderFrame CopyViewportPixels(Scene3DShaderFrame frame)
+        {
+            if (frame.ViewportBuffer is { } buffer && !buffer.BeginRead(frame))
+                throw new InvalidOperationException("The previous scene image was replaced.");
+            try
+            {
+                var pixels = frame.RgbaPixels.AsSpan(0, checked(frame.Width * frame.Height * 4)).ToArray();
+                return CreateViewportSnapshot(frame.Width, frame.Height, pixels);
+            }
+            finally
+            {
+                frame.ViewportBuffer?.EndRead();
+            }
+        }
+
+        internal static Scene3DShaderFrame CreateViewportSnapshot(int width, int height, byte[] pixels)
+        {
+            var image = new Scene3DShaderFrame(width, height, pixels, [],
+                System.Collections.Frozen.FrozenSet<int>.Empty, IsUnifiedSceneFrame: true);
+            if (!IsValidSceneShaderFrame(image))
+                throw new InvalidOperationException("The OpenGL scene image is incomplete.");
+            return image;
+        }
+
+        internal async Task DetachSharedSceneFrameAsync(Scene3DShaderViewWorker worker, CancellationToken token)
+        {
+            Scene3DShaderFrame? frame;
+            lock (scene3DUploadLock) frame = pendingScene3DShaderFrame;
+            if (frame?.OpenGlPresentPacket is not { } packet) return;
+            var viewport = SharedOpenGlViewport;
+            if (viewport == null || !ReferenceEquals(viewport, worker.OpenGlViewport))
+                throw new InvalidOperationException("The scene viewport changed before the renderer switch.");
+            int width = frame.Width, height = frame.Height;
+            var pixels = await worker.InvokeAsync(_ => packet.CopyForTransition(viewport, width, height), token)
+                .WaitAsync(token).ConfigureAwait(true);
+            token.ThrowIfCancellationRequested();
+            lock (scene3DUploadLock)
+            {
+                if (!ReferenceEquals(frame, pendingScene3DShaderFrame) || !ReferenceEquals(SharedOpenGlViewport, viewport)
+                    || !packet.CanPresent(width, height))
+                    throw new OperationCanceledException("The OpenGL frame was replaced before the renderer switch.");
+                pendingScene3DShaderFrame = CreateViewportSnapshot(width, height, pixels);
+                pendingReleaseSceneShaderTextures = true;
+                packet.Release();
+            }
+            RequestOpenGlFrameIfNeeded();
+        }
+
         public void SetScene3DShaderFrame(Scene3DShaderFrame? frame)
         {
             System.Numerics.Matrix4x4? inferredViewProj = null;
@@ -931,6 +1002,8 @@ void main()
         {
             lock (scene3DUploadLock)
             {
+                if (!ReferenceEquals(pendingScene3DShaderFrame, frame))
+                    pendingScene3DShaderFrame?.ViewportBuffer?.Release(pendingScene3DShaderFrame);
                 if (pendingScene3DShaderFrame?.VulkanPresentPacket != frame?.VulkanPresentPacket)
                     DiscardPendingVulkanFrame();
                 if (pendingScene3DShaderFrame?.OpenGlPresentPacket != frame?.OpenGlPresentPacket)
@@ -2431,18 +2504,23 @@ void main()
 
             if (!TryReleasePendingSceneShaderTextures(frame) || frame == null || sceneShaderCompositeFailed || !EnsureSceneShaderCompositeProgram())
             {
+                frame?.CompleteViewportDraw(false);
                 return null;
             }
 
             if (frame.IsUnifiedSceneFrame)
             {
-                if (TryPresentUnifiedScene3DShaderFrame(frame))
+                if (frame.ViewportBuffer is { } buffer && !buffer.BeginRead(frame)) return null;
+                try
                 {
-                    unifiedPresented = true;
-                    return frame;
+                    unifiedPresented = TryPresentUnifiedScene3DShaderFrame(frame);
+                    return unifiedPresented ? frame : null;
                 }
-
-                return null;
+                finally
+                {
+                    frame.ViewportBuffer?.EndRead();
+                    frame.CompleteViewportDraw(unifiedPresented);
+                }
             }
 
             if (!ReferenceEquals(uploadedScene3DShaderFrame, frame))

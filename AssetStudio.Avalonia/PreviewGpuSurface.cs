@@ -509,21 +509,36 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         }
     }
 
-    internal async Task ResetAsync()
+    internal async Task WaitForPresentationAsync(CancellationToken token)
     {
-        SetVisible(false);
         if (_vulkan != null)
         {
-            await _vulkan.ResetAsync().ConfigureAwait(true);
+            await _vulkan.WaitForPresentationAsync(token).ConfigureAwait(false);
+            return;
+        }
+        await _presentGate.WaitAsync(token).ConfigureAwait(false);
+        _presentGate.Release();
+    }
+
+    internal async Task ResetAsync(bool keepLastFrame = false)
+    {
+        if (keepLastFrame) _visibilityEpoch++;
+        else SetVisible(false);
+        if (_vulkan != null)
+        {
+            await _vulkan.ResetAsync(keepLastFrame).ConfigureAwait(true);
             return;
         }
         await _presentGate.WaitAsync().ConfigureAwait(true);
         try
         {
-            _presentedPixelWidth = 0;
-            _presentedPixelHeight = 0;
-            _presentedSettledWidth = 0;
-            _presentedSettledHeight = 0;
+            if (!keepLastFrame)
+            {
+                _presentedPixelWidth = 0;
+                _presentedPixelHeight = 0;
+                _presentedSettledWidth = 0;
+                _presentedSettledHeight = 0;
+            }
             if (!_update.IsCompleted)
             {
                 var pending = _update;

@@ -235,6 +235,28 @@ public sealed class D3D11ResourceOwnershipTests
     }
 
     [Fact]
+    public void ReadbackSkipsPublishedPixelsUntilTheViewportFinishesReading()
+    {
+        using var device = new TestDevice(ShaderPreviewBackendKind.Vulkan);
+        var readback = new SceneFrameReadback(device);
+        var pixels = readback.AcquireReadbackBuffer(2, 2);
+        var buffer = Assert.IsType<SceneFrameReadback.ViewportBuffer>(readback.FindViewportBuffer(pixels));
+        var frame = new Scene3DShaderFrame(2, 2, pixels, [], new System.Collections.Generic.HashSet<int>())
+        {
+            ViewportBuffer = buffer
+        };
+        pixels.AsSpan().Fill(211);
+        Assert.True(buffer.BeginRead(frame));
+        buffer.Release(frame);
+        for (int i = 0; i < 12; i++)
+            readback.AcquireReadbackBuffer(2, 2).AsSpan().Clear();
+        Assert.All(pixels, value => Assert.Equal((byte)211, value));
+        buffer.EndRead();
+        Assert.Same(pixels, readback.AcquireReadbackBuffer(2, 2));
+        Assert.Equal(64, readback.ManagedBytes);
+    }
+
+    [Fact]
     public void Readback_UsesFourSlotsAndDropsCpuMirrorsOnZeroCopySwitch()
     {
         using var device = new TestDevice(ShaderPreviewBackendKind.Vulkan);

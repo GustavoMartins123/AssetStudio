@@ -37,6 +37,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     private IReadOnlySet<int>? _selectedItemIndices;
     private int _evictionKeepSetsInFlight;
     private long _activePresentStartedTimestamp;
+    private ScenePresentationChange? _presentationChange;
+    private Scene3DPreviewSnapshot? _retainedImageSnapshot;
 
     internal void NotifyCameraCut() => _state.Worker?.NotifyCameraCut();
 
@@ -264,6 +266,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         if (Interlocked.CompareExchange(ref _state.ActivePresentToken, 0L, activeToken) == activeToken)
         {
+            _presentationChange?.Fail(new TimeoutException("The compositor did not acknowledge the new scene frame."));
             Volatile.Write(ref _activePresentStartedTimestamp, 0L);
             _state.HasDeferredRenderBehindPresent = false;
             _state.NeedsFrameRefresh = true;
@@ -519,6 +522,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     public static void ReleaseUnpresentedFrame(Scene3DShaderViewWorker worker, Scene3DShaderFrame? frame)
     {
+        frame?.ViewportBuffer?.Release(frame);
         frame?.OpenGlPresentPacket?.Release();
         if (frame?.VulkanPresentPacket is { } packet)
         {
@@ -653,6 +657,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     public void SuspendForHiddenTab()
     {
+        _presentationChange?.Cancel();
+        _retainedImageSnapshot = null;
         _state.IsSuspendedForHiddenTab = true;
         _state.DeferShaderViewStartDuringSceneLoad = false;
         _state.PendingTransitionSnapshot = null;
@@ -719,6 +725,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     public void PauseForSceneTransition()
     {
+        _presentationChange?.Cancel();
+        _retainedImageSnapshot = null;
         _state.DeferShaderViewStartDuringSceneLoad = true;
         _state.Generation++;
         _state.PresentedGeneration = 0;
@@ -812,16 +820,106 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
     }
 
-    internal void ChangeGraphicsConfiguration()
+    internal async Task PrepareGraphicsChangeAsync(CancellationToken token)
     {
-        bool suspended = _state.IsSuspendedForHiddenTab;
-        bool active = _host.IsSceneModeActive && _host.IsShaderViewEnabled && !suspended;
-        if (_state.Worker != null || active) Stop();
-        _state.IsSuspendedForHiddenTab = suspended;
-        if (active) Start();
+        token.ThrowIfCancellationRequested();
+        if (_host.IsClosingOrClosed) throw new OperationCanceledException(token);
+        var worker = _state.Worker;
+        int generation = _state.Generation;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromMilliseconds(ActivePresentWatchdogTimeoutMs));
+        try
+        {
+            await _state.TransitionGate.CurrentTeardownTask.WaitAsync(deadline.Token).ConfigureAwait(true);
+            await _host.PrepareGraphicsChangeAsync(worker, deadline.Token).ConfigureAwait(true);
+            deadline.Token.ThrowIfCancellationRequested();
+            if (generation != _state.Generation || !ReferenceEquals(worker, _state.Worker) || _host.IsClosingOrClosed)
+                throw new OperationCanceledException("The scene changed while preparing the renderer.");
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException("The previous scene image is still in use. The active renderer was kept.");
+        }
     }
 
-    public void Start()
+    internal async Task ApplyGraphicsConfigurationAsync(ShaderPreviewBackendKind backend, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (_host.IsSceneModeActive && _state.Worker != null && !_host.IsShaderViewAvailable)
+            throw new InvalidOperationException($"{backend} is unavailable for this scene.");
+        if (!_host.IsSceneModeActive || !_host.IsShaderViewEnabled || _state.IsSuspendedForHiddenTab
+            || _host.CurrentSnapshot == null)
+        {
+            ChangeGraphicsConfiguration();
+            return;
+        }
+        if (!_host.IsViewportAvailable || _host.IsRenderingPaused || _host.IsWindowMinimized
+            || !IsPresentGenerationCurrent(_state.Generation) || !_host.IsShaderViewAvailable)
+            throw new InvalidOperationException("Scene presentation is unavailable.");
+
+        var snapshot = _host.CurrentSnapshot;
+        var previousBackend = _state.Worker?.ActiveBackendKind;
+        var previousPixels = _host.CaptureViewportSnapshot();
+        bool presented = false;
+        long started = Stopwatch.GetTimestamp();
+        var change = new ScenePresentationChange(backend, _state.LastRealDrawCount + _state.LastFallbackDrawCount > 0);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        string? setting = Environment.GetEnvironmentVariable("ASSETSTUDIO_SHADER_FIRST_FRAME_MS");
+        if (!string.IsNullOrEmpty(setting))
+        {
+            if (!uint.TryParse(setting, out uint milliseconds) || milliseconds is 0 or uint.MaxValue)
+                throw new ArgumentException("Invalid ASSETSTUDIO_SHADER_FIRST_FRAME_MS.");
+            deadline.CancelAfter(TimeSpan.FromMilliseconds(milliseconds));
+        }
+        try
+        {
+            ChangeGraphicsConfiguration(change);
+            await change.WaitAsync(TimeSpan.FromMilliseconds(ActivePresentWatchdogTimeoutMs), deadline.Token)
+                .ConfigureAwait(true);
+            deadline.Token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(change, _presentationChange) || !ReferenceEquals(snapshot, _host.CurrentSnapshot)
+                || !IsPresentGenerationCurrent(_state.PresentedGeneration)
+                || _state.Worker is not { } worker || worker.ActiveBackendKind != backend)
+                throw new OperationCanceledException("The scene changed before the new renderer was confirmed.");
+            presented = true;
+            Logger.Debug($"Scene renderer {previousBackend} -> {backend} presented via {worker.ActivePresentationPath}, "
+                + $"adapter {worker.DeviceAdapterLuid:X16}, generation {_state.Generation}, "
+                + $"frame {_state.LastAppliedRenderSequence}, {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F2} ms.");
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException("Scene presentation exceeded the configured first frame deadline.");
+        }
+        finally
+        {
+            change.Cancel();
+            if (ReferenceEquals(change, _presentationChange))
+            {
+                _presentationChange = null;
+                if (!presented && previousPixels != null && !_host.IsClosingOrClosed
+                    && ReferenceEquals(snapshot, _host.CurrentSnapshot) && _host.IsSceneModeActive)
+                    _host.SetShaderFrame(previousPixels);
+            }
+        }
+    }
+
+    internal void ChangeGraphicsConfiguration(ScenePresentationChange? change = null)
+    {
+        if (_host.IsClosingOrClosed) return;
+        bool suspended = _state.IsSuspendedForHiddenTab;
+        bool active = _host.IsSceneModeActive && _host.IsShaderViewEnabled && !suspended;
+        if (_state.Worker != null || active) StopCore(false, preservePlayback: active);
+        _state.IsSuspendedForHiddenTab = suspended;
+        if (active)
+        {
+            _presentationChange = change;
+            StartCore(preservePlayback: true);
+        }
+    }
+
+    public void Start() => StartCore(preservePlayback: false);
+
+    private void StartCore(bool preservePlayback)
     {
         if (!_host.IsShaderViewAvailable || _host.IsClosingOrClosed)
         {
@@ -837,7 +935,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         _state.IsSuspendedForHiddenTab = false;
         _ = CaptureExecutionToken();
-        _state.Clock.Restart();
+        if (preservePlayback) _state.Clock.Start();
+        else _state.Clock.Restart();
         _state.DeviceFailed = false;
         Volatile.Write(ref _state.LastRenderedSignature, 0);
         _state.LastCapturedDirtyVersion = -1;
@@ -858,8 +957,19 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
     }
 
-    public void Stop(bool synchronousDispose = false)
+    public void Stop(bool synchronousDispose = false) => StopCore(synchronousDispose, preservePlayback: false);
+
+    private void StopCore(bool synchronousDispose, bool preservePlayback)
     {
+        // Only a compositor-owned image or a completed CPU upload can outlive the producer.
+        // A shared GL slot must be returned before its viewport is retired.
+        bool retain = preservePlayback && _host.CurrentSnapshot is { } snapshot
+            && (ReferenceEquals(snapshot, _retainedImageSnapshot)
+                || (ReferenceEquals(snapshot, _state.Snapshot) && _state.HasRenderedUnifiedFrame
+                    && (_state.Worker?.OpenGlViewport == null || _host.CanRetainViewportPixels)));
+        _retainedImageSnapshot = retain ? _host.CurrentSnapshot : null;
+        _presentationChange?.Cancel();
+        _presentationChange = null;
         _state.IsSuspendedForHiddenTab = false;
         _state.EnvironmentLoading = false;
         _environmentLoadToken = ExecutionContextToken.Empty;
@@ -879,7 +989,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.ConsecutivePresentBusyCount = 0;
         _host.CancelDeferredPresentRetry();
         _host.StopFrameLoop();
-        _host.InvalidatePendingSurfacePresents();
+        if (!retain) _host.InvalidatePendingSurfacePresents();
 
         _state.ReplacePrepCts(null);
 
@@ -893,11 +1003,19 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.AssetSession = null;
         bool shouldCompactLoh = !_host.IsSceneModeActive && ShouldRequestLohCompactionOnTeardown(worker, session);
 
-        _host.SetShaderFrame(null);
-        _host.NativeScenePresentationActive = false;
-        _host.IsGpuPreviewHostVisible = false;
-        _host.SetOverlayHostVisible(false);
-        Task surfaceReset = synchronousDispose ? _host.ResetGpuSurfaceAsync() : _host.ResetGpuSurfaceImportsAsync();
+        if (!retain)
+        {
+            _host.SetShaderFrame(null);
+            _host.NativeScenePresentationActive = false;
+            _host.IsGpuPreviewHostVisible = false;
+            _host.SetOverlayHostVisible(false);
+        }
+        else if (worker?.OpenGlViewport != null && !_host.CanRetainViewportPixels)
+        {
+            _host.SetShaderFrame(null);
+        }
+        Task surfaceReset = retain ? _host.DrainVisibleSurfaceImportsAsync()
+            : synchronousDispose ? _host.ResetGpuSurfaceAsync() : _host.ResetGpuSurfaceImportsAsync();
         _host.ClearVulkanZeroCopyCallbacks();
         _host.SetGpuHiZActive(false);
         if (_host.IsSceneModeActive && !_host.IsShaderViewEnabled)
@@ -911,7 +1029,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             _sessionShaderCache?.ClearReaders();
         }
         _state.ClearSceneState(clearStreamCaches: !_host.IsSceneModeActive);
-        _state.Clock.Reset();
+        if (preservePlayback) _state.Clock.Stop();
+        else _state.Clock.Reset();
         _host.SetShaderViewStatusText(string.Empty);
     }
 
@@ -1419,6 +1538,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             || !_host.IsViewportAvailable
             || _host.IsRenderingPaused)
         {
+            _presentationChange?.Fail(new InvalidOperationException("Scene presentation was interrupted."));
             return;
         }
 
@@ -1427,6 +1547,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var activeDisplayMode = _host.GetActiveDisplayMode();
         if (HandleDisplayModeGate(activeDisplayMode))
         {
+            _presentationChange?.Fail(new InvalidOperationException("This display mode cannot present a shader frame."));
             return;
         }
 
@@ -1443,6 +1564,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var request = _host.CaptureViewRequest();
         if (request == null || !ReferenceEquals(request.Snapshot, _host.CurrentSnapshot))
         {
+            _presentationChange?.Fail(new InvalidOperationException("The active scene is no longer available for presentation."));
             return;
         }
 
@@ -1831,6 +1953,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         bool canRenderUnified = drawState.HasAnyRenderablePair || _state.HasSkybox || _state.HasRenderedUnifiedFrame;
         if (!canRenderUnified)
         {
+            if (!isStreamingActive && !_state.EnvironmentLoading && !_state.DeferredLightmapLoading)
+                _presentationChange?.Fail(new InvalidOperationException("No drawable scene content was prepared."));
             Volatile.Write(ref _state.LastRenderedSignature, 0);
             _state.AssetsChanged = false;
             _state.NeedsFrameRefresh = false;
@@ -1895,6 +2019,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 var fault = task.Exception;
                 if (_host.IsClosingOrClosed)
                 {
+                    if (task.IsCompletedSuccessfully) ReleaseUnpresentedFrame(worker, task.Result.Frame);
                     if (fault != null)
                     {
                         LogUnexpectedRenderFault(fault);
@@ -1910,6 +2035,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 }
                 catch (Exception ex)
                 {
+                    if (task.IsCompletedSuccessfully) ReleaseUnpresentedFrame(worker, task.Result.Frame);
                     if (fault != null)
                     {
                         LogUnexpectedRenderFault(fault);
@@ -1950,7 +2076,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         Matrix4x4 renderedViewProj,
         ExecutionContextToken executionToken)
     {
-        if (_state.IsSuspendedForHiddenTab
+        if (!ReferenceEquals(worker, _state.Worker)
+            || _state.IsSuspendedForHiddenTab
             || generation != _state.Generation
             || _host.IsClosingOrClosed
             || !_host.IsShaderViewEnabled
@@ -1966,7 +2093,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
         else if (task.Exception != null)
         {
-            HandleRenderTaskFailure(task.Exception.GetBaseException(), generation);
+            HandleRenderTaskFailure(SceneRenderFailure.FindDeviceError(task.Exception)
+                ?? task.Exception.GetBaseException(), generation);
         }
     }
 
@@ -2000,35 +2128,54 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return;
         }
 
-        bool hasNativeVulkanFrame = outcome.Frame?.VulkanPresentPacket is { IsZeroCopy: true };
-        bool hasNativeD3D11Frame = outcome.Frame is { SharedPresentHandle: not 0 };
-        bool hasOpenGlFrame = _host.IsViewportAvailable
-            && (outcome.Frame?.RgbaPixels is { Length: > 0 } || ReferenceEquals(worker.OpenGlViewport, _host.SharedOpenGlViewport))
-            && (outcome.Frame?.VulkanPresentPacket is not { } packet || _host.IsRequestedVulkanSize(packet));
+        var frame = outcome.Frame;
+        bool preparing = _state.Preparing || _state.HasMoreToPrepare || _state.EnvironmentLoading;
+        if (frame == null && preparing)
+        {
+            // A provisional empty draw list is not a submission to the viewport.
+            RetriggerIfDirtyAndIdle(worker);
+            return;
+        }
+        bool sharedViewport = worker.OpenGlViewport is { IsActive: true } viewport
+            && ReferenceEquals(viewport, _host.SharedOpenGlViewport);
+        if (worker.ActiveBackendKind != _state.WorkerBackendKind
+            || !ScenePresentationChange.HasPayload(frame, worker.ActiveBackendKind, _host.IsViewportAvailable, sharedViewport))
+        {
+            ReleaseUnpresentedFrame(worker, frame);
+            var reason = $"No valid {worker.ActivePresentationPath} image was supplied by {worker.ActiveBackendKind}.";
+            _presentationChange?.Fail(new InvalidOperationException(reason));
+            LogWarningOnce("present-payload", reason, reason);
+            return;
+        }
         if (!_host.IsCompositeAllowed(_host.GetActiveDisplayMode())
             || _host.IsMeshDebugModeActive
-            || (!hasNativeVulkanFrame && !hasNativeD3D11Frame && !hasOpenGlFrame))
+            || _host.GetPendingTargetPixelSize() != (frame!.Width, frame.Height)
+            || (frame.VulkanPresentPacket is { } packet && !_host.IsRequestedVulkanSize(packet)))
         {
-            ReleaseUnpresentedFrame(worker, outcome.Frame);
+            ReleaseUnpresentedFrame(worker, frame);
             _state.NeedsFrameRefresh = true;
+            _host.EnsureFrameLoopRunning();
             return;
         }
 
+        if (_presentationChange is { } candidate && !candidate.CanPresentContent(
+            frame.RenderedItemIndices.Count, preparing))
+        {
+            ReleaseUnpresentedFrame(worker, frame);
+            return;
+        }
         _state.LastAppliedRenderSequence = renderSequence;
         _state.ConsecutiveSharedBusyCount = 0;
         _state.ConsecutivePresentBusyCount = 0;
         _state.DeferredPresentRetry = false;
         _host.CancelDeferredPresentRetry();
-        if (outcome.Frame != null)
-        {
-            worker.RecordViewportReadback(outcome.Frame);
-            _state.HasRenderedUnifiedFrame = true;
-        }
+        worker.RecordViewportReadback(frame);
+        _state.HasRenderedUnifiedFrame = true;
         _state.LastRealDrawCount = outcome.RealDrawCount;
         _state.LastFallbackDrawCount = outcome.FallbackDrawCount;
 
-        PresentRenderedFrame(outcome.Frame, worker, generation, renderedViewProj, hasNativeD3D11Frame, hasNativeVulkanFrame);
-        UpdateStatus(outcome.Frame?.RenderedItemIndices.Count ?? 0, force: false);
+        PresentRenderedFrame(frame, worker, generation, renderedViewProj);
+        UpdateStatus(frame.RenderedItemIndices.Count, force: false);
         if (outcome.HasUnconvergedTemporalState || outcome.HasAnimatedDraw)
         {
             _host.EnsureFrameLoopRunning();
@@ -2037,25 +2184,23 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     }
 
     private void PresentRenderedFrame(
-        Scene3DShaderFrame? frame,
+        Scene3DShaderFrame frame,
         Scene3DShaderViewWorker worker,
         int generation,
-        Matrix4x4 renderedViewProj,
-        bool hasNativeD3D11Frame,
-        bool hasNativeVulkanFrame)
+        Matrix4x4 renderedViewProj)
     {
-        var preferred = ShaderPreviewRendererFactory.Default.PreferredBackend;
-        if (hasNativeD3D11Frame && preferred == ShaderPreviewBackendKind.Direct3D11)
+        _presentationChange?.Submitted();
+        if (frame.SharedPresentHandle != 0)
         {
             PrepareNativeHostVisibility(generation);
             long presentSeq = ++_state.LatestD3D11PresentSeq;
             long presentToken = Interlocked.Increment(ref _state.NextPresentToken);
             Volatile.Write(ref _activePresentStartedTimestamp, Stopwatch.GetTimestamp());
             Volatile.Write(ref _state.ActivePresentToken, presentToken);
-            Task presentTask = _host.PresentD3D11FrameAsync(frame!, worker.DeviceAdapterLuid, generation, presentSeq);
+            Task presentTask = _host.PresentD3D11FrameAsync(frame, worker.DeviceAdapterLuid, generation, presentSeq);
             ObserveInFlightPresentTask(presentTask, presentToken, generation, "PresentD3D11Frame");
         }
-        else if (hasNativeVulkanFrame && preferred == ShaderPreviewBackendKind.Vulkan && frame?.VulkanPresentPacket is { } vulkanPacket)
+        else if (frame.VulkanPresentPacket is { IsZeroCopy: true } vulkanPacket)
         {
             PrepareNativeHostVisibility(generation);
             long presentSeq = ++_state.LatestVulkanPresentSeq;
@@ -2068,13 +2213,66 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         else
         {
             _host.NativeScenePresentationActive = false;
+            if (_presentationChange is { } change)
+                ObserveViewportDraw(change, worker, generation, frame, _state.LastAppliedRenderSequence);
             _host.SetShaderFrame(frame, renderedViewProj);
+            if (_presentationChange != null) return;
+            _retainedImageSnapshot = null;
             if (_host.IsGpuPreviewHostVisible)
             {
                 _host.IsGpuPreviewHostVisible = false;
             }
             _host.SyncOverlayHostVisibility(allowOverlay: false);
         }
+    }
+
+    private void ObserveViewportDraw(ScenePresentationChange change, Scene3DShaderViewWorker worker,
+        int generation, Scene3DShaderFrame frame, long sequence)
+    {
+        int width = frame.Width, height = frame.Height;
+        frame.ObserveViewportDraw(drawn => _host.PostToUi(() =>
+        {
+            if (!ReferenceEquals(change, _presentationChange) || !ReferenceEquals(worker, _state.Worker)
+                || !IsPresentGenerationCurrent(generation)
+                || !ScenePresentationChange.IsCurrent(generation, _state.Generation, sequence,
+                    _state.LastAppliedRenderSequence, width, height, _host.GetPendingTargetPixelSize())) return;
+            if (!drawn || !_host.IsViewportAvailable || (worker.OpenGlViewport is { } viewport
+                && (!viewport.IsActive || !ReferenceEquals(viewport, _host.SharedOpenGlViewport))))
+            {
+                change.Fail(new InvalidOperationException($"{worker.ActivePresentationPath} could not display the scene."));
+                return;
+            }
+            _host.IsGpuPreviewHostVisible = false;
+            _host.SyncOverlayHostVisibility(allowOverlay: false);
+            _state.PresentedGeneration = generation;
+            _retainedImageSnapshot = null;
+            change.Confirm(worker.ActiveBackendKind);
+        }, Scene3DUiDispatchPriority.Render));
+    }
+
+    internal bool IsNativeFrameCurrent(int generation, long sequence, long latest, int width, int height) =>
+        IsPresentGenerationCurrent(generation) && !_state.IsSuspendedForHiddenTab
+        && ScenePresentationChange.IsCurrent(generation, _state.Generation, sequence, latest,
+            width, height, _host.GetPendingTargetPixelSize());
+
+    internal void ConfirmNativePresentation(int generation)
+    {
+        if (_state.Worker is { ActiveBackendKind: ShaderPreviewBackendKind.Direct3D11 } d3d)
+            d3d.ConfirmD3D11SurfaceUpdate();
+        if (_retainedImageSnapshot != null)
+        {
+            _retainedImageSnapshot = null;
+            _host.NativeScenePresentationActive = true;
+            _host.SetShaderFrame(null);
+        }
+        _state.PresentedGeneration = generation;
+        _presentationChange?.Confirm(_state.Worker?.ActiveBackendKind);
+    }
+
+    internal void ReportPresentationFailure(Exception failure, string operation, string key, string message)
+    {
+        _presentationChange?.Fail(failure);
+        LogWarningOnce(operation, key, message);
     }
 
     private void ObserveInFlightPresentTask(Task presentTask, long presentToken, int generation, string operationName)
@@ -2131,6 +2329,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     private void PrepareNativeHostVisibility(int generation)
     {
+        if (_retainedImageSnapshot != null) return;
         _host.NativeScenePresentationActive = true;
         _host.SetShaderFrame(null);
         if (_state.PresentedGeneration == generation)
@@ -2162,6 +2361,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return;
         }
 
+        if (baseEx is OpenGlPreviewDevice.OpenGlPresentBusyException or VulkanPresentBusyException or D3D11SharedPresentBusyException)
+            _presentationChange?.TransportBusy();
         if (baseEx is OpenGlPreviewDevice.OpenGlPresentBusyException or VulkanPresentBusyException)
         {
             _state.NeedsFrameRefresh = true;
@@ -2189,6 +2390,17 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return;
         }
 
+        _presentationChange?.Fail(baseEx);
+        if (SceneRenderFailure.FindDeviceError(baseEx) is { } deviceError)
+        {
+            string reason = SceneRenderFailure.Describe(deviceError);
+            LogWarningOnce("scene-device", reason, $"Scene rendering interrupted. {reason}");
+            _state.DeviceFailed = true;
+            StopCore(false, preservePlayback: true);
+            _state.ShaderEnabledFlag = false;
+            _host.SetShaderViewStatusText($"Rendering stopped. {reason}");
+            return;
+        }
         if (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(baseEx))
         {
             HandleFatalDeviceFailure(generation, baseEx.Message);
@@ -2217,10 +2429,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.DeferredPresentRetry = false;
         _state.ConsecutivePresentBusyCount = 0;
         _host.CancelDeferredPresentRetry();
-        _host.InvalidatePendingSurfacePresents();
-
         var prepToken = _state.ResetPrepToken();
-        _host.SetShaderFrame(null);
+        if (!ReferenceEquals(snapshot, _retainedImageSnapshot))
+        {
+            _retainedImageSnapshot = null;
+            _host.InvalidatePendingSurfacePresents();
+            _host.SetShaderFrame(null);
+        }
 
         var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
         Task<bool>? surfaceInitTask = null;
@@ -2287,9 +2502,16 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _host.SetShaderViewStatusText("Switching scene...");
 
         var transitionExecutionToken = CaptureExecutionToken();
-        AsyncTaskObserver.Observe(
-            CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, snapshot, request, generation, prepToken, transitionExecutionToken, recycleResetState),
-            "CompleteSceneTransition");
+        Task transition = CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, snapshot, request,
+            generation, prepToken, transitionExecutionToken, recycleResetState);
+        if (_presentationChange is { } change)
+        {
+            _ = transition.ContinueWith(static (task, state) =>
+                    ((ScenePresentationChange)state!).Fail(task.Exception!.GetBaseException()),
+                change, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+        AsyncTaskObserver.Observe(transition, "CompleteSceneTransition");
     }
 
     private (Task TeardownTask, Scene3DShaderRecycleResetState? RecycleState)
@@ -2351,9 +2573,16 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         {
             try { await teardownTask.ConfigureAwait(true); } catch { }
         }
+        bool surfaceReady = true;
         if (surfaceInitTask != null)
         {
-            try { await surfaceInitTask.ConfigureAwait(true); } catch { }
+            try { surfaceReady = await surfaceInitTask.ConfigureAwait(true); }
+            catch (Exception ex)
+            {
+                if (_presentationChange != null && generation == _state.Generation)
+                    _presentationChange.Fail(ex);
+                surfaceReady = false;
+            }
         }
 
         if (_state.IsSuspendedForHiddenTab
@@ -2369,6 +2598,11 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         _state.PendingTransitionSnapshot = null;
         _state.PendingTransitionGeneration = 0;
+        if (!surfaceReady && _presentationChange != null)
+        {
+            _presentationChange.Fail(new InvalidOperationException("The scene presentation surface could not be created."));
+            return;
+        }
         if (!ReferenceEquals(_host.CurrentSnapshot, snapshot))
         {
             return;
@@ -2461,6 +2695,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var snapshot = request.Snapshot;
         if (!EnsureWorkerInstance(recycledWorker))
         {
+            _presentationChange?.Fail(new InvalidOperationException("The OpenGL viewport is no longer active."));
             return;
         }
 
@@ -3007,11 +3242,12 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return;
         }
 
-        LogWarningOnce("device-init", reason, $"Scene shader view device initialization failed: {reason}");
+        LogWarningOnce("scene-device", reason, $"Scene shader device unavailable: {reason}");
+        _presentationChange?.Fail(new InvalidOperationException(reason));
         _state.DeviceFailed = true;
-        Stop();
+        StopCore(false, preservePlayback: _presentationChange != null);
         _state.ShaderEnabledFlag = false;
-        _host.SetShaderViewStatusText("Real shaders unavailable: GPU shader backend could not be initialized.");
+        _host.SetShaderViewStatusText($"Real shaders unavailable. {reason}");
     }
 
     private void UpdateStatus(int renderedCount, bool force)
@@ -3072,5 +3308,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         return elapsed <= 0 ? 0.0 : elapsed * 1000.0 / Stopwatch.Frequency;
     }
 
-    public void Dispose() => _state.Dispose();
+    public void Dispose()
+    {
+        _presentationChange?.Cancel();
+        _state.Dispose();
+    }
 }

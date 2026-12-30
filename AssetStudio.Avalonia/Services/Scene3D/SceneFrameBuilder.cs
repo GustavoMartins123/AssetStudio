@@ -468,6 +468,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 DiagnosticMode: request.DiagnosticBufferMode)
             {
                 PreviewAllEffects = request.PreviewAllEffects,
+                RetainViewportPixels = !useSharedPresent,
                 Highlights = highlights
             };
 

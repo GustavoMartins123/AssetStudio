@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
@@ -14,6 +15,42 @@ namespace AssetStudio.Tests;
 
 public sealed class VulkanPresentationShutdownTests(ITestOutputHelper output)
 {
+    [Fact]
+    public async Task PendingCompositorCanRefuseSwitchWithoutDetachingTheProducer()
+    {
+        var backend = new DelayedCompositor();
+        await using var surface = new VulkanCompositionSurface(backend);
+        int acknowledgements = 0;
+        var frame = surface.PresentAsync(Frame(1), Export, (_, signaled) =>
+        {
+            Assert.True(signaled);
+            ++acknowledgements;
+            return Task.CompletedTask;
+        });
+        try
+        {
+            Assert.False(frame.IsCompleted);
+            using var canceled = new CancellationTokenSource();
+            var pending = surface.WaitForPresentationAsync(canceled.Token);
+            Assert.False(pending.IsCompleted);
+            canceled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+            Assert.Equal(0, acknowledgements);
+            Assert.Equal(0, backend.Releases);
+            Assert.Equal(0, backend.Disposals);
+        }
+        finally
+        {
+            backend.Update.TrySetResult();
+        }
+        Assert.True(await frame);
+        await surface.WaitForPresentationAsync(CancellationToken.None);
+        Assert.Equal(1, acknowledgements);
+        Assert.Equal(0, backend.Releases);
+        await surface.ResetAsync(keepLastFrame: true);
+        Assert.Equal(3, backend.Releases);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using Avalonia.Controls;
@@ -17,6 +18,18 @@ internal sealed class SceneSurfaceOwner
     public bool IsReady(ShaderPreviewBackendKind backend) =>
         Current is { Ready: true } current && current.BackendKind == backend &&
         _initialization is { IsCompletedSuccessfully: true };
+
+    internal async Task PrepareGraphicsChangeAsync(MeshPreviewControl? viewport, Scene3DShaderViewWorker? worker,
+        CancellationToken token)
+    {
+        var surface = Current;
+        if (surface != null) await surface.WaitForPresentationAsync(token).ConfigureAwait(true);
+        else await _transition.Retirement.WaitAsync(token).ConfigureAwait(true);
+        if (!ReferenceEquals(surface, Current))
+            throw new OperationCanceledException("The scene surface changed during presentation.");
+        if (worker?.OpenGlViewport != null && viewport != null)
+            await viewport.DetachSharedSceneFrameAsync(worker, token).ConfigureAwait(true);
+    }
 
     public async Task<PreviewGpuSurface> AcquireAsync(Control host, ShaderPreviewBackendKind backend)
     {
@@ -63,7 +76,7 @@ internal sealed class SceneSurfaceOwner
         return _transition.Retire(surface?.DisposeAsync().AsTask());
     }
 
-    public async Task ResetImportsAsync()
+    public async Task ResetImportsAsync(bool keepLastFrame = false)
     {
         // Even a surface with no cached slots can have an import in flight.
         if (Current is not { } surface)
@@ -72,7 +85,7 @@ internal sealed class SceneSurfaceOwner
             await _transition.Retirement.ConfigureAwait(true);
             return;
         }
-        try { await surface.ResetAsync().ConfigureAwait(true); }
+        try { await surface.ResetAsync(keepLastFrame).ConfigureAwait(true); }
         catch (ObjectDisposedException) when (!ReferenceEquals(surface, Current)) { }
     }
 }

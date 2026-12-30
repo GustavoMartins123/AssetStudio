@@ -14,6 +14,21 @@ namespace AssetStudio.Tests;
 public sealed class SceneShaderPresentationLifetimeTests
 {
     [Fact]
+    public void SnapshotRetainsOnlyTheCompletedImageAndNeedsNoProducer()
+    {
+        byte[] pixels = [255, 0, 0, 255, 0, 255, 0, 255];
+        var image = MeshPreviewControl.CreateViewportSnapshot(2, 1, pixels);
+        Assert.Same(pixels, image.RgbaPixels);
+        Assert.True(MeshPreviewControl.IsValidSceneShaderFrame(image));
+        Assert.Null(image.OpenGlPresentPacket);
+        Assert.Null(image.VulkanPresentPacket);
+        Assert.Null(image.ViewportBuffer);
+        Assert.Equal(0, image.SharedPresentHandle);
+        Assert.Empty(image.RenderedItemIndices);
+        Assert.Throws<InvalidOperationException>(() => MeshPreviewControl.CreateViewportSnapshot(2, 2, pixels));
+    }
+
+    [Fact]
     public void SceneClearSurvivesReplacementBeforeTheNextPaint()
     {
         if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))

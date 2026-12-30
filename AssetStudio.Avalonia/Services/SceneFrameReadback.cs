@@ -1,6 +1,8 @@
 #nullable enable
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services.OpenGl;
 
 namespace AssetStudio.Avalonia.Services;
@@ -13,7 +15,7 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
 {
     private readonly IShaderPreviewDevice _device = device;
     private const int ReadbackRingSlotCount = 4;
-    private readonly byte[]?[] _readbackBufferRing = new byte[]?[ReadbackRingSlotCount];
+    private readonly ViewportBuffer?[] _readbackBufferRing = new ViewportBuffer?[ReadbackRingSlotCount];
     private int _readbackRingCursor;
     private int _readbackWidth;
     private int _readbackHeight;
@@ -28,7 +30,7 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
             long bytes = ((_hdrReadbackScratch?.LongLength ?? 0) + (_legacySrpHdrScratch?.LongLength ?? 0)) * sizeof(ushort)
                 + (_legacySrpDepthScratch?.LongLength ?? 0) * sizeof(float);
             foreach (var buffer in _readbackBufferRing)
-                bytes += buffer?.LongLength ?? 0;
+                bytes += buffer?.Pixels.LongLength ?? 0;
             return bytes;
         }
     }
@@ -54,14 +56,82 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
     {
         int byteCount = checked(width * height * 4);
         int idx = _readbackRingCursor;
-        _readbackRingCursor = (idx + 1) & (ReadbackRingSlotCount - 1);
-        var existing = _readbackBufferRing[idx];
-        if (existing == null || existing.Length != byteCount)
+        for (int i = 0; i < _readbackBufferRing.Length && _readbackBufferRing[idx] is { InUse: true }; i++)
+            idx = (idx + 1) % _readbackBufferRing.Length;
+        _readbackRingCursor = (idx + 1) % _readbackBufferRing.Length;
+        var slot = _readbackBufferRing[idx];
+        if (slot == null || slot.Pixels.Length != byteCount || slot.InUse)
         {
-            existing = GC.AllocateUninitializedArray<byte>(byteCount);
-            _readbackBufferRing[idx] = existing;
+            slot = new ViewportBuffer(byteCount);
+            _readbackBufferRing[idx] = slot;
         }
-        return existing;
+        return slot.Pixels;
+    }
+
+    internal ViewportBuffer? FindViewportBuffer(byte[] pixels)
+    {
+        foreach (var buffer in _readbackBufferRing)
+            if (ReferenceEquals(buffer?.Pixels, pixels)) return buffer;
+        return null;
+    }
+
+    // Publication and consumption can run on different threads. Replacing a pending
+    // frame on the UI thread must not release pixels still being uploaded by GL.
+    internal sealed class ViewportBuffer(int byteCount)
+    {
+        private Scene3DShaderFrame? _owner;
+        private int _readers;
+        internal byte[] Pixels { get; } = GC.AllocateUninitializedArray<byte>(byteCount);
+        internal bool InUse => Volatile.Read(ref _owner) != null || Volatile.Read(ref _readers) != 0;
+
+        internal void Publish(Scene3DShaderFrame frame)
+        {
+            if (!ReferenceEquals(Pixels, frame.RgbaPixels) || Interlocked.CompareExchange(ref _owner, frame, null) != null)
+                throw new InvalidOperationException("The viewport buffer is already in use or belongs to another image.");
+        }
+
+        internal bool BeginRead(Scene3DShaderFrame frame)
+        {
+            Interlocked.Increment(ref _readers);
+            if (ReferenceEquals(Volatile.Read(ref _owner), frame)) return true;
+            EndRead();
+            return false;
+        }
+
+        internal void EndRead() => Interlocked.Decrement(ref _readers);
+        internal void Release(Scene3DShaderFrame frame) => Interlocked.CompareExchange(ref _owner, null, frame);
+    }
+
+    internal readonly record struct Image(int Width, int Height, byte[] Rgba);
+    private TaskCompletionSource<Image>? _capture;
+
+    // Called on the renderer lane only. Diagnostics get independent storage
+    // even when the viewport owns a reusable buffer.
+    internal Task<Image> RequestCapture()
+    {
+        _capture ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+        return _capture.Task;
+    }
+
+    internal byte[] CompletePresentation(GpuTextureHandle target, int width, int height,
+        bool readback, bool reuse)
+    {
+        byte[] pixels = readback ? ReadPresentPixels(target, width, height, reuse) : [];
+        if (_capture is { } request)
+        {
+            _capture = null;
+            try
+            {
+                byte[] copy = readback ? (byte[])pixels.Clone() : ReadPresentPixels(target, width, height, false);
+                request.TrySetResult(new(width, height, copy));
+            }
+            catch (Exception failure)
+            {
+                request.TrySetException(failure);
+                throw;
+            }
+        }
+        return pixels;
     }
 
     internal byte[] ReadPresentPixels(
@@ -157,6 +227,8 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
 
     internal void Clear()
     {
+        _capture?.TrySetCanceled();
+        _capture = null;
         _hdrReadbackScratch = null;
         _legacySrpHdrScratch = null;
         _legacySrpDepthScratch = null;

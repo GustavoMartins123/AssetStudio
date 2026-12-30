@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Shaders.Preparation;
@@ -662,6 +663,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         private readonly object _sync = new();
         private long _generation;
         private bool _published;
+        private int _width, _height;
         private bool _acquiring;
         private nint _ready, _consumed;
         private uint _texture;
@@ -747,6 +749,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     {
                         Target = currentTarget;
                         _texture = currentTexture;
+                        _width = width;
+                        _height = height;
                     }
 
                     _acquiring = false;
@@ -769,9 +773,26 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 if (!Target.IsValid || _published)
                     throw new InvalidOperationException("OpenGL presentation texture is not writable.");
                 _ready = Fence(device._gl);
-                _published = true;
-                return new PresentPacket(this, ++_generation);
+                var packet = new PresentPacket(this, ++_generation);
+                Volatile.Write(ref _published, true);
+                return packet;
             }
+        }
+
+        // The UI can reject expired packets without waiting for a GL draw to leave the
+        // slot lock. Draw checks ownership again under the lock before touching the texture.
+        internal bool CanPresent(long generation, int width, int height) =>
+            viewport.IsActive && Volatile.Read(ref _published) && Volatile.Read(ref _generation) == generation
+            && width == _width && height == _height;
+
+        internal byte[] CopyForTransition(long generation, OpenGlOffscreenContext.Viewport? current, int width, int height)
+        {
+            if (!ReferenceEquals(current, viewport) || !CanPresent(generation, width, height))
+                throw new InvalidOperationException("The shared OpenGL frame is no longer available.");
+            // The producer queue serializes slot reuse. Read the texture in its own
+            // context without holding the slot lock while the GPU completes the copy.
+            using var scope = device.EnterContextScope();
+            return device.ReadPixels(Target, width, height, PreviewTextureFormat.Rgba8Unorm);
         }
 
         private static nint Fence(GlSyncCommands gl)
@@ -877,9 +898,12 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     internal readonly record struct PresentPacket(PresentSlot Slot, long Generation)
     {
+        internal bool CanPresent(int width, int height) => Slot != null && Slot.CanPresent(Generation, width, height);
+        internal byte[] CopyForTransition(OpenGlOffscreenContext.Viewport? viewport, int width, int height) =>
+            Slot.CopyForTransition(Generation, viewport, width, height);
         internal bool Draw(OpenGlOffscreenContext.Viewport? current, Action<int> draw) =>
             Slot.Draw(Generation, current, draw);
-        internal void Release() => Slot.Release(Generation);
+        internal void Release() => Slot?.Release(Generation);
     }
 
 

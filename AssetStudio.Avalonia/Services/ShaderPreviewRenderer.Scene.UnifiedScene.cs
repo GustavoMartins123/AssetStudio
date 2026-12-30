@@ -2141,7 +2141,8 @@ internal sealed partial class ShaderPreviewRenderer
                         ActiveDiagnosticMode: options.DiagnosticMode,
                         IsPreExposedHdr: frameCtx.IsHdrpScene)
                     {
-                        OpenGlPresentPacket = skippedGlPacket
+                        OpenGlPresentPacket = skippedGlPacket,
+                        ViewportBuffer = options.RetainViewportPixels ? _readback.FindViewportBuffer(skippedPixels) : null
                     };
                 }
 
@@ -2466,9 +2467,8 @@ internal sealed partial class ShaderPreviewRenderer
                         RenderGpuUiOverlayPassIfActive(finalTarget.Texture, width, height, frameCtx);
                         sharedHandle = finalTarget.SharedHandle;
                         presentSlotIndex = finalTarget.Slot;
-                        presentPixels = options.RequireCpuReadback
-                            ? _readback.ReadPresentPixels(finalTarget.Texture, width, height, options.ReuseReadbackBuffer)
-                            : Array.Empty<byte>();
+                        presentPixels = _readback.CompletePresentation(finalTarget.Texture, width, height,
+                            options.RequireCpuReadback, options.ReuseReadbackBuffer);
                     }
                 }
                 else
@@ -2550,6 +2550,7 @@ internal sealed partial class ShaderPreviewRenderer
                     IsPreExposedHdr: frameCtx.IsHdrpScene)
                 {
                     OpenGlPresentPacket = openGlPacket,
+                    ViewportBuffer = options.RetainViewportPixels ? _readback.FindViewportBuffer(presentPixels) : null,
                     IsGpuOcclusionActive = LastGpuHiZBuildActive
                 };
             }

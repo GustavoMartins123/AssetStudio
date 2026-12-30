@@ -430,7 +430,15 @@ internal sealed partial class ShaderPreviewRenderer
             return total;
         }
 
-        public long DeviceAdapterLuid => _device is D3D11PreviewDevice d3d11 ? d3d11.AdapterLuid : 0L;
+        public long DeviceAdapterLuid => _device switch
+        {
+            D3D11PreviewDevice d3d11 => d3d11.AdapterLuid,
+            VulkanPreviewDevice { ZeroCopyCapabilities.DeviceLuidValid: true } vk => vk.ZeroCopyCapabilities.DeviceLuid,
+            _ => 0L
+        };
+
+        internal System.Threading.Tasks.Task<SceneFrameReadback.Image> CaptureNextPresentation() =>
+            _readback.RequestCapture();
 
         public int MaterialCount => _materialCount;
 
