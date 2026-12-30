@@ -51,7 +51,11 @@ internal readonly record struct VulkanDeviceStats(
     int GlobalBindlessStorageBufferSlotsUsed = 0,
     bool PushConstantsSupported = false,
     bool PushDescriptorsSupported = false,
-    VulkanHeapBudgetSnapshot[]? MemoryHeapBudgets = null);
+    VulkanHeapBudgetSnapshot[]? MemoryHeapBudgets = null,
+    long PeakRetirementBytes = 0,
+    int PeakRetirementCount = 0,
+    double OldestRetirementMilliseconds = 0,
+    ulong OldestRetirementSequence = 0);
 
 internal sealed unsafe partial class VulkanPreviewDevice
 {
@@ -314,7 +318,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 GlobalBindlessStorageBufferSlotsUsed: globalHeap?.ActiveStorageBufferCount ?? 0,
                 PushConstantsSupported: Capabilities.SupportsPushConstants,
                 PushDescriptorsSupported: _caps.SupportsPushDescriptor && _dev.CmdPushDescriptorSet != null,
-                MemoryHeapBudgets: QueryPerHeapBudgets());
+                MemoryHeapBudgets: QueryPerHeapBudgets(),
+                PeakRetirementBytes: _retirement.PeakBytes,
+                PeakRetirementCount: _retirement.PeakCount,
+                OldestRetirementMilliseconds: _retirement.OldestMilliseconds,
+                OldestRetirementSequence: _retirement.OldestSequence);
         }
     }
 

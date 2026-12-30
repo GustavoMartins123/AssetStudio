@@ -9,6 +9,17 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 internal sealed unsafe partial class VulkanPreviewDevice
 {
     private readonly ulong _uboOffsetAlignment;
+    private long _discardMaps, _appendMaps, _backingCreates, _backingBytes, _redirectedUpdates;
+    private ulong _writtenBytes, _redirectedBytes;
+    private int _maxBackings;
+
+    internal readonly record struct DynamicBufferMetrics(long Discards, long Appends, long BackingsCreated,
+        long BackingBytesCreated, int MaxBackingsPerBuffer, long Redirects, ulong PayloadBytes,
+        ulong SliceBytes, ulong UploadBytesUsed, long UploadBytesReserved, int UploadChunks);
+
+    internal DynamicBufferMetrics CaptureDynamicBuffers() => new(_discardMaps, _appendMaps, _backingCreates,
+        _backingBytes, _maxBackings, _redirectedUpdates, _writtenBytes, _redirectedBytes,
+        _uploads.TotalUsedBytes, _uploads.TotalAllocatedBytes, _uploads.ChunkCount);
 
     public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0)
     {
@@ -229,6 +240,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     ? res.AllocatedSize
                     : Math.Min(res.AllocatedSize, VulkanMemoryAllocator.AlignUp(rawBytes, align));
                 var ringSlice = _uploads.Allocate(sliceBytes, align, preferBarDynamic: ShouldPreferBarDynamic(res.Kind, sliceBytes));
+                _redirectedUpdates++;
+                _writtenBytes += rawBytes;
+                _redirectedBytes += sliceBytes;
                 data.CopyTo(new Span<byte>(ringSlice.MappedPtr, data.Length));
                 if (res.Kind == PreviewBufferKind.Constant && rawBytes < sliceBytes)
                 {
@@ -723,6 +737,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
         res.PeakRecentUsedBytes = (long)res.AllocatedSize;
         res.ConsecutiveUndersizedUpdates = 0;
+        if (noOverwrite) _appendMaps++;
+        else _discardMaps++;
         res.WasMappedDirectly = true;
         _resources.ShrinkCandidateBuffers.Remove(res);
         if (!noOverwrite)
@@ -772,13 +788,24 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     VulkanMemoryDomain orphanDomain = ShouldPreferBarDynamic(res.Kind, res.AllocatedSize)
                         ? VulkanMemoryDomain.BarDynamic
                         : VulkanMemoryDomain.HostUpload;
-                    _context.CreateBufferSuballocated(
-                        res.AllocatedSize,
-                        res.Usage,
-                        orphanDomain,
-                        out ulong orphanBuf,
-                        out var orphanAlloc);
-                    res.BackingRing.Add(new BufferBackingSlice(orphanBuf, orphanAlloc, res.AllocatedSize));
+                    res.BackingRing.EnsureCapacity(res.BackingRing.Count + 1);
+                    try
+                    {
+                        _context.CreateBufferSuballocated(res.AllocatedSize, res.Usage, orphanDomain,
+                            out ulong orphanBuf, out var orphanAlloc);
+                        res.BackingRing.Add(new BufferBackingSlice(orphanBuf, orphanAlloc, res.AllocatedSize));
+                    }
+                    catch (GpuMemoryAllocationException error)
+                    {
+                        error.Data["Buffer.Kind"] = res.Kind;
+                        error.Data["Buffer.Handle"] = buffer.Id;
+                        error.Data["Buffer.Backings"] = res.BackingRing.Count;
+                        error.Data["Buffer.Batch"] = _batch.Sequence;
+                        throw;
+                    }
+                    _backingCreates++;
+                    _backingBytes += (long)res.AllocatedSize;
+                    _maxBackings = Math.Max(_maxBackings, res.BackingRing.Count);
                     chosenIndex = res.BackingRing.Count - 1;
                 }
 

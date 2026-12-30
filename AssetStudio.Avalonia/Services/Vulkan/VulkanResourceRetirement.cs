@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -17,6 +18,7 @@ internal enum DeferredDestroyKind : byte
 
 internal readonly struct DeferredDestroyEntry
 {
+    internal long QueuedAt { get; init; }
     public DeferredDestroyKind Kind { get; init; }
     public ulong LastUsedBatchSeq { get; init; }
     public ulong Handle { get; init; }
@@ -34,6 +36,10 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
     private readonly List<DeferredDestroyEntry> _deferredDestroys = new();
     private readonly List<ulong> _waitSequenceScratch = new(VulkanContext.CommandRingSlots);
     private ulong _pendingBytes;
+    internal long PeakBytes { get; private set; }
+    internal int PeakCount { get; private set; }
+    internal double OldestMilliseconds => Pending == 0 ? 0 : Stopwatch.GetElapsedTime(_deferredDestroys[0].QueuedAt).TotalMilliseconds;
+    internal ulong OldestSequence => Pending == 0 ? 0 : _deferredDestroys[0].LastUsedBatchSeq;
 
     internal Action<PersistentBindlessSet>? OnFreeBindlessSet { get; set; }
 
@@ -86,8 +92,10 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
             Reclaimed++;
             return;
         }
-        _deferredDestroys.Add(entry);
+        _deferredDestroys.Add(entry with { QueuedAt = Stopwatch.GetTimestamp() });
         _pendingBytes = SaturatingAdd(_pendingBytes, GetEntryBytes(in entry));
+        PeakBytes = Math.Max(PeakBytes, PendingBytes);
+        PeakCount = Math.Max(PeakCount, Pending);
     }
 
     internal void Drain(bool forceAll)
