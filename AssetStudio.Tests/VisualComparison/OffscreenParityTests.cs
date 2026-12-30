@@ -1,0 +1,108 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.VisualComparison;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace AssetStudio.Tests.VisualComparison;
+
+[Collection("ProjectCloseMemoryRelease")]
+public sealed class OffscreenParityTests(ITestOutputHelper output)
+{
+    [Fact]
+    [Trait("Category", "VisualRegression")]
+    public void RunScenario()
+    {
+        string? path = Environment.GetEnvironmentVariable("ASSETSTUDIO_OFFSCREEN_SCENARIO");
+        var temporary = string.IsNullOrWhiteSpace(path) ? Directory.CreateTempSubdirectory("assetstudio-offscreen-") : null;
+        try
+        {
+            var request = temporary == null
+                ? OffscreenScenario.Read(path!)
+                : new OffscreenScenario("local-test", temporary.FullName,
+                    OperatingSystem.IsWindows() ? ShaderPreviewBackendKind.Direct3D11 : ShaderPreviewBackendKind.Vulkan,
+                    128, 96, 1, 3, DrawCount: 16, MaterialVariants: 2, Capture: true);
+            output.WriteLine($"Offscreen report directory: {request.OutputDirectory}");
+            VisualPerformanceBenchmark.RunOffscreen(request);
+
+            using var json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(request.OutputDirectory, "report.json")));
+            var result = json.RootElement;
+            var device = result.GetProperty("device");
+            output.WriteLine($"Adapter: {device.GetProperty("adapterName")} LUID={device.GetProperty("adapterLuid")}");
+            output.WriteLine($"Content status: {result.GetProperty("status")}");
+            Assert.False(result.GetProperty("presentationVerified").GetBoolean());
+            Assert.False(result.GetProperty("imageParityVerified").GetBoolean());
+            Assert.Equal(request.Frames, result.GetProperty("timings").GetProperty("wallMs").GetProperty("count").GetInt32());
+            Assert.Equal(request.Frames + request.Warmup + 1, File.ReadLines(Path.Combine(request.OutputDirectory, "frames.jsonl")).Count());
+            Assert.Equal(request.Frames + request.Warmup + 2, File.ReadLines(Path.Combine(request.OutputDirectory, "frames.csv")).Count());
+            Assert.Equal(request.Capture, File.Exists(Path.Combine(request.OutputDirectory, "initial.png")));
+            Assert.Equal(request.Capture, File.Exists(Path.Combine(request.OutputDirectory, "final.png")));
+            Assert.True(result.GetProperty("preparedColorItems").GetInt32() > 0);
+            Assert.Equal(0, result.GetProperty("incompleteFrames").GetInt32());
+            Assert.Equal(0, result.GetProperty("issues").GetInt32());
+            Assert.Equal("content-accounted", result.GetProperty("status").GetString());
+        }
+        finally
+        {
+            temporary?.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(ShaderPreviewBackendKind.Direct3D11, 1234L, false)]
+    [InlineData(ShaderPreviewBackendKind.Vulkan, 1234L, true)]
+    [InlineData(ShaderPreviewBackendKind.Vulkan, 0L, false)]
+    [InlineData(ShaderPreviewBackendKind.Vulkan, 4321L, false)]
+    public void RejectsWrongBackendSoftwareOrUnverifiedAdapter(ShaderPreviewBackendKind actual, long luid, bool software)
+    {
+        var request = new OffscreenScenario("test", ".", ShaderPreviewBackendKind.Vulkan, 16, 16, 0, 1, AdapterLuid: 1234);
+        Assert.Throws<InvalidOperationException>(() => request.VerifyDevice(actual, luid, software));
+        request.VerifyDevice(ShaderPreviewBackendKind.Vulkan, 1234, software: false);
+    }
+
+    [Fact]
+    public void AReadbackProfilerCannotBeRequestedOnTheSubmissionOnlyPath()
+    {
+        var request = new OffscreenScenario("test", ".", ShaderPreviewBackendKind.Vulkan, 16, 16, 0, 1, GpuTiming: true);
+        Assert.Throws<InvalidDataException>(request.Validate);
+        (request with { Capture = true }).Validate();
+        (request with { GpuTiming = false }).Validate();
+    }
+
+    [Fact]
+    public void MissingGpuTimingStaysUnknownAndSlowFramesRemainInTheDistribution()
+    {
+        Assert.Null(VisualPerformanceBenchmark.FrameDistribution([]));
+        var results = VisualPerformanceBenchmark.FrameDistribution([1, 3, 2, 4, 104]);
+        var json = JsonSerializer.SerializeToElement(results);
+        Assert.Equal(3, json.GetProperty("p50").GetDouble());
+        Assert.Equal(84, json.GetProperty("p95").GetDouble(), 6);
+        Assert.Equal(100, json.GetProperty("p99").GetDouble(), 6);
+        Assert.Equal(104, json.GetProperty("worst").GetDouble());
+    }
+
+    [Fact]
+    public void InvalidScenarioWritesADiagnosticWithoutCreatingAnyDevice()
+    {
+        var temporary = Directory.CreateTempSubdirectory("assetstudio-offscreen-invalid-");
+        try
+        {
+            var trajectory = Path.Combine(temporary.FullName, "camera.json");
+            File.WriteAllText(trajectory, "[]");
+            var request = new OffscreenScenario("test", Path.Combine(temporary.FullName, "run"),
+                ShaderPreviewBackendKind.Vulkan, 16, 16, 0, 1, CameraPath: trajectory);
+            Assert.Throws<InvalidDataException>(() => VisualPerformanceBenchmark.RunOffscreen(request));
+            using var json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(request.OutputDirectory, "report.json")));
+            Assert.Equal("failed", json.RootElement.GetProperty("status").GetString());
+            Assert.Equal(JsonValueKind.Null, json.RootElement.GetProperty("device").ValueKind);
+            Assert.Throws<IOException>(() => VisualPerformanceBenchmark.RunOffscreen(request));
+        }
+        finally
+        {
+            temporary.Delete(recursive: true);
+        }
+    }
+}

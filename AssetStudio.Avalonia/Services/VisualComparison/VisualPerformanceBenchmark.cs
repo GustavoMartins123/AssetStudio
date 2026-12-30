@@ -160,7 +160,7 @@ public sealed record VisualPerformanceComparisonReport(
     }
 }
 
-public static class VisualPerformanceBenchmark
+public static partial class VisualPerformanceBenchmark
 {
     public static VisualPerformanceMeasurement MeasureSyntheticScene(
         SyntheticVisualReferenceScene scene,
@@ -306,7 +306,7 @@ public static class VisualPerformanceBenchmark
             cpuSamples.Add(renderer.LastFrameCpuMilliseconds);
             if (renderer.LastFrameGpuMetrics is { } gm)
             {
-                gpuSamples.Add(gm.DrawMilliseconds + gm.PostProcessingMilliseconds + gm.OutputMilliseconds);
+                if (gm.HasFreshTimestamps) gpuSamples.Add(gm.DrawMilliseconds + gm.PostProcessingMilliseconds + gm.OutputMilliseconds);
                 steadyUploadBytes += gm.UploadBytes;
                 steadyReadbackBytes += gm.ReadbackBytes;
             }
@@ -479,7 +479,8 @@ public static class VisualPerformanceBenchmark
         HighDrawSceneBenchmarkOptions opts,
         bool forceCaptureImage,
         out VisualImageBuffer? capturedImage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        OffscreenRun? recording = null)
     {
         if (opts.Width <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.Width, "Width must be positive.");
         if (opts.Height <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.Height, "Height must be positive.");
@@ -488,6 +489,8 @@ public static class VisualPerformanceBenchmark
         if (opts.SteadyStateFrames <= 0) throw new ArgumentOutOfRangeException(nameof(opts), opts.SteadyStateFrames, "Steady-state frame count must be positive.");
 
         var (meshes, materials, draws, camera, lighting, extendedMaterialKeys) = BuildHighDrawCountScene(opts);
+        if (recording?.CameraPath is { Length: > 0 } path) camera = path[0];
+        recording?.SetCamera(camera);
         int extendedDraws = 0;
         for (int i = 0; i < draws.Length; i++)
         {
@@ -502,8 +505,8 @@ public static class VisualPerformanceBenchmark
         var renderOpts = Scene3DShaderRenderOptions.UnifiedDefault with
         {
             EnableShadows = opts.EnableShadows,
-            EnableSkybox = true,
-            EnableFog = false,
+            EnableSkybox = recording?.Request.EnableSkybox ?? true,
+            EnableFog = recording?.Request.EnableFog ?? false,
             EnableGpuOcclusionCulling = opts.EnableGpuOcclusionCulling,
             RequireCpuReadback = true,
             UseSharedPresent = false,
@@ -550,7 +553,7 @@ public static class VisualPerformanceBenchmark
                 TotalRenderedDraws: renderedCount),
             captureFinalImage: forceCaptureImage,
             capturedImage: out capturedImage,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken, recording: recording);
 
         if (!string.IsNullOrWhiteSpace(opts.OutputImagePath) && capturedImage != null)
         {
@@ -566,7 +569,8 @@ public static class VisualPerformanceBenchmark
         UnitySceneBenchmarkOptions opts,
         bool forceCaptureImage,
         out VisualImageBuffer? capturedImage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        OffscreenRun? recording = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         if (!File.Exists(sourcePath) && !Directory.Exists(sourcePath))
@@ -589,8 +593,12 @@ public static class VisualPerformanceBenchmark
         }
 
         string title = Path.GetFileName(sourcePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        var snapshot = Scene3DSceneBuilder.BuildFromSerializedFiles(manager.assetsFileList, title);
+        var files = recording?.SelectScene(manager.assetsFileList) ?? manager.assetsFileList;
+        var snapshot = Scene3DSceneBuilder.BuildFromSerializedFiles(files, title,
+            recording == null ? null : opts.Camera?.GetUrpVolumeContext());
+        recording?.SceneLoaded(snapshot, manager.assetsFileList.Count);
         var cameraSettings = opts.Camera ?? ResolveDefaultBenchmarkCamera(snapshot);
+        recording?.SetCamera(cameraSettings);
         var activeCamera = opts.Camera != null
             ? Scene3DVisualCaptureService.ResolveCaptureCamera(opts.Camera, opts.Width, opts.Height, snapshot.Environment?.Cameras)
             : (FindActiveBenchmarkCamera(snapshot) ?? Scene3DVisualCaptureService.ResolveCaptureCamera(cameraSettings, opts.Width, opts.Height, snapshot.Environment?.Cameras));
@@ -676,8 +684,9 @@ public static class VisualPerformanceBenchmark
                             renderer.SetSkyboxMaterial(sky);
                         }
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+                    catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException and not GpuMemoryAllocationException)
                     {
+                        recording?.Issue("Skybox", null, ex.Message);
                         Logger.Warning($"Benchmark skybox preparation skipped for '{title}': {ex.Message}");
                     }
                 }
@@ -695,8 +704,10 @@ public static class VisualPerformanceBenchmark
                         continue;
                     }
 
+                    recording?.Eligible(item);
                     if (!TryUploadBenchmarkMesh(renderer, session, snapshot, item.MeshIndex, uploadedMeshKeys, cancellationToken, out int meshKey))
                     {
+                        recording?.Issue("Mesh", item.Index, "Mesh was not uploaded.");
                         skippedDraws++;
                         continue;
                     }
@@ -754,9 +765,10 @@ public static class VisualPerformanceBenchmark
                                     skippedMaterials++;
                                 }
                             }
-                            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+                            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException and not GpuMemoryAllocationException)
                             {
                                 skippedMaterials++;
+                                recording?.Issue("Material", item.Index, ex.Message);
                                 Logger.Warning($"Benchmark material '{item.MaterialName}' skipped on {backend}: {ex.Message}");
                             }
 
@@ -798,6 +810,7 @@ public static class VisualPerformanceBenchmark
                     float viewDepth = NumericsVector3.Dot(worldCenterUnity - eyeUnity, forwardUnity);
                     int lightmapIndex = declaredLightmaps.ContainsKey(item.LightmapIndex) ? item.LightmapIndex : -1;
 
+                    recording?.Prepared(item.Index, primaryIr, !usedRealShader);
                     drawIrFormats[item.Index] = usedRealShader ? primaryIr : null;
                     draws.Add(new Scene3DShaderDraw(
                         ItemIndex: item.Index,
@@ -865,7 +878,7 @@ public static class VisualPerformanceBenchmark
             },
             captureFinalImage: forceCaptureImage,
             capturedImage: out capturedImage,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken, recording: recording);
 
         if (!string.IsNullOrWhiteSpace(opts.OutputDirectory) && capturedImage != null)
         {
@@ -896,15 +909,19 @@ public static class VisualPerformanceBenchmark
         Func<int, ShaderRouteTelemetry>? buildRouteTelemetry,
         bool captureFinalImage,
         out VisualImageBuffer? capturedImage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        OffscreenRun? recording = null)
     {
         capturedImage = null;
         long ramBefore = Process.GetCurrentProcess().WorkingSet64;
         long managedBefore = GC.GetTotalMemory(forceFullCollection: false);
         long ttffStart = Stopwatch.GetTimestamp();
 
-        using var device = Scene3DVisualCaptureService.CreateHeadlessDevice(backend, forceSoftware);
+        using var device = recording == null
+            ? Scene3DVisualCaptureService.CreateHeadlessDevice(backend, forceSoftware)
+            : recording.CreateDevice();
         using var scope = device.EnterContextScope();
+        recording?.Verify(device, ttffStart);
         using var renderer = new ShaderPreviewRenderer.SceneRenderer(device);
 
         long vramBaselineEmpty = PreviewMemoryMetrics.Capture(device).DeviceResourceBytes;
@@ -912,10 +929,16 @@ public static class VisualPerformanceBenchmark
         uploadScene(renderer);
         double shaderPrepMs = Stopwatch.GetElapsedTime(prepStart).TotalMilliseconds;
 
-        var firstFrameOpts = renderOpts;
-        bool gpuTimersSupported = true;
+        recording?.Uploaded(draws, shaderPrepMs, renderOpts);
+        var firstFrameOpts = recording == null ? renderOpts : renderOpts with
+        {
+            RequireCpuReadback = recording.Request.Capture,
+            MeasureGpuTime = recording.Request.GpuTiming ?? recording.Request.Capture
+        };
+        bool gpuTimersSupported = firstFrameOpts.MeasureGpuTime;
         string? gpuNote = null;
         Scene3DShaderFrame firstFrame;
+        long firstStart = recording?.StartFrame() ?? 0L;
         try
         {
             firstFrame = renderer.Render(
@@ -926,7 +949,7 @@ public static class VisualPerformanceBenchmark
                 cameraFar: cameraFar,
                 drawListRevision: 1);
         }
-        catch (NotSupportedException ex)
+        catch (NotSupportedException ex) when (recording == null)
         {
             gpuTimersSupported = false;
             gpuNote = ex.Message;
@@ -941,23 +964,41 @@ public static class VisualPerformanceBenchmark
         }
 
         double ttffMs = Stopwatch.GetElapsedTime(ttffStart).TotalMilliseconds;
+        recording?.Frame(device, renderer, firstFrame, "initial", 0, animationTime, firstStart);
         int pipelinesAfterWarmup = renderer.CompiledPipelineCount;
         int renderedDrawCount = firstFrame.RenderedItemIndices.Count;
         shaderPrepMs += renderer.LastFramePreparationMilliseconds;
 
-        var zeroReadbackOpts = firstFrameOpts with
+        int zeroReadbackCount = 0;
+        if (recording == null)
         {
-            RequireCpuReadback = false,
-            MeasureGpuTime = false
-        };
-        var zrFrame = renderer.Render(
-            draws, viewUnity, projUnity, eyeUnity, width, height,
-            animationTime + 0.016f, cancellationToken, zeroReadbackOpts,
-            sceneLighting: lighting,
-            cameraNear: cameraNear,
-            cameraFar: cameraFar,
-            drawListRevision: 1);
-        int zeroReadbackCount = zrFrame.RgbaPixels.Length > 0 ? 1 : 0;
+            var zeroReadbackOpts = firstFrameOpts with
+            {
+                RequireCpuReadback = false,
+                MeasureGpuTime = false
+            };
+            var zrFrame = renderer.Render(
+                draws, viewUnity, projUnity, eyeUnity, width, height,
+                animationTime + 0.016f, cancellationToken, zeroReadbackOpts,
+                sceneLighting: lighting,
+                cameraNear: cameraNear,
+                cameraFar: cameraFar,
+                drawListRevision: 1);
+            zeroReadbackCount = zrFrame.RgbaPixels.Length > 0 ? 1 : 0;
+        }
+        else
+        {
+            for (int i = 0; i < recording.Request.Warmup; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                long start = recording.StartFrame();
+                var warm = renderer.Render(draws, viewUnity, projUnity, eyeUnity, width, height,
+                    animationTime, cancellationToken, firstFrameOpts, sceneLighting: lighting,
+                    cameraNear: cameraNear, cameraFar: cameraFar, drawListRevision: 1);
+                recording.Frame(device, renderer, warm, "warmup", i, animationTime, start);
+            }
+            pipelinesAfterWarmup = renderer.CompiledPipelineCount;
+        }
 
         var vkDevice = device as VulkanPreviewDevice;
         var vkStatsBefore = vkDevice?.Stats;
@@ -990,18 +1031,27 @@ public static class VisualPerformanceBenchmark
         for (int i = 0; i < steadyStateFrames; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            long start = recording?.StartFrame() ?? 0L;
+            float time = animationTime + (recording == null ? (i + 2) * 0.016f : i * recording.Request.TimeStepSeconds);
+            int revision = 1;
+            if (recording != null && recording.CameraPath.Length > 1)
+            {
+                recording.MoveCamera(i, draws, ref viewUnity, ref projUnity, ref eyeUnity, ref lighting, ref cameraNear, ref cameraFar);
+                revision = checked(i + 2);
+            }
             var frame = renderer.Render(
                 draws, viewUnity, projUnity, eyeUnity, width, height,
-                animationTime + (i + 2) * 0.016f, cancellationToken, measuredOpts,
+                time, cancellationToken, measuredOpts,
                 sceneLighting: lighting,
                 cameraNear: cameraNear,
                 cameraFar: cameraFar,
-                drawListRevision: 1);
+                drawListRevision: revision);
+            recording?.Frame(device, renderer, frame, "sample", i, time, start);
 
             cpuSamples.Add(renderer.LastFrameCpuMilliseconds);
             if (renderer.LastFrameGpuMetrics is { } gm)
             {
-                gpuSamples.Add(gm.DrawMilliseconds + gm.PostProcessingMilliseconds + gm.OutputMilliseconds);
+                if (gm.HasFreshTimestamps) gpuSamples.Add(gm.DrawMilliseconds + gm.PostProcessingMilliseconds + gm.OutputMilliseconds);
                 steadyUploadBytes += gm.UploadBytes;
                 steadyReadbackBytes += gm.ReadbackBytes;
             }
@@ -1060,9 +1110,11 @@ public static class VisualPerformanceBenchmark
             pipelineCacheBytes = after.PipelineCacheBytes;
         }
 
+        recording?.Snapshot(device, "resident");
         renderer.ResetScene();
         device.Flush();
         var vramAfterReset = PreviewMemoryMetrics.Capture(device);
+        recording?.Snapshot(device, "reset");
         long ramAfterReset = Process.GetCurrentProcess().WorkingSet64;
         long managedAfter = GC.GetTotalMemory(forceFullCollection: false);
         long vramLeakDelta = Math.Max(0L, vramAfterReset.DeviceResourceBytes - vramBaselineEmpty);
@@ -1120,7 +1172,7 @@ public static class VisualPerformanceBenchmark
             CbRingMapsPerFrame: steadyCbMaps,
             GpuUploadBytesPerFrame: steadyStateFrames > 0 ? steadyUploadBytes / steadyStateFrames : 0,
             ReadbacksPerFrameSteadyState: zeroReadbackCount,
-            ReadbacksPerFrameMeasuredCapture: 1,
+            ReadbacksPerFrameMeasuredCapture: measuredOpts.RequireCpuReadback ? 1 : 0,
             ReadbackBytesPerMeasuredFrame: steadyStateFrames > 0 ? steadyReadbackBytes / steadyStateFrames : 0,
             PipelineCompilationsWarmup: pipelinesAfterWarmup,
             ShaderRecompilationsSteadyState: steadyRecompilations,
@@ -1573,7 +1625,7 @@ public static class VisualPerformanceBenchmark
                 return true;
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException and not GpuMemoryAllocationException)
         {
             Logger.Warning($"Benchmark mesh index {meshIndex} skipped: {ex.Message}");
         }
@@ -1661,7 +1713,7 @@ public static class VisualPerformanceBenchmark
                 uploaded.Add((textureIndex, srgb));
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException and not GpuMemoryAllocationException)
         {
             Logger.Warning($"Benchmark fallback texture index {textureIndex} skipped: {ex.Message}");
         }
