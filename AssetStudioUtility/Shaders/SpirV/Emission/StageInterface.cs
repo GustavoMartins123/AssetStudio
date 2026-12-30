@@ -47,17 +47,32 @@ internal sealed partial class SourceWriter
     {
         var variables = input ? Signature.Inputs : Signature.Outputs;
         bool opened = false;
-        foreach (var variable in variables)
+        bool link = IsHlsl && (input ? Stage == SpirvStage.Fragment : Stage == SpirvStage.Vertex);
+        bool preserveSlots = link && input && variables.Any(v => v.Usage != ShaderUsage.Declared && !v.BuiltIn.HasValue);
+        if (preserveSlots && !variables.Any(v => v.BuiltIn == 15))
+        {
+            // SM5 links registers, including the position written before the first varying.
+            // The rasterizer supplies SV_Position even when the fragment does not read it.
+            Open("struct ShaderInputs");
+            Line("float4 rasterPosition : SV_Position;");
+            opened = true;
+        }
+        IEnumerable<ShaderVariable> ordered = variables;
+        if (link)
+            ordered = variables.OrderBy(v => v.BuiltIn == (input ? 15u : 0u) ? 0 : v.BuiltIn.HasValue ? 2 : 1)
+                .ThenBy(v => v.Location);
+        foreach (var variable in ordered)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (variable.Usage == ShaderUsage.Declared)
+            if (variable.Usage == ShaderUsage.Declared && !(preserveSlots && variable.BuiltIn is null or 15))
                 continue;
             var id = variable.Id;
             bool invariant = query.Program.Decoration(id, 18) != null ||
                 variable.Member is { } member && query.Program.Decoration(Def(Def(id)[0])[2], 18, member) != null;
             if (invariant && (!IsGl || input))
                 throw Unsupported(Def(id), "Invariant interface in this profile");
-            if (!IsGl && input && variable.BuiltIn == 15 && Signature.Modes.Any(static m => m[1] == 8))
+            if (!IsGl && input && variable.BuiltIn == 15 && variable.Usage != ShaderUsage.Declared &&
+                Signature.Modes.Any(static m => m[1] == 8))
                 throw Unsupported(Def(id), "Lower-left fragment coordinates without the viewport height");
             if (IsDesktopPrimitiveStage && Def(variable.TypeId).Op == 28)
             {
